@@ -497,6 +497,44 @@ async fn a_manual_node_keeps_its_current_result_without_a_store_copy() {
 }
 
 #[tokio::test]
+async fn a_paused_node_keeps_its_current_result_until_it_is_resumed() {
+    let f = Fixture::new().await;
+    std::fs::write(
+        f.root().join("p.py"),
+        "from barca import asset\n\n@asset()\ndef src() -> list[str]:\n    return ['x']\n\n@asset()\ndef a() -> int:\n    return 2\n",
+    )
+    .unwrap();
+    let paused = f.result("p.py:src", "hs", 100, "2026-10-01 00:00:00").await;
+    let older = f
+        .result("p.py:src", "hs0", 100, "2026-09-01 00:00:00")
+        .await;
+    f.sql("UPDATE materializations SET id = 0 WHERE run_hash = 'hs0'")
+        .await;
+    let plain = f.result("p.py:a", "ha", 100, "2026-10-01 00:00:00").await;
+    let src = vec!["p.py:src".to_string()];
+    barca_db::db::pause_assets(&f.db, &src, "p.py:src", 1)
+        .await
+        .unwrap();
+    let result = f.gc(MaxSize::Bytes(1), false).await;
+    assert_eq!(
+        paths(&result),
+        [
+            ("superseded".to_string(), older),
+            ("current".to_string(), plain)
+        ]
+    );
+    assert!(f.exists(&paused));
+    // The pass stops short of its target rather than evict the paused result.
+    assert!(result.after_bytes > result.target_bytes.unwrap());
+
+    barca_db::db::resume_assets(&f.db, Some(&src))
+        .await
+        .unwrap();
+    let result = f.gc(MaxSize::Bytes(1), false).await;
+    assert!(!f.exists(&paused), "resumed: {:?}", paths(&result));
+}
+
+#[tokio::test]
 async fn a_source_file_that_does_not_parse_protects_every_current_result() {
     let (f, files) = project().await;
     std::fs::write(f.root().join("p.py"), "from barca import asset\ndef (:\n").unwrap();

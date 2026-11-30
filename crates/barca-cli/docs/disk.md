@@ -56,6 +56,10 @@ the limit:
   person recomputes a `Manual` node. Barca finds `Manual` nodes by reading the project's source
   files (no import); if one of them does not parse, no current result without a store copy is
   evicted;
+- the current result of a paused node that the store does not hold, until `barca resume`.
+  Nothing recomputes a paused node. A run reads its last result as it is, and a keyed step
+  downstream reads it as its partition source. If the pauses cannot be read, no current result
+  without a store copy is evicted;
 - a result whose upload to the artifact store is still pending (`unsynced`, `local only` in `barca status`):
   its local copy is the only one until the next command uploads it;
 - a file in an artifact directory that no result names, while a run is in progress on this
