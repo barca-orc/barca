@@ -27,6 +27,7 @@ impl WorkerPool {
             held: 0,
             grant: None,
             waiting: false,
+            ask_again: None,
         });
         let steps = config.host.shares_steps().then(|| Steps {
             host: config.host.clone(),

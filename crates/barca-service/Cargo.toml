@@ -34,6 +34,8 @@ ts-rs = { workspace = true, optional = true }
 libsql = { version = "=0.10.0", default-features = false, features = ["core"] }
 ruff_python_parser = { workspace = true }
 ruff_python_ast = { workspace = true }
+# The paused clock, for the tests of waits (`serve/wakeup_tests.rs`).
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 # Generate TS type bindings for the frontend. Off by default.

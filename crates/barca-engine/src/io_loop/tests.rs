@@ -1023,10 +1023,16 @@ impl crate::run_host::RunHost for RecordingHost {
     fn capacity_in_use(&self) -> u32 {
         0
     }
-    fn try_acquire(&self, _run_id: &str, release: u32, node: &str, weight: u32) -> bool {
+    fn try_acquire(
+        &self,
+        _run_id: &str,
+        release: u32,
+        node: &str,
+        weight: u32,
+    ) -> crate::run_host::Admit {
         let mut calls = self.calls.lock().unwrap();
         calls.push(format!("ask {node} {weight}, give back {release}"));
-        true
+        crate::run_host::Admit::Admitted
     }
     fn withdraw(&self, _run_id: &str) {
         self.calls.lock().unwrap().push("withdraw".into());

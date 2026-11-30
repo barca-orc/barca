@@ -10,6 +10,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Bug Fixes
 
+- Under `requested_first`, a scheduled step that reached `scheduled_max_wait_seconds` could stay waiting beside free server capacity, with the requested steps behind it, until another run released, withdrew or ended. No run was told when the step moved to the front, so none asked again. A waiting run now also asks again at that moment. Workaround on earlier versions: `admission = "first_come"` (#1152).
+
 - `barca resume X --downstream` (and `POST /pauses/resume` with `downstream`) no longer lifts a pause someone else set below `X`: it resumes `X` and, below it, only the nodes that the pause of `X` holds. A pause that names a node now takes it over from an earlier `--downstream` pause, so an operator's hold outlives an incident's resume in either order. To lift everything below `X` as before, resume those nodes by name or use `barca resume --all` (`barca docs incidents`, "Overlapping pauses").
 
 ## 0.47.0 (2026-11-24)
