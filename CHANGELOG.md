@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- Under `requested_first`, a scheduled step that reached `scheduled_max_wait_seconds` could stay waiting beside free server capacity, with the requested steps behind it, until another run released, withdrew or ended. No run was told when the step moved to the front, so none asked again. A waiting run now also asks again at that moment. Workaround on earlier versions: `admission = "first_come"` (#1152).
+
 ## 0.47.0 (2026-11-24)
 
 ### Breaking

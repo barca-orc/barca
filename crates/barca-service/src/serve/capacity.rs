@@ -34,6 +34,12 @@
 //!   still waits for the steps that hold the capacity when it asks.
 //! - [`Admission::FirstCome`]: the oldest ticket is at the front, whatever its run.
 //!
+//! The capacity is a ledger: it starts nothing and wakes nobody by itself. A run that is refused
+//! asks again when [`SharedCapacity::subscribe`] says weight came back or the line moved. A
+//! scheduled step reaching `max_wait` changes the order with none of that happening, so a
+//! refusal also names the next moment one does ([`Admit::Refused`]), and the run asks again
+//! then: otherwise the step now at the front could wait beside capacity that is free (#1152).
+//!
 //! A run gives back the weight of a step that ended and asks for its next step in one call
 //! ([`SharedCapacity::release_and_try_acquire`]), so no other run can take the weight in between:
 //! a requested run keeps its place from one step to the next.
@@ -45,7 +51,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use crate::run_host::Admit;
 
 use serde::{Deserialize, Serialize};
 
@@ -230,6 +240,26 @@ impl SharedCapacity {
         }
     }
 
+    /// The earliest moment after `now` at which the order of the line changes with nothing
+    /// happening: the nearest `since + max_wait` a scheduled ticket has yet to reach. `None`
+    /// when no ticket has one ahead of it, and always under first come, first served.
+    ///
+    /// [`Self::rank`] puts a ticket first from that moment on (`>=`), so a run that asks at it
+    /// is ranked by the new order.
+    fn next_change(&self, inner: &Inner, now: Instant) -> Option<Instant> {
+        let Admission::RequestedFirst { max_wait } = self.admission else {
+            return None;
+        };
+        inner
+            .line
+            .iter()
+            .filter(|t| t.origin == Origin::Scheduled)
+            .filter(|t| now.saturating_duration_since(t.since) < max_wait)
+            // A limit too far off to be a moment on the clock is never reached.
+            .filter_map(|t| t.since.checked_add(max_wait))
+            .min()
+    }
+
     /// The ticket at the front of the line: the only one that can be admitted.
     fn front(&self, inner: &Inner, now: Instant) -> Option<usize> {
         (0..inner.line.len()).min_by_key(|&at| self.rank(inner, at, now))
@@ -266,14 +296,19 @@ impl SharedCapacity {
     /// Ask for `weight` for `run_id`'s head step `node`. The run takes (or keeps) its ticket in
     /// line; it is admitted (true) when its ticket is at the front ([`Admission`]) and the
     /// weight fits what is left, and then holds the weight until [`Self::release`]. Otherwise
-    /// false: it asks again when [`Self::subscribe`] says something changed.
+    /// false. This is the verdict alone: a run that waits asks through
+    /// [`Self::release_and_try_acquire`], whose refusal says when to ask again.
     pub fn try_acquire_as(&self, run_id: &str, node: &str, weight: u32, origin: Origin) -> bool {
-        self.release_and_try_acquire_at(run_id, 0, node, weight, origin, Instant::now())
+        self.release_and_try_acquire(run_id, 0, node, weight, origin)
+            .admitted()
     }
 
     /// Give back `release` of what `run_id` holds and ask for its next head step, in one step:
     /// no other run is admitted to the weight in between, so the ordering of the line decides
     /// who gets it ([`Self::try_acquire_as`]).
+    ///
+    /// Refused, the run asks again when [`Self::subscribe`] says something changed, and at
+    /// [`Admit::Refused`]'s `ask_again` when it names a moment ([`Self::next_change`]).
     pub fn release_and_try_acquire(
         &self,
         run_id: &str,
@@ -281,7 +316,7 @@ impl SharedCapacity {
         node: &str,
         weight: u32,
         origin: Origin,
-    ) -> bool {
+    ) -> Admit {
         self.release_and_try_acquire_at(run_id, release, node, weight, origin, Instant::now())
     }
 
@@ -293,7 +328,7 @@ impl SharedCapacity {
         weight: u32,
         origin: Origin,
         now: Instant,
-    ) -> bool {
+    ) -> Admit {
         let weight = self.weight_of(weight);
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
@@ -335,7 +370,13 @@ impl SharedCapacity {
         if released || (admitted && was_in_line) {
             self.notify();
         }
-        admitted
+        if admitted {
+            Admit::Admitted
+        } else {
+            Admit::Refused {
+                ask_again: self.next_change(inner, now),
+            }
+        }
     }
 
     /// Take `weight` off what `run_id` holds. True when anything was given back.
@@ -592,6 +633,22 @@ mod tests {
             now: Instant,
         ) -> bool {
             self.release_and_try_acquire_at(run_id, 0, node, weight, origin, now)
+                .admitted()
+        }
+
+        /// The moment a refused ask says to ask again at.
+        fn ask_again_at(
+            &self,
+            run_id: &str,
+            node: &str,
+            weight: u32,
+            origin: Origin,
+            now: Instant,
+        ) -> Option<Instant> {
+            match self.release_and_try_acquire_at(run_id, 0, node, weight, origin, now) {
+                Admit::Refused { ask_again } => ask_again,
+                Admit::Admitted => panic!("{run_id} was admitted"),
+            }
         }
     }
 
@@ -724,6 +781,81 @@ mod tests {
         assert!(cap.inner.lock().unwrap().order.is_empty());
     }
 
+    // When a refused run asks again without being told (#1152). How the runs wait is the
+    // engine's; `serve/wakeup_tests.rs` has the behaviour, through its loop.
+
+    #[test]
+    fn a_refusal_names_the_moment_a_scheduled_step_reaches_its_limit() {
+        let base = Instant::now();
+        let cap = SharedCapacity::with_admission(1, "[server] capacity", AGING);
+        assert!(cap.acquire_at("a", "x", 1, Requested, at(base, 0.0)));
+        // Nothing scheduled waits: the order cannot change by time.
+        assert_eq!(
+            cap.ask_again_at("req", "r", 1, Requested, at(base, 1.0)),
+            None
+        );
+        // A scheduled step in line since 5 s: every run that waits is told 125 s, whoever asks.
+        let due = Some(at(base, 125.0));
+        assert_eq!(
+            cap.ask_again_at("sched", "s", 1, Scheduled, at(base, 5.0)),
+            due
+        );
+        assert_eq!(
+            cap.ask_again_at("req", "r", 1, Requested, at(base, 60.0)),
+            due
+        );
+        // A later one does not move it: the nearest limit is the one named.
+        assert_eq!(
+            cap.ask_again_at("late", "l", 1, Scheduled, at(base, 70.0)),
+            due
+        );
+        // Once the first has reached its limit the next one's is named, then none.
+        assert_eq!(
+            cap.ask_again_at("req", "r", 1, Requested, at(base, 125.0)),
+            Some(at(base, 190.0))
+        );
+        assert_eq!(
+            cap.ask_again_at("req", "r", 1, Requested, at(base, 190.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_run_that_asks_at_the_moment_named_is_ranked_by_the_new_order() {
+        // The boundary: at exactly `since + max_wait` the scheduled step is first.
+        let base = Instant::now();
+        let cap = SharedCapacity::with_admission(1, "[server] capacity", AGING);
+        assert!(cap.acquire_at("a", "x", 1, Requested, at(base, 0.0)));
+        assert!(!cap.acquire_at("req", "r", 1, Requested, at(base, 0.0)));
+        let due = cap
+            .ask_again_at("sched", "s", 1, Scheduled, at(base, 3.0))
+            .unwrap();
+        assert_eq!(due, at(base, 123.0));
+        cap.release("a", 1);
+        // A nanosecond short of it the requested run is still first.
+        let short = due - Duration::from_nanos(1);
+        assert_eq!(
+            cap.ask_again_at("sched", "s", 1, Scheduled, short),
+            Some(due)
+        );
+        assert!(cap.acquire_at("sched", "s", 1, Scheduled, due));
+    }
+
+    #[test]
+    fn first_come_names_no_moment_and_neither_does_a_limit_past_the_clock() {
+        let base = Instant::now();
+        let cap = first_come(1, "[server] capacity");
+        assert!(cap.acquire_at("a", "x", 1, Requested, base));
+        assert_eq!(cap.ask_again_at("sched", "s", 1, Scheduled, base), None);
+
+        let never = Admission::RequestedFirst {
+            max_wait: Duration::from_secs(u64::MAX),
+        };
+        let cap = SharedCapacity::with_admission(1, "[server] capacity", never);
+        assert!(cap.acquire_at("a", "x", 1, Requested, base));
+        assert_eq!(cap.ask_again_at("sched", "s", 1, Scheduled, base), None);
+    }
+
     // A simulation of runs at one capacity: virtual time, every step known in advance.
 
     #[derive(Clone)]
@@ -826,14 +958,17 @@ mod tests {
                     let node = format!("{r}:{}", next[r]);
                     let now = base + Duration::from_secs_f64(t);
                     let give_back = std::mem::take(&mut owed[r]);
-                    if cap.release_and_try_acquire_at(
-                        &id(r),
-                        give_back,
-                        &node,
-                        runs[r].weight,
-                        runs[r].origin,
-                        now,
-                    ) {
+                    if cap
+                        .release_and_try_acquire_at(
+                            &id(r),
+                            give_back,
+                            &node,
+                            runs[r].weight,
+                            runs[r].origin,
+                            now,
+                        )
+                        .admitted()
+                    {
                         busy[r] = true;
                         out[r].waits.push(t - since);
                         asked[r] = None;
@@ -929,14 +1064,20 @@ mod tests {
         let cap = SharedCapacity::with_admission(1, "[server] capacity", AGING);
         assert!(cap.try_acquire_as("sched", "s1", 1, Scheduled));
         assert!(!cap.try_acquire_as("req", "r1", 1, Requested));
-        assert!(!cap.release_and_try_acquire("sched", 1, "s2", 1, Scheduled));
+        assert!(
+            !cap.release_and_try_acquire("sched", 1, "s2", 1, Scheduled)
+                .admitted()
+        );
         assert!(cap.try_acquire_as("req", "r1", 1, Requested));
         for n in 2..6 {
             assert!(
                 !cap.try_acquire_as("sched", "s2", 1, Scheduled),
                 "still held"
             );
-            assert!(cap.release_and_try_acquire("req", 1, &format!("r{n}"), 1, Requested));
+            assert!(
+                cap.release_and_try_acquire("req", 1, &format!("r{n}"), 1, Requested)
+                    .admitted()
+            );
         }
         assert_eq!(cap.snapshot().in_use, 1);
         // The requested run's last step ends with nothing more to ask: the scheduled one goes.
@@ -953,14 +1094,20 @@ mod tests {
         assert!(cap.try_acquire_as("sched", "s1", 2, Scheduled));
         assert!(!cap.try_acquire_as("req", "r1", 3, Requested), "2 + 3 > 4");
         // The scheduled step ends; its next asks with the release and goes behind.
-        assert!(!cap.release_and_try_acquire("sched", 2, "s2", 2, Scheduled));
+        assert!(
+            !cap.release_and_try_acquire("sched", 2, "s2", 2, Scheduled)
+                .admitted()
+        );
         assert!(cap.try_acquire_as("req", "r1", 3, Requested));
         assert!(
             !cap.try_acquire_as("sched", "s2", 2, Scheduled),
             "3 + 2 > 4"
         );
         for n in 2..5 {
-            assert!(cap.release_and_try_acquire("req", 3, &format!("r{n}"), 3, Requested));
+            assert!(
+                cap.release_and_try_acquire("req", 3, &format!("r{n}"), 3, Requested)
+                    .admitted()
+            );
             assert!(!cap.try_acquire_as("sched", "s2", 2, Scheduled));
         }
         let s = cap.snapshot();
@@ -974,7 +1121,10 @@ mod tests {
             [("sched", 2, Scheduled)]
         );
         // A light requested step goes first, and the scheduled step that waits fits beside it.
-        assert!(cap.release_and_try_acquire("req", 3, "r5", 1, Requested));
+        assert!(
+            cap.release_and_try_acquire("req", 3, "r5", 1, Requested)
+                .admitted()
+        );
         assert!(cap.try_acquire_as("sched", "s2", 2, Scheduled));
         assert_eq!(cap.snapshot().in_use, 3);
     }
@@ -985,7 +1135,10 @@ mod tests {
         assert!(cap.try_acquire_as("s1", "a1", 1, Scheduled));
         assert!(!cap.try_acquire_as("s2", "b1", 1, Scheduled));
         for n in 2..5 {
-            assert!(cap.release_and_try_acquire("s1", 1, &format!("a{n}"), 1, Scheduled));
+            assert!(
+                cap.release_and_try_acquire("s1", 1, &format!("a{n}"), 1, Scheduled)
+                    .admitted()
+            );
             assert!(!cap.try_acquire_as("s2", "b1", 1, Scheduled));
         }
         cap.leave("s1");
@@ -1004,7 +1157,10 @@ mod tests {
         assert!(!cap.try_acquire_as("r", "b1", 1, Requested));
         // The scheduled run's next step asks with its release, after the requested one: it
         // waits behind it.
-        assert!(!cap.release_and_try_acquire("s1", 1, "a2", 1, Scheduled));
+        assert!(
+            !cap.release_and_try_acquire("s1", 1, "a2", 1, Scheduled)
+                .admitted()
+        );
         assert!(cap.try_acquire_as("r", "b1", 1, Requested));
     }
 
