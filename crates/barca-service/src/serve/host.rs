@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::capacity::{Origin, SharedCapacity};
 use super::claims::{self, Claim, SharedSteps};
-use crate::run_host::{RunHost, SharedBudget, StepClaim, StepKey};
+use crate::run_host::{Admit, RunHost, SharedBudget, StepClaim, StepKey};
 
 /// A run of `barca serve`: admitted against the server's capacity as well as its own, and
 /// waiting for an asset step another of the server's runs is computing instead of computing it
@@ -63,10 +63,11 @@ impl RunHost for ServeHost {
     fn capacity_in_use(&self) -> u32 {
         self.capacity.as_ref().map_or(0, |c| c.snapshot().in_use)
     }
-    fn try_acquire(&self, run_id: &str, release: u32, node: &str, weight: u32) -> bool {
-        self.capacity
-            .as_ref()
-            .is_none_or(|c| c.release_and_try_acquire(run_id, release, node, weight, self.origin))
+    fn try_acquire(&self, run_id: &str, release: u32, node: &str, weight: u32) -> Admit {
+        match &self.capacity {
+            Some(c) => c.release_and_try_acquire(run_id, release, node, weight, self.origin),
+            None => Admit::Admitted,
+        }
     }
     fn withdraw(&self, run_id: &str) {
         if let Some(c) = &self.capacity {

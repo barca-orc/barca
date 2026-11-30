@@ -28,6 +28,9 @@ pub(super) struct Share {
     pub(super) grant: Option<u32>,
     /// The run's head step waits in the shared capacity's line.
     pub(super) waiting: bool,
+    /// While it waits: when the line's order next changes with nothing happening
+    /// ([`crate::run_host::Admit::Refused`]). The run asks again then, as it does on a change.
+    pub(super) ask_again: Option<tokio::time::Instant>,
 }
 
 impl Drop for Share {
@@ -76,6 +79,21 @@ pub(super) async fn share_changed(share: &mut Option<Share>) {
             }
         }
         _ => std::future::pending::<()>().await,
+    }
+}
+
+/// Wait until the order of the shared capacity's line changes by time alone, when the run waits
+/// in it and the last refusal named such a moment; never otherwise.
+pub(super) fn share_due(share: &Option<Share>) -> impl Future<Output = ()> + use<> {
+    let at = share
+        .as_ref()
+        .filter(|s| s.waiting)
+        .and_then(|s| s.ask_again);
+    async move {
+        match at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending::<()>().await,
+        }
     }
 }
 
@@ -234,7 +252,8 @@ impl WorkerPool {
 
     /// Whether the head of the ready queue is admitted by the capacity the server's runs share
     /// (always, without one). Admitted, its weight is held as `grant` until a worker leases
-    /// it; not admitted, the run waits in the line and tries again when the capacity changes.
+    /// it; not admitted, the run waits in the line and tries again when the capacity changes,
+    /// or when the refusal says the line's order changes ([`share_due`]).
     ///
     /// The weight of the steps that ended since the last sync is given back in the same call
     /// that asks for the head ([`crate::run_host::RunHost::try_acquire`]): another run woken by
@@ -268,16 +287,20 @@ impl WorkerPool {
         let give_back = share.held.saturating_sub(running);
         // Seen before asking, so a change after this is not missed by `share_changed`.
         share.changed.borrow_and_update();
-        let admitted = share
+        let answer = share
             .host
             .try_acquire(&share.run_id, give_back, &node, weight);
         share.held -= give_back;
-        if admitted {
-            share.held += weight;
-            share.grant = Some(weight);
+        share.ask_again = None;
+        match answer {
+            crate::run_host::Admit::Admitted => {
+                share.held += weight;
+                share.grant = Some(weight);
+            }
+            crate::run_host::Admit::Refused { ask_again } => share.ask_again = ask_again,
         }
-        share.waiting = !admitted;
-        admitted
+        share.waiting = !answer.admitted();
+        answer.admitted()
     }
 
     /// The head of the ready queue does not wait for the shared capacity any more (nothing is
@@ -291,6 +314,7 @@ impl WorkerPool {
         if share.waiting {
             share.host.withdraw(&share.run_id);
             share.waiting = false;
+            share.ask_again = None;
         }
         share.grant = None;
         self.sync_share(coord);

@@ -7,6 +7,8 @@ pub mod capacity;
 pub mod claims;
 mod host;
 pub mod ticks;
+#[cfg(test)]
+mod wakeup_tests;
 
 pub use crate::config::AuthMode;
 // The queue's rows are storage (`crate::run_queue`), read by `barca status` as well; a server
