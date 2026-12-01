@@ -34,6 +34,26 @@ pub struct SharedBudget {
     pub source: &'static str,
 }
 
+/// The answer to [`RunHost::try_acquire`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// The weight is the run's until it gives it back.
+    Admitted,
+    /// The run waits in line, and asks again when [`RunHost::capacity_changes`] says something
+    /// changed. The order of the line can also change with nothing happening (a scheduled step
+    /// that has waited its limit goes first, #1152): `ask_again` is the earliest moment it
+    /// does, and the run asks again then too. `None` when the order does not depend on time.
+    Refused {
+        ask_again: Option<tokio::time::Instant>,
+    },
+}
+
+impl Admit {
+    pub fn admitted(self) -> bool {
+        self == Admit::Admitted
+    }
+}
+
 /// What the local loop calls on the host of a run. The capacity operations are only called
 /// when [`Self::shared_capacity`] is `Some`, the step operations only when
 /// [`Self::shares_steps`]; their arguments are as `barca_service::serve::capacity::SharedCapacity`
@@ -58,8 +78,9 @@ pub trait RunHost: Send + Sync + std::fmt::Debug {
     /// Give back `release` of what `run_id` holds (the weight of steps that ended) and ask for
     /// `weight` for its head step `node`, in one step: admitted, or `run_id` waits in line. No
     /// other run is admitted to the weight given back before this run's ask is ranked, so the
-    /// line's order decides who gets it (#1003).
-    fn try_acquire(&self, run_id: &str, release: u32, node: &str, weight: u32) -> bool;
+    /// line's order decides who gets it (#1003). A refusal says when to ask again besides a
+    /// change ([`Admit::Refused`]).
+    fn try_acquire(&self, run_id: &str, release: u32, node: &str, weight: u32) -> Admit;
     /// `run_id`'s head step no longer waits for the shared capacity.
     fn withdraw(&self, run_id: &str);
     /// Give back `weight` of what `run_id` holds.
@@ -109,8 +130,8 @@ impl RunHost for LocalHost {
     fn capacity_in_use(&self) -> u32 {
         0
     }
-    fn try_acquire(&self, _run_id: &str, _release: u32, _node: &str, _weight: u32) -> bool {
-        true
+    fn try_acquire(&self, _run_id: &str, _release: u32, _node: &str, _weight: u32) -> Admit {
+        Admit::Admitted
     }
     fn withdraw(&self, _run_id: &str) {}
     fn release_capacity(&self, _run_id: &str, _weight: u32) {}
