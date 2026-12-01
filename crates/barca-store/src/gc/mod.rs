@@ -1468,6 +1468,19 @@ fn manual_nodes(project: &Project, rows: &[plan::Row]) -> Option<HashSet<String>
     Some(out)
 }
 
+/// The paused nodes of every environment. Nothing recomputes a paused node, and a run reads
+/// its last result as it is (a keyed step reads it as its partition source), so that result
+/// is kept like a `Manual` node's. `None` when a database could not be read: then no node is
+/// known not to be paused.
+async fn paused_nodes(envs: &[EnvDb]) -> Option<HashSet<String>> {
+    let mut out = HashSet::new();
+    for env in envs {
+        let pauses = barca_db::db::get_asset_pauses(&env.db_path).await.ok()?;
+        out.extend(pauses.into_iter().map(|p| p.id));
+    }
+    Some(out)
+}
+
 /// Runs in progress on this `.barca/` in other processes (any environment).
 async fn live_elsewhere(envs: &[EnvDb], ours: &HashSet<String>) -> Vec<String> {
     let mut out = Vec::new();
@@ -1518,6 +1531,7 @@ async fn protections(
         None
     };
     let manual = manual_nodes(project, rows);
+    let paused = paused_nodes(envs).await;
     let recorded: HashSet<String> = own.recorded.iter().cloned().chain(pending).collect();
     // The same, as files: a file this command read may be one no row of this machine names (a
     // server ledger hit fetched from the store).
@@ -1549,10 +1563,11 @@ async fn protections(
             .cloned()
             .collect(),
         nodes: pinned.nodes.iter().chain(&own.nodes).cloned().collect(),
-        manual_known: manual.is_some(),
+        manual_known: manual.is_some() && paused.is_some(),
         manual: manual
             .unwrap_or_default()
             .into_iter()
+            .chain(paused.unwrap_or_default())
             .chain(own.manual.iter().cloned())
             .collect(),
         max_tier: match (&restricted, pending_failed) {
