@@ -512,7 +512,7 @@ async fn a_paused_node_keeps_its_current_result_until_it_is_resumed() {
         .await;
     let plain = f.result("p.py:a", "ha", 100, "2026-10-01 00:00:00").await;
     let src = vec!["p.py:src".to_string()];
-    barca_db::db::pause_assets(&f.db, &src, "p.py:src", 1)
+    barca_db::db::pause_assets(&f.db, &src, &src, "p.py:src", 1)
         .await
         .unwrap();
     let result = f.gc(MaxSize::Bytes(1), false).await;
