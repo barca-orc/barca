@@ -135,6 +135,7 @@ impl WorkerPool {
                 return Err("no workers available and work remains".to_string());
             }
 
+            let share_due = share_due(&self.share);
             let event = tokio::select! {
                 _ = cancel.cancelled() => {
                     // Cooperative cancellation: the caller's shutdown()
@@ -150,6 +151,12 @@ impl WorkerPool {
                 // The capacity the server's runs share moved: the step this run waits with may
                 // be admitted now.
                 _ = share_changed(&mut self.share), if waiting_for_share => {
+                    self.assign_ready(coord, cost, cancel).await;
+                    continue;
+                }
+                // The order of that line changed with nothing happening (a scheduled step
+                // reached its limit, #1152): no run is told, so this one asks at that moment.
+                _ = share_due, if waiting_for_share => {
                     self.assign_ready(coord, cost, cancel).await;
                     continue;
                 }

@@ -54,7 +54,7 @@ mod shared;
 use crate::step_json::build_step_json;
 use lifecycle::*;
 use parallel::*;
-use shared::{Share, Steps, share_changed};
+use shared::{Share, Steps, share_changed, share_due};
 
 // ─── Configuration ───────────────────────────────────────────────────────────
 
