@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.47.1 (2026-12-01)
+
 ### Bug Fixes
 
 - `barca gc` and the size checks of `barca serve` now keep the current result of a paused node until it is resumed. Before, a cache over its limit evicted it, and a keyed step that reads the node as its partition source failed with `PartitionSourceError`.
