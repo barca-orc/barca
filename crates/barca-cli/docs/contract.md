@@ -1854,7 +1854,9 @@ fetched) is still exit 3.
 ### get and run: where the time went
 
 A real `get` or `run` (not `--dry-run`) reports `timings` (experimental, new in 0.48.0, #1160):
-six spans that follow one another and add up to about `elapsed_seconds`, in seconds.
+six spans that follow one another and add up to about `elapsed_seconds`, in seconds. They
+measure the run that executed: a server that answers a `get` from its cached results starts no
+run, and its answer has no `timings`.
 
 | Key | What it covers |
 |---|---|

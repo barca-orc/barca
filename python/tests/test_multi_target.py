@@ -78,6 +78,8 @@ SINGLE_KEYS = {
     "final_output",
     "warnings",
     "steps",
+    # Where the run's time went (#1160, experimental).
+    "timings",
 }
 
 

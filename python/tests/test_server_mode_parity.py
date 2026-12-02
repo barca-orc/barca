@@ -20,7 +20,9 @@ Normalized, because they differ by design (the declared differences, listed in
   server's stderr: they are dropped from both sides.
 - Run ids, timestamps and durations differ between any two runs; they read `<run_id>`, `<t>`
   and `<n>s`. A step's `import_seconds` is reported only when its import took over a second,
-  so whether the key is there at all depends on load: it is dropped from both sides.
+  so whether the key is there at all depends on load: it is dropped from both sides. A run's
+  `timings` (#1160) measure the run that executed: a server that answers a `get` from its
+  cached results starts no run and reports none, so the key is dropped from both sides too.
 - The hint of `barca history RUN_ID` names the server it read (`--server <url>`): dropped.
 - The commands of a rollup root's action (`roots[].action.command` and `run_once`) end in
   `--server` when a server answered, so the run joins that server's queue: the suffix is dropped.
@@ -229,7 +231,9 @@ def _value(v, roots: list[str], key: str = ""):
     if isinstance(v, dict) and v.get("partitioned") is True:
         v = {**v, "last_materialization": "<key>", "shape": "<key>"}
     if isinstance(v, dict):
-        return {k: _value(x, roots, k) for k, x in v.items() if k != "import_seconds"}
+        return {
+            k: _value(x, roots, k) for k, x in v.items() if k not in ("import_seconds", "timings")
+        }
     if isinstance(v, list):
         if key == "steps" and all(isinstance(x, dict) and "id" in x for x in v):
             v = sorted(v, key=lambda x: x["id"])
