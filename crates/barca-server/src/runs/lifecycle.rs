@@ -232,6 +232,13 @@ async fn execute(
                     )),
                     batch: barca_service::batch::BatchOverride::parse(&spec.batch)
                         .unwrap_or_default(),
+                    // A run someone asked for reads the sensors as the scheduler last
+                    // polled them; a tick polls.
+                    polling: (state.scheduler_enabled() && !crate::queue::is_scheduled(&spec))
+                        .then(|| barca_service::schedule::Polling {
+                            zone: crate::config::zone_of(&state.config),
+                            now: chrono::Utc::now(),
+                        }),
                 },
                 partition: spec.partition.clone(),
                 rules: spec.rules.clone(),

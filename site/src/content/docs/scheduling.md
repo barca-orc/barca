@@ -98,7 +98,7 @@ node follows the schedules above it.
 |---|---|
 | `Schedule("<cron>")` | Fires on a cron schedule while `barca serve` is running. |
 | `Always` | Brought up to date at each tick of a scheduled node above it, and at each tick that polls an unscheduled sensor above it, in that tick's run. |
-| `Manual` | Refreshed by hand only: never by a tick, and never by a request for something below it, which reads its current result. A sensor is the exception: every run that needs its value polls it, whatever its freshness. |
+| `Manual` | Refreshed by hand only: never by a tick, and never by a request for something below it, which reads its current result. A sensor is the exception: a run that needs its value polls it, whatever its freshness; on a server with the scheduler running, a request reads what the scheduler polled since its last tick was due. |
 
 ```python
 # pipeline.py
@@ -152,7 +152,12 @@ is stale). A `Manual` task named as the target of `barca run` runs. The next tic
 - A `Manual` node that has never been computed cannot be read. `barca get report` is then a
   usage error (exit 2) whose remediation is that command. Under a tick, the nodes that read it
   are reported as `skipped` steps with reason `blocked`, and the tick is not an error.
-- Sensors are polled whenever a run needs them, whatever their freshness.
+- Sensors are polled whenever a run needs them, whatever their freshness, with one exception:
+  under `barca serve` with the scheduler running, a run someone asked for (`POST /runs`, the
+  web UI, `--server`, a command beside the server) reads the last observation of a sensor that
+  some schedule's ticks poll, when it was recorded since one of those ticks was last due. The
+  step is `cached` and the request sees the data as of the last tick. A tick that is late,
+  skipped or failed, `--refresh`, `--no-schedule`, `--local` and a partitioned sensor all poll.
 - A partitioned `Manual` node is not pinned yet: it is computed like an `Always` node.
 - `POST /get/{node}`, `POST /run/{task}` and `POST /run` compute `Manual` upstreams as before.
 

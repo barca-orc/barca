@@ -89,7 +89,7 @@ impl ItemSpec {
             dag_inputs: HashMap::new(),
             timeout_seconds: step.timeout_seconds,
             retries: step.retries,
-            weight: step.weight,
+            weight: uncounted_sensor(step).map_or(step.weight, |()| 0),
             retry_backoff_seconds: step.retry_backoff_seconds,
             serializer: step.serializer.as_ref().map(|s| s.to_string()),
             sinks: step.sinks.clone(),
@@ -108,10 +108,21 @@ impl ItemSpec {
 
 // ─── Capacity ─────────────────────────────────────────────────────────────────
 
+/// A sensor that declares no `weight=` above 1 is a poll, not a load: it does not count against
+/// the capacity, so `capacity = 1` does not make a run poll its sensors one at a time (#1160).
+/// Its item weighs 0. A sensor with `weight=2` or more counts as any step does.
+fn uncounted_sensor(step: &barca_compile::planner::StreamStep) -> Option<()> {
+    (step.kind == barca_model::NodeKind::Sensor && step.weight <= 1).then_some(())
+}
+
 /// The weight an item counts for under `capacity`: its `weight=`, at least 1, and at most the
 /// capacity. A step heavier than the capacity counts as the whole of it, so it starts only when
-/// nothing else is running and then runs alone, rather than never (#436).
+/// nothing else is running and then runs alone, rather than never (#436). 0 for a sensor that
+/// is not counted ([`uncounted_sensor`]).
 pub(crate) fn effective_weight(weight: u32, capacity: u32) -> u32 {
+    if weight == 0 {
+        return 0;
+    }
     weight.clamp(1, capacity.max(1))
 }
 

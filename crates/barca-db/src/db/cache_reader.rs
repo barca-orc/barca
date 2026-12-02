@@ -513,6 +513,29 @@ impl CacheReader {
     }
 }
 
+impl CacheReader {
+    /// When a sensor's latest observation was recorded (`YYYY-MM-DD HH:MM:SS`, UTC, with a
+    /// fraction on newer rows), for a server that reads it instead of polling again (#1160). Only a step that ran is recorded, so a run
+    /// that read the observation does not move it.
+    pub async fn last_observed_at(&self, node_id: &str) -> Result<Option<String>, BarcaError> {
+        let fail = |e| BarcaError::Db(format!("failed to read sensor observation: {e}"));
+        let mut rows = self
+            .conn()
+            .query(
+                "SELECT created_at FROM materializations INDEXED BY idx_mat_node_latest \
+                 WHERE node_id = ?1 AND status = 'success' AND artifact_path IS NOT NULL \
+                 ORDER BY id DESC LIMIT 1",
+                [node_id.to_owned()],
+            )
+            .await
+            .map_err(fail)?;
+        let Some(row) = rows.next().await.map_err(fail)? else {
+            return Ok(None);
+        };
+        Ok(row.get::<String>(0).ok())
+    }
+}
+
 #[cfg(test)]
 mod observation_tests {
     #[tokio::test]

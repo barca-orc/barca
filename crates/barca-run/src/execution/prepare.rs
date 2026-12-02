@@ -12,6 +12,7 @@ pub(super) struct Prepared {
     pub(super) keep_going: bool,
     pub(super) target_label: Option<String>,
     pub(super) pool_size: usize,
+    pub(super) sensor_pool: usize,
     /// The capacity the run's steps share (#436).
     pub(super) capacity: usize,
     pub(super) exec_plan: ExecutionPlan,
@@ -205,6 +206,7 @@ pub(super) async fn prepare_run(
         keep_going,
         target_label,
         pool_size,
+        sensor_pool: sizing.sensor_pool,
         capacity,
         exec_plan,
         plan_warnings,

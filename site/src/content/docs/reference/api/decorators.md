@@ -317,7 +317,11 @@ def embed_c() -> dict:
   unless `[execution] capacity` in `barca.toml` or `BARCA_CAPACITY` sets it (the environment
   variable wins). With a capacity of 4 the three assets above run two at a time.
 - The pool size is `BARCA_POOL_SIZE`, else `[execution] pool_size`, else the available cores, or
-  the capacity when it is smaller: with `capacity = 1` a run starts one worker.
+  the capacity when it is smaller: with `capacity = 1` a run starts one worker for its assets
+  and tasks.
+- A sensor without a `weight` above 1 is not counted: it takes nothing of the capacity, so
+  `capacity = 1` still polls the sensors together (on up to the cores, or the pool size when
+  it is set by hand). `@sensor(weight=2)` or more counts as any step does.
 - `weight` is a whole number of at least 1 (default 1); anything else is a parse error. It is
   accepted on `@asset`, `@task` and `@sensor`, and it is not part of the run hash: outputs and
   cache decisions are the same at any weight or capacity.

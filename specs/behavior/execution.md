@@ -45,7 +45,9 @@ count these steps/keys, not nodes. Cached decisions advance live progress under 
 [cache recording rules](cache-decisions.md#live-cached-progress).
 
 A scheduled downstream task can be up to date under tick rules; this is different from an
-explicit task invocation. A sensor is polled as required, not served as a cached action.
+explicit task invocation. A sensor is polled as required, not served as a cached action,
+except by a requested run of a server that reads what its scheduler polled
+([freshness](freshness.md), the Sensor rule).
 Ordering inputs receive `None`; data dependencies receive results. Ordering-only failure
 behavior follows the coordinator dependency rules, not ordinary data-failure propagation.
 

@@ -130,7 +130,7 @@ pub fn jobs_from_dag(dag: &barca_model::dag::Dag) -> Vec<ScheduledJob> {
 }
 
 /// Resolved timezone that cron expressions are evaluated in.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Zone {
     Local,
     Utc,
@@ -185,6 +185,53 @@ impl Zone {
         };
         dt.unwrap_or_else(|| self.now())
     }
+}
+
+/// A scheduler that is running, for a run it did not start: the run reads a sensor as the
+/// scheduler last polled it instead of polling it again ([`last_due`], #1160).
+#[derive(Debug, Clone)]
+pub struct Polling {
+    /// The zone the schedules are evaluated in.
+    pub zone: Zone,
+    /// When the run was started.
+    pub now: DateTime<Utc>,
+}
+
+/// For each unpartitioned sensor that some schedule's ticks poll (the scheduled node itself,
+/// or a sensor a tick's targets read: [`crate::freshness::tick_reach`]), the latest instant
+/// one of those ticks was due at or before `polling.now`. An observation recorded at or after
+/// it is the one every due tick would have made; an older one means a tick is late, was
+/// skipped or failed, and the sensor is polled.
+pub fn last_due(
+    dag: &barca_model::dag::Dag,
+    polling: &Polling,
+) -> std::collections::HashMap<String, DateTime<Utc>> {
+    let jobs = jobs_from_summaries(barca_store::results::list_assets_from_dag(dag));
+    let due: std::collections::HashMap<&str, DateTime<Utc>> = jobs
+        .iter()
+        .filter_map(|job| {
+            let at = prev_fire(&job.cron, &polling.zone, polling.now)?;
+            Some((job.id.as_str(), at.with_timezone(&Utc)))
+        })
+        .collect();
+    let reach = crate::freshness::tick_reach(dag, jobs.iter().map(|j| j.id.as_str()));
+    let mut out = std::collections::HashMap::new();
+    for (node, schedules) in reach {
+        let polled = dag
+            .get_node(&node)
+            .is_some_and(|n| n.kind() == NodeKind::Sensor && n.decl.partitions.is_empty());
+        if !polled {
+            continue;
+        }
+        if let Some(latest) = schedules
+            .iter()
+            .filter_map(|(schedule, _)| due.get(schedule.as_str()))
+            .max()
+        {
+            out.insert(node, *latest);
+        }
+    }
+    out
 }
 
 /// Find the next occurrence without freezing the timezone's daylight-saving offset.

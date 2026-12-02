@@ -275,6 +275,10 @@ impl SharedCapacity {
 
     /// What a step of `weight` counts for: at least 1, at most the whole capacity.
     pub(crate) fn weight_of(&self, weight: u32) -> u32 {
+        // A sensor that is not counted (#1160) takes nothing.
+        if weight == 0 {
+            return 0;
+        }
         weight.clamp(1, self.total)
     }
 
@@ -333,6 +337,21 @@ impl SharedCapacity {
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
         let released = Self::give_back(inner, run_id, release);
+        // A step that takes nothing does not wait in the line: it is admitted at once, and
+        // the run's place is not held by it.
+        if weight == 0 {
+            let was_in_line = match inner.line.iter().position(|t| t.run_id == run_id) {
+                Some(at) => {
+                    inner.line.remove(at);
+                    true
+                }
+                None => false,
+            };
+            if released || was_in_line {
+                self.notify();
+            }
+            return Admit::Admitted;
+        }
         if !inner.order.contains_key(run_id) {
             inner.order.insert(run_id.to_string(), inner.next_order);
             inner.next_order += 1;

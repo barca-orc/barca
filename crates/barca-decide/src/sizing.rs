@@ -17,6 +17,10 @@ pub(crate) fn cores() -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sizing {
     pub pool_size: usize,
+    /// How many workers a run may have while it polls sensors that are not counted against
+    /// the capacity (#1160): the cores, or the pool size when it was set by hand
+    /// (`BARCA_POOL_SIZE`, `[execution] pool_size`). Never below the pool size.
+    pub sensor_pool: usize,
     /// `BARCA_POOL_SIZE`, `[execution] pool_size`, `cores`, or the capacity that bounded the
     /// cores (`[execution] capacity`, `BARCA_CAPACITY`, `[server] capacity`, `--capacity`).
     pub pool_source: &'static str,
@@ -63,8 +67,13 @@ fn sizing_with(
         }
     };
     let (capacity, capacity_source) = capacity.unwrap_or((pool_size, "pool size"));
+    let sensor_pool = match pool {
+        Some(_) => pool_size,
+        None => cores.max(pool_size),
+    };
     Sizing {
         pool_size,
+        sensor_pool,
         pool_source,
         capacity: capacity.max(1),
         capacity_source,

@@ -68,6 +68,10 @@ pub struct IoConfig {
     pub sink_staging_budget: Option<u64>,
     pub python: PathBuf,
     pub pool_size: usize,
+    /// How many workers the run may have while sensors that are not counted against the
+    /// capacity are next in line or running (#1160): the cores, or `pool_size` when the pool
+    /// was set by hand. Never below `pool_size`.
+    pub sensor_pool: usize,
     /// The most the weights of the steps running at once may add up to (#436): the pool size
     /// unless `[execution] capacity` or `BARCA_CAPACITY` sets it.
     pub capacity: usize,

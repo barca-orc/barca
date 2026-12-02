@@ -44,7 +44,7 @@ impl WorkerPool {
         cost: &CostModel,
         cancel: &CancellationToken,
     ) {
-        self.retire_surplus();
+        self.retire_surplus(coord);
         // What ended goes back with the next ask (`admit_head`), or as the run leaves the line.
         self.sync_share_keeping(coord);
         loop {
@@ -157,6 +157,26 @@ impl WorkerPool {
     }
 
     /// The capacity as a weight, at least 1.
+    /// How many workers the pool may have now: `pool_size`, or `sensor_pool` while the step
+    /// next in line, or one that is running, is a sensor that is not counted against the
+    /// capacity. Sensors run in the first phases, so the pool is back at `pool_size` (and
+    /// the workers over it are retired) once they are done.
+    pub(super) fn strength(&self, coord: &Coordinator) -> usize {
+        let pool = self.config.pool_size.max(1);
+        let uncounted = |id: ItemId| coord.item(id).spec.weight == 0;
+        if self.config.sensor_pool > pool
+            && (coord.ready_items().next().is_some_and(uncounted)
+                || self
+                    .workers
+                    .values()
+                    .any(|w| w.leases.iter().any(|&id| uncounted(id))))
+        {
+            self.config.sensor_pool
+        } else {
+            pool
+        }
+    }
+
     pub(super) fn capacity(&self) -> u32 {
         u32::try_from(self.config.capacity.max(1)).unwrap_or(u32::MAX)
     }
@@ -243,6 +263,11 @@ impl WorkerPool {
             // of keys): never in a lease of other steps, which is sent without one, so its
             // function would get a single key.
             if coord.item(id).spec.weight > 1 || coord.call_id(id).is_some() {
+                break;
+            }
+            // A sensor that is not counted is never leased with a step that is: the lease
+            // would run a counted step the capacity did not admit.
+            if coord.item(id).spec.weight != coord.item(first).spec.weight {
                 break;
             }
             let est = cost.estimate(&coord.item(id).step_id.display());
