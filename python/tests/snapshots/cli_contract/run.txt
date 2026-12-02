@@ -20,6 +20,15 @@ steps[].status : string
 steps[].undeclared_env : array  (optional)
 steps[].undeclared_env[] : string
 steps_executed : integer
+timings : object
+timings.backup_seconds : number
+timings.plan_seconds : number
+timings.publish_seconds : number
+timings.record_seconds : number
+timings.sensor_seconds : number
+timings.sensors : integer
+timings.start_seconds : number
+timings.steps_seconds : number
 warnings : array
 warnings[] : object
 warnings[].kind : string

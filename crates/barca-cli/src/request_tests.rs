@@ -32,6 +32,17 @@ fn files_are_checked_for_the_side_they_go_to() {
             assert!(bad.contains("'notes.txt' is not a .py file"), "{bad}");
         }
     }
+    // A second target separated by a space is taken for a file: the error says how to pass it.
+    for command in ["get", "run"] {
+        let two = usage(&format!("barca {command} total extra p.py"), Side::Here);
+        assert!(two.contains("'extra' is not a .py file"), "{two}");
+        assert!(
+            two.contains(&format!(
+                "join the targets with commas: barca {command} <target>,extra <files>"
+            )),
+            "{two}"
+        );
+    }
     let none = usage("barca get", Side::Here);
     assert!(none.contains("error: no files provided"), "{none}");
     let none = usage("barca run deploy", Side::Here);

@@ -3,6 +3,7 @@ import type { CacheReport } from "./CacheReport";
 import type { OutputRef } from "./OutputRef";
 import type { PartitionSelectionReport } from "./PartitionSelectionReport";
 import type { PlanWarning } from "./PlanWarning";
+import type { RunTimings } from "./RunTimings";
 import type { SinksReport } from "./SinksReport";
 import type { StepReport } from "./StepReport";
 import type { UploadsReport } from "./UploadsReport";
@@ -30,6 +31,10 @@ uploads?: UploadsReport,
  * Sinks of this run's steps that were not published (#1006). Absent when none is owed.
  */
 sinks?: SinksReport,
+/**
+ * Where the run's wall time went (#1160). Absent for a dry run. Experimental.
+ */
+timings?: RunTimings,
 /**
  * Coordinator seconds spent recording results (handling each finished step and writing
  * the metadata DB), when the run made a batched call. Absent otherwise. Experimental.

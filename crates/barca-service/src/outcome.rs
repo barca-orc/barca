@@ -790,6 +790,7 @@ mod tests {
             cache: None,
             uploads: None,
             sinks: None,
+            timings: None,
             metadata_seconds: None,
             partition_selection: None,
         }
@@ -842,6 +843,7 @@ mod tests {
             cache: None,
             uploads: None,
             sinks: None,
+            timings: None,
             metadata_seconds: None,
             targets: vec![
                 (

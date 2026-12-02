@@ -129,6 +129,7 @@ impl Executed {
             cache: r.cache,
             uploads: r.uploads,
             sinks: r.sinks,
+            timings: r.timings,
             metadata_seconds: r.metadata_seconds,
             partition_selection: r.partition_selection,
         }
@@ -327,6 +328,10 @@ struct RunState {
     uploads: Option<barca_store::results::UploadsReport>,
     /// The sinks this run left unpublished (#1006), for the run JSON.
     sinks: Option<barca_store::results::SinksReport>,
+    /// Where the run's wall time went (#1160), for the run JSON: filled as the run goes.
+    timings: barca_store::results::RunTimings,
+    /// When the last span of `timings` ended, in seconds since the run began.
+    timed_to: f64,
     /// Coordinator time recording results, when the run made a batched call, for the run JSON.
     metadata_seconds: Option<f64>,
     /// Targets whose copy here and copy in the store differed, re-uploaded from here without
@@ -404,6 +409,7 @@ async fn execute_started(
                 cache: None,
                 uploads: None,
                 sinks: None,
+                timings: None,
                 metadata_seconds: None,
                 partition_selection: None,
             },
@@ -439,9 +445,15 @@ async fn execute_started(
         .batch
         .check(&prepared.dag)
         .map_err(BarcaError::Usage)?;
+    let planned = started.trace.start.elapsed().as_secs_f64();
     let mut session = open_run(&request, &prepared, started).await?;
     session.state.pin = Some(pin);
+    let opened = session.started.trace.start.elapsed().as_secs_f64();
+    session.state.timings.plan_seconds = planned;
+    session.state.timings.start_seconds = opened - planned;
     drive_phases(&mut session).await?;
+    session.state.timed_to = session.started.trace.start.elapsed().as_secs_f64();
+    session.state.timings.steps_seconds = session.state.timed_to - opened;
     trace_point!(
         session.started.trace,
         "incremental identities {}",
@@ -1676,6 +1688,8 @@ async fn record_and_publish(
             transfer_error: &mut session.state.transfer_error,
             uploads: &mut session.state.uploads,
             metadata_seconds: &mut session.state.metadata_seconds,
+            timings: &mut session.state.timings,
+            timed_to: session.state.timed_to,
             cached_node_ids: &session.state.cached_node_ids,
             t0: session.started.trace.start,
             cost_model: &session.cost_model,
@@ -1859,6 +1873,13 @@ async fn return_outputs(
     if let Some(n) = &session.state.narrowing {
         step_reports.extend(n.skipped_reports(&session.prepared.dag, false));
     }
+    let mut timings = std::mem::take(&mut session.state.timings);
+    for step in step_reports.iter().filter(|s| s.kind == "sensor") {
+        if let Some(seconds) = step.elapsed_seconds {
+            timings.sensor_seconds += seconds;
+            timings.sensors += 1;
+        }
+    }
     Ok(Executed {
         result: GetResult {
             run_id: std::mem::take(&mut session.started.run_id),
@@ -1873,6 +1894,7 @@ async fn return_outputs(
             cache: None,
             uploads: session.state.uploads.take(),
             sinks: session.state.sinks.take(),
+            timings: Some(timings),
             metadata_seconds: session.state.metadata_seconds,
             partition_selection: session.state.narrowing.as_ref().map(|n| n.report()),
         },

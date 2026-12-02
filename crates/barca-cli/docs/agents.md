@@ -158,7 +158,11 @@ barca get pipeline.py --partition region=emea --dry-run --json   # what runs for
 
 `barca run a,b pipeline.py` (or `barca get a,b ...`) runs every named target in one invocation:
 one plan over the union of their cones, so shared upstream steps run once. Use it instead of N
-calls. The output has the same run fields (`status` is `failed` when any target failed), but
+calls: the fixed cost of a command (planning, polling the sensors, the metadata backup after a
+run that recorded something) is paid once, not once per target. The targets are one
+comma-separated argument; a second target after a space is taken for a file, and the error
+says so. The run's `timings` say where its time went (`barca docs contract`, "get and run:
+where the time went"). The output has the same run fields (`status` is `failed` when any target failed), but
 `final_output` is replaced by `targets`, keyed by target name in the order given:
 
 ```json

@@ -171,6 +171,8 @@ stability; the row adds the keys and routes that go with it.
 | `@asset(deterministic=False)` | new in 0.31 (#627): may be extended to other decorators |
 | `max_rss_bytes` and `median_max_rss_bytes` in `barca stats`, `steps[].max_rss_bytes` and `steps[].output_tail` in `barca history RUN_ID` | new in 0.31 (#627): what the peak covers (the worker's baseline is included) and how many lines the tail keeps may change |
 | `partitions.failed` and `partitions.failed_keys` in `status --json`, `steps_page.nodes` in `history RUN_ID --json`, `recent_runs[].keys` and `recent_runs[].failed_keys` in `stats --json` | new in 0.38.0: what counts as a failed key (its latest attempt failed, with no later success) may change after field use |
+| `timings` in `get`/`run` JSON | new in 0.48.0 (#1160): which spans are reported and what each one covers may change after field use |
+| `sinks` in `get`/`run` JSON and the `sink_owed` reason in `status --json` | new in 0.48.0 (#1006): the keys may change after field use |
 | `steps[].batch_execution` and `metadata_seconds` in `get`/`run` JSON, the `[barca] batch:<node> ...` and `[barca] metadata ...` lines | new in 0.38.0 (RFC-0013): which phases are reported and what each one covers may change after field use |
 | `steps_page.nodes[].status` (`ran`, `cached`, `skipped`) and `steps_page.nodes[].blocked_by` in `history RUN_ID --json` with a server | the server lists every planned node of a finished run whose plan it can rebuild; the local `history RUN_ID` lists only nodes with recorded steps and never has these keys ([Server Mode: a Shared Ledger and --server](/reference/server-mode/)) |
 | `barca pin`, `barca unpin`, their JSON, the step reason `pinned`, `GET /pins`, `GET /assets/{name}/versions`, `POST` and `DELETE /assets/{name}/pin`, `barca pin --from-file` and `POST /assets/{name}/pin/upload` (a version's `upload`) | new in 0.41 ([barca pin and unpin](/reference/cli/pin/)): the version list, the JSON shapes and what a pin covers (only unpartitioned assets) may change after field use |
@@ -1054,6 +1056,15 @@ may grow.
 | `steps[].run_hash` | string | always |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get -->
 
@@ -1126,6 +1137,15 @@ avoid depending on CI machine speed. [barca status](/reference/cli/status/) expl
 | `steps[].run_hash` | string | always |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_timing_retry -->
 
@@ -1161,6 +1181,15 @@ says what a sink writes.
 | `steps[].sink_seconds` | number | always |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_sink -->
 
@@ -1319,6 +1348,15 @@ objects):
 | `steps[].run_hash` | string | always |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_value -->
 
@@ -1348,6 +1386,15 @@ A parquet or pickle artifact has the same pointer as a json one:
 | `steps[].run_hash` | string | always |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_artifact_pointer -->
 
@@ -1382,6 +1429,15 @@ A partitioned step carries `partitions` (counted in keys; `will_run_keys` lists 
 | `steps[].run_hash` | string | sometimes |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_partitioned -->
 
@@ -1412,6 +1468,15 @@ partition key, each a pointer (past 1000 keys, the `_barca_partitions` summary a
 | `steps[].partitions.will_run_keys` | array | always |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_partition_keys -->
 
@@ -1447,6 +1512,15 @@ With `--partition k=a -o value --json`, only the selected keys, each its value:
 | `steps[].partitions.will_run_keys` | array | always |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_partition_values -->
 
@@ -1494,6 +1568,15 @@ and the skipped fan-in in `steps` and `skipped_nodes` (the dry run has the same 
 | `steps[].run_hash` | string | sometimes |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_partition_selection -->
 
@@ -1564,6 +1647,15 @@ and the skipped fan-in in `steps` and `skipped_nodes` (the dry run has the same 
 | `steps[].undeclared_env` | array | sometimes |
 | `steps[].undeclared_env[]` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 | `warnings[]` | object | always |
 | `warnings[].kind` | string | always |
@@ -1599,6 +1691,15 @@ A partitioned task returns keyed values:
 | `steps[].reason` | string | always |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema run_partitioned -->
 
@@ -1707,6 +1808,15 @@ entries:
 | `steps[].status` | string | always |
 | `steps[].warning` | string | sometimes |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_artifact_mismatch -->
 
@@ -1745,6 +1855,26 @@ the next `get` or `run` that opens the store uploads them before its own work an
 stderr (`[barca] uploading <n> pending results ...`). There is no flag to give up on them.
 A store that fails before any step runs (the startup check, a cached artifact that cannot be
 fetched) is still exit 3.
+
+### get and run: where the time went
+
+A real `get` or `run` (not `--dry-run`) reports `timings` (experimental, new in 0.48.0, #1160):
+six spans that follow one another and add up to about `elapsed_seconds`, in seconds.
+
+| Key | What it covers |
+|---|---|
+| `plan_seconds` | reading the files, building the graph and the plan |
+| `start_seconds` | starting the run: its row, the artifact store's helper and its check, the worker pool |
+| `steps_seconds` | deciding what is cached and running the steps that are not, sensors included |
+| `publish_seconds` | after the last step: waiting for sinks to be published and artifacts to be uploaded |
+| `record_seconds` | recording the run in the metadata database, and exporting telemetry |
+| `backup_seconds` | the metadata backup to the artifact store; about 0 when none was taken |
+
+Beside them, `sensor_seconds` is the sensors' own time summed over the `sensors` that ran
+(inside `steps_seconds`; sensors that ran side by side overlap). A command that computes
+nothing and still takes seconds is one of these: `steps_seconds` near `sensor_seconds` is the
+sensors' own work, a large `backup_seconds` is the whole metadata database being uploaded
+because the run recorded something new ([Metadata Backups](/reference/backup/)).
 
 ### get and run: sinks that were not published
 
@@ -1787,6 +1917,15 @@ be prepared still does ([Sinks](/reference/sinks/)).
 | `steps[].sink_seconds` | number | always |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_sinks_owed -->
 
@@ -1813,6 +1952,15 @@ be prepared still does ([Sinks](/reference/sinks/)).
 | `steps[].run_hash` | string | always |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `uploads` | object | always |
 | `uploads.error` | string | always |
 | `uploads.nodes` | array | always |
@@ -2067,6 +2215,15 @@ failed, and the exit code is then 1. Steps skipped because an upstream failed ha
 | `targets.<name>.final_output._barca_artifact.path` | string | always |
 | `targets.<name>.final_output._barca_artifact.size_bytes` | integer | always |
 | `targets.<name>.status` | string | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_multi_target -->
 
@@ -2099,6 +2256,15 @@ failed, and the exit code is then 1. Steps skipped because an upstream failed ha
 | `targets.<name>.failed_node` | string | sometimes |
 | `targets.<name>.final_output` | `<user value>` | sometimes |
 | `targets.<name>.status` | string | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 | `warnings[]` | object | always |
 | `warnings[].kind` | string | always |
@@ -4181,6 +4347,15 @@ rows (`null` unless every one was counted) and adds `empty_keys`.
 | `steps[].run_hash` | string | always |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_cache_evicted -->
 
@@ -4518,6 +4693,15 @@ runs) prints the same warning and sets the same flag. Server-post semantics rema
 | `steps[].run_hash` | string | always |
 | `steps[].status` | string | always |
 | `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_bytes_changed -->
 

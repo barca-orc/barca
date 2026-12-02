@@ -60,6 +60,15 @@ fn sinks_field(out: &mut Value, sinks: Option<&crate::results::SinksReport>) {
         );
     }
 }
+/// `timings` on a run's JSON: where its wall time went (#1160).
+fn timings_field(out: &mut Value, timings: Option<&crate::results::RunTimings>) {
+    if let (Value::Object(obj), Some(timings)) = (out, timings) {
+        obj.insert(
+            "timings".into(),
+            serde_json::to_value(timings).unwrap_or(Value::Null),
+        );
+    }
+}
 /// `metadata_seconds` on a run's JSON, when the run made a batched call.
 fn metadata_field(out: &mut Value, seconds: Option<f64>) {
     if let (Value::Object(obj), Some(seconds)) = (out, seconds) {
@@ -94,6 +103,7 @@ pub(crate) fn run_body(result: &GetResult, final_output: Option<Value>) -> Value
     }
     uploads_field(&mut out, result.uploads.as_ref());
     sinks_field(&mut out, result.sinks.as_ref());
+    timings_field(&mut out, result.timings.as_ref());
     metadata_field(&mut out, result.metadata_seconds);
     selection_field(&mut out, result.partition_selection.as_ref());
     out
@@ -1968,6 +1978,7 @@ fn multi_run(result: &MultiResult) -> Value {
     }
     uploads_field(&mut run, result.uploads.as_ref());
     sinks_field(&mut run, result.sinks.as_ref());
+    timings_field(&mut run, result.timings.as_ref());
     metadata_field(&mut run, result.metadata_seconds);
     selection_field(&mut run, result.partition_selection.as_ref());
     run
