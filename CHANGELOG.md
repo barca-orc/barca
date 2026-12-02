@@ -19,6 +19,11 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   server reported `draining` in `GET /health` before it had recorded the runs in flight as
   draining, so a kill in between left them to be recorded `interrupted` by the next server
   instead of started again. The runs are now marked on disk first.
+- **A server's run no longer repeats a step another of its runs finished meanwhile (#654).** A
+  run that reaches a step after another run of the server computed it takes that result. The
+  server remembered only the last 4,096 finished steps for this, so a run that overlapped a
+  larger one executed some of them again; a finished step is now kept for as long as a run
+  that was going when it finished is still going (up to 262,144).
 
 ### Documentation
 
