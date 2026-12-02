@@ -8,6 +8,12 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Documentation
+
+- **RFC-0017, one artifact per batched call (#1104): a draft.** A design for a batched call
+  that writes one sorted parquet file with each key as a row range, and what it would change
+  for readers, hashes, eviction and the store. Not implemented and not committed to.
+
 ### Performance
 
 - **A batched call's keys with no rows are encoded once (#1104).** They hold the same empty
