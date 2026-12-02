@@ -5291,6 +5291,23 @@ components:
           - type: 'null'
           - type: integer
             minimum: 1
+        scheduled_share:
+          description: Under requested_first, the share of the capacity's time scheduled runs get
+            at least while requested and scheduled steps both wait ([server] scheduled_share);
+            null when they get none.
+          anyOf:
+          - type: 'null'
+          - type: number
+            minimum: 0
+            maximum: 1
+        scheduled_share_used:
+          description: The share scheduled runs have had since requested and scheduled work began
+            to compete; null while they do not.
+          anyOf:
+          - type: 'null'
+          - type: number
+            minimum: 0
+            maximum: 1
         in_use:
           type: integer
           minimum: 0

@@ -50,6 +50,8 @@ describe('shared capacity', () => {
     source: '--capacity',
     admission: 'requested_first',
     scheduled_max_wait_seconds: 120,
+    scheduled_share: 0.25,
+    scheduled_share_used: null,
     in_use: 3,
     runs: [{ run_id: 'r1', weight: 3 }],
     waiting: [

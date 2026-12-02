@@ -34,4 +34,15 @@ runs: Array<HeldWeight>,
 /**
  * The steps waiting for weight to come free, in the order they are admitted.
  */
-waiting: Array<WaitingStep>, };
+waiting: Array<WaitingStep>,
+/**
+ * Under `requested_first`, the share of the capacity's time scheduled runs get at least
+ * while requested and scheduled steps both wait (`[server] scheduled_share`); `null` when
+ * they get none.
+ */
+scheduled_share: number | null,
+/**
+ * The share scheduled runs have had since requested and scheduled work began to compete;
+ * `null` while they do not.
+ */
+scheduled_share_used: number | null, };

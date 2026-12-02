@@ -77,8 +77,19 @@ def tick_b() -> None:
 
 def write(project: Path, body: str, toml: str = "") -> Path:
     (project / "pipeline.py").write_text(HELPERS + textwrap.dedent(body))
-    (project / "barca.toml").write_text(textwrap.dedent(toml))
+    (project / "barca.toml").write_text(_without_share(toml))
     return project
+
+
+def _without_share(toml: str) -> str:
+    """These tests pin the order of the line as `requested_first` alone gives it: scheduled
+    runs get no share of the capacity's time (#1105) unless a test sets one."""
+    text = textwrap.dedent(toml)
+    if "scheduled_share" in text or "first_come" in text:
+        return text
+    if "[server]\n" in text:
+        return text.replace("[server]\n", "[server]\nscheduled_share = 0\n", 1)
+    return text + "\n[server]\nscheduled_share = 0\n"
 
 
 @pytest.fixture()
