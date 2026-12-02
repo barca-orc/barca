@@ -130,6 +130,20 @@ pub async fn live_runs(conn: &libsql::Connection, db_path: &str) -> Vec<String> 
         .collect()
 }
 
+/// Every run recorded as `running`, oldest first, whoever owns it: what `barca history
+/// --reconcile all` goes through (#1082). Best effort: empty when nothing can be read.
+pub async fn running_run_ids(db_path: &str) -> Vec<String> {
+    let _g = db_guard_for(db_path).await;
+    let Ok((_db, conn)) = open_conn(db_path).await else {
+        return Vec::new();
+    };
+    running_runs(&conn)
+        .await
+        .into_iter()
+        .map(|run| run.run_id)
+        .collect()
+}
+
 /// The `running` runs whose owner this process can see is alive: on this machine, a process
 /// that exists. A run whose owner cannot be judged from here (another machine, an older row
 /// from another host) is not listed: unlike [`live_runs`], which keeps those, this is for a

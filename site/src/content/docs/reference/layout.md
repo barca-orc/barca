@@ -167,7 +167,8 @@ Known limits:
   creating its marker and recording its run. Markers are empty files.
 
 After verifying that the process or container has stopped, explicitly reconcile an uncertain
-row with `barca history --reconcile RUN_ID --json`. This records only that row as
+row with `barca history --reconcile RUN_ID --json` (`--reconcile all` does it for every row
+still `running` whose owner is not seen alive, 0.50.0). This records only that row as
 `interrupted` and prints it in the normal history envelope (`runs`, `total: 1`,
 `truncated: false`); `--fields` and human output also work. It refuses a proven live owner,
 a terminal row, an unknown id, and combining `--reconcile` with `--limit` or `--all`.

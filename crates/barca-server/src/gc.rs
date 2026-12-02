@@ -63,6 +63,9 @@ pub async fn gc(
         max_size,
         dry_run: request.dry_run,
         env: request.env,
+        // The server's log says how far a long metadata pass is; the client waits for it.
+        progress: true,
+        stop: None,
     };
     let result = barca_service::gc::gc(cfg, &opts).await?;
     if !result.dry_run {

@@ -331,6 +331,7 @@ Examples:
   barca history -l 25          # last 25
   barca history --all          # every recorded run
   barca history --reconcile RUN_ID --json   # record a verified-stopped run as interrupted
+  barca history --reconcile all             # every running row whose owner is not seen alive
   barca history --json         # {runs: [...], total, truncated, hint?}, even in a terminal
   barca history --pretty       # the table, even when piped
   barca history --fields run_id,status,elapsed_seconds,attempts   # JSON with only these keys per run
@@ -899,8 +900,9 @@ pub(crate) enum Cli {
         /// how its worker ended
         #[arg(value_name = "RUN_ID", conflicts_with_all = ["reconcile", "fields", "status", "target", "triggered_by", "not_triggered_by", "since", "until", "search", "activity"])]
         run_id: Option<String>,
-        /// After verifying a run stopped, record it as interrupted; refuses a proven live owner
-        #[arg(long, value_name = "RUN_ID", conflicts_with_all = ["limit", "all", "status", "target", "triggered_by", "not_triggered_by", "since", "until", "search"])]
+        /// After verifying a run stopped, record it as interrupted; refuses a proven live owner.
+        /// `all`: every run still recorded as running whose owner is not seen alive
+        #[arg(long, value_name = "RUN_ID|all", conflicts_with_all = ["limit", "all", "status", "target", "triggered_by", "not_triggered_by", "since", "until", "search"])]
         reconcile: Option<String>,
         /// Only runs with one of these statuses (comma-separated): pending, running, success,
         /// skipped, failed, cancelled, interrupted; not_successful means failed, cancelled or interrupted

@@ -426,7 +426,7 @@ default, and any aliases.
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
 | `<RUN_ID>` | - | - | experimental: new in 0.29.3: the run detail's step keys and human layout may change after field use | One run in detail: its fields, the steps it recorded (the first 1000, failed steps always; --limit and --all change it), and each failed step's error, traceback and how its worker ended |
-| `--reconcile` | `RUN_ID` | - | experimental: explicit operator recovery for stopped runs whose owner cannot be verified | After verifying a run stopped, record it as interrupted; refuses a proven live owner |
+| `--reconcile` | `RUN_ID\|all` | - | experimental: explicit operator recovery for stopped runs whose owner cannot be verified | After verifying a run stopped, record it as interrupted; refuses a proven live owner. `all`: every run still recorded as running whose owner is not seen alive |
 | `--status` | `STATUS[,...]` | - | experimental: new in 0.29.3: the history filters' values and matching may change after field use | Only runs with one of these statuses (comma-separated): pending, running, success, skipped, failed, cancelled, interrupted; not_successful means failed, cancelled or interrupted |
 | `--target` | `NAME` | - | experimental: new in 0.29.3: the history filters' values and matching may change after field use | Only runs whose target or job is this node (a function name or node id); runs of every node (`all`) are left out |
 | `--triggered-by` | `TRIGGER[,...]` | - | experimental: new in 0.29.3: the history filters' values and matching may change after field use | Only runs started this way (comma-separated): manual, api, schedule, client |
@@ -4269,6 +4269,13 @@ rows (`null` unless every one was counted) and adds `empty_keys`.
 
 ### gc (experimental)
 
+`gc`'s experimental `pressure` object reports the planning observation after deletions:
+protected bytes by reason, eligible and pending bytes, and overshoot above `max_size` and the
+80% target. A dry run predicts these values. `GET /health` exposes the last completed pass as
+`cache.pressure`; its timestamp distinguishes that observation from live disk usage.
+`max_size` is an eviction target, not run admission control or a hard disk cap.
+See [Disk Use](/reference/disk/) for the reason codes, safety restrictions and sizing guidance.
+
 <!-- BEGIN GENERATED schema gc_dry_run -->
 | Key | Type | Present |
 |---|---|---|
@@ -4292,6 +4299,19 @@ rows (`null` unless every one was counted) and adds `empty_keys`.
 | `held[].evictable` | boolean | always |
 | `held[].what` | string | always |
 | `limit_bytes` | integer | always |
+| `pressure` | object | always |
+| `pressure.budget_bytes` | integer | always |
+| `pressure.evictable_bytes` | integer | always |
+| `pressure.evicted_bytes` | integer | always |
+| `pressure.evicted_files` | integer | always |
+| `pressure.measured_at` | integer | always |
+| `pressure.overshoot_bytes` | integer | always |
+| `pressure.pending_bytes` | integer | always |
+| `pressure.protected_by_reason` | object | always |
+| `pressure.protected_by_reason.metadata_unowned_or_grace` | integer | always |
+| `pressure.protected_bytes` | integer | always |
+| `pressure.restricted` | null | always |
+| `pressure.target_shortfall_bytes` | integer | always |
 | `restricted` | null | always |
 | `size_bytes` | integer | always |
 | `target_bytes` | integer | always |

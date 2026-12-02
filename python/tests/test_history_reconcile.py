@@ -124,3 +124,30 @@ def held():
             raise
     assert proc.returncode == 0, stderr
     assert json.loads(stdout)["final_output"] == 42
+
+
+def test_gc_names_unknown_owners_and_reconcile_all_clears_them(stale):
+    """#1082: rows a replaced container left `running` hold back `barca gc`. It says so, and
+    one command records them all as interrupted without touching what they computed."""
+    project, path, run_id, materializations = stale
+    held = cli(project, "gc", "--json")
+    assert held.returncode == 0, held.stderr
+    restricted = json.loads(held.stdout)["restricted"]
+    assert "1 run is recorded as running by an owner this machine cannot check" in restricted
+    assert run_id in restricted and "barca history --reconcile all" in restricted
+
+    done = cli(project, "history", "--reconcile", "all", "--json")
+    assert done.returncode == 0, done.stderr
+    assert "[barca] reconciled 1 run as interrupted" in done.stderr, done.stderr
+    result = json.loads(done.stdout)
+    assert [(r["run_id"], r["status"]) for r in result["runs"]] == [(run_id, "interrupted")]
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT * FROM materializations").fetchall() == materializations
+
+    free = cli(project, "gc", "--json")
+    assert free.returncode == 0, free.stderr
+    assert json.loads(free.stdout)["restricted"] is None
+    # Nothing left to reconcile is not an error.
+    again = cli(project, "history", "--reconcile", "all", "--json")
+    assert again.returncode == 0, again.stderr
+    assert json.loads(again.stdout)["runs"] == []

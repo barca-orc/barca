@@ -18,7 +18,25 @@ pub(crate) async fn history_cmd(
     args: HistoryArgs<'_>,
 ) -> Result<(), barca_service::BarcaError> {
     let cfg = barca_service::config::resolve(env)?;
-    let (runs, total) = if let Some(run_id) = args.reconcile {
+    let (runs, total) = if args.reconcile == Some("all") {
+        let (runs, alive) = barca_service::queries::reconcile_all(&cfg).await?;
+        barca_service::errln!(
+            "[barca] reconciled {} run{} as interrupted{}",
+            runs.len(),
+            if runs.len() == 1 { "" } else { "s" },
+            if alive.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; left {} with a live owner ({})",
+                    alive.len(),
+                    alive.join(", ")
+                )
+            }
+        );
+        let total = runs.len();
+        (runs, total)
+    } else if let Some(run_id) = args.reconcile {
         (
             vec![barca_service::queries::reconcile_run(&cfg, run_id).await?],
             1,

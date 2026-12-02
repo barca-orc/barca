@@ -34,6 +34,7 @@
 
 use crate::db;
 use barca_model::BarcaError;
+use barca_model::cache_size::human;
 use libsql::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -106,7 +107,51 @@ pub struct Trimmed {
     /// The longest time one hold of the database lock lasted in the pass, in milliseconds.
     #[serde(default)]
     pub longest_hold_ms: u64,
+    /// The pass was told to stop ([`Watch::stop`]) and did, between two batches: what it
+    /// cleared is kept and the next pass goes on from there.
+    #[serde(default)]
+    pub stopped: bool,
+    /// A full `VACUUM` was wanted and not run because the filesystem has less free space than
+    /// the rewrite needs: `(needed, available)` in bytes (#750).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vacuum_no_space: Option<(u64, u64)>,
 }
+
+/// What `barca gc` gives a pass that runs until it is done (#750, #754): whether to say how
+/// far it is, and a flag that stops it at the next batch.
+#[derive(Debug, Clone, Default)]
+pub struct Watch {
+    /// Print a line on stderr at each step, and every [`PROGRESS_EVERY`] within one.
+    pub progress: bool,
+    /// Set (by Ctrl-C) to stop the pass between two batches. A `VACUUM` that has started
+    /// cannot be stopped; one that has not is not started.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Watch {
+    fn stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+    }
+
+    fn say(&self, line: impl FnOnce() -> String) {
+        if self.progress {
+            barca_model::errln!("[barca] gc: metadata: {}", line());
+        }
+    }
+}
+
+/// How often a pass that reports its progress says how far a step is.
+const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+/// What each step of a pass does, as its progress lines name it.
+const STEPS: [&str; 4] = [
+    "clearing component records of superseded results",
+    "clearing old run reports",
+    "removing old results whose file is gone",
+    "removing old runs and their logs",
+];
 
 impl Trimmed {
     pub fn removed(&self) -> bool {
@@ -289,7 +334,7 @@ pub async fn trim(
     allowance: u64,
     time: Option<Duration>,
 ) -> Result<Option<Trimmed>, BarcaError> {
-    trim_as(db_path, allowance, time, time.is_some()).await
+    trim_as(db_path, allowance, time, time.is_some(), &Watch::default()).await
 }
 
 /// [`trim`], with `online` saying whether it runs inside `barca serve`: then it never runs
@@ -301,6 +346,7 @@ pub async fn trim_as(
     allowance: u64,
     time: Option<Duration>,
     online: bool,
+    watch: &Watch,
 ) -> Result<Option<Trimmed>, BarcaError> {
     // The budget starts here: before the schema check and every wait for a lock.
     let deadline = time.map(|time| Instant::now() + time);
@@ -358,16 +404,52 @@ pub async fn trim_as(
     let (mut step, mut from) = resume_at(db_path);
     // Whether the file may hold space only `VACUUM` gives back, and the step that last asked.
     let (mut dirty, mut asked) = (true, None);
+    watch.say(|| {
+        format!(
+            "{} of data in a {} file, over its {} share; trimming to {}",
+            human(used_before),
+            human(before_bytes),
+            human(allowance),
+            human(target)
+        )
+    });
+    let (mut said_step, mut said_at) = (u8::MAX, Instant::now());
     'steps: while step < 4 {
+        if watch.stopped() {
+            done.finished = false;
+            done.stopped = true;
+            break;
+        }
         if vacuum_allowed && step >= 2 && dirty && asked != Some(step) {
             asked = Some(step);
-            if !vacuum(db_path, vacuum_allowed, &longest).await? {
-                done.finished = false;
-                done.vacuum_deferred = true;
-                break;
+            match vacuum(db_path, vacuum_allowed, &longest, watch).await? {
+                Vacuum::Ran => {}
+                skipped => {
+                    done.finished = false;
+                    done.vacuum_deferred = true;
+                    if let Vacuum::NoSpace { needed, available } = skipped {
+                        done.vacuum_no_space = Some((needed, available));
+                    }
+                    break;
+                }
             }
             done.vacuumed = true;
             dirty = false;
+        }
+        if watch.progress && (said_step != step || said_at.elapsed() >= PROGRESS_EVERY) {
+            (said_step, said_at) = (step, Instant::now());
+            watch.say(|| {
+                format!(
+                    "step {} of 4, {}: so far {} component records and {} run reports \
+                     cleared, {} old results and {} old runs removed",
+                    step + 1,
+                    STEPS[step as usize],
+                    done.components,
+                    done.outcomes,
+                    done.rows,
+                    done.runs
+                )
+            });
         }
         let Some(_guard) = guard(db_path, vacuum_allowed).await else {
             done.busy = true;
@@ -445,10 +527,14 @@ pub async fn trim_as(
         (!done.finished && done.live_run.is_none()).then_some((step, from)),
     );
     if dirty && done.finished {
-        if vacuum(db_path, vacuum_allowed, &longest).await? {
-            done.vacuumed = true;
-        } else {
-            done.vacuum_deferred = true;
+        match vacuum(db_path, vacuum_allowed, &longest, watch).await? {
+            Vacuum::Ran => done.vacuumed = true,
+            skipped => {
+                done.vacuum_deferred = true;
+                if let Vacuum::NoSpace { needed, available } = skipped {
+                    done.vacuum_no_space = Some((needed, available));
+                }
+            }
         }
     }
     done.after_bytes = file_bytes(db_path);
@@ -557,19 +643,71 @@ async fn live_run(conn: &Connection, db_path: &str) -> Option<String> {
     None
 }
 
-/// `VACUUM`, unless `allowed` is false (a pass with a time budget) or a run is alive: it writes
-/// the live data again with the lock held, so a run would wait for it. False when it did not run.
-async fn vacuum(db_path: &str, allowed: bool, longest: &AtomicU64) -> Result<bool, BarcaError> {
-    if !allowed {
-        return Ok(false);
+/// What became of a `VACUUM` that was wanted.
+enum Vacuum {
+    Ran,
+    /// Not allowed (a pass with a time budget), a run is alive, or the pass was told to stop.
+    Skipped,
+    /// The filesystem has less free space than the rewrite needs.
+    NoSpace {
+        needed: u64,
+        available: u64,
+    },
+}
+
+/// The free space a `VACUUM` of `used` bytes of live data needs: SQLite writes the live data
+/// again beside the file (its temporary copy) and logs the pages it replaces, so the data's
+/// size once more with a margin (#750).
+fn vacuum_needs(used: u64) -> u64 {
+    used + used / 10 + (64 << 20)
+}
+
+/// `VACUUM`, unless `allowed` is false (a pass with a time budget), a run is alive, the pass
+/// was told to stop, or the filesystem lacks the space the rewrite needs: it writes the live
+/// data again with the lock held, so a run would wait for it, and it cannot be interrupted.
+async fn vacuum(
+    db_path: &str,
+    allowed: bool,
+    longest: &AtomicU64,
+    watch: &Watch,
+) -> Result<Vacuum, BarcaError> {
+    if !allowed || watch.stopped() {
+        return Ok(Vacuum::Skipped);
     }
     let _guard = db::db_guard_for(db_path).await;
     let _hold = Hold::start(longest);
     let (_handle, conn) = db::open_conn(db_path).await?;
     if !db::runs_alive_here(&conn, db_path).await.is_empty() {
-        return Ok(false);
+        watch.say(|| "the file is not rewritten while a run is alive".to_string());
+        return Ok(Vacuum::Skipped);
     }
     drop_unnamed_definitions(&conn).await?;
+    let used = used_bytes(&conn).await?;
+    let needed = vacuum_needs(used);
+    if let Some(fs) = barca_model::cache_size::filesystem(std::path::Path::new(db_path))
+        && fs.available < needed
+    {
+        watch.say(|| {
+            format!(
+                "the file is not rewritten: that needs about {} of free space and the \
+                 filesystem has {}",
+                human(needed),
+                human(fs.available)
+            )
+        });
+        return Ok(Vacuum::NoSpace {
+            needed,
+            available: fs.available,
+        });
+    }
+    watch.say(|| {
+        format!(
+            "rewriting the file ({} of data, about {} of free space while it runs); this \
+             step holds the database and cannot be interrupted",
+            human(used),
+            human(needed)
+        )
+    });
     let started = Instant::now();
     conn.execute("VACUUM", ()).await.map_err(failed("VACUUM"))?;
     // The one piece of a trim that cannot be cut into shorter holds of the lock.
@@ -582,7 +720,14 @@ async fn vacuum(db_path: &str, allowed: bool, longest: &AtomicU64) -> Result<boo
     }
     // A reader in the way leaves the log to the next checkpoint.
     let _ = db::checkpoint_once(&conn).await;
-    Ok(true)
+    watch.say(|| {
+        format!(
+            "rewrote the file in {:.1}s: now {}",
+            started.elapsed().as_secs_f64(),
+            human(file_bytes(db_path))
+        )
+    });
+    Ok(Vacuum::Ran)
 }
 
 #[cfg(test)]
@@ -805,6 +950,41 @@ mod tests {
         assert!(done.longest_hold_ms > 0);
     }
 
+    /// #750: a pass told to stop does so between two batches, runs no `VACUUM`, and says it
+    /// stopped; the next pass goes on and finishes.
+    #[tokio::test]
+    async fn a_pass_told_to_stop_stops_before_the_next_batch_and_the_next_pass_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db").display().to_string();
+        bloated(&path, 10).await;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let watch = Watch {
+            progress: false,
+            stop: Some(stop.clone()),
+        };
+        let done = trim_as(&path, 8_000_000, None, false, &watch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(done.stopped && !done.finished && !done.vacuumed, "{done:?}");
+        assert!(!done.removed(), "{done:?}");
+        stop.store(false, Ordering::Relaxed);
+        let done = trim_as(&path, 8_000_000, None, false, &watch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(done.finished && done.vacuumed && !done.stopped, "{done:?}");
+        assert!(done.after_bytes <= 8_000_000, "{done:?}");
+    }
+
+    /// #750: a rewrite of the file needs the live data's size again in free space, with a
+    /// margin; a pass that lacks it does not start one.
+    #[test]
+    fn a_vacuum_needs_the_live_data_again_with_a_margin() {
+        assert_eq!(vacuum_needs(0), 64 << 20);
+        assert_eq!(vacuum_needs(10 << 30), (11 << 30) + (64 << 20));
+    }
+
     /// A pass with a time budget works to the used size and deletes eligible history without a
     /// `VACUUM`: the pages its deletes free are reused, and the file keeps its length.
     #[tokio::test]
@@ -997,10 +1177,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.db").display().to_string();
         bloated(&path, 10).await;
-        let done = trim_as(&path, 8_000_000, Some(Duration::from_secs(60)), false)
-            .await
-            .unwrap()
-            .unwrap();
+        let done = trim_as(
+            &path,
+            8_000_000,
+            Some(Duration::from_secs(60)),
+            false,
+            &Watch::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(done.vacuumed && !done.vacuum_deferred, "{done:?}");
         assert!(
             done.after_bytes <= 8_000_000 && (done.rows, done.runs) == (0, 0),

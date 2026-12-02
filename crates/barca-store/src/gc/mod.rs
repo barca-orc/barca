@@ -382,8 +382,7 @@ fn trim_reason_words(reason: &str) -> &'static str {
         }
         "live_run" => {
             "live run: a run is running or queued, so old results, old runs and logs are not \
-             removed while it is; `barca gc` in a quiet window removes them (safe online \
-             removal is planned for 0.46.2)"
+             removed while it is; `barca gc` in a quiet window removes them"
         }
         "vacuum_deferred" => {
             "VACUUM deferred: the data fits its share but the file keeps its length until \
@@ -562,9 +561,8 @@ struct State {
     surveyed_at: u64,
     /// Bytes in the artifact directories minus what the DBs say is there, at that walk.
     artifact_adjust: i64,
-    /// When eviction last could not get under the limit with nothing else holding it back
-    /// (the working set is larger than the limit), and the size it left. Until the size grows
-    /// or [`STUCK_FOR`] passes, the check after a command does not plan again.
+    /// When a completed plan could not get under the target, and the size it left.
+    /// Diagnostic evidence only: protection changes can make files eligible without growth.
     #[serde(default)]
     short_at: u64,
     #[serde(default)]
@@ -678,11 +676,6 @@ fn update_store_checks(project: &Project, check: StoreCheck, keep: bool) {
         write_state(project, &state);
     }
 }
-
-/// How long a check that could not get under the limit is not repeated (unless the size grows
-/// by more than 1% of the limit, or [`STUCK_SLACK`], whichever is more).
-const STUCK_FOR: Duration = Duration::from_secs(600);
-const STUCK_SLACK: u64 = 1 << 20;
 
 use barca_model::time::now_secs;
 
@@ -1496,6 +1489,39 @@ async fn live_elsewhere(envs: &[EnvDb], ours: &HashSet<String>) -> Vec<String> {
     out
 }
 
+/// Of the runs [`live_elsewhere`] found, those whose owner this machine can see is alive. The
+/// rest are recorded as running by an owner that cannot be checked from here (a replaced
+/// container, a moved volume): kept as in progress, and said to be so (#1082).
+async fn seen_alive(envs: &[EnvDb]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for env in envs {
+        let alive = with_db(&env.db_path, async |conn| {
+            Ok(barca_db::db::runs_alive_here(conn, &env.db_path).await)
+        })
+        .await
+        .unwrap_or_default();
+        out.extend(alive);
+    }
+    out
+}
+
+/// Why eviction is restricted by the runs in `elsewhere`, of which `alive` are seen alive.
+fn restricted_by_runs(elsewhere: &[String], alive: &HashSet<String>) -> Option<String> {
+    let first_alive = elsewhere.iter().find(|id| alive.contains(*id));
+    let unknown: Vec<&String> = elsewhere.iter().filter(|id| !alive.contains(*id)).collect();
+    match (first_alive, unknown.first()) {
+        (Some(first), _) => Some(format!("run {first} is in progress")),
+        (None, Some(first)) => Some(format!(
+            "{} run{} recorded as running by an owner this machine cannot check (the first is \
+             {first}); once they are known to have stopped, `barca history --reconcile all` \
+             records them as interrupted and eviction is no longer restricted",
+            unknown.len(),
+            if unknown.len() == 1 { " is" } else { "s are" },
+        )),
+        (None, None) => None,
+    }
+}
+
 /// The recorded locations of this host's results whose upload is still pending (#390), in every
 /// environment: the local copy is the only one, so it is never evicted until the upload succeeds.
 /// The second value is set when a database could not be read; eviction then keeps to leftovers.
@@ -1521,8 +1547,13 @@ async fn protections(
     let elsewhere = live_elsewhere(envs, &pinned.run_ids).await;
     let (pending, pending_unread) = pending_uploads(envs).await;
     let pending_failed = pending_unread.is_some();
-    let restricted = if let Some(first) = elsewhere.first() {
-        Some(format!("run {first} is in progress"))
+    let by_runs = if elsewhere.is_empty() {
+        None
+    } else {
+        restricted_by_runs(&elsewhere, &seen_alive(envs).await)
+    };
+    let restricted = if by_runs.is_some() {
+        by_runs
     } else if let Some(error) = pending_unread {
         Some(format!("the pending uploads could not be read ({error})"))
     } else if pinned.unresolved {
@@ -1878,6 +1909,7 @@ async fn trim_metadata(
     limit: Option<u64>,
     time: Option<Duration>,
     serving: bool,
+    watch: &barca_db::metadata_size::Watch,
 ) -> bool {
     let mut under_way = false;
     let allowance = barca_db::metadata_size::allowance(limit);
@@ -1901,10 +1933,15 @@ async fn trim_metadata(
             continue;
         }
         let online = time.is_some() && serving;
-        match barca_db::metadata_size::trim_as(&env.db_path, allowance, time, online).await {
+        match barca_db::metadata_size::trim_as(&env.db_path, allowance, time, online, watch).await {
             Ok(Some(done)) => {
                 under_way |= done.out_of_time && done.removed();
-                let reason = trim_reason(&done, allowance);
+                // A pass that was stopped says nothing about what is left to clear.
+                let reason = if done.stopped {
+                    None
+                } else {
+                    trim_reason(&done, allowance)
+                };
                 let before = memory.as_ref().map_or(0, |m| m.streak);
                 let streak = if done.busy {
                     // A lock that was not free says nothing about the store: try again in a
@@ -1922,7 +1959,11 @@ async fn trim_metadata(
                 } else {
                     Duration::ZERO
                 };
-                if done.removed() || done.after_bytes < done.before_bytes || reason.is_some() {
+                if done.removed()
+                    || done.after_bytes < done.before_bytes
+                    || reason.is_some()
+                    || done.stopped
+                {
                     barca_model::errln!(
                         "[barca] metadata {} over its {} share of the limit: now {}; cleared \
                          {} component records and {} run reports, removed {} old results and \
@@ -1934,7 +1975,18 @@ async fn trim_metadata(
                         done.outcomes,
                         done.rows,
                         done.runs,
-                        reason
+                        match (done.stopped, done.vacuum_no_space) {
+                            (true, _) => "; stopped on request, the next `barca gc` goes on \
+                                          from here"
+                                .to_string(),
+                            (false, Some((needed, available))) => format!(
+                                "; the file was not rewritten: that needs about {} of free \
+                                 space and the filesystem has {}",
+                                size::human(needed),
+                                size::human(available)
+                            ),
+                            (false, None) => String::new(),
+                        } + &reason
                             .map(|r| format!(
                                 "; still over: {}{}",
                                 trim_reason_words(r),
@@ -2078,6 +2130,7 @@ async fn check_in(
         Some(limit),
         Some(AFTER_COMMAND_BUDGET),
         SERVING.load(Ordering::Relaxed),
+        &Default::default(),
     )
     .await
     {
@@ -2113,22 +2166,9 @@ async fn check_in(
             checked(project, size, limit);
             return Ok(None);
         }
-        // Eviction could not get under the limit a moment ago and nothing has grown since:
-        // planning again would find the same.
-        let stuck = state.accounting_version == 1
-            && now_secs().saturating_sub(state.short_at) < STUCK_FOR.as_secs()
-            && size
-                <= state
-                    .short_size
-                    .saturating_add((limit / 100).max(STUCK_SLACK));
-        if stuck {
-            return Ok(Some(CacheReport {
-                size_bytes: measured.size_bytes,
-                limit_bytes: limit,
-                evicted_files: 0,
-                evicted_bytes: 0,
-            }));
-        }
+        // Size alone cannot prove eviction is still blocked: an older reader may have
+        // finished, a pin may have been removed, or an upload completed (#1054).
+        // Revisit the entire backlog on every over-target checkpoint.
     }
     // One survey at a time in this process: a run that ends while `serve` surveys would walk
     // the same files again, and wait for it before it returns. The survey under way records
@@ -2158,6 +2198,11 @@ async fn check_in(
             target: target_of(limit),
         },
     );
+    let mut pressure = GcPressure::planned(
+        &plan,
+        survey.total.saturating_sub(backup_bytes),
+        restricted.clone(),
+    );
     let short = plan.short;
     let evictable = plan.evictions.len();
     let own_pin = pin.map(|p| p.id);
@@ -2171,6 +2216,8 @@ async fn check_in(
     warn_failed(&done.failed);
     let evicted_bytes: u64 = done.evicted.iter().map(|e| e.bytes).sum();
     let size_after = survey.total.saturating_sub(evicted_bytes);
+    pressure.finish(done.evicted.len(), evicted_bytes, Some(limit));
+    report_pressure(&pressure);
     remember(size_after, limit);
     if !done.evicted.is_empty() {
         barca_model::errln!(
@@ -2212,6 +2259,98 @@ async fn check_in(
     }))
 }
 
+/// One GC pass's measured pressure. These are observations, not reservations or a disk cap.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct GcPressure {
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub measured_at: u64,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub budget_bytes: u64,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub protected_bytes: u64,
+    /// Disjoint protection categories; includes metadata, unowned files and grace periods.
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, number>"))]
+    pub protected_by_reason: BTreeMap<String, u64>,
+    /// Eligible at planning time, less bytes removed. Rechecked before a later deletion.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub evictable_bytes: u64,
+    /// Selected but not removed (time budget, a new reader, or a deletion failure).
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub pending_bytes: u64,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub overshoot_bytes: u64,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub target_shortfall_bytes: u64,
+    pub evicted_files: usize,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub evicted_bytes: u64,
+    pub restricted: Option<String>,
+}
+
+impl GcPressure {
+    fn planned(plan: &Plan, budget: u64, restricted: Option<String>) -> Self {
+        let protected_bytes = budget.saturating_sub(plan.eligible_bytes);
+        let mut protected_by_reason = plan.protected.clone();
+        let extra = protected_bytes.saturating_sub(protected_by_reason.values().sum());
+        if extra > 0 {
+            *protected_by_reason
+                .entry("metadata_unowned_or_grace".into())
+                .or_default() += extra;
+        }
+        Self {
+            measured_at: now_secs(),
+            budget_bytes: budget,
+            protected_bytes,
+            protected_by_reason,
+            evictable_bytes: plan.eligible_bytes,
+            pending_bytes: plan.bytes(),
+            restricted,
+            ..Default::default()
+        }
+    }
+
+    fn finish(&mut self, files: usize, bytes: u64, limit: Option<u64>) {
+        self.evicted_files = files;
+        self.evicted_bytes = bytes;
+        self.budget_bytes = self.budget_bytes.saturating_sub(bytes);
+        self.evictable_bytes = self.evictable_bytes.saturating_sub(bytes);
+        self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
+        self.overshoot_bytes = limit.map_or(0, |l| self.budget_bytes.saturating_sub(l));
+        self.target_shortfall_bytes =
+            limit.map_or(0, |l| self.budget_bytes.saturating_sub(target_of(l)));
+    }
+}
+
+static LAST_PRESSURE: Mutex<Option<GcPressure>> = Mutex::new(None);
+
+/// Last completed eviction pass, for monitoring through `GET /health`.
+pub fn last_pressure() -> Option<GcPressure> {
+    LAST_PRESSURE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+fn report_pressure(pressure: &GcPressure) {
+    *LAST_PRESSURE.lock().unwrap_or_else(|p| p.into_inner()) = Some(pressure.clone());
+    if pressure.overshoot_bytes > 0 {
+        barca_model::errln!(
+            "[barca] warning: cache remains {} over max_size: {} protected, {} eligible, {} pending this pass; protected bytes by reason: {}; max_size is an eviction target, not a disk cap",
+            size::human(pressure.overshoot_bytes),
+            size::human(pressure.protected_bytes),
+            size::human(pressure.evictable_bytes),
+            size::human(pressure.pending_bytes),
+            pressure
+                .protected_by_reason
+                .iter()
+                .map(|(reason, bytes)| format!("{reason}={}", size::human(*bytes)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+}
+
 /// What `barca gc` was asked to do.
 #[derive(Debug, Clone, Default)]
 pub struct GcOptions {
@@ -2220,6 +2359,11 @@ pub struct GcOptions {
     pub dry_run: bool,
     /// `--env`: evict only this environment's results (leftovers are shared).
     pub env: Option<String>,
+    /// Say on stderr how far the metadata pass is (#750, #754).
+    pub progress: bool,
+    /// Set (by Ctrl-C) to stop the metadata pass between two batches: what it cleared is
+    /// kept, nothing is evicted, and the command ends as cancelled.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// One entry of `barca gc`'s list.
@@ -2313,6 +2457,9 @@ pub struct GcResult {
     pub failed: Vec<GcFailure>,
     /// What holds the space left (`after_bytes`), largest first.
     pub held: Vec<GcHeld>,
+    /// Protected bytes, overshoot and progress of this pass (predicted for a dry run).
+    #[serde(default)]
+    pub pressure: GcPressure,
 }
 
 /// `barca gc`: evict now, to [`LOW_WATERMARK_PERCENT`] of the limit, or with the limit off
@@ -2341,7 +2488,20 @@ async fn gc_in(
         envs.retain(|e| &e.env == only);
     }
     if !opts.dry_run {
-        trim_metadata(project, &envs, limit, None, false).await;
+        let watch = barca_db::metadata_size::Watch {
+            progress: opts.progress,
+            stop: opts.stop.clone(),
+        };
+        trim_metadata(project, &envs, limit, None, false, &watch).await;
+        // Ctrl-C during the metadata pass: what it cleared is kept, nothing is evicted, and
+        // the next `barca gc` goes on from there.
+        if opts
+            .stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(BarcaError::Cancelled);
+        }
     }
     let survey = if project.barca.is_dir() {
         survey(project, &envs).await?
@@ -2374,6 +2534,7 @@ async fn gc_in(
         &protect,
         goal,
     );
+    let mut pressure = GcPressure::planned(&plan, budget_before_bytes, restricted.clone());
     let (evicted, failed) = if opts.dry_run {
         (plan.evictions, Vec::new())
     } else {
@@ -2384,6 +2545,10 @@ async fn gc_in(
         (done.evicted, done.failed)
     };
     let evicted_bytes: u64 = evicted.iter().map(|e| e.bytes).sum();
+    pressure.finish(evicted.len(), evicted_bytes, limit);
+    if !opts.dry_run {
+        report_pressure(&pressure);
+    }
     let held = held_after(survey.held, &evicted);
     if let Some(limit) = limit {
         remember(survey.total.saturating_sub(evicted_bytes), limit);
@@ -2434,6 +2599,7 @@ async fn gc_in(
             })
             .collect(),
         held,
+        pressure,
     })
 }
 

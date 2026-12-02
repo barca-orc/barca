@@ -8,6 +8,44 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **A long `barca gc` says how far it is, stops on Ctrl-C and checks for space (#750, #754).**
+  The metadata pass prints its step and the records cleared so far every five seconds, Ctrl-C
+  stops it between two batches (exit 130, what it cleared is kept, the next `gc` goes on), and
+  the rewrite of the file is not started when the filesystem lacks the space it needs, which
+  the summary states (`barca docs disk`).
+- **`barca history --reconcile all` (#1082).** Records every run still `running` whose owner is
+  not seen alive as `interrupted`, in one command. `barca gc` now says when it is restricted by
+  such rows (`<n> runs are recorded as running by an owner this machine cannot check`) instead
+  of `run <id> is in progress`.
+
+### Performance
+
+- **Partition inspection reuses validated evidence (#656).** For local aligned partition
+  chains, `barca status` and the server's `/state` and `/nodes` reuse the execution proof of
+  the current generation, check the selected artifacts in bounded pages, and keep that
+  availability evidence for five seconds. An unchanged observation no longer forces a
+  per-key prediction, and uncounted history keeps one logical summary instead of every key.
+  An unsupported or invalid proof still uses the full predictor. The memory target of #656 on
+  a cold first read is not met.
+- **A server `get` of a dynamic partition target skips the fresh-read preflight it could not
+  use (#656)**, which lowers admission memory for large recorded domains.
+
+### Bug Fixes
+
+- **Cache eviction keeps up on a server that is never idle (#1054).** Older cache generations
+  are checked again when the runs reading them finish, even while other runs are active: the
+  10-minute pause after a pass that came up short no longer outlives what was protecting them.
+  `barca gc`, the run JSON's `cache` and `GET /health` report the bytes active runs protect,
+  the overshoot and the eviction work left, and a pass that ends over the target warns even
+  when it could free nothing. `max_size` is an eviction target, not a disk cap
+  (`barca docs disk`).
+- **Metadata backups no longer hold back the write-ahead log (#1082, #1087).** A backup releases
+  its SQLite reader between batches of 64 pages instead of pinning the database image until
+  the copy is done. A writable server checkpoints the metadata WAL every minute, tries to
+  truncate it above 64 MiB, and reports a blocked checkpoint in `GET /health` (`metadata_wal`).
+
 ## 0.49.0 (2026-12-02)
 
 ### Breaking

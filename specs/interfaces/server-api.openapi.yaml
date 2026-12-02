@@ -4879,6 +4879,22 @@ components:
           type: boolean
           description: Whether the scheduler is running. scheduler (configured on, not
             --no-schedule or --read-only), and false while stopped on a metadata error. Returns to true after successful restart.
+        metadata_wal:
+          description: Last periodic checkpoint on this writable server, or null before the first sample.
+          anyOf:
+          - type: 'null'
+          - type: object
+            additionalProperties: false
+            required: [blocker, busy, frames, measured_at, checkpointed, wal_bytes, threshold_bytes, over_threshold]
+            properties:
+              blocker: {type: [string, 'null']}
+              busy: {type: boolean}
+              frames: {type: integer}
+              checkpointed: {type: integer}
+              wal_bytes: {type: integer, minimum: 0}
+              measured_at: {type: string, format: date-time}
+              threshold_bytes: {type: integer, minimum: 0}
+              over_threshold: {type: boolean}
         metadata_error:
           anyOf:
           - type: string
@@ -6209,7 +6225,13 @@ components:
       required:
       - size_bytes
       - limit_bytes
+      - pressure
       properties:
+        pressure:
+          description: Last completed eviction pass, null before eviction was needed; not a live measurement.
+          anyOf:
+          - $ref: '#/components/schemas/GcPressure'
+          - type: 'null'
         size_bytes: *cache_bytes
         limit_bytes: *cache_bytes
     Uploads:
@@ -8419,13 +8441,36 @@ components:
           anyOf:
           - type: string
           - type: 'null'
+    GcPressure:
+      description: Planning observation less deletions; max_size is an eviction target, not a hard cap or admission limit.
+      type: object
+      additionalProperties: false
+      required: [measured_at, budget_bytes, protected_bytes, protected_by_reason, evictable_bytes,
+        pending_bytes, overshoot_bytes, target_shortfall_bytes, evicted_files, evicted_bytes, restricted]
+      properties:
+        measured_at: {type: integer, minimum: 0, description: Unix seconds at planning}
+        budget_bytes: {type: integer, minimum: 0}
+        protected_bytes: {type: integer, minimum: 0}
+        protected_by_reason:
+          type: object
+          description: Disjoint reasons bytes were not eligible in this plan.
+          additionalProperties: {type: integer, minimum: 0}
+        evictable_bytes: {type: integer, minimum: 0}
+        pending_bytes: {type: integer, minimum: 0}
+        overshoot_bytes: {type: integer, minimum: 0}
+        target_shortfall_bytes: {type: integer, minimum: 0}
+        evicted_files: {type: integer, minimum: 0}
+        evicted_bytes: {type: integer, minimum: 0}
+        restricted:
+          anyOf: [{type: string}, {type: 'null'}]
     GcResult:
       description: The result of barca gc (barca gc --json)
       type: object
       additionalProperties: false
       required: [dry_run, size_bytes, budget_before_bytes, budget_after_bytes, backup_bytes, limit_bytes,
-        target_bytes, after_bytes, evicted_files, evicted_bytes, tiers, restricted, evicted, failed, held]
+        target_bytes, after_bytes, evicted_files, evicted_bytes, tiers, restricted, evicted, failed, held, pressure]
       properties:
+        pressure: {$ref: '#/components/schemas/GcPressure'}
         dry_run: {type: boolean}
         size_bytes: {type: integer, minimum: 0, description: Bytes under .barca/ before}
         budget_before_bytes: {type: integer, minimum: 0, description: Bytes subject to the cache limit before (metadata backups excluded)}
