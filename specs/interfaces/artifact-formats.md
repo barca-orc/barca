@@ -146,9 +146,11 @@ facts.
   its JSON carries `sinks` `{owed, error, nodes}`; `barca status` reports the node `unsynced`
   with reason `sink_owed`. A run that owes a sink saves no incremental proof, so the next run
   validates its steps and reaches them.
-- **Staging is bounded.** While more than 8 GiB of prepared sinks wait in the run's staging
-  (`_sinks.STAGING_BUDGET_BYTES`), a step writes its sinks itself, inside its slot, and a
-  failure then fails the step as in version 6. A configurable budget is not implemented.
+- **Staging is bounded.** While more than the staging budget of prepared sinks waits in the
+  run's staging, a step writes its sinks itself, inside its slot, and a failure then fails the
+  step as in version 6. The budget is `BARCA_SINK_STAGING_MAX_SIZE`, else
+  `[execution] sink_staging_max_size`, else 8 GiB; it takes the values of `[cache] max_size`,
+  and `off` is no limit. A worker measures the staging at most once a second.
 - **Without a staging directory** (a worker driven outside a run) a step writes its own sinks,
   as in version 6.
 

@@ -193,7 +193,8 @@ has it prepares its sinks instead of writing them ([artifact formats](artifact-f
 path as declared), `path`, `size_bytes`, `seconds` (the preparing) and `publish`: `kind`
 (`file` or `dataset`), `staged` (the local file or directory) and, for a dataset, `prefix`,
 `rel`, `layout` and `asset`. Without the variable, and while the staging holds more than its
-budget, a worker writes its sinks itself and reports `status: "ok"`, as before. The fields are
+budget (`BARCA_SINK_STAGING_BUDGET`, bytes, set by the coordinator; unset is no limit), a
+worker writes its sinks itself and reports `status: "ok"`, as before. The fields are
 additive optional metadata within protocol version 6; the worker and the coordinator ship
 together.
 

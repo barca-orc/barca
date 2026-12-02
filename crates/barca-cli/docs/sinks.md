@@ -117,7 +117,11 @@ What follows from that:
   8 GiB waits there (a destination much slower than the steps), a step writes its sinks
   itself, in its slot, as before 0.48.0: the steps slow down instead of the disk filling. The
   staging is removed when the run ends, and the staging of a run that was killed is removed by
-  the next run.
+  the next run. `[execution] sink_staging_max_size` in barca.toml, or
+  `BARCA_SINK_STAGING_MAX_SIZE` (which wins), sets the limit: `"20GB"`, `"500MB"`, `"20GiB"`,
+  a number of bytes, `"10%"` of the filesystem, or `"off"` for no limit. Anything else is a
+  usage error (exit 2). The limit is per run, and each worker measures the staging at most
+  once a second, so the staging can pass it by what the steps prepare in that second.
 - A worker started outside a run (`python -m barca._worker` driven in a test) writes its sinks
   itself, and a sink that fails then fails the step.
 
