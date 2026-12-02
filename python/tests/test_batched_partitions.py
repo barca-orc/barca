@@ -1365,3 +1365,54 @@ def test_misspelled_batch_arguments_are_usage_errors(tmp_path):
     assert proc.returncode == 2, proc.stderr
     error = json.loads(proc.stderr.strip().splitlines()[-1])["error"]
     assert 'extra_keys= must be "drop" or "error", got `"ignore"`' in error, error
+
+
+def test_recovered_keys_of_a_batched_node_run_in_calls_of_the_declared_size(tmp_path):
+    """#1097: keys whose artifacts are gone and needed again are grouped like any others.
+
+    A consumer that must run reads 120 results of a `batch=50` node whose artifacts were
+    deleted behind barca's back: the node runs again in calls of 50, 50 and 20, not one key
+    per call. Three missing keys are one call of three.
+    """
+    (tmp_path / "pipeline.py").write_text(
+        textwrap.dedent(
+            """
+            from pathlib import Path
+            from barca import asset, partitions
+
+            KEYS = [f"k{i:03d}" for i in range(120)]
+            V = 1
+
+            @asset(partitions={"k": partitions(KEYS)}, batch=50)
+            def src(k: list[str]) -> dict:
+                with open(Path(__file__).parent / "calls.log", "a") as f:
+                    f.write(f"{len(k)}\\n")
+                return {x: {"k": x} for x in k}
+
+            @asset(partitions={"k": partitions(KEYS)}, inputs={"s": src})
+            def use(k: str, s: dict) -> dict:
+                return {"k": s["k"], "v": V}
+            """
+        )
+    )
+    calls = tmp_path / "calls.log"
+
+    def rerun(version: int, delete: int | None) -> list[int]:
+        files = sorted(p for p in (tmp_path / ".barca/artifacts").rglob("*") if p.is_file())
+        gone = [p for p in files if "src" in p.parent.name][:delete]
+        for path in gone:
+            path.unlink()
+        source = (tmp_path / "pipeline.py").read_text()
+        (tmp_path / "pipeline.py").write_text(
+            source.replace(f"V = {version - 1}", f"V = {version}")
+        )
+        calls.write_text("")
+        proc = run(tmp_path, "get", "use", "pipeline.py", "--json")
+        assert proc.returncode == 0, proc.stderr
+        return sorted(int(n) for n in calls.read_text().split())
+
+    proc = run(tmp_path, "get", "use", "pipeline.py", "--json")
+    assert proc.returncode == 0, proc.stderr
+    assert sorted(int(n) for n in calls.read_text().split()) == [20, 50, 50]
+    assert rerun(2, None) == [20, 50, 50]
+    assert rerun(3, 3) == [3]
