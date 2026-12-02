@@ -51,21 +51,75 @@ def summary() -> dict:
 - Writes are staged and finalized atomically, so a crash never leaves a partial file.
 - A sink path is yours: barca writes the file there and changes nothing else. If the path is a
   symlink, the file it points to is written and the link stays. If a directory is at the path
-  (or the link leads to one), the sink fails and the directory is left as it is.
+  (or the link leads to one), the sink is not published (it is owed, "Computed and
+  published" below) and the directory is left as it is.
 - Sinks are leaf nodes: no other node may take a sink as an input.
-- **A sink that fails fails its step**, for every sink: the step's error is a `SinkError`
-  naming each sink that failed (`SinkError: sink ./exports/out.parquet: ValueError: ...`), the
-  run exits 1 with a `step_failed` envelope (`barca docs contract`), and the step is not
-  recorded, so the next run tries it again. Every sink of the step is still attempted. Up to
-  0.29 a failed sink only printed `[barca] SINK FAILED: ...` on stderr and the asset succeeded.
+- **A sink that cannot be prepared fails its step**: a value that cannot be written in the
+  sink's format (a dict as `.parquet`), an unsupported `serializer=`, a missing `partition_by`
+  column. The step's error is a `SinkError` naming each such sink (`SinkError: sink
+  ./exports/out.parquet: ValueError: ...`), the run exits 1 with a `step_failed` envelope
+  (`barca docs contract`), and the step is not recorded, so the next run tries it again. Every
+  sink of the step is still attempted. **A sink whose destination refuses it is owed, and
+  fails nothing** ("Computed and published" below). From 0.30.0 to 0.47 every sink failure
+  failed its step.
 - For partitioned assets each partition writes its own file with the key inserted before the
   extension: `out.parquet` becomes `out_region_emea.parquet`. For a dataset that tools can read
   as one partitioned table, end the path with `/` (below).
-- Sinks are written inside the step, after its result and before it is reported, so they hold
-  its worker until they are done. Their time is not part of the step's `elapsed_seconds`: it is
-  `sink_seconds` beside it, on `steps[]` of `barca get --json` / `barca run --json` (summed over
-  the keys that ran) and of `barca history RUN_ID --json`, and `seconds` on each sink in the
-  step's record. The web UI's run panel shows it as `+ 9.5s sinks` after the step's time.
+- A sink's time is not part of the step's `elapsed_seconds`: it is `sink_seconds` beside it,
+  on `steps[]` of `barca get --json` / `barca run --json` (summed over the keys that ran) and
+  of `barca history RUN_ID --json`, and `seconds` on each sink in the step's record: the time
+  to prepare it and the time to publish it. Sinks are published side by side, so a node's
+  `sink_seconds` can add up to more than the run took. The web UI's run panel shows it as
+  `+ 9.5s sinks` after the step's time.
+
+## Computed and published
+
+A step is done when its result is computed. Its sinks are published after that, while the
+run's other steps go on (from 0.48.0, #1006):
+
+1. **Prepared, in the step.** The worker reduces each sink to local files that only need to be
+   moved: a file sink in the artifact's format is a hard link to the artifact's bytes; a sink
+   in another format, and a dataset key, is encoded into the run's staging
+   (`.barca/staging/<pid>/sinks-<run id>/`, or beside a local dataset's prefix). This is the
+   part that uses the step's CPU and memory, and it is the only part the step's slot and its
+   dependents wait for.
+2. **Published, by the run.** One publisher process per run moves the prepared files to the
+   sinks' paths: a copy or an upload for a file, the swap for a dataset key. Sinks of up to
+   8 MiB are published 16 at once, larger ones one at a time beside them. A thousand small keys
+   on `s3://`, `gs://` or `abfs://` are therefore bound by the store, not by one request after
+   another, whatever the worker pool and with or without `batch=`. A dataset prefix's marker
+   is read once per run.
+3. **The run waits at its end** for everything it prepared, before the keys an asset no longer
+   has are deleted and before the run is recorded: when `barca get` returns, each sink is at
+   its path or reported as owed. A wait of over 10 seconds prints `[barca] still publishing
+   sinks (12s)`.
+
+What follows from that:
+
+- **A dependent sees the asset, not the sink.** A step that reads another step's sink path
+  from disk, instead of declaring the asset as an input, may run before the sink is there.
+- **A sink that is not published is owed.** Its destination refused it (a directory at a file
+  sink's path, a dataset prefix that holds files barca did not write or belongs to another
+  asset, a store that denies the write), or the run was cancelled first. The step keeps its
+  result, the run exits 0, and:
+
+  ```
+  [barca] warning: 1 sink not published (pipeline.py:report -> exports/report.json): IsADirectoryError: ...; the steps' results are recorded, and the next run publishes the sink
+  ```
+
+  The run's JSON gains `"sinks": {"owed": 1, "error": "...", "nodes": ["pipeline.py:report"]}`
+  (absent when nothing is owed), and `barca status` shows the node `unsynced` with the reason
+  `sink_owed`. The next `get` or `run` that reaches the step publishes the sink from the
+  step's cached result, without running the step ("Cache hits" below); it stays owed, and is
+  reported again, for as long as the destination refuses it. A cron job or CI step that must
+  fail on a missing export checks `sinks` in the JSON.
+- **Disk.** Prepared sinks wait in the run's staging until they are published. While more than
+  8 GiB waits there (a destination much slower than the steps), a step writes its sinks
+  itself, in its slot, as before 0.48.0: the steps slow down instead of the disk filling. The
+  staging is removed when the run ends, and the staging of a run that was killed is removed by
+  the next run.
+- A worker started outside a run (`python -m barca._worker` driven in a test) writes its sinks
+  itself, and a sink that fails then fails the step.
 
 ## Cache hits
 
@@ -88,9 +142,9 @@ partitioned asset. When the asset is served from cache:
   when it has none), so a sink written this way is written by that type's writer. With an artifact store,
   an artifact this machine lacks is fetched first; one that is nowhere is computed again, which
   writes the sink.
-- A sink that cannot be written this way fails the step like a sink that fails when the step
-  runs: `SinkError: sink out.json: ...`, exit 1, a `step_failed` envelope. Nothing is recorded
-  as published, so the next run tries again.
+- A sink that cannot be written this way is owed, like a sink that is not published when the
+  step runs ("Computed and published" above): a warning, `sinks` in the run's JSON, exit 0,
+  and the next run tries again. Up to 0.47 it failed the step.
 - barca does not look at what is at the path: a sink file deleted or edited by hand is not
   written again while its run hash stays the same. `--refresh` naming the asset runs it, which
   writes the sink.
@@ -179,15 +233,6 @@ the same layout and file names:
   object store, which has no renames, the new files are uploaded first (each object is
   replaced whole) and the key's old files that the new write does not have are deleted after:
   a reader listing the key during the upload can see some new files and some old ones.
-- *The keys of a batched call are published to an object store 16 at once.* A small key on
-  `s3://`, `gs://` or `abfs://` is a few requests that mostly wait for the store (its upload,
-  the listing of its directory, the deletion of its old files), so the keys of one call
-  (`batch=`, `barca docs batched-partitions`) are staged one after another and then uploaded
-  side by side. Each key is still swapped on its own: a key whose upload fails is that key's
-  failure, and the other keys of the call succeed. The prefix's marker is read once for the
-  call. A key whose staged files are over 8 MiB together is published by itself, as is every
-  key of an asset without `batch=`, where one step is one key: those are uploaded one key at
-  a time in each worker. A dataset on a local disk is written as before.
 - *The dataset mirrors the asset.* When a key disappears from the asset (a value removed from
   `partitions([...])`, or a `partitions_from` source that no longer lists it), the run deletes
   its directory after the steps have run: `[barca] dataset sink exports/scored/: deleted 1 key

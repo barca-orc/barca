@@ -1,7 +1,7 @@
 # Artifact formats
 
-Status: implemented. Specification version: 7 (the dataset-sink keys of a batched call are published to an
-object store several at once, #1158; version 6: input readers retain their annotated type through optional wrappers
+Status: implemented. Specification version: 7 (sinks are prepared in their step and published by the run, and a sink
+that is not published is owed instead of failing its step, #1006 and #1158; version 6: input readers retain their annotated type through optional wrappers
 and remote-only batched reads, #1103 and #814; version 5: a file sink in its artifact's format holds the
 artifact's bytes, and sink time is reported beside the step's, #1005 and #1004; version 4: the
 artifact file extension table pinned, #800; version 3: sinks republished by cache hits, #662;
@@ -11,7 +11,7 @@ results.
 Conformance: `python/tests/test_input_type_correctness.py`, `python/tests/test_artifact_extensions.py`, `crates/barca-model/src/artifact_format.rs`
 (`format_of_agrees_with_the_spec_table`), `python/tests/test_csv_outputs.py`, `python/tests/test_dataset_sinks.py`,
 `python/tests/test_sink_republish.py`, `python/tests/test_sink_copies_artifact.py`,
-`python/tests/test_sink_key_concurrency.py`,
+`python/tests/test_sink_publication.py`, `crates/barca-run/src/execution/publisher.rs`,
 `crates/barca-db/src/sink_publications.rs`,
 `crates/barca-python/src/sink_args.rs`, `crates/barca-service/tests/grammar_spec.rs`.
 
@@ -27,8 +27,10 @@ outputs are materialized. CSV uses each library's standard quoting/escaping and
 UTF-8 behavior; readers infer column types. CSV does not promise exact dtype,
 index, null/empty-string or nested-column preservation. Unsupported values fail;
 CSV never silently downgrades to pickle. Staged writes preserve existing bytes
-on failure. A sink that cannot be written fails its step with a `SinkError` (version 2;
-version 1 isolated sink failures as a stderr warning while the step succeeded).
+on failure. A sink that cannot be prepared fails its step with a `SinkError`, and one that is
+not published is owed ("Computed and published", version 7; in versions 2 to 6 every sink that
+could not be written failed its step; version 1 isolated sink failures as a stderr warning while
+the step succeeded).
 
 Consuming parameter annotations choose pandas (default), Polars DataFrame or
 LazyFrame, Arrow Table or DuckDB relation readers, as for Parquet. Remote CSV is
@@ -92,8 +94,9 @@ Version 5. A file sink (a `@sink` path not ending in `/`) is written in its form
   parquet artifact, a `.parquet` sink of an asset whose `serializer="pickle"`. A returned relation
   then runs again for that sink. A value that fell back to pickle cannot be a `.parquet` sink: the
   sink fails its step. A dataset sink is always written from the result (below).
-- A sink is still written inside its step, after the artifact and before the step is reported; a
-  sink that fails still fails its step with a `SinkError` (phase `sink`).
+- Version 7: a sink is prepared inside its step and published after the step is reported
+  ("Computed and published"). A sink that cannot be prepared fails its step with a `SinkError`
+  (phase `sink`). In versions 5 and 6 it was written inside its step and any failure failed it.
 - Republishing a cache hit (below) copies the cached artifact's bytes to each file sink in its
   format without reading the value; the value is read only for a sink in another format or a
   dataset sink. A republished sink then holds the bytes it held when the step ran.
@@ -107,12 +110,47 @@ Sink time is reported beside the step's own time, never inside it: the step's `e
 `barca history RUN_ID --json`. A step's `barca.step` span covers its sinks and carries
 `barca.sink_seconds`.
 
-Version 7. For a key whose dataset sink is published beside other keys of its call, the sink
-outcome's `seconds` is that sink's own staging and swap, which overlap other keys'. The key's
-`sink_seconds` and `write_seconds` count the worker's time: its staging, and how long its
-publication was waited for once the keys before it were reported. The keys of a call therefore
-add up to the time the call spent on sinks, and a key's `sink_seconds` can be less than its
-sink's `seconds`.
+Version 7. A sink's `seconds` is the time to prepare it plus the time to publish it, and a
+step's `sink_seconds` is its preparing plus each of its sinks' publication. Sinks are published
+side by side, so the `sink_seconds` of a run's steps can add up to more than the run took. A
+batched key's `write_seconds` covers preparing its sinks, not publishing them.
+
+## Computed and published
+
+Version 7 (#1006, #1158). A step being computed and its sinks being published are separate
+facts.
+
+- **Prepared, in the step.** When the coordinator gives its workers a sink staging directory
+  (`BARCA_SINK_STAGING`, [worker-protocol.md](worker-protocol.md)), a worker reduces each sink to
+  local files that only need to be moved to the sink's path, and reports them with the step's
+  result: a hard link to the artifact's pinned bytes for a file sink in the artifact's format
+  (a copy across filesystems), an encode into the staging for a sink in another format, a staged
+  key directory for a dataset sink. Preparing uses the step's CPU and memory and stays inside
+  its capacity slot. What cannot be prepared (an unsupported format, a value the format cannot
+  hold, a missing partition column) fails the step, and nothing of the step is published.
+- **Published, by the run.** The coordinator hands each prepared sink to one publisher process
+  for the run (`python -m barca._sinks publish`) when the step is reported. The step's slot is
+  free and its dependents start: no step waits for a sink's destination. Sinks of up to 8 MiB are
+  published 16 at once and larger ones one at a time beside them (`_sinks.PUBLISH_CONCURRENCY`,
+  `_sinks.SMALL_SINK_BYTES`). A dataset key keeps its own swap, as below; a dataset prefix is
+  claimed once per publisher.
+- **The run waits at its end.** Every prepared sink is published or owed before removed dataset
+  keys are deleted and before the run is recorded. A dependent sees the asset, not the sink: a
+  sink is at its path when its run completes, not when its dependents start.
+- **A sink that is not published is owed.** A destination that refuses the sink, a publisher
+  that stops, or a cancel before the sink is confirmed fails neither the step nor the run. The
+  step is recorded with its result; the sink's publication is recorded with the run hash `''`
+  (`sink_publications`, [metadata-schema.md](metadata-schema.md)), which matches no result, so
+  the next run that reaches the step publishes the sink from the cached artifact ("Sink
+  publication"). The run prints one `[barca] warning: <n> sink(s) not published ...` line and
+  its JSON carries `sinks` `{owed, error, nodes}`; `barca status` reports the node `unsynced`
+  with reason `sink_owed`. A run that owes a sink saves no incremental proof, so the next run
+  validates its steps and reaches them.
+- **Staging is bounded.** While more than 8 GiB of prepared sinks wait in the run's staging
+  (`_sinks.STAGING_BUDGET_BYTES`), a step writes its sinks itself, inside its slot, and a
+  failure then fails the step as in version 6. A configurable budget is not implemented.
+- **Without a staging directory** (a worker driven outside a run) a step writes its own sinks,
+  as in version 6.
 
 ## Dataset sinks
 
@@ -133,13 +171,9 @@ A `@sink` path ending in `/` is a dataset prefix, written as a Hive-partitioned 
   renames elsewhere, per-object replacement then deletion of the key's old objects on an object
   store. After a run that knew the asset's whole key set (not narrowed by `--partition`), the
   directories of other keys are deleted (`python -m barca._sinks prune`).
-- Version 7. The keys of one batched call bound for an object store are staged one after
-  another and swapped in up to 16 at once (`_sinks.KEY_CONCURRENCY`). Each key keeps its own
-  swap and its own outcome: a key whose swap fails fails that key with a `SinkError`, and the
-  call's other keys succeed. Keys are still reported in key order, each after its own sinks
-  are written. The prefix is claimed once for the call. A key whose staged files exceed
-  8 MiB together (`_sinks.SMALL_KEY_BYTES`), a local dataset and a key that is its own step
-  are swapped one at a time, as before version 7.
+- Version 7. A key is staged by its step and swapped in by the run's publisher ("Computed and
+  published"), beside other keys. A staged key directory beside a local prefix is named for the
+  coordinator's process, so no other writer removes it as a dead writer's leftover.
 - `partition_by=` and `rows_per_file=` must be literals and apply only to a dataset sink;
   violations are usage errors when the file is read.
 
@@ -159,10 +193,12 @@ found current.
   of its bytes (version 5). For any other sink, parquet and CSV artifacts are read as the step's
   annotated return type, pandas when it has none. The step does not run and is reported
   as cached; stderr gets `[barca] sink <path>: republished ...`.
-- A sink that fails to be republished fails its step: a `SinkError` failure row, exit 1, a
-  `step_failed` envelope; its sinks' records are left as they were.
+- Version 7: a sink that fails to be republished is owed, as a sink that is not published when
+  its step runs is ("Computed and published"): the cache hit keeps its result, and the sink's
+  record is the run hash `''`. In versions 3 to 6 it failed its step.
 - With no record (a database from before version 3), the step's latest successful
-  `materializations` row with `sinks_json` stands in for it.
+  `materializations` row with `sinks_json` stands in for it, unless that row's sinks were only
+  prepared or were owed (`"status":"prepared"`, `"status":"owed"`).
 - A record of a local sink path counts only on the host that wrote it; a remote URI counts from
   any host. Records are not shared through a server's ledger.
 - Version 2 never wrote the sinks of a cache hit: after code A, B, A the sink held B.

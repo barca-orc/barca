@@ -1,6 +1,13 @@
 # Computed and published
 
-Status: unapproved, unimplemented. Two principles were decided in the discussion of
+Status: unapproved for what is not implemented. The sink half (sinks prepared in the step,
+published by the run outside step capacity, a sink that is not published owed instead of failing
+its step, owed sinks in the run JSON and `barca status`) shipped in 0.48.0 and is owned by
+[artifact formats](../interfaces/artifact-formats.md#computed-and-published), with the decisions
+recorded in #1006 on 2026-11-17 and 2026-11-22. Still proposed, and not a contract: the store
+upload's materialization row written at computed, a configurable staging budget, and what a
+server's ledger reports before an upload is confirmed. The text below is the original draft.
+Two principles were decided in the discussion of
 [#951](https://github.com/barca-orc/barca/issues/951) on 2026-11-17 and are the premise of
 this document: a step being *computed* and its output being *published* are separate facts,
 and publication does not occupy step capacity. Everything else here (the rules, failure

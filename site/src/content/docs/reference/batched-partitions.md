@@ -151,8 +151,8 @@ def scored(retailer: list[str], cleaned: dict[str, pd.DataFrame]) -> dict:
   batch form (a list instead of a scalar) is a code change: its keys run once more.
 - **Per key:** `barca status`, `--partition` (it narrows first, then groups), `--refresh`,
   keyed sources (they decide which keys run; batching groups those), `cutoff=True` (each key's
-  bytes are hashed), sinks (a dataset sink writes one directory per key; on an object store
-  the keys of a call are uploaded 16 at once, [Sinks](/reference/sinks/)), `collect` (it reads
+  bytes are hashed), sinks (a dataset sink writes one directory per key; the keys are
+  published side by side after the call, [Sinks](/reference/sinks/)), `collect` (it reads
   every key's artifact), and a server's ledger (lookups and posts per key).
 - **One call is one step to run:** it runs in one worker; the calls of a node run in parallel up
   to the pool and the capacity. `weight=` applies per call (`batch="all"` with `weight=8` holds 8
@@ -176,8 +176,8 @@ def scored(retailer: list[str], cleaned: dict[str, pd.DataFrame]) -> dict:
   load_seconds, compute_seconds, split_seconds, write_seconds}`, and the run gains
   `metadata_seconds` on success. `compute` is the function call. A lazy table input is read during
   it, and a returned DuckDB relation runs during `split`, so read the two together for such a
-  step. `write` is writing and hashing each key's artifact and sinks; keys whose sinks upload
-  side by side share that time, so it is the time the calls spent, not a sum of uploads.
+  step. `write` is writing and hashing each key's artifact and preparing its sinks; publishing
+  them happens outside the call (`sink_seconds`).
 - **What is not counted:** a call that wrote no key (it raised, or every key failed) is not in
   these totals; its time is in its keys' `elapsed_seconds` as before. A key's `elapsed_seconds` is
   its share of the call plus its own write, not the time of a call of its own.

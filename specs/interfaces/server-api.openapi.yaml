@@ -6126,6 +6126,8 @@ components:
           $ref: '#/components/schemas/CacheReport'
         uploads:
           $ref: '#/components/schemas/Uploads'
+        sinks:
+          $ref: '#/components/schemas/Sinks'
         partition_selection:
           $ref: '#/components/schemas/PartitionSelection'
     PartitionSelection:
@@ -6220,6 +6222,28 @@ components:
       - nodes
       properties:
         pending:
+          type: integer
+          minimum: 0
+        error:
+          anyOf:
+          - type: string
+          - type: 'null'
+        nodes:
+          type: array
+          items:
+            type: string
+    Sinks:
+      type: object
+      additionalProperties: false
+      description: Sinks of this run's steps that were not published (#1006), present only
+        when one is owed. Every step succeeded and is recorded; the next run that reaches a
+        step publishes its owed sink from the cached result.
+      required:
+      - owed
+      - error
+      - nodes
+      properties:
+        owed:
           type: integer
           minimum: 0
         error:

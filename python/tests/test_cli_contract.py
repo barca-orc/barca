@@ -295,6 +295,8 @@ SINK_CASES: list[tuple[str, list[str], str, int]] = [
     ("get_sink", ["get", "exported", "pipeline.py", "--json"], "stdout", 0),
     ("history_sink", ["history", "RUN_ID", "--json"], "stdout", 0),
 ]
+# An asset whose `@sink` cannot be published (#1006): the run succeeds and reports it owed.
+SINK_OWED_CASE = ("get_sinks_owed", ["get", "exported", "pipeline.py", "--json"], "stdout", 0)
 ATTEMPT_CASES = [
     ("history_requeued", ["history", "RUN_ID", "--json"], "stdout", 0),
     ("history_attempt", ["history", "ATTEMPT_ID", "--json"], "stdout", 0),
@@ -309,6 +311,7 @@ ALL_CASES = (
     + CHANGED_CASES
     + [PARTITION_RUN_CASE]
     + SINK_CASES
+    + [SINK_OWED_CASE]
     + ATTEMPT_CASES
     + [CANCEL_CASE]
 )
@@ -688,6 +691,22 @@ def runs(tmp_path_factory) -> dict:
         s = command_schema(doc)
         shown = next(c[1] for c in SINK_CASES if c[0] == case)
         out[case] = (s, render_snapshot(shown, stream, code, s), proc)
+    owed_case = tmp_path_factory.mktemp("contract_sink_owed")
+    (owed_case / "pipeline.py").write_text(
+        "from barca import asset, sink\n"
+        "@asset()\n@sink('out.json')\ndef exported() -> dict:\n    return {'x': 1}\n"
+    )
+    # A directory at the sink's path: the sink cannot be published.
+    (owed_case / "out.json" / "theirs").mkdir(parents=True)
+    case, argv, stream, code = SINK_OWED_CASE
+    proc = subprocess.run(
+        [binary, *argv], cwd=owed_case, env=env, capture_output=True, text=True, timeout=RUN
+    )
+    assert proc.returncode == code, proc.stderr
+    doc = json.loads(proc.stdout)
+    assert doc["sinks"]["owed"] == 1 and doc["status"] == "success", doc
+    s = command_schema(doc)
+    out[case] = (s, render_snapshot(argv, stream, code, s), proc)
     from .served import Serve
 
     cancel_root = cwd / "cancel-project"
