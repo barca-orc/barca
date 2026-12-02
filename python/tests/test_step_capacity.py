@@ -347,3 +347,54 @@ def test_a_heavy_step_that_raises_keeps_its_worker_and_frees_its_capacity(tmp_pa
         "key=k4",
         "key=k6",
     ]
+
+
+def test_sensors_are_not_counted_against_the_capacity(tmp_path):
+    # #1160: a sensor is a poll, not a load. With a capacity of 1 the three sensors are polled
+    # together and the assets still run one at a time; a sensor that declares a weight counts.
+    write(
+        tmp_path,
+        """
+        from barca import asset, sensor
+
+        @sensor
+        def s1() -> int:
+            span("s1", 0.6); return 1
+
+        @sensor
+        def s2() -> int:
+            span("s2", 0.6); return 2
+
+        @sensor
+        def s3() -> int:
+            span("s3", 0.6); return 3
+
+        @sensor(weight=2)
+        def h1() -> int:
+            span("h1", 0.3); return 4
+
+        @sensor(weight=2)
+        def h2() -> int:
+            span("h2", 0.3); return 5
+
+        @asset(inputs={"a": s1})
+        def left(a: int) -> int:
+            span("left", 0.3); return a
+
+        @asset(inputs={"a": s2})
+        def right(a: int) -> int:
+            span("right", 0.3); return a
+
+        @asset(inputs={"a": left, "b": right, "c": s3, "d": h1, "e": h2})
+        def total(a: int, b: int, c: int, d: int, e: int) -> int:
+            return a + b + c + d + e
+        """,
+    )
+    out = cli(tmp_path, "get", "total", "p.py", "-o", "value", BARCA_CAPACITY="1").stdout
+    assert json.loads(out) == 15, out
+    seen = spans(tmp_path)
+    assert peak(seen, {"s1", "s2", "s3"}) == 3, seen
+    assert peak(seen, {"left", "right"}) == 1, seen
+    assert peak(seen, {"h1", "h2"}) == 1, seen
+    # A counted step never runs beside another counted step.
+    assert peak(seen, {"left", "right", "h1", "h2"}) == 1, seen

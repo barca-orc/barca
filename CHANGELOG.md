@@ -8,6 +8,21 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- **On a server, a request reads the sensors its scheduler polled (#1160).** Under `barca serve`
+  with the scheduler running, a run someone asked for (`POST /runs`, the web UI, `--server`, a
+  `get` or `run` beside the server) no longer polls a sensor that some schedule's ticks poll,
+  when its last observation was recorded since one of those ticks was last due. The step is
+  `cached` and the request sees the data as of the last tick. To poll, name something in
+  `--refresh` or run with `--local`. Ticks, runs outside a server, `--no-schedule` servers and
+  sensors no schedule polls are unchanged (`barca docs scheduling`).
+- **Sensors are not counted against `capacity` (#1160).** A sensor without a `weight=` above 1
+  takes nothing of a run's or a server's capacity, so `capacity = 1` no longer polls sensors
+  one at a time: they are polled together on up to as many workers as the machine has cores
+  (or the pool size, when it is set by hand). A sensor that must be counted declares
+  `weight=2` or more; there is no way to make one count 1 (`barca docs assets`, "Heavy steps").
+
 ### Features
 
 - **A step is recorded when it is computed, not when its upload is confirmed (#1006).** With an
@@ -17,16 +32,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   was not finished. A command started beside a live run leaves that run's uploads to it.
   During a run, `barca status` can show a just-computed node `unsynced` until its object is in
   the store.
-
-### Bug Fixes
-
-- **A server's ledger reports a result only once it is in the store (#1006).** `POST
-  /ledger/lookup` answered `exists: true` for a result the server had computed but not
-  uploaded yet (a failed or pending upload), sending another machine to fetch an object the
-  store did not have. It is now a miss until the upload is confirmed.
-
-### Features
-
 - **The sink staging limit is a setting (#1006).** `[execution] sink_staging_max_size` in
   barca.toml, or `BARCA_SINK_STAGING_MAX_SIZE`, sets how many bytes of prepared sinks may wait
   on local disk to be published before a step publishes its own sinks inside its slot. It was
@@ -34,9 +39,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Bug Fixes
 
-- **A finished run has its logs (#1164).** A run's output lines are recorded before its
-  terminal status, not after: a reader that saw the run finished (`GET /runs/{id}`,
-  `barca history <run>`) could get it without its log lines for a moment.
+- **A server's ledger reports a result only once it is in the store (#1006).** `POST
+  /ledger/lookup` answered `exists: true` for a result the server had computed but not
+  uploaded yet (a failed or pending upload), sending another machine to fetch an object the
+  store did not have. It is now a miss until the upload is confirmed.
+- **A finished run has its steps and logs (#1164).** `GET /runs/{id}` could answer with a
+  finished status and, for a moment, without the run's last steps and log lines: the server
+  read its database snapshot before the run's live status. It reads the status first, and a
+  run's output lines are recorded before its terminal status.
 
 ## 0.48.0 (2026-12-02)
 

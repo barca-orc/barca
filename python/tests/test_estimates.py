@@ -144,6 +144,19 @@ def test_estimates_are_within_the_stated_error_on_a_real_server(project, serve):
             "the chain to be fresh",
             timeout=60,
         )
+        # Edit while nothing runs and the next tick of `inbox` (every 10 seconds, on the
+        # clock) is a few seconds off. An edit that lands as a tick's run starts is read by
+        # the run after it, one interval later than an estimate made from the edited code
+        # says: that is the server loading the edit, not the estimate's error (#1167).
+        wait_until(
+            lambda: (
+                not server.get("/queue")["running"]
+                and not server.get("/queue")["queued"]
+                and 3.0 <= 10.0 - time.time() % 10.0 <= 7.0
+            ),
+            "a quiet moment between ticks",
+            timeout=60,
+        )
         edited = _edit(project, version)
         estimates: dict[str, float] = {}
         actual: dict[str, float] = {}

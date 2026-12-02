@@ -1070,6 +1070,11 @@ async fn open_run<'a, 'r>(
     .await?;
     state.decide_state.pinned = prepared.pinned.clone();
     state.decide_state.tick = request.rules.tick.clone();
+    if let Some(polling) = &request.options.polling
+        && request.rules.tick.is_none()
+    {
+        state.decide_state.polled_due = barca_decide::schedule::last_due(&prepared.dag, polling);
+    }
     Ok(RunSession {
         publisher: publisher::SinkPublisher::new(
             request.python,
@@ -1952,6 +1957,9 @@ pub struct RunOptions {
     pub host: std::sync::Arc<dyn barca_engine::run_host::RunHost>,
     /// `--batch` (RFC-0013): the run's override of the `batch=` of the nodes that declare one.
     pub batch: barca_engine::batch::BatchOverride,
+    /// Set by `barca serve` for a run its scheduler did not start, while the scheduler is
+    /// running: the run reads a sensor as the scheduler last polled it (#1160).
+    pub polling: Option<barca_decide::schedule::Polling>,
 }
 
 impl Default for RunOptions {
@@ -1962,6 +1970,7 @@ impl Default for RunOptions {
             trigger: barca_model::trigger::Trigger::default(),
             host: barca_engine::run_host::LocalHost::shared(),
             batch: barca_engine::batch::BatchOverride::default(),
+            polling: None,
         }
     }
 }

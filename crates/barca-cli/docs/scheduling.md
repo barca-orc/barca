@@ -15,7 +15,7 @@ Freshness says when each node is updated. Under `barca serve` (RFC-0008):
 |---|---|
 | `Schedule("<cron>")` | Fires on a cron schedule while `barca serve` is running. |
 | `Always` (default for assets/tasks) | Brought up to date at each tick of a scheduled node above it, and at each tick that polls an unscheduled sensor above it, in that tick's run. |
-| `Manual` (default for sensors) | Refreshed by hand only: never by a tick, and never by a request for something below it, which reads its current result. A sensor is the exception: every run that needs its value polls it, whatever its freshness. |
+| `Manual` (default for sensors) | Refreshed by hand only: never by a tick, and never by a request for something below it, which reads its current result. A sensor is the exception: a run that needs its value polls it, whatever its freshness (on a server, a request reads what the scheduler polled: see "A request reads what the scheduler polled"). |
 
 ```python
 from pathlib import Path
@@ -153,6 +153,32 @@ poll is the only step that runs: `fast` and `side` are cache hits.
 `barca get` and `barca run` are unchanged: a request computes its target and what the target
 reads, never what is beside it.
 
+### A request reads what the scheduler polled
+
+Under `barca serve` with the scheduler running, a run someone asked for (`POST /runs`, the web
+UI, a `--server` client, a `barca get` or `barca run` beside the server) does not poll a sensor
+the scheduler keeps polled. It reads the sensor's last observation: the sensor's step is
+`cached`, with the detail `polled by the scheduler since its last tick was due: that
+observation is read as it is; name it in --refresh to poll it now`, and what is below the
+sensor is decided against that observation.
+
+- **Which sensors.** A sensor with a `Schedule` of its own, and a sensor that a tick's run
+  polls ("A sensor a tick polls", above). A sensor no schedule polls is polled by every request.
+- **When.** The observation was recorded at or after the latest instant one of those ticks was
+  due. With two schedules polling the sensor that is the later of the two. When the
+  observation is older (the tick is still queued or running, was skipped, failed, or its
+  schedule is paused), the request polls the sensor itself.
+- **What a request then sees** is the data as of the last tick: behind by at most one interval
+  of the fastest schedule that polls the sensor. Schedule the sensor as often as a request
+  must be current.
+- **A request with `--refresh` or `--refresh-all` polls** every sensor it needs.
+- **Everything else polls as before**: a tick, a run outside a server (`--local`, or no server
+  running), a server started with `--no-schedule` or `--read-only`, and a partitioned sensor.
+- `--dry-run` and `barca status` do not apply this rule: they report the sensor's step as one
+  that runs (`sensor`).
+- `timings.sensors` in the run's JSON counts the sensors that were polled, so a request that
+  read all of them reports 0.
+
 The cache is keyed by the sensor's value, not by time. A sensor that returns to a value it had
 before (a row count, a status flag) brings back the result computed for that value. Return
 something that identifies the version of the data, such as an etag or a last-modified time. A
@@ -222,7 +248,8 @@ every run reads: once `report` is up to date against it, it is `cached` and its 
 A `Manual` node that has never been computed cannot be read. `barca get report` is then a usage
 error (exit 2) whose remediation is that command; under a tick, the nodes that read it are
 reported `blocked` in the run (a `skipped` step with reason `blocked`) and the tick is not an
-error. Sensors are polled whenever a run needs them, whatever their freshness. A partitioned
+error. Sensors are polled whenever a run needs them, whatever their freshness (on a server, a
+request reads what the scheduler polled, below). A partitioned
 `Manual` node is not pinned yet: it is computed like an `Always` node.
 
 `POST /runs` (and `--server`) runs what `barca get` or `barca run` would run, so a `Manual` node

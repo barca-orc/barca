@@ -75,6 +75,7 @@ impl Fixture {
         for pool_size in [1, 2, 8] {
             let sizing = crate::sizing::Sizing {
                 pool_size,
+                sensor_pool: pool_size,
                 pool_source: "cores",
                 capacity: pool_size,
                 capacity_source: "pool size",
@@ -84,6 +85,7 @@ impl Fixture {
         let selection = crate::selection::PartitionSelection::parse("region=emea").unwrap();
         let sizing = crate::sizing::Sizing {
             pool_size: 4,
+            sensor_pool: 4,
             pool_source: "cores",
             capacity: 4,
             capacity_source: "pool size",

@@ -141,7 +141,8 @@ recompute it:
   error that lists the assets you can refresh.
 - A `Manual` node that has never been computed cannot be read: the command exits 2 and the
   remediation is the command that computes it. `--dry-run` predicts the same.
-- Sensors are polled whenever a run needs them, whatever their freshness. A partitioned `Manual`
+- Sensors are polled whenever a run needs them, whatever their freshness (under `barca serve`,
+  a request reads what the scheduler polled: `barca docs scheduling`). A partitioned `Manual`
   node is not pinned yet: it is checked like any other asset. Its keys' bytes count below it as
   an unpartitioned one's do, so refreshing one key with new bytes
   (`--partition region=emea --refresh sales`) makes that key of what reads it stale.

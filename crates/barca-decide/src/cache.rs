@@ -206,6 +206,9 @@ pub enum Held {
     Pinned,
     /// This refresh already has a matching result produced after acceptance.
     RefreshedByThisRun,
+    /// A sensor the scheduler of this server polled since its last tick was due (#1160): a
+    /// run someone asked for reads that observation instead of polling again.
+    Polled,
 }
 
 impl Held {
@@ -220,6 +223,10 @@ impl Held {
             Held::CutoffUnchanged => "unchanged cutoff bytes: refresh propagation stopped",
             Held::UpToDate => "up to date: its last successful run used these inputs",
             Held::RefreshedByThisRun => "matching output computed since this refresh was accepted",
+            Held::Polled => {
+                "polled by the scheduler since its last tick was due: that observation is read \
+                 as it is; name it in --refresh to poll it now"
+            }
             Held::Pinned => {
                 "pinned: its pinned materialization is read as it is and never recomputed; \
                  `barca unpin` it to compute it again"
@@ -327,6 +334,12 @@ pub struct DecideState {
     /// a dry run seeds it from each one's last recorded output.
     pub sensor_outputs: HashMap<String, String>,
     pub sensor_previous: HashMap<String, OutputRef>,
+    /// On a server whose scheduler is running, for a run it did not start: when a tick that
+    /// polls each sensor was last due ([`crate::schedule::last_due`]), by base id.
+    pub polled_due: HashMap<String, chrono::DateTime<chrono::Utc>>,
+    /// The sensors of this run read as the scheduler last polled them, with that observation,
+    /// by display id.
+    pub read_sensors: HashMap<String, OutputRef>,
     /// `Manual` nodes read as they are in this run (RFC-0008), by base id.
     pub pinned: HashMap<String, crate::freshness::Pin>,
     partition_pins: Option<BTreeMap<String, db::AssetPin>>,
@@ -917,7 +930,17 @@ pub async fn decide_step(
             }
             return Ok((step, Decision::Run(RunReason::Task)));
         }
-        Some(barca_model::NodeKind::Sensor) => return Ok((step, Decision::Run(RunReason::Sensor))),
+        Some(barca_model::NodeKind::Sensor) => {
+            if let Some(oref) = state.read_sensors.get(&display_id) {
+                let decision = Decision::Cached {
+                    oref: oref.clone(),
+                    stale_root: None,
+                    held: Some(Held::Polled),
+                };
+                return Ok((step, decision));
+            }
+            return Ok((step, Decision::Run(RunReason::Sensor)));
+        }
         _ => {}
     }
 

@@ -140,8 +140,9 @@ impl WorkerPool {
     /// it is resumed there is one worker more than `pool_size`. The one that goes is whichever
     /// has no step leased, now or when it next finishes its batch: never one in the middle of
     /// a step.
-    pub(super) fn retire_surplus(&mut self) {
-        while self.workers.len() + self.pending.len() > self.config.pool_size.max(1) {
+    pub(super) fn retire_surplus(&mut self, coord: &Coordinator) {
+        let strength = self.strength(coord);
+        while self.workers.len() + self.pending.len() > strength {
             let Some(idle) = self
                 .workers
                 .iter()
@@ -161,9 +162,7 @@ impl WorkerPool {
     /// `pool_size` in all. A one-step run starts one worker. None is waited for.
     pub(super) fn start_workers(&mut self, coord: &Coordinator, cost: &CostModel) {
         let room = self
-            .config
-            .pool_size
-            .max(1)
+            .strength(coord)
             .saturating_sub(self.workers.len() + self.pending.len());
         if room == 0 {
             return;

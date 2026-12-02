@@ -24,8 +24,11 @@ pub(crate) async fn view_page(
     limit: Option<usize>,
     offset: usize,
 ) -> Result<RunView, ApiError> {
-    let snapshot = state.reads.snapshot_db().await?;
+    // The live status is read before the snapshot is taken (#1164): a run seen finished here
+    // then has its last writes (its steps, outcome and logs) in the snapshot. The other way
+    // round, a terminal status could accompany a snapshot from before them.
     let live = state.runs.registry.get(id).map(|r| live_of(state, &r));
+    let snapshot = state.reads.snapshot_db().await?;
     let events = live
         .as_ref()
         .and_then(|run| state.runs.events.get(&run.handle))

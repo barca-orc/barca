@@ -88,6 +88,7 @@ impl Run {
             sink_staging_budget: None,
             python: python.to_path_buf(),
             pool_size: 1,
+            sensor_pool: 1,
             capacity: capacity.total() as usize,
             host: Arc::new(ServeHost::new(
                 Some(capacity.clone()),

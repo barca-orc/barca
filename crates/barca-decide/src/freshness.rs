@@ -776,6 +776,37 @@ mod tests {
         }
     }
 
+    /// #1160: a sensor some schedule's ticks poll has the latest instant one was due; a
+    /// sensor no schedule polls, and a node that is not a sensor, have none.
+    #[test]
+    fn a_polled_sensor_has_the_latest_instant_a_tick_that_polls_it_was_due() {
+        use chrono::TimeZone;
+        let d = dag(&[
+            node("feed", 's', "manual", &[]),
+            node("fast", 'a', "*/5 * * * *", &["feed"]),
+            node("hourly", 'a', "0 * * * *", &["feed"]),
+            node("own", 's', "0 0 * * *", &[]),
+            node("loose", 's', "manual", &[]),
+            node("beside", 'a', "always", &["loose"]),
+        ]);
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 2, 10, 7, 30)
+            .unwrap();
+        let due = crate::schedule::last_due(
+            &d,
+            &crate::schedule::Polling {
+                zone: crate::schedule::Zone::Utc,
+                now,
+            },
+        );
+        let at = |h, m| chrono::Utc.with_ymd_and_hms(2026, 12, 2, h, m, 0).unwrap();
+        let mut got: Vec<(&str, chrono::DateTime<chrono::Utc>)> =
+            due.iter().map(|(k, v)| (short_name(k), *v)).collect();
+        got.sort();
+        // `feed` is polled every five minutes and every hour: the later of the two.
+        assert_eq!(got, [("feed", at(10, 5)), ("own", at(0, 0))]);
+    }
+
     #[test]
     fn the_walk_from_a_polled_sensor_passes_manual_nodes_and_stops_at_a_schedule() {
         let d = dag(&[

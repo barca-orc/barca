@@ -70,6 +70,24 @@ pub(super) async fn decide_phase(ctx: DecidePhase<'_>) -> Result<Phase, BarcaErr
             if let Some((revision, output)) = cache.previous_observation(&id).await? {
                 let output = barca_decide::cache::accept_cache_hit(store, &id, output);
                 decide_state.sensor_outputs.insert(id.clone(), revision);
+                // On a server, a run someone asked for reads the observation the scheduler
+                // made since a tick that polls this sensor was last due (#1160). A refresh
+                // polls, and so does a run when a tick is late, was skipped or failed.
+                if matches!(policy, CachePolicy::CacheAware)
+                    && step.partition_keys.is_empty()
+                    && let Some(due) = decide_state.polled_due.get(step.step_id.base_id())
+                    && cache
+                        .last_observed_at(&id)
+                        .await?
+                        .and_then(|at| {
+                            // To the second; newer rows carry a fraction after it.
+                            let seconds = at.get(..19).unwrap_or(&at);
+                            chrono::NaiveDateTime::parse_from_str(seconds, "%Y-%m-%d %H:%M:%S").ok()
+                        })
+                        .is_some_and(|at| at.and_utc().timestamp() >= due.timestamp())
+                {
+                    decide_state.read_sensors.insert(id.clone(), output.clone());
+                }
                 decide_state.sensor_previous.insert(id, output);
             }
         }

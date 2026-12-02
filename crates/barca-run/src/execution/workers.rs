@@ -139,6 +139,7 @@ pub(super) async fn start_workers(
             .resolve(&cfg.project_root.join(".barca")),
         python: python.to_path_buf(),
         pool_size,
+        sensor_pool: prepared.sensor_pool,
         capacity: prepared.capacity,
         host: request.options.host.clone(),
         run_id: run_id.clone(),

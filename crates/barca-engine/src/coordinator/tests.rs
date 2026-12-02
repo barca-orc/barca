@@ -1303,7 +1303,10 @@ fn weighted(name: &str, weight: u32) -> ItemSpec {
 
 #[test]
 fn a_weight_above_the_capacity_counts_as_all_of_it() {
-    assert_eq!(effective_weight(0, 4), 1);
+    // A sensor that is not counted (#1160) takes nothing, whatever is running.
+    assert_eq!(effective_weight(0, 4), 0);
+    assert!(fits(4, 0, 4));
+    assert_eq!(effective_weight(1, 4), 1);
     assert_eq!(effective_weight(3, 4), 3);
     assert_eq!(effective_weight(9, 4), 4);
     assert!(fits(2, 2, 4));
@@ -1454,4 +1457,58 @@ fn worker_failure_diagnostics_keep_first_cause_with_bounded_copies() {
             .values()
             .all(|error| error.len() <= WORKER_ERROR_BYTES)
     );
+}
+
+/// #1160: a sensor is a poll, not a load. Without a `weight=` above 1 it does not count against
+/// the capacity, so `capacity = 1` does not make a run poll its sensors one at a time; a sensor
+/// that declares a weight counts as any step does.
+#[test]
+fn a_sensor_without_a_weight_is_not_counted_against_the_capacity() {
+    use barca_compile::planner::{Phase, PhaseReason, StreamStep, WorkerStream};
+    use barca_model::{NodeKind, StepId};
+
+    let step = |name: &str, kind: NodeKind, weight: u32| StreamStep {
+        step_id: StepId::unpartitioned(format!("f:{name}")),
+        kind,
+        function_name: std::sync::Arc::from(name),
+        source_file: std::sync::Arc::from("f"),
+        inputs: HashMap::new(),
+        pending_partitions: HashMap::new(),
+        serializer: None,
+        sinks: vec![],
+        run_hashes: HashMap::new(),
+        timeout_seconds: 300,
+        retries: 0,
+        weight,
+        retry_backoff_seconds: 0.0,
+        partition_keys: vec![],
+        param_types: HashMap::new(),
+        return_type: None,
+        keyed: Default::default(),
+    };
+    let phase = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![
+                step("s1", NodeKind::Sensor, 1),
+                step("s2", NodeKind::Sensor, 1),
+                step("s3", NodeKind::Sensor, 1),
+                step("heavy_sensor", NodeKind::Sensor, 2),
+                step("a", NodeKind::Asset, 1),
+            ],
+        }],
+    };
+    let mut c = Coordinator::new();
+    c.load_phase(&phase, &HashMap::new());
+    let weight = |c: &Coordinator, name: &str| c.item(id_of(c, &format!("f:{name}"))).spec.weight;
+    assert_eq!(weight(&c, "s1"), 0);
+    assert_eq!(weight(&c, "heavy_sensor"), 2);
+    assert_eq!(weight(&c, "a"), 1);
+    // Under a capacity of 1 with nothing running, every uncounted sensor is admitted; the
+    // sensor with a weight is not admitted beside a running step.
+    let mut running = 1;
+    let started = admit(&mut c, &mut running, 1);
+    assert_eq!(started.len(), 3, "the three uncounted sensors");
+    assert_eq!(running, 1, "they took nothing");
 }

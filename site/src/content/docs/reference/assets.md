@@ -379,11 +379,18 @@ def embed_c() -> dict:
   weight-1 steps can run beside one of them.
 - The **pool size** is how many worker processes a run starts at most: `BARCA_POOL_SIZE`, else
   `[execution] pool_size` in barca.toml, else the available cores, or the capacity when it is
-  smaller (every step weighs at least 1, so no more than `capacity` steps ever run at once, and
-  a worker past that would only start and import the project). Under `barca serve` with a
+  smaller (every asset and task weighs at least 1, so no more than `capacity` of them ever run
+  at once, and a worker past that would only start and import the project). Under `barca serve` with a
   server capacity (below), that bounds it too. Weights above 1 do not shrink the pool further:
   workers start only for the steps the capacity admits. With `capacity = 1` and nothing else
   set, a run starts one worker.
+- **Sensors are not counted.** A sensor is a poll, not a load: one that declares no `weight=`
+  above 1 takes nothing of the capacity, a run's or a server's. With `capacity = 1` a run
+  still polls its sensors together, on as many workers as the machine has cores (or the pool
+  size, when `BARCA_POOL_SIZE` or `[execution] pool_size` sets it); the workers over the pool
+  size stop when the sensors are done. `@sensor(weight=2)` or more counts as any step does.
+  A sensor queued behind a heavy step that is waiting for room waits with it. Before 0.49.0 a
+  sensor counted 1, so `capacity = 1` polled them one at a time.
 - `weight=` is a whole number of at least 1; anything else is a parse error (exit 2). It is
   accepted on `@asset`, `@task` and `@sensor`. It is not part of the run hash: changing it
   re-runs nothing and outputs and cache decisions are the same at any weight or capacity.
@@ -579,7 +586,10 @@ turns the warning off.
 
 `@sensor` observes external state and has no inputs. It is polled whenever a run needs
 it, including with its default `Manual` freshness. Use `Schedule(...)` for its own ticks
-under `barca serve`. `Always` is also accepted; sensors are polled either way.
+under `barca serve`. `Always` is also accepted; sensors are polled either way. Under `barca
+serve` with the scheduler running, a request reads a sensor the scheduler polled since its last
+tick was due instead of polling it again ([Scheduling With Cron](/scheduling/), "A request reads what the
+scheduler polled").
 
 | Return | Meaning |
 | --- | --- |
