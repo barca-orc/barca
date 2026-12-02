@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.51.0 (2026-12-02)
+
 ### Breaking
 
 - **Scheduled runs get a share of a server's capacity (#1105).** With `[server] capacity` and
