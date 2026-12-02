@@ -213,6 +213,10 @@ pub async fn run_view(req: RunViewRequest<'_>) -> Result<Option<RunDraft>, Barca
         Some(LiveRun {
             outcome: Some(_), ..
         }) => None,
+        // The server still holds the run as in progress: it is reported as that, whatever a
+        // database read a moment later already says (#1164). Its recorded outcome is read
+        // once the server has made the run's end known, so no answer is half of each.
+        Some(run) if run.status.in_progress() => None,
         _ => db::get_run_outcome(read_path, id)
             .await?
             .and_then(|text| Outcome::from_text(text).ok()),

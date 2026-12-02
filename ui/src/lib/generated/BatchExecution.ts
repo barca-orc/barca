@@ -21,6 +21,24 @@ compute_seconds: number,
  */
 split_seconds: number,
 /**
+ * Of `split_seconds` (#1104), for a table DuckDB split: its partitioned write, in which
+ * a returned relation's own query runs.
+ */
+split_copy_seconds: number,
+/**
+ * Of `split_seconds`: rewriting, sorted, the keys the write could not leave in one
+ * sorted file.
+ */
+split_reorder_seconds: number,
+/**
+ * How many keys that second pass rewrote.
+ */
+split_reordered_keys: bigint,
+/**
+ * How many keys had no rows: one empty table is encoded per call and copied for them.
+ */
+split_empty_keys: bigint,
+/**
  * Writing and hashing each key's artifact and sinks, in the worker.
  */
 write_seconds: number, };

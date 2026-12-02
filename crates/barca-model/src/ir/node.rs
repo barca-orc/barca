@@ -71,6 +71,10 @@ pub struct NodeDecl {
     /// its run hash, so a rerun that writes the same bytes leaves them cached (#628). Not part
     /// of its own run hash; see `barca_service::cache::is_cutoff`.
     pub cutoff: bool,
+    /// `extra_keys="drop"` on a node with `batch=` (#668): what a batched call returns for keys
+    /// outside the call is left out instead of failing the call. Not part of the run hash.
+    #[serde(default)]
+    pub drop_extra_keys: bool,
 }
 
 // ─── Fingerprint ─────────────────────────────────────────────────────────────

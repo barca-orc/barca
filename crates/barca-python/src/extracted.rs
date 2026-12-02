@@ -84,6 +84,10 @@ pub struct ExtractedNode {
     /// of its own run hash; see `barca_service::cache::is_cutoff`.
     #[serde(default)]
     pub cutoff: bool,
+    /// `extra_keys="drop"` on a node with `batch=` (#668): what a batched call returns for keys
+    /// outside the call is left out instead of failing the call. Not part of the run hash.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_extra_keys: bool,
     /// Base backoff in seconds between attempts; delay = `retry_backoff_seconds * attempt`.
     pub retry_backoff_seconds: f64,
     /// Human-readable description.

@@ -180,6 +180,10 @@ impl RunResults {
         total.load_seconds += phases.load_seconds;
         total.compute_seconds += phases.compute_seconds;
         total.split_seconds += phases.split_seconds;
+        total.split_copy_seconds += phases.split_copy_seconds;
+        total.split_reorder_seconds += phases.split_reorder_seconds;
+        total.split_reordered_keys += phases.split_reordered_keys;
+        total.split_empty_keys += phases.split_empty_keys;
     }
 
     /// What the run's publisher made of the sinks the steps prepared: each step's recorded

@@ -291,6 +291,17 @@ fn try_extract_function(
             fix: "write cutoff=True or cutoff=False (see `barca docs cache`)".to_string(),
         }
     })?;
+    let drop_extra_keys = extract_extra_keys(&keywords, source).map_err(|(offset, message)| {
+        ParseError::InvalidArguments {
+            file: file_path.to_string(),
+            function: func.name.to_string(),
+            line: source[..offset].matches('\n').count() + 1,
+            message,
+            fix: "write extra_keys=\"drop\" or extra_keys=\"error\" (the default), on a \
+                      node that declares batch= (see `barca docs batched-partitions`)"
+                .to_string(),
+        }
+    })?;
     let batch = extract_batch(func, &keywords, source, &names.barca, &partitions).map_err(
         |(offset, message)| ParseError::InvalidArguments {
             file: file_path.to_string(),
@@ -358,6 +369,7 @@ fn try_extract_function(
         weight,
         deterministic,
         cutoff,
+        drop_extra_keys,
         retry_backoff_seconds,
         description,
         tags,
@@ -933,6 +945,34 @@ fn extract_weight(keywords: &[&Keyword], source: &str) -> Result<u32, (usize, St
             "weight= must be a whole number of at least 1, got `{}`",
             source
                 .get(kw.value.range().start().to_usize()..kw.value.range().end().to_usize())
+                .unwrap_or("?")
+        ),
+    ))
+}
+
+/// `extra_keys="drop"|"error"` (#668): a string literal, `"error"` when not written. True for
+/// `"drop"`. Anything else is refused rather than read as the default.
+fn extract_extra_keys(keywords: &[&Keyword], source: &str) -> Result<bool, (usize, String)> {
+    let Some(kw) = keywords
+        .iter()
+        .find(|kw| kw.arg.as_ref().map(|a| a.as_str()) == Some("extra_keys"))
+    else {
+        return Ok(false);
+    };
+    if let Expr::StringLiteral(s) = &kw.value {
+        match s.value.to_str() {
+            "drop" => return Ok(true),
+            "error" => return Ok(false),
+            _ => {}
+        }
+    }
+    let range = kw.value.range();
+    Err((
+        range.start().to_usize(),
+        format!(
+            "extra_keys= must be \"drop\" or \"error\", got `{}`",
+            source
+                .get(range.start().to_usize()..range.end().to_usize())
                 .unwrap_or("?")
         ),
     ))

@@ -252,6 +252,7 @@ mod tests {
             timeout_seconds: 300,
             retries: 1,
             cutoff: false,
+            drop_extra_keys: false,
             weight: 1,
             deterministic: true,
             retry_backoff_seconds: 0.0,

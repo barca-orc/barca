@@ -20,11 +20,46 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Bug Fixes
 
+- **A run that has just ended is read whole (#1164).** From 0.49.0, the first `GET
+  /runs/{id}` after a run ended could say it had finished and leave out its per-node summary
+  (`explanation.counts.nodes`, the nodes that never started): the server paired a database
+  read that already had the outcome with a live state that did not. A run the server still
+  holds as in progress is now reported as in progress until its end is known.
+- **A server killed just after it began to drain requeues its runs (#628).** On SIGTERM the
+  server reported `draining` in `GET /health` before it had recorded the runs in flight as
+  draining, so a kill in between left them to be recorded `interrupted` by the next server
+  instead of started again. The runs are now marked on disk first.
+- **A read during `barca state restore` no longer fails.** The restore moved the current
+  database aside and then moved the restored copy in, so for a moment there was no database:
+  a command reading then (`barca stats`, `barca logs`) exited 3 with `failed to open DB`. The
+  restored copy now replaces the database in one rename.
 - **A server's run no longer repeats a step another of its runs finished meanwhile (#654).** A
   run that reaches a step after another run of the server computed it takes that result. The
   server remembered only the last 4,096 finished steps for this, so a run that overlapped a
   larger one executed some of them again; a finished step is now kept for as long as a run
   that was going when it finished is still going (up to 262,144).
+
+### Documentation
+
+- **RFC-0017, one artifact per batched call (#1104): a draft.** A design for a batched call
+  that writes one sorted parquet file with each key as a row range, and what it would change
+  for readers, hashes, eviction and the store. Not implemented and not committed to.
+
+### Performance
+
+- **A batched call's keys with no rows are encoded once (#1104).** They hold the same empty
+  table: it is encoded for the first of them and its bytes copied for the others, the same
+  bytes an encode of each gave. `batch_execution` gains `split_copy_seconds`,
+  `split_reorder_seconds`, `split_reordered_keys` and `split_empty_keys`, which say what the
+  split spent in DuckDB's write and in its second pass.
+
+### Features
+
+- **A batched call's keys outside the call: all named, and `extra_keys="drop"` (#668).** The
+  error for a batched call that returns a result or rows for keys that are not its own now
+  names those keys (the first ten, then a count) and the call's keys, not only the first.
+  `extra_keys="drop"` beside `batch=` leaves them out with a warning instead of failing the
+  call. Experimental (`barca docs batched-partitions`).
 
 ## 0.50.0 (2026-12-02)
 
