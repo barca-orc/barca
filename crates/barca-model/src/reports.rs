@@ -125,6 +125,21 @@ pub struct UploadsReport {
     pub nodes: Vec<String>,
 }
 
+/// What a run did not publish to its `@sink`s: the run JSON's `sinks` object (#1006). Every
+/// step's result is recorded; a sink that is owed is published by the next run that reaches
+/// its step, from the step's cached artifact.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct SinksReport {
+    /// How many sinks of this run's steps are owed (a key of a partitioned asset is a step).
+    pub owed: usize,
+    /// Why: the first failure, `null` when there is none.
+    pub error: Option<String>,
+    /// The steps (partition keys included) whose sinks are owed, sorted.
+    #[serde(default)]
+    pub nodes: Vec<String>,
+}
+
 /// A plan-time warning about one step, found by static analysis (no user code is imported).
 ///
 /// `get`, `run`, their `--dry-run` and `plan` report the same list for the same plan: one line

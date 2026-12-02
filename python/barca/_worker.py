@@ -541,7 +541,16 @@ def _materialize(
             # Sinks are written after the step's own duration is stamped: their time is reported
             # beside it (`sink_seconds`, #1004), never inside `elapsed_seconds`.
             sink_started = time.perf_counter()
-            sink_outcomes = _sinks.write_sinks(result, step, node_id, fmt, sink_source)
+            # Under a coordinator the sinks are prepared here, as local files, and published
+            # by the run's publisher after the step is reported: no step waits for a sink's
+            # destination (#1006). A parallel() branch's file is not a result and has no sink.
+            staging = _sinks.staging_root()
+            if staging is not None and not _sinks.over_budget(staging):
+                sink_outcomes = _sinks.prepare_sinks(
+                    result, step, node_id, fmt, sink_source, staging
+                )
+            else:
+                sink_outcomes = _sinks.write_sinks(result, step, node_id, fmt, sink_source)
             artifact["sinks"] = sink_outcomes
             artifact["sink_seconds"] = time.perf_counter() - sink_started
     finally:

@@ -127,6 +127,7 @@ pub(super) async fn start_workers(
             .upload_snapshots
             .as_ref()
             .map(|s| s.prefix.to_string_lossy().into_owned()),
+        sink_staging: Some(started.sink_staging.to_string_lossy().into_owned()),
         python: python.to_path_buf(),
         pool_size,
         capacity: prepared.capacity,

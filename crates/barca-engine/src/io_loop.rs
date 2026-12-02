@@ -60,6 +60,9 @@ use shared::{Share, Steps, share_changed, share_due};
 
 pub struct IoConfig {
     pub upload_snapshot_prefix: Option<String>,
+    /// Where the run's steps prepare their sinks for the run's publisher (#1006); `None`
+    /// when nothing publishes them, and each step writes its own.
+    pub sink_staging: Option<String>,
     pub python: PathBuf,
     pub pool_size: usize,
     /// The most the weights of the steps running at once may add up to (#436): the pool size

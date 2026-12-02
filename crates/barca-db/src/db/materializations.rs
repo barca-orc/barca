@@ -717,6 +717,26 @@ impl StepInsert {
     }
 }
 
+/// What became of the sinks of a step of `run_id` whose row was written when the step finished,
+/// with its sinks prepared and not yet published (#1006): their final outcomes, and the time
+/// they took with their publication.
+pub(crate) async fn set_published_sinks(
+    conn: &Connection,
+    run_id: &str,
+    node_id: &str,
+    run_hash: &str,
+    sinks_json: &str,
+    sink_seconds: Option<f64>,
+) -> Result<(), libsql::Error> {
+    conn.execute(
+        "UPDATE materializations SET sinks_json = ?1, sink_seconds = ?2 \
+         WHERE run_id = ?3 AND node_id = ?4 AND run_hash = ?5 AND status = 'success'",
+        libsql::params![sinks_json, sink_seconds, run_id, node_id, run_hash],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Record the attempt, with no cache identity, artifact, observation or successful result.
 pub(crate) async fn insert_task_skip(
     conn: &Connection,

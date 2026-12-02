@@ -318,7 +318,11 @@ every database from before 0.29.2 (#629):
   SQLite's `datetime('now')` format). A cache hit under another run hash republishes the sink
   ([artifact-formats.md](artifact-formats.md), "Sink publication"). A database without it reads
   as having no rows, and the step's latest successful row with `sinks_json` stands in. Older
-  binaries ignore the table.
+  binaries ignore the table. From 0.48.0 (#1006) a `run_hash` of `''` records a sink that is
+  owed: it was not published, matches no result, and is published by the next run that reaches
+  its step. An entry of `sinks_json` has `status` `ok`, `owed` (with `error`) or, on a row of a
+  run that ended before its publisher answered, `prepared`; a row with a `prepared` or `owed`
+  entry does not stand in for a missing record.
 - `asset_pins (node_id, run_hash, pinned_at, pinned_by, reason)` (0.41.0, `barca docs pins`),
   primary key `node_id`: an asset held at the successful materialization with `run_hash`.
   `pinned_at` is RFC 3339 UTC; `pinned_by` (`user@host` or `token:<name>`) and `reason` are

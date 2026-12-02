@@ -17,6 +17,9 @@ pub(super) struct RunResults {
     pub(super) sinks: HashMap<String, String>,
     /// What each step's sinks hold after this run (`barca_db::sink_publications`).
     pub(super) publications: Vec<barca_db::sink_publications::Publication>,
+    /// Sinks that were not published: (step, declared sink path, why), in the order found.
+    /// Their steps are recorded; the next run publishes them (#1006).
+    pub(super) owed_sinks: Vec<(String, String, String)>,
     pub(super) timings: HashMap<String, (Option<f64>, Option<u64>)>,
     /// Rows each executed step's tabular result holds, when its worker counted them.
     pub(super) rows: HashMap<String, u64>,
@@ -179,8 +182,68 @@ impl RunResults {
         total.split_seconds += phases.split_seconds;
     }
 
-    /// What the steps that ran and wrote their sinks published: each declared sink of the
-    /// node holds the step's run hash.
+    /// What the run's publisher made of the sinks the steps prepared: each step's recorded
+    /// sink outcomes say whether the sink is at its path, and one that is not is owed.
+    pub(super) fn settle_sinks(&mut self, published: Vec<super::publisher::Published>) {
+        for done in published {
+            if let Some(recorded) = self.sinks.get_mut(&done.node_id)
+                && let Ok(serde_json::Value::Array(mut outcomes)) =
+                    serde_json::from_str::<serde_json::Value>(recorded)
+            {
+                for outcome in outcomes.iter_mut().filter_map(|o| o.as_object_mut()) {
+                    let prepared = outcome.get("status").and_then(|v| v.as_str())
+                        == Some("prepared")
+                        && outcome.get("sink").and_then(|v| v.as_str()) == Some(&done.sink);
+                    if !prepared {
+                        continue;
+                    }
+                    // Where the files waited is of no use once they are gone.
+                    outcome.remove("publish");
+                    let prepare = outcome.get("seconds").and_then(|v| v.as_f64());
+                    outcome.insert(
+                        "seconds".into(),
+                        (prepare.unwrap_or(0.0) + done.seconds).into(),
+                    );
+                    match &done.error {
+                        None => outcome.insert("status".into(), "ok".into()),
+                        Some(error) => {
+                            outcome.insert("error".into(), error.clone().into());
+                            outcome.insert("status".into(), "owed".into())
+                        }
+                    };
+                    break;
+                }
+                *recorded = serde_json::Value::Array(outcomes).to_string();
+            }
+            *self.sink_seconds.entry(done.node_id.clone()).or_default() += done.seconds;
+            if let Some(error) = done.error {
+                self.owed_sinks.push((done.node_id, done.sink, error));
+            }
+        }
+    }
+
+    /// The run JSON's `sinks` object: `None` when every sink is at its path.
+    pub(super) fn sinks_report(&self) -> Option<barca_store::results::SinksReport> {
+        if self.owed_sinks.is_empty() {
+            return None;
+        }
+        let mut nodes: Vec<String> = self
+            .owed_sinks
+            .iter()
+            .map(|(id, _, _)| id.clone())
+            .collect();
+        nodes.sort();
+        nodes.dedup();
+        Some(barca_store::results::SinksReport {
+            owed: self.owed_sinks.len(),
+            error: self.owed_sinks.first().map(|(_, _, error)| error.clone()),
+            nodes,
+        })
+    }
+
+    /// What the steps that ran published: each declared sink of the node holds the step's
+    /// run hash. A sink that is owed is recorded as holding nothing barca knows of
+    /// ([`barca_db::sink_publications::OWED`]), so the next run publishes it.
     pub(super) fn note_written_sinks(&mut self, dag: &Dag, run_hashes: &HashMap<String, String>) {
         let mut ids: Vec<&String> = self.sinks.keys().collect();
         ids.sort();
@@ -192,11 +255,19 @@ impl RunResults {
                 continue;
             };
             for sink in &node.decl.sinks {
+                let owed = self
+                    .owed_sinks
+                    .iter()
+                    .any(|(node_id, path, _)| node_id == id && path == &sink.path);
                 self.publications
                     .push(barca_db::sink_publications::Publication {
                         node_id: id.clone(),
                         sink: sink.path.clone(),
-                        run_hash: run_hash.clone(),
+                        run_hash: if owed {
+                            barca_db::sink_publications::OWED.to_string()
+                        } else {
+                            run_hash.clone()
+                        },
                     });
             }
         }
@@ -309,5 +380,84 @@ impl RunResults {
             task_skips: &self.task_skips,
             worker_failures: &self.worker_failures,
         }
+    }
+}
+
+#[cfg(test)]
+mod sink_tests {
+    use super::*;
+    use crate::execution::publisher::Published;
+
+    fn results() -> RunResults {
+        let mut results = RunResults::default();
+        results.record_output(
+            "p.py:scored[r=r1]",
+            &serde_json::json!({
+                "path": "/a/r1.parquet",
+                "format": "parquet",
+                "size_bytes": 10,
+                "sink_seconds": 0.5,
+                "sinks": [
+                    {"path": "s3://b/scored/r=r1/", "sink": "s3://b/scored/", "status": "prepared",
+                     "seconds": 0.25, "size_bytes": 7, "files": 1,
+                     "publish": {"kind": "dataset", "staged": "/s/dataset-1"}},
+                    {"path": "out/r1.json", "sink": "out/x.json", "status": "prepared",
+                     "seconds": 0.25, "size_bytes": 3,
+                     "publish": {"kind": "file", "staged": "/s/file-1.json"}},
+                ],
+            }),
+            1,
+        );
+        results
+    }
+
+    fn published(sink: &str, error: Option<&str>) -> Published {
+        Published {
+            node_id: "p.py:scored[r=r1]".to_string(),
+            sink: sink.to_string(),
+            error: error.map(str::to_string),
+            seconds: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_published_sink_is_ok_and_one_that_was_not_is_owed() {
+        let mut results = results();
+        results.settle_sinks(vec![
+            published("s3://b/scored/", None),
+            published("out/x.json", Some("IsADirectoryError: out/r1.json")),
+        ]);
+        let recorded: serde_json::Value =
+            serde_json::from_str(&results.sinks["p.py:scored[r=r1]"]).unwrap();
+        assert_eq!(
+            recorded,
+            serde_json::json!([
+                {"path": "s3://b/scored/r=r1/", "sink": "s3://b/scored/", "status": "ok",
+                 "seconds": 1.25, "size_bytes": 7, "files": 1},
+                {"path": "out/r1.json", "sink": "out/x.json", "status": "owed",
+                 "seconds": 1.25, "size_bytes": 3, "error": "IsADirectoryError: out/r1.json"},
+            ])
+        );
+        // The step's sink time is its preparing and each sink's publication.
+        assert_eq!(results.sink_seconds["p.py:scored[r=r1]"], 2.5);
+        assert_eq!(
+            results.sinks_report(),
+            Some(barca_store::results::SinksReport {
+                owed: 1,
+                error: Some("IsADirectoryError: out/r1.json".to_string()),
+                nodes: vec!["p.py:scored[r=r1]".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn a_run_whose_sinks_all_landed_reports_none_owed() {
+        let mut results = results();
+        results.settle_sinks(vec![
+            published("s3://b/scored/", None),
+            published("out/x.json", None),
+        ]);
+        assert_eq!(results.sinks_report(), None);
+        assert!(results.owed_sinks.is_empty());
     }
 }

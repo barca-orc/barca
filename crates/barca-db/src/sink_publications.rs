@@ -36,6 +36,10 @@ pub(crate) const CREATE: &str = "CREATE TABLE IF NOT EXISTS sink_publications (
     PRIMARY KEY (node_id, sink)
 )";
 
+/// The `run_hash` recorded for a sink that was not published (#1006): it matches no run hash,
+/// so the sink is stale for whatever its step computes or holds, and is published again.
+pub const OWED: &str = "";
+
 /// A sink of a step that holds the output of `run_hash`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Publication {
@@ -167,7 +171,9 @@ pub async fn published(
                 &format!(
                     "SELECT node_id, run_hash FROM materializations WHERE {OF_NODE} \
                      AND status = 'success' AND artifact_path IS NOT NULL \
-                     AND sinks_json IS NOT NULL ORDER BY id"
+                     AND sinks_json IS NOT NULL \
+                     AND sinks_json NOT LIKE '%\"status\":\"prepared\"%' \
+                     AND sinks_json NOT LIKE '%\"status\":\"owed\"%' ORDER BY id"
                 ),
                 [base.clone()],
             )
@@ -177,6 +183,33 @@ pub async fn published(
             let value = |i| text(&row.get_value(i).unwrap_or(Value::Null)).unwrap_or_default();
             out.history.insert(value(0), value(1));
         }
+    }
+    Ok(out)
+}
+
+/// The sinks that are owed (#1006): (step, sink path) of every publication recorded as
+/// [`OWED`]. A database without the table owes nothing.
+pub async fn owed(db_path: &str) -> Result<Vec<(String, String)>, BarcaError> {
+    let mut out = Vec::new();
+    if !std::path::Path::new(db_path).exists() {
+        return Ok(out);
+    }
+    // Read for `barca status`: a read view reads beside the writers, without the guard.
+    let _g = db::db_guard_for(db_path).await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    if !has_table(&conn).await? {
+        return Ok(out);
+    }
+    let mut rows = conn
+        .query(
+            "SELECT node_id, sink FROM sink_publications WHERE run_hash = ?1 ORDER BY node_id, sink",
+            [OWED],
+        )
+        .await
+        .map_err(failed("reading"))?;
+    while let Some(row) = rows.next().await.map_err(failed("reading"))? {
+        let value = |i| text(&row.get_value(i).unwrap_or(Value::Null)).unwrap_or_default();
+        out.push((value(0), value(1)));
     }
     Ok(out)
 }
@@ -304,6 +337,78 @@ mod tests {
         assert_eq!(
             read.verdict("here", "p.py:a", "s3://b/out.json", "A"),
             Verdict::Current
+        );
+    }
+
+    /// A sink that was not published (#1006) is stale whatever its step holds, so the next
+    /// run publishes it; publishing it replaces the mark.
+    #[tokio::test]
+    async fn an_owed_sink_is_stale_and_listed_until_it_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db").display().to_string();
+        db::init_db(&path).await.unwrap();
+        assert_eq!(owed(&path).await.unwrap(), vec![]);
+        record(
+            &path,
+            "r1",
+            &[
+                publication("p.py:a", "out.json", OWED),
+                publication("p.py:k[k=1]", "ds/", "A1"),
+                publication("p.py:k[k=2]", "ds/", OWED),
+            ],
+        )
+        .await;
+        let read = published(&path, &wanted()).await.unwrap();
+        let host = barca_model::process::local_host();
+        assert_eq!(
+            read.verdict(&host, "p.py:a", "out.json", "A"),
+            Verdict::Stale
+        );
+        let pair = |node: &str, sink: &str| (node.to_string(), sink.to_string());
+        assert_eq!(
+            owed(&path).await.unwrap(),
+            vec![pair("p.py:a", "out.json"), pair("p.py:k[k=2]", "ds/")]
+        );
+        record(&path, "r2", &[publication("p.py:a", "out.json", "A")]).await;
+        assert_eq!(owed(&path).await.unwrap(), vec![pair("p.py:k[k=2]", "ds/")]);
+    }
+
+    /// A row written when its step finished, with sinks that were prepared and never
+    /// confirmed (the run died first), or that ended owed, says nothing of what a sink holds.
+    #[tokio::test]
+    async fn a_row_whose_sinks_were_not_published_is_not_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db").display().to_string();
+        db::init_db(&path).await.unwrap();
+        {
+            let (_db, conn) = db::open_conn(&path).await.unwrap();
+            for (node, sinks) in [
+                ("p.py:a", r#"[{"path":"out.json","status":"prepared"}]"#),
+                ("p.py:k[k=1]", r#"[{"path":"ds/k=1/","status":"owed"}]"#),
+                ("p.py:k[k=2]", r#"[{"path":"ds/k=2/","status":"ok"}]"#),
+            ] {
+                conn.execute(
+                    "INSERT INTO materializations (node_id, run_hash, artifact_path, status, sinks_json) \
+                     VALUES (?1, 'H', '/a', 'success', ?2)",
+                    [node, sinks],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let read = published(&path, &wanted()).await.unwrap();
+        let host = barca_model::process::local_host();
+        assert_eq!(
+            read.verdict(&host, "p.py:a", "out.json", "H"),
+            Verdict::Stale
+        );
+        assert_eq!(
+            read.verdict(&host, "p.py:k[k=1]", "ds/", "H"),
+            Verdict::Stale
+        );
+        assert_eq!(
+            read.verdict(&host, "p.py:k[k=2]", "ds/", "H"),
+            Verdict::Adopt
         );
     }
 

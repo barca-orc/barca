@@ -51,6 +51,15 @@ fn uploads_field(out: &mut Value, uploads: Option<&crate::results::UploadsReport
         );
     }
 }
+/// `sinks` on a run's JSON, when a sink of one of its steps is owed (#1006).
+fn sinks_field(out: &mut Value, sinks: Option<&crate::results::SinksReport>) {
+    if let (Value::Object(obj), Some(sinks)) = (out, sinks) {
+        obj.insert(
+            "sinks".into(),
+            serde_json::to_value(sinks).unwrap_or(Value::Null),
+        );
+    }
+}
 /// `metadata_seconds` on a run's JSON, when the run made a batched call.
 fn metadata_field(out: &mut Value, seconds: Option<f64>) {
     if let (Value::Object(obj), Some(seconds)) = (out, seconds) {
@@ -84,6 +93,7 @@ pub(crate) fn run_body(result: &GetResult, final_output: Option<Value>) -> Value
         obj.insert("cache".into(), serde_json::json!(cache));
     }
     uploads_field(&mut out, result.uploads.as_ref());
+    sinks_field(&mut out, result.sinks.as_ref());
     metadata_field(&mut out, result.metadata_seconds);
     selection_field(&mut out, result.partition_selection.as_ref());
     out
@@ -1957,6 +1967,7 @@ fn multi_run(result: &MultiResult) -> Value {
         obj.insert("cache".into(), serde_json::json!(cache));
     }
     uploads_field(&mut run, result.uploads.as_ref());
+    sinks_field(&mut run, result.sinks.as_ref());
     metadata_field(&mut run, result.metadata_seconds);
     selection_field(&mut run, result.partition_selection.as_ref());
     run

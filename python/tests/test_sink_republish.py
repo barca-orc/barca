@@ -203,7 +203,7 @@ def test_only_the_keys_that_hold_another_hash_are_republished(tmp_path):
     } == us
 
 
-def test_a_sink_that_cannot_be_republished_fails_the_step(tmp_path):
+def test_a_sink_that_cannot_be_republished_is_owed(tmp_path):
     write(tmp_path, FILE, "A")
     get(tmp_path, "exported")
     write(tmp_path, FILE, "B")
@@ -212,14 +212,14 @@ def test_a_sink_that_cannot_be_republished_fails_the_step(tmp_path):
     # The sink path is now a directory: writing it fails.
     (tmp_path / "out.json").unlink()
     (tmp_path / "out.json").mkdir()
-    proc = get(tmp_path, "exported", check=False)
-    assert proc.returncode == 1, proc.stderr
-    envelope = json.loads([line for line in proc.stderr.splitlines() if line.startswith("{")][-1])
-    assert envelope["kind"] == "step_failed", envelope
-    assert envelope["node"] == "pipeline.py:exported", envelope
-    assert "SinkError: sink out.json:" in envelope["error"], envelope
-    assert envelope["phase"] == "sink", envelope
-    assert json.loads(proc.stdout)["status"] == "failed"
+    # The cache hit keeps its result; the sink is owed, as when a step that ran could not
+    # publish it (#1006).
+    proc = get(tmp_path, "exported")
+    result = json.loads(proc.stdout)
+    assert result["status"] == "success" and executed(proc) == 0, result
+    assert result["sinks"]["owed"] == 1, result
+    assert result["sinks"]["nodes"] == ["pipeline.py:exported"], result
+    assert "1 sink not published (pipeline.py:exported -> out.json)" in proc.stderr, proc.stderr
     # Nothing was recorded as published: once the path is free, the next run writes it.
     (tmp_path / "out.json").rmdir()
     proc = get(tmp_path, "exported")

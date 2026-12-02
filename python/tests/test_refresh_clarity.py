@@ -225,18 +225,25 @@ def test_quick_steps_do_not_spam_progress_lines(project):
     assert "still running" not in proc.stderr
 
 
-def test_sink_failures_fail_the_run_without_agent_mode(project):
-    # A failed sink fails its step (0.30.0), so automation sees it in the exit code and the
-    # result, in a non-terminal run without --agent.
+def test_an_owed_sink_is_reported_without_agent_mode(project):
+    # A sink that is not published fails neither its step nor the run (#1006): automation
+    # sees it in the result's `sinks` and in a warning, in a non-terminal run without --agent.
     (project / "sinky.py").write_text(
         "from barca import asset, sink\n\n\n"
         '@asset()\n@sink("/dev/null/cannot/write/here.json")\n'
         'def sinky() -> dict:\n    return {"x": 1}\n'
     )
     proc = barca(project, "get", "sinky", "sinky.py")
-    assert proc.returncode == 1, proc.stderr
-    assert json.loads(proc.stdout.strip().splitlines()[-1])["status"] == "failed"
-    assert "SinkError: sink /dev/null/cannot/write/here.json" in proc.stderr, proc.stderr
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["status"] == "success"
+    assert result["sinks"]["owed"] == 1, result
+    assert result["sinks"]["nodes"] == ["sinky.py:sinky"], result
+    assert "NotADirectoryError" in result["sinks"]["error"], result
+    assert (
+        "[barca] warning: 1 sink not published "
+        "(sinky.py:sinky -> /dev/null/cannot/write/here.json)" in proc.stderr
+    ), proc.stderr
 
 
 @pytest.mark.parametrize("cascade", [False, True])
