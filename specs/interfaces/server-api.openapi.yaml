@@ -6128,6 +6128,8 @@ components:
           $ref: '#/components/schemas/Uploads'
         sinks:
           $ref: '#/components/schemas/Sinks'
+        timings:
+          $ref: '#/components/schemas/Timings'
         partition_selection:
           $ref: '#/components/schemas/PartitionSelection'
     PartitionSelection:
@@ -6232,6 +6234,39 @@ components:
           type: array
           items:
             type: string
+    Timings:
+      type: object
+      additionalProperties: false
+      description: Where a run's wall time went (#1160). The six spans plan, start, steps,
+        publish, record and backup follow one another and add up to about elapsed_seconds;
+        sensor_seconds is inside steps_seconds. Absent for a dry run. Experimental.
+      required:
+      - plan_seconds
+      - start_seconds
+      - steps_seconds
+      - sensor_seconds
+      - sensors
+      - publish_seconds
+      - record_seconds
+      - backup_seconds
+      properties:
+        plan_seconds:
+          type: number
+        start_seconds:
+          type: number
+        steps_seconds:
+          type: number
+        sensor_seconds:
+          type: number
+        sensors:
+          type: integer
+          minimum: 0
+        publish_seconds:
+          type: number
+        record_seconds:
+          type: number
+        backup_seconds:
+          type: number
     Sinks:
       type: object
       additionalProperties: false

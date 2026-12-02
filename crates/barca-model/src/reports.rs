@@ -125,6 +125,30 @@ pub struct UploadsReport {
     pub nodes: Vec<String>,
 }
 
+/// Where a run's wall time went (#1160): the run JSON's `timings` object. The six spans follow
+/// one another and add up to about `elapsed_seconds`; `sensor_seconds` is inside
+/// `steps_seconds`. Experimental.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct RunTimings {
+    /// Reading the files, building the graph and the plan.
+    pub plan_seconds: f64,
+    /// Starting the run: its row, the artifact store's helper and check, the worker pool.
+    pub start_seconds: f64,
+    /// Deciding what is cached and running the steps that are not, sensors included.
+    pub steps_seconds: f64,
+    /// The sensors' own time, summed over the sensors that ran (they may overlap).
+    pub sensor_seconds: f64,
+    /// How many sensors ran.
+    pub sensors: usize,
+    /// After the last step: waiting for sinks to be published and artifacts to be uploaded.
+    pub publish_seconds: f64,
+    /// Recording the run in the metadata database (and exporting telemetry).
+    pub record_seconds: f64,
+    /// The metadata backup to the artifact store; 0 when none was taken.
+    pub backup_seconds: f64,
+}
+
 /// What a run did not publish to its `@sink`s: the run JSON's `sinks` object (#1006). Every
 /// step's result is recorded; a sink that is owed is published by the next run that reaches
 /// its step, from the step's cached artifact.

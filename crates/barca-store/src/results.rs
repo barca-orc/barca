@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub use barca_model::reports::{
     BatchExecution, BatchPlan, ExplainResult, ExplainSummary, KeySummary, PartitionSelectionReport,
-    PartitionSummary, SelectedNode, SinksReport, StepReport, TargetOutcome, TargetPrediction,
-    UploadsReport,
+    PartitionSummary, RunTimings, SelectedNode, SinksReport, StepReport, TargetOutcome,
+    TargetPrediction, UploadsReport,
 };
 pub use barca_model::reports::{LISTED_KEYS, deserialize_targets};
 
@@ -55,6 +55,10 @@ pub struct GetResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub sinks: Option<SinksReport>,
+    /// Where the run's wall time went (#1160). Absent for a dry run. Experimental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub timings: Option<RunTimings>,
     /// Coordinator seconds spent recording results (handling each finished step and writing
     /// the metadata DB), when the run made a batched call. Absent otherwise. Experimental.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +116,9 @@ pub struct MultiResult {
     /// See [`GetResult::sinks`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sinks: Option<SinksReport>,
+    /// See [`GetResult::timings`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<RunTimings>,
     /// See [`GetResult::metadata_seconds`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_seconds: Option<f64>,
@@ -609,6 +616,7 @@ mod multi_result_tests {
             cache: None,
             uploads: None,
             sinks: None,
+            timings: None,
             metadata_seconds: None,
             partition_selection: None,
         };

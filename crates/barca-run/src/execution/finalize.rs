@@ -197,6 +197,9 @@ pub(super) struct FinalizeRun<'a> {
     pub(super) transfer_error: &'a mut Option<String>,
     pub(super) uploads: &'a mut Option<barca_store::results::UploadsReport>,
     pub(super) metadata_seconds: &'a mut Option<f64>,
+    /// The run's spans after its steps (#1160), and when the steps' span ended.
+    pub(super) timings: &'a mut barca_store::results::RunTimings,
+    pub(super) timed_to: f64,
     pub(super) cached_node_ids: &'a std::collections::HashSet<String>,
     pub(super) t0: Instant,
     pub(super) cost_model: &'a barca_engine::cost::CostModel,
@@ -246,6 +249,8 @@ pub(super) async fn finalize_run(
         transfer_error,
         uploads,
         metadata_seconds,
+        timings,
+        timed_to,
         cached_node_ids,
         t0,
         cost_model,
@@ -343,6 +348,8 @@ pub(super) async fn finalize_run(
         &trace,
     )
     .await;
+    let drained = t0.elapsed().as_secs_f64();
+    timings.publish_seconds = drained - timed_to;
     // Before the rows: a result recorded with a store location whose upload failed is always
     // known to be pending. (A crash in between leaves a pending upload with no row, which the
     // next command uploads harmlessly.)
@@ -474,6 +481,8 @@ pub(super) async fn finalize_run(
     // With a store: back the history up, here and in the store (RFC-0009). Only the local
     // copy failing, or Ctrl-C, can change the command's outcome; a failed upload is a warning
     // (#390), and the next backup sends the copy.
+    let recorded = t0.elapsed().as_secs_f64();
+    timings.record_seconds = recorded - drained;
     let mut publish_error = None;
     // A run that recorded no new result takes no backup (#554): nothing failed, nothing was
     // uploaded (no new artifact, no repair, no pending retry), every step it ran was a sensor
@@ -581,6 +590,7 @@ pub(super) async fn finalize_run(
         *uploads = barca_db::pending_uploads::report(&left, error);
     }
 
+    timings.backup_seconds = t0.elapsed().as_secs_f64() - recorded;
     // Propagate cancellation/worker error after persisting partial results.
     if was_cancelled {
         return Err(BarcaError::Cancelled);

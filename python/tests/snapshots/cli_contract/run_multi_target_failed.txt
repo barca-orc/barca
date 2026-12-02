@@ -25,6 +25,15 @@ targets.<name>.error : string  (optional)
 targets.<name>.failed_node : string  (optional)
 targets.<name>.final_output : <user value>  (optional)
 targets.<name>.status : string
+timings : object
+timings.backup_seconds : number
+timings.plan_seconds : number
+timings.publish_seconds : number
+timings.record_seconds : number
+timings.sensor_seconds : number
+timings.sensors : integer
+timings.start_seconds : number
+timings.steps_seconds : number
 warnings : array
 warnings[] : object
 warnings[].kind : string
