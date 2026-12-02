@@ -400,8 +400,12 @@ executes the step. Conformance: [shared steps](../../python/tests/test_serve_sha
 Known gaps against [the approved design](current-state-and-execution.md): cancelling the run that
 owns a shared step stops it, and the waiting run executes it again from the start
 (INV-CANCEL-01 asks that the computation survive); the owner's result is handed to waiting runs
-when its worker reports it, before the owner's row is durable; and a run that decided a step
-before another run finished it, and leases it after that run's claim ended, executes it again.
+when its worker reports it, before the owner's row is durable. A run that decided a step
+before another run finished it, and leases it after that run's claim ended, takes that run's
+result: a finished step is kept for as long as a run that was going when it finished is still
+going (0.51.0; before, only the last 4,096 finished steps were, so a run that overlapped a
+larger one executed some again). Past 262,144 kept steps the oldest are forgotten, and such a
+run can still execute one of those again.
 Independent CLI processes, and local runs against a server's ledger, share nothing.
 
 A command beside a server: the lock itself is unchanged (#1056 A7, A8): `--local` beside a busy
