@@ -194,7 +194,8 @@ pub async fn owed(db_path: &str) -> Result<Vec<(String, String)>, BarcaError> {
     if !std::path::Path::new(db_path).exists() {
         return Ok(out);
     }
-    let _g = db::db_guard().await;
+    // Read for `barca status`: a read view reads beside the writers, without the guard.
+    let _g = db::db_guard_for(db_path).await;
     let (_db, conn) = db::open_conn(db_path).await?;
     if !has_table(&conn).await? {
         return Ok(out);
