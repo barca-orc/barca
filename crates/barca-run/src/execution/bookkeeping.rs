@@ -382,3 +382,82 @@ impl RunResults {
         }
     }
 }
+
+#[cfg(test)]
+mod sink_tests {
+    use super::*;
+    use crate::execution::publisher::Published;
+
+    fn results() -> RunResults {
+        let mut results = RunResults::default();
+        results.record_output(
+            "p.py:scored[r=r1]",
+            &serde_json::json!({
+                "path": "/a/r1.parquet",
+                "format": "parquet",
+                "size_bytes": 10,
+                "sink_seconds": 0.5,
+                "sinks": [
+                    {"path": "s3://b/scored/r=r1/", "sink": "s3://b/scored/", "status": "prepared",
+                     "seconds": 0.25, "size_bytes": 7, "files": 1,
+                     "publish": {"kind": "dataset", "staged": "/s/dataset-1"}},
+                    {"path": "out/r1.json", "sink": "out/x.json", "status": "prepared",
+                     "seconds": 0.25, "size_bytes": 3,
+                     "publish": {"kind": "file", "staged": "/s/file-1.json"}},
+                ],
+            }),
+            1,
+        );
+        results
+    }
+
+    fn published(sink: &str, error: Option<&str>) -> Published {
+        Published {
+            node_id: "p.py:scored[r=r1]".to_string(),
+            sink: sink.to_string(),
+            error: error.map(str::to_string),
+            seconds: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_published_sink_is_ok_and_one_that_was_not_is_owed() {
+        let mut results = results();
+        results.settle_sinks(vec![
+            published("s3://b/scored/", None),
+            published("out/x.json", Some("IsADirectoryError: out/r1.json")),
+        ]);
+        let recorded: serde_json::Value =
+            serde_json::from_str(&results.sinks["p.py:scored[r=r1]"]).unwrap();
+        assert_eq!(
+            recorded,
+            serde_json::json!([
+                {"path": "s3://b/scored/r=r1/", "sink": "s3://b/scored/", "status": "ok",
+                 "seconds": 1.25, "size_bytes": 7, "files": 1},
+                {"path": "out/r1.json", "sink": "out/x.json", "status": "owed",
+                 "seconds": 1.25, "size_bytes": 3, "error": "IsADirectoryError: out/r1.json"},
+            ])
+        );
+        // The step's sink time is its preparing and each sink's publication.
+        assert_eq!(results.sink_seconds["p.py:scored[r=r1]"], 2.5);
+        assert_eq!(
+            results.sinks_report(),
+            Some(barca_store::results::SinksReport {
+                owed: 1,
+                error: Some("IsADirectoryError: out/r1.json".to_string()),
+                nodes: vec!["p.py:scored[r=r1]".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn a_run_whose_sinks_all_landed_reports_none_owed() {
+        let mut results = results();
+        results.settle_sinks(vec![
+            published("s3://b/scored/", None),
+            published("out/x.json", None),
+        ]);
+        assert_eq!(results.sinks_report(), None);
+        assert!(results.owed_sinks.is_empty());
+    }
+}

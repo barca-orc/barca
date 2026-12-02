@@ -183,6 +183,8 @@ fn test_artifact_ref_with_sinks_round_trips() {
                 SinkOutcome {
                     path: "exports/out.parquet".to_string(),
                     status: "ok".to_string(),
+                    sink: None,
+                    publish: None,
                     size_bytes: Some(42),
                     error: None,
                     files: None,
@@ -191,12 +193,17 @@ fn test_artifact_ref_with_sinks_round_trips() {
                 },
                 SinkOutcome {
                     path: "s3://b/x.pkl".to_string(),
-                    status: "error".to_string(),
-                    size_bytes: None,
-                    error: Some("ImportError: s3fs".to_string()),
+                    status: "prepared".to_string(),
+                    sink: Some("s3://b/x.pkl".to_string()),
+                    publish: Some(serde_json::json!({
+                        "kind": "file",
+                        "staged": "/p/.barca/staging/1/sinks-r1/file-0.pkl",
+                    })),
+                    size_bytes: Some(7),
+                    error: None,
                     files: None,
                     warning: None,
-                    seconds: None,
+                    seconds: Some(0.01),
                 },
             ],
         }),
@@ -209,10 +216,9 @@ fn test_artifact_ref_with_sinks_round_trips() {
             assert_eq!(artifact.sinks.len(), 2);
             assert_eq!(artifact.sinks[0].status, "ok");
             assert_eq!(artifact.sinks[0].seconds, Some(0.25));
-            assert_eq!(
-                artifact.sinks[1].error.as_deref(),
-                Some("ImportError: s3fs")
-            );
+            assert_eq!(artifact.sinks[1].status, "prepared");
+            assert_eq!(artifact.sinks[1].sink.as_deref(), Some("s3://b/x.pkl"));
+            assert_eq!(artifact.sinks[1].publish.as_ref().unwrap()["kind"], "file");
         }
         _ => panic!("expected StepCompleted"),
     }

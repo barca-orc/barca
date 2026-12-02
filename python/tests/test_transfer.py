@@ -103,6 +103,67 @@ def helper():
     h.close()
 
 
+class TestSmallUploads:
+    """Uploads of up to 8 MiB go 16 at once beside the larger transfers (#1158): one request
+    each, mostly waiting for the store. `concurrency` still bounds the larger ones."""
+
+    @pytest.fixture
+    def slow_puts(self, monkeypatch):
+        """Each upload takes 0.2 s; yields the most that were in flight at once, by size."""
+        lock = threading.Lock()
+        seen = {"small": 0, "large": 0}
+        flying = {"small": 0, "large": 0}
+        real = _storage.put_file
+
+        def put(local, dest):
+            lane = "small" if os.path.getsize(local) <= _transfer._SMALL_BYTES else "large"
+            with lock:
+                flying[lane] += 1
+                seen[lane] = max(seen[lane], flying[lane])
+            try:
+                time.sleep(0.2)
+                real(local, dest)
+            finally:
+                with lock:
+                    flying[lane] -= 1
+
+        monkeypatch.setattr(_storage, "put_file", put)
+        return seen
+
+    def test_small_uploads_do_not_wait_for_the_transfer_concurrency(self, tmp_path, slow_puts):
+        helper = Helper(concurrency=1)
+        try:
+            for i in range(12):
+                local = tmp_path / f"a{i}.json"
+                local.write_text("{}")
+                remote = str(tmp_path / "store" / f"a{i}.json")
+                helper.request({"type": "put", "id": i, "local": str(local), "remote": remote})
+            started = time.perf_counter()
+            replies = helper.replies(12)
+            seconds = time.perf_counter() - started
+        finally:
+            helper.close()
+        assert all(r["type"] == "done" for r in replies.values()), replies
+        # One at a time would be 2.4 s.
+        assert slow_puts["small"] >= 8, slow_puts
+        assert seconds < 1.5, seconds
+
+    def test_large_uploads_keep_the_transfer_concurrency(self, tmp_path, slow_puts, monkeypatch):
+        monkeypatch.setattr(_transfer, "_SMALL_BYTES", 4)
+        helper = Helper(concurrency=2)
+        try:
+            for i in range(6):
+                local = tmp_path / f"b{i}.json"
+                local.write_text('{"larger": true}')
+                remote = str(tmp_path / "store" / f"b{i}.json")
+                helper.request({"type": "put", "id": i, "local": str(local), "remote": remote})
+            replies = helper.replies(6)
+        finally:
+            helper.close()
+        assert all(r["type"] == "done" for r in replies.values()), replies
+        assert slow_puts == {"small": 0, "large": 2}, slow_puts
+
+
 _SHA_V1 = "9ab2253fc38981f5be9c25cf0a34b62cdf334652344bdef16b3d5dbc0b74f2f1"
 
 

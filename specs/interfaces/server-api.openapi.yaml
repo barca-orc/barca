@@ -6256,6 +6256,7 @@ components:
           enum:
           - materialized
           - local_only
+          - sink_owed
           - store_only
           - mismatch
           - not_in_ledger

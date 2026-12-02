@@ -54,6 +54,12 @@ from barca import _lifeline, _runtime, _storage
 from barca._artifacts import _pin_file
 
 _DEFAULT_CONCURRENCY = 4
+# Uploads of up to `_SMALL_BYTES` go `_SMALL_CONCURRENCY` at once beside the larger transfers
+# (#1158): a small upload is one request that mostly waits for the store, so thousands of
+# small artifacts are bound by the store, not by `concurrency` large files at a time. The
+# bytes in flight stay under `_SMALL_CONCURRENCY * _SMALL_BYTES` plus the large transfers.
+_SMALL_CONCURRENCY = 16
+_SMALL_BYTES = 8 * 1024 * 1024
 _DEFAULT_RETRIES = 3
 _DEFAULT_BACKOFF = 0.5
 # Per-attempt limit, from when the attempt starts. Generous: it exists to
@@ -340,6 +346,9 @@ def serve(
             target=_watchdog, args=(requests, stop), name="barca-xfer-watchdog", daemon=True
         ).start()
     pool = ThreadPoolExecutor(max_workers=max(1, concurrency), thread_name_prefix="barca-xfer")
+    small = ThreadPoolExecutor(
+        max_workers=_SMALL_CONCURRENCY, thread_name_prefix="barca-xfer-small"
+    )
     try:
         while True:
             try:
@@ -356,10 +365,21 @@ def serve(
                 return
             if kind in ("put", "get", "probe", "stat"):
                 requests.accept(msg["id"])
-                pool.submit(_handle, msg, requests, retries, backoff, observer)
+                lane = small if kind == "put" and _is_small(msg.get("local")) else pool
+                lane.submit(_handle, msg, requests, retries, backoff, observer)
     finally:
         stop.set()
         pool.shutdown(wait=False, cancel_futures=True)
+        small.shutdown(wait=False, cancel_futures=True)
+
+
+def _is_small(local: "str | None") -> bool:
+    """Whether an upload is small enough to go beside the others (a file that cannot be
+    measured is not: it fails in its turn, with the error that says why)."""
+    try:
+        return local is not None and os.path.getsize(local) <= _SMALL_BYTES
+    except OSError:
+        return False
 
 
 def _env_int(name: str, default: int) -> int:
