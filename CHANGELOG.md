@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.48.0 (2026-12-02)
+
 ### Breaking
 
 - **A sink that cannot be published no longer fails its step: it is owed (#1006).** From 0.30.0 a `@sink` whose destination refused it (a directory at a file sink's path, a dataset prefix holding files barca did not write or belonging to another asset, a store that denies the write) failed its step with a `SinkError` and exit 1. Now the step and the run succeed (exit 0), stderr has `[barca] warning: <n> sink(s) not published (<step> -> <sink>): <why>; ...`, the run's JSON gains `"sinks": {"owed", "error", "nodes"}`, `barca status` shows the node `unsynced` with the new reason `sink_owed`, and the next `get` or `run` that reaches the step publishes the sink from its cached result without running it, for as long as it takes. A cache hit whose sink cannot be republished is owed the same way. Replacement for a cron job or CI step that relied on exit 1: check `sinks` in `--json`. A sink that cannot be prepared (a dict as `.parquet`, an unsupported `serializer=`, a missing `partition_by` column) still fails its step. A step that reads another step's sink path from disk, instead of declaring the asset as an input, may now run before the sink is there. `barca docs sinks`, "Computed and published"; the artifact-formats specification (version 7).
