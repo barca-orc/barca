@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.49.0 (2026-12-02)
+
 ### Breaking
 
 - **On a server, a request reads the sensors its scheduler polled (#1160).** Under `barca serve`
