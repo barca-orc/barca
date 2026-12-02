@@ -113,6 +113,39 @@ pub async fn list(db_path: &str) -> Result<Vec<PendingUpload>, BarcaError> {
     read(&conn, &barca_model::process::local_host()).await
 }
 
+/// The `error` of a result recorded when its step was computed, while its upload is still
+/// being made by the run that computed it (#1006). The run clears the row when the store
+/// confirms the object, or replaces the error when the upload fails or is abandoned.
+pub const IN_FLIGHT: &str = "the upload has not been confirmed yet";
+
+/// [`list`], without the uploads a run alive on this machine is still making: what a command
+/// may upload itself, and report as left pending. `this_run`'s own are kept (a requeued run
+/// finds the uploads its first attempt left). A run that was killed is not alive, so the next
+/// command uploads what it had computed.
+pub async fn retryable(
+    db_path: &str,
+    this_run: Option<&str>,
+) -> Result<Vec<PendingUpload>, BarcaError> {
+    if !std::path::Path::new(db_path).exists() {
+        return Ok(Vec::new());
+    }
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    let mut uploads = read(&conn, &barca_model::process::local_host()).await?;
+    if uploads
+        .iter()
+        .any(|u| u.error.as_deref() == Some(IN_FLIGHT))
+    {
+        let alive = db::runs_alive_here(&conn, db_path).await;
+        uploads.retain(|u| {
+            u.error.as_deref() != Some(IN_FLIGHT)
+                || u.run_id.as_deref() == this_run
+                || !u.run_id.as_ref().is_some_and(|run| alive.contains(run))
+        });
+    }
+    Ok(uploads)
+}
+
 /// Keep `uploads` as pending (replacing an earlier row for the same object).
 pub async fn record(db_path: &str, uploads: &[PendingUpload]) -> Result<(), BarcaError> {
     if uploads.is_empty() {
@@ -131,6 +164,26 @@ pub async fn record(db_path: &str, uploads: &[PendingUpload]) -> Result<(), Barc
         insert.run(u, &host).await.map_err(failed("recording"))?;
     }
     Ok(())
+}
+
+/// Whether an upload to `store_path` is pending, from any host: the object is not known to be
+/// in the store. True when the database cannot say.
+pub async fn is_pending(conn: &Connection, store_path: &str) -> bool {
+    match has_table(conn).await {
+        Ok(false) => return false,
+        Ok(true) => {}
+        Err(_) => return true,
+    }
+    let Ok(mut rows) = conn
+        .query(
+            "SELECT 1 FROM pending_uploads WHERE store_path = ?1",
+            [store_path.to_string()],
+        )
+        .await
+    else {
+        return true;
+    };
+    !matches!(rows.next().await, Ok(None))
 }
 
 /// What a retry found for one pending upload.

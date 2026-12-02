@@ -470,21 +470,18 @@ pub(super) async fn dispatch_phase(
                 if artifact.get("sensor_changed").and_then(|v| v.as_bool()) != Some(false) {
                     s.produced(path);
                 }
-                let record = recorder.after_upload(
-                    NewMaterialization::from_artifact(node_id, run_hash, artifact, attempts)
-                        .with_observation(barca_engine::observation::from_artifact(
-                            artifact,
-                            decide_state.sensor_outputs.get(node_id),
-                            run_id,
-                            node_id,
-                        ))
-                        .with_components(barca_decide::changes::step_components_json(
-                            dag,
-                            decide_state,
-                            node_id,
-                        )),
-                    at.clone(),
-                );
+                let row = NewMaterialization::from_artifact(node_id, run_hash, artifact, attempts)
+                    .with_observation(barca_engine::observation::from_artifact(
+                        artifact,
+                        decide_state.sensor_outputs.get(node_id),
+                        run_id,
+                        node_id,
+                    ))
+                    .with_components(barca_decide::changes::step_components_json(
+                        dag,
+                        decide_state,
+                        node_id,
+                    ));
                 let snapshot = artifact
                     .get("upload_snapshot")
                     .and_then(|v| v.as_str())
@@ -498,7 +495,7 @@ pub(super) async fn dispatch_phase(
                     // A sensor poll that returned what the store already holds at this location,
                     // as this machine recorded on a confirmed upload: record the step now, upload
                     // nothing (#554).
-                    record(Some(digest.to_string()));
+                    recorder.after_upload(row, at.clone())(Some(digest.to_string()));
                     if let Some(path) = &snapshot {
                         std::fs::remove_file(path).ok();
                     }
@@ -507,18 +504,34 @@ pub(super) async fn dispatch_phase(
                         s.unchanged_observations += 1;
                     }
                     store_paths.insert(node_id.to_string(), at);
-                } else if let Some(at) = s.client.upload_confirmed(
-                    node_id,
-                    path,
-                    source,
-                    Box::new(move |receipt| {
-                        record(receipt.sha256.clone());
-                        if let Some(path) = cleanup {
-                            std::fs::remove_file(path).ok();
-                        }
-                    }),
-                ) {
-                    store_paths.insert(node_id.to_string(), at);
+                } else {
+                    // The step is computed: its row is recorded now, behind a pending upload,
+                    // and the store's receipt clears that (#1006). A run that is killed has
+                    // not lost the step; the next command uploads it from this machine.
+                    let confirmed = recorder.computed(
+                        row,
+                        barca_db::pending_uploads::PendingUpload {
+                            store_path: at.clone(),
+                            node_id: node_id.to_string(),
+                            run_hash: Some(run_hash.clone()),
+                            run_id: Some(run_id.to_string()),
+                            local_path: path.to_string(),
+                            error: Some(barca_db::pending_uploads::IN_FLIGHT.to_string()),
+                        },
+                    );
+                    if let Some(at) = s.client.upload_confirmed(
+                        node_id,
+                        path,
+                        source,
+                        Box::new(move |receipt| {
+                            confirmed(receipt.sha256.clone());
+                            if let Some(path) = cleanup {
+                                std::fs::remove_file(path).ok();
+                            }
+                        }),
+                    ) {
+                        store_paths.insert(node_id.to_string(), at);
+                    }
                 }
             }
             let elapsed_s = artifact.get("elapsed_seconds").and_then(|v| v.as_f64());

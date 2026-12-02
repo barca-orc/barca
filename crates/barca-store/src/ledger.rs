@@ -1061,20 +1061,18 @@ pub async fn lookup(
     let cache = CacheReader::for_config(cfg).await?;
     let mut results = Vec::with_capacity(request.hashes.len());
     for key in &request.hashes {
-        results.push(
-            match lookup_cached(&cache, &key.node_id, &key.run_hash).await {
-                Some(found) => LookupEntry {
-                    node_id: key.node_id.clone(),
-                    run_hash: key.run_hash.clone(),
-                    exists: true,
-                    path: Some(found.path),
-                    format: Some(found.format),
-                    size_bytes: Some(found.size_bytes),
-                    digest: found.content_hash,
-                },
-                None => miss(&key.node_id, &key.run_hash),
+        results.push(match confirmed(&cache, &key.node_id, &key.run_hash).await {
+            Some(found) => LookupEntry {
+                node_id: key.node_id.clone(),
+                run_hash: key.run_hash.clone(),
+                exists: true,
+                path: Some(found.path),
+                format: Some(found.format),
+                size_bytes: Some(found.size_bytes),
+                digest: found.content_hash,
             },
-        );
+            None => miss(&key.node_id, &key.run_hash),
+        });
     }
     let identities = if request.nodes.is_empty() {
         None
@@ -1089,6 +1087,19 @@ pub async fn lookup(
         results,
         identities,
     })
+}
+
+/// What the ledger tells another machine it holds for `node_id` at `run_hash`: its latest
+/// successful result, unless the upload of that result's object is pending (#390, #1006).
+/// The asker would be sent to fetch an object the store does not have; it computes the
+/// result instead, and is told once the upload is confirmed. The server's own runs still read
+/// the result from its local artifact.
+async fn confirmed(cache: &CacheReader, node_id: &str, run_hash: &str) -> Option<OutputRef> {
+    let found = lookup_cached(cache, node_id, run_hash).await?;
+    if barca_db::pending_uploads::is_pending(cache.conn(), &found.path).await {
+        return None;
+    }
+    Some(found)
 }
 
 /// Server-side refresh acceptance, durable before the caller starts its workers.
@@ -1395,5 +1406,48 @@ mod tests {
                 .unwrap(),
             "d"
         );
+    }
+    /// #1006: another machine is told of a result only once its object is in the store. A
+    /// result whose upload is pending reads as a miss until the upload is confirmed.
+    #[tokio::test]
+    async fn a_result_whose_upload_is_pending_is_not_reported_to_another_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db").display().to_string();
+        db::init_db(&path).await.unwrap();
+        let posted = post(&[]);
+        barca_db::recording::record_post(&path, &posted)
+            .await
+            .unwrap();
+        let node = "p.py:noisy";
+        let store = format!("/store/{node}.json");
+        let held = |path: String| async move {
+            let cache = CacheReader::open(&path).await.unwrap();
+            super::confirmed(&cache, node, "h").await.map(|o| o.path)
+        };
+        assert_eq!(held(path.clone()).await, Some(store.clone()));
+        barca_db::pending_uploads::record(
+            &path,
+            &[barca_db::pending_uploads::PendingUpload {
+                store_path: store.clone(),
+                node_id: node.to_string(),
+                run_hash: Some("h".to_string()),
+                run_id: Some("r1".to_string()),
+                local_path: "/local/noisy.json".to_string(),
+                error: Some("denied".to_string()),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(held(path.clone()).await, None);
+        barca_db::pending_uploads::settle(
+            &path,
+            &[(
+                store.clone(),
+                barca_db::pending_uploads::Settled::Uploaded(None),
+            )],
+        )
+        .await
+        .unwrap();
+        assert_eq!(held(path).await, Some(store));
     }
 }
