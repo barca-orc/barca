@@ -8,6 +8,12 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **A finished run has its logs (#1164).** A run's output lines are recorded before its
+  terminal status, not after: a reader that saw the run finished (`GET /runs/{id}`,
+  `barca history <run>`) could get it without its log lines for a moment.
+
 ## 0.48.0 (2026-12-02)
 
 ### Breaking

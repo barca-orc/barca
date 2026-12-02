@@ -609,6 +609,9 @@ def _polled(tmp_path, freshness: str, source: str = POLLED, also: tuple[str, ...
             "the first ticks",
             lambda: all(serve.rows().get(name, 0) >= 1 for name in ("fast", *also)),
         )
+        # The task has fired for the first value: with a sensor on its own schedule only the
+        # sensor's ticks reach it, and the first tick of `fast` may come before one (#1165).
+        serve.wait("the task told of the first value", lambda: "a" in _lines(tmp_path / "told.log"))
         _write(tmp_path, "feed.txt", "b")
         # The tick of `fast` polls `feed`, sees the new value and rebuilds what is below it.
         serve.wait(

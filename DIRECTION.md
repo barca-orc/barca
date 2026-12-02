@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-11-22, after v0.46.2; release milestones reconciled through 0.49.0. The pinned
+Last updated: 2026-12-02, after v0.48.0; release milestones reconciled through 0.50.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -39,11 +39,18 @@ failure summaries (#1106), worker errors (#671), and skipped scheduled ticks (#8
 
 **0.47.1 cleanup.** Response compression, polling and key-explorer gaps (#1044), and freshness-gap follow-up (#974).
 
-**0.48.0, resource bounds.** Cache eviction while runs remain active (#1054), gc on a large
+**0.48.0, sinks outside the step (shipped 2026-12-02).** The sink half of computed and
+published (#1006, #1158): a step prepares its sinks, the run publishes them outside step
+capacity, and a sink that is not published is owed. Also `timings` in the run JSON (#1160).
+It took the number planned for resource bounds, which moves to 0.49.0.
+
+**0.49.0, resource bounds.** Cache eviction while runs remain active (#1054), gc on a large
 catalog (#750, #754), coordinator and inspection memory at partition scale (#655, #656),
 and metadata trimming without starving the control API or scheduler (#1082).
 
-**0.49.0, time outside the steps on a server.** Computed and published (#1006), measurements
+**0.50.0, time outside the steps on a server.** The rest of computed and published (#1006: the
+store upload's row at computed, what the ledger reports before an upload is confirmed), the
+fixed cost of a no-op command on a large project (#1160), measurements
 (#951), shared in-flight steps (#654), scheduled-work capacity share (#1105), recovered-key
 batching (#1097), artifact measurements and a format RFC (#1104), tracing (#845), and out-of-call batch keys (#668). A new shared artifact format is outside this release's scope.
 
@@ -97,12 +104,13 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.46.0 | 2026-11-20 | Breaking: a command beside a running `barca serve` goes to it (`--local` runs here). The modularity series: `barca-core` dissolved into layer crates, one definition per view for the CLI and the server, the metadata lock (lock-free reads, turns, one kept connection), an IR that is not the parser's | #1056 ([#1062](https://github.com/barca-orc/barca/pull/1062)), #945, part of #1054 |
 | 0.46.1 | 2026-11-22 | Scheduler, metadata trimming and worker-fatal recovery fixes | [Release notes](https://github.com/barca-orc/barca/releases/tag/v0.46.1) |
 | 0.46.2 | 2026-11-22 | Batched calls preserve per-key results | [Release notes](https://github.com/barca-orc/barca/releases/tag/v0.46.2) |
-| 0.46.3 | planned | Correctness fixes | #1100, #1103, #1096, #998, #1069, #814 |
-| 0.46.4 cleanup | planned | Version and sensor compatibility warnings | #672, #673 |
-| 0.47.0 | planned | Server run lifecycle and cache-only reads | #944: #926 to #943, #1085, #1106, #671, #811 |
-| 0.47.1 cleanup | planned | Polling, key exploration and freshness follow-up | #1044, #974 |
-| 0.48.0 | planned | Resource bounds | #1054, #750, #754, #655, #656, #1082 |
-| 0.49.0 | planned | Time outside the steps on a server | #1006, #951, #654, #1105, #1097, #1104, #845, #668 |
+| 0.46.3 | 2026-11-22 | Correctness fixes | #1100, #1103, #1096, #998, #1069, #814 |
+| 0.46.4 cleanup | 2026-11-22 | Version and sensor compatibility warnings | #672, #673 |
+| 0.47.0 | 2026-11-24 | Server run lifecycle and cache-only reads | #944: #926 to #943, #1085, #1106, #671, #811 |
+| 0.47.1 cleanup | 2026-12-01 | Polling, key exploration and freshness follow-up | #1044, #974 |
+| 0.48.0 | 2026-12-02 | Breaking: sinks are published outside the step and an unpublished sink is owed; `timings` in the run JSON | #1006 (sink half), #1158, part of #1160 |
+| 0.49.0 | planned | Resource bounds | #1054, #750, #754, #655, #656, #1082 |
+| 0.50.0 | planned | Time outside the steps on a server | #1006 (the rest), #1160, #951, #654, #1105, #1097, #1104, #845, #668 |
 
 The milestone is the authoritative assignment. Tickets that missed an earlier milestone have
 been moved to the release where their remaining work is scheduled. #1087 remains a deployment
@@ -129,9 +137,9 @@ Design questions nobody has answered yet, the issue each blocks, and the release
   whether a run in a list takes `barca history`'s key names (`run_id`, `failure`). Proposed with
   #943; blocks 0.47.0.
 - `[cache] max_size`: a hard cap or a target, and whether a run is refused or delayed when gc
-  cannot make room (#1054). Blocks 0.48.0.
-- What a run with an owed sink reports, and when a server's ledger tells other machines of a
-  computed result (#1006). Blocks 0.49.0.
+  cannot make room (#1054). Blocks 0.49.0.
+- Whether sensors count against `capacity`: with `capacity = 1` they run one at a time, which
+  is most of a no-op command's time on a project with many sensors (#1160). Blocks 0.50.0.
 - Whether a "check" is a kind the server knows (the web UI infers it from a `check__` name).
   No release yet.
 
