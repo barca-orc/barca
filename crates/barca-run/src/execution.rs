@@ -49,6 +49,7 @@ mod finalize;
 mod phase;
 mod prepare;
 mod progress;
+mod publisher;
 mod republish;
 mod select;
 mod workers;
@@ -127,6 +128,7 @@ impl Executed {
             targets: self.targets,
             cache: r.cache,
             uploads: r.uploads,
+            sinks: r.sinks,
             metadata_seconds: r.metadata_seconds,
             partition_selection: r.partition_selection,
         }
@@ -239,6 +241,8 @@ struct RunStart {
     /// refresh: its transfer helper is started only if the run transfers something (#593).
     store_checked: bool,
     upload_snapshots: Option<UploadSnapshots>,
+    /// Where this run's steps prepare their sinks for its publisher (`publisher`).
+    sink_staging: std::path::PathBuf,
 }
 impl RunStart {
     fn begin(request: &ExecuteRequest<'_>) -> Result<Self, BarcaError> {
@@ -280,12 +284,14 @@ impl RunStart {
         Ok(Self {
             trace,
             cancel,
-            run_id,
             run_started,
             telemetry,
             transfer_start,
             store_checked,
             upload_snapshots,
+            sink_staging: publisher::staging_dir(&run_id)
+                .map_err(|e| BarcaError::Other(format!("sink staging: {e}")))?,
+            run_id,
         })
     }
 }
@@ -319,6 +325,8 @@ struct RunState {
     transfer_error: Option<String>,
     /// What this run left unpublished in the artifact store (#390), for the run JSON.
     uploads: Option<barca_store::results::UploadsReport>,
+    /// The sinks this run left unpublished (#1006), for the run JSON.
+    sinks: Option<barca_store::results::SinksReport>,
     /// Coordinator time recording results, when the run made a batched call, for the run JSON.
     metadata_seconds: Option<f64>,
     /// Targets whose copy here and copy in the store differed, re-uploaded from here without
@@ -336,8 +344,6 @@ struct RunState {
     dataset_keys: HashMap<String, barca_engine::dataset_sinks::DatasetKeys>,
     /// The next run-local batched call number (RFC-0013).
     next_call: u64,
-    /// A cache hit's sink could not be republished: the step failed (`republish`).
-    sink_failed: bool,
 }
 // Fields drop in the same order as the original run locals: recorder, workers, store.
 struct RunSession<'a, 'r> {
@@ -345,6 +351,8 @@ struct RunSession<'a, 'r> {
     prepared: &'a Prepared,
     state: RunState,
     recorder: Option<StepRecorder>,
+    /// Publishes the sinks the steps prepared, while the steps go on (`publisher`).
+    publisher: publisher::SinkPublisher,
     pool: Option<barca_engine::io_loop::WorkerPool>,
     /// The run's Datadog exporter, when that integration is on.
     datadog: Option<std::sync::Arc<crate::telemetry::datadog::Dispatch>>,
@@ -395,6 +403,7 @@ async fn execute_started(
                 key_summary: None,
                 cache: None,
                 uploads: None,
+                sinks: None,
                 metadata_seconds: None,
                 partition_selection: None,
             },
@@ -438,6 +447,9 @@ async fn execute_started(
         "incremental identities {}",
         session.state.decide_state.run_hashes().len()
     );
+    // Before the keys an asset no longer has are deleted: every sink the steps prepared is
+    // at its path, or owed.
+    publish_sinks(&mut session).await;
     prune_dataset_sinks(&mut session).await;
     note_stale_pins(&mut session).await?;
     // What the run read (its inputs, and the outputs it returns) gets its `last_read_at` before
@@ -477,6 +489,9 @@ async fn execute_started(
         && session.state.transfer_error.is_none()
         && !session.started.cancel.is_cancelled()
         && executed.step_failure.is_none()
+        // A run that owes a sink proves nothing about the next one: its steps are validated
+        // again, which is where a cache hit's owed sink is published (`republish`).
+        && session.state.results.owed_sinks.is_empty()
         && let Some(incremental) = &session.state.incremental
     {
         incremental
@@ -554,6 +569,84 @@ fn trace_resources() {
 }
 #[cfg(not(unix))]
 fn trace_resources() {}
+
+/// Wait for the run's publisher (`publisher`): every sink the steps prepared is then at its
+/// path, or owed. An owed sink fails neither its step nor the run (#1006): it is warned
+/// about, reported in the run JSON's `sinks`, and published by the next run.
+async fn publish_sinks(session: &mut RunSession<'_, '_>) {
+    let waiting = session.publisher.waiting();
+    let started = Instant::now();
+    let cancel = session.started.cancel.clone();
+    let cancelled = {
+        let drain = session.publisher.drain();
+        tokio::pin!(drain);
+        let mut progress = tokio::time::interval_at(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(10),
+        );
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break true,
+                _ = &mut drain => break false,
+                _ = progress.tick(), if waiting > 0 => note(
+                    &session.pb,
+                    &format!(
+                        "[barca] still publishing sinks ({:.0}s)",
+                        started.elapsed().as_secs_f64()
+                    ),
+                ),
+            }
+        }
+    };
+    let published = session
+        .publisher
+        .stop(if cancelled {
+            "the run was cancelled before the sink was published"
+        } else {
+            "the sink publisher stopped before it published the sink"
+        })
+        .await;
+    trace_point!(
+        session.started.trace,
+        "sinks_published ({} sinks, {waiting} waited for)",
+        published.len()
+    );
+    session.state.results.settle_sinks(published);
+    // With what a cache hit's republishing left owed (`republish`).
+    warn_owed_sinks(session);
+}
+
+/// One warning for the sinks that are owed, and the run JSON's `sinks`.
+fn warn_owed_sinks(session: &mut RunSession<'_, '_>) {
+    let owed = &session.state.results.owed_sinks;
+    let Some(report) = session.state.results.sinks_report() else {
+        return;
+    };
+    let shown: Vec<String> = owed
+        .iter()
+        .take(3)
+        .map(|(node, sink, _)| format!("{node} -> {sink}"))
+        .collect();
+    note(
+        &session.pb,
+        &format!(
+            "[barca] warning: {} sink{} not published ({}{}): {}; the steps' results are \
+             recorded, and the next run publishes the sink{}",
+            owed.len(),
+            if owed.len() == 1 { "" } else { "s" },
+            shown.join(", "),
+            if owed.len() > shown.len() {
+                ", ..."
+            } else {
+                ""
+            },
+            report.error.as_deref().unwrap_or("unknown"),
+            if owed.len() == 1 { "" } else { "s" },
+        ),
+    );
+    session.state.sinks = Some(report);
+}
 
 /// Delete the keys that assets with a dataset sink no longer have (`barca_engine::dataset_sinks`).
 /// Not after a cancelled or broken run: its key sets may be incomplete.
@@ -966,6 +1059,11 @@ async fn open_run<'a, 'r>(
     state.decide_state.pinned = prepared.pinned.clone();
     state.decide_state.tick = request.rules.tick.clone();
     Ok(RunSession {
+        publisher: publisher::SinkPublisher::new(
+            request.python,
+            request.cfg.storage_options_json.as_deref(),
+            started.sink_staging.clone(),
+        ),
         request,
         prepared,
         started,
@@ -1000,6 +1098,7 @@ async fn dispatch_ready(
             cost_model: &mut session.cost_model,
             decide_state: &session.state.decide_state,
             store: &mut session.store,
+            publisher: &mut session.publisher,
             recorder: session.recorder.as_ref().expect("recorder started"),
             run_id: &session.started.run_id,
             store_paths: &mut session.state.store_paths,
@@ -1473,9 +1572,7 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
         trace_point!(session.started.trace, "phase{phase_idx}_start");
         let selected = select_work(session, work, &mut queue, &requested, phase_idx).await?;
         record_cached_progress(session).await?;
-        if session.state.transfer_error.is_some()
-            || (session.state.sink_failed && !prepared.keep_going)
-        {
+        if session.state.transfer_error.is_some() {
             break;
         }
         let Some((phase, recompute)) = selected else {
@@ -1775,6 +1872,7 @@ async fn return_outputs(
             key_summary,
             cache: None,
             uploads: session.state.uploads.take(),
+            sinks: session.state.sinks.take(),
             metadata_seconds: session.state.metadata_seconds,
             partition_selection: session.state.narrowing.as_ref().map(|n| n.report()),
         },

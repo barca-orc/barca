@@ -4,7 +4,8 @@
 //! sink records the run hash it last published (`barca_db::sink_publications`); a cache hit whose
 //! run hash differs (code A -> B -> A) is republished from the cached artifact by
 //! `python -m barca._sinks republish`, without running the step. One that matches writes
-//! nothing. A sink that cannot be republished fails its step, as it does when the step runs.
+//! nothing. A sink that cannot be republished is owed, as one that is not published when its
+//! step runs is (#1006): the step keeps its result, and the next run tries again.
 
 use super::{RunSession, Work, note};
 use barca_db::sink_publications::{Publication, Verdict};
@@ -198,7 +199,7 @@ pub(super) async fn republish_sinks<'p>(
                 note(&session.pb, &format!("[barca] warning: {warning}"));
             }
             match sink.error {
-                Some(error) => errors.push(format!("sink {}: {error}", sink.path)),
+                Some(error) => errors.push((sink.path, error)),
                 None => {
                     *done
                         .entry((
@@ -215,7 +216,7 @@ pub(super) async fn republish_sinks<'p>(
             }
         }
         if !errors.is_empty() {
-            fail_republish(session, &item.node_id, errors.join("; "));
+            owe_republish(session, &item.node_id, errors);
         }
     }
     for ((sink, base), count) in done {
@@ -241,28 +242,19 @@ pub(super) async fn republish_sinks<'p>(
     Ok(())
 }
 
-/// A cache hit whose sink could not be republished fails its step, as a sink that fails when
-/// the step runs does: exit 1, a `step_failed` envelope, and its downstream does not run.
-fn fail_republish(session: &mut RunSession<'_, '_>, id: &str, message: String) {
-    let message = format!("SinkError: {message}");
-    if session.request.agent_mode {
-        barca_model::run_line!(Agent, "{}", super::failed_step_line(id, &message));
+/// A cache hit whose sink could not be republished keeps its result: the sink is owed, as a
+/// sink that is not published when its step runs is (#1006), and the next run tries again.
+fn owe_republish(session: &mut RunSession<'_, '_>, id: &str, sinks: Vec<(String, String)>) {
+    for (sink, error) in sinks {
+        session.state.results.publications.push(Publication {
+            node_id: id.to_string(),
+            sink: sink.clone(),
+            run_hash: barca_db::sink_publications::OWED.to_string(),
+        });
+        session
+            .state
+            .results
+            .owed_sinks
+            .push((id.to_string(), sink, error));
     }
-    session
-        .state
-        .failed_bases
-        .insert(recover::base_of(id).to_string());
-    session.state.sink_failed = true;
-    if session.state.step_failure.is_none() {
-        session.state.step_failure = Some((id.to_string(), message.clone()));
-        session.state.step_failure_phase = Some(barca_compile::dispatch::ErrorPhase::Sink);
-    }
-    session.state.results.record_failure(
-        id.to_string(),
-        "SinkError",
-        message,
-        1,
-        None,
-        Some(barca_compile::dispatch::ErrorPhase::Sink),
-    );
 }

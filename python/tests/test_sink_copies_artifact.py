@@ -345,9 +345,10 @@ def exported(first: dict) -> dict:
 
 
 def test_sink_time_is_reported_beside_the_step(tmp_path, monkeypatch):
-    """A slow sink: the run's wall time is covered by step time plus sink time (#1004)."""
+    """A slow sink: its time is reported beside the step's (#1004), and it does not hold the
+    next step up: the sinks of the two steps are published while the steps go on (#1006)."""
     write(tmp_path, SLOW_SINK)
-    # Slow every sink write down by 1 s, in the worker, without touching the step.
+    # Slow every sink write down by 1 s, wherever it is written, without touching the step.
     (tmp_path / "sitecustomize.py").write_text(
         "import time\n"
         "from barca import _artifacts\n"
@@ -372,9 +373,10 @@ def test_sink_time_is_reported_beside_the_step(tmp_path, monkeypatch):
         assert step["sink_seconds"] >= 1.0, step
         assert step["elapsed_seconds"] < 1.0, step
     covered = sum(s["elapsed_seconds"] + s["sink_seconds"] for s in steps)
-    # What is left is the coordinator's own work and the process start-up, not the sinks.
-    assert out["elapsed_seconds"] - covered < 1.0, (out["elapsed_seconds"], covered)
-    assert wall >= covered
+    # The second step did not wait for the first one's sink: the two sinks overlapped, so
+    # the run took less than its steps and sinks one after another.
+    assert out["elapsed_seconds"] < covered, (out["elapsed_seconds"], covered)
+    assert wall >= 1.0
 
     history = barca(tmp_path, "history", out["run_id"], "--json", env=env, timeout=SERVE)
     assert history.returncode == 0, history.stderr

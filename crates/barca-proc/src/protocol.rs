@@ -220,8 +220,17 @@ pub struct BatchPhases {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SinkOutcome {
     pub path: String,
-    /// "ok" | "error"
+    /// "ok": the sink is at its path. "prepared": the step reduced it to local files, which
+    /// the run's publisher moves to the path after the step is reported (#1006).
     pub status: String,
+    /// The sink path as declared in `@sink(...)`; with "prepared".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink: Option<String>,
+    /// With "prepared": where the local files are and how they are published, for
+    /// `python -m barca._sinks publish` (`kind`, `staged`, and a dataset's `prefix`, `rel`,
+    /// `layout` and `asset`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

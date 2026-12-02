@@ -164,6 +164,10 @@ when a node is out of date and when it is expected fresh or only rechecked are `
   `cache.artifact` then names a file that is not there ([Run Reports and Missing Artifacts: A cached result whose artifact is missing](/reference/artifacts/#a-cached-result-whose-artifact-is-missing)).
 - `evicted`: the same, because the cache size limit deleted the artifact file ([Disk Use](/reference/disk/)). A result the artifact store holds is not stale: a run downloads it again.
 
+- `sink_owed`: the result is cached and one of the node's `@sink`s was not published (its
+  destination refused it, or the run ended first); `detail` names the sink. The next `get` or
+  `run` that reaches the node publishes it from the cached result ([Sinks](/reference/sinks/),
+  "Computed and published"). A partitioned node has it when a sink of any of its keys is owed.
 - `local_only`, `store_only`, `mismatch`: only with an artifact store. `local_only`: the result
   is on this machine and not in the store, or its upload is pending (`detail` then carries the
   upload's last error); the next `get` or `run` uploads it. `store_only`: in the store, not on

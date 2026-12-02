@@ -149,9 +149,12 @@ authoritative for the rest.
 
 [API ideas](proposals/api-ideas.md) are unscheduled, unapproved alternatives. Keep them separate
 from both implemented contracts and accepted design.
-[Computed and published](proposals/computed-and-published.md) is an unapproved draft that
-separates a step being computed from its output being published (store upload, sinks), with
-publication outside step capacity (#951).
+[Computed and published](proposals/computed-and-published.md) separates a step being computed
+from its output being published (store upload, sinks), with publication outside step capacity
+(#951, #1006). Its sink half is implemented and owned by
+[artifact formats](interfaces/artifact-formats.md#computed-and-published); the rest of the
+document (the store upload's row at computed, a configurable staging budget, what a server's
+ledger reports before an upload is confirmed) is still a proposal.
 Cached-only get (#1085) is implemented under [execution](behavior/execution.md#cached-only-reads-1085),
 with the approved decision and original proposal retained in PR #1086 history. [Engineering notes](../docs/engineering/README.md) retain rationale and one empirical
 investigation; completed implementation plans were deleted and remain in linked PR history.

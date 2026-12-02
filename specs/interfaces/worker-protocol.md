@@ -1,6 +1,6 @@
 # Worker and transfer protocol
 
-Specification 7; protocol version 6. Batched calls are implemented for 0.32.0.
+Specification 8; protocol version 6. Batched calls are implemented for 0.32.0.
 
 ## Framing and negotiation
 
@@ -183,6 +183,28 @@ format is a copy of the artifact's bytes ([artifact formats](artifact-formats.md
 a file copy or upload, not an encode. Both fields are additive optional metadata within version 5.
 Conformance: [sink copies and sink time](../../python/tests/test_sink_copies_artifact.py) and the
 `SinkOutcome` round trip in [protocol tests](../../crates/barca-proc/src/protocol/tests.rs).
+
+## Prepared sinks
+
+Specification 8 (#1006). The coordinator starts each worker with `BARCA_SINK_STAGING`, the
+run's sink staging directory (`.barca/staging/<coordinator pid>/sinks-<run id>`). A worker that
+has it prepares its sinks instead of writing them ([artifact formats](artifact-formats.md),
+"Computed and published"), and each entry of `sinks` then has `status: "prepared"`, `sink` (the
+path as declared), `path`, `size_bytes`, `seconds` (the preparing) and `publish`: `kind`
+(`file` or `dataset`), `staged` (the local file or directory) and, for a dataset, `prefix`,
+`rel`, `layout` and `asset`. Without the variable, and while the staging holds more than its
+budget, a worker writes its sinks itself and reports `status: "ok"`, as before. The fields are
+additive optional metadata within protocol version 6; the worker and the coordinator ship
+together.
+
+The publisher (`python -m barca._sinks publish`) reads one JSON object per line on stdin (a
+`publish` object with `id`, `node_id`, `sink`, `path` and `size_bytes` beside it) and writes one
+answer per sink on stdout as each is done: `id`, `node_id`, `sink`, `path`, `status` (`ok` or
+`failed`), `seconds` and, when failed, `error`. It removes the staged files either way. End of
+input means no more sinks: it finishes what it has and exits. A sink with no answer when the
+publisher is gone is owed.
+Conformance: [sink publication](../../python/tests/test_sink_publication.py) and
+[the publisher client](../../crates/barca-run/src/execution/publisher.rs).
 
 ## A worker after a failed step
 

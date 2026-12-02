@@ -83,8 +83,9 @@ Star-import dependency hashing remains conservative.
 
 Stacked under `@asset`, `@sink("path")` writes the output to a file as well, and
 `@sink("prefix/", partition_by=[...], rows_per_file=N)` (a path ending in `/`) writes it as a
-Hive-partitioned dataset with one directory level per partition dimension of the asset. A sink
-that fails fails the step. See `barca docs sinks`.
+Hive-partitioned dataset with one directory level per partition dimension of the asset. Sinks
+are published after the step, while the run goes on; one that cannot be published is owed and
+fails nothing. See `barca docs sinks`.
 
 `inputs=`, `serializer=` and the dimension names in `partitions=` are part of the asset's run
 hash: changing one runs the asset again. The other options, the partition keys and the

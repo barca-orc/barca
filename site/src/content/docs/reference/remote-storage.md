@@ -171,6 +171,9 @@ of it, including what a backup contains, the cadence settings and a server's bac
   uploads each artifact in the background as soon as its step finishes. A sensor that returned
   what the store already holds at that location, by this machine's record of a confirmed upload
   (its data did not change), is not uploaded again; an asset is uploaded whenever it runs.
+- How many at once: artifacts of up to 8 MiB are uploaded 16 at a time, since each is one
+  request that mostly waits for the store; larger ones `transfer_concurrency` (4) at a time
+  beside them. Up to 0.47 every upload shared the 4.
 - How a file is uploaded: to S3, a file of 10 MiB or more goes as a multipart upload of 5 to
   50 MiB parts, 10 at a time (a file up to 500 MiB goes in one round of parts); a smaller one
   is one request. To Azure, a file over 64 MiB goes as 4 MiB blocks, 64 at a time, and a
@@ -453,7 +456,7 @@ file it was writing.
 
 | `[remote]` key | Env var | Default | Meaning |
 |---|---|---|---|
-| `transfer_concurrency` | `BARCA_TRANSFER_CONCURRENCY` | 4 | Uploads/downloads in flight at once |
+| `transfer_concurrency` | `BARCA_TRANSFER_CONCURRENCY` | 4 | Downloads, and uploads over 8 MiB, in flight at once. Uploads of up to 8 MiB go 16 at once beside them |
 | `transfer_timeout` | `BARCA_TRANSFER_TIMEOUT` | 600 | Seconds one transfer attempt may run (counted from when it starts) |
 | `backup_interval` | `BARCA_BACKUP_INTERVAL` | `"1m"` | Routine metadata backup cadence; `off` disables routine work, final backups remain |
 

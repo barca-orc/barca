@@ -109,6 +109,20 @@ pub async fn write_terminal_ledger(
             continue;
         };
         if already.contains(&(node_id.clone(), run_h.clone(), "success".to_string())) {
+            // The row was written when the step finished, with its sinks prepared. They were
+            // published after that (#1006): the row gets what became of them.
+            if let Some(sinks) = l.all_sinks.get(node_id) {
+                db::materializations::set_published_sinks(
+                    conn,
+                    l.run_id,
+                    node_id,
+                    run_h,
+                    sinks,
+                    l.all_sink_seconds.get(node_id).copied(),
+                )
+                .await
+                .map_err(|e| BarcaError::Db(format!("failed to record published sinks: {e}")))?;
+            }
             continue;
         }
         let base = barca_model::StepId::parse(node_id).base_id().to_string();

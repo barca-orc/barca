@@ -47,6 +47,14 @@ def get(cwd: Path, target: str, env: dict | None = None, check: bool = True):
     return run(cwd, "get", target, "pipeline.py", "--json", env=env, check=check)
 
 
+def owed(proc) -> dict:
+    """The run JSON's `sinks` of a run that owes a sink (#1006): the run succeeded."""
+    result = json.loads(proc.stdout)
+    assert result["status"] == "success", result
+    assert "not published" in proc.stderr, proc.stderr
+    return result["sinks"]
+
+
 def envelope(proc) -> dict:
     lines = [line for line in proc.stderr.splitlines() if line.startswith("{")]
     assert lines, proc.stderr
@@ -426,13 +434,11 @@ def test_a_prefix_with_files_barca_did_not_write_is_refused(tmp_path):
     (tmp_path / "pipeline.py").write_text(SIMPLE)
     (tmp_path / "out").mkdir()
     (tmp_path / "out/report.csv").write_text("theirs\n")
-    proc = get(tmp_path, "scored", check=False)
-    assert proc.returncode == 1, proc.stderr
-    env = envelope(proc)
-    assert env["kind"] == "step_failed" and env["code"] == 1, env
-    assert "SinkError" in env["error"], env
-    assert "holds files barca did not write" in env["error"], env
-    assert "report.csv" in env["error"], env
+    # The step's result is recorded; the sink is owed, and says why (#1006).
+    error = owed(get(tmp_path, "scored"))["error"]
+    assert "SinkError" in error, error
+    assert "holds files barca did not write" in error, error
+    assert "report.csv" in error, error
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["report.csv"]
     assert (tmp_path / "out/report.csv").read_text() == "theirs\n"
 
@@ -451,30 +457,18 @@ def test_two_assets_cannot_share_a_prefix(tmp_path):
         )
     )
     get(tmp_path, "scored")
-    proc = get(tmp_path, "other", check=False)
-    assert proc.returncode == 1
-    assert "belongs to the asset pipeline.py:scored" in envelope(proc)["error"]
+    assert "belongs to the asset pipeline.py:scored" in owed(get(tmp_path, "other"))["error"]
     assert layout(tmp_path / "out") == ["retailer=r1/part-0.parquet"]
 
 
 # ─── A crash mid-write leaves the old data readable ──────────────────────────
 
 CRASH = """
-import os
-
 import pandas as pd
-from barca import _sinks, asset, partitions, sink
+from barca import asset, partitions, sink
 
 with open("value.txt") as f:
     VALUE = int(f.read())
-
-
-def crash():
-    if os.path.exists("crash"):
-        os._exit(1)  # the worker dies after staging, before the swap
-
-
-_sinks._crash_point = crash
 
 
 @asset(partitions={"retailer": partitions(["r1"])})
@@ -492,17 +486,30 @@ def test_a_crash_between_staging_and_the_swap_leaves_the_old_data(tmp_path):
 
     (tmp_path / "pipeline.py").write_text(CRASH)
     (tmp_path / "value.txt").write_text("2")
+    # The process that swaps the key in (the run's publisher, or the helper that republishes
+    # a cache hit's sink) dies after the staging, before the swap.
+    (tmp_path / "sitecustomize.py").write_text(
+        "import os\n"
+        "from barca import _sinks\n"
+        "def crash():\n"
+        "    if os.path.exists('crash'):\n"
+        "        os._exit(1)\n"
+        "_sinks._crash_point = crash\n"
+    )
+    env = {"PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
     (tmp_path / "crash").write_text("")
-    proc = get(tmp_path, "scored", check=False)
-    assert proc.returncode != 0, proc.stderr
+    report = owed(get(tmp_path, "scored", env=env))
+    assert report["owed"] == 1 and "publisher stopped" in report["error"], report
     # The old key is still there, whole, and readable.
     assert read_back(str(tmp_path / "out"), "parquet") == [(1, "r1")]
     staging = tmp_path / "out/../.out.barca-staging"
     assert staging.exists() and any(staging.iterdir()), "the crashed write's stage is left"
 
-    # The next write cleans up what the crashed one left and swaps the new data in.
+    # The next run publishes the owed sink from the step's cached result, without running
+    # the step, and cleans up what the crashed write left.
     (tmp_path / "crash").unlink()
-    get(tmp_path, "scored")
+    proc = get(tmp_path, "scored", env=env)
+    assert json.loads(proc.stdout)["steps_executed"] == 0
     assert read_back(str(tmp_path / "out"), "parquet") == [(2, "r1")]
     assert not staging.exists()
 
@@ -672,6 +679,101 @@ def objects(fs, root: str) -> list[str]:
     return sorted(p[len(base) :].lstrip("/") for p in found)
 
 
+BATCHED_PIPELINE = """
+import json
+
+import pandas as pd
+from barca import asset, partitions, sensor, sink
+
+
+@sensor(partitions={{"retailer": partitions({keys})}})
+def retailer_version(retailer: str) -> int:
+    with open("versions.json") as f:
+        return json.load(f)[retailer]
+
+
+@asset(
+    inputs={{"version": retailer_version}},
+    partitions={{"retailer": partitions({keys})}},
+    batch=25,
+)
+@sink("{uri}/scored/")
+def scored(retailer: list[str], version: dict[str, int]) -> pd.DataFrame:
+    return pd.DataFrame({{
+        "retailer": retailer,
+        "amount": [1.0 * version[r] for r in retailer],
+    }})
+"""
+
+
+@pytest.mark.parametrize("store", list(STORES))
+def test_a_batched_call_publishes_its_keys_on_object_stores(tmp_path, store):
+    """The keys of a batched call are published several at once (#1158), through each store's
+    own client: every key lands, a rewritten key loses its old objects and no other key is
+    touched."""
+    endpoint, make = STORES[store]
+    emulators.require(store, _reachable(endpoint), endpoint)
+    uri, fs, env = make()
+    keys = [f"r{i:02d}" for i in range(60)]
+
+    def write(versions):
+        text = BATCHED_PIPELINE.format(keys=json.dumps(keys), uri=uri)
+        (tmp_path / "pipeline.py").write_text(text)
+        (tmp_path / "versions.json").write_text(json.dumps(versions))
+
+    write(dict.fromkeys(keys, 1))
+    result = json.loads(get(tmp_path, "scored", env=env).stdout)
+    assert result["steps_executed"] == 120, result
+    root = f"{uri}/scored"
+    expected = ["_barca_sink.json"] + [f"retailer={k}/part-0.parquet" for k in keys]
+    assert objects(fs, root) == expected
+
+    def modified(path):
+        fs.invalidate_cache()
+        info = fs.info(f"{root}/{path}")
+        return info.get("LastModified") or info.get("updated") or info.get("last_modified")
+
+    before = {p: modified(p) for p in expected[1:]}
+    # Two keys change, in different calls; each has an object its new write does not have.
+    fs.pipe(f"{root}/retailer=r07/part-9.parquet", b"old")
+    fs.pipe(f"{root}/retailer=r40/part-9.parquet", b"old")
+    write({**dict.fromkeys(keys, 1), "r07": 5, "r40": 9})
+    import time
+
+    time.sleep(1.1)  # fixed wait: the stores' modification times have one-second resolution
+    get(tmp_path, "scored", env=env)
+    assert objects(fs, root) == expected
+    for p, when in before.items():
+        changed = "retailer=r07" in p or "retailer=r40" in p
+        assert (modified(p) == when) == (not changed), p
+
+    import pyarrow.dataset as pds
+
+    table = pds.dataset(
+        fs._strip_protocol(root),
+        filesystem=fs,
+        format="parquet",
+        partitioning="hive",
+        exclude_invalid_files=True,
+    ).to_table()
+    totals = {row["retailer"]: row["amount"] for row in table.to_pylist()}
+    assert totals == {**dict.fromkeys(keys, 1.0), "r07": 5.0, "r40": 9.0}
+
+    # The layout is the Hive one, so a filter on the key reads that key's directory only.
+    dataset = pds.dataset(
+        fs._strip_protocol(root),
+        filesystem=fs,
+        format="parquet",
+        partitioning="hive",
+        exclude_invalid_files=True,
+    )
+    one = pds.field("retailer") == "r07"
+    assert [f.path.rsplit("/", 2)[-2] for f in dataset.get_fragments(filter=one)] == [
+        "retailer=r07"
+    ]
+    assert dataset.to_table(filter=one).to_pylist() == [{"amount": 5.0, "retailer": "r07"}]
+
+
 @pytest.mark.parametrize("store", list(STORES))
 def test_dataset_sinks_on_object_stores(tmp_path, store):
     endpoint, make = STORES[store]
@@ -733,7 +835,7 @@ def test_dataset_sinks_on_object_stores(tmp_path, store):
     fs.pipe(f"{uri}/theirs/data.csv", b"x\n")
     text = (tmp_path / "pipeline.py").read_text().replace("/scored/", "/theirs/")
     (tmp_path / "pipeline.py").write_text(text)
-    proc = get(tmp_path, "scored", env=env, check=False)
-    assert proc.returncode == 1
-    assert "holds files barca did not write" in envelope(proc)["error"]
+    report = owed(get(tmp_path, "scored", env=env))
+    assert "holds files barca did not write" in report["error"]
+    assert report["owed"] == 2, report
     assert objects(fs, f"{uri}/theirs") == ["data.csv"]

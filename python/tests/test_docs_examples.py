@@ -907,7 +907,8 @@ def test_sinks_topic_dataset_example(binary, topics, tmp_path):
 
 
 def sink_failure(run: subprocess.CompletedProcess) -> dict:
-    """`barca docs sinks`: a sink that fails fails its step, exit 1, a step_failed envelope."""
+    """`barca docs sinks`: a sink that cannot be prepared fails its step, exit 1, a
+    step_failed envelope."""
     assert run.returncode == 1, run.stderr
     envelope = json.loads([line for line in run.stderr.splitlines() if line.startswith("{")][-1])
     assert envelope["kind"] == "step_failed" and envelope["node"] == "pipeline.py:banana"
@@ -926,14 +927,22 @@ def test_a_parquet_sink_of_a_non_frame_fails_the_step(binary, tmp_path):
     assert not (tmp_path / "exports" / "banana.parquet").exists()
 
 
-def test_a_failing_sink_fails_its_step(binary, tmp_path):
+def test_a_sink_whose_destination_refuses_it_is_owed(binary, tmp_path):
+    """`barca docs sinks`, "Computed and published": the step and the run succeed, the run's
+    JSON has `sinks`, a warning names the step and the sink."""
     (tmp_path / "pipeline.py").write_text(
         "from barca import asset, sink\n\n\n"
         "@asset()\n@sink('nosuchscheme://bucket/x.json')\n"
         "def banana() -> dict:\n    return {'a': 1}\n"
     )
     run = barca(binary, tmp_path, "get", "banana", "pipeline.py")
-    assert "nosuchscheme://bucket/x.json" in sink_failure(run)["error"]
+    owed = result(run)["sinks"]
+    assert owed["owed"] == 1 and owed["nodes"] == ["pipeline.py:banana"], owed
+    assert "nosuchscheme" in owed["error"], owed
+    assert (
+        "[barca] warning: 1 sink not published "
+        "(pipeline.py:banana -> nosuchscheme://bucket/x.json)" in run.stderr
+    ), run.stderr
 
 
 def test_partitioned_sinks_insert_the_key_before_the_extension(binary, tmp_path):

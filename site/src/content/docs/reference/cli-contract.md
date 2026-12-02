@@ -837,7 +837,7 @@ Each error `kind` has exactly one exit code (stable):
 | 130 | `cancelled` | stable |
 <!-- END GENERATED exit-codes -->
 
-`step_failed`: one of your steps raised (fix the code), or one of its `@sink`s could not be written (from 0.30.0; the error is a `SinkError` naming the sink). `usage`: bad arguments, unknown target,
+`step_failed`: one of your steps raised (fix the code), or one of its `@sink`s could not be prepared (a value its format cannot hold; the error is a `SinkError` naming the sink). A sink whose destination refuses it is not a failure: the run exits 0 with a `sinks` object (0.48.0; see "get and run: sinks that were not published"). `usage`: bad arguments, unknown target,
 task/asset misuse, a `.py` file that does not parse, a decorator called with an argument it does
 not define (`@asset(after=x)`, `input=` for `inputs=`, `@asset(**options)`; [Assets, Sensors and Inputs](/reference/assets/),
 "Accepted arguments"), or with a value barca cannot read from the source (`tags=TAGS`,
@@ -1746,6 +1746,50 @@ stderr (`[barca] uploading <n> pending results ...`). There is no flag to give u
 A store that fails before any step runs (the startup check, a cached artifact that cannot be
 fetched) is still exit 3.
 
+### get and run: sinks that were not published
+
+A run whose steps all succeeded and that could not publish one of their `@sink`s (#1006) is a
+success: exit 0, the usual result, one `[barca] warning: <n> sink(s) not published (<step> ->
+<sink>, ...): <why>; ...` line on stderr, and a `sinks` object (experimental, new in 0.48.0: its
+keys may change after field use). `sinks.owed` counts the sinks, `sinks.error` is the first
+failure and `sinks.nodes` lists the steps, partition keys included. The object is absent when
+nothing is owed. The steps' results are recorded; the next `get` or `run` that reaches a step
+publishes its owed sink from the cached result, and reports it again while the destination
+refuses it. Up to 0.47 such a sink failed its step (exit 1, `step_failed`). A sink that cannot
+be prepared still does ([Sinks](/reference/sinks/)).
+
+<!-- BEGIN GENERATED schema get_sinks_owed -->
+| Key | Type | Present |
+|---|---|---|
+| `elapsed_seconds` | number | always |
+| `final_output` | object | always |
+| `final_output._barca_artifact` | object | always |
+| `final_output._barca_artifact.format` | string | always |
+| `final_output._barca_artifact.path` | string | always |
+| `final_output._barca_artifact.size_bytes` | integer | always |
+| `phases` | integer | always |
+| `run_id` | string | always |
+| `sinks` | object | always |
+| `sinks.error` | string | always |
+| `sinks.nodes` | array | always |
+| `sinks.nodes[]` | string | always |
+| `sinks.owed` | integer | always |
+| `status` | string | always |
+| `steps` | array | always |
+| `steps[]` | object | always |
+| `steps[].attempts` | integer | always |
+| `steps[].detail` | string | always |
+| `steps[].elapsed_seconds` | number | always |
+| `steps[].id` | string | always |
+| `steps[].kind` | string | always |
+| `steps[].reason` | string | always |
+| `steps[].run_hash` | string | always |
+| `steps[].sink_seconds` | number | always |
+| `steps[].status` | string | always |
+| `steps_executed` | integer | always |
+| `warnings` | array | always |
+<!-- END GENERATED schema get_sinks_owed -->
+
 <!-- BEGIN GENERATED schema get_uploads_pending -->
 | Key | Type | Present |
 |---|---|---|
@@ -2463,7 +2507,7 @@ counts every node even when `nodes` is truncated.
 - `cache.state` is `cached`, `unsynced`, `stale`, `never_run`, `partial`, `blocked`, `unknown`
   or `always_runs`: the same snake_case spelling as the `summary` keys (the human table prints
   `never-run`; `summary.unsynced` is always present);
-  `cache.reason` is `materialized`, `local_only`, `store_only`, `mismatch`, `not_in_ledger`, `changed`, `upstream_stale`, `upstream_failed`, `failed`, `artifact_missing`,
+  `cache.reason` is `materialized`, `local_only`, `sink_owed` (experimental, 0.48.0), `store_only`, `mismatch`, `not_in_ledger`, `changed`, `upstream_stale`, `upstream_failed`, `failed`, `artifact_missing`,
   `evicted` (experimental), `no_record`, `partitions_missing`, `partitions_unknown`,
   `sensor_output_unknown`, `cutoff_pending` (experimental), `not_planned`, `task` or `sensor`.
 - `cache.changed` (experimental, 0.29.0) appears on a `stale` node (reason `changed` or
@@ -4337,7 +4381,7 @@ set, in the order a step goes through them:
 | `user_code` | the step's own code: importing its module, calling its function, checking what it returned (a sensor's change signal, a `partitions_from` source's keys) | your code's frames (barca's removed), or `null` |
 | `split_output` | barca dividing a batched call's result into its keys (a key with no result included) | every frame |
 | `write_output` | barca writing the result to its artifact (an unpicklable return value included) | every frame |
-| `sink` | barca writing the step's `@sink` files | every frame |
+| `sink` | barca preparing the step's `@sink` files (publishing them happens after the step and fails nothing) | every frame |
 
 `phase` is `null` when no worker reported one: a worker that died (`worker for ... exited with
 ...`), a step barca failed without running it (its `partitions_from` source could not be read).

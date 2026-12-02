@@ -33,6 +33,10 @@ const INTERNAL_ENV_VARS: &[(&str, &str)] = &[
         "sample user source in env_reads' tests, not a variable barca sets",
     ),
     (
+        "BARCA_SINK_STAGING",
+        "set by the coordinator for its workers: where a step prepares its sinks",
+    ),
+    (
         "BARCA_UPDATE_SNAPSHOTS",
         "regenerates barca's own test snapshots",
     ),

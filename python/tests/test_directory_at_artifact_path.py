@@ -285,17 +285,16 @@ def exported() -> dict:
 """
 
 
-def sink_failed(proc: subprocess.CompletedProcess) -> str:
-    """A failed sink fails its step (0.30.0): exit 1, a step_failed envelope naming it."""
-    assert proc.returncode == 1, proc.stderr
-    envelope = json.loads([line for line in proc.stderr.splitlines() if line.startswith("{")][-1])
-    assert envelope["kind"] == "step_failed", envelope
-    assert envelope["node"] == "pipeline.py:exported", envelope
-    assert "SinkError: sink ./exports/out.json" in envelope["error"], envelope
-    return envelope["error"]
+def sink_owed(proc: subprocess.CompletedProcess) -> str:
+    """A sink that cannot be published is owed (#1006): the step succeeded, exit 0, and a
+    warning names the step and the sink."""
+    assert proc.returncode == 0, proc.stderr
+    (warning,) = [line for line in proc.stderr.splitlines() if "not published" in line]
+    assert "1 sink not published (pipeline.py:exported -> ./exports/out.json)" in warning
+    return warning
 
 
-def test_a_directory_at_a_sink_path_fails_the_step_and_is_never_moved(tmp_path):
+def test_a_directory_at_a_sink_path_leaves_the_sink_owed_and_is_never_moved(tmp_path):
     root = tmp_path / "sinks"
     out = root / "exports" / "out.json"
     (out / "inner").mkdir(parents=True)
@@ -304,7 +303,7 @@ def test_a_directory_at_a_sink_path_fails_the_step_and_is_never_moved(tmp_path):
 
     proc = cli(root, "get", "exported", "-o", "value", "--json")
 
-    assert "IsADirectoryError" in sink_failed(proc)
+    assert "IsADirectoryError" in sink_owed(proc)
     assert sorted(p.name for p in out.parent.iterdir()) == ["out.json"]
     assert (out / "inner" / "x").read_text() == "mine"
 
@@ -329,7 +328,7 @@ def test_a_symlink_at_a_sink_path_is_written_through_and_stays_a_link(tmp_path):
     assert sorted(p.name for p in target.parent.iterdir()) == ["real.json"]
 
 
-def test_a_symlink_to_a_directory_at_a_sink_path_fails_the_step_and_stays(tmp_path):
+def test_a_symlink_to_a_directory_at_a_sink_path_leaves_the_sink_owed_and_stays(tmp_path):
     root = tmp_path / "sinks"
     (root / "exports").mkdir(parents=True)
     target = tmp_path / "shared"
@@ -340,7 +339,7 @@ def test_a_symlink_to_a_directory_at_a_sink_path_fails_the_step_and_stays(tmp_pa
 
     proc = cli(root, "get", "exported", "-o", "value", "--json")
 
-    sink_failed(proc)
+    sink_owed(proc)
     assert link.is_symlink() and sorted(p.name for p in target.iterdir()) == ["theirs"]
 
 

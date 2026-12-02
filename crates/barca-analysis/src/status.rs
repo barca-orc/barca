@@ -79,6 +79,7 @@ pub(crate) const STATES: [CacheState; 8] = CacheState::ALL;
 pub const CACHE_REASONS: &[&str] = &[
     "materialized",
     "local_only",
+    "sink_owed",
     "store_only",
     "mismatch",
     "not_in_ledger",
@@ -435,6 +436,18 @@ pub async fn status_from_dag_with_membership(
         Vec::new()
     };
 
+    // Sinks that were not published (#1006): their steps are computed, the sinks are owed.
+    // Read only when a node declares a sink: a project without one pays nothing for this.
+    let declares_sinks = dag
+        .topo_order()
+        .into_iter()
+        .any(|id| dag.get_node(id).is_some_and(|n| !n.decl.sinks.is_empty()));
+    let owed_sinks = if declares_sinks {
+        barca_db::sink_publications::owed(&cfg.db_path).await?
+    } else {
+        Vec::new()
+    };
+
     let failed_keys = if Path::new(&cfg.db_path).exists() {
         db::failed_partition_keys(&cfg.db_path).await?
     } else {
@@ -503,6 +516,7 @@ pub async fn status_from_dag_with_membership(
         let held_note = held_above.map(|above| held_note(dag, above, held[above].pinned));
         let mut cache = cache_status(report, &inputs, &states, &history, &held, held_note);
         local_only(&mut cache, id, !node.decl.partitions.is_empty(), &pending);
+        sink_owed(&mut cache, id, &node.decl.sinks, &owed_sinks);
         // Keys that wait on the same keys of an input, which failed, are blocked (#764): a run
         // computes the node's other keys and skips these. Its own failed keys come first.
         if let Some(p) = partitions.as_ref().filter(|p| p.failed == 0)
@@ -676,6 +690,40 @@ fn local_only(
     cache.detail = format!(
         "computed here and not in the artifact store yet: {}; the next get or run uploads it",
         p.error.as_deref().unwrap_or("its upload is pending")
+    );
+}
+
+/// `unsynced`, `sink_owed` (#1006): the node's result is cached, and one of its `@sink`s was
+/// not published (its destination refused it, or the run ended first). The next `get` or
+/// `run` that reaches the node publishes it from the cached result. A partitioned node is
+/// unsynced when a sink of any of its keys is owed.
+fn sink_owed(
+    cache: &mut CacheStatus,
+    id: &str,
+    declared: &[barca_model::model::SinkDecl],
+    owed: &[(String, String)],
+) {
+    if cache.state != CacheState::Cached {
+        return;
+    }
+    // A sink the node no longer declares is not owed by it.
+    let mine: Vec<&(String, String)> = owed
+        .iter()
+        .filter(|(step, sink)| {
+            step.split('[').next().unwrap_or(step) == id && declared.iter().any(|d| &d.path == sink)
+        })
+        .collect();
+    let Some((_, sink)) = mine.first() else {
+        return;
+    };
+    cache.state = CacheState::Unsynced;
+    cache.reason = "sink_owed".to_string();
+    cache.detail = format!(
+        "computed here, and its sink {sink} is not published{}; the next get or run publishes it",
+        match mine.len() {
+            1 => String::new(),
+            n => format!(" ({n} sinks or keys are owed)"),
+        }
     );
 }
 
