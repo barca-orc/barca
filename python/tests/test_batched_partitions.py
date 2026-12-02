@@ -326,6 +326,16 @@ def test_dict_results_must_cover_the_call_and_nothing_else(keys5):
             return {**{r: r for r in retailer}, "r99": "x"}
 
         @asset(partitions={"retailer": partitions_from(cleaned)}, batch="all")
+        def several_extra(retailer: list[str], cleaned: dict) -> dict:
+            return {**{r: r for r in retailer}, **{f"x{i}": i for i in range(12)}}
+
+        @asset(
+            partitions={"retailer": partitions_from(cleaned)}, batch="all", extra_keys="drop"
+        )
+        def dropped(retailer: list[str], cleaned: dict) -> dict:
+            return {**{r: r for r in retailer}, "r99": "x"}
+
+        @asset(partitions={"retailer": partitions_from(cleaned)}, batch="all")
         def failing(retailer: list[str], cleaned: dict) -> dict:
             return {r: Failed(f"{r} has no data") if r == "r4" else r for r in retailer}
         """,
@@ -342,10 +352,31 @@ def test_dict_results_must_cover_the_call_and_nothing_else(keys5):
 
     proc = run(keys5, "get", "extra", "pipeline.py", "--json")
     assert proc.returncode == 1
-    assert "retailer=r99, which is not one of its keys" in proc.stderr
+    # The error names every key outside the call, and the call's own (#668).
+    # (A failed call is retried in smaller calls, so the last error is of a one-key call.)
+    assert (
+        "returned a result for 1 key that is not in the call: retailer=r99. The call's 1 key: "
+        "retailer=r" in proc.stderr
+    ), proc.stderr
+    assert 'extra_keys="drop"' in proc.stderr
     detail = json.loads(run(keys5, "history", "--limit", "1", "--json").stdout)["runs"][0]
     rows = json.loads(run(keys5, "history", detail["run_id"], "--json").stdout)["steps"]
     assert {s["status"] for s in rows if "extra[" in s["node_id"]} == {"failed"}
+
+    # More than ten: the first ten, then how many more.
+    proc = run(keys5, "get", "several_extra", "pipeline.py", "--json")
+    assert proc.returncode == 1
+    assert "for 12 keys that are not in the call: " in proc.stderr, proc.stderr
+    assert "and 2 more. The call's 1 key" in proc.stderr, proc.stderr
+
+    # extra_keys="drop": the call's own keys are written, the others left out with a warning.
+    proc = run(keys5, "get", "dropped", "pipeline.py", "--json")
+    assert proc.returncode == 0, proc.stderr
+    assert (
+        "[barca] warning: the batched call returned a result for 1 key that is not in the "
+        'call (retailer=r99); left out (extra_keys="drop")' in proc.stderr
+    ), proc.stderr
+    assert set(json.loads(proc.stdout)["final_output"]) == {f"retailer=r{i}" for i in range(1, 6)}
 
     proc = run(keys5, "get", "failing", "pipeline.py", "--json")
     assert proc.returncode == 1
@@ -594,6 +625,13 @@ def extra_rows(retailer: list[str], rows: duckdb.DuckDBPyRelation) -> duckdb.Duc
     return duckdb.sql("SELECT 'r99' AS retailer, 1 AS x")
 
 
+@asset(partitions={"retailer": partitions_from(rows)}, batch="all", extra_keys="drop")
+def dropped_rows(retailer: list[str], rows: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
+    return duckdb.sql(
+        "SELECT retailer, amount FROM rows UNION ALL SELECT 'r99' AS retailer, 1 AS amount"
+    )
+
+
 @asset(partitions={"retailer": partitions_from(rows)}, batch="all")
 def no_column(retailer: list[str], rows: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
     return rows.aggregate("sum(amount) AS total")
@@ -638,7 +676,11 @@ def test_table_outputs_are_split_by_the_dimension_column(tables):
 def test_a_table_with_rows_for_another_key_or_no_dimension_column_fails_the_call(tables):
     proc = run(tables, "get", "extra_rows", "pipeline.py")
     assert proc.returncode == 1
-    assert "retailer=r99, which is not one of its keys" in proc.stderr
+    assert "returned rows for 1 key that is not in the call: retailer=r99" in proc.stderr
+    proc = run(tables, "get", "dropped_rows", "pipeline.py", "--json")
+    assert proc.returncode == 0, proc.stderr
+    assert "returned rows for 1 key that is not in the call (retailer=r99); left out" in proc.stderr
+    assert "retailer=r99" not in json.loads(proc.stdout)["final_output"]
     proc = run(tables, "get", "no_column", "pipeline.py")
     assert proc.returncode == 1
     assert "has no column retailer" in proc.stderr
@@ -1301,3 +1343,25 @@ def top(left, right):
         assert proc.returncode == 0, proc.stderr
         assert json.loads(proc.stdout) == expected
         assert sorted(group for name, group in calls(tmp_path) if name == "rows") == sorted(groups)
+
+
+def test_misspelled_batch_arguments_are_usage_errors(tmp_path):
+    """#668: `batches=` names `batch`, and `extra_keys=` takes "drop" or "error" only."""
+    source = textwrap.dedent(
+        """
+        from barca import asset, partitions
+
+        @asset(partitions={{"k": partitions(["a", "b"])}}, {argument})
+        def v(k: list[str]) -> dict:
+            return {{x: 1 for x in k}}
+        """
+    )
+    (tmp_path / "pipeline.py").write_text(source.format(argument="batches=2"))
+    proc = run(tmp_path, "get", "v", "pipeline.py")
+    assert proc.returncode == 2, proc.stderr
+    assert "`batches` is not an argument of @asset. Did you mean `batch`?" in proc.stderr
+    (tmp_path / "pipeline.py").write_text(source.format(argument='batch=2, extra_keys="ignore"'))
+    proc = run(tmp_path, "get", "v", "pipeline.py")
+    assert proc.returncode == 2, proc.stderr
+    error = json.loads(proc.stderr.strip().splitlines()[-1])["error"]
+    assert 'extra_keys= must be "drop" or "error", got `"ignore"`' in error, error

@@ -281,10 +281,12 @@ def unbind() -> None:
 # ─── Outputs ────────────────────────────────────────────────────────────────
 
 
-def split(result, keys: list, dims: list[str], staging: Path) -> dict:
+def split(result, keys: list, dims: list[str], staging: Path, drop_extra: bool = False) -> dict:
     """What a batched call returned, as {normalized key: value}. A missing key is absent; an
     extra key, or a result that is neither a dict nor a table with the dimension columns, is a
-    ``TypeError``/``ValueError`` for the whole call.
+    ``TypeError``/``ValueError`` for the whole call. With ``drop_extra``
+    (``extra_keys="drop"``, #668) what was returned for keys outside the call is left out
+    instead, with a warning that says how many keys.
 
     A DuckDB relation (and a polars or Arrow table) is written by DuckDB with
     ``COPY ... PARTITION_BY`` into ``staging``: such a key's value is ``("parquet", [files])``.
@@ -292,14 +294,14 @@ def split(result, keys: list, dims: list[str], staging: Path) -> dict:
     wanted = {_norm(k, dims): k for k in keys}
     if isinstance(result, dict):
         out = {}
+        extra = []
         for k, v in result.items():
             n = _norm(k, dims)
             if n not in wanted:
-                raise ValueError(
-                    f"the batched call returned a result for {key_text(k, dims)}, which is not "
-                    f"one of its keys"
-                )
+                extra.append(n)
+                continue
             out[n] = v
+        _outside(extra, wanted, dims, drop_extra, "a result")
         return out
     from barca._artifacts import dataframe_library
 
@@ -319,8 +321,8 @@ def split(result, keys: list, dims: list[str], staging: Path) -> dict:
             f"{', '.join(missing)} (its columns: {', '.join(columns)})"
         )
     if kind == "pandas":
-        return _split_pandas(result, dims, wanted)
-    return _split_duckdb(result, kind, dims, wanted, staging)
+        return _split_pandas(result, dims, wanted, drop_extra)
+    return _split_duckdb(result, kind, dims, wanted, staging, drop_extra)
 
 
 def _columns(value, kind: str) -> list[str]:
@@ -335,22 +337,56 @@ def _columns(value, kind: str) -> list[str]:
     return list(value.columns)
 
 
-def _extra(value, dims):
-    shown = value if len(dims) > 1 else value[0]
-    return ValueError(
-        f"the batched call returned rows for {key_text(shown, dims)}, which is not one of its keys"
+# How many keys an error or warning about keys outside a call names before it counts the rest.
+_KEYS_SHOWN = 10
+
+
+def _some(keys: list, dims: list[str]) -> str:
+    """Up to `_KEYS_SHOWN` of `keys` (normalized), then how many more."""
+    shown = ", ".join(key_text(k, dims) for k in keys[:_KEYS_SHOWN])
+    more = len(keys) - _KEYS_SHOWN
+    return f"{shown} and {more} more" if more > 0 else shown
+
+
+def _outside(extra: list, wanted: dict, dims: list[str], drop: bool, what: str) -> None:
+    """Keys a batched call returned `what` for that are not its own (#668): an error that
+    names them and the call's keys, or with `drop` a warning that they were left out."""
+    if not extra:
+        return
+    extra = sorted(set(extra), key=str)
+    n = len(extra)
+    named = f"{n} key{'s' if n != 1 else ''} that {'are' if n != 1 else 'is'} not in the call"
+    own = f"the call's {len(wanted)} key{'s' if len(wanted) != 1 else ''}: "
+    own += _some(list(wanted), dims)
+    if drop:
+        import sys
+
+        print(
+            f"[barca] warning: the batched call returned {what} for {named} "
+            f'({_some(extra, dims)}); left out (extra_keys="drop"). {own[0].upper()}{own[1:]}',
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+    raise ValueError(
+        f"the batched call returned {what} for {named}: {_some(extra, dims)}. "
+        f"{own[0].upper()}{own[1:]}. Return only the call's keys (filter the input by them), or "
+        f'declare extra_keys="drop" to leave the others out'
     )
 
 
-def _split_pandas(df, dims: list[str], wanted: dict) -> dict:
+def _split_pandas(df, dims: list[str], wanted: dict, drop_extra: bool = False) -> dict:
     out = {}
+    extra = []
     by = dims[0] if len(dims) == 1 else dims
     for value, part in df.groupby(by, sort=False, dropna=False):
         values = value if isinstance(value, tuple) else (value,)
         n = _norm(values[0] if len(dims) == 1 else values, dims)
         if n not in wanted:
-            raise _extra(values, dims)
+            extra.append(n)
+            continue
         out[n] = part.reset_index(drop=True)
+    _outside(extra, wanted, dims, drop_extra, "rows")
     for n in wanted:
         if n not in out:
             out[n] = df.iloc[0:0].reset_index(drop=True)
@@ -384,7 +420,9 @@ def _without_statistics_propagation(con):
         con.execute("SET disabled_optimizers = ?", [before])
 
 
-def _split_duckdb(value, kind: str, dims: list[str], wanted: dict, staging: Path) -> dict:
+def _split_duckdb(
+    value, kind: str, dims: list[str], wanted: dict, staging: Path, drop_extra: bool = False
+) -> dict:
     """Stream a table into one parquet file per key with DuckDB's ``COPY ... PARTITION_BY``."""
     import shutil
     from urllib.parse import unquote
@@ -422,6 +460,7 @@ def _split_duckdb(value, kind: str, dims: list[str], wanted: dict, staging: Path
             )
             empty = None
             out: dict = {}
+            extra = []
             for root, _dirs, files in os.walk(staging):
                 parquet = sorted(f for f in files if f.endswith(".parquet"))
                 if not parquet:
@@ -441,7 +480,8 @@ def _split_duckdb(value, kind: str, dims: list[str], wanted: dict, staging: Path
                 else:
                     n = tuple(values.get(d) for d in dims)
                 if n not in wanted:
-                    raise _extra(n if len(dims) > 1 else (n,), dims)
+                    extra.append(n)
+                    continue
                 paths = [str(Path(root) / f) for f in parquet]
                 if not native or len(paths) > 1:
                     ordered = str(Path(root) / "__ordered.parquet")
@@ -452,6 +492,7 @@ def _split_duckdb(value, kind: str, dims: list[str], wanted: dict, staging: Path
                         os.remove(path)
                     paths = [ordered]
                 out[n] = ("parquet", paths)
+            _outside(extra, wanted, dims, drop_extra, "rows")
             if len(out) < len(wanted):
                 # A key with no rows: an empty table with the schema.
                 empty = staging / "__empty.parquet"

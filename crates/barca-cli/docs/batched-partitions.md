@@ -131,7 +131,16 @@ def scored(retailer: list[str], cleaned: dict[str, pd.DataFrame]) -> dict:
 - **Missing key:** a key of the call with no result fails ("batch returned no result for
   retailer=r7"); the other keys succeed.
 - **Extra key:** a dict key or a table row whose key is not one of the call's (matched by its
-  string form: `1` is the key `"1"`) fails the whole call.
+  string form: `1` is the key `"1"`) fails the whole call. The error names the keys that are
+  not in the call (the first ten, then how many more) and the call's own keys:
+  `the batched call returned rows for 1 key that is not in the call: retailer=r99. The call's 3
+  keys: retailer=r1, retailer=r2, retailer=r3. ...`. This happens when an input that holds
+  every key's rows is not filtered to the call's keys.
+- **`extra_keys="drop"`** beside `batch=` (on `@asset` and `@task`, 0.51.0) leaves those results
+  or rows out instead: the call's own keys are written as usual and stderr has
+  `[barca] warning: the batched call returned rows for 1 key that is not in the call
+  (retailer=r99); left out (extra_keys="drop"). ...`. The default, `extra_keys="error"`, is the
+  behaviour above. Anything else is a parse error (exit 2). It is not part of the run hash.
 - **`barca.Failed("reason")`** as a key's value fails that key alone (`BatchKeyFailed` in
   history); the other keys succeed and are cached.
 - **Lazy tables need tabular artifacts:** parquet, CSV, or a JSON list of records (CSV and

@@ -134,6 +134,7 @@ def asset(
     deterministic: bool = True,
     cutoff: bool = False,
     batch: Batch = None,
+    extra_keys: Literal["error", "drop"] = "error",
 ) -> Callable[[F], F]: ...
 def asset[F: Callable[..., Any]](
     fn: F | None = None,
@@ -154,6 +155,7 @@ def asset[F: Callable[..., Any]](
     deterministic: bool = True,
     cutoff: bool = False,
     batch: Batch = None,
+    extra_keys: Literal["error", "drop"] = "error",
 ) -> F | Callable[[F], F]:
     """Declare a cached asset node.
 
@@ -196,6 +198,10 @@ def asset[F: Callable[..., Any]](
     function returns a dict of key to value or a table with the dimension as a column. Each
     key keeps its own run hash and artifact. Not part of the run hash. Experimental (see
     `barca docs partitions`, "Processing many keys per call").
+
+    `extra_keys` (with `batch`) says what happens when a call returns a result or rows for a
+    key that is not one of the call's: `"error"` (the default) fails the call, naming those
+    keys; `"drop"` leaves them out with a warning. Not part of the run hash.
 
     `retries` is the total number of attempts on failure (1 = no retry).
     `retry_backoff` is the base delay in seconds between attempts (delay grows
@@ -286,6 +292,7 @@ def task(
     env: list[str] | None = None,
     weight: int = 1,
     batch: Batch = None,
+    extra_keys: Literal["error", "drop"] = "error",
 ) -> Callable[[F], F]: ...
 def task[F: Callable[..., Any]](
     fn: F | None = None,
@@ -304,6 +311,7 @@ def task[F: Callable[..., Any]](
     env: list[str] | None = None,
     weight: int = 1,
     batch: Batch = None,
+    extra_keys: Literal["error", "drop"] = "error",
 ) -> F | Callable[[F], F]:
     """Declare a task node (always re-runs; never cached).
 
@@ -323,7 +331,7 @@ def task[F: Callable[..., Any]](
     `partitions` runs the task once per key, with the key passed as the parameter
     named in the dict, as on `asset`. `serializer` forces the format its return
     value is stored in ("json", "pickle", "parquet" or "csv"). `batch` groups the keys
-    into fewer calls, as on `asset`.
+    into fewer calls, and `extra_keys` handles keys outside a call, as on `asset`.
     """
     if fn is not None:
         return fn

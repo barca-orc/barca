@@ -392,6 +392,16 @@ pub(super) async fn dispatch_phase(
     } = ctx;
     let mut coord = barca_engine::coordinator::Coordinator::new();
     coord.assign_calls(calls);
+    coord.drop_extra_keys(
+        filtered_phase
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .map(|step| step.step_id.base_id())
+            .filter(|base| dag.get_node(base).is_some_and(|n| n.decl.drop_extra_keys))
+            .map(str::to_string)
+            .collect(),
+    );
     // A batched node's function takes a list of keys: every key of one that is loaded runs in
     // a call, the plan's or, if it gave a key none, one of its own.
     let batched: std::collections::HashSet<String> = filtered_phase

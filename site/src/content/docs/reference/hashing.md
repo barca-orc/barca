@@ -75,6 +75,7 @@ re-run, never a stale result.
 | `deterministic=` | no | silences the warning about new bytes for the same code and inputs; caching is unchanged |
 | `cutoff=` | no | decides what the asset's consumers fold into their run hashes (its output's bytes instead of its run hash), not what it returns |
 | `batch=` | no | decides how many keys one call of the function computes, not what each key's result is; each key keeps its own run hash |
+| `extra_keys=` | no | decides whether rows for keys outside a batched call fail it or are left out; the call's own keys get the same results |
 | `description=` | no | documentation |
 | `tags=` | no | labels for people and tools |
 | `@unsafe` | no | a marker barca reads and does not act on |

@@ -106,6 +106,9 @@ impl WorkerPool {
                     .collect();
                 let mut msg = crate::wire::encode_steps(&steps);
                 msg["call"] = serde_json::json!({"id": call});
+                if coord.drops_extra_keys(batch[0]) {
+                    msg["call"]["extra_keys"] = serde_json::json!("drop");
+                }
                 msg
             } else if batch.len() == 1 {
                 let step = self.traced_step(coord.item(batch[0]), coord);

@@ -299,6 +299,8 @@ pub struct Coordinator {
     /// Batched calls (RFC-0013): the call each item belongs to, and each call's state.
     call_of: HashMap<ItemId, usize>,
     calls: Vec<Call>,
+    /// The batched nodes (base ids) that declare `extra_keys="drop"` (#668).
+    drop_extra: HashSet<String>,
     /// Calls assigned before the phase is loaded: display id -> call index.
     call_assign: HashMap<String, (usize, usize)>,
     /// The nodes (base ids) that declare `batch=`: their function takes a list of keys, so
@@ -368,6 +370,7 @@ impl Coordinator {
             output_by_display: HashMap::new(),
             call_of: HashMap::new(),
             calls: Vec::new(),
+            drop_extra: HashSet::new(),
             call_assign: HashMap::new(),
             batched: HashSet::new(),
             unassigned: Vec::new(),
@@ -450,6 +453,17 @@ impl Coordinator {
             .iter()
             .next()
             .is_some_and(|id| fits(running, self.items[&id].spec.weight, capacity))
+    }
+
+    /// The batched nodes of this phase that leave out what a call returns for keys outside it
+    /// (`extra_keys="drop"`, #668), by base id.
+    pub fn drop_extra_keys(&mut self, nodes: HashSet<String>) {
+        self.drop_extra = nodes;
+    }
+
+    /// Whether `id`'s node declares `extra_keys="drop"`.
+    pub(crate) fn drops_extra_keys(&self, id: ItemId) -> bool {
+        self.drop_extra.contains(self.items[&id].step_id.base_id())
     }
 
     /// The ready items in the order `next_ready` hands them out, left in the queue.

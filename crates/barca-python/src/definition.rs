@@ -148,6 +148,12 @@ pub(crate) const RULES: &[Rule] = &[
                  result is; each key keeps its own run hash",
     },
     Rule {
+        part: "extra_keys",
+        counts: Counts::No,
+        reason: "decides whether rows for keys outside a batched call fail it or are left out; \
+                 the call's own keys get the same results",
+    },
+    Rule {
         part: "description",
         counts: Counts::No,
         reason: "documentation",

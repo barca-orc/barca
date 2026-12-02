@@ -993,7 +993,9 @@ def _run_daemon_call(
 
         run.phase = SPLIT_OUTPUT
         split_start = time.perf_counter()
-        values = _batch.split(result, batch.keys, batch.dims, staging)
+        values = _batch.split(
+            result, batch.keys, batch.dims, staging, drop_extra=call.get("extra_keys") == "drop"
+        )
         split_end = time.perf_counter()
 
         # The call ran: write and report each key. Its time and memory are the call's, shared.

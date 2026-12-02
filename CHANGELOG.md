@@ -8,6 +8,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **A batched call's keys outside the call: all named, and `extra_keys="drop"` (#668).** The
+  error for a batched call that returns a result or rows for keys that are not its own now
+  names those keys (the first ten, then a count) and the call's keys, not only the first.
+  `extra_keys="drop"` beside `batch=` leaves them out with a warning instead of failing the
+  call. Experimental (`barca docs batched-partitions`).
+
 ## 0.50.0 (2026-12-02)
 
 ### Features
