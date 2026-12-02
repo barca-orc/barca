@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-12-02, after v0.50.0; release milestones reconciled through 0.51.0. The pinned
+Last updated: 2026-12-02, after v0.51.0; release milestones reconciled through 0.52.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -55,16 +55,27 @@ remain active, with protected bytes and overshoot reported (#1054); a long `barc
 reports progress, stops on Ctrl-C and checks free space before it rewrites the database
 (#750, #754); metadata backups and WAL checkpoints that do not starve each other, and runs
 left `running` by an owner that cannot be checked named and reconciled in one command
-(#1082); partition inspection that reuses validated evidence (#656). Not done, and moved to
-0.51.0: coordinator memory on a cold full-domain bootstrap (#655), the cold-read memory
+(#1082); partition inspection that reuses validated evidence (#656). Not done, and now in
+0.52.0: coordinator memory on a cold full-domain bootstrap (#655), the cold-read memory
 target of #656, and removing old history while runs are active (#1082).
 
-**0.51.0, time outside the steps on a server.** Coordinator memory at partition scale (#655,
-the rest of #656), online history removal (#1082), and what is left of the fixed cost of a no-op
-command on a large project (#1160: the metadata backup after a run that computed something,
-a dry run that evaluates sensors), measurements
-(#951), shared in-flight steps (#654), scheduled-work capacity share (#1105), recovered-key
-batching (#1097), artifact measurements and a format RFC (#1104), tracing (#845), and out-of-call batch keys (#668). A new shared artifact format is outside this release's scope.
+**0.51.0, batched calls and a share for schedules (shipped 2026-12-02).** Scheduled runs get
+a share of a server's capacity (#1105); a batched call names every key outside it and can drop
+them (`extra_keys="drop"`, #668), encodes its empty keys once and reports its split (#1104,
+with RFC-0017 as a draft); a server's run no longer repeats a step another of its runs
+finished meanwhile (#654, the third of its gaps). Three server defects its full-tier runs
+found are fixed: a just-ended run read without its node summary (#1164), a drain reported
+before it was recorded, and a read during `barca state restore` finding no database.
+Recovered keys of a batched node (#1097) already ran in calls of the declared size: a test
+pins it.
+
+**0.52.0, time outside the steps on a server.** Coordinator memory at partition scale (#655,
+measured again on 0.50.0: about 10 KB per step, spread over per-key state held for a whole
+phase; and the rest of #656), removing old history while runs are active (#1082), what is
+left of the fixed cost of a no-op command on a large project (#1160: the metadata backup
+after a run that computed something, a dry run that evaluates sensors), the two open gaps of
+shared in-flight steps (#654: a cancelled owner, the durable handoff), tracing with one trace
+per step (#845) and measurements (#951).
 
 RFC-0014 pipeline fuzzing is deferred, with no action on its working branch. It has no
 scheduled release. DuckDB 1.x and 2.x remain supported (`duckdb>=1.4,<3`), with CI on both.
@@ -123,7 +134,8 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.48.0 | 2026-12-02 | Breaking: sinks are published outside the step and an unpublished sink is owed; `timings` in the run JSON | #1006 (sink half), #1158, part of #1160 |
 | 0.49.0 | 2026-12-02 | Breaking: on a server a request reads the sensors its scheduler polled; sensors are not counted against `capacity`. A step is recorded when it is computed; the ledger reports confirmed results only; the sink staging limit is a setting | #1006, part of #1160, #1164 to #1167 |
 | 0.50.0 | 2026-12-02 | Resource bounds: eviction under active runs with overshoot reporting, gc progress and cancellation, WAL checkpoints, reconcile all, validated inspection evidence | #1054, #750, #754, part of #1082, part of #656 |
-| 0.51.0 | planned | Time outside the steps on a server | #655, #656 (the rest), #1082 (the rest), #1160 (the rest), #951, #654, #1105, #1097, #1104, #845, #668 |
+| 0.51.0 | 2026-12-02 | Breaking: scheduled runs get a share of a server's capacity. Batched calls: every out-of-call key named, `extra_keys="drop"`, empty keys encoded once, RFC-0017 (draft). Finished steps kept for overlapping runs. Fixes to the run view, the drain mark and `state restore` | #1105, #668, #1104, #1097, part of #654, #1164 |
+| 0.52.0 | planned | Time outside the steps on a server | #655, #656 (the rest), #1082 (the rest), #1160 (the rest), #654 (two gaps), #845, #951 |
 
 The milestone is the authoritative assignment. Tickets that missed an earlier milestone have
 been moved to the release where their remaining work is scheduled. #1087 remains a deployment
@@ -150,7 +162,7 @@ Design questions nobody has answered yet, the issue each blocks, and the release
   whether a run in a list takes `barca history`'s key names (`run_id`, `failure`). Proposed with
   #943; blocks 0.47.0.
 - Whether the metadata backup after a run that computed something stays a whole
-  uncompressed copy (#1160). Blocks 0.51.0.
+  uncompressed copy (#1160). Blocks 0.52.0.
 - Whether a "check" is a kind the server knows (the web UI infers it from a `check__` name).
   No release yet.
 
