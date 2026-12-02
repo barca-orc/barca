@@ -185,6 +185,15 @@ the same layout and file names:
   object store, which has no renames, the new files are uploaded first (each object is
   replaced whole) and the key's old files that the new write does not have are deleted after:
   a reader listing the key during the upload can see some new files and some old ones.
+- *The keys of a batched call are published to an object store 16 at once.* A small key on
+  `s3://`, `gs://` or `abfs://` is a few requests that mostly wait for the store (its upload,
+  the listing of its directory, the deletion of its old files), so the keys of one call
+  (`batch=`, [Batched Partitions](/reference/batched-partitions/)) are staged one after another and then uploaded
+  side by side. Each key is still swapped on its own: a key whose upload fails is that key's
+  failure, and the other keys of the call succeed. The prefix's marker is read once for the
+  call. A key whose staged files are over 8 MiB together is published by itself, as is every
+  key of an asset without `batch=`, where one step is one key: those are uploaded one key at
+  a time in each worker. A dataset on a local disk is written as before.
 - *The dataset mirrors the asset.* When a key disappears from the asset (a value removed from
   `partitions([...])`, or a `partitions_from` source that no longer lists it), the run deletes
   its directory after the steps have run: `[barca] dataset sink exports/scored/: deleted 1 key

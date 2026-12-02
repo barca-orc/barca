@@ -36,6 +36,8 @@ import shutil
 import sys
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -64,6 +66,13 @@ SMALL_FILES_MIN_COUNT = 100
 SMALL_FILE_BYTES = 1 << 20
 
 _STAGING_SUFFIX = ".barca-staging"
+
+# The keys of one batched call are published to an object store this many at once (#1158): a
+# small key is a few requests that mostly wait for the store. A key whose staged files are
+# larger than `SMALL_KEY_BYTES` together is published on its own, as before, so the bytes in
+# flight stay under `KEY_CONCURRENCY * SMALL_KEY_BYTES` plus one large key.
+KEY_CONCURRENCY = 16
+SMALL_KEY_BYTES = 8 * _storage.MIB
 
 
 class SinkError(Exception):
@@ -98,8 +107,30 @@ def _prefix(path: str) -> str:
 # ─── Writing one key ─────────────────────────────────────────────────────────
 
 
-def write(result: Any, sink: dict, key: dict[str, Any], asset: str) -> dict:
-    """Write one key of a dataset sink. Returns the outcome recorded for the step."""
+@dataclass
+class _Staged:
+    """One key of a dataset sink, written to local staging and not yet swapped in."""
+
+    target: Any
+    stage: Path
+    rel: str
+    layout: dict
+    where: str
+    sink_path: str
+    partition_by: list[str]
+    stats: dict
+    # How long the staging took, for the sink's `seconds`.
+    seconds: float = 0.0
+
+
+def _stage(
+    result: Any, sink: dict, key: dict[str, Any], asset: str, claimed: set | None = None
+) -> _Staged:
+    """Claim the prefix and write one key into a local staging directory.
+
+    `claimed` holds the prefixes this caller has claimed already (for this asset and layout):
+    a key of the same batched call does not read the marker again.
+    """
     from barca._artifacts import dataframe_library
 
     prefix = _prefix(sink["path"])
@@ -125,7 +156,11 @@ def write(result: Any, sink: dict, key: dict[str, Any], asset: str) -> dict:
     rel = key_dir(dims, key)
     layout = {"dims": dims, "partition_by": partition_by, "format": fmt}
     target = _target(prefix)
-    target.claim(asset, layout)
+    claim = (prefix, asset, json.dumps(layout, sort_keys=True))
+    if claimed is None or claim not in claimed:
+        target.claim(asset, layout)
+        if claimed is not None:
+            claimed.add(claim)
     stage = target.new_stage()
     try:
         if kind is None:
@@ -134,21 +169,91 @@ def write(result: Any, sink: dict, key: dict[str, Any], asset: str) -> dict:
             _write_table(result, kind, stage, fmt, partition_by, rows_per_file, set(dims))
         files = _normalize(stage, EXTENSIONS[fmt])
         stats = _stats(stage, files)
-        _crash_point()
-        target.swap_in(stage, rel, layout if not rel else None)
-    finally:
+    except BaseException:
         target.drop_stage(stage)
+        raise
     where = f"{prefix}/{rel}" if rel else prefix
+    return _Staged(target, stage, rel, layout, where, sink["path"], partition_by, stats)
+
+
+def _publish(staged: _Staged) -> dict:
+    """Swap a staged key in for its directory. Returns the outcome recorded for the step."""
+    try:
+        _crash_point()
+        staged.target.swap_in(staged.stage, staged.rel, staged.layout if not staged.rel else None)
+    finally:
+        staged.target.drop_stage(staged.stage)
     outcome: dict = {
-        "path": where + "/",
+        "path": staged.where + "/",
         "status": "ok",
-        "size_bytes": stats["bytes"],
-        "files": stats["files"],
+        "size_bytes": staged.stats["bytes"],
+        "files": staged.stats["files"],
     }
-    warning = _size_warning(sink["path"], partition_by, stats)
+    warning = _size_warning(staged.sink_path, staged.partition_by, staged.stats)
     if warning:
         outcome["warning"] = warning
     return outcome
+
+
+def write(result: Any, sink: dict, key: dict[str, Any], asset: str) -> dict:
+    """Write one key of a dataset sink. Returns the outcome recorded for the step."""
+    return _publish(_stage(result, sink, key, asset))
+
+
+class KeyPublisher:
+    """Publishes the dataset-sink keys of one batched call to an object store, several at once.
+
+    Each key is still staged on local disk by the caller, one after another (the writers share
+    the worker's DuckDB connection). What runs here is a key's swap: its uploads, the listing
+    of its directory and the deletion of its old objects. Each key keeps its own swap and its
+    own outcome, so one key's failure is that key's.
+    """
+
+    def __init__(self, concurrency: int = KEY_CONCURRENCY):
+        self.concurrency = concurrency
+        self.claimed: set = set()
+        self._pool: ThreadPoolExecutor | None = None
+        self._open: dict[Future, _Staged] = {}
+
+    def takes(self, staged: _Staged) -> bool:
+        """Whether a staged key is published here: on an object store, and small."""
+        return isinstance(staged.target, _RemoteTarget) and staged.stats["bytes"] <= SMALL_KEY_BYTES
+
+    def submit(self, staged: _Staged) -> Future:
+        """Start publishing a key. The future gives the outcome, or raises what the swap
+        raised."""
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(
+                max_workers=max(1, self.concurrency), thread_name_prefix="barca-sink"
+            )
+
+        def run() -> dict:
+            started = time.perf_counter()
+            outcome = _publish(staged)
+            outcome["seconds"] = staged.seconds + time.perf_counter() - started
+            return outcome
+
+        future = self._pool.submit(run)
+        self._open[future] = staged
+        future.add_done_callback(lambda f: self._open.pop(f, None))
+        return future
+
+    def close(self) -> None:
+        """Wait for the keys being published; a key not started yet is dropped (its step was
+        not reported, so the next run writes it)."""
+        for future, staged in list(self._open.items()):
+            if future.cancel():
+                staged.target.drop_stage(staged.stage)
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
+        self._open.clear()
+
+    def __enter__(self) -> KeyPublisher:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
 
 def _crash_point() -> None:
@@ -807,25 +912,99 @@ def write_sink(
     }
 
 
-def write_sinks(
-    result: Any, step: dict, node_id: str, primary_fmt: str, source: str | None = None
-) -> list[dict]:
-    """Write each @sink declared on the step (`write_sink`).
+def _write_or_publish(
+    result: Any, sink: dict, step: dict, node_id: str, publisher: KeyPublisher
+) -> dict | Future:
+    """One dataset sink of a key of a batched call: staged here, then handed to `publisher`
+    (the return value is its future) or, for a key it does not take, swapped in here."""
+    started = time.perf_counter()
+    base = node_id.split("[", 1)[0]
+    staged = _stage(result, sink, _partition_values(step, node_id), base, publisher.claimed)
+    if publisher.takes(staged):
+        staged.seconds = time.perf_counter() - started
+        return publisher.submit(staged)
+    outcome = _publish(staged)
+    outcome["seconds"] = time.perf_counter() - started
+    return outcome
+
+
+class SinkWrites:
+    """The sinks of one step, written or being published (`begin_sinks`).
+
+    `seconds` is the time the worker spent on the step's sinks: what was written before
+    `begin_sinks` returned, plus how long `finish` waited. Keys published at once overlap, so
+    a key's wait is short when the keys before it were waited for already: the `seconds` of a
+    call's keys add up to the time the call spent on sinks, not to more. A sink's own
+    `seconds` in its outcome is its staging and its swap, however many ran beside it.
+    """
+
+    def __init__(self) -> None:
+        self._items: list[tuple[str, dict | Future | str]] = []
+        self.seconds = 0.0
+        self.deferred = False
+
+    def finish(self) -> list[dict]:
+        """Wait for what is still being published and return every sink's outcome. If any
+        sink failed, raises a `SinkError` naming each failed sink."""
+        outcomes = []
+        failures = []
+        started = time.perf_counter()
+        for dest, item in self._items:
+            if isinstance(item, str):
+                failures.append(item)
+                continue
+            if isinstance(item, Future):
+                try:
+                    item = item.result()
+                except Exception as exc:
+                    failures.append(f"sink {dest}: {type(exc).__name__}: {exc}")
+                    continue
+            outcomes.append(item)
+        self.seconds += time.perf_counter() - started
+        if failures:
+            raise SinkError("; ".join(_storage.safe_error(f) for f in failures))
+        return outcomes
+
+
+def begin_sinks(
+    result: Any,
+    step: dict,
+    node_id: str,
+    primary_fmt: str,
+    source: str | None = None,
+    publisher: KeyPublisher | None = None,
+) -> SinkWrites:
+    """Write each @sink declared on the step (`write_sink`); with a `publisher`, the keys it
+    takes are left publishing. `finish()` waits for them and gives the outcomes.
 
     Every sink is attempted. If any failed, the step fails with a `SinkError` naming each
     failed sink: a missing export must not pass unnoticed in automation.
     """
-    outcomes = []
-    failures = []
+    writes = SinkWrites()
+    started = time.perf_counter()
     for sink in step.get("sinks") or []:
         dest = sink.get("path", "")
         try:
-            outcomes.append(write_sink(result, sink, step, node_id, primary_fmt, source))
+            item: dict | Future
+            if publisher is not None and is_dataset(dest):
+                item = _write_or_publish(result, sink, step, node_id, publisher)
+            else:
+                item = write_sink(result, sink, step, node_id, primary_fmt, source)
         except Exception as exc:
-            failures.append(f"sink {dest}: {type(exc).__name__}: {exc}")
-    if failures:
-        raise SinkError("; ".join(_storage.safe_error(f) for f in failures))
-    return outcomes
+            writes._items.append((dest, f"sink {dest}: {type(exc).__name__}: {exc}"))
+            continue
+        if isinstance(item, Future):
+            writes.deferred = True
+        writes._items.append((dest, item))
+    writes.seconds = time.perf_counter() - started
+    return writes
+
+
+def write_sinks(
+    result: Any, step: dict, node_id: str, primary_fmt: str, source: str | None = None
+) -> list[dict]:
+    """Write each @sink declared on the step and return the outcomes (`begin_sinks`)."""
+    return begin_sinks(result, step, node_id, primary_fmt, source).finish()
 
 
 # ─── Pruning: `python -m barca._sinks prune` ─────────────────────────────────

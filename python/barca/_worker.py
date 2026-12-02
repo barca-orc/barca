@@ -420,8 +420,15 @@ def _materialize(
     before_emit: Callable[[], None] | None = None,
     prewritten: str | None = None,
     extra: dict[str, Any] | None = None,
+    publisher: _sinks.KeyPublisher | None = None,
+    later: list[Callable[[], Any]] | None = None,
 ) -> dict[str, Any]:
     """Serialize a result to its artifact and emit a `result` protocol message.
+
+    With a `publisher` (a key of a batched call, #1158), a dataset sink bound for an object
+    store may still be publishing when this returns. The step is then not reported yet: the
+    function that waits for its sinks and reports it is appended to `later`, and raises the
+    `SinkError` of a sink that failed.
 
     `prewritten` is a parquet file already holding the result (one key of a batched call that
     DuckDB split, RFC-0013): it is moved into place instead of `result` being written. `extra`
@@ -537,23 +544,37 @@ def _materialize(
         # When the step finished and how long it took, for telemetry: a span needs wall-clock times.
         artifact["finished_at"] = time.time()
         artifact["wall_seconds"] = elapsed
+        writes = None
         if sinks:
             # Sinks are written after the step's own duration is stamped: their time is reported
             # beside it (`sink_seconds`, #1004), never inside `elapsed_seconds`.
-            sink_started = time.perf_counter()
-            sink_outcomes = _sinks.write_sinks(result, step, node_id, fmt, sink_source)
-            artifact["sinks"] = sink_outcomes
-            artifact["sink_seconds"] = time.perf_counter() - sink_started
+            writes = _sinks.begin_sinks(result, step, node_id, fmt, sink_source, publisher)
     finally:
         if sink_pin_prefix is not None and pinned is not None:
             # The private link that only the sinks read (the upload snapshot is the run's), gone
             # before the step is reported: the coordinator may stop this worker right after.
+            # (A file sink that copies it is written by `begin_sinks`, never published later.)
             Path(pinned).unlink(missing_ok=True)
-    if extra and "batch" in extra:
-        artifact["write_seconds"] = time.perf_counter() - _ser_wall0
-    if before_emit is not None:
-        before_emit()
-    _runtime.emit_step_completed(node_id, artifact)
+    written = time.perf_counter() - _ser_wall0
+
+    def report() -> None:
+        published = 0.0
+        if writes is not None:
+            before = writes.seconds
+            artifact["sinks"] = writes.finish()
+            artifact["sink_seconds"] = writes.seconds
+            # How long this key's publication was waited for (keys published at once overlap).
+            published = writes.seconds - before
+        if extra and "batch" in extra:
+            artifact["write_seconds"] = written + published
+        if before_emit is not None:
+            before_emit()
+        _runtime.emit_step_completed(node_id, artifact)
+
+    if later is not None and writes is not None and writes.deferred:
+        later.append(report)
+    else:
+        report()
     return artifact
 
 
@@ -998,8 +1019,9 @@ def _run_daemon_call(
             "split_seconds": split_end - split_start,
         }
 
-        def write(st: Step, value: Any, prewritten: str | None) -> None:
+        def write(st: Step, value: Any, prewritten: str | None) -> Callable[[], Any] | None:
             nonlocal phases
+            later: list[Callable[[], Any]] = []
             _materialize(
                 value,
                 st["node_id"],
@@ -1014,15 +1036,30 @@ def _run_daemon_call(
                     "batch_keys": n,
                     **({"batch_phases": phases} if phases else {}),
                 },
+                publisher=publisher,
+                later=later,
             )
+            # (If this key's sinks are still publishing and one then fails, the call's phases
+            # are reported with no key: the node's batch line leaves this call out.)
             phases = None
+            return later[0] if later else None
 
         # A key that fails is that key's failure, reported as it happens. A socket that is
         # gone is nobody's: no key is reported for it, and the daemon loop ends.
         run.propagates = (BrokenPipeError, ConnectionResetError)
-        _batch.write_keys(
-            batch, steps, values, first.get("serializer"), write, share, at=run, reported=reported
-        )
+        # The keys' dataset sinks on an object store are published several at once (#1158).
+        with _sinks.KeyPublisher() as publisher:
+            _batch.write_keys(
+                batch,
+                steps,
+                values,
+                first.get("serializer"),
+                write,
+                share,
+                at=run,
+                reported=reported,
+                window=publisher.concurrency,
+            )
     return run.survives
 
 

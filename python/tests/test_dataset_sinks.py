@@ -672,6 +672,101 @@ def objects(fs, root: str) -> list[str]:
     return sorted(p[len(base) :].lstrip("/") for p in found)
 
 
+BATCHED_PIPELINE = """
+import json
+
+import pandas as pd
+from barca import asset, partitions, sensor, sink
+
+
+@sensor(partitions={{"retailer": partitions({keys})}})
+def retailer_version(retailer: str) -> int:
+    with open("versions.json") as f:
+        return json.load(f)[retailer]
+
+
+@asset(
+    inputs={{"version": retailer_version}},
+    partitions={{"retailer": partitions({keys})}},
+    batch=25,
+)
+@sink("{uri}/scored/")
+def scored(retailer: list[str], version: dict[str, int]) -> pd.DataFrame:
+    return pd.DataFrame({{
+        "retailer": retailer,
+        "amount": [1.0 * version[r] for r in retailer],
+    }})
+"""
+
+
+@pytest.mark.parametrize("store", list(STORES))
+def test_a_batched_call_publishes_its_keys_on_object_stores(tmp_path, store):
+    """The keys of a batched call are published several at once (#1158), through each store's
+    own client: every key lands, a rewritten key loses its old objects and no other key is
+    touched."""
+    endpoint, make = STORES[store]
+    emulators.require(store, _reachable(endpoint), endpoint)
+    uri, fs, env = make()
+    keys = [f"r{i:02d}" for i in range(60)]
+
+    def write(versions):
+        text = BATCHED_PIPELINE.format(keys=json.dumps(keys), uri=uri)
+        (tmp_path / "pipeline.py").write_text(text)
+        (tmp_path / "versions.json").write_text(json.dumps(versions))
+
+    write(dict.fromkeys(keys, 1))
+    result = json.loads(get(tmp_path, "scored", env=env).stdout)
+    assert result["steps_executed"] == 120, result
+    root = f"{uri}/scored"
+    expected = ["_barca_sink.json"] + [f"retailer={k}/part-0.parquet" for k in keys]
+    assert objects(fs, root) == expected
+
+    def modified(path):
+        fs.invalidate_cache()
+        info = fs.info(f"{root}/{path}")
+        return info.get("LastModified") or info.get("updated") or info.get("last_modified")
+
+    before = {p: modified(p) for p in expected[1:]}
+    # Two keys change, in different calls; each has an object its new write does not have.
+    fs.pipe(f"{root}/retailer=r07/part-9.parquet", b"old")
+    fs.pipe(f"{root}/retailer=r40/part-9.parquet", b"old")
+    write({**dict.fromkeys(keys, 1), "r07": 5, "r40": 9})
+    import time
+
+    time.sleep(1.1)  # fixed wait: the stores' modification times have one-second resolution
+    get(tmp_path, "scored", env=env)
+    assert objects(fs, root) == expected
+    for p, when in before.items():
+        changed = "retailer=r07" in p or "retailer=r40" in p
+        assert (modified(p) == when) == (not changed), p
+
+    import pyarrow.dataset as pds
+
+    table = pds.dataset(
+        fs._strip_protocol(root),
+        filesystem=fs,
+        format="parquet",
+        partitioning="hive",
+        exclude_invalid_files=True,
+    ).to_table()
+    totals = {row["retailer"]: row["amount"] for row in table.to_pylist()}
+    assert totals == {**dict.fromkeys(keys, 1.0), "r07": 5.0, "r40": 9.0}
+
+    # The layout is the Hive one, so a filter on the key reads that key's directory only.
+    dataset = pds.dataset(
+        fs._strip_protocol(root),
+        filesystem=fs,
+        format="parquet",
+        partitioning="hive",
+        exclude_invalid_files=True,
+    )
+    one = pds.field("retailer") == "r07"
+    assert [f.path.rsplit("/", 2)[-2] for f in dataset.get_fragments(filter=one)] == [
+        "retailer=r07"
+    ]
+    assert dataset.to_table(filter=one).to_pylist() == [{"amount": 5.0, "retailer": "r07"}]
+
+
 @pytest.mark.parametrize("store", list(STORES))
 def test_dataset_sinks_on_object_stores(tmp_path, store):
     endpoint, make = STORES[store]

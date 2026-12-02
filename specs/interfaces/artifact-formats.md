@@ -1,6 +1,7 @@
 # Artifact formats
 
-Status: implemented. Specification version: 6 (input readers retain their annotated type through optional wrappers
+Status: implemented. Specification version: 7 (the dataset-sink keys of a batched call are published to an
+object store several at once, #1158; version 6: input readers retain their annotated type through optional wrappers
 and remote-only batched reads, #1103 and #814; version 5: a file sink in its artifact's format holds the
 artifact's bytes, and sink time is reported beside the step's, #1005 and #1004; version 4: the
 artifact file extension table pinned, #800; version 3: sinks republished by cache hits, #662;
@@ -10,6 +11,7 @@ results.
 Conformance: `python/tests/test_input_type_correctness.py`, `python/tests/test_artifact_extensions.py`, `crates/barca-model/src/artifact_format.rs`
 (`format_of_agrees_with_the_spec_table`), `python/tests/test_csv_outputs.py`, `python/tests/test_dataset_sinks.py`,
 `python/tests/test_sink_republish.py`, `python/tests/test_sink_copies_artifact.py`,
+`python/tests/test_sink_key_concurrency.py`,
 `crates/barca-db/src/sink_publications.rs`,
 `crates/barca-python/src/sink_args.rs`, `crates/barca-service/tests/grammar_spec.rs`.
 
@@ -105,6 +107,13 @@ Sink time is reported beside the step's own time, never inside it: the step's `e
 `barca history RUN_ID --json`. A step's `barca.step` span covers its sinks and carries
 `barca.sink_seconds`.
 
+Version 7. For a key whose dataset sink is published beside other keys of its call, the sink
+outcome's `seconds` is that sink's own staging and swap, which overlap other keys'. The key's
+`sink_seconds` and `write_seconds` count the worker's time: its staging, and how long its
+publication was waited for once the keys before it were reported. The keys of a call therefore
+add up to the time the call spent on sinks, and a key's `sink_seconds` can be less than its
+sink's `seconds`.
+
 ## Dataset sinks
 
 A `@sink` path ending in `/` is a dataset prefix, written as a Hive-partitioned dataset:
@@ -124,6 +133,13 @@ A `@sink` path ending in `/` is a dataset prefix, written as a Hive-partitioned 
   renames elsewhere, per-object replacement then deletion of the key's old objects on an object
   store. After a run that knew the asset's whole key set (not narrowed by `--partition`), the
   directories of other keys are deleted (`python -m barca._sinks prune`).
+- Version 7. The keys of one batched call bound for an object store are staged one after
+  another and swapped in up to 16 at once (`_sinks.KEY_CONCURRENCY`). Each key keeps its own
+  swap and its own outcome: a key whose swap fails fails that key with a `SinkError`, and the
+  call's other keys succeed. Keys are still reported in key order, each after its own sinks
+  are written. The prefix is claimed once for the call. A key whose staged files exceed
+  8 MiB together (`_sinks.SMALL_KEY_BYTES`), a local dataset and a key that is its own step
+  are swapped one at a time, as before version 7.
 - `partition_by=` and `rows_per_file=` must be literals and apply only to a dataset sink;
   violations are usage errors when the file is read.
 

@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **The dataset-sink keys of a batched call are uploaded to an object store 16 at once (#1158).** A `@sink("abfs://.../table/")` on an asset with `batch=` wrote its keys one after another: each key's upload, the listing of its directory and the deletion of its old files, and a read of the prefix's marker. With thousands of small keys the run was all waiting for the store (about 11,500 files in 35 minutes at 0.0 s of compute, one worker). The keys of a call are now staged one after another and published side by side, and the marker is read once per call. Each key is still swapped on its own, so a key whose upload fails is that key's failure, and the layout is unchanged (`dim=value/part-0.parquet`). With one worker against the Azure emulator on one machine, 2,000 keys in calls of 50 take 10.6 s instead of 31.3 s; with a 50 ms delay on each store request, 40 keys take 0.35 s instead of 4 s. Not changed: a key over 8 MiB, and an asset without `batch=` (one step is one key), are still uploaded one key at a time in each worker; uploads still happen inside the step (#1006). The `write` time of a batched node and a key's `sink_seconds` count the worker's time, so keys uploaded side by side add up to the time the call spent on them. `barca docs sinks`, the artifact-formats specification (version 7).
+
 ## 0.47.1 (2026-12-01)
 
 ### Bug Fixes
