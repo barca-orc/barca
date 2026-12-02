@@ -46,8 +46,19 @@ def starts(name):
 def write(project: Path, body: str, toml: str = "") -> Path:
     project.mkdir(parents=True, exist_ok=True)
     (project / "pipeline.py").write_text(HOLD + textwrap.dedent(body))
-    (project / "barca.toml").write_text(textwrap.dedent(toml))
+    (project / "barca.toml").write_text(_without_share(toml))
     return project
+
+
+def _without_share(toml: str) -> str:
+    """These tests pin the order of the line as `requested_first` alone gives it: scheduled
+    runs get no share of the capacity's time (#1105) unless a test sets one."""
+    text = textwrap.dedent(toml)
+    if "scheduled_share" in text or "first_come" in text:
+        return text
+    if "[server]\n" in text:
+        return text.replace("[server]\n", "[server]\nscheduled_share = 0\n", 1)
+    return text + "\n[server]\nscheduled_share = 0\n"
 
 
 def started(project: Path, name: str) -> int:
@@ -395,13 +406,20 @@ def test_requested_first_with_a_capacity_above_one_and_heavy_steps(tmp_path):
 
 
 def test_the_queue_shows_the_admission_order_in_effect(tmp_path):
-    project = write(tmp_path / "p", "", "[server]\ncapacity = 2\nscheduled_max_wait_seconds = 30\n")
+    project = write(tmp_path / "p", "")
+    (project / "barca.toml").write_text("[server]\ncapacity = 2\nscheduled_max_wait_seconds = 30\n")
     with serving(project, "--no-schedule") as server:
         capacity = queue(server)["capacity"]
         assert (capacity["admission"], capacity["scheduled_max_wait_seconds"]) == (
             "requested_first",
             30,
         )
+        # Scheduled runs get a quarter of the capacity's time by default (#1105); nothing
+        # competes here, so none was used.
+        assert (capacity["scheduled_share"], capacity["scheduled_share_used"]) == (0.25, None)
+    write(project, "", "[server]\ncapacity = 2\nscheduled_share = 0\n")
+    with serving(project, "--no-schedule") as server:
+        assert queue(server)["capacity"]["scheduled_share"] is None
     write(project, "", '[server]\ncapacity = 2\nadmission = "first_come"\n')
     with serving(project, "--no-schedule") as server:
         capacity = queue(server)["capacity"]
@@ -409,6 +427,7 @@ def test_the_queue_shows_the_admission_order_in_effect(tmp_path):
             "first_come",
             None,
         )
+        assert capacity["scheduled_share"] is None
 
 
 def test_admission_settings_are_checked(tmp_path):
@@ -421,6 +440,12 @@ def test_admission_settings_are_checked(tmp_path):
         (
             'admission = "first_come"\nscheduled_max_wait_seconds = 60',
             "scheduled_max_wait_seconds applies only to",
+        ),
+        ("scheduled_share = 1.5", "[server] scheduled_share: expected a number from 0 to 1"),
+        ('scheduled_share = "a quarter"', "[server] scheduled_share: expected a number"),
+        (
+            'admission = "first_come"\nscheduled_share = 0.5',
+            "scheduled_share applies only to",
         ),
     ]:
         project = write(

@@ -92,7 +92,16 @@ otherwise. A run gives back the weight of a step that ended in the same call tha
 next step, so another run cannot be admitted to it in between. `GET /queue`
 `capacity.waiting` lists the waiting steps in admission order with each step's `origin`. The
 bound applies to each scheduled step, not to the scheduled run: under an unbroken stream of
-requests a scheduled run advances one step per bound. The server's run queue already started
+requests a scheduled run advances one step per bound. From 0.51.0 (#1105, owner decision
+2026-11-22) scheduled work also has a share: while requested and scheduled steps both hold or
+wait for the capacity, a scheduled step goes ahead of requested ones whenever the capacity time
+(weight times seconds) scheduled steps have held since the two began to compete is less than
+`[server] scheduled_share` (default 0.25) of all of it. Running steps are not preempted, and
+the tally starts again when one kind of work is gone. The default is a starting point to
+validate with workload measurements. Conformance:
+`scheduled_runs_get_their_share_of_the_time_while_requests_compete` and
+`the_share_counts_only_the_time_both_kinds_compete` in
+[the shared capacity's tests](../../crates/barca-service/src/serve/capacity.rs). The server's run queue already started
 requested runs ahead of waiting scheduled runs; the bound does not apply there. A run without
 a shared capacity is admitted against its own capacity only and has no line.
 

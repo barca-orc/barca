@@ -132,6 +132,9 @@ pub struct SharedCapacity {
     total: u32,
     source: &'static str,
     admission: Admission,
+    /// Of the capacity's time, what scheduled runs get at least while requested and scheduled
+    /// steps both wait for it (`[server] scheduled_share`, #1105). 0 gives them none.
+    scheduled_share: f64,
     inner: Mutex<Inner>,
     /// Bumped whenever weight is given back or the line moves: the runs waiting try again.
     changed: tokio::sync::watch::Sender<u64>,
@@ -147,6 +150,58 @@ struct Inner {
     /// The order in which runs first asked, by run id: runs of one origin go in this order.
     order: BTreeMap<String, u64>,
     next_order: u64,
+    /// Where each run that asked came from.
+    origin: BTreeMap<String, Origin>,
+    /// The weight in use by origin: requested, scheduled.
+    in_use_by: [u32; 2],
+    /// The capacity time (weight times seconds) each origin has held since requested and
+    /// scheduled work began to compete, up to `accrued_at`. Both are 0 while they do not.
+    used: [f64; 2],
+    accrued_at: Option<Instant>,
+}
+
+fn slot(origin: Origin) -> usize {
+    match origin {
+        Origin::Requested => 0,
+        Origin::Scheduled => 1,
+    }
+}
+
+impl Inner {
+    /// Whether requested and scheduled work both hold or wait for the capacity.
+    fn competing(&self) -> bool {
+        [Origin::Requested, Origin::Scheduled]
+            .into_iter()
+            .all(|o| self.in_use_by[slot(o)] > 0 || self.line.iter().any(|t| t.origin == o))
+    }
+
+    /// The capacity time each origin has held while competing, as of `now`.
+    fn used_at(&self, now: Instant) -> [f64; 2] {
+        if !self.competing() {
+            return [0.0; 2];
+        }
+        let since = self
+            .accrued_at
+            .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64());
+        [
+            self.used[0] + f64::from(self.in_use_by[0]) * since,
+            self.used[1] + f64::from(self.in_use_by[1]) * since,
+        ]
+    }
+
+    /// Bring `used` up to `now`, before anything that changes who holds or waits. Time spent
+    /// while only one kind of work was there counts for nothing, and ends the tally.
+    fn accrue(&mut self, now: Instant) {
+        self.used = self.used_at(now);
+        self.accrued_at = Some(now);
+    }
+
+    fn origin_of(&self, run_id: &str) -> Origin {
+        self.origin
+            .get(run_id)
+            .copied()
+            .unwrap_or(Origin::Requested)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +233,17 @@ pub struct CapacitySnapshot {
     pub runs: Vec<HeldWeight>,
     /// The steps waiting for weight to come free, in the order they are admitted.
     pub waiting: Vec<WaitingStep>,
+    /// Under `requested_first`, the share of the capacity's time scheduled runs get at least
+    /// while requested and scheduled steps both wait (`[server] scheduled_share`); `null` when
+    /// they get none.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub scheduled_share: Option<f64>,
+    /// The share scheduled runs have had since requested and scheduled work began to compete;
+    /// `null` while they do not.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub scheduled_share_used: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -215,9 +281,30 @@ impl SharedCapacity {
             total: u32::try_from(total.max(1)).unwrap_or(u32::MAX),
             source,
             admission,
+            scheduled_share: 0.0,
             inner: Mutex::new(Inner::default()),
             changed,
         }
+    }
+
+    /// Give scheduled runs at least `permille` thousandths of the capacity's time while
+    /// requested and scheduled steps both wait for it (#1105). Only under
+    /// [`Admission::RequestedFirst`].
+    pub fn with_scheduled_share(mut self, permille: u16) -> Self {
+        self.scheduled_share = f64::from(permille.min(1000)) / 1000.0;
+        self
+    }
+
+    /// Whether scheduled work is behind its share at `now`: requested and scheduled work
+    /// compete, some capacity time was used since they began to, and less than the share of
+    /// it by scheduled steps.
+    fn scheduled_is_owed(&self, inner: &Inner, now: Instant) -> bool {
+        if self.scheduled_share <= 0.0 {
+            return false;
+        }
+        let [requested, scheduled] = inner.used_at(now);
+        let total = requested + scheduled;
+        total > 0.0 && scheduled < self.scheduled_share * total
     }
 
     pub fn admission(&self) -> Admission {
@@ -231,7 +318,8 @@ impl SharedCapacity {
         match (self.admission, t.origin) {
             (Admission::FirstCome, _) => (0, 0, at),
             (Admission::RequestedFirst { max_wait }, Origin::Scheduled)
-                if now.saturating_duration_since(t.since) >= max_wait =>
+                if now.saturating_duration_since(t.since) >= max_wait
+                    || self.scheduled_is_owed(inner, now) =>
             {
                 (0, order, at)
             }
@@ -336,6 +424,8 @@ impl SharedCapacity {
         let weight = self.weight_of(weight);
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
+        inner.accrue(now);
+        inner.origin.insert(run_id.to_string(), origin);
         let released = Self::give_back(inner, run_id, release);
         // A step that takes nothing does not wait in the line: it is admitted at once, and
         // the run's place is not held by it.
@@ -382,6 +472,7 @@ impl SharedCapacity {
         if admitted {
             inner.line.remove(front);
             inner.in_use += weight;
+            inner.in_use_by[slot(origin)] += weight;
             *inner.held.entry(run_id.to_string()).or_default() += weight;
         }
         // Weight came back that this run did not take, or the line moved: the next in line may
@@ -406,6 +497,8 @@ impl SharedCapacity {
         let held = inner.held.get(run_id).copied().unwrap_or(0);
         let weight = weight.min(held);
         inner.in_use = inner.in_use.saturating_sub(weight);
+        let by = slot(inner.origin_of(run_id));
+        inner.in_use_by[by] = inner.in_use_by[by].saturating_sub(weight);
         if held == weight {
             inner.held.remove(run_id);
         } else {
@@ -418,6 +511,7 @@ impl SharedCapacity {
     /// not fit the run's own, or the run has nothing ready).
     pub(crate) fn withdraw(&self, run_id: &str) {
         let mut inner = self.inner.lock().unwrap();
+        inner.accrue(Instant::now());
         let before = inner.line.len();
         inner.line.retain(|t| t.run_id != run_id);
         let moved = inner.line.len() != before;
@@ -433,6 +527,7 @@ impl SharedCapacity {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
+        inner.accrue(Instant::now());
         Self::give_back(&mut inner, run_id, weight);
         drop(inner);
         self.notify();
@@ -447,17 +542,24 @@ impl SharedCapacity {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
+        inner.accrue(Instant::now());
         inner.in_use += weight;
+        let by = slot(inner.origin_of(run_id));
+        inner.in_use_by[by] += weight;
         *inner.held.entry(run_id.to_string()).or_default() += weight;
     }
 
     /// `run_id` ended: give back all it holds and leave the line.
     pub fn leave(&self, run_id: &str) {
         let mut inner = self.inner.lock().unwrap();
+        inner.accrue(Instant::now());
         let held = inner.held.remove(run_id).unwrap_or(0);
         inner.in_use = inner.in_use.saturating_sub(held);
+        let by = slot(inner.origin_of(run_id));
+        inner.in_use_by[by] = inner.in_use_by[by].saturating_sub(held);
         inner.line.retain(|t| t.run_id != run_id);
         inner.order.remove(run_id);
+        inner.origin.remove(run_id);
         drop(inner);
         self.notify();
     }
@@ -468,7 +570,14 @@ impl SharedCapacity {
         let now = Instant::now();
         let mut at: Vec<usize> = (0..inner.line.len()).collect();
         at.sort_by_key(|&i| self.rank(&inner, i, now));
+        let [requested, scheduled] = inner.used_at(now);
+        let share_used = (requested + scheduled > 0.0)
+            .then(|| ((scheduled / (requested + scheduled)) * 1000.0).round() / 1000.0);
         CapacitySnapshot {
+            scheduled_share: (self.scheduled_share > 0.0
+                && matches!(self.admission, Admission::RequestedFirst { .. }))
+            .then_some(self.scheduled_share),
+            scheduled_share_used: share_used,
             total: self.total,
             source: self.source.to_string(),
             admission: self.admission.as_str().to_string(),
@@ -790,6 +899,85 @@ mod tests {
         cap.release("req", 1);
         assert!(!cap.acquire_at("req", "r", 1, Requested, at(base, t)));
         assert!(cap.acquire_at("sched", "s", 1, Scheduled, at(base, t)));
+    }
+
+    /// Capacity 1, a requested run and a scheduled run that each always have a next step of
+    /// `step` seconds, for `total` seconds: how many seconds each held the capacity. The run
+    /// whose step ended gives its weight back and asks first, as the engine does.
+    fn contend(cap: &SharedCapacity, step: f64, total: f64) -> [f64; 2] {
+        let base = Instant::now();
+        let mut held = [0.0, 0.0];
+        assert!(cap.acquire_at("req", "r", 1, Requested, at(base, 0.0)));
+        assert!(!cap.acquire_at("sched", "s", 1, Scheduled, at(base, 0.0)));
+        let (mut holder, mut t) = (("req", Requested), 0.0);
+        while t < total {
+            t += step;
+            held[slot(holder.1)] += step;
+            let other = if holder.1 == Requested {
+                ("sched", Scheduled)
+            } else {
+                ("req", Requested)
+            };
+            let now = at(base, t);
+            let again = cap
+                .release_and_try_acquire_at(holder.0, 1, "next", 1, holder.1, now)
+                .admitted();
+            if !again {
+                assert!(cap.acquire_at(other.0, "next", 1, other.1, now), "at {t}");
+                holder = other;
+            }
+        }
+        held
+    }
+
+    /// #1105: while requested and scheduled work compete, scheduled steps get at least their
+    /// share of the capacity's time, and requested steps the rest. Without a share a
+    /// scheduled run advances one step per `max_wait`.
+    #[test]
+    fn scheduled_runs_get_their_share_of_the_time_while_requests_compete() {
+        let cap =
+            SharedCapacity::with_admission(1, "[server] capacity", AGING).with_scheduled_share(250);
+        let [requested, scheduled] = contend(&cap, 5.0, 2000.0);
+        let share = scheduled / (requested + scheduled);
+        assert!((0.24..=0.27).contains(&share), "scheduled share {share}");
+        let snapshot = cap.snapshot();
+        assert_eq!(snapshot.scheduled_share, Some(0.25));
+
+        // No share: only the wait bound lets a scheduled step through (120 s, steps of 5 s).
+        let cap = SharedCapacity::with_admission(1, "[server] capacity", AGING);
+        let [requested, scheduled] = contend(&cap, 5.0, 2000.0);
+        let share = scheduled / (requested + scheduled);
+        assert!(share < 0.05, "scheduled share {share} with no share set");
+        assert_eq!(cap.snapshot().scheduled_share, None);
+    }
+
+    /// The tally is of the time requested and scheduled work compete: it starts again when
+    /// one kind is gone, so a schedule that ran alone for an hour owes nothing afterwards.
+    #[test]
+    fn the_share_counts_only_the_time_both_kinds_compete() {
+        let base = Instant::now();
+        let cap =
+            SharedCapacity::with_admission(1, "[server] capacity", AGING).with_scheduled_share(250);
+        // A scheduled run alone for an hour.
+        assert!(cap.acquire_at("sched", "s", 1, Scheduled, at(base, 0.0)));
+        // A request arrives and waits for the running step; from here they compete.
+        assert!(!cap.acquire_at("req", "r", 1, Requested, at(base, 3600.0)));
+        assert_eq!(cap.inner.lock().unwrap().used, [0.0, 0.0]);
+        // The scheduled step ends 10 s later: scheduled work has had all of those 10 s, so
+        // the request goes first.
+        let now = at(base, 3610.0);
+        assert!(
+            !cap.release_and_try_acquire_at("sched", 1, "s2", 1, Scheduled, now)
+                .admitted()
+        );
+        assert!(cap.acquire_at("req", "r", 1, Requested, now));
+        // The request ends and nothing of it is left: the tally ends with the competition.
+        cap.leave("req");
+        assert!(cap.acquire_at("sched", "s2", 1, Scheduled, at(base, 3620.0)));
+        assert_eq!(
+            cap.inner.lock().unwrap().used_at(at(base, 3700.0)),
+            [0.0, 0.0]
+        );
     }
 
     #[test]

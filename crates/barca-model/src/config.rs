@@ -240,7 +240,14 @@ pub struct ServerToml {
     /// before it goes ahead of requested ones. At least 1; default
     /// [`DEFAULT_SCHEDULED_MAX_WAIT_SECS`].
     pub scheduled_max_wait_seconds: Option<toml::Value>,
+    /// Under `admission = "requested_first"`, the share of the capacity's time scheduled runs
+    /// get at least while requested and scheduled steps both wait for it (#1105): a number
+    /// from 0 (no share) to 1. Default [`DEFAULT_SCHEDULED_SHARE_PERMILLE`] / 1000.
+    pub scheduled_share: Option<toml::Value>,
 }
+
+/// The default of `[server] scheduled_share`, in thousandths: a quarter.
+pub const DEFAULT_SCHEDULED_SHARE_PERMILLE: u16 = 250;
 
 /// How the capacity a server's runs share orders the steps that wait for it
 /// (`[server] admission`, `[server] scheduled_max_wait_seconds`, #1003).
@@ -491,6 +498,9 @@ pub struct ResolvedConfig {
     /// `[server] admission` and `[server] scheduled_max_wait_seconds`: the order of that
     /// capacity's line. Only `serve` reads it.
     pub server_admission: ServerAdmission,
+    /// `[server] scheduled_share` in thousandths (0 under `first_come`): of the shared
+    /// capacity's time, what scheduled runs get at least while both kinds wait (#1105).
+    pub server_scheduled_share_permille: u16,
     /// `[server] run_timeout_seconds`: how long a run under `barca serve` may take (`None`:
     /// not set; `Some(0)`: no limit). Only `serve` reads it.
     pub server_run_timeout_secs: Option<(u64, &'static str)>,
@@ -807,6 +817,38 @@ fn server_admission(server: Option<&ServerToml>) -> Result<ServerAdmission, Barc
     }
 }
 
+/// `[server] scheduled_share` (#1105), in thousandths.
+fn server_scheduled_share(
+    server: Option<&ServerToml>,
+    admission: ServerAdmission,
+) -> Result<u16, BarcaError> {
+    let Some(set) = server.and_then(|s| s.scheduled_share.as_ref()) else {
+        return Ok(match admission {
+            ServerAdmission::RequestedFirst { .. } => DEFAULT_SCHEDULED_SHARE_PERMILLE,
+            ServerAdmission::FirstCome => 0,
+        });
+    };
+    let share = match set {
+        toml::Value::Float(f) => *f,
+        toml::Value::Integer(n) => *n as f64,
+        _ => f64::NAN,
+    };
+    if !(0.0..=1.0).contains(&share) {
+        return Err(BarcaError::Usage(format!(
+            "[server] scheduled_share: expected a number from 0 to 1 (0.25 is a quarter), got \
+             {set}"
+        )));
+    }
+    if admission == ServerAdmission::FirstCome {
+        return Err(BarcaError::Usage(
+            "[server] scheduled_share applies only to admission = \"requested_first\"; remove \
+             it or the admission = \"first_come\" line"
+                .to_string(),
+        ));
+    }
+    Ok((share * 1000.0).round() as u16)
+}
+
 /// [`resolve_in`] reading the `BARCA_*` variables from `vars`. Tests pass [`Vars::NONE`] or
 /// [`Vars::Fixed`], so that what they resolve does not depend on the process environment.
 pub fn resolve_with(
@@ -893,6 +935,8 @@ pub fn resolve_with(
     };
 
     let server_admission = server_admission(file.server.as_ref())?;
+    let server_scheduled_share_permille =
+        server_scheduled_share(file.server.as_ref(), server_admission)?;
 
     // env name: CLI > BARCA_ENV > default_env in toml > "default"
     let (env, env_source) = match (cli_env, vars.get("BARCA_ENV"), file.default_env) {
@@ -981,6 +1025,7 @@ pub fn resolve_with(
                 server_allowed_hosts,
                 server_capacity,
                 server_admission,
+                server_scheduled_share_permille,
                 server_run_timeout_secs,
                 server_url: vars.get("BARCA_SERVER").or_else(|| {
                     file.server
@@ -1096,6 +1141,7 @@ pub fn resolve_with(
         server_allowed_hosts,
         server_capacity,
         server_admission,
+        server_scheduled_share_permille,
         server_run_timeout_secs,
         server_url,
         capacity,

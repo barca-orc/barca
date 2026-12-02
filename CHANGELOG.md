@@ -8,6 +8,16 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- **Scheduled runs get a share of a server's capacity (#1105).** With `[server] capacity` and
+  the default `admission = "requested_first"`, a scheduled run's step now goes ahead of
+  requested ones whenever scheduled work has had less than `[server] scheduled_share` (default
+  0.25) of the capacity's time since the two began to compete. Before, a schedule behind a
+  long request advanced one step per `scheduled_max_wait_seconds`. Nothing running is
+  preempted. `scheduled_share = 0` restores the earlier order. `GET /queue` reports
+  `capacity.scheduled_share` and `capacity.scheduled_share_used`. Experimental.
+
 ## 0.50.0 (2026-12-02)
 
 ### Features
