@@ -32,9 +32,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Bug Fixes
 
-- **A finished run has its logs (#1164).** A run's output lines are recorded before its
-  terminal status, not after: a reader that saw the run finished (`GET /runs/{id}`,
-  `barca history <run>`) could get it without its log lines for a moment.
+- **A finished run has its steps and logs (#1164).** `GET /runs/{id}` could answer with a
+  finished status and, for a moment, without the run's last steps and log lines: the server
+  read its database snapshot before the run's live status. It reads the status first, and a
+  run's output lines are recorded before its terminal status.
 
 ## 0.48.0 (2026-12-02)
 
