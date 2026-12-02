@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-12-02, after v0.49.0; release milestones reconciled through 0.51.0. The pinned
+Last updated: 2026-12-02, after v0.50.0; release milestones reconciled through 0.51.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -50,11 +50,17 @@ once its upload is confirmed, and the sink staging limit is a setting. For the f
 a no-op command (#1160): on a server a request reads the sensors its scheduler polled, and
 sensors are not counted against `capacity`. Resource bounds move to 0.50.0.
 
-**0.50.0, resource bounds.** Cache eviction while runs remain active (#1054), gc on a large
-catalog (#750, #754), coordinator and inspection memory at partition scale (#655, #656),
-and metadata trimming without starving the control API or scheduler (#1082).
+**0.50.0, resource bounds (shipped 2026-12-02).** Cache eviction that keeps up while runs
+remain active, with protected bytes and overshoot reported (#1054); a long `barca gc` that
+reports progress, stops on Ctrl-C and checks free space before it rewrites the database
+(#750, #754); metadata backups and WAL checkpoints that do not starve each other, and runs
+left `running` by an owner that cannot be checked named and reconciled in one command
+(#1082); partition inspection that reuses validated evidence (#656). Not done, and moved to
+0.51.0: coordinator memory on a cold full-domain bootstrap (#655), the cold-read memory
+target of #656, and removing old history while runs are active (#1082).
 
-**0.51.0, time outside the steps on a server.** What is left of the fixed cost of a no-op
+**0.51.0, time outside the steps on a server.** Coordinator memory at partition scale (#655,
+the rest of #656), online history removal (#1082), and what is left of the fixed cost of a no-op
 command on a large project (#1160: the metadata backup after a run that computed something,
 a dry run that evaluates sensors), measurements
 (#951), shared in-flight steps (#654), scheduled-work capacity share (#1105), recovered-key
@@ -116,8 +122,8 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.47.1 cleanup | 2026-12-01 | Polling, key exploration and freshness follow-up | #1044, #974 |
 | 0.48.0 | 2026-12-02 | Breaking: sinks are published outside the step and an unpublished sink is owed; `timings` in the run JSON | #1006 (sink half), #1158, part of #1160 |
 | 0.49.0 | 2026-12-02 | Breaking: on a server a request reads the sensors its scheduler polled; sensors are not counted against `capacity`. A step is recorded when it is computed; the ledger reports confirmed results only; the sink staging limit is a setting | #1006, part of #1160, #1164 to #1167 |
-| 0.50.0 | planned | Resource bounds | #1054, #750, #754, #655, #656, #1082 |
-| 0.51.0 | planned | Time outside the steps on a server | #1160 (the rest), #951, #654, #1105, #1097, #1104, #845, #668 |
+| 0.50.0 | 2026-12-02 | Resource bounds: eviction under active runs with overshoot reporting, gc progress and cancellation, WAL checkpoints, reconcile all, validated inspection evidence | #1054, #750, #754, part of #1082, part of #656 |
+| 0.51.0 | planned | Time outside the steps on a server | #655, #656 (the rest), #1082 (the rest), #1160 (the rest), #951, #654, #1105, #1097, #1104, #845, #668 |
 
 The milestone is the authoritative assignment. Tickets that missed an earlier milestone have
 been moved to the release where their remaining work is scheduled. #1087 remains a deployment
@@ -143,8 +149,6 @@ Design questions nobody has answered yet, the issue each blocks, and the release
 - Whether `GET /schedule` and the `schedule` block of `GET /state` settle on RFC 3339 times, and
   whether a run in a list takes `barca history`'s key names (`run_id`, `failure`). Proposed with
   #943; blocks 0.47.0.
-- `[cache] max_size`: a hard cap or a target, and whether a run is refused or delayed when gc
-  cannot make room (#1054). Blocks 0.50.0.
 - Whether the metadata backup after a run that computed something stays a whole
   uncompressed copy (#1160). Blocks 0.51.0.
 - Whether a "check" is a kind the server knows (the web UI infers it from a `check__` name).
@@ -153,6 +157,11 @@ Design questions nobody has answered yet, the issue each blocks, and the release
 Settled by what shipped, and documented in the manual: drain defaults (#190: `--drain-timeout` and `[server] drain_timeout`, 30 s; the server exits 0 when the runs in flight finish and when the timeout requeues them, and 1 only when a second SIGTERM or SIGINT cancels them, `barca docs scheduling`, "Stopping the server"; 0.27.0), pause persistence (#435: a pause survives a restart; 0.27.0) and the fixture home (#250: `benchmarks/planning_pipeline/`; 0.29.0).
 
 ## Decided, November 2026
+
+**`[cache] max_size` (2026-11-22, #1054).** It is an eviction target, with the bytes active runs
+protect and the overshoot reported. It is not an admission limit that delays new runs, and a
+hard cap on total disk is not promised while user code writes unknown amounts. Shipped in
+0.50.0.
 
 **Structure (2026-11-19, #1056).** The crates are the layers: `barca-model` (shared vocabulary,
 the IR and the graph), `barca-python` (the Python frontend), `barca-compile` (planning),

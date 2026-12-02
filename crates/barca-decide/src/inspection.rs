@@ -77,9 +77,11 @@ pub async fn explain(
     };
     let signatures = evidence::signatures(dag, &ids);
     let cache = CacheReader::for_config(cfg).await?;
-    let revision = db::freshness_proofs::revision(cache.conn())
-        .await
-        .map_err(error)?;
+    // A database an earlier release wrote has no revision table (a read never migrates
+    // it): no evidence, and the full predictor answers.
+    let Ok(revision) = db::freshness_proofs::revision(cache.conn()).await else {
+        return Ok(None);
+    };
     let namespace = evidence::key(cfg, revision);
     let mut proofs: HashMap<String, Proof> = HashMap::new();
     let mut generation = None;
@@ -236,11 +238,7 @@ pub async fn explain(
         }
     }
     // Refresh can invalidate eligibility without appending a materialization.
-    if db::freshness_proofs::revision(cache.conn())
-        .await
-        .map_err(error)?
-        != revision
-    {
+    if db::freshness_proofs::revision(cache.conn()).await.ok() != Some(revision) {
         return Ok(None);
     }
     let mut summary = ExplainSummary::default();
