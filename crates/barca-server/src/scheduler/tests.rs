@@ -703,6 +703,7 @@ fn finished(state: &AppState, handle: &str, status: RunStatus, failed: &[&str]) 
         key_summary: None,
         cache: None,
         uploads: None,
+        sinks: None,
         metadata_seconds: None,
         partition_selection: None,
     });

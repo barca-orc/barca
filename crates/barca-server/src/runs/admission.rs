@@ -481,6 +481,7 @@ async fn fresh_read(
         }),
         cache: answer.cache.clone(),
         uploads: prediction.uploads,
+        sinks: None,
         metadata_seconds: None,
         partition_selection: prediction.partition_selection,
     };
@@ -547,6 +548,7 @@ async fn fresh_read(
         targets,
         cache: answer.cache.clone(),
         uploads: result.uploads,
+        sinks: result.sinks,
         metadata_seconds: None,
         partition_selection: result.partition_selection,
     };

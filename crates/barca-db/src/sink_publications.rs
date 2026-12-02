@@ -36,6 +36,10 @@ pub(crate) const CREATE: &str = "CREATE TABLE IF NOT EXISTS sink_publications (
     PRIMARY KEY (node_id, sink)
 )";
 
+/// The `run_hash` recorded for a sink that was not published (#1006): it matches no run hash,
+/// so the sink is stale for whatever its step computes or holds, and is published again.
+pub const OWED: &str = "";
+
 /// A sink of a step that holds the output of `run_hash`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Publication {
@@ -167,7 +171,9 @@ pub async fn published(
                 &format!(
                     "SELECT node_id, run_hash FROM materializations WHERE {OF_NODE} \
                      AND status = 'success' AND artifact_path IS NOT NULL \
-                     AND sinks_json IS NOT NULL ORDER BY id"
+                     AND sinks_json IS NOT NULL \
+                     AND sinks_json NOT LIKE '%\"status\":\"prepared\"%' \
+                     AND sinks_json NOT LIKE '%\"status\":\"owed\"%' ORDER BY id"
                 ),
                 [base.clone()],
             )

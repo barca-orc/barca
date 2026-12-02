@@ -84,6 +84,7 @@ impl Run {
         let id = format!("{name}-{}-{n}", std::process::id());
         let config = IoConfig {
             upload_snapshot_prefix: None,
+            sink_staging: None,
             python: python.to_path_buf(),
             pool_size: 1,
             capacity: capacity.total() as usize,

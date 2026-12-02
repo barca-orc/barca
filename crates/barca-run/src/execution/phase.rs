@@ -285,6 +285,7 @@ pub(super) struct DispatchPhase<'a> {
     pub(super) cost_model: &'a mut barca_engine::cost::CostModel,
     pub(super) decide_state: &'a DecideState,
     pub(super) store: &'a mut Option<StoreSync>,
+    pub(super) publisher: &'a mut super::publisher::SinkPublisher,
     pub(super) recorder: &'a StepRecorder,
     pub(super) run_id: &'a str,
     pub(super) store_paths: &'a mut HashMap<String, String>,
@@ -354,6 +355,7 @@ pub(super) async fn dispatch_phase(
         cost_model,
         decide_state,
         store,
+        publisher,
         recorder,
         run_id,
         store_paths,
@@ -441,14 +443,18 @@ pub(super) async fn dispatch_phase(
             if let Some(warning) = sensor_warning(node_id, artifact) {
                 note(pb, &warning);
             }
-            // A sink that failed failed the step (the worker reports it as the step's error).
-            // A dataset sink's size warning: a partition column with too many values.
+            // A sink that could not be prepared failed the step (the worker reports it as the
+            // step's error). A dataset sink's size warning: a partition column with too many
+            // values. What the step prepared goes to the run's publisher now, and the step is
+            // done: nothing waits for a sink's destination (#1006).
             if let Some(sinks) = artifact.get("sinks").and_then(|v| v.as_array()) {
-                for warning in sinks
-                    .iter()
-                    .filter_map(|s| s.get("warning").and_then(|v| v.as_str()))
-                {
-                    note(pb, &format!("[barca] warning: {warning}"));
+                for sink in sinks {
+                    if let Some(warning) = sink.get("warning").and_then(|v| v.as_str()) {
+                        note(pb, &format!("[barca] warning: {warning}"));
+                    }
+                    if sink.get("status").and_then(|v| v.as_str()) == Some("prepared") {
+                        publisher.submit(node_id, sink);
+                    }
                 }
             }
             // Upload plan-step artifacts in the background while the run

@@ -377,6 +377,11 @@ pub(super) fn worker_command(config: &IoConfig, socket_path: &Path, worker_id: u
     } else {
         cmd.env_remove("BARCA_UPLOAD_SNAPSHOT_PREFIX");
     }
+    if let Some(staging) = &config.sink_staging {
+        cmd.env("BARCA_SINK_STAGING", staging);
+    } else {
+        cmd.env_remove("BARCA_SINK_STAGING");
+    }
 
     // Keep each worker and its inherited descendants in a private group for shutdown.
     // The coordinator owns terminal cancellation (and, for serve, the drain deadline).

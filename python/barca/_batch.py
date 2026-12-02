@@ -492,12 +492,11 @@ def write_keys(
     steps: list[dict],
     values: dict,
     explicit: str | None,
-    write: Callable[[dict, Any, str | None], Callable[[], Any] | None],
+    write: Callable[[dict, Any, str | None], None],
     elapsed: float,
     *,
     at: Any,
     reported: set[str],
-    window: int = 1,
 ) -> None:
     """Write and report each key of a call that ran, on its own: `values` is what `split` made
     of the call's result, `explicit` the step's declared serializer.
@@ -511,50 +510,10 @@ def write_keys(
     is added to `reported`, and `at.phase` is kept at where the key in hand is, so that
     whoever catches what this lets through (an interrupt, a socket that is gone) knows which
     keys are left and where the call was.
-
-    `write` may return a function instead of reporting the key: the key's sinks are still
-    being published (`_sinks.KeyPublisher`, #1158), and the function waits for them and
-    reports it, or raises what failed. Up to `window` keys are left like that while the keys
-    after them are written; they are reported in key order.
     """
-    from collections import deque
-
     from barca import _duckdb, _failure, _runtime
 
-    def failed(node_id: str, exc: Exception) -> None:
-        reported.add(node_id)
-        if at.phase == _failure.WRITE_OUTPUT:
-            at.phase = _failure.output_phase(exc)
-        if isinstance(exc, BatchFailed):
-            error_type, traceback = "BatchKeyFailed", ""
-        else:
-            error_type, traceback = type(exc).__name__, _failure.traceback_for(exc, at.phase)
-        _runtime.emit_step_error(
-            node_id=node_id,
-            error_type=error_type,
-            message=str(exc),
-            traceback=traceback,
-            elapsed=elapsed,
-            worker_continues=True,
-            phase=at.phase,
-        )
-
-    publishing: deque[tuple[str, Callable[[], Any]]] = deque()
-
-    def settle() -> None:
-        node_id, report = publishing.popleft()
-        at.phase = _failure.WRITE_OUTPUT
-        try:
-            report()
-            reported.add(node_id)
-        except (BrokenPipeError, ConnectionResetError):
-            raise
-        except Exception as exc:
-            failed(node_id, exc)
-
     for k, text, st in zip(batch.keys, batch.texts, steps, strict=True):
-        while len(publishing) >= max(1, window):
-            settle()
         node_id = st["node_id"]
         n_key = _norm(k, batch.dims)
         # The call's own failure of this key (`barca.Failed`) is the step's.
@@ -568,11 +527,8 @@ def write_keys(
                 raise BatchFailed(value.reason or f"{text} failed")
             value, prewritten = key_result(value, explicit)
             at.phase = _failure.WRITE_OUTPUT
-            report = write(st, value, prewritten)
-            if report is None:
-                reported.add(node_id)
-            else:
-                publishing.append((node_id, report))
+            write(st, value, prewritten)
+            reported.add(node_id)
         except (BrokenPipeError, ConnectionResetError):
             raise
         except Exception as exc:
@@ -581,6 +537,19 @@ def write_keys(
                 # either. Raised on, so the runner reports this key and the ones left and
                 # the worker stops (#1083).
                 raise
-            failed(node_id, exc)
-    while publishing:
-        settle()
+            reported.add(node_id)
+            if at.phase == _failure.WRITE_OUTPUT:
+                at.phase = _failure.output_phase(exc)
+            if isinstance(exc, BatchFailed):
+                error_type, traceback = "BatchKeyFailed", ""
+            else:
+                error_type, traceback = type(exc).__name__, _failure.traceback_for(exc, at.phase)
+            _runtime.emit_step_error(
+                node_id=node_id,
+                error_type=error_type,
+                message=str(exc),
+                traceback=traceback,
+                elapsed=elapsed,
+                worker_continues=True,
+                phase=at.phase,
+            )

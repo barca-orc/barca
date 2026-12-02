@@ -34,9 +34,10 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -67,12 +68,21 @@ SMALL_FILE_BYTES = 1 << 20
 
 _STAGING_SUFFIX = ".barca-staging"
 
-# The keys of one batched call are published to an object store this many at once (#1158): a
-# small key is a few requests that mostly wait for the store. A key whose staged files are
-# larger than `SMALL_KEY_BYTES` together is published on its own, as before, so the bytes in
-# flight stay under `KEY_CONCURRENCY * SMALL_KEY_BYTES` plus one large key.
-KEY_CONCURRENCY = 16
-SMALL_KEY_BYTES = 8 * _storage.MIB
+# Publishing (`python -m barca._sinks publish`, #1006 and #1158). A step prepares its sinks as
+# local files and the coordinator hands them to one publisher process for the run, so no step
+# waits for a destination. Sinks of up to `SMALL_SINK_BYTES` are published
+# `PUBLISH_CONCURRENCY` at once: a small sink is a few requests that mostly wait for the
+# store. A larger one is published one at a time beside them, so the bytes in flight stay under
+# `PUBLISH_CONCURRENCY * SMALL_SINK_BYTES` plus one large sink.
+PUBLISH_CONCURRENCY = 16
+SMALL_SINK_BYTES = 8 * _storage.MIB
+# Where a run's prepared sinks wait (`.barca/staging/<coordinator pid>/sinks-<run id>/`); the
+# coordinator sets it for its workers. Unset (a worker driven in-process), a step writes its
+# sinks itself.
+STAGING_ENV = "BARCA_SINK_STAGING"
+# A step also writes its sinks itself while more than this is waiting to be published: a
+# destination slower than the steps then slows them down instead of filling the disk.
+STAGING_BUDGET_BYTES = 8 * 1024 * _storage.MIB
 
 
 class SinkError(Exception):
@@ -119,18 +129,16 @@ class _Staged:
     sink_path: str
     partition_by: list[str]
     stats: dict
-    # How long the staging took, for the sink's `seconds`.
-    seconds: float = 0.0
+    asset: str
 
 
 def _stage(
-    result: Any, sink: dict, key: dict[str, Any], asset: str, claimed: set | None = None
+    result: Any, sink: dict, key: dict[str, Any], asset: str, root: Path | None = None
 ) -> _Staged:
-    """Claim the prefix and write one key into a local staging directory.
-
-    `claimed` holds the prefixes this caller has claimed already (for this asset and layout):
-    a key of the same batched call does not read the marker again.
-    """
+    """Write one key into a local staging directory. Without `root` the prefix is claimed
+    first, and the key is swapped in by this process (`write`). With `root`, the run's sink
+    staging directory, the key is only prepared: the publisher claims the prefix and swaps
+    the key in, after this process may have gone."""
     from barca._artifacts import dataframe_library
 
     prefix = _prefix(sink["path"])
@@ -156,12 +164,9 @@ def _stage(
     rel = key_dir(dims, key)
     layout = {"dims": dims, "partition_by": partition_by, "format": fmt}
     target = _target(prefix)
-    claim = (prefix, asset, json.dumps(layout, sort_keys=True))
-    if claimed is None or claim not in claimed:
+    if root is None:
         target.claim(asset, layout)
-        if claimed is not None:
-            claimed.add(claim)
-    stage = target.new_stage()
+    stage = target.new_stage(root)
     try:
         if kind is None:
             _write_json_value(result, stage)
@@ -173,7 +178,7 @@ def _stage(
         target.drop_stage(stage)
         raise
     where = f"{prefix}/{rel}" if rel else prefix
-    return _Staged(target, stage, rel, layout, where, sink["path"], partition_by, stats)
+    return _Staged(target, stage, rel, layout, where, sink["path"], partition_by, stats, asset)
 
 
 def _publish(staged: _Staged) -> dict:
@@ -198,62 +203,6 @@ def _publish(staged: _Staged) -> dict:
 def write(result: Any, sink: dict, key: dict[str, Any], asset: str) -> dict:
     """Write one key of a dataset sink. Returns the outcome recorded for the step."""
     return _publish(_stage(result, sink, key, asset))
-
-
-class KeyPublisher:
-    """Publishes the dataset-sink keys of one batched call to an object store, several at once.
-
-    Each key is still staged on local disk by the caller, one after another (the writers share
-    the worker's DuckDB connection). What runs here is a key's swap: its uploads, the listing
-    of its directory and the deletion of its old objects. Each key keeps its own swap and its
-    own outcome, so one key's failure is that key's.
-    """
-
-    def __init__(self, concurrency: int = KEY_CONCURRENCY):
-        self.concurrency = concurrency
-        self.claimed: set = set()
-        self._pool: ThreadPoolExecutor | None = None
-        self._open: dict[Future, _Staged] = {}
-
-    def takes(self, staged: _Staged) -> bool:
-        """Whether a staged key is published here: on an object store, and small."""
-        return isinstance(staged.target, _RemoteTarget) and staged.stats["bytes"] <= SMALL_KEY_BYTES
-
-    def submit(self, staged: _Staged) -> Future:
-        """Start publishing a key. The future gives the outcome, or raises what the swap
-        raised."""
-        if self._pool is None:
-            self._pool = ThreadPoolExecutor(
-                max_workers=max(1, self.concurrency), thread_name_prefix="barca-sink"
-            )
-
-        def run() -> dict:
-            started = time.perf_counter()
-            outcome = _publish(staged)
-            outcome["seconds"] = staged.seconds + time.perf_counter() - started
-            return outcome
-
-        future = self._pool.submit(run)
-        self._open[future] = staged
-        future.add_done_callback(lambda f: self._open.pop(f, None))
-        return future
-
-    def close(self) -> None:
-        """Wait for the keys being published; a key not started yet is dropped (its step was
-        not reported, so the next run writes it)."""
-        for future, staged in list(self._open.items()):
-            if future.cancel():
-                staged.target.drop_stage(staged.stage)
-        if self._pool is not None:
-            self._pool.shutdown(wait=True)
-            self._pool = None
-        self._open.clear()
-
-    def __enter__(self) -> KeyPublisher:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
 
 
 def _crash_point() -> None:
@@ -563,12 +512,15 @@ class _LocalTarget:
         finally:
             tmp.unlink(missing_ok=True)
 
-    def new_stage(self) -> Path:
+    def new_stage(self, root: Path | None = None) -> Path:
+        # A prepared key outlives the worker that staged it: it is named for the coordinator,
+        # so no writer takes it for a dead writer's leftovers (`_clean_dead_stages`).
+        owner = _owner_pid(root) if root is not None else os.getpid()
         while True:
             self.staging.mkdir(parents=True, exist_ok=True)
             try:
                 _clean_dead_stages(self.staging)
-                stage = self.staging / f"{os.getpid()}-{uuid.uuid4().hex}"
+                stage = self.staging / f"{owner}-{uuid.uuid4().hex}"
                 stage.mkdir()
                 return stage
             except FileNotFoundError:
@@ -749,11 +701,11 @@ class _RemoteTarget:
         # One request (not a multi-part upload): several keys may claim the prefix at once.
         self.fs.pipe(f"{self.root}/{MARKER}", (json.dumps(body, indent=2) + "\n").encode())
 
-    def new_stage(self) -> Path:
+    def new_stage(self, root: Path | None = None) -> Path:
         from barca._artifacts import _staging_dir
 
-        stage = _staging_dir() / f"dataset-{uuid.uuid4().hex}"
-        stage.mkdir()
+        stage = (root or _staging_dir()) / f"dataset-{uuid.uuid4().hex}"
+        stage.mkdir(parents=True)
         return stage
 
     def drop_stage(self, stage: Path) -> None:
@@ -912,99 +864,235 @@ def write_sink(
     }
 
 
-def _write_or_publish(
-    result: Any, sink: dict, step: dict, node_id: str, publisher: KeyPublisher
-) -> dict | Future:
-    """One dataset sink of a key of a batched call: staged here, then handed to `publisher`
-    (the return value is its future) or, for a key it does not take, swapped in here."""
-    started = time.perf_counter()
-    base = node_id.split("[", 1)[0]
-    staged = _stage(result, sink, _partition_values(step, node_id), base, publisher.claimed)
-    if publisher.takes(staged):
-        staged.seconds = time.perf_counter() - started
-        return publisher.submit(staged)
-    outcome = _publish(staged)
-    outcome["seconds"] = time.perf_counter() - started
-    return outcome
-
-
-class SinkWrites:
-    """The sinks of one step, written or being published (`begin_sinks`).
-
-    `seconds` is the time the worker spent on the step's sinks: what was written before
-    `begin_sinks` returned, plus how long `finish` waited. Keys published at once overlap, so
-    a key's wait is short when the keys before it were waited for already: the `seconds` of a
-    call's keys add up to the time the call spent on sinks, not to more. A sink's own
-    `seconds` in its outcome is its staging and its swap, however many ran beside it.
-    """
-
-    def __init__(self) -> None:
-        self._items: list[tuple[str, dict | Future | str]] = []
-        self.seconds = 0.0
-        self.deferred = False
-
-    def finish(self) -> list[dict]:
-        """Wait for what is still being published and return every sink's outcome. If any
-        sink failed, raises a `SinkError` naming each failed sink."""
-        outcomes = []
-        failures = []
-        started = time.perf_counter()
-        for dest, item in self._items:
-            if isinstance(item, str):
-                failures.append(item)
-                continue
-            if isinstance(item, Future):
-                try:
-                    item = item.result()
-                except Exception as exc:
-                    failures.append(f"sink {dest}: {type(exc).__name__}: {exc}")
-                    continue
-            outcomes.append(item)
-        self.seconds += time.perf_counter() - started
-        if failures:
-            raise SinkError("; ".join(_storage.safe_error(f) for f in failures))
-        return outcomes
-
-
-def begin_sinks(
-    result: Any,
-    step: dict,
-    node_id: str,
-    primary_fmt: str,
-    source: str | None = None,
-    publisher: KeyPublisher | None = None,
-) -> SinkWrites:
-    """Write each @sink declared on the step (`write_sink`); with a `publisher`, the keys it
-    takes are left publishing. `finish()` waits for them and gives the outcomes.
+def write_sinks(
+    result: Any, step: dict, node_id: str, primary_fmt: str, source: str | None = None
+) -> list[dict]:
+    """Write each @sink declared on the step (`write_sink`).
 
     Every sink is attempted. If any failed, the step fails with a `SinkError` naming each
     failed sink: a missing export must not pass unnoticed in automation.
     """
-    writes = SinkWrites()
-    started = time.perf_counter()
+    outcomes = []
+    failures = []
     for sink in step.get("sinks") or []:
         dest = sink.get("path", "")
         try:
-            item: dict | Future
-            if publisher is not None and is_dataset(dest):
-                item = _write_or_publish(result, sink, step, node_id, publisher)
-            else:
-                item = write_sink(result, sink, step, node_id, primary_fmt, source)
+            outcomes.append(write_sink(result, sink, step, node_id, primary_fmt, source))
         except Exception as exc:
-            writes._items.append((dest, f"sink {dest}: {type(exc).__name__}: {exc}"))
-            continue
-        if isinstance(item, Future):
-            writes.deferred = True
-        writes._items.append((dest, item))
-    writes.seconds = time.perf_counter() - started
-    return writes
+            failures.append(f"sink {dest}: {type(exc).__name__}: {exc}")
+    if failures:
+        raise SinkError("; ".join(_storage.safe_error(f) for f in failures))
+    return outcomes
 
 
-def write_sinks(
-    result: Any, step: dict, node_id: str, primary_fmt: str, source: str | None = None
+# ─── Preparing: what a step does when the coordinator publishes its sinks ────
+
+
+def staging_root() -> Path | None:
+    """The run's sink staging directory, when the coordinator publishes the sinks."""
+    root = os.environ.get(STAGING_ENV)
+    return Path(root) if root else None
+
+
+def _owner_pid(root: Path) -> int:
+    """The coordinator's pid: the run's staging directory is `.../<pid>/sinks-<run id>`."""
+    name = root.parent.name
+    return int(name) if name.isdigit() else os.getpid()
+
+
+# (when it was measured, bytes): the staging directory is not walked for every step.
+_waiting: tuple[float, int] = (0.0, 0)
+
+
+def over_budget(root: Path) -> bool:
+    """Whether more than `STAGING_BUDGET_BYTES` of prepared sinks wait to be published."""
+    global _waiting
+    now = time.monotonic()
+    if now - _waiting[0] >= 1.0:
+        total = 0
+        for directory, _dirs, files in os.walk(root):
+            for name in files:
+                try:
+                    total += os.lstat(os.path.join(directory, name)).st_size
+                except OSError:
+                    pass
+        _waiting = (now, total)
+    return _waiting[1] > STAGING_BUDGET_BYTES
+
+
+def prepare_sink(
+    result: Any,
+    sink: dict,
+    step: dict,
+    node_id: str,
+    primary_fmt: str,
+    source: str | None,
+    root: Path,
+) -> dict:
+    """Reduce one `@sink` of a step to local files that only need to be moved to the sink's
+    path: the outcome says where they are (`status: "prepared"`, `publish`), and the publisher
+    does the rest (`publish_one`, which takes `publish` with the outcome's `sink`, `path` and
+    `size_bytes` beside it).
+
+    A file sink in its artifact's format is a hard link to the artifact's bytes (`source`,
+    #1005); in another format the result is encoded to a staging file; a dataset key is
+    written to a staging directory. What can fail here fails the step, as before: an
+    unsupported format, a value that cannot be encoded, a missing partition column.
+    """
+    from barca._artifacts import _pin_file
+
+    started = time.perf_counter()
+    declared = sink.get("path", "")
+    if is_dataset(declared):
+        base = node_id.split("[", 1)[0]
+        staged = _stage(result, sink, _partition_values(step, node_id), base, root)
+        outcome: dict = {
+            "path": staged.where + "/",
+            "size_bytes": staged.stats["bytes"],
+            "files": staged.stats["files"],
+            "publish": {
+                "kind": "dataset",
+                "staged": str(staged.stage),
+                "prefix": _prefix(declared),
+                "rel": staged.rel,
+                "layout": staged.layout,
+                "asset": staged.asset,
+            },
+        }
+        warning = _size_warning(declared, staged.partition_by, staged.stats)
+        if warning:
+            outcome["warning"] = warning
+    else:
+        fmt = file_format(sink, primary_fmt)
+        if fmt not in ("json", "pickle", "parquet", "csv"):
+            raise ValueError(
+                f"sink serializer '{fmt}' is not supported yet "
+                "(supported: json, pickle, parquet, csv)"
+            )
+        root.mkdir(parents=True, exist_ok=True)
+        staged_file = root / f"file-{uuid.uuid4().hex}{_storage.suffix(declared)}"
+        if source is not None and fmt == primary_fmt:
+            _pin_file(source, staged_file)
+        else:
+            if fmt == "parquet" and resolve_format(result, fmt, warn=False) != "parquet":
+                raise ValueError(
+                    f"a {type(result).__name__} cannot be written as parquet; return a "
+                    "DataFrame, Arrow table or DuckDB relation, or sink it as json or pickle"
+                )
+            try:
+                serialize(result, staged_file, fmt)
+            except BaseException:
+                staged_file.unlink(missing_ok=True)
+                raise
+        outcome = {
+            "path": str(_sink_dest(declared, node_id)),
+            "size_bytes": staged_file.stat().st_size,
+            "publish": {"kind": "file", "staged": str(staged_file)},
+        }
+    outcome.update(sink=declared, status="prepared", seconds=time.perf_counter() - started)
+    return outcome
+
+
+def discard_prepared(outcome: dict) -> None:
+    """Remove what `prepare_sink` staged for a sink that will not be published."""
+    publish = outcome.get("publish") or {}
+    staged = publish.get("staged")
+    if not staged:
+        return
+    if publish.get("kind") == "dataset":
+        _target(publish["prefix"]).drop_stage(Path(staged))
+    else:
+        Path(staged).unlink(missing_ok=True)
+
+
+def prepare_sinks(
+    result: Any, step: dict, node_id: str, primary_fmt: str, source: str | None, root: Path
 ) -> list[dict]:
-    """Write each @sink declared on the step and return the outcomes (`begin_sinks`)."""
-    return begin_sinks(result, step, node_id, primary_fmt, source).finish()
+    """Prepare each @sink declared on the step (`prepare_sink`).
+
+    Every sink is attempted. If any cannot be prepared, the step fails with a `SinkError`
+    naming each, and nothing of the step is published.
+    """
+    outcomes = []
+    failures = []
+    for sink in step.get("sinks") or []:
+        dest = sink.get("path", "")
+        try:
+            outcomes.append(prepare_sink(result, sink, step, node_id, primary_fmt, source, root))
+        except Exception as exc:
+            failures.append(f"sink {dest}: {type(exc).__name__}: {exc}")
+    if failures:
+        for outcome in outcomes:
+            discard_prepared(outcome)
+        raise SinkError("; ".join(_storage.safe_error(f) for f in failures))
+    return outcomes
+
+
+# ─── Publishing: `python -m barca._sinks publish` ────────────────────────────
+
+_claimed: set[tuple[str, str, str]] = set()
+_claim_lock = threading.Lock()
+
+
+def publish_one(item: dict) -> dict:
+    """Move one prepared sink to its path: copy a file, or claim a dataset's prefix (once per
+    prefix for this process) and swap the key in. Returns what the run records for the sink;
+    never raises. The staged files are removed either way: a sink that failed is published
+    again from its step's artifact (`republish`)."""
+    started = time.perf_counter()
+    answer = {key: item.get(key) for key in ("id", "node_id", "sink", "path")}
+    try:
+        if item.get("kind") == "dataset":
+            target = _target(item["prefix"])
+            layout = item["layout"]
+            stage = Path(item["staged"])
+            try:
+                claim = (item["prefix"], item["asset"], json.dumps(layout, sort_keys=True))
+                with _claim_lock:
+                    if claim not in _claimed:
+                        target.claim(item["asset"], layout)
+                        _claimed.add(claim)
+                _crash_point()
+                target.swap_in(stage, item["rel"], layout if not item["rel"] else None)
+            finally:
+                target.drop_stage(stage)
+        else:
+            try:
+                copy_file(item["staged"], _through_symlink(item["path"]))
+            finally:
+                Path(item["staged"]).unlink(missing_ok=True)
+        answer["status"] = "ok"
+    except Exception as exc:
+        answer["status"] = "failed"
+        answer["error"] = _storage.safe_error(f"{type(exc).__name__}: {exc}")
+    answer["seconds"] = time.perf_counter() - started
+    return answer
+
+
+def serve_publish(requests: Any, answers: Any) -> None:
+    """Publish the prepared sinks named on `requests`, one JSON document per line, until it
+    ends, writing one answer line per sink to `answers` as each is done."""
+    small = ThreadPoolExecutor(max_workers=PUBLISH_CONCURRENCY, thread_name_prefix="barca-sink")
+    large = ThreadPoolExecutor(max_workers=1, thread_name_prefix="barca-sink-large")
+    lock = threading.Lock()
+
+    def run(item: dict) -> None:
+        answer = publish_one(item)
+        with lock:
+            answers.write(json.dumps(answer) + "\n")
+            answers.flush()
+
+    try:
+        for line in requests:
+            line = line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            pool = small if int(item.get("size_bytes") or 0) <= SMALL_SINK_BYTES else large
+            pool.submit(run, item)
+    finally:
+        small.shutdown(wait=True)
+        large.shutdown(wait=True)
 
 
 # ─── Pruning: `python -m barca._sinks prune` ─────────────────────────────────
@@ -1107,11 +1195,21 @@ def republish(request: dict) -> dict:
 
 def main(argv: list[str]) -> int:
     commands = {"prune": prune, "republish": republish}
-    if len(argv) != 1 or argv[0] not in commands:
-        print("usage: python -m barca._sinks prune|republish < request.json", file=sys.stderr)
+    if len(argv) != 1 or argv[0] not in (*commands, "publish"):
+        print(
+            "usage: python -m barca._sinks prune|republish < request.json\n"
+            "       python -m barca._sinks publish < requests.jsonl",
+            file=sys.stderr,
+        )
         return 2
     # Imported here: the worker imports this module for `write_sinks`, never the envelope.
     from barca import _helper
+
+    if argv[0] == "publish":
+        # A line protocol on stdout for the life of the process; stdin ends when the run has
+        # no more sinks (or the coordinator is gone), and what was asked for is finished.
+        serve_publish(sys.stdin, _helper.protocol_stdout())
+        return 0
 
     request = _helper.stdin_request()
     # The answer is the only thing on stdout: what user code or a library prints goes to stderr.
@@ -1120,6 +1218,9 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # Run as the module `barca._sinks`, not as a second copy named `__main__`: what a test
+    # (or `sitecustomize`) replaces on the module is then what runs here.
     from barca import _helper
+    from barca import _sinks as module
 
-    _helper.run(lambda: main(sys.argv[1:]))
+    _helper.run(lambda: module.main(sys.argv[1:]))
