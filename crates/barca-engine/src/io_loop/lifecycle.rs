@@ -382,6 +382,10 @@ pub(super) fn worker_command(config: &IoConfig, socket_path: &Path, worker_id: u
     } else {
         cmd.env_remove("BARCA_SINK_STAGING");
     }
+    match config.sink_staging_budget {
+        Some(bytes) => cmd.env("BARCA_SINK_STAGING_BUDGET", bytes.to_string()),
+        None => cmd.env_remove("BARCA_SINK_STAGING_BUDGET"),
+    };
 
     // Keep each worker and its inherited descendants in a private group for shutdown.
     // The coordinator owns terminal cancellation (and, for serve, the drain deadline).

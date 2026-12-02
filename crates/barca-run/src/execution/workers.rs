@@ -128,6 +128,9 @@ pub(super) async fn start_workers(
             .as_ref()
             .map(|s| s.prefix.to_string_lossy().into_owned()),
         sink_staging: Some(started.sink_staging.to_string_lossy().into_owned()),
+        sink_staging_budget: cfg
+            .sink_staging_max_size
+            .resolve(&cfg.project_root.join(".barca")),
         python: python.to_path_buf(),
         pool_size,
         capacity: prepared.capacity,

@@ -85,6 +85,7 @@ impl Run {
         let config = IoConfig {
             upload_snapshot_prefix: None,
             sink_staging: None,
+            sink_staging_budget: None,
             python: python.to_path_buf(),
             pool_size: 1,
             capacity: capacity.total() as usize,

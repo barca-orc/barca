@@ -63,6 +63,9 @@ pub struct IoConfig {
     /// Where the run's steps prepare their sinks for the run's publisher (#1006); `None`
     /// when nothing publishes them, and each step writes its own.
     pub sink_staging: Option<String>,
+    /// How many bytes of prepared sinks may wait there (`BARCA_SINK_STAGING_BUDGET` for the
+    /// workers); `None` is no limit.
+    pub sink_staging_budget: Option<u64>,
     pub python: PathBuf,
     pub pool_size: usize,
     /// The most the weights of the steps running at once may add up to (#436): the pool size

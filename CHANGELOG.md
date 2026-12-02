@@ -8,6 +8,12 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **The sink staging limit is a setting (#1006).** `[execution] sink_staging_max_size` in
+  barca.toml, or `BARCA_SINK_STAGING_MAX_SIZE`, sets how many bytes of prepared sinks may wait
+  on local disk to be published before a step publishes its own sinks inside its slot. It was
+  fixed at 8 GiB, which stays the default; `"off"` removes the limit. Experimental.
 ### Bug Fixes
 
 - **A finished run has its logs (#1164).** A run's output lines are recorded before its
