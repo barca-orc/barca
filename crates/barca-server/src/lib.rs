@@ -765,6 +765,28 @@ fn runs(n: usize) -> String {
     format!("{n} run{}", if n == 1 { "" } else { "s" })
 }
 
+/// Record the runs in flight as draining (#628): if whatever sent the stop signal kills the
+/// server before the drain ends, the next server puts them back in the queue instead of
+/// recording them interrupted.
+async fn mark_flying_draining(state: &AppState) {
+    if state.config.read_only {
+        return;
+    }
+    let flying: Vec<String> = state
+        .runs
+        .registry
+        .iter()
+        .filter(|r| r.status == run_model::RunStatus::Running)
+        .map(|r| r.handle.clone())
+        .collect();
+    if let Err(e) =
+        barca_service::serve::run_queue::mark_draining(&state.config.resolved.db_path, &flying)
+            .await
+    {
+        barca_service::errln!("[barca] warning: could not mark the runs in flight draining: {e}");
+    }
+}
+
 /// The drain, after the first stop signal (`first`). Stop starting runs and stop the scheduler
 /// ([`AppState::draining`]); runs that are accepted meanwhile join the queue. Then wait until
 /// every run task has ended, for at most the drain timeout. If the deadline passes first, stop
@@ -779,6 +801,11 @@ async fn drain_then_stop(
     budget: StopBudget,
 ) -> Stopped {
     let secs = state.config.resolved.drain_timeout_secs;
+    // The runs in flight are marked draining on disk before the server says it is draining
+    // (`GET /health`): whoever sees that and kills the server finds them requeued by the next
+    // one, not recorded interrupted. They are marked again below, for a run that started in
+    // between.
+    mark_flying_draining(state).await;
     state.lifecycle.draining.cancel();
     state.runs.tasks.close();
     if state.runs.writer_recorded.get().is_some()
@@ -790,23 +817,7 @@ async fn drain_then_stop(
     {
         barca_service::errln!("[barca] could not record server stop: {e}");
     }
-    // Recorded before anything else: if whatever sent the signal kills the server before the
-    // drain ends, the next server puts these runs back in the queue instead of recording them
-    // interrupted (#628).
-    let flying: Vec<String> = state
-        .runs
-        .registry
-        .iter()
-        .filter(|r| r.status == run_model::RunStatus::Running)
-        .map(|r| r.handle.clone())
-        .collect();
-    if !state.config.read_only
-        && let Err(e) =
-            barca_service::serve::run_queue::mark_draining(&state.config.resolved.db_path, &flying)
-                .await
-    {
-        barca_service::errln!("[barca] warning: could not mark the runs in flight draining: {e}");
-    }
+    mark_flying_draining(state).await;
     let in_flight = runs_in_flight(state);
     let waiting = runs_queued(state);
     let kept = if waiting > 0 {

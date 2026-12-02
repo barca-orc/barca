@@ -8,6 +8,18 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **A run that has just ended is read whole (#1164).** From 0.49.0, the first `GET
+  /runs/{id}` after a run ended could say it had finished and leave out its per-node summary
+  (`explanation.counts.nodes`, the nodes that never started): the server paired a database
+  read that already had the outcome with a live state that did not. A run the server still
+  holds as in progress is now reported as in progress until its end is known.
+- **A server killed just after it began to drain requeues its runs (#628).** On SIGTERM the
+  server reported `draining` in `GET /health` before it had recorded the runs in flight as
+  draining, so a kill in between left them to be recorded `interrupted` by the next server
+  instead of started again. The runs are now marked on disk first.
+
 ### Documentation
 
 - **RFC-0017, one artifact per batched call (#1104): a draft.** A design for a batched call
