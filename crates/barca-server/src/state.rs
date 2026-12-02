@@ -186,7 +186,8 @@ impl AppState {
             Arc::new(
                 barca_service::serve::capacity::SharedCapacity::with_admission(
                     total, source, admission,
-                ),
+                )
+                .with_scheduled_share(config.resolved.server_scheduled_share_permille),
             )
         });
         let auth = Arc::new(crate::auth_http::Access::new(&config.resolved));

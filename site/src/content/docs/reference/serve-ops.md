@@ -411,6 +411,14 @@ a second weight-3 step waits. How a step is admitted:
   `scheduled_max_wait_seconds` (default 120) goes ahead of the requested ones, so a stream of
   requests cannot starve a schedule. The bound is per step: under requests that never stop, a
   scheduled run advances about one step per bound.
+- **A share for schedules.** While requested and scheduled steps both hold or wait for the
+  capacity, scheduled runs get at least `scheduled_share` of its time (default 0.25, from
+  0.51.0, #1105): when the capacity time scheduled steps have held since the two began to
+  compete is less than that share of all of it, the next scheduled step goes ahead of the
+  requested ones. Time is weight times seconds held. Nothing running is stopped, so a share is
+  met over steps, not within one: behind one long requested step a schedule still waits for
+  it to end. The tally starts again whenever only one kind of work is left. `scheduled_share =
+  0` gives schedules no share, the behaviour of 0.45.0 to 0.50.0 (the bound alone).
 - **A request queued last counts as scheduled.** A run started with `--queue last`
   (`"queue": "last"`) waits in this line as a scheduled run does, bound included ("Queue a run
   last", above).
@@ -424,6 +432,7 @@ a second weight-3 step waits. How a step is admitted:
 capacity = 1
 admission = "requested_first"     # the default; "first_come" restores arrival order
 scheduled_max_wait_seconds = 120  # the default; at least 1, only with requested_first
+scheduled_share = 0.25            # the default; 0 to 1, only with requested_first
 ```
 
 - **No deadlock.** Only running steps hold weight, and they finish, fail or are cancelled. A
@@ -441,7 +450,9 @@ scheduled_max_wait_seconds = 120  # the default; at least 1, only with requested
   a restart starts with nothing in use.
 
 `GET /queue` (and `barca queue --server --json`) has `capacity: {total, source, admission,
-scheduled_max_wait_seconds, in_use, runs, waiting}`: the order in effect, the weight in use,
+scheduled_max_wait_seconds, scheduled_share, scheduled_share_used, in_use, runs, waiting}`:
+the order in effect, the share scheduled runs are given and the share they have had since
+requested and scheduled work began to compete (`null` while they do not), the weight in use,
 the weight each run holds, and the steps waiting in admission order with their run, weight,
 `waiting_seconds` and `origin` (`requested`, or `scheduled` for a tick's run and for a run queued last); `null` without a server capacity. `GET
 /health` has `queue.capacity: {total, in_use, waiting}`. The web UI's Runs page shows `weight 3
