@@ -409,6 +409,18 @@ pub(super) async fn finalize_run(
         },
         &evidence,
     );
+    // Why the run was cancelled, when whoever cancelled it said (`barca serve` stopping
+    // before its drain finished): a line in the run's logs and `barca.reason` on its span.
+    let cancel_reason = was_cancelled
+        .then(barca_engine::interrupt::cancel_reason)
+        .flatten();
+    if let Some(reason) = &cancel_reason {
+        logs_buffer.push_note(format!("[barca] run cancelled: {reason}"));
+    }
+    // The captured output goes in before the terminal status: a reader that sees the run
+    // finished finds its logs (#1164). Until then readers use the spool.
+    db::insert_logs(db_path, run_id, logs_buffer.lines()).await?;
+    let logged = logs_buffer.lines().len();
     let writing_ledger = std::time::Instant::now();
     persist_run(db_path, &ledger).await?;
     if !batch_lines.is_empty() {
@@ -426,19 +438,11 @@ pub(super) async fn finalize_run(
             "[barca] {error}; terminal results have been recorded"
         );
     }
-    // Why the run was cancelled, when whoever cancelled it said (`barca serve` stopping
-    // before its drain finished): a line in the run's logs and `barca.reason` on its span.
-    let cancel_reason = was_cancelled
-        .then(barca_engine::interrupt::cancel_reason)
-        .flatten();
-    if let Some(reason) = &cancel_reason {
-        logs_buffer.push_note(format!("[barca] run cancelled: {reason}"));
-    }
-    // Persist captured output. Rust owns persistence — logs land in the DB
-    // regardless of how the run was triggered (CLI or server). The spool, which readers of a
-    // run in progress used, goes once the lines are in.
+    // Rust owns persistence: logs land in the DB regardless of how the run was triggered (CLI
+    // or server). What was noted since the terminal status (the time recording it took) is
+    // added now. The spool, which readers of a run in progress used, goes once the lines are in.
     let spool = logs_buffer.close_spool();
-    db::insert_logs(db_path, run_id, logs_buffer.lines()).await?;
+    db::append_logs(db_path, run_id, logs_buffer.lines(), logged).await?;
     if let Some(spool) = spool {
         let _ = std::fs::remove_file(spool);
     }

@@ -69,6 +69,10 @@ def _edit(root: Path, version: int) -> None:
     (root / "pipeline.py").write_text(source.replace(before, f"VERSION = {version}"))
 
 
+def _seconds(as_of: str) -> float:
+    return datetime.fromisoformat(as_of.replace("Z", "+00:00")).timestamp()
+
+
 def _why(nodes: list[dict]) -> dict[str, tuple]:
     """`(cause, root id)` of every node, by name."""
     return {n["name"]: (n["cause"], n["root"] and n["root"]["id"]) for n in nodes}
@@ -186,10 +190,20 @@ def test_status_says_why_each_node_is_not_fresh_and_what_explains_it(project):
     assert total["gap_seconds"] == sum(n["gap_seconds"] for n in doc["nodes"])
 
     # `--fields` selects them; `barca.nodes` has them as columns.
-    fields = _ok(barca(project, "status", "pipeline.py", "--fields", "name," + ",".join(FIELDS)))
-    assert json.loads(fields)["nodes"] == [
-        {"name": n["name"], **{key: n[key] for key in FIELDS}} for n in doc["nodes"]
-    ]
+    fields = json.loads(
+        _ok(barca(project, "status", "pipeline.py", "--fields", "name," + ",".join(FIELDS)))
+    )
+    assert [set(n) for n in fields["nodes"]] == [{"name", *FIELDS}] * len(doc["nodes"])
+    # A gap is measured to the instant of classification, which is later in this command by
+    # the time between the two (#1166); the cause and the root do not move with the clock.
+    later = _seconds(fields["as_of"]) - _seconds(doc["as_of"])
+    for got, was in zip(fields["nodes"], doc["nodes"], strict=True):
+        assert (got["name"], got["cause"], got["root"]) == (was["name"], was["cause"], was["root"])
+        assert was["gap_seconds"] <= got["gap_seconds"] <= was["gap_seconds"] + later + 1, (
+            got,
+            was,
+            later,
+        )
     query = "select name, cause, root_id, root_kind, root_node from barca.nodes"
     rows = json.loads(_ok(barca(project, "sql", query, "pipeline.py", "--json", timeout=QUICK)))
     assert {r["name"]: r for r in rows["rows"]} == {

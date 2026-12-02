@@ -61,7 +61,51 @@ pub async fn insert_logs(
         return Ok(());
     }
     drop(rows);
-    with_tx(&conn, "BEGIN", "log write", async {
+    write_lines(&conn, run_id, lines, 0).await
+}
+
+/// Add the lines of `lines` from index `from` on to a run whose first `from` lines
+/// [`insert_logs`] recorded: the notes barca writes after the run's terminal status (#1164).
+/// Idempotent, and nothing is written when the run does not have exactly `from` lines here
+/// (another writer recorded its stream).
+pub async fn append_logs(
+    db_path: &str,
+    run_id: &str,
+    lines: &[crate::run_logs::RecordedLine],
+    from: usize,
+) -> Result<(), BarcaError> {
+    if lines.len() <= from {
+        return Ok(());
+    }
+    let _g = db_guard_for(db_path).await;
+    let (_db, conn) = open_conn(db_path).await?;
+    let mut rows = conn
+        .query("SELECT COUNT(*) FROM logs WHERE run_id = ?1", [run_id])
+        .await
+        .map_err(|e| BarcaError::Db(format!("failed to inspect recorded logs: {e}")))?;
+    let recorded = match rows
+        .next()
+        .await
+        .map_err(|e| BarcaError::Db(format!("failed to read recorded logs: {e}")))?
+    {
+        Some(row) => row.get::<i64>(0).unwrap_or(-1),
+        None => -1,
+    };
+    drop(rows);
+    if recorded != from as i64 {
+        return Ok(());
+    }
+    write_lines(&conn, run_id, &lines[from..], from).await
+}
+
+/// Insert `lines` as one transaction, numbered from `first_seq`.
+async fn write_lines(
+    conn: &libsql::Connection,
+    run_id: &str,
+    lines: &[crate::run_logs::RecordedLine],
+    first_seq: usize,
+) -> Result<(), BarcaError> {
+    with_tx(conn, "BEGIN", "log write", async {
         // Many rows per statement: one statement per row cost ~9µs a line, which a step that
         // prints 100k lines felt.
         for (chunk_no, chunk) in lines.chunks(LOG_INSERT_ROWS).enumerate() {
@@ -82,7 +126,7 @@ pub async fn insert_logs(
                 .join(", ");
             let mut params: Vec<libsql::Value> = Vec::with_capacity(chunk.len() * 6);
             for (i, line) in chunk.iter().enumerate() {
-                let seq = (chunk_no * LOG_INSERT_ROWS + i) as i64;
+                let seq = (first_seq + chunk_no * LOG_INSERT_ROWS + i) as i64;
                 params.push(libsql::Value::Text(run_id.to_string()));
                 params.push(libsql::Value::Text(line.node_id.clone()));
                 params.push(libsql::Value::Integer(seq));
@@ -165,6 +209,31 @@ pub async fn get_logs(db_path: &str, run_id: &str) -> Result<Vec<LogEntry>, Barc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The notes written after a run's terminal status are added to its lines once, and
+    /// never to a stream that is not the one they follow (#1164).
+    #[tokio::test]
+    async fn late_notes_are_appended_once_to_the_lines_they_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db").to_string_lossy().to_string();
+        init_db(&db_path).await.unwrap();
+        let mut lines = vec![test_line("n", "one"), test_line("n", "two")];
+        insert_logs(&db_path, "run", &lines).await.unwrap();
+        append_logs(&db_path, "run", &lines, 2).await.unwrap();
+        lines.push(test_line("", "note"));
+        append_logs(&db_path, "run", &lines, 2).await.unwrap();
+        append_logs(&db_path, "run", &lines, 2).await.unwrap();
+        let got = get_logs(&db_path, "run").await.unwrap();
+        let read: Vec<(i64, &str)> = got.iter().map(|l| (l.seq, l.line.as_str())).collect();
+        assert_eq!(read, [(0, "one"), (1, "two"), (2, "note")]);
+        // A run whose only lines are late notes.
+        append_logs(&db_path, "late", &lines[2..], 0).await.unwrap();
+        assert_eq!(get_logs(&db_path, "late").await.unwrap().len(), 1);
+        // Another writer's stream is left alone.
+        insert_logs(&db_path, "other", &lines[..1]).await.unwrap();
+        append_logs(&db_path, "other", &lines, 2).await.unwrap();
+        assert_eq!(get_logs(&db_path, "other").await.unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn logs_round_trip_in_order() {

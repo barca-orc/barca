@@ -73,8 +73,8 @@ pub use history::{
     BytesChange, NodeAge, NodeAgesIndex, RowChange, RowFacts, RunTotals, node_ages, rows_changed,
 };
 pub use history::{NodeHistory, node_histories};
-pub use logs::insert_logs;
 pub use logs::{LogEntry, get_logs};
+pub use logs::{append_logs, insert_logs};
 pub use materializations::last_output_hashes;
 pub use materializations::persist_outputs;
 use materializations::record_definitions;
