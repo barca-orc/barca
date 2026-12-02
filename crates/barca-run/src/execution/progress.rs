@@ -129,6 +129,7 @@ mod run_line_tests {
             compute_seconds: 8.44,
             split_seconds: 3.1,
             write_seconds: 14.2,
+            ..Default::default()
         };
         assert_eq!(
             batch_line("p.py:orders", &b),

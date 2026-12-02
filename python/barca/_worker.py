@@ -1007,11 +1007,14 @@ def _run_daemon_call(
             "load_seconds": compute_start - load_start,
             "compute_seconds": split_start - compute_start,
             "split_seconds": split_end - split_start,
+            **{f"split_{name}": value for name, value in _batch.last_split.items()},
         }
 
-        def write(st: Step, value: Any, prewritten: str | None) -> None:
+        def write(st: Step, value: Any, prewritten: str | None) -> dict[str, Any]:
             nonlocal phases
-            _materialize(
+            sent = phases
+            phases = None
+            return _materialize(
                 value,
                 st["node_id"],
                 art_dir,
@@ -1023,10 +1026,9 @@ def _run_daemon_call(
                 extra={
                     "batch": call_id,
                     "batch_keys": n,
-                    **({"batch_phases": phases} if phases else {}),
+                    **({"batch_phases": sent} if sent else {}),
                 },
             )
-            phases = None
 
         # A key that fails is that key's failure, reported as it happens. A socket that is
         # gone is nobody's: no key is reported for it, and the daemon loop ends.

@@ -281,6 +281,13 @@ def unbind() -> None:
 # ─── Outputs ────────────────────────────────────────────────────────────────
 
 
+# Where the last `split` of this process spent its time, for the call's report (#1104):
+# `copy_seconds` is DuckDB's partitioned write (a returned relation's own query runs in it),
+# `reorder_seconds` the second pass over keys it could not leave sorted in one file,
+# `reordered_keys` how many those were, `empty_keys` the keys it returned no rows for.
+last_split: dict[str, float] = {}
+
+
 def split(result, keys: list, dims: list[str], staging: Path, drop_extra: bool = False) -> dict:
     """What a batched call returned, as {normalized key: value}. A missing key is absent; an
     extra key, or a result that is neither a dict nor a table with the dimension columns, is a
@@ -291,6 +298,7 @@ def split(result, keys: list, dims: list[str], staging: Path, drop_extra: bool =
     A DuckDB relation (and a polars or Arrow table) is written by DuckDB with
     ``COPY ... PARTITION_BY`` into ``staging``: such a key's value is ``("parquet", [files])``.
     """
+    last_split.clear()
     wanted = {_norm(k, dims): k for k in keys}
     if isinstance(result, dict):
         out = {}
@@ -452,12 +460,17 @@ def _split_duckdb(
         # grouped by key keeps a key in one file, so most keys skip that second pass.
         native = int(duckdb.__version__.split(".")[0]) >= 2 and all(map(_native_order, rel.types))
         order_by = f", ORDER_BY ({', '.join(q(c) for c in rel.columns)})" if native else ""
+        import time
+
         with _without_statistics_propagation(con) if native else nullcontext():
+            copy_start = time.perf_counter()
             con.execute(
                 f"COPY (SELECT * FROM {q(name)} ORDER BY {dim_list}) TO '{staging}' "
                 f"(FORMAT parquet, PARTITION_BY ({dim_list}), WRITE_PARTITION_COLUMNS true, "
                 f"OVERWRITE_OR_IGNORE true{order_by})"
             )
+            last_split["copy_seconds"] = time.perf_counter() - copy_start
+            reorder_seconds, reordered = 0.0, 0
             empty = None
             out: dict = {}
             extra = []
@@ -484,6 +497,7 @@ def _split_duckdb(
                     continue
                 paths = [str(Path(root) / f) for f in parquet]
                 if not native or len(paths) > 1:
+                    reorder_start = time.perf_counter()
                     ordered = str(Path(root) / "__ordered.parquet")
                     con.read_parquet(paths, hive_partitioning=False).order("ALL").write_parquet(
                         ordered
@@ -491,8 +505,13 @@ def _split_duckdb(
                     for path in paths:
                         os.remove(path)
                     paths = [ordered]
+                    reorder_seconds += time.perf_counter() - reorder_start
+                    reordered += 1
                 out[n] = ("parquet", paths)
             _outside(extra, wanted, dims, drop_extra, "rows")
+            last_split["reorder_seconds"] = reorder_seconds
+            last_split["reordered_keys"] = reordered
+            last_split["empty_keys"] = len(wanted) - len(out)
             if len(out) < len(wanted):
                 # A key with no rows: an empty table with the schema.
                 empty = staging / "__empty.parquet"
@@ -508,6 +527,17 @@ def _split_duckdb(
 
 
 # ─── Writing each key ───────────────────────────────────────────────────────
+
+
+def is_empty_key(value: Any) -> bool:
+    """Whether `split` gave this key the call's one empty table (the key had no rows)."""
+    return (
+        isinstance(value, tuple)
+        and len(value) == 2
+        and value[0] == "parquet"
+        and len(value[1]) == 1
+        and Path(value[1][0]).name == "__empty.parquet"
+    )
 
 
 def key_result(value: Any, explicit: str | None) -> tuple[Any, str | None]:
@@ -533,7 +563,7 @@ def write_keys(
     steps: list[dict],
     values: dict,
     explicit: str | None,
-    write: Callable[[dict, Any, str | None], None],
+    write: Callable[[dict, Any, str | None], Any],
     elapsed: float,
     *,
     at: Any,
@@ -542,8 +572,10 @@ def write_keys(
     """Write and report each key of a call that ran, on its own: `values` is what `split` made
     of the call's result, `explicit` the step's declared serializer.
 
-    `write(step, value, prewritten)` writes one key's artifact and reports it (the worker's
-    `_materialize`). A key the call returned `barca.Failed` or nothing for, or whose write
+    `write(step, value, prewritten)` writes one key's artifact, reports it and returns the
+    artifact (the worker's `_materialize`). A call's keys with no rows all hold the same empty
+    table: it is encoded for the first of them, and the others get a copy of that artifact's
+    bytes (#1104). A key the call returned `barca.Failed` or nothing for, or whose write
     fails, is reported as that key's error, and the keys after it are still written: the
     worker goes on. A failure that leaves duckdb's database invalidated is raised on instead:
     it is the worker's, and the keys left would all fail on it. `elapsed` is each key's share
@@ -552,8 +584,13 @@ def write_keys(
     whoever catches what this lets through (an interrupt, a socket that is gone) knows which
     keys are left and where the call was.
     """
-    from barca import _duckdb, _failure, _runtime
+    import shutil
 
+    from barca import _duckdb, _failure, _runtime, _storage
+
+    # The first empty key's artifact, when it is a local parquet file to copy for the others.
+    empty_artifact: str | None = None
+    copies = 0
     for k, text, st in zip(batch.keys, batch.texts, steps, strict=True):
         node_id = st["node_id"]
         n_key = _norm(k, batch.dims)
@@ -566,9 +603,21 @@ def write_keys(
             if isinstance(value, Failed):
                 at.phase = _failure.USER_CODE
                 raise BatchFailed(value.reason or f"{text} failed")
-            value, prewritten = key_result(value, explicit)
+            empty = is_empty_key(value)
+            if empty and empty_artifact is not None and os.path.isfile(empty_artifact):
+                # The bytes the first empty key was encoded to, installed as this key's.
+                copies += 1
+                prewritten = str(Path(value[1][0]).with_name(f"__empty-{copies}.parquet"))
+                shutil.copyfile(empty_artifact, prewritten)
+                value = None
+            else:
+                value, prewritten = key_result(value, explicit)
             at.phase = _failure.WRITE_OUTPUT
-            write(st, value, prewritten)
+            written = write(st, value, prewritten)
+            if empty and empty_artifact is None and isinstance(written, dict):
+                local = _storage.local_path_of(written.get("path", ""))
+                if written.get("format") == "parquet" and local is not None:
+                    empty_artifact = str(local)
             reported.add(node_id)
         except (BrokenPipeError, ConnectionResetError):
             raise

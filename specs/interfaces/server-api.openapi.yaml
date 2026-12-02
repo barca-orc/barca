@@ -8611,6 +8611,19 @@ components:
           type: number
         split_seconds:
           type: number
+        split_copy_seconds:
+          type: number
+          description: Of split_seconds, for a table DuckDB split, its partitioned write (a returned relation's own query runs in it).
+        split_reorder_seconds:
+          type: number
+          description: Of split_seconds, rewriting sorted the keys the write could not leave in one sorted file.
+        split_reordered_keys:
+          type: integer
+          minimum: 0
+        split_empty_keys:
+          type: integer
+          minimum: 0
+          description: Keys with no rows; one empty table is encoded per call and copied for them.
         write_seconds:
           type: number
     BatchPlan:

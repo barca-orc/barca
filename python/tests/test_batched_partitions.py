@@ -1416,3 +1416,51 @@ def test_recovered_keys_of_a_batched_node_run_in_calls_of_the_declared_size(tmp_
     assert sorted(int(n) for n in calls.read_text().split()) == [20, 50, 50]
     assert rerun(2, None) == [20, 50, 50]
     assert rerun(3, 3) == [3]
+
+
+def test_keys_with_no_rows_get_the_bytes_an_encode_of_their_own_gives(tmp_path):
+    """#1104: a call's keys with no rows share one empty table, encoded once and copied.
+
+    The same node run with every key in one call (one encode, five copies) and with one key
+    per call (`--batch 1`: an encode per key, as before) writes the same bytes for every key.
+    The run reports how many keys were empty and what the split spent in DuckDB's write.
+    """
+    pytest.importorskip("duckdb")
+    source = textwrap.dedent(
+        """
+        import duckdb
+        from barca import asset, partitions
+
+        KEYS = [f"k{i}" for i in range(10)]
+
+        @asset(partitions={"k": partitions(KEYS)}, batch="all")
+        def rows(k: list[str]) -> duckdb.DuckDBPyRelation:
+            wanted = ", ".join(f"'{x}'" for x in k)
+            return duckdb.sql(
+                "SELECT * FROM (SELECT 'k' || (i % 4)::VARCHAR AS k, i AS n "
+                f"FROM range(40) t(i)) WHERE k IN ({wanted})"
+            )
+        """
+    )
+
+    def artifacts(root: Path, *flags: str) -> tuple[dict[str, bytes], dict]:
+        root.mkdir()
+        (root / "pipeline.py").write_text(source)
+        res = get(root, "rows", *flags)
+        files = {
+            p.parent.name: p.read_bytes() for p in (root / ".barca/artifacts").rglob("*.parquet")
+        }
+        return files, res
+
+    together, res = artifacts(tmp_path / "together")
+    alone, _ = artifacts(tmp_path / "alone", "--batch", "1")
+    assert len(together) == 10 and together.keys() == alone.keys()
+    assert together == alone
+    # Six keys (k4 to k9) have no rows: one table, the same bytes for each.
+    empty = {name: data for name, data in together.items() if name[-1] in "456789"}
+    assert len(empty) == 6 and len(set(empty.values())) == 1
+    step = next(s for s in res["steps"] if s.get("batch_execution"))
+    report = step["batch_execution"]
+    assert report["calls"] == 1 and report["keys"] == 10, report
+    assert report["split_empty_keys"] == 6, report
+    assert 0 < report["split_copy_seconds"] <= report["split_seconds"], report

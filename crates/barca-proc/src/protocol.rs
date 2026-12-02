@@ -213,6 +213,20 @@ pub struct BatchPhases {
     pub load_seconds: f64,
     pub compute_seconds: f64,
     pub split_seconds: f64,
+    /// Of `split_seconds` (#1104), for a table DuckDB split: its partitioned write, in which
+    /// a returned relation's own query runs.
+    #[serde(default)]
+    pub split_copy_seconds: f64,
+    /// Of `split_seconds`: rewriting, sorted, the keys the write could not leave in one
+    /// sorted file.
+    #[serde(default)]
+    pub split_reorder_seconds: f64,
+    /// How many keys that second pass rewrote.
+    #[serde(default)]
+    pub split_reordered_keys: u64,
+    /// How many of the call's keys had no rows: one empty table is encoded for them all.
+    #[serde(default)]
+    pub split_empty_keys: u64,
 }
 
 /// Outcome of a single `@sink` write. A sink that fails fails its step (0.30.0), so a

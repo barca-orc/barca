@@ -183,7 +183,14 @@ def scored(retailer: list[str], cleaned: dict[str, pd.DataFrame]) -> dict:
   time. These lines are also in `barca logs RUN_ID`, with or without `--pretty`.
 - **JSON:** a batched step of a real run gains `batch_execution` `{calls, keys, import_seconds,
   load_seconds, compute_seconds, split_seconds, write_seconds}`, and the run gains
-  `metadata_seconds` on success. `compute` is the function call. A lazy table input is read during
+  `metadata_seconds` on success. From 0.51.0 it also has, for a table DuckDB split (an Arrow or
+  polars table, a DuckDB relation), `split_copy_seconds` (the partitioned write, in which a
+  returned relation's own query runs), `split_reorder_seconds` and `split_reordered_keys` (the
+  second pass that rewrites, sorted, a key the write could not leave in one sorted file) and
+  `split_empty_keys` (keys with no rows); they are 0 for a dict or a pandas frame. The keys of
+  a call with no rows hold the same empty table: it is encoded once per call and its bytes
+  copied for the others, the same bytes an encode of each gives. Hashing each file and
+  reading its footer for the row count are part of `write_seconds` and not split out. `compute` is the function call. A lazy table input is read during
   it, and a returned DuckDB relation runs during `split`, so read the two together for such a
   step. `write` is writing and hashing each key's artifact and preparing its sinks; publishing
   them happens outside the call (`sink_seconds`).

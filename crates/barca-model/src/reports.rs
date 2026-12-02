@@ -355,6 +355,20 @@ pub struct BatchExecution {
     pub compute_seconds: f64,
     /// Dividing the result into keys.
     pub split_seconds: f64,
+    /// Of `split_seconds` (#1104), for a table DuckDB split: its partitioned write, in which
+    /// a returned relation's own query runs.
+    #[serde(default)]
+    pub split_copy_seconds: f64,
+    /// Of `split_seconds`: rewriting, sorted, the keys the write could not leave in one
+    /// sorted file.
+    #[serde(default)]
+    pub split_reorder_seconds: f64,
+    /// How many keys that second pass rewrote.
+    #[serde(default)]
+    pub split_reordered_keys: u64,
+    /// How many keys had no rows: one empty table is encoded per call and copied for them.
+    #[serde(default)]
+    pub split_empty_keys: u64,
     /// Writing and hashing each key's artifact and sinks, in the worker.
     pub write_seconds: f64,
 }

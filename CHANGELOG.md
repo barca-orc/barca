@@ -8,6 +8,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **A batched call's keys with no rows are encoded once (#1104).** They hold the same empty
+  table: it is encoded for the first of them and its bytes copied for the others, the same
+  bytes an encode of each gave. `batch_execution` gains `split_copy_seconds`,
+  `split_reorder_seconds`, `split_reordered_keys` and `split_empty_keys`, which say what the
+  split spent in DuckDB's write and in its second pass.
+
 ### Features
 
 - **A batched call's keys outside the call: all named, and `extra_keys="drop"` (#668).** The
