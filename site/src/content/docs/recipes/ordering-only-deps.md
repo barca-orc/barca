@@ -92,7 +92,7 @@ relation inputs, sensor inputs), is in [Assets, Sensors and Inputs: Unused input
   usage error (exit 2) for every command that reads the file:
 
   ```
-  Parse error: after.py:seed_data (line 9): `after` is not an argument of @task. @task accepts: name, inputs, partitions, serializer, freshness, timeout_seconds, retries, retry_backoff, description, tags, env, weight, batch
+  Parse error: after.py:seed_data (line 9): `after` is not an argument of @task. @task accepts: name, inputs, partitions, serializer, freshness, timeout_seconds, retries, retry_backoff, description, tags, env, weight, batch, extra_keys
   Remove `after`, or replace it with an argument @task accepts. See `barca docs tasks`.
   ```
 
