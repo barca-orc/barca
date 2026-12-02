@@ -67,8 +67,26 @@ pub(crate) struct BackupCheckpoints {
     pub(crate) cancel: CancellationToken,
 }
 
+/// What the recorder is told as a run goes on.
+pub(crate) enum Note {
+    /// A finished step whose row is complete as it is.
+    Step(NewMaterialization),
+    /// A step that is computed and whose upload to the store was just queued (#1006): its row
+    /// is written now, at its store location, after the pending upload that says the object
+    /// is not known to be there yet.
+    Owed(NewMaterialization, barca_db::pending_uploads::PendingUpload),
+    /// The store confirmed the object at this location, with the digest of the bytes it
+    /// received: the pending upload is cleared and a missing output hash filled.
+    Confirmed(String, Option<String>),
+}
+
+/// The store locations the store confirmed in this run, with each receipt's digest.
+type Receipts = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
 pub(crate) struct StepRecorder {
-    tx: tokio::sync::mpsc::UnboundedSender<NewMaterialization>,
+    tx: tokio::sync::mpsc::UnboundedSender<Note>,
+    /// Every receipt of the run, written or not: [`Self::receipts`].
+    receipts: Receipts,
     /// The run's plan reasons as JSON (#925), written with the next batch.
     plan: tokio::sync::watch::Sender<Option<String>>,
     stop: CancellationToken,
@@ -109,7 +127,7 @@ impl StepRecorder {
         record_interval: std::time::Duration,
         checkpoint_interval: std::time::Duration,
     ) -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<NewMaterialization>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Note>();
         let (plan, mut plan_rx) = tokio::sync::watch::channel::<Option<String>>(None);
         let checkpoint_interval = backups
             .as_ref()
@@ -142,10 +160,10 @@ impl StepRecorder {
                     biased;
                     _ = stopped.cancelled() => break,
                     _ = tokio::time::sleep_until(next_write), if !pending.is_empty() || plan_pending.is_some() => {
-                        while let Ok(row) = rx.try_recv() { pending.push(row); }
+                        while let Ok(note) = rx.try_recv() { pending.push(note); }
                         // A successful no-op replay never marks unchanged state dirty.
                         let writing = std::time::Instant::now();
-                        let recorded = record_steps_with_until(
+                        let recorded = record_notes(
                             &db_path, &run_id, &pending, plan_pending.as_deref(),
                             barca_model::process::Until::cancelled(&stopped),
                         ).await;
@@ -205,6 +223,7 @@ impl StepRecorder {
         });
         Self {
             tx,
+            receipts: Receipts::default(),
             plan,
             stop,
             task: Some(task),
@@ -230,11 +249,51 @@ impl StepRecorder {
 
     /// Queue a finished step. Never blocks.
     pub(crate) fn record(&self, row: NewMaterialization) {
-        self.tx.send(row).ok();
+        self.tx.send(Note::Step(row)).ok();
     }
 
-    /// Prepare a nonblocking receipt handler. Only the transfer owner calls it after
-    /// confirming the stored bytes; an enqueued or abandoned upload records nothing.
+    /// Record a computed step whose upload to `pending.store_path` was just queued (#1006):
+    /// its row is written at the store location with the producer's digest, behind a pending
+    /// upload, so a run that is killed has not lost the step. Returns the receipt handler,
+    /// which only the transfer owner calls, after the store confirmed the bytes: it clears the
+    /// pending upload and fills an output hash the producer did not give. Never blocks.
+    pub(crate) fn computed(
+        &self,
+        mut row: NewMaterialization,
+        pending: barca_db::pending_uploads::PendingUpload,
+    ) -> impl FnOnce(Option<String>) + Send + 'static {
+        let store = pending.store_path.clone();
+        row.path = store.clone();
+        self.tx.send(Note::Owed(row, pending)).ok();
+        let tx = self.tx.clone();
+        let receipts = self.receipts.clone();
+        move |hash| {
+            receipts
+                .lock()
+                .expect("receipts lock")
+                .push((store.clone(), hash.clone()));
+            tx.send(Note::Confirmed(store, hash)).ok();
+        }
+    }
+
+    /// Every upload the store confirmed so far, as the pending-upload outcomes to settle when
+    /// the run ends: the recorder may not have written the last of them.
+    pub(crate) fn receipts(&self) -> Vec<(String, barca_db::pending_uploads::Settled)> {
+        self.receipts
+            .lock()
+            .expect("receipts lock")
+            .iter()
+            .map(|(store, hash)| {
+                (
+                    store.clone(),
+                    barca_db::pending_uploads::Settled::Uploaded(hash.clone()),
+                )
+            })
+            .collect()
+    }
+
+    /// Record a step at its store location with nothing to upload: the store already holds
+    /// these bytes (an unchanged sensor poll, #554). The returned handler takes the digest.
     pub(crate) fn after_upload(
         &self,
         mut row: NewMaterialization,
@@ -248,7 +307,7 @@ impl StepRecorder {
             if row.output_hash.is_none() {
                 row.output_hash = hash;
             }
-            tx.send(row).ok();
+            tx.send(Note::Step(row)).ok();
         }
     }
 
@@ -287,6 +346,40 @@ async fn record_steps(
         barca_model::process::Until::done(),
     )
     .await
+}
+
+/// Write what the recorder was told, in the order that keeps a row at a store location
+/// behind its pending upload: the pending uploads, the rows, then the receipts. A receipt
+/// that cannot be written is left to the end of the run ([`StepRecorder::receipts`]).
+async fn record_notes(
+    db_path: &str,
+    run_id: &str,
+    notes: &[Note],
+    plan: Option<&str>,
+    until: barca_model::process::Until<'_>,
+) -> Result<u64, BarcaError> {
+    let mut owed = Vec::new();
+    let mut rows = Vec::new();
+    let mut confirmed = Vec::new();
+    for note in notes {
+        match note {
+            Note::Step(row) => rows.push(row.clone()),
+            Note::Owed(row, pending) => {
+                owed.push(pending.clone());
+                rows.push(row.clone());
+            }
+            Note::Confirmed(store, hash) => confirmed.push((
+                store.clone(),
+                barca_db::pending_uploads::Settled::Uploaded(hash.clone()),
+            )),
+        }
+    }
+    barca_db::pending_uploads::record(db_path, &owed).await?;
+    let written = record_steps_with_until(db_path, run_id, &rows, plan, until).await?;
+    barca_db::pending_uploads::settle(db_path, &confirmed)
+        .await
+        .ok();
+    Ok(written)
 }
 
 async fn record_steps_with_until(
@@ -1035,6 +1128,7 @@ mod persist_tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let recorder = StepRecorder {
             tx,
+            receipts: Receipts::default(),
             plan: tokio::sync::watch::channel(None).0,
             stop: CancellationToken::new(),
             task: Some(tokio::spawn(async {})),
@@ -1046,17 +1140,72 @@ mod persist_tests {
         recorder.after_upload(sensor, "s3://store/sensor".to_string())(Some(
             "later-local-file-hash".to_string(),
         ));
-        let saved = rx.recv().await.unwrap();
+        let Note::Step(saved) = rx.recv().await.unwrap() else {
+            panic!("a step with nothing to upload is recorded as it is");
+        };
         assert_eq!(saved.path, "s3://store/sensor");
         assert_eq!(saved.output_hash.as_deref(), Some("worker-sensor-hash"));
 
         recorder.after_upload(fx.row("f.py:a"), "s3://store/asset".to_string())(Some(
             "confirmed-asset-hash".to_string(),
         ));
-        let saved = rx.recv().await.unwrap();
+        let Note::Step(saved) = rx.recv().await.unwrap() else {
+            panic!("a step with nothing to upload is recorded as it is");
+        };
         assert_eq!(saved.path, "s3://store/asset");
         assert_eq!(saved.output_hash.as_deref(), Some("confirmed-asset-hash"));
         recorder.finish().await.unwrap();
+    }
+
+    /// #1006: a step is recorded when it is computed, at its store location and behind a
+    /// pending upload; the store's receipt clears the pending upload and fills a digest the
+    /// producer did not give. A run killed in between has the row and owes the upload.
+    #[tokio::test]
+    async fn a_computed_step_is_recorded_before_its_upload_is_confirmed() {
+        let fx = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = fresh_db(&dir, "m.db").await;
+        db::create_run(&db_path, "r1", "get", "[]", None, Some(5))
+            .await
+            .unwrap();
+        let store = "s3://store/a.json".to_string();
+        let run_hash = fx.run_hashes["f.py:a"].clone();
+        let owed = barca_db::pending_uploads::PendingUpload {
+            store_path: store.clone(),
+            node_id: "f.py:a".to_string(),
+            run_hash: Some(run_hash.clone()),
+            run_id: Some("r1".to_string()),
+            local_path: "/local/a.json".to_string(),
+            error: Some(barca_db::pending_uploads::IN_FLIGHT.to_string()),
+        };
+        let mut row = fx.row("f.py:a");
+        row.path = store.clone();
+        row.output_hash = None;
+        let until = barca_model::process::Until::done;
+        record_notes(&db_path, "r1", &[Note::Owed(row, owed)], None, until())
+            .await
+            .unwrap();
+        // Computed: the row is there, and the upload is owed.
+        assert_eq!(rows(&db_path).await.len(), 1);
+        let pending = barca_db::pending_uploads::list(&db_path).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].store_path, store);
+        // Confirmed: nothing is owed, and the receipt's digest is the row's.
+        let receipt = Note::Confirmed(store.clone(), Some("received".to_string()));
+        record_notes(&db_path, "r1", &[receipt], None, until())
+            .await
+            .unwrap();
+        assert!(
+            barca_db::pending_uploads::list(&db_path)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let cache = db::CacheReader::open(&db_path).await.unwrap();
+        assert_eq!(
+            db::confirmed_object(&cache, "f.py:a", &run_hash).await,
+            Some((store, "received".to_string()))
+        );
     }
 
     /// A configuration whose store is a directory in `dir`, and the real `barca._state`

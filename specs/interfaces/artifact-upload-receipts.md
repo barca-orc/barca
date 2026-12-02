@@ -1,11 +1,14 @@
 # Artifact upload receipts
 
-Specification version: 3. Status: implemented. This boundary covers atomic producer
+Specification version: 4. Status: implemented. Version 4 (0.49.0, #1006) records a step when it is
+computed instead of when its upload is confirmed. This boundary covers atomic producer
 publication, upload source ownership, and confirmed receipt persistence. It preserves the
 existing computation-hash artifact paths and sensor content identities. It does not define
 immutable historical objects or isolation of concurrent readers of the shared local path.
 
-Conformance: [controlled CLI overlap, primitive storage and cleanup tests](../../python/tests/test_upload_snapshot_receipts.py),
+Conformance: [a killed run keeps its computed steps](../../python/tests/test_drain_keeps_computed_steps.py),
+[the ledger reports confirmed results only](../../crates/barca-store/src/ledger.rs),
+[controlled CLI overlap, primitive storage and cleanup tests](../../python/tests/test_upload_snapshot_receipts.py),
 [transfer lifecycle tests](../../python/tests/test_remote_cancel.py),
 [drain/requeue with an upload in flight](../../python/tests/test_drain_keeps_computed_steps.py),
 [transfer confirmation tests](../../crates/barca-store/src/transfer.rs), and
@@ -46,9 +49,30 @@ retained. The existing dead-PID staging cleanup removes it on a later worker sta
 The transfer helper removes its run's snapshots on SIGTERM, socket closure and coordinator
 lifeline EOF. Its existing staged-file registry cleans SDK stages on shutdown. If both
 coordinator and helper are killed outright, the next worker's dead-PID cleanup is the crash
-backstop. An unconfirmed or abandoned (cancelled) upload supplies no successful receipt and
-cannot publish a receipt-driven checkpoint row. A completed computation whose upload was
-abandoned still gets the fail-soft terminal materialization described next (#1002).
+backstop.
+
+**Computed, then confirmed (version 4, #1006).** When a remote-backed plan step finishes and
+its upload is queued, the coordinator's recorder writes, in this order, a `pending_uploads`
+row for the store location (`error`: `the upload has not been confirmed yet`, the run's id,
+the reusable local artifact path) and the step's checkpoint materialization row at the store
+location with the producer's digest. The successful receipt deletes the pending row and fills
+a missing `output_hash`. The receipts of a run are settled again when it ends, so one the
+recorder had not written is not lost. An unconfirmed or abandoned upload supplies no receipt:
+its pending row stays, replaced at the end of the run by the failure's or the cancellation's
+error as described next (#390, #1002). A sensor poll whose bytes the store already holds
+(#554) uploads nothing and is recorded with no pending row.
+
+- A run killed outright leaves its computed steps recorded and their uploads pending. The
+  next command that opens the store uploads them from the reusable local path and takes the
+  steps as cache hits.
+- A pending row with that `error` whose run is alive on this machine (its owner process
+  exists) is an upload in flight: no other command retries it, counts it in its `uploads`
+  report or starts the transfer helper for it (`pending_uploads::retryable`). The run that
+  owns it, and a requeued run with the same id, do.
+- A reader that needs the store to hold an object treats any pending row as "not known to be
+  there": the sensor shortcut of #554, a laptop's held ledger post, cache eviction, and a
+  server's `POST /ledger/lookup`, which answers `exists: false` for a result whose upload is
+  pending.
 
 A request that failed after its step succeeded (#390) does not fail the step. The terminal
 ledger records the success row at the store location with the worker's producer digest, and the

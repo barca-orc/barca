@@ -350,6 +350,17 @@ pub(super) async fn finalize_run(
     .await;
     let drained = t0.elapsed().as_secs_f64();
     timings.publish_seconds = drained - timed_to;
+    // Stop the step recorder before persistence: the ledger below writes whatever it had not
+    // written yet, and the backup checkpoints the WAL, which requires no other open handle
+    // on the file. It stops before the pending uploads below are written, so a row it was
+    // still writing cannot put an upload that failed back to "not confirmed yet".
+    let recording = recorder.busy_seconds();
+    let receipts = recorder.receipts();
+    let recorder_error = recorder.finish().await.err();
+    trace_point!("recorder_stopped");
+    // Every upload the store confirmed is settled, whether or not the recorder got to it
+    // (#1006): what stays pending is what failed, was abandoned, or was never confirmed.
+    barca_db::pending_uploads::settle(db_path, &receipts).await?;
     // Before the rows: a result recorded with a store location whose upload failed is always
     // known to be pending. (A crash in between leaves a pending upload with no row, which the
     // next command uploads harmlessly.)
@@ -365,13 +376,6 @@ pub(super) async fn finalize_run(
 
     let steps_cached = cached_node_ids.len() + proven_cached;
     let elapsed = t0.elapsed().as_secs_f64();
-
-    // Stop the step recorder before persistence: the ledger below writes whatever it had not
-    // written yet, and the backup checkpoints the WAL, which requires no other open handle
-    // on the file.
-    let recording = recorder.busy_seconds();
-    let recorder_error = recorder.finish().await.err();
-    trace_point!("recorder_stopped");
 
     // Each sink a step wrote holds its run hash (`barca_db::sink_publications`).
     results.note_written_sinks(dag, decide_state.run_hashes());
@@ -553,7 +557,8 @@ pub(super) async fn finalize_run(
         }
     }
     if store_location.is_some() || publish_error.is_some() {
-        let left = barca_db::pending_uploads::list(db_path).await?;
+        // Not the uploads another run on this machine is still making.
+        let left = barca_db::pending_uploads::retryable(db_path, Some(run_id)).await?;
         if !pending.is_empty() {
             let mut nodes: Vec<&str> = pending.iter().map(|p| p.node_id.as_str()).collect();
             nodes.sort_unstable();

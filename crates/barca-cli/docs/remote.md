@@ -251,6 +251,15 @@ a server's drain timeout, is kept pending the same way; the run is then `cancell
   `[barca] uploaded 2 pending results`. If they fail again the run goes on, still exits 0 if
   its steps succeed, and reports them again. Afterwards `barca status` shows them `cached`.
 
+A step is recorded when it is computed, not when its upload is confirmed (0.49.0, #1006).
+While a run goes on, each step that finished is in the metadata database at its store
+location with its upload pending; the store's confirmation clears that. So during a run
+`barca status` can show a just-computed node `unsynced` (`local only`) until its object is in
+the store, and a run that is killed outright (no cleanup, no end recorded) has lost nothing it
+computed: the next command that opens the store uploads those results from this machine and
+runs only what the killed run had not finished. A command started while that run is still
+alive leaves its uploads to it.
+
 Pending uploads are kept in the metadata database, so they survive the process and a reboot;
 only the machine that computed them retries them, from its own `.barca/artifacts/`. There is no flag to give up on one. A pending result whose local file was
 deleted is dropped with a warning (nothing is left to upload); its result is then missing like
