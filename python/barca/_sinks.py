@@ -80,9 +80,11 @@ SMALL_SINK_BYTES = 8 * _storage.MIB
 # coordinator sets it for its workers. Unset (a worker driven in-process), a step writes its
 # sinks itself.
 STAGING_ENV = "BARCA_SINK_STAGING"
-# A step also writes its sinks itself while more than this is waiting to be published: a
-# destination slower than the steps then slows them down instead of filling the disk.
-STAGING_BUDGET_BYTES = 8 * 1024 * _storage.MIB
+# A step also writes its sinks itself while more than this many bytes wait to be published: a
+# destination slower than the steps then slows them down instead of filling the disk. The
+# coordinator resolves `[execution] sink_staging_max_size` (8 GiB by default) and sets it for
+# its workers; unset is no limit (`off`).
+STAGING_BUDGET_ENV = "BARCA_SINK_STAGING_BUDGET"
 
 
 class SinkError(Exception):
@@ -904,9 +906,18 @@ def _owner_pid(root: Path) -> int:
 _waiting: tuple[float, int] = (0.0, 0)
 
 
+def staging_budget() -> int | None:
+    """The most bytes of prepared sinks that may wait to be published, or None for no limit."""
+    raw = os.environ.get(STAGING_BUDGET_ENV, "")
+    return int(raw) if raw.isdigit() else None
+
+
 def over_budget(root: Path) -> bool:
-    """Whether more than `STAGING_BUDGET_BYTES` of prepared sinks wait to be published."""
+    """Whether more than the staging budget of prepared sinks waits to be published."""
     global _waiting
+    budget = staging_budget()
+    if budget is None:
+        return False
     now = time.monotonic()
     if now - _waiting[0] >= 1.0:
         total = 0
@@ -917,7 +928,7 @@ def over_budget(root: Path) -> bool:
                 except OSError:
                     pass
         _waiting = (now, total)
-    return _waiting[1] > STAGING_BUDGET_BYTES
+    return _waiting[1] > budget
 
 
 def prepare_sink(

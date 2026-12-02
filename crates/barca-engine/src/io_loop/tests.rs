@@ -570,6 +570,7 @@ fn test_config(run_id: &str, pool_size: usize) -> IoConfig {
     IoConfig {
         upload_snapshot_prefix: None,
         sink_staging: None,
+        sink_staging_budget: None,
         python: PathBuf::from("python3"),
         pool_size,
         capacity: pool_size,
@@ -874,6 +875,7 @@ fn shutdown_terminates_all_workers_in_one_shared_grace_window() {
             config: IoConfig {
                 upload_snapshot_prefix: None,
                 sink_staging: None,
+                sink_staging_budget: None,
                 python: PathBuf::from("python3"),
                 pool_size: n,
                 capacity: n,

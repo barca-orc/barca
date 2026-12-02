@@ -210,3 +210,80 @@ def test_a_sink_that_cannot_be_prepared_still_fails_its_step(tmp_path):
     assert envelope["kind"] == "step_failed" and envelope["phase"] == "sink", envelope
     assert "cannot be written as parquet" in envelope["error"], envelope
     assert not (tmp_path / "exports").exists()
+
+
+# ---------------------------------------------------------------------------
+# The staging limit is a setting (#1006)
+# ---------------------------------------------------------------------------
+
+BUDGET_PIPELINE = """
+import os
+from barca import asset
+
+
+@asset
+def budget() -> str:
+    return os.environ.get("BARCA_SINK_STAGING_BUDGET", "unset")
+"""
+
+
+def _budget(tmp_path, env=None, toml=None):
+    (tmp_path / "pipeline.py").write_text(BUDGET_PIPELINE)
+    if toml is not None:
+        (tmp_path / "barca.toml").write_text(toml)
+    full = {k: v for k, v in os.environ.items() if not k.startswith("BARCA_SINK_STAGING")}
+    full.update(env or {})
+    return barca(
+        tmp_path,
+        "get",
+        "budget",
+        "pipeline.py",
+        "--refresh-all",
+        "-o",
+        "value",
+        env=full,
+        timeout=SERVE,
+    )
+
+
+def test_staging_limit_defaults_to_8_gib(tmp_path):
+    out = _budget(tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == str(8 << 30)
+
+
+def test_staging_limit_from_toml_and_environment(tmp_path):
+    toml = '[execution]\nsink_staging_max_size = "500MB"\n'
+    out = _budget(tmp_path, toml=toml)
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == "500000000"
+    # The environment variable wins over barca.toml.
+    out = _budget(tmp_path, env={"BARCA_SINK_STAGING_MAX_SIZE": "2GiB"}, toml=toml)
+    assert json.loads(out.stdout) == str(2 << 30)
+    out = _budget(tmp_path, env={"BARCA_SINK_STAGING_MAX_SIZE": "off"}, toml=toml)
+    assert json.loads(out.stdout) == "unset"
+
+
+def test_invalid_staging_limit_is_a_usage_error(tmp_path):
+    out = _budget(tmp_path, env={"BARCA_SINK_STAGING_MAX_SIZE": "lots"})
+    assert out.returncode == 2, out.stderr
+    assert "BARCA_SINK_STAGING_MAX_SIZE" in out.stderr
+    out = _budget(tmp_path, toml="[execution]\nsink_staging_max_size = true\n")
+    assert out.returncode == 2, out.stderr
+    assert "[execution] sink_staging_max_size" in out.stderr
+
+
+def test_a_step_publishes_its_own_sinks_past_the_limit(tmp_path, monkeypatch):
+    from barca import _sinks
+
+    staging = tmp_path / "123" / "sinks-run"
+    staging.mkdir(parents=True)
+    (staging / "waiting.bin").write_bytes(b"x" * 100)
+    monkeypatch.setattr(_sinks, "_waiting", (0.0, 0))
+    monkeypatch.delenv("BARCA_SINK_STAGING_BUDGET", raising=False)
+    assert not _sinks.over_budget(staging)  # no limit
+    monkeypatch.setenv("BARCA_SINK_STAGING_BUDGET", "100")
+    assert not _sinks.over_budget(staging)  # at the limit, not past it
+    monkeypatch.setattr(_sinks, "_waiting", (0.0, 0))
+    monkeypatch.setenv("BARCA_SINK_STAGING_BUDGET", "99")
+    assert _sinks.over_budget(staging)

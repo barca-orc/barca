@@ -37,6 +37,10 @@ const INTERNAL_ENV_VARS: &[(&str, &str)] = &[
         "set by the coordinator for its workers: where a step prepares its sinks",
     ),
     (
+        "BARCA_SINK_STAGING_BUDGET",
+        "set by the coordinator for its workers: the resolved BARCA_SINK_STAGING_MAX_SIZE in bytes",
+    ),
+    (
         "BARCA_UPDATE_SNAPSHOTS",
         "regenerates barca's own test snapshots",
     ),

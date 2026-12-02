@@ -108,6 +108,10 @@ pub struct ExecutionToml {
     /// How many worker processes a run may start (`BARCA_POOL_SIZE` wins over it). When not
     /// set: the cores, or the capacity when that is smaller (#628).
     pub pool_size: Option<toml::Value>,
+    /// How many bytes of prepared sinks may wait on local disk to be published (#1006):
+    /// `"20GB"`, `"500MB"`, `"20GiB"`, a number of bytes, `"10%"` of the filesystem, or
+    /// `"off"`. 8 GiB when not set.
+    pub sink_staging_max_size: Option<toml::Value>,
 }
 
 /// A pool size that was set (`BARCA_POOL_SIZE` > `[execution] pool_size`), and where.
@@ -468,6 +472,9 @@ pub struct ResolvedConfig {
     pub cache_max_size: crate::cache_size::MaxSize,
     /// Where [`Self::cache_max_size`] came from, for messages.
     pub cache_max_size_source: &'static str,
+    /// How many bytes of prepared sinks may wait to be published before a step publishes its
+    /// own: `BARCA_SINK_STAGING_MAX_SIZE` > `[execution] sink_staging_max_size` > 8 GiB.
+    pub sink_staging_max_size: crate::cache_size::MaxSize,
     /// `[server] drain_timeout`: seconds `barca serve` waits for in-flight runs once told to
     /// stop, before it cancels them. Only `serve` reads it.
     pub drain_timeout_secs: u64,
@@ -932,6 +939,7 @@ pub fn resolve_with(
     }
 
     let (cache_max_size, cache_max_size_source) = cache_max_size(vars, file.cache.as_ref())?;
+    let sink_staging_max_size = sink_staging_max_size(vars, file.execution.as_ref())?;
     let capacity = capacity_setting_with(vars, file.execution.as_ref())?;
     let pool_size = pool_setting_with(vars, file.execution.as_ref())?;
     removed_settings(vars, &remote)?;
@@ -966,6 +974,7 @@ pub fn resolve_with(
                 storage_options_json: None,
                 cache_max_size,
                 cache_max_size_source,
+                sink_staging_max_size,
                 drain_timeout_secs,
                 server_max_runs,
                 server_auth,
@@ -1080,6 +1089,7 @@ pub fn resolve_with(
         storage_options_json,
         cache_max_size,
         cache_max_size_source,
+        sink_staging_max_size,
         drain_timeout_secs,
         server_max_runs,
         server_auth,
@@ -1116,6 +1126,34 @@ fn cache_max_size(
         Some(other) => Err(BarcaError::Usage(format!(
             "[cache] max_size: expected a string such as \"20GB\", \"10%\" or \"off\", or a \
              number of bytes, got {other}"
+        ))),
+    }
+}
+
+/// The default of `[execution] sink_staging_max_size`.
+pub const SINK_STAGING_DEFAULT: crate::cache_size::MaxSize =
+    crate::cache_size::MaxSize::Bytes(8 << 30);
+
+fn sink_staging_max_size(
+    vars: Vars<'_>,
+    file: Option<&ExecutionToml>,
+) -> Result<crate::cache_size::MaxSize, BarcaError> {
+    const KEY: &str = "[execution] sink_staging_max_size";
+    let parse = |raw: &str, source: &str| {
+        crate::cache_size::parse(raw).map_err(|e| {
+            BarcaError::Usage(format!("{source}: {}", e.replace("cache size", "size")))
+        })
+    };
+    if let Some(raw) = vars.get("BARCA_SINK_STAGING_MAX_SIZE") {
+        return parse(&raw, "BARCA_SINK_STAGING_MAX_SIZE");
+    }
+    match file.and_then(|e| e.sink_staging_max_size.as_ref()) {
+        None => Ok(SINK_STAGING_DEFAULT),
+        Some(toml::Value::String(raw)) => parse(raw, KEY),
+        Some(toml::Value::Integer(n)) => parse(&n.to_string(), KEY),
+        Some(other) => Err(BarcaError::Usage(format!(
+            "{KEY}: expected a string such as \"20GB\", \"10%\" or \"off\", or a number of \
+             bytes, got {other}"
         ))),
     }
 }
