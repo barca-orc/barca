@@ -1071,8 +1071,8 @@ fn discard(staged: &Path) {
     let _ = barca_db::db::remove_sidecars(&staged.to_string_lossy());
 }
 
-/// Under the database's lock: move the current database (log folded in when it can be) to
-/// `<db>.pre-restore`, then the staged copy into place. Returns the pre-restore path, when
+/// Under the database's lock: keep the current database (log folded in when it can be) as
+/// `<db>.pre-restore`, then move the staged copy into its place. Returns the pre-restore path, when
 /// there was a database to move.
 async fn swap(db_path: &str, staged: &Path) -> Result<Option<String>, BarcaError> {
     let io = |what: String, e: std::io::Error| BarcaError::Db(format!("failed to {what}: {e}"));
@@ -1090,7 +1090,14 @@ async fn swap(db_path: &str, staged: &Path) -> Result<Option<String>, BarcaError
                 Err(e) => return Err(io(format!("remove {old}"), e)),
             }
         }
-        std::fs::rename(db_path, &pre).map_err(|e| io(format!("move {db_path} to {pre}"), e))?;
+        // The database keeps its name until the restored copy takes it in one rename below: a
+        // command that reads without the lock never finds no database (it failed with
+        // "unable to open" in the moment between two renames). The old file gets its second
+        // name by a link; where the filesystem has none it is moved, as before.
+        if std::fs::hard_link(db_path, &pre).is_err() {
+            std::fs::rename(db_path, &pre)
+                .map_err(|e| io(format!("move {db_path} to {pre}"), e))?;
+        }
         if !barca_db::db::wal_is_clean(db_path) {
             std::fs::rename(format!("{db_path}-wal"), format!("{pre}-wal"))
                 .map_err(|e| io(format!("move {db_path}-wal aside"), e))?;
