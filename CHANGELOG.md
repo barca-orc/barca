@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.50.0 (2026-12-02)
+
 ### Features
 
 - **A long `barca gc` says how far it is, stops on Ctrl-C and checks for space (#750, #754).**
