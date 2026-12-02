@@ -28,13 +28,20 @@ impl ServeHost {
         steps: Arc<SharedSteps>,
         origin: Origin,
     ) -> Self {
-        let started = steps.now();
+        let started = steps.enter();
         Self {
             capacity,
             steps,
             started,
             origin,
         }
+    }
+}
+
+impl Drop for ServeHost {
+    /// The run is over: the steps finished since it started are no longer kept for it.
+    fn drop(&mut self) {
+        self.steps.exit(self.started);
     }
 }
 

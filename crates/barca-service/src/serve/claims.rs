@@ -12,7 +12,10 @@
 //! there was one, and would otherwise execute the step again. Two ticks that fire in the same
 //! second and have a target in common are such runs. A run that starts after the step finished
 //! is not given it from here: it finds it cached, or computes it again when it was asked to
-//! (`--refresh`). The last [`FINISHED_KEPT`] finished steps are kept for this.
+//! (`--refresh`). A finished step is kept for this for as long as a run that was going when it
+//! finished is still going, and the last [`FINISHED_KEPT`] are kept whatever is going; past
+//! [`FINISHED_MOST`] the oldest go first, so a run that outlasts that many finished steps can
+//! execute one of them again.
 //!
 //! A claim ends when the owner reports the step finished ([`SharedSteps::finish`]) or when the
 //! step stops being leased to one of the owner's workers for any other reason: it failed (a
@@ -33,8 +36,12 @@ use tokio::sync::watch;
 
 pub(crate) use crate::run_host::StepKey;
 
-/// How many finished steps are remembered for the runs that were going when they finished.
+/// How many finished steps are remembered whatever runs are going.
 pub(crate) const FINISHED_KEPT: usize = 4096;
+
+/// The most finished steps remembered for runs that are still going (a few hundred bytes
+/// each): what bounds the registry when a run overlaps one that executes a whole domain.
+pub(crate) const FINISHED_MOST: usize = 262_144;
 
 /// The asset steps the runs of one server are executing now, and the ones they finished last.
 #[derive(Debug, Default)]
@@ -53,6 +60,28 @@ struct Inner {
     order: VecDeque<(StepKey, u64)>,
     /// Counts finished steps.
     clock: u64,
+    /// When each run going now started ([`SharedSteps::enter`]), with how many started then.
+    going: std::collections::BTreeMap<u64, usize>,
+}
+
+impl Inner {
+    /// Forget the finished steps no run going now could still be given: those every such
+    /// run started after, past the [`FINISHED_KEPT`] newest, and anything past
+    /// [`FINISHED_MOST`].
+    fn forget(&mut self) {
+        // A run started at `since` is given what finished after it (`at > since`).
+        let oldest = self.going.keys().next().copied().unwrap_or(u64::MAX);
+        while let Some(&(_, at)) = self.order.front() {
+            let unwanted = self.order.len() > FINISHED_KEPT && at <= oldest;
+            if !(unwanted || self.order.len() > FINISHED_MOST) {
+                break;
+            }
+            let (old, at) = self.order.pop_front().expect("not empty");
+            if self.finished.get(&old).is_some_and(|done| done.at == at) {
+                self.finished.remove(&old);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -101,6 +130,27 @@ impl SharedSteps {
     /// A point in time for [`Self::claim`]: a run takes it when it starts.
     pub fn now(&self) -> u64 {
         self.inner.lock().unwrap().clock
+    }
+
+    /// [`Self::now`] for a run that starts: what finishes from here on is kept for it until
+    /// [`Self::exit`].
+    pub fn enter(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        let since = inner.clock;
+        *inner.going.entry(since).or_default() += 1;
+        since
+    }
+
+    /// The run that entered at `since` ended.
+    pub fn exit(&self, since: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(n) = inner.going.get_mut(&since) {
+            *n -= 1;
+            if *n == 0 {
+                inner.going.remove(&since);
+            }
+        }
+        inner.forget();
     }
 
     /// Claim `key` for `run_id`, a run that started at `since` ([`Self::now`]). A claim
@@ -156,12 +206,7 @@ impl SharedSteps {
             },
         );
         inner.order.push_back((key.clone(), at));
-        while inner.order.len() > FINISHED_KEPT {
-            let (old, at) = inner.order.pop_front().expect("not empty");
-            if inner.finished.get(&old).is_some_and(|done| done.at == at) {
-                inner.finished.remove(&old);
-            }
-        }
+        inner.forget();
         drop(inner);
         held.result.send_replace(Some(artifact));
     }
@@ -288,6 +333,34 @@ mod tests {
         assert!(inner.finished.len() <= FINISHED_KEPT);
         assert!(!inner.finished.contains_key(&key("p.py:x[k=0]")));
         assert!(inner.finished.contains_key(&last));
+    }
+
+    /// #654: a run that was going when a step finished is given it however many steps
+    /// finished since; once the run is over they are forgotten down to the last few.
+    #[test]
+    fn finished_steps_are_kept_while_a_run_that_overlapped_them_is_going() {
+        let steps = SharedSteps::new();
+        let since = steps.enter();
+        let first = key("p.py:x[k=0]");
+        for n in 0..FINISHED_KEPT + 100 {
+            let k = key(&format!("p.py:x[k={n}]"));
+            steps.claim("a", &k, 0);
+            steps.finish("a", &k, serde_json::Value::Null);
+        }
+        assert!(
+            matches!(steps.claim("b", &first, since), Claim::Theirs { .. }),
+            "the run that was going is given the oldest of them"
+        );
+        // A run that starts now starts after all of them: none is its to take.
+        let later = steps.enter();
+        assert!(matches!(steps.claim("c", &first, later), Claim::Mine));
+        steps.release("c", &first);
+        steps.exit(since);
+        steps.exit(later);
+        let inner = steps.inner.lock().unwrap();
+        assert!(inner.finished.len() <= FINISHED_KEPT);
+        assert!(!inner.finished.contains_key(&first));
+        assert!(inner.going.is_empty());
     }
 
     #[tokio::test]
