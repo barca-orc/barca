@@ -102,7 +102,7 @@ pub use pins::{
 pub use pins::{pins_on, success_at};
 pub use run_liveness::{AliveRun, alive_running_runs, alive_running_runs_in};
 use run_liveness::{interrupted_runs, mark_interrupted_runs};
-pub use run_liveness::{live_runs, runs_alive_here};
+pub use run_liveness::{live_runs, running_run_ids, runs_alive_here};
 #[doc(hidden)]
 pub use run_steps::worker_exit;
 pub use run_steps::{

@@ -382,8 +382,7 @@ fn trim_reason_words(reason: &str) -> &'static str {
         }
         "live_run" => {
             "live run: a run is running or queued, so old results, old runs and logs are not \
-             removed while it is; `barca gc` in a quiet window removes them (safe online \
-             removal is planned for 0.46.2)"
+             removed while it is; `barca gc` in a quiet window removes them"
         }
         "vacuum_deferred" => {
             "VACUUM deferred: the data fits its share but the file keeps its length until \
@@ -1490,6 +1489,39 @@ async fn live_elsewhere(envs: &[EnvDb], ours: &HashSet<String>) -> Vec<String> {
     out
 }
 
+/// Of the runs [`live_elsewhere`] found, those whose owner this machine can see is alive. The
+/// rest are recorded as running by an owner that cannot be checked from here (a replaced
+/// container, a moved volume): kept as in progress, and said to be so (#1082).
+async fn seen_alive(envs: &[EnvDb]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for env in envs {
+        let alive = with_db(&env.db_path, async |conn| {
+            Ok(barca_db::db::runs_alive_here(conn, &env.db_path).await)
+        })
+        .await
+        .unwrap_or_default();
+        out.extend(alive);
+    }
+    out
+}
+
+/// Why eviction is restricted by the runs in `elsewhere`, of which `alive` are seen alive.
+fn restricted_by_runs(elsewhere: &[String], alive: &HashSet<String>) -> Option<String> {
+    let first_alive = elsewhere.iter().find(|id| alive.contains(*id));
+    let unknown: Vec<&String> = elsewhere.iter().filter(|id| !alive.contains(*id)).collect();
+    match (first_alive, unknown.first()) {
+        (Some(first), _) => Some(format!("run {first} is in progress")),
+        (None, Some(first)) => Some(format!(
+            "{} run{} recorded as running by an owner this machine cannot check (the first is \
+             {first}); once they are known to have stopped, `barca history --reconcile all` \
+             records them as interrupted and eviction is no longer restricted",
+            unknown.len(),
+            if unknown.len() == 1 { " is" } else { "s are" },
+        )),
+        (None, None) => None,
+    }
+}
+
 /// The recorded locations of this host's results whose upload is still pending (#390), in every
 /// environment: the local copy is the only one, so it is never evicted until the upload succeeds.
 /// The second value is set when a database could not be read; eviction then keeps to leftovers.
@@ -1515,8 +1547,13 @@ async fn protections(
     let elsewhere = live_elsewhere(envs, &pinned.run_ids).await;
     let (pending, pending_unread) = pending_uploads(envs).await;
     let pending_failed = pending_unread.is_some();
-    let restricted = if let Some(first) = elsewhere.first() {
-        Some(format!("run {first} is in progress"))
+    let by_runs = if elsewhere.is_empty() {
+        None
+    } else {
+        restricted_by_runs(&elsewhere, &seen_alive(envs).await)
+    };
+    let restricted = if by_runs.is_some() {
+        by_runs
     } else if let Some(error) = pending_unread {
         Some(format!("the pending uploads could not be read ({error})"))
     } else if pinned.unresolved {
@@ -1872,6 +1909,7 @@ async fn trim_metadata(
     limit: Option<u64>,
     time: Option<Duration>,
     serving: bool,
+    watch: &barca_db::metadata_size::Watch,
 ) -> bool {
     let mut under_way = false;
     let allowance = barca_db::metadata_size::allowance(limit);
@@ -1895,10 +1933,15 @@ async fn trim_metadata(
             continue;
         }
         let online = time.is_some() && serving;
-        match barca_db::metadata_size::trim_as(&env.db_path, allowance, time, online).await {
+        match barca_db::metadata_size::trim_as(&env.db_path, allowance, time, online, watch).await {
             Ok(Some(done)) => {
                 under_way |= done.out_of_time && done.removed();
-                let reason = trim_reason(&done, allowance);
+                // A pass that was stopped says nothing about what is left to clear.
+                let reason = if done.stopped {
+                    None
+                } else {
+                    trim_reason(&done, allowance)
+                };
                 let before = memory.as_ref().map_or(0, |m| m.streak);
                 let streak = if done.busy {
                     // A lock that was not free says nothing about the store: try again in a
@@ -1916,7 +1959,11 @@ async fn trim_metadata(
                 } else {
                     Duration::ZERO
                 };
-                if done.removed() || done.after_bytes < done.before_bytes || reason.is_some() {
+                if done.removed()
+                    || done.after_bytes < done.before_bytes
+                    || reason.is_some()
+                    || done.stopped
+                {
                     barca_model::errln!(
                         "[barca] metadata {} over its {} share of the limit: now {}; cleared \
                          {} component records and {} run reports, removed {} old results and \
@@ -1928,7 +1975,18 @@ async fn trim_metadata(
                         done.outcomes,
                         done.rows,
                         done.runs,
-                        reason
+                        match (done.stopped, done.vacuum_no_space) {
+                            (true, _) => "; stopped on request, the next `barca gc` goes on \
+                                          from here"
+                                .to_string(),
+                            (false, Some((needed, available))) => format!(
+                                "; the file was not rewritten: that needs about {} of free \
+                                 space and the filesystem has {}",
+                                size::human(needed),
+                                size::human(available)
+                            ),
+                            (false, None) => String::new(),
+                        } + &reason
                             .map(|r| format!(
                                 "; still over: {}{}",
                                 trim_reason_words(r),
@@ -2072,6 +2130,7 @@ async fn check_in(
         Some(limit),
         Some(AFTER_COMMAND_BUDGET),
         SERVING.load(Ordering::Relaxed),
+        &Default::default(),
     )
     .await
     {
@@ -2300,6 +2359,11 @@ pub struct GcOptions {
     pub dry_run: bool,
     /// `--env`: evict only this environment's results (leftovers are shared).
     pub env: Option<String>,
+    /// Say on stderr how far the metadata pass is (#750, #754).
+    pub progress: bool,
+    /// Set (by Ctrl-C) to stop the metadata pass between two batches: what it cleared is
+    /// kept, nothing is evicted, and the command ends as cancelled.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// One entry of `barca gc`'s list.
@@ -2424,7 +2488,20 @@ async fn gc_in(
         envs.retain(|e| &e.env == only);
     }
     if !opts.dry_run {
-        trim_metadata(project, &envs, limit, None, false).await;
+        let watch = barca_db::metadata_size::Watch {
+            progress: opts.progress,
+            stop: opts.stop.clone(),
+        };
+        trim_metadata(project, &envs, limit, None, false, &watch).await;
+        // Ctrl-C during the metadata pass: what it cleared is kept, nothing is evicted, and
+        // the next `barca gc` goes on from there.
+        if opts
+            .stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(BarcaError::Cancelled);
+        }
     }
     let survey = if project.barca.is_dir() {
         survey(project, &envs).await?

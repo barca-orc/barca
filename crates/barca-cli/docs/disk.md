@@ -157,8 +157,46 @@ lock, and compacts with a `VACUUM` when no run is alive, which lets it delete le
 results, old runs and their logs). Those tiers run only when no run is `running` or queued, of any
 owner (a `running` row left by another process or host counts), because a pass with a budget cannot
 tell which rows such a run, a pin or a store-backed consumer still reads. Orders 1 and 2 (component
-records, run reports) run as before. Run `barca gc` in a quiet window. Safe online history removal
-is planned for 0.46.2.
+records, run reports) run as before. Run `barca gc` in a quiet window. Removing history while
+runs are active is not implemented.
+
+### A long `barca gc`: what it says, stopping it, and the space it needs
+
+On a large metadata database `barca gc` can take minutes. From 0.50.0 (#750, #754):
+
+- **It says how far it is**, on stderr (in the server's log when the command went to a running
+  `barca serve`): what the database holds against its share, each of the four steps as it
+  starts and every five seconds within one, with the records cleared so far, and the rewrite
+  of the file before and after:
+  `[barca] gc: metadata: step 1 of 4, clearing component records of superseded results: so far
+  193810 component records and 0 run reports cleared, 0 old results and 0 old runs removed`.
+- **Ctrl-C stops it between two batches** (each batch is a few thousand rows). What it cleared
+  is kept, nothing is evicted, the command exits 130, and the next `barca gc` goes on from
+  where it stopped. The rewrite of the file (`VACUUM`) cannot be interrupted once it has
+  started; it is not started after a Ctrl-C. A `barca gc` that went to a server is not
+  stopped by Ctrl-C at the client: the server finishes the pass.
+- **The rewrite needs free space**: the data's size again, plus a tenth and 64 MiB, on the
+  filesystem `.barca/` is on (SQLite writes the data to a temporary copy first). When the
+  filesystem has less, the rewrite is not started: the progress line and the summary say what
+  it needs and what is free, the records are still cleared (their pages are reused, so the
+  file stops growing), and the file keeps its length until a `barca gc` with enough space.
+- The lines give no time estimate. On a laptop, a 498 MB database took a few seconds per step
+  and 4.5 s for the rewrite; a rewrite's time grows with the data that is kept.
+- **When the database dominates the disk and a rewrite cannot run** (no space, or no quiet
+  window), the supported way out is `barca state reset`, which starts an empty history and
+  keeps the artifacts as leftovers for `barca gc`; the next runs recompute what they need.
+
+### Runs recorded as running that nothing is running
+
+`barca gc` evicts only tiers 1 and 2 while another process has a run in progress, and the
+online trim removes no history then. A row left `running` by a container that was replaced, or
+by a machine whose volume moved here, counts as in progress, because from this machine its
+owner cannot be checked. `barca gc` says which case it is: `restricted` reads `run <id> is in
+progress` when the owner is seen alive, and `<n> runs are recorded as running by an owner this
+machine cannot check (the first is <id>); ...` when none is. Once you know those runs have
+stopped, `barca history --reconcile all` records every such row as `interrupted` in one
+command (a run whose owner is seen alive is left alone and named on stderr); results, artifacts
+and history are kept. `barca history --status running` lists them first.
 
 A pass inside the server also does not wait for locks: it takes the process's metadata lock and the
 cross-process lock for at most 250 ms each, and when it cannot it stops (`busy`). The deadline

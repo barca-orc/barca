@@ -235,6 +235,30 @@ pub async fn reconcile_run(
     db::reconcile_run(&cfg.db_path, run_id).await
 }
 
+/// `barca history --reconcile all` (#1082): record as interrupted every run still recorded as
+/// `running` whose owner is not seen alive from this machine (rows a replaced container or a
+/// moved volume left behind, which hold back `barca gc` and the metadata trim). A run with a
+/// live owner is left alone and named in the second value.
+pub async fn reconcile_all(
+    cfg: &crate::config::ResolvedConfig,
+) -> Result<(Vec<db::RunRecord>, Vec<String>), BarcaError> {
+    open_metadata(cfg).await?;
+    let (mut reconciled, mut alive) = (Vec::new(), Vec::new());
+    for run_id in db::running_run_ids(&cfg.db_path).await {
+        match db::reconcile_run(&cfg.db_path, &run_id).await {
+            Ok(record) => reconciled.push(record),
+            // A live owner, or a run that ended meanwhile: not this command's to change.
+            Err(BarcaError::Usage(why)) => {
+                if why.contains("has a live owner") {
+                    alive.push(run_id);
+                }
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Ok((reconciled, alive))
+}
+
 /// The most recent run (the newest row of `barca history`), for `barca logs` without a run id.
 /// A usage error when no run is recorded in this environment.
 pub(crate) async fn latest_run(

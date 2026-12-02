@@ -8,6 +8,18 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **A long `barca gc` says how far it is, stops on Ctrl-C and checks for space (#750, #754).**
+  The metadata pass prints its step and the records cleared so far every five seconds, Ctrl-C
+  stops it between two batches (exit 130, what it cleared is kept, the next `gc` goes on), and
+  the rewrite of the file is not started when the filesystem lacks the space it needs, which
+  the summary states (`barca docs disk`).
+- **`barca history --reconcile all` (#1082).** Records every run still `running` whose owner is
+  not seen alive as `interrupted`, in one command. `barca gc` now says when it is restricted by
+  such rows (`<n> runs are recorded as running by an owner this machine cannot check`) instead
+  of `run <id> is in progress`.
+
 ### Performance
 
 - **Partition inspection reuses validated evidence (#656).** For local aligned partition
