@@ -122,8 +122,9 @@ pub(crate) fn check_order(sub: &str, args: &[String]) -> Result<(), CliError> {
     }
 }
 
-/// Reject file arguments that are not `.py` files, with a hint for the most common mistake:
-/// passing several assets to `--refresh` separated by spaces instead of commas.
+/// Reject file arguments that are not `.py` files, with a hint for the two most common
+/// mistakes: several assets passed to `--refresh`, or several targets, separated by spaces
+/// instead of commas.
 pub(crate) fn check_py_files(
     sub: &str,
     files: &[PathBuf],
@@ -140,6 +141,16 @@ pub(crate) fn check_py_files(
         msg.push_str(&format!(
             "\n\nIf you meant to refresh several assets, join them with commas: --refresh {}",
             all.join(",")
+        ));
+    } else if matches!(sub, "get" | "run")
+        && !bad.contains(['.', '/', '\\'])
+        && files.iter().any(|f| f.to_string_lossy().ends_with(".py"))
+    {
+        // A bare name among the files is most often a second target (#1160): one command
+        // plans, polls the sensors and backs the metadata up once for all of them.
+        msg.push_str(&format!(
+            "\n\nIf '{bad}' is another target, join the targets with commas: \
+             barca {sub} <target>,{bad} <files>"
         ));
     } else {
         msg.push_str(&format!("\n\nSee `barca {sub} --help`."));
