@@ -437,7 +437,16 @@ pub async fn status_from_dag_with_membership(
     };
 
     // Sinks that were not published (#1006): their steps are computed, the sinks are owed.
-    let owed_sinks = barca_db::sink_publications::owed(&cfg.db_path).await?;
+    // Read only when a node declares a sink: a project without one pays nothing for this.
+    let declares_sinks = dag
+        .topo_order()
+        .into_iter()
+        .any(|id| dag.get_node(id).is_some_and(|n| !n.decl.sinks.is_empty()));
+    let owed_sinks = if declares_sinks {
+        barca_db::sink_publications::owed(&cfg.db_path).await?
+    } else {
+        Vec::new()
+    };
 
     let failed_keys = if Path::new(&cfg.db_path).exists() {
         db::failed_partition_keys(&cfg.db_path).await?
