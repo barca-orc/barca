@@ -221,6 +221,11 @@ machine's code. In order:
 `--dry-run` is decided against the ledger and posts nothing. Only assets are posted: tasks and
 sensors run here and stay in this machine's history.
 
+The ledger answers with a result only once its object is in the store. A result the server
+itself computed whose upload is still pending, in flight or failed, is a miss for another
+machine until the upload is confirmed (0.49.0, #1006); the server's own runs read it from the
+server's disk meanwhile.
+
 The lookup is by run hash only. Two people with the same code share results; a person who edited
 `report.py` gets misses for the nodes the edit changed and hits for the rest, and the rows they
 post are keyed by their own hashes.

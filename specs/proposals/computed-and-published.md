@@ -1,13 +1,14 @@
 # Computed and published
 
-Status: unapproved for what is not implemented. The sink half (sinks prepared in the step,
-published by the run outside step capacity, a sink that is not published owed instead of failing
-its step, owed sinks in the run JSON and `barca status`) shipped in 0.48.0, and the configurable
-staging budget after it; both are owned by
-[artifact formats](../interfaces/artifact-formats.md#computed-and-published), with the decisions
-recorded in #1006 on 2026-11-17 and 2026-11-22. Still proposed, and not a contract: the store
-upload's materialization row written at computed and what a
-server's ledger reports before an upload is confirmed. The text below is the original draft.
+Status: unapproved for what is not implemented. What shipped is owned elsewhere and is not
+restated here as a contract: the sink half and the staging budget (0.48.0, 0.49.0) by
+[artifact formats](../interfaces/artifact-formats.md#computed-and-published); the store
+upload's row written at computed, and a server's ledger reporting a result to other machines
+only once its upload is confirmed (0.49.0), by
+[upload receipts](../interfaces/artifact-upload-receipts.md). The decisions are recorded in
+#1006 on 2026-11-17 and 2026-11-22. Still proposed: a dependent that tells an external system
+about a sink, preparing dataset sinks outside the slot, and how a step that is computed but
+not yet published appears in the UI. The text below is the original draft.
 Two principles were decided in the discussion of
 [#951](https://github.com/barca-orc/barca/issues/951) on 2026-11-17 and are the premise of
 this document: a step being *computed* and its output being *published* are separate facts,

@@ -32,7 +32,11 @@ pub(super) async fn start_workers(
     // A store checked in the last five minutes is not checked again (#593): the client starts
     // its helper at the first transfer, and a run that transfers nothing starts none. Results
     // an earlier command could not upload end that: they are retried first, as below.
-    if started.store_checked && !barca_db::pending_uploads::list(db_path).await?.is_empty() {
+    if started.store_checked
+        && !barca_db::pending_uploads::retryable(db_path, Some(run_id))
+            .await?
+            .is_empty()
+    {
         started.store_checked = false;
         started.transfer_start = Some(TransferClient::launch(python, cfg, run_id)?);
     }
@@ -82,7 +86,9 @@ pub(super) async fn start_workers(
         barca_store::gc::remember_store_check(cfg);
         // Results an earlier command computed here and could not upload go first (#390), and
         // with a server, the runs they held back are posted to its ledger (#507).
-        match retry_pending_uploads(&mut client, db_path, cancel, &location, None).await {
+        match retry_pending_uploads(&mut client, db_path, cancel, &location, None, Some(run_id))
+            .await
+        {
             Ok(settled) => {
                 if let Some(ledger) = barca_store::ledger::attached(cfg) {
                     ledger.post_uploaded(cfg, &settled).await;
@@ -188,9 +194,11 @@ pub(super) async fn retry_pending_uploads(
     cancel: &CancellationToken,
     location: &str,
     only: Option<&std::collections::HashSet<&str>>,
+    this_run: Option<&str>,
 ) -> Result<std::collections::HashSet<String>, BarcaError> {
     use barca_db::pending_uploads::Settled;
-    let mut pending = barca_db::pending_uploads::list(db_path).await?;
+    // Not what a run alive on this machine is still uploading itself (#1006).
+    let mut pending = barca_db::pending_uploads::retryable(db_path, this_run).await?;
     if let Some(only) = only {
         pending.retain(|p| only.contains(p.store_path.as_str()));
     }
@@ -308,8 +316,15 @@ pub(crate) async fn upload_pending(
         .connect()
         .await?;
     let location = barca_store::transfer::diagnostic_uri(&cfg.artifact_root);
-    let retried =
-        retry_pending_uploads(&mut client, &cfg.db_path, cancel, &location, Some(&wanted)).await;
+    let retried = retry_pending_uploads(
+        &mut client,
+        &cfg.db_path,
+        cancel,
+        &location,
+        Some(&wanted),
+        None,
+    )
+    .await;
     match retried {
         Ok(settled) => {
             client.shutdown().await;
