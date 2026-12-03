@@ -1473,6 +1473,7 @@ sys.exit(_state.main())
             cpu_seconds: 0.1,
             max_rss_bytes: 1,
             samples: 1,
+            ..Default::default()
         };
         let snapshot: Vec<_> = (0..keys)
             .map(|k| (format!("f.py:q[k={k}]"), estimate))

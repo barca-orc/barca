@@ -24,7 +24,8 @@ impl WorkerPool {
             total: config.host.shared_capacity().map_or(1, |b| b.total),
             changed,
             run_id: config.run_id.clone(),
-            held: 0,
+            memory: config.host.shared_capacity().and_then(|b| b.memory),
+            held: crate::run_host::Load::default(),
             grant: None,
             waiting: false,
             ask_again: None,
@@ -66,6 +67,8 @@ impl WorkerPool {
             steps_dispatched: 0,
             share,
             steps,
+            reserved: HashMap::new(),
+            memory_waits: Default::default(),
         })
     }
 
@@ -181,8 +184,13 @@ impl WorkerPool {
         // the head's admitted weight and what is free (#628).
         let mut shared_room = self.share.as_ref().map(|s| {
             let free = s.total.saturating_sub(s.host.capacity_in_use());
-            s.grant.unwrap_or(0) + free
+            s.grant.map_or(0, |g| g.weight) + free
         });
+        // And no more than the run's memory budget leaves room for (#1152).
+        let mut memory = self
+            .config
+            .memory_budget
+            .map(|budget| (budget, self.memory_against(budget)));
         let mut ready = coord.ready_items().peekable();
         let mut taken = 0;
         let mut batches = 0;
@@ -201,6 +209,15 @@ impl WorkerPool {
                     break;
                 }
                 *left = left.saturating_sub(w);
+            }
+            if let Some((budget, (active, parked))) = memory.as_mut() {
+                let need = super::leases::item_memory(coord, cost, head);
+                // The head was admitted, so its worker always starts.
+                if batches > 0 && !crate::coordinator::memory_fits(*active, *parked, need, *budget)
+                {
+                    break;
+                }
+                *active += need.min(*budget);
             }
             running += crate::coordinator::effective_weight(weight, capacity);
             taken += self.batch_len(coord, cost, &mut ready, coord.ready_count() - taken);

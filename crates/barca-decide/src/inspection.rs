@@ -275,6 +275,7 @@ pub async fn explain(
         warnings: Vec::new(),
         uploads: None,
         capacity: crate::sizing::sizing_for(cfg, None).capacity,
+        memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
         partition_selection: None,
     }))
 }

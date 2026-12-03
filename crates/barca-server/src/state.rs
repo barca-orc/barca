@@ -183,12 +183,14 @@ impl AppState {
         let admission =
             barca_service::serve::capacity::Admission::from(config.resolved.server_admission);
         let capacity = config.resolved.server_capacity.map(|(total, source)| {
-            Arc::new(
-                barca_service::serve::capacity::SharedCapacity::with_admission(
-                    total, source, admission,
-                )
-                .with_scheduled_share(config.resolved.server_scheduled_share_permille),
+            let shared = barca_service::serve::capacity::SharedCapacity::with_admission(
+                total, source, admission,
             )
+            .with_scheduled_share(config.resolved.server_scheduled_share_permille);
+            Arc::new(match config.resolved.server_memory_budget {
+                Some((bytes, source)) => shared.with_memory_budget(bytes, source),
+                None => shared,
+            })
         });
         let auth = Arc::new(crate::auth_http::Access::new(&config.resolved));
         let config = Arc::new(config);

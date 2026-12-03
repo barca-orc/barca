@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// The memory estimate `id` is admitted and held at, in bytes (#1152): its node's estimate, 0
+/// when it has none, and 0 for a sensor that is not counted against the capacity (#1160), a
+/// poll and not a load.
+pub(super) fn item_memory(coord: &Coordinator, cost: &CostModel, id: ItemId) -> u64 {
+    let item = coord.item(id);
+    if item.spec.weight == 0 {
+        return 0;
+    }
+    cost.memory_bytes(&item.step_id.display())
+}
+
 impl WorkerPool {
     /// Close a worker's lease for `node_id`. Workers execute their batch in
     /// order, so this is normally the front of the deque; matching by node id
@@ -20,6 +31,9 @@ impl WorkerPool {
             .position(|&iid| coord.item(iid).step_id.display() == node_id)?;
         let taken = handle.leases.remove(pos);
         handle.front_since = std::time::Instant::now();
+        if let Some(id) = taken {
+            self.reserved.remove(&id);
+        }
         taken
     }
 
@@ -63,9 +77,15 @@ impl WorkerPool {
                 self.leave_line(coord);
                 return;
             }
+            // The same for the run's memory budget, when it has one (#1152): the step next in
+            // line waits until its estimate fits what the running steps leave of it.
+            if !self.head_fits_memory(coord, cost) {
+                self.leave_line(coord);
+                return;
+            }
             // And the capacity the server's runs share, when there is one (#628): the step
             // waits in its line until it is admitted.
-            if !self.admit_head(coord) {
+            if !self.admit_head(coord, cost) {
                 return;
             }
 
@@ -157,6 +177,22 @@ impl WorkerPool {
             }
             handle.batch_open = batch.len() > 1 || call.is_some();
             handle.call = call.is_some();
+            // Each leased step holds the memory it was estimated at as it was admitted, until
+            // it ends (`memory_against`).
+            if self.config.memory_budget.is_some()
+                || self.share.as_ref().is_some_and(|s| s.memory.is_some())
+            {
+                for &id in &batch {
+                    let bytes = item_memory(coord, cost, id);
+                    if bytes > 0 {
+                        self.reserved.insert(id, bytes);
+                    }
+                }
+            }
+            let handle = self
+                .workers
+                .get_mut(&wid)
+                .expect("worker inserted or found above");
             handle.leases = batch.into_iter().collect();
             handle.front_since = std::time::Instant::now();
             // The admitted weight is the leased step's now (`running_weight` counts it).
@@ -216,6 +252,78 @@ impl WorkerPool {
             .sum()
     }
 
+    /// Whether the run or its server has a memory budget (#1152).
+    pub(super) fn memory_counted(&self) -> bool {
+        self.config.memory_budget.is_some()
+            || self.share.as_ref().is_some_and(|s| s.memory.is_some())
+    }
+
+    /// The memory estimate of the head of the ready queue, in bytes: for the head of a batched
+    /// call, the largest of the call's keys' (one call, one peak: its keys share it). 0 when it
+    /// has none.
+    pub(super) fn head_memory(&self, coord: &Coordinator, cost: &CostModel) -> u64 {
+        coord
+            .head_call()
+            .into_iter()
+            .map(|id| item_memory(coord, cost, id))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The memory the run's leased steps hold under a budget of `budget`, as (held by steps
+    /// running, held by steps stopped in `parallel()`): for each worker, the largest estimate
+    /// of what it has leased (its steps run one after another, or as one call), at most the
+    /// budget.
+    pub(super) fn memory_against(&self, budget: u64) -> (u64, u64) {
+        let held = |leases: &mut dyn Iterator<Item = &ItemId>| {
+            leases
+                .filter_map(|id| self.reserved.get(id).copied())
+                .max()
+                .unwrap_or(0)
+                .min(budget)
+        };
+        let active = self
+            .workers
+            .values()
+            .map(|w| held(&mut w.leases.iter()))
+            .sum();
+        let parked = self
+            .frozen
+            .iter()
+            .map(|f| held(&mut std::iter::once(&f.parent_item).chain(f.rest.iter())))
+            .sum();
+        (active, parked)
+    }
+
+    /// Whether the head of the ready queue fits the run's memory budget (always, without one):
+    /// [`crate::coordinator::memory_fits`]. Not fitting, the run says so on stderr, once per
+    /// node.
+    pub(super) fn head_fits_memory(&mut self, coord: &Coordinator, cost: &CostModel) -> bool {
+        let Some(budget) = self.config.memory_budget else {
+            return true;
+        };
+        let need = self.head_memory(coord, cost);
+        let (active, parked) = self.memory_against(budget);
+        if crate::coordinator::memory_fits(active, parked, need, budget) {
+            return true;
+        }
+        let Some(head) = coord.ready_items().next() else {
+            return true;
+        };
+        let node = coord.item(head).step_id.base_id().to_string();
+        if self.trace_on || self.memory_waits.insert(node.clone()) {
+            barca_model::run_line!(
+                Always,
+                "[barca] {} waits for memory: estimated {}, {} of the {} memory budget in use",
+                barca_model::names::short_name(&node),
+                barca_model::cache_size::human(need),
+                barca_model::cache_size::human(active + parked),
+                barca_model::cache_size::human(budget),
+            );
+        }
+        false
+    }
+
     /// How many of the ready items `ready` yields (in queue order, `remaining` of them)
     /// make the next batch. Consumes those items from the iterator.
     ///
@@ -262,6 +370,7 @@ impl WorkerPool {
             .batch_size_with_backlog(&head_node, remaining, backlog, self.config.pool_size.max(1))
             .max(1);
         let head_est = cost.estimate(&head_node);
+        let head_memory = item_memory(coord, cost, first);
         let budget = head_est * k as f64 * 1.5;
         let mut acc = head_est;
         let mut len = 1;
@@ -278,6 +387,12 @@ impl WorkerPool {
             // A sensor that is not counted is never leased with a step that is: the lease
             // would run a counted step the capacity did not admit.
             if coord.item(id).spec.weight != coord.item(first).spec.weight {
+                break;
+            }
+            // Under a memory budget, nothing estimated above the head is leased behind it:
+            // the worker holds the largest estimate of its lease, and only the head's was
+            // admitted (#1152).
+            if self.memory_counted() && item_memory(coord, cost, id) > head_memory {
                 break;
             }
             let est = cost.estimate(&coord.item(id).step_id.display());

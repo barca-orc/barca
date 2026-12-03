@@ -141,6 +141,7 @@ pub(super) async fn start_workers(
         pool_size,
         sensor_pool: prepared.sensor_pool,
         capacity: prepared.capacity,
+        memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
         host: request.options.host.clone(),
         run_id: run_id.clone(),
         datadog: datadog.as_ref().map(|d| d.trace()),

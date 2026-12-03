@@ -131,6 +131,21 @@ pub fn fits(running: u32, weight: u32, capacity: u32) -> bool {
     running + effective_weight(weight, capacity) <= capacity.max(1)
 }
 
+/// Whether a step whose memory estimate is `need` bytes may start under a memory budget of
+/// `budget` while running steps hold estimates of `active` and steps stopped in `parallel()`
+/// hold `parked` (#1152).
+///
+/// A step counts for at most the whole budget, so one larger than the budget starts when no
+/// running step holds memory and then runs alone among the steps that have an estimate,
+/// rather than never. A step with no estimate (`need == 0`) always fits. And a step is never
+/// held back while no running step holds memory: memory held only by steps waiting for their
+/// `parallel()` branches comes back only when those branches run, so waiting for it would
+/// wait for ever.
+pub fn memory_fits(active: u64, parked: u64, need: u64, budget: u64) -> bool {
+    let need = need.min(budget);
+    need == 0 || active == 0 || active.saturating_add(parked).saturating_add(need) <= budget
+}
+
 // ─── Failure handling ─────────────────────────────────────────────────────────
 
 /// What `on_item_failed` decided. `RetryAfter` items are parked in
@@ -540,6 +555,22 @@ impl Coordinator {
             .iter()
             .next()
             .is_some_and(|id| fits(running, self.items[&id].spec.weight, capacity))
+    }
+
+    /// The items a lease starting at the head of the ready queue may take together when it is
+    /// the head of a batched call: the call's ready keys, in queue order. Just the head
+    /// otherwise. Empty when nothing is ready.
+    pub(crate) fn head_call(&self) -> Vec<ItemId> {
+        let mut ready = self.ready.iter();
+        let Some(head) = ready.next() else {
+            return Vec::new();
+        };
+        if self.call_id(head).is_none() {
+            return vec![head];
+        }
+        std::iter::once(head)
+            .chain(ready.take_while(|&id| self.same_call(head, id)))
+            .collect()
     }
 
     /// The batched nodes of this phase that leave out what a call returns for keys outside it

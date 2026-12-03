@@ -291,6 +291,12 @@ async fn migrate_legacy_schema(conn: &libsql::Connection) -> Result<(), BarcaErr
     )
     .await
     .map_err(|e| BarcaError::Db(format!("failed to create cost_estimates table: {e}")))?;
+    crate::db::schema::ddl::add_columns(
+        conn,
+        "cost_estimates",
+        crate::db::schema::ddl::COST_ESTIMATE_COLUMNS,
+    )
+    .await?;
 
     // Run history table.
     conn.execute(

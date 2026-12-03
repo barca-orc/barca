@@ -309,6 +309,27 @@ pub async fn explain_dag_with_hashes(
         &state.pinned,
     )
     .await?;
+    // The memory estimates a run would admit its steps by (#1152), per node: the persisted
+    // prior of each planned node, over its partition keys for a partitioned one.
+    let memory: HashMap<String, barca_model::node_estimate::MemoryEstimate> = match &cache {
+        Some(cache) => {
+            let bases: Vec<String> = exec_plan
+                .step_ids()
+                .map(|id| recover::base_of(id).to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            db::cost_estimates_for(cache.conn(), &bases)
+                .await?
+                .into_iter()
+                .filter_map(|(id, e)| {
+                    e.memory(barca_model::node_estimate::MemorySource::Node)
+                        .map(|m| (id, m))
+                })
+                .collect()
+        }
+        None => HashMap::new(),
+    };
     drop(cache);
 
     let mut steps = merge_partition_reports(steps);
@@ -319,6 +340,7 @@ pub async fn explain_dag_with_hashes(
     let weights = planned_weights(&exec_plan);
     for r in &mut steps {
         r.weight = weights.get(recover::base_of(&r.id)).copied();
+        r.memory = memory.get(recover::base_of(&r.id)).copied();
     }
     let capacity = sizing_for(cfg, None).capacity;
     warn_over_capacity(&weights, capacity, sizing_for(cfg, None).capacity_source);
@@ -365,6 +387,7 @@ pub async fn explain_dag_with_hashes(
             warnings,
             uploads,
             capacity,
+            memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
             partition_selection: narrowing.as_ref().map(|n| n.report()),
         },
         members,

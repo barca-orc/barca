@@ -428,6 +428,12 @@ def command_schema(doc, *, slow_import=False):
     if not slow_import and isinstance(doc, dict):
         for step in doc.get("steps", []):
             step.pop("import_seconds", None)
+    # A dry run's memory estimate (#1152) is there when the step's earlier runs measured a
+    # peak: every step on Linux, only some elsewhere. Its shape is held by contract.md's
+    # experimental table and test_memory_budget.py, not by the snapshots.
+    if isinstance(doc, dict) and doc.get("dry_run"):
+        for step in doc.get("steps", []):
+            step.pop("memory", None)
     return schema(doc)
 
 

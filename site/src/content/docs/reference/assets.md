@@ -428,6 +428,62 @@ barca get pipeline.py --dry-run --json
 barca doctor pipeline.py
 ```
 
+## Memory: estimates and a budget
+
+Experimental (#1152). Every step a worker runs reports its peak resident memory, the worker's
+own baseline (Python, imports, a DuckDB connection) included. From those peaks barca keeps a
+**memory estimate** per node, and per partition key: the first peak, then a higher peak at
+once, while a lower peak lowers it by at most a tenth. One small run does not erase a known
+peak, and a peak that is not seen again halves in about seven runs of the step (the recorded
+`max_rss_bytes` of `barca stats` is the highest peak ever and never falls). A key with no
+peak of its own takes the largest estimate of its node's other keys.
+
+`barca get pipeline.py --dry-run --json` shows it on each step that has one:
+`"memory": {"bytes": 2147483648, "observations": 5, "source": "node"}`, the estimate, how many
+recorded peaks it rests on, and `node` (the node's or the key's own peaks; `siblings` is the
+other keys' peaks). A node with no recorded peak has no `memory`.
+
+Where the peak is known: on **Linux** every step's own peak (the worker resets its high-water
+mark when a step starts). On **macOS and elsewhere** only a step that raised its worker's
+lifetime peak has a known peak, so a light step that runs after a heavy one on the same worker
+records none: estimates are partial there, and a node can have none.
+
+The estimate does nothing unless a **memory budget** is set:
+
+```toml
+# barca.toml
+[execution]
+memory_budget = "12GB"   # or "12GiB", a number of bytes, or "off" (the default)
+```
+
+`BARCA_MEMORY_BUDGET` wins over it. With a budget, a step starts only when its estimate fits
+what the running steps' estimates leave of the budget, as well as its weight fitting the
+capacity. The rules:
+
+- **No estimate:** a step with no recorded peak reserves nothing and is never held back by
+  memory. Its first run records one.
+- **Larger than the budget:** it counts as the whole budget, so it starts once no running step
+  holds any memory and runs alone among the steps that have an estimate, rather than never.
+  Nothing is guaranteed to fit: the budget is a sum of estimates, not a limit on memory.
+- **First come, first served:** a step whose estimate does not fit waits at the head of the
+  ready queue, and the steps behind it wait too, as for weights. When it waits, the run says
+  once per node on stderr:
+  `[barca] train waits for memory: estimated 6 GB, 8 GB of the 12 GB memory budget in use`.
+- **Batched calls** (`batch=`): a call is one function call with one peak, which every key of
+  the call records. The call counts once, at the largest estimate of its keys, never once per
+  key. A key's estimate is the peak of the calls it ran in, so a smaller call is estimated as
+  large as the larger calls before it.
+- **`parallel()`:** a step that calls `parallel()` keeps its memory counted while it waits for
+  its branches, which count their own. Memory held only by such waiting steps never holds a
+  step back, since it comes back only when their branches run.
+- A sensor that is not counted against the capacity (no `weight=` above 1) reserves no memory.
+- The budget changes when steps run, never what they compute: outputs and cache decisions are
+  the same with or without it.
+
+Under `barca serve`, `[server] memory_budget` (or `BARCA_SERVER_MEMORY_BUDGET`) is one budget
+every run of the server shares, beside `[server] capacity` (it needs one): `barca docs
+serve-ops`, "A capacity shared by every run".
+
 ## How a node is identified
 
 A node id is `<file>:<function>` (for example `pipeline.py:clean`), or the explicit `name=`.

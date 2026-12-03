@@ -797,6 +797,7 @@ def lone() -> int:
             warnings: Vec::new(),
             uploads: None,
             capacity: 4,
+            memory_budget: None,
             partition_selection: None,
         };
         let one = serde_json::to_value(&r).unwrap();

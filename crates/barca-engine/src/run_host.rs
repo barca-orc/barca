@@ -27,11 +27,64 @@ pub enum StepClaim {
     Theirs { owner: String, settled: Settled },
 }
 
-/// The capacity a host shares between its runs: its total weight and where it was set.
+/// The capacity a host shares between its runs: its total weight and where it was set, and
+/// the memory budget its runs share, when one is set (#1152).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SharedBudget {
     pub total: u32,
     pub source: &'static str,
+    pub memory: Option<u64>,
+}
+
+/// What a run holds of a shared capacity, or asks of it: the weight of its steps and the
+/// memory estimates of its steps (#1152). `parked` is the part of `memory` held by steps
+/// stopped in `parallel()` until their branches end: still counted against the budget, but
+/// not memory that a step running to its end will give back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Load {
+    pub weight: u32,
+    pub memory: u64,
+    pub parked: u64,
+}
+
+impl Load {
+    /// A load of `weight` and no memory.
+    pub fn weight(weight: u32) -> Self {
+        Self {
+            weight,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_zero(self) -> bool {
+        self == Self::default()
+    }
+
+    /// What `self` has beyond `other`, part by part (0 where it has less).
+    pub fn beyond(self, other: Self) -> Self {
+        Self {
+            weight: self.weight.saturating_sub(other.weight),
+            memory: self.memory.saturating_sub(other.memory),
+            parked: self.parked.saturating_sub(other.parked),
+        }
+    }
+
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            weight: self.weight.saturating_add(other.weight),
+            memory: self.memory.saturating_add(other.memory),
+            parked: self.parked.saturating_add(other.parked),
+        }
+    }
+
+    /// The larger of each part.
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            weight: self.weight.max(other.weight),
+            memory: self.memory.max(other.memory),
+            parked: self.parked.max(other.parked),
+        }
+    }
 }
 
 /// The answer to [`RunHost::try_acquire`].
@@ -73,20 +126,26 @@ pub trait RunHost: Send + Sync + std::fmt::Debug {
     fn capacity_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>>;
     /// What a step of `weight` counts for against the shared capacity.
     fn weight_of(&self, weight: u32) -> u32;
+    /// What a step whose memory estimate is `bytes` counts for against the shared memory
+    /// budget: at most the whole budget, 0 without one.
+    fn memory_of(&self, _bytes: u64) -> u64 {
+        0
+    }
     /// The weight in use now, all runs together.
     fn capacity_in_use(&self) -> u32;
-    /// Give back `release` of what `run_id` holds (the weight of steps that ended) and ask for
-    /// `weight` for its head step `node`, in one step: admitted, or `run_id` waits in line. No
-    /// other run is admitted to the weight given back before this run's ask is ranked, so the
+    /// Give back `release` of what `run_id` holds (the load of steps that ended) and ask for
+    /// `want` for its head step `node`, in one step: admitted, or `run_id` waits in line. No
+    /// other run is admitted to what is given back before this run's ask is ranked, so the
     /// line's order decides who gets it (#1003). A refusal says when to ask again besides a
     /// change ([`Admit::Refused`]).
-    fn try_acquire(&self, run_id: &str, release: u32, node: &str, weight: u32) -> Admit;
+    fn try_acquire(&self, run_id: &str, release: Load, node: &str, want: Load) -> Admit;
     /// `run_id`'s head step no longer waits for the shared capacity.
     fn withdraw(&self, run_id: &str);
-    /// Give back `weight` of what `run_id` holds.
-    fn release_capacity(&self, run_id: &str, weight: u32);
-    /// Take `weight` for `run_id` whether or not it fits (a step resumed after `parallel()`).
-    fn force_capacity(&self, run_id: &str, weight: u32);
+    /// Give back `load` of what `run_id` holds.
+    fn release_capacity(&self, run_id: &str, load: Load);
+    /// Take `load` for `run_id` whether or not it fits (a step resumed after `parallel()`, or
+    /// memory that a step stopped in `parallel()` parks).
+    fn force_capacity(&self, run_id: &str, load: Load);
     /// `run_id` ended: give back all it holds of the shared capacity and leave the line.
     fn leave_capacity(&self, run_id: &str);
 
@@ -130,12 +189,12 @@ impl RunHost for LocalHost {
     fn capacity_in_use(&self) -> u32 {
         0
     }
-    fn try_acquire(&self, _run_id: &str, _release: u32, _node: &str, _weight: u32) -> Admit {
+    fn try_acquire(&self, _run_id: &str, _release: Load, _node: &str, _want: Load) -> Admit {
         Admit::Admitted
     }
     fn withdraw(&self, _run_id: &str) {}
-    fn release_capacity(&self, _run_id: &str, _weight: u32) {}
-    fn force_capacity(&self, _run_id: &str, _weight: u32) {}
+    fn release_capacity(&self, _run_id: &str, _load: Load) {}
+    fn force_capacity(&self, _run_id: &str, _load: Load) {}
     fn leave_capacity(&self, _run_id: &str) {}
     fn shares_steps(&self) -> bool {
         false

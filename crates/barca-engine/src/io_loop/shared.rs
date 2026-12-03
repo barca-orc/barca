@@ -9,13 +9,16 @@ use tokio::task::JoinHandle;
 
 use super::{EventCallback, IoEvent, WorkerPool};
 use crate::coordinator::{Coordinator, ItemId};
+use crate::cost::CostModel;
+use crate::run_host::Load;
 use barca_model::events::RunEvent;
 
 /// This run's part of a capacity the server's runs share (`barca_service::serve::capacity`).
 ///
 /// `held` is what the run has taken from it: the weight of the steps its workers have leased
-/// (as [`WorkerPool::running_weight`] counts them, against the shared capacity) plus `grant`,
-/// the weight admitted for the head of the ready queue while a worker starts to take it. It is
+/// (as [`WorkerPool::running_weight`] counts them, against the shared capacity) and, under a
+/// shared memory budget, their memory estimates, plus `grant`, what was admitted for the head
+/// of the ready queue while a worker starts to take it. It is
 /// brought back in line with what the run is running after every event
 /// ([`WorkerPool::sync_share`]); everything is given back when the run's pool goes.
 pub(super) struct Share {
@@ -24,8 +27,10 @@ pub(super) struct Share {
     pub(super) total: u32,
     pub(super) changed: tokio::sync::watch::Receiver<u64>,
     pub(super) run_id: String,
-    pub(super) held: u32,
-    pub(super) grant: Option<u32>,
+    /// The shared memory budget, when there is one (#1152).
+    pub(super) memory: Option<u64>,
+    pub(super) held: Load,
+    pub(super) grant: Option<Load>,
     /// The run's head step waits in the shared capacity's line.
     pub(super) waiting: bool,
     /// While it waits: when the line's order next changes with nothing happening
@@ -267,63 +272,88 @@ impl WorkerPool {
         });
     }
 
-    /// The weight the head of the ready queue counts for against the shared capacity.
-    fn head_share_weight(&self, coord: &Coordinator) -> Option<(u32, String)> {
+    /// What the head of the ready queue asks of the shared capacity: its weight and, under a
+    /// shared memory budget, its memory estimate (a batched call's, for the head of one).
+    fn head_share_load(&self, coord: &Coordinator, cost: &CostModel) -> Option<(Load, String)> {
         let share = self.share.as_ref()?;
         let head = coord.ready_items().next()?;
         let item = coord.item(head);
+        let memory = match share.memory {
+            Some(_) => share.host.memory_of(self.head_memory(coord, cost)),
+            None => 0,
+        };
         Some((
-            share.host.weight_of(item.spec.weight),
+            Load {
+                weight: share.host.weight_of(item.spec.weight),
+                memory,
+                parked: 0,
+            },
             item.step_id.display(),
         ))
     }
 
+    /// What this run's leased steps hold of the shared capacity: their weight (each at most
+    /// the shared capacity) and, under a shared memory budget, their memory estimates (each at
+    /// most the budget), with what steps stopped in `parallel()` hold as `parked`.
+    fn running_share_load(&self, coord: &Coordinator, share: &Share) -> Load {
+        let weight = self.weight_against(coord, share.total);
+        match share.memory {
+            Some(budget) => {
+                let (active, parked) = self.memory_against(budget);
+                Load {
+                    weight,
+                    memory: active + parked,
+                    parked,
+                }
+            }
+            None => Load::weight(weight),
+        }
+    }
+
     /// Whether the head of the ready queue is admitted by the capacity the server's runs share
-    /// (always, without one). Admitted, its weight is held as `grant` until a worker leases
-    /// it; not admitted, the run waits in the line and tries again when the capacity changes,
-    /// or when the refusal says the line's order changes ([`share_due`]).
+    /// (always, without one). Admitted, its load is held as `grant` until a worker leases it;
+    /// not admitted, the run waits in the line and tries again when the capacity changes, or
+    /// when the refusal says the line's order changes ([`share_due`]).
     ///
-    /// The weight of the steps that ended since the last sync is given back in the same call
-    /// that asks for the head ([`crate::run_host::RunHost::try_acquire`]): another run woken by
-    /// a release cannot take that weight before this run's ask is ranked (#1003).
-    pub(super) fn admit_head(&mut self, coord: &Coordinator) -> bool {
-        let Some((weight, node)) = self.head_share_weight(coord) else {
+    /// What the steps that ended since the last sync held is given back in the same call that
+    /// asks for the head ([`crate::run_host::RunHost::try_acquire`]): another run woken by a
+    /// release cannot take it before this run's ask is ranked (#1003).
+    pub(super) fn admit_head(&mut self, coord: &Coordinator, cost: &CostModel) -> bool {
+        let Some((want, node)) = self.head_share_load(coord, cost) else {
             return true;
         };
-        let total = self
-            .share
-            .as_ref()
-            .expect("head_share_weight found one")
-            .total;
-        let running = self.weight_against(coord, total);
-        let share = self.share.as_mut().expect("head_share_weight found one");
+        let running = {
+            let share = self.share.as_ref().expect("head_share_load found one");
+            self.running_share_load(coord, share)
+        };
+        let share = self.share.as_mut().expect("head_share_load found one");
         match share.grant {
-            Some(granted) if granted == weight => {
+            Some(granted) if granted == want => {
                 // Admitted already: only what ended goes back.
-                let ended = share.held.saturating_sub(running + granted);
-                if ended > 0 {
+                let ended = share.held.beyond(running.plus(granted));
+                if !ended.is_zero() {
                     share.host.release_capacity(&share.run_id, ended);
-                    share.held -= ended;
+                    share.held = share.held.beyond(ended);
                 }
                 return true;
             }
-            // The head changed since it was admitted (a step returned to the front): the
-            // weight goes back with the ask for the new head's.
+            // The head changed since it was admitted (a step returned to the front, or its
+            // estimate moved): what was granted goes back with the ask for the new head's.
             Some(_) => share.grant = None,
             None => {}
         }
-        let give_back = share.held.saturating_sub(running);
+        let give_back = share.held.beyond(running);
         // Seen before asking, so a change after this is not missed by `share_changed`.
         share.changed.borrow_and_update();
         let answer = share
             .host
-            .try_acquire(&share.run_id, give_back, &node, weight);
-        share.held -= give_back;
+            .try_acquire(&share.run_id, give_back, &node, want);
+        share.held = share.held.beyond(give_back);
         share.ask_again = None;
         match answer {
             crate::run_host::Admit::Admitted => {
-                share.held += weight;
-                share.grant = Some(weight);
+                share.held = share.held.plus(want);
+                share.grant = Some(want);
             }
             crate::run_host::Admit::Refused { ask_again } => share.ask_again = ask_again,
         }
@@ -333,8 +363,8 @@ impl WorkerPool {
 
     /// The head of the ready queue does not wait for the shared capacity any more (nothing is
     /// ready, the run is cancelled, or the step does not fit the run's own capacity): leave the
-    /// line, and give back weight admitted for a head that is not going to be leased and the
-    /// weight of the steps that ended.
+    /// line, and give back what was admitted for a head that is not going to be leased and
+    /// what the steps that ended held.
     pub(super) fn leave_line(&mut self, coord: &Coordinator) {
         let Some(share) = self.share.as_mut() else {
             return;
@@ -348,40 +378,44 @@ impl WorkerPool {
         self.sync_share(coord);
     }
 
-    /// Bring what this run holds of the shared capacity in line with what it runs: the weight
-    /// of its leased steps (against the shared capacity) and the weight admitted for its head.
-    /// Ended steps give their weight back here; a step resumed after its `parallel()` branches
-    /// takes its weight back here ([`crate::run_host::RunHost::force_capacity`]).
+    /// Bring what this run holds of the shared capacity in line with what it runs: the load
+    /// of its leased steps and the load admitted for its head. Ended steps give theirs back
+    /// here; a step resumed after its `parallel()` branches takes its weight back here, and a
+    /// step stopped in `parallel()` parks its memory here
+    /// ([`crate::run_host::RunHost::force_capacity`]).
     pub(super) fn sync_share(&mut self, coord: &Coordinator) {
         self.sync_share_with(coord, true);
     }
 
-    /// [`Self::sync_share`] that takes what a resumed step needs but keeps the weight of the
-    /// steps that ended: [`Self::admit_head`] gives it back with the run's next ask, or
+    /// [`Self::sync_share`] that takes what a resumed step needs but keeps what the steps
+    /// that ended held: [`Self::admit_head`] gives it back with the run's next ask, or
     /// [`Self::leave_line`] when the run asks for nothing.
     pub(super) fn sync_share_keeping(&mut self, coord: &Coordinator) {
         self.sync_share_with(coord, false);
     }
 
     fn sync_share_with(&mut self, coord: &Coordinator, release: bool) {
-        let Some(total) = self.share.as_ref().map(|s| s.total) else {
+        let Some(running) = self
+            .share
+            .as_ref()
+            .map(|share| self.running_share_load(coord, share))
+        else {
             return;
         };
-        let running = self.weight_against(coord, total);
         let share = self.share.as_mut().expect("checked above");
-        let wanted = running + share.grant.unwrap_or(0);
-        if wanted < share.held {
-            if !release {
-                return;
-            }
-            share
-                .host
-                .release_capacity(&share.run_id, share.held - wanted);
-        } else if wanted > share.held {
-            share
-                .host
-                .force_capacity(&share.run_id, wanted - share.held);
+        let wanted = running.plus(share.grant.unwrap_or_default());
+        // Part by part: a step stopped in `parallel()` gives back its weight while its memory
+        // moves to `parked`.
+        let more = wanted.beyond(share.held);
+        if !more.is_zero() {
+            share.host.force_capacity(&share.run_id, more);
         }
-        share.held = wanted;
+        let less = share.held.beyond(wanted);
+        if release && !less.is_zero() {
+            share.host.release_capacity(&share.run_id, less);
+            share.held = wanted;
+        } else {
+            share.held = share.held.max(wanted);
+        }
     }
 }

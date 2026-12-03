@@ -129,7 +129,13 @@ pub(crate) const ADDED_COLUMNS: &[(&str, &[&str])] = &[
     ("schedule_state", SCHEDULE_STATE_COLUMNS),
     ("logs", LOG_COLUMNS),
     ("schedule_ticks", &["skipped INTEGER"]),
+    ("cost_estimates", COST_ESTIMATE_COLUMNS),
 ];
+
+/// The memory estimate of a node (#1152): a recent peak in bytes and how many known peaks it
+/// rests on. NULL on rows from older versions, which have no estimate.
+pub(crate) const COST_ESTIMATE_COLUMNS: &[&str] =
+    &["memory_bytes INTEGER", "memory_samples INTEGER"];
 
 /// The columns of `table` added within format 1 (none for a table not in [`ADDED_COLUMNS`]).
 pub(crate) fn added_columns(table: &str) -> &'static [&'static str] {

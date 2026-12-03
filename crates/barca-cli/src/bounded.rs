@@ -277,6 +277,7 @@ mod tests {
             env: Some(Default::default()),
             undeclared_env: Some(vec![String::new()]),
             weight: Some(2),
+            memory: None,
             batch: Some(Default::default()),
             batch_execution: Some(Default::default()),
         };
