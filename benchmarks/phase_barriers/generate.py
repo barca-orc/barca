@@ -20,9 +20,10 @@ Scenarios (one file each, `barca get <file>` runs one):
   `collect()` fan-in, in one chain beside an unrelated slow step. Each of them is a later phase
   than its upstream; none of them reads `unrelated`, so the chain should finish while it runs.
 - `wide.py`: a wide stage, WIDE_STEPS steps over WIDE_KEYS keys of a `partitions_from` source,
-  each step reading the one before it key for key. Every third step is batched with a call per
-  key (`batch=1`), and the middle one also reads an unrelated unpartitioned step (`side`), so it
-  is prepared after the step before it was loaded. In step i the key `k{i % WIDE_KEYS}` is slow.
+  each step reading the one before it key for key. Every third step is batched with a named
+  group per key (`batch=batches([["k0"], ["k1"], ...])`) and also reads the step two before it,
+  which makes it a later phase of the plan than its inputs, and the middle one also reads an unrelated unpartitioned step (`side`), so it is
+  prepared after the step before it was loaded. In step i the key `k{i % WIDE_KEYS}` is slow.
   Key for key, a key is slow in only some steps; step by step, every step waits for its slow key.
 - `prep.py`: a slow preparation beside running steps. A chain of PREP_CHAIN unpartitioned steps
   runs while a batched step is prepared, whose `batches_by` function takes PREP seconds to
@@ -48,7 +49,7 @@ PREP = 2.0
 SPAN = f"""import time
 from pathlib import Path
 
-from barca import asset, batches_by, collect, partitions, partitions_from, sensor
+from barca import asset, batches, batches_by, collect, partitions, partitions_from, sensor
 
 SLOW = {SLOW}
 FAST = {FAST}
@@ -225,18 +226,25 @@ def wide() -> str:
         slow_key = names[i % WIDE_KEYS]
         batched = i % 3 == 2
         reads = [] if i == 0 else [f"'v': w{i - 1}"]
+        if batched:
+            reads.append(f"'u': w{i - 2}")
         if i == mid:
             reads.append("'s': side")
         for k in names:
             deps[f"{node}[{k}]"] = (
-                ["names"] if i == 0 else [f"w{i - 1}[{k}]"] + (["side"] if i == mid else [])
+                ["names"]
+                if i == 0
+                else [f"w{i - 1}[{k}]"]
+                + ([f"w{i - 2}[{k}]"] if batched else [])
+                + (["side"] if i == mid else [])
             )
         args = "{" + ", ".join(reads) + "}"
         extra = ", s: int" if i == mid else ""
         if batched:
             out += [
-                f"@asset(inputs={args}, partitions={{'key': partitions_from(names)}}, batch=1)",
-                f"def {node}(key: list[str], v: dict{extra}) -> dict:",
+                f"@asset(inputs={args}, partitions={{'key': partitions_from(names)}},",
+                f"       batch=batches({[[k] for k in names]!r}))",
+                f"def {node}(key: list[str], v: dict, u: dict{extra}) -> dict:",
                 "    (k,) = key",
                 f'    span(f"{node}[{{k}}]", SLOW if k == {slow_key!r} else FAST)',
                 "    return {k: v[k] + 1}",
@@ -257,6 +265,8 @@ def wide() -> str:
 def prep() -> str:
     names = [f"k{i}" for i in range(4)]
     deps = DEPS.setdefault("prep", {"names": [], "c0": []})
+    # measure.py prints when the chain's last step ended: the wait for the labels, if any.
+    DEPS.setdefault("_watch", {})["prep"] = f"c{PREP_CHAIN - 1}"
     out = [SPAN, f"PREP = {PREP}", ""]
     out += [
         "@asset",

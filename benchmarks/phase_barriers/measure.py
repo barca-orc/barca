@@ -11,7 +11,9 @@ Each repeat deletes `.barca/` and `spans.txt` first, so every step runs. Prints,
   a scheduler that starts a step as soon as its own inputs are done would take with enough
   workers);
 - `barrier wait`: `steps - by inputs`;
-- `busy`: the average number of steps running at once (summed step time / `steps`).
+- `busy`: the average number of steps running at once (summed step time / `steps`);
+- `<step> ended at`: for a scenario that names a step to watch (`prep`: the last step of the
+  chain that does not read the step being prepared), when it ended after the first step started.
 """
 
 import json
@@ -25,7 +27,9 @@ from pathlib import Path
 binary, root, scenario = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
 repeats = int(sys.argv[4]) if len(sys.argv) > 4 else 3
 pool = sys.argv[5] if len(sys.argv) > 5 else "4"
-deps = json.loads((root / "deps.json").read_text()).get(scenario, {})
+graph = json.loads((root / "deps.json").read_text())
+deps = graph.get(scenario, {})
+watch = graph.get("_watch", {}).get(scenario)
 env = {k: v for k, v in os.environ.items() if not k.startswith(("BARCA_", "DD_"))}
 env.update(BARCA_POOL_SIZE=pool, BARCA_REMOTE="off")
 
@@ -72,9 +76,10 @@ for i in range(repeats):
     steps = last - first
     work = sum(b - a for a, b in s.values())
     ideal = by_inputs(s)
+    watched = f" {watch} ended at {s[watch][1] - first:.2f}s" if watch else ""
     print(
         f"{scenario}#{i} pool={pool}: wall {wall:.2f}s steps {steps:.2f}s by inputs {ideal:.2f}s "
         f"barrier wait {steps - ideal:.2f}s busy {work / steps:.2f} phases {phases} "
-        f"spans {len(s)}",
+        f"spans {len(s)}{watched}",
         flush=True,
     )
