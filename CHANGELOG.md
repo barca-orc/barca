@@ -101,6 +101,19 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- **Partitioned results take half the inodes, and `barca gc` removes the directories it empties.**
+  A result is now written to `.barca/artifacts/<asset>/<hh>/<run_hash><ext>`: every partition
+  of an asset shares one directory, split in 256 by the run hash's first two characters, since
+  the partition key is part of the run hash. Before, each partition key had a directory of its
+  own holding one file, so 200,000 results were 400,000 inodes, 200,001 of them directories in
+  one flat directory; now they are 200,515, and deleting them takes 2.7 s where it took 4.2 s
+  (`rm -rf` on btrfs). Those
+  directories were also never removed: `barca gc` evicted their files and left every one
+  behind, empty. gc now removes a directory of the artifact tree that has been empty for 5
+  minutes, which also clears the ones earlier versions left. Results recorded before are read
+  where their row says they are; nothing is recomputed. A remote store gets the same layout for
+  new results. Pinned uploads keep `<node>/<run_hash><ext>`.
+
 - **A backup after a small change uploads only the pages that changed (#1160).** With a store,
   a run that computed anything ended with a whole-database upload (604 MB in 23.7 s for a
   4-byte change). The store now gets `<name>.pages`, the SQLite pages that differ from the

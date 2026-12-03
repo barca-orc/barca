@@ -105,7 +105,7 @@ def test_an_intact_local_copy_is_not_fetched_again(shared):
 
 
 def test_a_store_copy_that_differs_from_the_recorded_hash_is_used_with_a_warning(shared):
-    # An artifact path is {node}/{run_hash}, so the object can be overwritten legitimately.
+    # An artifact path is {asset}/{hh}/{run_hash}, so the object can be overwritten legitimately.
     store, make = shared
     _one(store, "default/artifacts/*total*/*.json").write_text('{"sum": 7}')
     root = make("reader")

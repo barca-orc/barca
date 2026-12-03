@@ -1,7 +1,7 @@
 """The overwrite scenarios of #241, and a corrupt backup (#243), on the planning pipeline (#250).
 
 #241 found three ordinary ways a store copy stops matching the recorded one, because an
-artifact's path names the computation (`<node>/<run_hash>`), not its bytes. They are run here
+artifact's path names the computation (`<asset>/<hh>/<run_hash>`), not its bytes. They are run here
 on the registry corner of the graph with today's semantics: since 0.26 the store holds no
 shared history, so each scenario is one machine with a store.
 

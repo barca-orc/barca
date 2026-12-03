@@ -15,7 +15,7 @@
 //!   the metadata DB never references an artifact missing from the store.
 //!
 //! Local and store paths map by prefix substitution ([`ArtifactLayout`]): the
-//! store keeps the worker's `{node}/{run_hash}{ext}` layout verbatim.
+//! store keeps the worker's `{asset}/{hh}/{run_hash}{ext}` layout verbatim.
 
 use barca_model::BarcaError;
 use barca_model::config::ResolvedConfig;
