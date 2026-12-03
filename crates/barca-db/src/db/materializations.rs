@@ -877,15 +877,23 @@ pub async fn adopt_store_digests(db_path: &str, adopted: &[(String, String)]) {
     let Ok((_db, conn)) = open_conn(db_path).await else {
         return;
     };
+    let mut changed = 0;
     for (store, sha256) in adopted {
-        let _ = conn
+        changed += conn
             .execute(
                 "UPDATE materializations SET output_hash = ?2 WHERE id = (SELECT id FROM \
                  materializations WHERE artifact_path = ?1 AND status = 'success' \
-                 ORDER BY id DESC LIMIT 1)",
+                 ORDER BY id DESC LIMIT 1) AND output_hash IS NOT ?2",
                 [store.clone(), sha256.clone()],
             )
-            .await;
+            .await
+            .unwrap_or(0);
+    }
+    // A recorded digest changed without a new row. A `cutoff=True` consumer folds that digest
+    // into its run hash, and a freshness proof is dropped only by a row written after it
+    // (#951), so the proofs go: the next run decides every step again.
+    if changed > 0 {
+        let _ = super::freshness_proofs::invalidate(&conn).await;
     }
 }
 
@@ -1127,8 +1135,35 @@ mod tests {
                 .unwrap();
             }
         }
+        let proofs = |path: String| async move {
+            let _guard = super::db_guard().await;
+            let (_db, conn) = super::open_conn(&path).await.unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO freshness_proofs (id, generation, snapshot) \
+                 VALUES ('k', 1, '{}')",
+                (),
+            )
+            .await
+            .unwrap();
+        };
+        let count = |path: String| async move {
+            let _guard = super::db_guard().await;
+            let (_db, conn) = super::open_conn(&path).await.unwrap();
+            let mut rows = conn
+                .query("SELECT count(*) FROM freshness_proofs", ())
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+        };
+        proofs(path.clone()).await;
         let adopted = [("s3://b/a/n/h.json".to_string(), "new".to_string())];
         super::adopt_store_digests(&path, &adopted).await;
+        // A digest changed with no new row: no proof outlives it (#951).
+        assert_eq!(count(path.clone()).await, 0);
+        // The same digest again changes nothing, and leaves the proofs.
+        proofs(path.clone()).await;
+        super::adopt_store_digests(&path, &adopted).await;
+        assert_eq!(count(path.clone()).await, 1);
         let _guard = super::db_guard().await;
         let (_db, conn) = super::open_conn(&path).await.unwrap();
         let mut found = conn
