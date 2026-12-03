@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.52.0 (2026-12-03)
+
 ### Breaking
 
 - **Datadog: `DD_TRACE_SAMPLE_RATE` now samples step traces (#845).** It was ignored, and every
