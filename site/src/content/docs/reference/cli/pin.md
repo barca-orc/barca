@@ -8,7 +8,7 @@ editUrl: https://github.com/barca-orc/barca/edit/main/crates/barca-cli/docs/pins
 
 When an asset produced bad data, `barca pin` puts a previous good materialization back in
 service at once, without editing code or recomputing anything. Artifacts are addressed by run
-hash (`.barca/artifacts/<asset>/<hh>/<run_hash><ext>`), so earlier results are usually still on disk.
+hash (`.barca/artifacts/<node>/<run_hash><ext>`), so earlier results are usually still on disk.
 
 ```bash
 barca pin orders --versions                  # recent successful materializations, newest first

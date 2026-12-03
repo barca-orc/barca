@@ -162,7 +162,7 @@ The run goes on and exits 0. Only a directory is ever moved: an artifact file th
 barca process wrote in the same instant is never renamed.
 
 **Where they are, and getting rid of them.** A moved-aside directory stays beside the artifact,
-in `.barca/artifacts/<asset>/<hh>/` (under `.barca/envs/<env>/artifacts/` for a named environment).
+in `.barca/artifacts/<node>/` (under `.barca/envs/<env>/artifacts/` for a named environment).
 Barca never reads one again and never lists them in `barca status` or any other command. They
 take disk space until you remove them, or until the size limit evicts them: they are the first
 thing it deletes (`barca docs disk`). To see them all:

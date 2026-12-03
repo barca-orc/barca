@@ -294,18 +294,17 @@ def test_partitions_and_serializer_work_on_tasks_and_sensors_as_on_0_18_1(tmp_pa
         assert json.loads(proc.stdout)["final_output"]["_barca_artifact"]["format"] == "pickle"
 
     artifacts = sorted(
-        (p.parent.parent.name, p.suffix)
+        (p.parent.name, p.suffix)
         for p in (tmp_path / ".barca" / "artifacts").rglob("*")
         if p.is_file()
     )
     assert artifacts == [
         ("pipeline.py--plain_sensor", ".pkl"),
         ("pipeline.py--plain_task", ".pkl"),
-        # Every partition of an asset is in the asset's directory.
-        ("pipeline.py--publish", ".pkl"),
-        ("pipeline.py--publish", ".pkl"),
-        ("pipeline.py--watch", ".pkl"),
-        ("pipeline.py--watch", ".pkl"),
+        ("pipeline.py--publish_k_a", ".pkl"),
+        ("pipeline.py--publish_k_b", ".pkl"),
+        ("pipeline.py--watch_k_a", ".pkl"),
+        ("pipeline.py--watch_k_b", ".pkl"),
     ]
 
 

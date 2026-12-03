@@ -67,7 +67,7 @@ edit pipeline files during a run; if you did, run the affected assets again with
 - Every step result adds a row to the `materializations` table and every run adds a row to
   `runs`. No barca command deletes rows.
 - Artifact files are kept. When a function's code or inputs change, the new result is written
-  to a new file (`.barca/artifacts/{asset}/{hh}/{run_hash}{ext}`) and the old file stays.
+  to a new file (`.barca/artifacts/{node}/{run_hash}{ext}`) and the old file stays.
 - A result can be overwritten in place: `--refresh` runs a step again under the same run
   hash, and a function that is not deterministic then writes different bytes to the same
   path.

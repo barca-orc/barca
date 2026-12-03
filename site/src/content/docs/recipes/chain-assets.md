@@ -84,7 +84,7 @@ id  amount
 3   45.5
 ```
 
-Results are files under `.barca/artifacts/<asset>/<hh>/<run_hash>.json` (or `.parquet`, `.pkl`).
+Results are files under `.barca/artifacts/<node>/<run_hash>.json` (or `.parquet`, `.pkl`).
 `barca sql` and `barca status` read them for you. Git already ignores `.barca/`.
 
 ## Limits

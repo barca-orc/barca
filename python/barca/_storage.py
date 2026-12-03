@@ -306,23 +306,6 @@ def _defer_staging_sigterm(cleanup_owned: Callable[[], None]) -> Generator[None,
                 original(*pending[0])
 
 
-def mkstemp_in(directory: Path, prefix: str) -> "tuple[int, str]":
-    """``tempfile.mkstemp`` in ``directory``, creating it (and its parents) first.
-
-    ``barca gc`` removes a directory of the artifact tree that has been empty for a while
-    (``prune_empty_dirs``). If it does so between this creating the directory and the temp file,
-    the directory is created again, once.
-    """
-    for attempt in (0, 1):
-        directory.mkdir(parents=True, exist_ok=True)
-        try:
-            return tempfile.mkstemp(dir=directory, prefix=prefix, suffix=".tmp")
-        except FileNotFoundError:
-            if attempt:
-                raise
-    raise AssertionError("unreachable")
-
-
 @contextmanager
 def staged_beside(dest: Path) -> Generator[Path, None, None]:
     """Yield a new temp file in ``dest``'s directory, to be written and renamed over ``dest``.
@@ -335,6 +318,7 @@ def staged_beside(dest: Path) -> Generator[Path, None, None]:
     SIGTERM is deferred through registration and fd close, then replayed with the original
     handler inside the cleanup scope. A lifeline thread waits for the same lock.
     """
+    dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = None
 
     def remove_owned() -> None:
@@ -352,7 +336,7 @@ def staged_beside(dest: Path) -> Generator[Path, None, None]:
         with _defer_staging_sigterm(cleanup_owned), _staged_lock:
             if _leaving:
                 raise InterruptedError(f"not staging {dest.name}: the process is exiting")
-            fd, tmp = mkstemp_in(dest.parent, f".{dest.name}.")
+            fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
             _staged.add(tmp)
             os.close(fd)
         yield Path(tmp)

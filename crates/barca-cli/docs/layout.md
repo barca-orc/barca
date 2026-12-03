@@ -8,7 +8,7 @@ what a run records while it goes and after it is killed, and what an upgrade rec
 
 ```
 .barca/metadata.db                          run history and materialization records (a local libSQL database)
-.barca/artifacts/<asset>/<hh>/<run_hash>.<ext>    one file per result
+.barca/artifacts/<node>/<run_hash>.<ext>    one file per result
 .barca/envs/<env>/                          the same layout for a named environment (`barca docs cache`, "Environments")
 .barca/backups/                             with a store: the five newest backups of the metadata DB (`barca docs remote`)
 ```
@@ -20,11 +20,6 @@ owns it, when it is removed and whether `barca gc` evicts it or the size budget 
 table in `specs/interfaces/dot-barca-layout.md`, the one owner of the layout; the site's
 configuration page points there too. Delete nothing by hand to force a recompute: use
 `--refresh` (`barca docs refresh`).
-
-`<asset>` is the asset's file and name (`pipeline.py--sales`) and `<hh>` the first two characters
-of the run hash. Every partition of an asset shares its directory, since the partition key is part
-of the run hash; the 256 `<hh>` directories keep each one small. A pinned upload is under
-`<node>/<run_hash><ext>`, the partition key included (`barca docs pins`).
 
 `<ext>` is `.json`, `.pkl`, `.parquet` or `.csv` (see `barca docs types`). An artifact's path
 names the computation, not the bytes: the run hash covers the step's code and inputs, so the same
