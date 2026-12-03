@@ -8,6 +8,19 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **A tick no longer recomputes a target whose file is gone and that nothing reads (#1129).**
+  Under `barca serve` a scheduled tick treated each of its targets as an output returned to a
+  caller, so a target whose artifact was evicted or deleted was fetched or computed again on
+  the next tick, although no step read it. With a project larger than `[cache] max_size`,
+  eviction and the next tick undid each other: ticks with no input change ran thousands of
+  steps with reason `evicted`. A tick's target with a recorded result is now up to date; its
+  artifact is computed again only when a step that runs reads it, as for an intermediate. A
+  tick also no longer stamps its targets as read or protects them from the size limit, so
+  what nobody reads is evicted first and stays evicted. `barca get` is unchanged: it returns
+  a file.
+
 ## 0.51.1 (2026-12-03)
 
 ### Features

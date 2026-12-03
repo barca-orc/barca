@@ -467,7 +467,10 @@ async fn execute_started(
     // What the run read (its inputs, and the outputs it returns) gets its `last_read_at` before
     // the run is recorded, so that the run's backup carries it and nothing is written locally
     // after it (RFC-0012).
-    let returned: Vec<String> = {
+    // A tick returns its targets to nobody, so it reads none of them by returning them (#1129).
+    let returned: Vec<String> = if request.rules.tick.is_some() {
+        Vec::new()
+    } else {
         let ids: Vec<&str> = prepared.targets.iter().map(|(_, id)| id.as_str()).collect();
         let requested = recover::requested(&prepared.exec_plan, &ids);
         session
@@ -697,7 +700,9 @@ fn cache_check_inputs(session: &RunSession<'_, '_>, executed: &Executed) -> barc
                 .iter()
                 .chain(t.partitions.iter().flatten().map(|(_, o)| o))
         }))
-        .map(|o| o.path.clone());
+        .map(|o| o.path.clone())
+        // A tick's targets are handed to nobody: only what it produced or read is its own.
+        .filter(|_| session.request.rules.tick.is_none());
     let mut read: Vec<String> = session
         .state
         .read_paths
@@ -1756,6 +1761,7 @@ async fn return_outputs(
                 .ledger
                 .is_none()
                 .then_some(session.request.cfg.db_path.as_str()),
+            session.request.rules.tick.is_none(),
         )
         .await?;
 

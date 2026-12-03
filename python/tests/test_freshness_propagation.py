@@ -721,3 +721,72 @@ def test_a_paused_or_pinned_node_below_a_polled_sensor_is_left_alone(tmp_path):
         serve.wait("the fourth value", lambda: serve.rows().get("after", 0) >= 4)
         rows = serve.settle()
         assert rows.get("side") == 2 and rows.get("below") == 2, rows
+
+
+EVICTED = """
+from pathlib import Path
+
+from barca import asset, sensor, Schedule
+
+
+@sensor(freshness=Schedule("* * * * * *"))
+def src() -> str:
+    return Path("src.txt").read_text()
+
+
+@sensor()
+def other() -> str:
+    return Path("other.txt").read_text()
+
+
+@asset(inputs={"x": src})
+def mid(x: str) -> list:
+    with open("mid.log", "a") as f:
+        f.write(x + "\\n")
+    return list(range(10))
+
+
+@asset(inputs={"m": mid})
+def out(m: list) -> int:
+    return sum(m)
+
+
+@asset(inputs={"m": mid, "o": other})
+def late(m: list, o: str) -> str:
+    return f"{sum(m)} {o}"
+"""
+
+
+def test_a_tick_leaves_a_target_whose_file_is_gone_until_a_step_reads_it(tmp_path):
+    """#1129: a tick's targets are returned to nobody. One with a recorded result whose
+    artifact was evicted is up to date; it is computed again only for a step that reads it."""
+    (tmp_path / "pipeline.py").write_text(EVICTED)
+    _write(tmp_path, "src.txt", "a")
+    _write(tmp_path, "other.txt", "o1")
+    log = tmp_path / "mid.log"
+
+    def mid_files() -> list[Path]:
+        return list((tmp_path / ".barca" / "artifacts").glob("*--mid/*"))
+
+    with Serve(tmp_path) as serve:
+        serve.wait("the first tick", lambda: _rows(tmp_path).get("late") == 1)
+        serve.settle()
+        assert _lines(log) == ["a"]
+        (file,) = mid_files()
+        file.unlink()
+        # Several ticks, each with `mid` among its targets: none computes it again.
+        rows = serve.settle()
+        assert _lines(log) == ["a"], rows
+        assert rows.get("mid") == 1 and not mid_files(), rows
+
+        # A step that reads it runs: now the file is needed, and `mid` is computed again.
+        _write(tmp_path, "other.txt", "o2")
+        serve.wait("late to run again", lambda: _rows(tmp_path).get("late") == 2)
+        assert _lines(log) == ["a", "a"]
+        assert len(mid_files()) == 1
+
+    # A request for it is returned to its caller: it gets a file.
+    mid_files()[0].unlink()
+    proc = _barca(tmp_path, "get", "mid", "pipeline.py", "-o", "value")
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == list(range(10))

@@ -40,6 +40,12 @@ pub(super) async fn select_work<'p>(
         }
         Work::Returned => {
             seed_fresh_targets(session, requested).await?;
+            // A tick returns its targets to nobody (#1129): a target with a recorded result
+            // is up to date, and its artifact is needed only by a step that reads it, which
+            // the phase that runs that step checks. Nothing is fetched or computed again here.
+            if session.request.rules.tick.is_some() {
+                return Ok(None);
+            }
             // The output this command hands back is read by whoever ran it: what it
             // prints is made local, and every part of it must be on disk or in the store.
             let mut returned_refs: Vec<OutputRef> = final_output_of(

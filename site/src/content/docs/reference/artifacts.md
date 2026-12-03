@@ -116,6 +116,14 @@ barca run publish pipeline.py                    # model is cached again
   `artifact_missing` under `barca run publish`, and `cached` under `barca get report`.
 - Under `barca serve` a scheduled task whose input was deleted recomputes the input once, on its
   next tick, and keeps succeeding.
+- **A scheduled tick returns its targets to nobody** (0.51.2). A tick has many targets (the
+  scheduled node, and everything below it and below the sensors it polls), and a target with a
+  recorded result is up to date whether or not its file is here: the tick does not fetch it or
+  compute it again, does not count it as read, and does not protect it from the cache size
+  limit. It is computed again when a step that runs reads it, or when a `barca get` asks for
+  it. Before 0.51.2 a tick recomputed every target whose file was gone, so on a project larger
+  than `[cache] max_size` each tick undid the eviction before it. A tick's recorded
+  `final_output` can therefore name a path that is not on disk.
 
 Known limits:
 
