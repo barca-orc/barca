@@ -46,6 +46,13 @@ pub(crate) async fn serve_cmd(
     if let Some(n) = capacity {
         resolved.server_capacity = Some((n, "--capacity"));
     }
+    // A memory budget is counted in the shared capacity's ledger, so it needs one (#1152).
+    if let (Some((_, source)), None) = (resolved.server_memory_budget, resolved.server_capacity) {
+        return Err(engine(barca_service::BarcaError::Usage(format!(
+            "{source} needs a capacity the server's runs share: set [server] capacity in \
+             barca.toml or pass --capacity"
+        ))));
+    }
     // `--run-timeout` > `[server] run_timeout_seconds` > none (#628).
     if let Some(secs) = run_timeout {
         resolved.server_run_timeout_secs = Some((secs, "--run-timeout"));

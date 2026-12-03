@@ -341,6 +341,11 @@ pub struct StepReport {
     /// Dry run only: the node's `weight=` when it is above 1 (#436). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<u32>,
+    /// Dry run only: the memory a step of the node is expected to take, from the peaks its
+    /// earlier runs recorded, and how many it rests on (#1152). Absent when none is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub memory: Option<crate::node_estimate::MemoryEstimate>,
     /// Dry run of a node with `batch=` (RFC-0013): how the keys that will run are grouped into
     /// calls. Absent for a node without `batch=`, or when no key will run. Experimental.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -487,6 +492,9 @@ pub struct ExplainResult {
     pub uploads: Option<UploadsReport>,
     /// The most the `weight=` of the steps running at once may add up to (#436).
     pub capacity: usize,
+    /// The run's memory budget in bytes (`[execution] memory_budget`, `BARCA_MEMORY_BUDGET`,
+    /// #1152). Absent when there is none.
+    pub memory_budget: Option<u64>,
     /// See `barca_service::results::GetResult::partition_selection`.
     pub partition_selection: Option<PartitionSelectionReport>,
 }
@@ -528,6 +536,9 @@ impl Serialize for ExplainResult {
             s.serialize_field("target", &self.target)?;
         }
         s.serialize_field("capacity", &self.capacity)?;
+        if let Some(budget) = &self.memory_budget {
+            s.serialize_field("memory_budget", budget)?;
+        }
         s.serialize_field("steps", &self.steps)?;
         s.serialize_field("summary", &self.summary)?;
         s.serialize_field("warnings", &self.warnings)?;
@@ -560,6 +571,8 @@ impl<'de> Deserialize<'de> for ExplainResult {
             #[serde(default)]
             capacity: usize,
             #[serde(default)]
+            memory_budget: Option<u64>,
+            #[serde(default)]
             partition_selection: Option<PartitionSelectionReport>,
         }
         let wire = WireExplain::deserialize(deserializer)?;
@@ -578,6 +591,7 @@ impl<'de> Deserialize<'de> for ExplainResult {
             warnings: wire.warnings,
             uploads: wire.uploads,
             capacity: wire.capacity,
+            memory_budget: wire.memory_budget,
             partition_selection: wire.partition_selection,
         })
     }

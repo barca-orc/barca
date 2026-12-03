@@ -12,11 +12,11 @@ impl UpsertEstimate {
     pub async fn prepare(conn: &Connection) -> Result<Self, libsql::Error> {
         db::prepare(
             conn,
-            "INSERT INTO cost_estimates (node_id, base_id, estimate_seconds, cpu_seconds, max_rss_bytes, samples, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))
+            "INSERT INTO cost_estimates (node_id, base_id, estimate_seconds, cpu_seconds, max_rss_bytes, samples, memory_bytes, memory_samples, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'))
          ON CONFLICT(node_id) DO UPDATE SET
              estimate_seconds = ?3, cpu_seconds = ?4, max_rss_bytes = ?5,
-             samples = ?6, updated_at = datetime('now')",
+             samples = ?6, memory_bytes = ?7, memory_samples = ?8, updated_at = datetime('now')",
         )
         .await
         .map(Self)
@@ -36,6 +36,8 @@ impl UpsertEstimate {
                 est.cpu_seconds.to_string(),
                 est.max_rss_bytes.to_string(),
                 est.samples.to_string(),
+                est.memory_bytes.to_string(),
+                est.memory_samples.to_string(),
             ])
             .await
     }
@@ -63,8 +65,7 @@ pub(super) async fn cost_estimates_on(
     conn: &libsql::Connection,
     ids: Option<&[String]>,
 ) -> Result<Vec<(String, barca_model::node_estimate::NodeEstimate)>, BarcaError> {
-    let columns =
-        "SELECT node_id, estimate_seconds, cpu_seconds, max_rss_bytes, samples FROM cost_estimates";
+    let columns = "SELECT node_id, estimate_seconds, cpu_seconds, max_rss_bytes, samples, memory_bytes, memory_samples FROM cost_estimates";
     let queries = match ids {
         None => vec![(columns.to_owned(), Vec::new())],
         Some(ids) => ids
@@ -97,6 +98,10 @@ pub(super) async fn cost_estimates_on(
                     cpu_seconds: row.get::<f64>(2).unwrap_or(0.0),
                     max_rss_bytes: row.get::<i64>(3).unwrap_or(0).max(0) as u64,
                     samples: row.get::<i64>(4).unwrap_or(0).max(0) as u64,
+                    // NULL on a row written before 0.52: no memory estimate yet. The
+                    // high-water mark is not taken for one (#1152).
+                    memory_bytes: row.get::<i64>(5).unwrap_or(0).max(0) as u64,
+                    memory_samples: row.get::<i64>(6).unwrap_or(0).max(0) as u64,
                 },
             ));
         }
@@ -119,11 +124,11 @@ pub(crate) async fn upsert_cost_estimates(
     for (node_id, est) in estimates {
         let base = barca_model::StepId::parse(node_id).base_id().to_string();
         conn.execute(
-            "INSERT INTO cost_estimates (node_id, base_id, estimate_seconds, cpu_seconds, max_rss_bytes, samples, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))
+            "INSERT INTO cost_estimates (node_id, base_id, estimate_seconds, cpu_seconds, max_rss_bytes, samples, memory_bytes, memory_samples, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'))
              ON CONFLICT(node_id) DO UPDATE SET
                  estimate_seconds = ?3, cpu_seconds = ?4, max_rss_bytes = ?5,
-                 samples = ?6, updated_at = datetime('now')",
+                 samples = ?6, memory_bytes = ?7, memory_samples = ?8, updated_at = datetime('now')",
             [
                 node_id.clone(),
                 base,
@@ -131,6 +136,8 @@ pub(crate) async fn upsert_cost_estimates(
                 est.cpu_seconds.to_string(),
                 est.max_rss_bytes.to_string(),
                 est.samples.to_string(),
+                est.memory_bytes.to_string(),
+                est.memory_samples.to_string(),
             ],
         )
         .await
@@ -156,6 +163,8 @@ mod tests {
             cpu_seconds: s * 0.9,
             max_rss_bytes: 1024,
             samples: n,
+            memory_bytes: 900,
+            memory_samples: n,
         };
         upsert_cost_estimates(
             &db_path,
@@ -173,6 +182,7 @@ mod tests {
         assert!((fetch.1.estimate_seconds - 0.25).abs() < 1e-9);
         assert_eq!(fetch.1.samples, 3);
         assert_eq!(fetch.1.max_rss_bytes, 1024);
+        assert_eq!((fetch.1.memory_bytes, fetch.1.memory_samples), (900, 3));
 
         // Upsert overwrites the same node rather than inserting a duplicate.
         upsert_cost_estimates(&db_path, &[("f.py:report".to_string(), est(1.5, 2))])

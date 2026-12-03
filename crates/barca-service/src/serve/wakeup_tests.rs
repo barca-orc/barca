@@ -63,6 +63,18 @@ impl Run {
         weight: u32,
         python: &Path,
     ) -> Run {
+        Self::start_with_memory(capacity, name, origin, weight, None, python)
+    }
+
+    /// [`Self::start`], with `memory` bytes as the step's recorded memory estimate (#1152).
+    fn start_with_memory(
+        capacity: &Arc<SharedCapacity>,
+        name: &str,
+        origin: Origin,
+        weight: u32,
+        memory: Option<u64>,
+        python: &Path,
+    ) -> Run {
         let source = format!(
             "from barca import asset\n\n@asset(weight={weight})\ndef step():\n    return 1\n"
         );
@@ -90,6 +102,7 @@ impl Run {
             pool_size: 1,
             sensor_pool: 1,
             capacity: capacity.total() as usize,
+            memory_budget: None,
             host: Arc::new(ServeHost::new(
                 Some(capacity.clone()),
                 Arc::new(SharedSteps::new()),
@@ -106,6 +119,18 @@ impl Run {
         let task = tokio::spawn(async move {
             let mut pool = WorkerPool::start(config)?;
             let mut cost = CostModel::new();
+            if let Some(bytes) = memory {
+                cost.seed([(
+                    "p.py:step".to_string(),
+                    barca_model::node_estimate::NodeEstimate {
+                        estimate_seconds: 1.0,
+                        samples: 1,
+                        memory_bytes: bytes,
+                        memory_samples: 1,
+                        ..Default::default()
+                    },
+                )]);
+            }
             let ended = pool
                 .run_phase(&mut coord, &mut cost, None, None, &stop)
                 .await;
@@ -321,4 +346,116 @@ async fn a_scheduled_step_behind_its_share_takes_what_fits_with_no_other_event()
     assert_eq!(waiting(&capacity), [r.id.as_str()]);
     s.stop().await;
     r.stop().await;
+}
+
+// A memory budget (#1152): when memory comes back, or is held only by steps waiting for their
+// `parallel()` branches, the run whose step waits for it takes it with no other event.
+
+fn held_memory(capacity: &SharedCapacity, run_id: &str) -> u64 {
+    capacity
+        .snapshot()
+        .runs
+        .iter()
+        .find(|r| r.run_id == run_id)
+        .map_or(0, |r| r.memory_bytes)
+}
+
+fn with_memory_budget(total: usize, bytes: u64) -> Arc<SharedCapacity> {
+    Arc::new(
+        SharedCapacity::with_admission(total, "[server] capacity", Admission::FirstCome)
+            .with_memory_budget(bytes, "[server] memory_budget"),
+    )
+}
+
+fn load(weight: u32, memory: u64) -> crate::run_host::Load {
+    crate::run_host::Load {
+        weight,
+        memory,
+        parked: 0,
+    }
+}
+
+/// Capacity 4, a memory budget of 10. A holds 8 of it; the engine's run S has a step of weight 1
+/// whose estimate is 6: its weight fits, its memory does not, and it waits for memory. A's step
+/// ends and gives its memory back: S takes it, on its own.
+#[tokio::test(start_paused = true)]
+async fn a_step_waiting_for_memory_takes_it_when_it_comes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let python = idle_python(dir.path());
+    let capacity = with_memory_budget(4, 10);
+    assert!(
+        capacity
+            .release_and_try_acquire("A", Default::default(), "a", load(1, 8), Origin::Requested)
+            .admitted()
+    );
+    let s = Run::start_with_memory(&capacity, "S", Requested, 1, Some(6), &python);
+    settle().await;
+    let line = capacity.snapshot().waiting;
+    assert_eq!(line.len(), 1);
+    assert_eq!(line[0].run_id, s.id);
+    assert_eq!(line[0].memory_bytes, Some(6));
+    assert_eq!(line[0].waiting_for, super::capacity::CapacityWait::Memory);
+    // Some time passes with nothing happening: S still waits.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    settle().await;
+    assert_eq!(held_memory(&capacity, &s.id), 0);
+
+    capacity.release_load("A", load(1, 8));
+    assert!(
+        holds_within(&capacity, &s.id, 1, Duration::from_secs(1)).await,
+        "memory came back and S's step fits, but S still waits: {:?}",
+        capacity.snapshot()
+    );
+    assert_eq!(held_memory(&capacity, &s.id), 6);
+    assert!(waiting(&capacity).is_empty());
+    s.stop().await;
+}
+
+/// The same budget. A's step holds 8 and stops in `parallel()`: its memory is parked. With no
+/// step running that could give memory back, S's step goes in without waiting for one.
+#[tokio::test(start_paused = true)]
+async fn a_step_is_not_held_back_by_memory_parked_in_parallel() {
+    let dir = tempfile::tempdir().unwrap();
+    let python = idle_python(dir.path());
+    let capacity = with_memory_budget(4, 10);
+    assert!(
+        capacity
+            .release_and_try_acquire("A", Default::default(), "a", load(1, 8), Origin::Requested)
+            .admitted()
+    );
+    let s = Run::start_with_memory(&capacity, "S", Requested, 1, Some(6), &python);
+    settle().await;
+    assert_eq!(waiting(&capacity), [s.id.as_str()]);
+
+    capacity.force_load(
+        "A",
+        crate::run_host::Load {
+            weight: 0,
+            memory: 0,
+            parked: 8,
+        },
+    );
+    assert!(
+        holds_within(&capacity, &s.id, 1, Duration::from_secs(1)).await,
+        "only parked memory is held, but S still waits: {:?}",
+        capacity.snapshot()
+    );
+    assert_eq!(capacity.snapshot().memory_in_use, 14);
+    s.stop().await;
+}
+
+/// A budget large enough for both: two runs whose steps take 4 each overlap.
+#[tokio::test(start_paused = true)]
+async fn steps_that_fit_the_memory_budget_together_overlap() {
+    let dir = tempfile::tempdir().unwrap();
+    let python = idle_python(dir.path());
+    let capacity = with_memory_budget(4, 10);
+    let a = Run::start_with_memory(&capacity, "A", Requested, 1, Some(4), &python);
+    let b = Run::start_with_memory(&capacity, "B", Requested, 1, Some(4), &python);
+    settle().await;
+    assert_eq!(held_memory(&capacity, &a.id), 4);
+    assert_eq!(held_memory(&capacity, &b.id), 4);
+    assert!(waiting(&capacity).is_empty());
+    a.stop().await;
+    b.stop().await;
 }

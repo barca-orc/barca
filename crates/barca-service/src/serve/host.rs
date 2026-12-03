@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::capacity::{Origin, SharedCapacity};
 use super::claims::{self, Claim, SharedSteps};
-use crate::run_host::{Admit, RunHost, SharedBudget, StepClaim, StepKey};
+use crate::run_host::{Admit, Load, RunHost, SharedBudget, StepClaim, StepKey};
 
 /// A run of `barca serve`: admitted against the server's capacity as well as its own, and
 /// waiting for an asset step another of the server's runs is computing instead of computing it
@@ -56,6 +56,7 @@ impl RunHost for ServeHost {
         self.capacity.as_ref().map(|c| SharedBudget {
             total: c.total(),
             source: c.source(),
+            memory: c.memory_budget(),
         })
     }
     fn capacity_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
@@ -67,12 +68,15 @@ impl RunHost for ServeHost {
             None => weight,
         }
     }
+    fn memory_of(&self, bytes: u64) -> u64 {
+        self.capacity.as_ref().map_or(0, |c| c.memory_of(bytes))
+    }
     fn capacity_in_use(&self) -> u32 {
         self.capacity.as_ref().map_or(0, |c| c.snapshot().in_use)
     }
-    fn try_acquire(&self, run_id: &str, release: u32, node: &str, weight: u32) -> Admit {
+    fn try_acquire(&self, run_id: &str, release: Load, node: &str, want: Load) -> Admit {
         match &self.capacity {
-            Some(c) => c.release_and_try_acquire(run_id, release, node, weight, self.origin),
+            Some(c) => c.release_and_try_acquire(run_id, release, node, want, self.origin),
             None => Admit::Admitted,
         }
     }
@@ -81,14 +85,14 @@ impl RunHost for ServeHost {
             c.withdraw(run_id);
         }
     }
-    fn release_capacity(&self, run_id: &str, weight: u32) {
+    fn release_capacity(&self, run_id: &str, load: Load) {
         if let Some(c) = &self.capacity {
-            c.release(run_id, weight);
+            c.release_load(run_id, load);
         }
     }
-    fn force_capacity(&self, run_id: &str, weight: u32) {
+    fn force_capacity(&self, run_id: &str, load: Load) {
         if let Some(c) = &self.capacity {
-            c.force(run_id, weight);
+            c.force_load(run_id, load);
         }
     }
     fn leave_capacity(&self, run_id: &str) {

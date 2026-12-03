@@ -48,6 +48,13 @@
 //! be leased to a worker that is starting), and running steps finish (or fail, or the run is
 //! cancelled), giving their weight back. A run that ends gives back everything it held and
 //! leaves the line ([`SharedCapacity::leave`]).
+//!
+//! With a memory budget (`[server] memory_budget`, #1152) a step is admitted only when its
+//! memory estimate also fits what is left of the budget ([`crate::coordinator::memory_fits`]):
+//! the same line, the same wake-ups, a second sum beside the weights. An estimate counts for at
+//! most the whole budget, a step with no estimate for nothing, and memory held only by steps
+//! stopped in `parallel()` (`parked`) never holds a step back: it comes back only once their
+//! branches run.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
@@ -55,7 +62,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::run_host::Admit;
+use crate::run_host::{Admit, Load};
 
 use serde::{Deserialize, Serialize};
 
@@ -135,6 +142,9 @@ pub struct SharedCapacity {
     /// Of the capacity's time, what scheduled runs get at least while requested and scheduled
     /// steps both wait for it (`[server] scheduled_share`, #1105). 0 gives them none.
     scheduled_share: f64,
+    /// The memory the estimates of the steps admitted may add up to (`[server] memory_budget`,
+    /// #1152). `None`: memory is not counted.
+    memory_budget: Option<(u64, &'static str)>,
     inner: Mutex<Inner>,
     /// Bumped whenever weight is given back or the line moves: the runs waiting try again.
     changed: tokio::sync::watch::Sender<u64>,
@@ -143,8 +153,12 @@ pub struct SharedCapacity {
 #[derive(Debug, Default)]
 struct Inner {
     in_use: u32,
-    /// Weight held by run id.
-    held: BTreeMap<String, u32>,
+    /// The memory estimates of the steps admitted, all runs together, and of them what steps
+    /// stopped in `parallel()` hold (#1152). 0 without a memory budget.
+    memory_in_use: u64,
+    memory_parked: u64,
+    /// What each run holds, by run id.
+    held: BTreeMap<String, Load>,
     /// The runs waiting for their head step, in the order they asked.
     line: VecDeque<Ticket>,
     /// The order in which runs first asked, by run id: runs of one origin go in this order.
@@ -213,6 +227,8 @@ struct Ticket {
     run_id: String,
     node: String,
     weight: u32,
+    /// The step's memory estimate, at most the budget (0 without one, or without an estimate).
+    memory: u64,
     origin: Origin,
     since: Instant,
 }
@@ -233,6 +249,20 @@ pub struct CapacitySnapshot {
     pub scheduled_max_wait_seconds: Option<u64>,
     /// The weight the steps running now (or being leased) take, all runs together.
     pub in_use: u32,
+    /// The memory budget every run shares (`[server] memory_budget`), in bytes; `null` when
+    /// there is none (#1152).
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub memory_budget: Option<u64>,
+    /// Where `memory_budget` came from: `BARCA_SERVER_MEMORY_BUDGET` or `[server]
+    /// memory_budget`; `null` when there is none.
+    #[serde(default)]
+    pub memory_budget_source: Option<String>,
+    /// The memory estimates of the steps running now (or being leased), all runs together, in
+    /// bytes: estimates from recorded peaks, not what the steps use now. 0 without a budget.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub memory_in_use: u64,
     /// The weight each run holds, by run id (runs holding nothing are left out).
     pub runs: Vec<HeldWeight>,
     /// The steps waiting for weight to come free, in the order they are admitted.
@@ -255,6 +285,10 @@ pub struct CapacitySnapshot {
 pub struct HeldWeight {
     pub run_id: String,
     pub weight: u32,
+    /// The memory estimates of the run's steps, in bytes (0 without a memory budget).
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub memory_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -269,6 +303,32 @@ pub struct WaitingStep {
     /// Whether its run was requested or scheduled: under `requested_first`, a requested run's
     /// step goes ahead of a scheduled run's that has not waited `scheduled_max_wait_seconds`.
     pub origin: Origin,
+    /// Under a memory budget, the step's memory estimate in bytes (at most the budget); `null`
+    /// without a budget or when the step has no estimate (#1152).
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub memory_bytes: Option<u64>,
+    /// Why it waits now: `weight` (its weight does not fit what is left of the capacity),
+    /// `memory` (its weight fits, its memory estimate does not fit what is left of the memory
+    /// budget) or `turn` (it fits, and waits for a step ahead of it in the line).
+    #[serde(default = "CapacityWait::default_turn")]
+    pub waiting_for: CapacityWait,
+}
+
+/// Why a step waits for the shared capacity ([`WaitingStep::waiting_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityWait {
+    Weight,
+    Memory,
+    Turn,
+}
+
+impl CapacityWait {
+    fn default_turn() -> Self {
+        CapacityWait::Turn
+    }
 }
 
 impl SharedCapacity {
@@ -286,6 +346,7 @@ impl SharedCapacity {
             source,
             admission,
             scheduled_share: 0.0,
+            memory_budget: None,
             inner: Mutex::new(Inner::default()),
             changed,
         }
@@ -309,6 +370,48 @@ impl SharedCapacity {
         let [requested, scheduled] = inner.used_at(now);
         let total = requested + scheduled;
         total > 0.0 && scheduled < self.scheduled_share * total
+    }
+
+    /// Count the memory estimates of the steps admitted against `bytes`, set by `source`
+    /// (`[server] memory_budget`, #1152).
+    pub fn with_memory_budget(mut self, bytes: u64, source: &'static str) -> Self {
+        self.memory_budget = Some((bytes.max(1), source));
+        self
+    }
+
+    /// The memory budget, in bytes, when there is one.
+    pub fn memory_budget(&self) -> Option<u64> {
+        self.memory_budget.map(|(bytes, _)| bytes)
+    }
+
+    /// What a step whose memory estimate is `bytes` counts for: at most the whole budget, 0
+    /// without one.
+    pub(crate) fn memory_of(&self, bytes: u64) -> u64 {
+        self.memory_budget().map_or(0, |budget| bytes.min(budget))
+    }
+
+    /// Whether `memory` (already [`Self::memory_of`]) fits what is left of the memory budget
+    /// ([`crate::coordinator::memory_fits`]); always without one.
+    fn memory_fits(&self, inner: &Inner, memory: u64) -> bool {
+        self.memory_budget().is_none_or(|budget| {
+            barca_engine::coordinator::memory_fits(
+                inner.memory_in_use.saturating_sub(inner.memory_parked),
+                inner.memory_parked,
+                memory,
+                budget,
+            )
+        })
+    }
+
+    /// Why `t` waits ([`CapacityWait`]).
+    fn waiting_for(&self, inner: &Inner, t: &Ticket) -> CapacityWait {
+        if inner.in_use + t.weight > self.total {
+            CapacityWait::Weight
+        } else if !self.memory_fits(inner, t.memory) {
+            CapacityWait::Memory
+        } else {
+            CapacityWait::Turn
+        }
     }
 
     pub fn admission(&self) -> Admission {
@@ -437,7 +540,7 @@ impl SharedCapacity {
     /// false. This is the verdict alone: a run that waits asks through
     /// [`Self::release_and_try_acquire`], whose refusal says when to ask again.
     pub fn try_acquire_as(&self, run_id: &str, node: &str, weight: u32, origin: Origin) -> bool {
-        self.release_and_try_acquire(run_id, 0, node, weight, origin)
+        self.release_and_try_acquire(run_id, Load::default(), node, Load::weight(weight), origin)
             .admitted()
     }
 
@@ -450,14 +553,15 @@ impl SharedCapacity {
     pub fn release_and_try_acquire(
         &self,
         run_id: &str,
-        release: u32,
+        release: Load,
         node: &str,
-        weight: u32,
+        want: Load,
         origin: Origin,
     ) -> Admit {
-        self.release_and_try_acquire_at(run_id, release, node, weight, origin, Instant::now())
+        self.release_and_try_acquire_load_at(run_id, release, node, want, origin, Instant::now())
     }
 
+    #[cfg(test)]
     fn release_and_try_acquire_at(
         &self,
         run_id: &str,
@@ -467,7 +571,27 @@ impl SharedCapacity {
         origin: Origin,
         now: Instant,
     ) -> Admit {
-        let weight = self.weight_of(weight);
+        self.release_and_try_acquire_load_at(
+            run_id,
+            Load::weight(release),
+            node,
+            Load::weight(weight),
+            origin,
+            now,
+        )
+    }
+
+    fn release_and_try_acquire_load_at(
+        &self,
+        run_id: &str,
+        release: Load,
+        node: &str,
+        want: Load,
+        origin: Origin,
+        now: Instant,
+    ) -> Admit {
+        let weight = self.weight_of(want.weight);
+        let memory = self.memory_of(want.memory);
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
         inner.accrue(now);
@@ -475,7 +599,7 @@ impl SharedCapacity {
         let released = Self::give_back(inner, run_id, release);
         // A step that takes nothing does not wait in the line: it is admitted at once, and
         // the run's place is not held by it.
-        if weight == 0 {
+        if weight == 0 && memory == 0 {
             let was_in_line = match inner.line.iter().position(|t| t.run_id == run_id) {
                 Some(at) => {
                     inner.line.remove(at);
@@ -497,6 +621,7 @@ impl SharedCapacity {
                 let ticket = &mut inner.line[at];
                 ticket.node = node.to_string();
                 ticket.weight = weight;
+                ticket.memory = memory;
                 ticket.origin = origin;
                 true
             }
@@ -505,6 +630,7 @@ impl SharedCapacity {
                     run_id: run_id.to_string(),
                     node: node.to_string(),
                     weight,
+                    memory,
                     origin,
                     since: now,
                 });
@@ -514,12 +640,20 @@ impl SharedCapacity {
         let front = self
             .front(inner, now)
             .expect("the ticket was just put in line");
-        let admitted = inner.line[front].run_id == run_id && inner.in_use + weight <= self.total;
+        let admitted = inner.line[front].run_id == run_id
+            && inner.in_use + weight <= self.total
+            && self.memory_fits(inner, memory);
         if admitted {
             inner.line.remove(front);
-            inner.in_use += weight;
-            inner.in_use_by[slot(origin)] += weight;
-            *inner.held.entry(run_id.to_string()).or_default() += weight;
+            Self::take(
+                inner,
+                run_id,
+                Load {
+                    weight,
+                    memory,
+                    parked: 0,
+                },
+            );
         }
         // Weight came back that this run did not take, or the line moved: the next in line may
         // fit what is left.
@@ -535,22 +669,38 @@ impl SharedCapacity {
         }
     }
 
-    /// Take `weight` off what `run_id` holds. True when anything was given back.
-    fn give_back(inner: &mut Inner, run_id: &str, weight: u32) -> bool {
-        if weight == 0 {
+    /// Add `load` to what `run_id` holds, whether or not it fits.
+    fn take(inner: &mut Inner, run_id: &str, load: Load) {
+        inner.in_use += load.weight;
+        let by = slot(inner.origin_of(run_id));
+        inner.in_use_by[by] += load.weight;
+        inner.memory_in_use += load.memory;
+        inner.memory_parked += load.parked;
+        let held = inner.held.entry(run_id.to_string()).or_default();
+        *held = held.plus(load);
+    }
+
+    /// Take `load` off what `run_id` holds (no more than it holds). True when anything was
+    /// given back.
+    fn give_back(inner: &mut Inner, run_id: &str, load: Load) -> bool {
+        if load.is_zero() {
             return false;
         }
-        let held = inner.held.get(run_id).copied().unwrap_or(0);
-        let weight = weight.min(held);
-        inner.in_use = inner.in_use.saturating_sub(weight);
+        let held = inner.held.get(run_id).copied().unwrap_or_default();
+        // What of `load` the run holds, part by part.
+        let load = held.beyond(held.beyond(load));
+        inner.in_use = inner.in_use.saturating_sub(load.weight);
         let by = slot(inner.origin_of(run_id));
-        inner.in_use_by[by] = inner.in_use_by[by].saturating_sub(weight);
-        if held == weight {
+        inner.in_use_by[by] = inner.in_use_by[by].saturating_sub(load.weight);
+        inner.memory_in_use = inner.memory_in_use.saturating_sub(load.memory);
+        inner.memory_parked = inner.memory_parked.saturating_sub(load.parked);
+        let left = held.beyond(load);
+        if left.is_zero() {
             inner.held.remove(run_id);
         } else {
-            inner.held.insert(run_id.to_string(), held - weight);
+            inner.held.insert(run_id.to_string(), left);
         }
-        weight > 0
+        !load.is_zero()
     }
 
     /// Take `run_id` out of the line: its head step no longer waits for this capacity (it does
@@ -569,40 +719,51 @@ impl SharedCapacity {
 
     /// Give back `weight` of what `run_id` holds.
     pub fn release(&self, run_id: &str, weight: u32) {
-        if weight == 0 {
+        self.release_load(run_id, Load::weight(weight));
+    }
+
+    /// Give back `load` of what `run_id` holds.
+    pub fn release_load(&self, run_id: &str, load: Load) {
+        if load.is_zero() {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
         inner.accrue(Instant::now());
-        Self::give_back(&mut inner, run_id, weight);
+        Self::give_back(&mut inner, run_id, load);
         drop(inner);
         self.notify();
     }
 
-    /// Take `weight` for `run_id` whether or not it fits: a step resumed after its
-    /// `parallel()` branches, which had its weight while it waited. They gave back at least as
-    /// much a moment before, so this goes over the capacity only when another run was admitted
-    /// in between, and only until that step or this one ends.
+    /// Take `weight` for `run_id` whether or not it fits: see [`Self::force_load`].
     pub fn force(&self, run_id: &str, weight: u32) {
-        if weight == 0 {
+        self.force_load(run_id, Load::weight(weight));
+    }
+
+    /// Take `load` for `run_id` whether or not it fits: a step resumed after its `parallel()`
+    /// branches, which had its weight while it waited. They gave back at least as much a
+    /// moment before, so this goes over the capacity only when another run was admitted in
+    /// between, and only until that step or this one ends. Also how a step stopped in
+    /// `parallel()` parks its memory (`load.parked`): what running steps hold falls, which can
+    /// let the step at the front in, so the waiting runs are told.
+    pub fn force_load(&self, run_id: &str, load: Load) {
+        if load.is_zero() {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
         inner.accrue(Instant::now());
-        inner.in_use += weight;
-        let by = slot(inner.origin_of(run_id));
-        inner.in_use_by[by] += weight;
-        *inner.held.entry(run_id.to_string()).or_default() += weight;
+        Self::take(&mut inner, run_id, load);
+        drop(inner);
+        if load.parked > 0 {
+            self.notify();
+        }
     }
 
     /// `run_id` ended: give back all it holds and leave the line.
     pub fn leave(&self, run_id: &str) {
         let mut inner = self.inner.lock().unwrap();
         inner.accrue(Instant::now());
-        let held = inner.held.remove(run_id).unwrap_or(0);
-        inner.in_use = inner.in_use.saturating_sub(held);
-        let by = slot(inner.origin_of(run_id));
-        inner.in_use_by[by] = inner.in_use_by[by].saturating_sub(held);
+        let held = inner.held.get(run_id).copied().unwrap_or_default();
+        Self::give_back(&mut inner, run_id, held);
         inner.line.retain(|t| t.run_id != run_id);
         inner.order.remove(run_id);
         inner.origin.remove(run_id);
@@ -629,13 +790,17 @@ impl SharedCapacity {
             admission: self.admission.as_str().to_string(),
             scheduled_max_wait_seconds: self.admission.max_wait_seconds(),
             in_use: inner.in_use,
+            memory_budget: self.memory_budget(),
+            memory_budget_source: self.memory_budget.map(|(_, source)| source.to_string()),
+            memory_in_use: inner.memory_in_use,
             runs: inner
                 .held
                 .iter()
-                .filter(|(_, w)| **w > 0)
-                .map(|(run_id, weight)| HeldWeight {
+                .filter(|(_, held)| held.weight > 0 || held.memory > 0)
+                .map(|(run_id, held)| HeldWeight {
                     run_id: run_id.clone(),
-                    weight: *weight,
+                    weight: held.weight,
+                    memory_bytes: held.memory,
                 })
                 .collect(),
             waiting: at
@@ -649,6 +814,9 @@ impl SharedCapacity {
                         .round()
                         / 10.0,
                     origin: t.origin,
+                    memory_bytes: (self.memory_budget.is_some() && t.memory > 0)
+                        .then_some(t.memory),
+                    waiting_for: self.waiting_for(&inner, t),
                 })
                 .collect(),
         }
@@ -750,7 +918,8 @@ mod tests {
             s.runs,
             [HeldWeight {
                 run_id: "c".into(),
-                weight: 1
+                weight: 1,
+                memory_bytes: 0,
             }]
         );
     }
@@ -1062,8 +1231,8 @@ mod tests {
             inner.used = [90.0, 10.0];
             inner.accrued_at = Some(base);
             inner.in_use_by = [1, 1];
-            inner.held.insert("a".to_string(), 1);
-            inner.held.insert("s1".to_string(), 1);
+            inner.held.insert("a".to_string(), Load::weight(1));
+            inner.held.insert("s1".to_string(), Load::weight(1));
             inner.origin.insert("a".to_string(), Requested);
             inner.origin.insert("s1".to_string(), Scheduled);
             inner.in_use = 2;
@@ -1370,8 +1539,14 @@ mod tests {
         assert!(cap.try_acquire_as("sched", "s1", 1, Scheduled));
         assert!(!cap.try_acquire_as("req", "r1", 1, Requested));
         assert!(
-            !cap.release_and_try_acquire("sched", 1, "s2", 1, Scheduled)
-                .admitted()
+            !cap.release_and_try_acquire(
+                "sched",
+                Load::weight(1),
+                "s2",
+                Load::weight(1),
+                Scheduled
+            )
+            .admitted()
         );
         assert!(cap.try_acquire_as("req", "r1", 1, Requested));
         for n in 2..6 {
@@ -1380,8 +1555,14 @@ mod tests {
                 "still held"
             );
             assert!(
-                cap.release_and_try_acquire("req", 1, &format!("r{n}"), 1, Requested)
-                    .admitted()
+                cap.release_and_try_acquire(
+                    "req",
+                    Load::weight(1),
+                    &format!("r{n}"),
+                    Load::weight(1),
+                    Requested
+                )
+                .admitted()
             );
         }
         assert_eq!(cap.snapshot().in_use, 1);
@@ -1400,8 +1581,14 @@ mod tests {
         assert!(!cap.try_acquire_as("req", "r1", 3, Requested), "2 + 3 > 4");
         // The scheduled step ends; its next asks with the release and goes behind.
         assert!(
-            !cap.release_and_try_acquire("sched", 2, "s2", 2, Scheduled)
-                .admitted()
+            !cap.release_and_try_acquire(
+                "sched",
+                Load::weight(2),
+                "s2",
+                Load::weight(2),
+                Scheduled
+            )
+            .admitted()
         );
         assert!(cap.try_acquire_as("req", "r1", 3, Requested));
         assert!(
@@ -1410,8 +1597,14 @@ mod tests {
         );
         for n in 2..5 {
             assert!(
-                cap.release_and_try_acquire("req", 3, &format!("r{n}"), 3, Requested)
-                    .admitted()
+                cap.release_and_try_acquire(
+                    "req",
+                    Load::weight(3),
+                    &format!("r{n}"),
+                    Load::weight(3),
+                    Requested
+                )
+                .admitted()
             );
             assert!(!cap.try_acquire_as("sched", "s2", 2, Scheduled));
         }
@@ -1427,7 +1620,7 @@ mod tests {
         );
         // A light requested step goes first, and the scheduled step that waits fits beside it.
         assert!(
-            cap.release_and_try_acquire("req", 3, "r5", 1, Requested)
+            cap.release_and_try_acquire("req", Load::weight(3), "r5", Load::weight(1), Requested)
                 .admitted()
         );
         assert!(cap.try_acquire_as("sched", "s2", 2, Scheduled));
@@ -1441,8 +1634,14 @@ mod tests {
         assert!(!cap.try_acquire_as("s2", "b1", 1, Scheduled));
         for n in 2..5 {
             assert!(
-                cap.release_and_try_acquire("s1", 1, &format!("a{n}"), 1, Scheduled)
-                    .admitted()
+                cap.release_and_try_acquire(
+                    "s1",
+                    Load::weight(1),
+                    &format!("a{n}"),
+                    Load::weight(1),
+                    Scheduled
+                )
+                .admitted()
             );
             assert!(!cap.try_acquire_as("s2", "b1", 1, Scheduled));
         }
@@ -1463,7 +1662,7 @@ mod tests {
         // The scheduled run's next step asks with its release, after the requested one: it
         // waits behind it.
         assert!(
-            !cap.release_and_try_acquire("s1", 1, "a2", 1, Scheduled)
+            !cap.release_and_try_acquire("s1", Load::weight(1), "a2", Load::weight(1), Scheduled)
                 .admitted()
         );
         assert!(cap.try_acquire_as("r", "b1", 1, Requested));
@@ -1537,5 +1736,177 @@ mod tests {
                 walls[walls.len() / 2]
             );
         }
+    }
+
+    // A memory budget (#1152).
+
+    /// A load of `weight` and `memory` bytes.
+    fn load(weight: u32, memory: u64) -> Load {
+        Load {
+            weight,
+            memory,
+            parked: 0,
+        }
+    }
+
+    /// Capacity 4, a memory budget of 10 bytes, first come, first served.
+    fn with_memory() -> SharedCapacity {
+        first_come(4, "[server] capacity").with_memory_budget(10, "[server] memory_budget")
+    }
+
+    impl SharedCapacity {
+        fn ask(&self, run_id: &str, node: &str, want: Load) -> bool {
+            self.release_and_try_acquire(run_id, Load::default(), node, want, Origin::Requested)
+                .admitted()
+        }
+
+        fn waits(&self) -> Vec<(String, CapacityWait)> {
+            self.snapshot()
+                .waiting
+                .into_iter()
+                .map(|w| (w.run_id, w.waiting_for))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn steps_whose_estimates_do_not_fit_together_run_one_after_the_other() {
+        let cap = with_memory();
+        assert!(cap.ask("a", "big", load(1, 6)));
+        // The weight fits (2 of 4), the memory does not (6 + 6 of 10).
+        assert!(!cap.ask("b", "big", load(1, 6)));
+        assert_eq!(cap.waits(), [("b".to_string(), CapacityWait::Memory)]);
+        let s = cap.snapshot();
+        assert_eq!(
+            (s.in_use, s.memory_in_use, s.memory_budget),
+            (1, 6, Some(10))
+        );
+        assert_eq!(s.waiting[0].memory_bytes, Some(6));
+        assert_eq!(s.runs[0].memory_bytes, 6);
+        // a's step ends: b's estimate fits now.
+        cap.release_load("a", load(1, 6));
+        assert!(cap.ask("b", "big", load(1, 6)));
+        assert_eq!(cap.snapshot().memory_in_use, 6);
+    }
+
+    #[test]
+    fn steps_whose_estimates_fit_together_overlap() {
+        let cap = with_memory();
+        assert!(cap.ask("a", "x", load(1, 4)));
+        assert!(cap.ask("b", "y", load(1, 4)));
+        assert!(!cap.ask("c", "z", load(1, 4)), "4 + 4 + 4 of 10");
+        assert_eq!(cap.snapshot().memory_in_use, 8);
+    }
+
+    #[test]
+    fn a_step_with_no_estimate_is_not_held_back_by_memory() {
+        let cap = with_memory();
+        assert!(cap.ask("a", "x", load(1, 10)));
+        assert!(cap.ask("b", "unmeasured", load(1, 0)));
+        // Weight still counts: 2 of 4 in use, and the weight of 3 does not fit.
+        assert!(!cap.ask("c", "unmeasured", load(3, 0)));
+        assert_eq!(cap.waits(), [("c".to_string(), CapacityWait::Weight)]);
+    }
+
+    #[test]
+    fn a_step_larger_than_the_budget_runs_alone_rather_than_never() {
+        let cap = with_memory();
+        assert_eq!(cap.memory_of(25), 10);
+        assert!(cap.ask("a", "small", load(1, 2)));
+        assert!(!cap.ask("b", "huge", load(1, 25)));
+        cap.release_load("a", load(1, 2));
+        assert!(cap.ask("b", "huge", load(1, 25)));
+        // It counts as the whole budget: a step with an estimate waits for it.
+        assert_eq!(cap.snapshot().memory_in_use, 10);
+        assert!(!cap.ask("a", "small", load(1, 2)));
+        cap.release_load("b", load(1, 10));
+        assert!(cap.ask("a", "small", load(1, 2)));
+    }
+
+    #[test]
+    fn a_waiting_run_is_told_when_memory_comes_back() {
+        let cap = with_memory();
+        let mut rx = cap.subscribe();
+        rx.borrow_and_update();
+        assert!(cap.ask("a", "x", load(1, 8)));
+        assert!(!cap.ask("b", "y", load(1, 8)));
+        assert!(!rx.has_changed().unwrap());
+        cap.release_load("a", load(0, 8));
+        assert!(rx.has_changed().unwrap(), "memory came back");
+    }
+
+    #[test]
+    fn memory_parked_by_a_step_in_parallel_keeps_counting_but_never_blocks_alone() {
+        let cap = with_memory();
+        let mut rx = cap.subscribe();
+        // A step of run p holds 6 and calls parallel(): its weight goes to its branches, its
+        // memory is parked.
+        assert!(cap.ask("p", "parent", load(1, 6)));
+        cap.release_load("p", load(1, 0));
+        rx.borrow_and_update();
+        cap.force_load(
+            "p",
+            Load {
+                weight: 0,
+                memory: 0,
+                parked: 6,
+            },
+        );
+        assert!(rx.has_changed().unwrap(), "parking lets a waiting step in");
+        // Another run's step of 3 fits beside the parked 6.
+        assert!(cap.ask("o", "other", load(1, 3)));
+        // A branch of 4 does not fit beside 6 parked and 3 running: the parked memory counts.
+        assert!(!cap.ask("p", "branch", load(1, 4)));
+        assert_eq!(cap.waits(), [("p".to_string(), CapacityWait::Memory)]);
+        // Once the only memory held is parked, the branch goes in: waiting for the parked
+        // memory would wait for ever.
+        cap.release_load("o", load(1, 3));
+        assert!(cap.ask("p", "branch", load(1, 4)));
+        let s = cap.snapshot();
+        assert_eq!(s.memory_in_use, 10);
+        // The branch ends and the parent resumes: its memory is running again.
+        cap.release_load(
+            "p",
+            Load {
+                weight: 1,
+                memory: 4,
+                parked: 6,
+            },
+        );
+        cap.force_load("p", load(1, 0));
+        assert_eq!(cap.snapshot().memory_in_use, 6);
+        assert!(!cap.ask("o", "other", load(1, 6)));
+        cap.leave("p");
+        let s = cap.snapshot();
+        assert_eq!((s.in_use, s.memory_in_use), (0, 0));
+        assert!(cap.ask("o", "other", load(1, 6)));
+    }
+
+    #[test]
+    fn a_step_that_fits_waits_its_turn_behind_one_that_does_not() {
+        let cap = with_memory();
+        assert!(cap.ask("a", "x", load(1, 6)));
+        assert!(!cap.ask("b", "big", load(1, 6)));
+        assert!(
+            !cap.ask("c", "small", load(1, 2)),
+            "behind b, though it fits"
+        );
+        assert_eq!(
+            cap.waits(),
+            [
+                ("b".to_string(), CapacityWait::Memory),
+                ("c".to_string(), CapacityWait::Turn)
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_memory_budget_memory_is_not_counted() {
+        let cap = first_come(4, "[server] capacity");
+        assert_eq!(cap.memory_of(1 << 40), 0);
+        assert!(cap.ask("a", "x", load(1, cap.memory_of(1 << 40))));
+        assert!(cap.ask("b", "y", load(1, cap.memory_of(1 << 40))));
+        let s = cap.snapshot();
+        assert_eq!((s.memory_budget, s.memory_in_use), (None, 0));
     }
 }

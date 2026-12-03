@@ -575,6 +575,7 @@ fn test_config(run_id: &str, pool_size: usize) -> IoConfig {
         pool_size,
         sensor_pool: pool_size,
         capacity: pool_size,
+        memory_budget: None,
         host: crate::run_host::LocalHost::shared(),
         run_id: format!("{run_id}-{}", std::process::id()),
         datadog: None,
@@ -732,7 +733,7 @@ async fn the_workers_a_wave_needs_start_together_and_no_more() {
         // Heavy enough that each step is a batch of its own.
         let mut cost = CostModel::new();
         for i in 0..ready {
-            cost.observe(&format!("p.py:n{i}"), 5.0, 5.0, 0);
+            cost.observe(&format!("p.py:n{i}"), 5.0, 5.0, None);
         }
         let cancel = CancellationToken::new();
         pool.assign_ready(&mut coord, &cost, &cancel).await;
@@ -881,6 +882,7 @@ fn shutdown_terminates_all_workers_in_one_shared_grace_window() {
                 pool_size: n,
                 sensor_pool: n,
                 capacity: n,
+                memory_budget: None,
                 host: crate::run_host::LocalHost::shared(),
                 run_id: "test-shutdown".to_string(),
                 datadog: None,
@@ -909,6 +911,8 @@ fn shutdown_terminates_all_workers_in_one_shared_grace_window() {
             steps_dispatched: 0,
             share: None,
             steps: None,
+            reserved: HashMap::new(),
+            memory_waits: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -1018,6 +1022,7 @@ impl crate::run_host::RunHost for RecordingHost {
         Some(crate::run_host::SharedBudget {
             total: 1,
             source: "test",
+            memory: None,
         })
     }
     fn capacity_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
@@ -1032,22 +1037,31 @@ impl crate::run_host::RunHost for RecordingHost {
     fn try_acquire(
         &self,
         _run_id: &str,
-        release: u32,
+        release: crate::run_host::Load,
         node: &str,
-        weight: u32,
+        want: crate::run_host::Load,
     ) -> crate::run_host::Admit {
         let mut calls = self.calls.lock().unwrap();
-        calls.push(format!("ask {node} {weight}, give back {release}"));
+        calls.push(format!(
+            "ask {node} {}, give back {}",
+            want.weight, release.weight
+        ));
         crate::run_host::Admit::Admitted
     }
     fn withdraw(&self, _run_id: &str) {
         self.calls.lock().unwrap().push("withdraw".into());
     }
-    fn release_capacity(&self, _run_id: &str, weight: u32) {
-        self.calls.lock().unwrap().push(format!("release {weight}"));
+    fn release_capacity(&self, _run_id: &str, load: crate::run_host::Load) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("release {}", load.weight));
     }
-    fn force_capacity(&self, _run_id: &str, weight: u32) {
-        self.calls.lock().unwrap().push(format!("force {weight}"));
+    fn force_capacity(&self, _run_id: &str, load: crate::run_host::Load) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("force {}", load.weight));
     }
     fn leave_capacity(&self, _run_id: &str) {}
     fn shares_steps(&self) -> bool {
@@ -1097,7 +1111,7 @@ async fn a_step_that_ends_gives_its_weight_back_with_the_next_ask() {
             vec![],
         );
         // Heavy enough that each step is a batch of its own.
-        cost.observe(&format!("p.py:{name}"), 5.0, 5.0, 0);
+        cost.observe(&format!("p.py:{name}"), 5.0, 5.0, None);
     }
     pool.launch(sh("exec sleep 30"), 0).unwrap();
     let _client = connect_as(&pool.socket_path.clone(), Some(0)).await;
@@ -1151,7 +1165,7 @@ async fn a_plain_lease_does_not_take_keys_of_a_call() {
     // Cheap steps: the head's lease is sized to take several of the ready items.
     let mut cost = CostModel::new();
     for name in ["a", "b[k=0]", "c"] {
-        cost.observe(&format!("p.py:{name}"), 0.0001, 0.0001, 0);
+        cost.observe(&format!("p.py:{name}"), 0.0001, 0.0001, None);
     }
     coord.assign_calls(vec![(
         "b1".to_string(),
@@ -1271,4 +1285,214 @@ fn shutdown_resumes_a_stopped_worker_before_term() {
     }
     graceful_kill(&mut child);
     assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+// A run's own memory budget (`[execution] memory_budget`, #1152).
+
+/// A pool of `n` connected workers that never answer, under a memory budget of `budget`.
+async fn pool_with_memory(name: &str, n: usize, budget: u64) -> WorkerPool {
+    let mut config = test_config(name, n);
+    config.memory_budget = Some(budget);
+    let mut pool = WorkerPool::start(config).unwrap();
+    let mut clients = Vec::new();
+    for wid in 0..n {
+        pool.launch(sh("exec sleep 30"), wid).unwrap();
+        clients.push(connect_as(&pool.socket_path.clone(), Some(wid)).await);
+        let Some(IoEvent::Connected {
+            worker_id,
+            pid,
+            stream,
+        }) = pool.event_rx.recv().await
+        else {
+            panic!("expected a connection");
+        };
+        assert!(pool.on_connected(worker_id, pid, stream));
+    }
+    // The clients' ends stay open while the pool runs.
+    std::mem::forget(clients);
+    pool
+}
+
+/// A cost model where each of `steps` takes 5 s and has a recorded peak of the bytes given.
+fn memory_costs(steps: &[(&str, Option<u64>)]) -> CostModel {
+    let mut cost = CostModel::new();
+    for (name, bytes) in steps {
+        cost.observe(&format!("p.py:{name}"), 5.0, 5.0, *bytes);
+    }
+    cost
+}
+
+fn add_plain(coord: &mut Coordinator, name: &str) -> ItemId {
+    coord.add_item(
+        barca_model::StepId::unpartitioned(format!("p.py:{name}")),
+        test_spec(name),
+        vec![],
+    )
+}
+
+/// The node ids leased to each worker, sorted.
+fn leased(pool: &WorkerPool, coord: &Coordinator) -> Vec<String> {
+    let mut out: Vec<String> = pool
+        .workers
+        .values()
+        .flat_map(|w| w.leases.iter())
+        .map(|&id| coord.item(id).step_id.display())
+        .collect();
+    out.sort();
+    out
+}
+
+fn finish(pool: &mut WorkerPool, coord: &mut Coordinator, node: &str) {
+    let wid = *pool
+        .workers
+        .iter()
+        .find(|(_, w)| {
+            w.leases
+                .iter()
+                .any(|&id| coord.item(id).step_id.display() == node)
+        })
+        .expect("leased")
+        .0;
+    let id = pool.take_lease(wid, node, coord).unwrap();
+    coord.record_output(id, serde_json::json!({}));
+    coord.on_item_completed(id);
+}
+
+/// Budget 10, two workers, capacity 2: two steps of 6 run one after the other, and the step
+/// with no estimate behind them waits its turn (first come, first served) then runs beside one.
+#[cfg(unix)]
+#[tokio::test]
+async fn steps_whose_estimates_do_not_fit_the_budget_together_run_one_after_the_other() {
+    let mut pool = pool_with_memory("memory-serial", 2, 10).await;
+    let mut coord = Coordinator::new();
+    let cost = memory_costs(&[("a", Some(6)), ("b", Some(6)), ("c", None)]);
+    for name in ["a", "b", "c"] {
+        add_plain(&mut coord, name);
+    }
+    let cancel = CancellationToken::new();
+    pool.assign_ready(&mut coord, &cost, &cancel).await;
+    assert_eq!(leased(&pool, &coord), ["p.py:a"], "b waits for memory");
+    assert_eq!(pool.memory_against(10), (6, 0));
+
+    finish(&mut pool, &mut coord, "p.py:a");
+    pool.assign_ready(&mut coord, &cost, &cancel).await;
+    assert_eq!(
+        leased(&pool, &coord),
+        ["p.py:b", "p.py:c"],
+        "b takes a's memory; c has no estimate and runs beside it"
+    );
+    pool.shutdown().await;
+}
+
+/// The same steps under a budget of 12: they overlap.
+#[cfg(unix)]
+#[tokio::test]
+async fn steps_whose_estimates_fit_the_budget_together_overlap() {
+    let mut pool = pool_with_memory("memory-overlap", 2, 12).await;
+    let mut coord = Coordinator::new();
+    let cost = memory_costs(&[("a", Some(6)), ("b", Some(6))]);
+    for name in ["a", "b"] {
+        add_plain(&mut coord, name);
+    }
+    let cancel = CancellationToken::new();
+    pool.assign_ready(&mut coord, &cost, &cancel).await;
+    assert_eq!(leased(&pool, &coord), ["p.py:a", "p.py:b"]);
+    pool.shutdown().await;
+}
+
+/// A step estimated above the whole budget runs once nothing with an estimate runs, and
+/// alone among such steps, rather than never.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_step_larger_than_the_budget_runs_alone() {
+    let mut pool = pool_with_memory("memory-alone", 2, 10).await;
+    let mut coord = Coordinator::new();
+    let cost = memory_costs(&[("a", Some(2)), ("huge", Some(25)), ("c", Some(2))]);
+    for name in ["a", "huge", "c"] {
+        add_plain(&mut coord, name);
+    }
+    let cancel = CancellationToken::new();
+    pool.assign_ready(&mut coord, &cost, &cancel).await;
+    assert_eq!(leased(&pool, &coord), ["p.py:a"]);
+    finish(&mut pool, &mut coord, "p.py:a");
+    pool.assign_ready(&mut coord, &cost, &cancel).await;
+    assert_eq!(leased(&pool, &coord), ["p.py:huge"], "c waits behind it");
+    assert_eq!(pool.memory_against(10), (10, 0));
+    finish(&mut pool, &mut coord, "p.py:huge");
+    pool.assign_ready(&mut coord, &cost, &cancel).await;
+    assert_eq!(leased(&pool, &coord), ["p.py:c"]);
+    pool.shutdown().await;
+}
+
+/// A batched call is one call with one peak: its keys count once, the largest of them, not
+/// once per key. Budget 10 with a step of 3 running: a call of three keys estimated at 6
+/// each fits (3 + 6), where counting each key would not.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_batched_call_counts_its_peak_once() {
+    let mut pool = pool_with_memory("memory-call", 2, 10).await;
+    let mut coord = Coordinator::new();
+    let mut cost = memory_costs(&[("a", Some(3))]);
+    for i in 0..3 {
+        cost.observe(&format!("p.py:b[k={i}]"), 5.0, 5.0, Some(6));
+    }
+    add_plain(&mut coord, "a");
+    coord.assign_calls(vec![(
+        "b1".to_string(),
+        (0..3).map(|i| format!("p.py:b[k={i}]")).collect(),
+    )]);
+    for i in 0..3 {
+        let step_id = barca_model::StepId::new(
+            "p.py:b",
+            barca_model::model::PartitionKey(
+                [("k".to_string(), i.to_string())].into_iter().collect(),
+            ),
+        );
+        coord.add_item(step_id, test_spec("b"), vec![]);
+    }
+    let cancel = CancellationToken::new();
+    pool.assign_ready(&mut coord, &cost, &cancel).await;
+    assert_eq!(
+        leased(&pool, &coord),
+        ["p.py:a", "p.py:b[k=0]", "p.py:b[k=1]", "p.py:b[k=2]"]
+    );
+    assert_eq!(pool.memory_against(10), (9, 0));
+    pool.shutdown().await;
+}
+
+/// A light step with a larger estimate is not leased behind a head whose estimate was the one
+/// admitted: the worker would hold more than was counted.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lease_takes_nothing_estimated_above_its_head() {
+    let mut pool = pool_with_memory("memory-lease", 1, 100).await;
+    let mut coord = Coordinator::new();
+    let mut cost = CostModel::new();
+    for (name, bytes) in [("a", 2), ("b", 1), ("c", 50)] {
+        cost.observe(&format!("p.py:{name}"), 0.0001, 0.0001, Some(bytes));
+    }
+    for name in ["a", "b", "c"] {
+        add_plain(&mut coord, name);
+    }
+    let cancel = CancellationToken::new();
+    pool.assign_ready(&mut coord, &cost, &cancel).await;
+    assert_eq!(leased(&pool, &coord), ["p.py:a", "p.py:b"]);
+    pool.shutdown().await;
+}
+
+#[test]
+fn memory_fits_counts_parked_memory_and_never_waits_on_it_alone() {
+    use crate::coordinator::memory_fits;
+    // No estimate: always.
+    assert!(memory_fits(10, 0, 0, 10));
+    // Fits what is left, or does not.
+    assert!(memory_fits(4, 0, 6, 10));
+    assert!(!memory_fits(5, 0, 6, 10));
+    // Larger than the budget: only with nothing running.
+    assert!(!memory_fits(1, 0, 25, 10));
+    assert!(memory_fits(0, 0, 25, 10));
+    // Parked memory counts while something runs...
+    assert!(!memory_fits(2, 6, 4, 10));
+    // ...and holds nothing back alone.
+    assert!(memory_fits(0, 6, 8, 10));
 }

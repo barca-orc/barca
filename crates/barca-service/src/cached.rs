@@ -227,7 +227,7 @@ async fn read(
     // Prediction is static and has no ledger attached. Sensors' live values are unknown.
     let mut expected_hashes = HashMap::new();
     let mut phases = 0;
-    let (predicted, members, will_run, _) = barca_decide::predict::explain_dag_with_hashes(
+    let (mut predicted, members, will_run, _) = barca_decide::predict::explain_dag_with_hashes(
         &dag,
         read.cfg(),
         &req.targets,
@@ -240,6 +240,10 @@ async fn read(
         Some(&mut phases),
     )
     .await?;
+    // A memory estimate is the dry run's (#1152): an answer served from cache reports none.
+    for step in &mut predicted.steps {
+        step.memory = None;
+    }
     if fresh_only
         && (predicted.steps.is_empty()
             || predicted.steps.iter().any(|step| {

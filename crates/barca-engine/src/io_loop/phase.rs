@@ -210,7 +210,7 @@ impl WorkerPool {
                                 node_id,
                                 wall,
                                 artifact.cpu_seconds.unwrap_or(wall),
-                                artifact.max_rss_bytes.unwrap_or(0),
+                                artifact.max_rss_bytes,
                             );
                         }
 

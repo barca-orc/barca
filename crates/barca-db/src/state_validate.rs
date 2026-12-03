@@ -127,6 +127,8 @@ pub(crate) const TABLES: &[(&str, &[&str])] = &[
             "max_rss_bytes",
             "samples",
             "updated_at",
+            "memory_bytes",
+            "memory_samples",
         ],
     ),
     (

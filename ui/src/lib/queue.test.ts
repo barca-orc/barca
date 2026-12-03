@@ -53,10 +53,13 @@ describe('shared capacity', () => {
     scheduled_share: 0.25,
     scheduled_share_used: null,
     in_use: 3,
-    runs: [{ run_id: 'r1', weight: 3 }],
+    memory_budget: null,
+    memory_budget_source: null,
+    memory_in_use: 0,
+    runs: [{ run_id: 'r1', weight: 3, memory_bytes: 0 }],
     waiting: [
-      { run_id: 'r2', node: 'p.py:big', weight: 3, waiting_seconds: 12.4, origin: 'requested' as const },
-      { run_id: 'r3', node: 'p.py:sync', weight: 1, waiting_seconds: 30, origin: 'scheduled' as const },
+      { run_id: 'r2', node: 'p.py:big', weight: 3, waiting_seconds: 12.4, origin: 'requested' as const, memory_bytes: null, waiting_for: 'weight' as const },
+      { run_id: 'r3', node: 'p.py:sync', weight: 1, waiting_seconds: 30, origin: 'scheduled' as const, memory_bytes: null, waiting_for: 'turn' as const },
     ],
   }
   it('says nothing without one', () => {

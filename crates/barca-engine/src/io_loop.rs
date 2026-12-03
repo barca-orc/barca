@@ -75,6 +75,9 @@ pub struct IoConfig {
     /// The most the weights of the steps running at once may add up to (#436): the pool size
     /// unless `[execution] capacity` or `BARCA_CAPACITY` sets it.
     pub capacity: usize,
+    /// The most the memory estimates of the steps running at once may add up to, in bytes
+    /// (`[execution] memory_budget`, `BARCA_MEMORY_BUDGET`, #1152). `None`: no budget.
+    pub memory_budget: Option<u64>,
     /// What hosts the run ([`crate::run_host`]). Under `barca serve`: a step is leased only once
     /// the capacity the server's runs share admits it too (`[server] capacity`, #628), and a
     /// step another run is executing is waited for instead of executed again (#654).
@@ -381,6 +384,12 @@ pub struct WorkerPool {
     share: Option<Share>,
     /// Under `barca serve`: this run's claims on the asset steps its runs share.
     steps: Option<Steps>,
+    /// Under a memory budget (the run's own or the server's, #1152): the memory estimate of
+    /// each leased item, in bytes, taken when it was leased so that what a worker holds does
+    /// not change while it runs. Items with no estimate are not in it.
+    reserved: HashMap<ItemId, u64>,
+    /// The nodes (base ids) the run has said wait for memory, so it says so once per node.
+    memory_waits: std::collections::HashSet<String>,
 }
 
 /// Where workers claim "first in this run to print this warning": a directory next to the

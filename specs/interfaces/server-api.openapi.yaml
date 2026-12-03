@@ -5312,9 +5312,26 @@ components:
           type: integer
           minimum: 0
           description: The weight the running steps of every run take together.
+        memory_budget:
+          description: The memory budget every run shares in bytes ([server] memory_budget,
+            BARCA_SERVER_MEMORY_BUDGET); null without one. Experimental (#1152).
+          anyOf:
+          - type: 'null'
+          - type: integer
+            minimum: 1
+        memory_budget_source:
+          description: Where memory_budget came from; null without one.
+          anyOf:
+          - type: 'null'
+          - type: string
+        memory_in_use:
+          type: integer
+          minimum: 0
+          description: The memory estimates of the running steps of every run together, in bytes
+            (estimates from recorded peaks, not a measurement); 0 without a memory budget.
         runs:
           type: array
-          description: The weight each run holds.
+          description: What each run holds.
           items:
             type: object
             additionalProperties: false
@@ -5326,7 +5343,11 @@ components:
                 type: string
               weight:
                 type: integer
-                minimum: 1
+                minimum: 0
+              memory_bytes:
+                type: integer
+                minimum: 0
+                description: The memory estimates of the run's steps; 0 without a memory budget.
         waiting:
           type: array
           description: The steps waiting for capacity, in the order they are admitted.
@@ -5357,6 +5378,22 @@ components:
                 - scheduled
                 description: scheduled for a run a schedule's tick started and for a run asked to
                   queue last (queue of POST /runs), requested for any other.
+              memory_bytes:
+                description: Under a memory budget, the step's memory estimate in bytes (at most
+                  the budget); null without a budget or an estimate.
+                anyOf:
+                - type: 'null'
+                - type: integer
+                  minimum: 1
+              waiting_for:
+                type: string
+                enum:
+                - weight
+                - memory
+                - turn
+                description: weight when its weight does not fit what is left of the capacity,
+                  memory when its weight fits and its memory estimate does not fit what is left
+                  of the memory budget, turn when it fits and waits for a step ahead of it.
     RunHandle:
       type: object
       additionalProperties: false
@@ -6110,6 +6147,25 @@ components:
           type: integer
           minimum: 2
           description: Dry run only, the node's weight= when above 1 (#436). Experimental.
+        memory:
+          type: object
+          additionalProperties: false
+          required: [bytes, observations, source]
+          description: Dry run only, the memory a step of the node is expected to take, from the
+            peaks its earlier runs recorded; absent when none is recorded (#1152). Experimental.
+          properties:
+            bytes:
+              type: integer
+              minimum: 1
+            observations:
+              type: integer
+              minimum: 1
+              description: How many recorded peaks it rests on.
+            source:
+              type: string
+              enum: [node, siblings]
+              description: node, the node's (or the key's) own peaks; siblings, the peaks of the
+                node's other partition keys.
     ArtifactReference:
       type: object
       additionalProperties: false
@@ -8888,6 +8944,11 @@ components:
           type: integer
           minimum: 0
           description: The most the weight= of the steps running at once may add up to (#436). Experimental.
+        memory_budget:
+          type: integer
+          minimum: 1
+          description: The run's memory budget in bytes ([execution] memory_budget,
+            BARCA_MEMORY_BUDGET); absent when there is none (#1152). Experimental.
         steps:
           type: array
           items:

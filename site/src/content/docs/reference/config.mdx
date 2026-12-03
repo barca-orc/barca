@@ -120,6 +120,9 @@ admission = "requested_first"
 # of requested ones. Default: 120.
 scheduled_max_wait_seconds = 120
 scheduled_share = 0.25
+# The most the memory estimates of the steps of every run may add up to (experimental; needs
+# capacity). Default: off. BARCA_SERVER_MEMORY_BUDGET wins over it.
+memory_budget = "24GB"
 # Seconds a run under `barca serve` may take before it is stopped. Default: 0, no limit.
 run_timeout_seconds = 3600
 # Seconds the CLI waits for one answer from the server (experimental). Default: 30.
@@ -135,6 +138,9 @@ capacity = 4
 # How many worker processes a run starts at most. Default: the cores, or the capacity when
 # it is smaller. BARCA_POOL_SIZE wins over it.
 pool_size = 4
+# The most the memory estimates of a run's steps running at once may add up to
+# (experimental). Default: off. BARCA_MEMORY_BUDGET wins over it.
+memory_budget = "12GB"
 
 [telemetry]
 # The Datadog site traces go to: where the web UI's "View trace" links open. DD_SITE wins over
@@ -169,10 +175,12 @@ endpoint_url = "https://<account-id>.r2.cloudflarestorage.com"
 | `[cache].max_size` | 10% of the filesystem | Size budget for `.barca/` excluding recognized local metadata backups; past it barca evicts down to 80% of it. `"off"` for no limit. See [Cache size](#cache-size). |
 | `[execution].capacity` | the pool size | Experimental. The most the `weight=` of the steps running at once may add up to; a whole number of at least 1. A step heavier than it runs alone. See [Heavy steps](/reference/api/decorators/#heavy-steps-weight). |
 | `[server].drain_timeout` | 30 | Seconds `barca serve` waits for runs in flight once stopped with SIGTERM or SIGINT, before it puts them back at the head of its run queue (they start again after the restart) and exits 0. `0` requeues at once; a second signal cancels them instead. `--drain-timeout` overrides it. |
+| `[execution].memory_budget` | off | Experimental. The most the memory estimates of a run's steps running at once may add up to: `"12GB"`, `"500MB"`, `"12GiB"` (KB/MB/GB/TB decimal, KiB/MiB/GiB/TiB binary), a number of bytes, or `"off"`; a percentage or anything else exits 2. An estimate is a recent peak from the node's earlier runs; a step with none reserves nothing, one above the budget runs alone. `BARCA_MEMORY_BUDGET` overrides it. See [Memory: estimates and a budget](/reference/assets/#memory-estimates-and-a-budget). |
 | `[execution].pool_size` | the cores, or the capacity when smaller | How many worker processes a run starts at most; a whole number of at least 1. Without it a run starts no more workers than its capacity (every step weighs at least 1). `BARCA_POOL_SIZE` overrides it. `barca plan` (`pool_source`) and `barca doctor` say which applied. |
 | `[cache].metadata_max_size` | 10% of `max_size`, at most 1 GiB | Experimental. The metadata database's share of `[cache].max_size`, trimmed back to 80% of it when past it; the values of `max_size`. `"off"`: no share, never trimmed for its size, all of it counted in `max_size`. `BARCA_CACHE_METADATA_MAX_SIZE` overrides it. See [Disk Use](/reference/disk/#the-metadata-database). |
 | `[execution].sink_staging_max_size` | 8 GiB | Experimental. How many bytes of prepared sinks may wait on local disk to be published; past it a step publishes its own sinks inside its slot. The values of `[cache].max_size`; `"off"` for no limit. `BARCA_SINK_STAGING_MAX_SIZE` overrides it. See [Sinks](/reference/sinks/). |
 | `[server].capacity` | none | Experimental. The most the `weight=` of the steps of every run of `barca serve` may add up to, admitted in the order of `[server].admission` (a heavy step is not overtaken by lighter ones behind it). Bounds each run's pool too. `--capacity` overrides it. See [Scheduling](/scheduling/). |
+| `[server].memory_budget` | off | Experimental. The same as `[execution].memory_budget`, across every run of `barca serve`, in the line of `[server].capacity`; without a capacity `barca serve` exits 2. `BARCA_SERVER_MEMORY_BUDGET` overrides it. See [Operating barca serve](/reference/serve-ops/#a-memory-budget-shared-by-every-run). |
 | `[server].admission` | `"requested_first"` | Experimental, with `[server].capacity`. `"requested_first"`: a step of a run someone asked for (`POST /runs`, the web UI, a `--server` client) is admitted before a step of a run a schedule's tick started, requests in the order they first asked and schedules likewise; running steps are not stopped. `"first_come"`: the order the steps asked in, whatever started the run (the order before 0.45.0). Anything else exits 2. See [Operating barca serve](/reference/serve-ops/#a-capacity-shared-by-every-run). |
 | `[server].scheduled_max_wait_seconds` | 120 | Experimental. Under `admission = "requested_first"`, the seconds a scheduled run's step waits at most before it is admitted ahead of requested ones, so a stream of requests cannot starve a schedule. Per step: under requests that never stop, a scheduled run advances about one step per bound. A whole number of at least 1; set with `"first_come"` it exits 2. |
 | `[server].scheduled_share` | 0.25 | Experimental. Under `admission = "requested_first"`, the share of the shared capacity's time scheduled runs get at least while requested and scheduled steps both wait: a scheduled step goes ahead of requested ones while schedules are behind it. A number from 0 (no share) to 1; set with `"first_come"` it exits 2. See [Operating barca serve](/reference/serve-ops/#a-capacity-shared-by-every-run). |
@@ -263,6 +271,8 @@ Variables that override `barca.toml`:
 | `BARCA_ENV` | `default_env` | Overridden by `--env`. |
 | `BARCA_REQUIRE_ENV` | `require_env` | `1` (or `true`, `yes`) requires `--env` or `BARCA_ENV`; `0` (or `false`, `no`) does not; anything else exits 2. |
 | `BARCA_CAPACITY` | `[execution].capacity` | Experimental. A whole number of at least 1; anything else exits 2. |
+| `BARCA_MEMORY_BUDGET` | `[execution].memory_budget` | Experimental. Same values; an invalid one exits 2. |
+| `BARCA_SERVER_MEMORY_BUDGET` | `[server].memory_budget` | Experimental. Same values; an invalid one exits 2. |
 | `BARCA_SERVER_AUTH` | `[server].auth` | Experimental. `off` (default) or `token`; overridden by `serve --auth`; anything else exits 2. See [Server Mode](/reference/server-mode/). |
 | `BARCA_SERVER_RECONNECT` | none | Experimental. Seconds a `--server` client following a run (and `logs -f --server`) waits for a restarting server to come back (default 60; `0` gives up at once). Not a number of seconds exits 2. |
 | `BARCA_CACHE_MAX_SIZE` | `[cache].max_size` | Same values; an invalid one exits 2. For a container that sets its limit when it is deployed. |

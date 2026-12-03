@@ -447,12 +447,40 @@ scheduled_share = 0.25            # the default; 0 to 1, only with requested_fir
 - **The run queue** is unchanged: runs leave it as before, and the capacity is held in memory, so
   a restart starts with nothing in use.
 
+### A memory budget shared by every run
+
+Experimental (#1152). With a shared capacity, `[server] memory_budget` (or
+`BARCA_SERVER_MEMORY_BUDGET`, which wins) also counts the memory estimates of the steps every
+run of the server is running (`barca docs assets`, "Memory: estimates and a budget"): a step is
+admitted only when its weight fits what is left of the capacity and its estimate fits what is
+left of the budget. Off by default; without `[server] capacity` or `--capacity`, `barca serve`
+refuses to start with it (exit 2).
+
+```toml
+# barca.toml
+[server]
+capacity = 4
+memory_budget = "24GB"   # the container's limit, less headroom for what is not a step
+```
+
+The same line, order and wake-ups as the weights: a run whose step waits for memory asks again
+when another run's step ends. A step with no estimate reserves nothing; one estimated above the
+budget counts as all of it and runs once no step holding memory runs. Each run's own
+`[execution] memory_budget`, when set, still applies to the run. The budget is a sum of
+estimates from earlier peaks: steps that are larger this time, or memory that is not a step's
+(the server itself, idle workers), are not covered, so leave headroom.
+
 `GET /queue` (and `barca queue --server --json`) has `capacity: {total, source, admission,
 scheduled_max_wait_seconds, scheduled_share, scheduled_share_used, in_use, runs, waiting}`:
 the order in effect, the share scheduled runs are given and the share they have had since
 requested and scheduled work began to compete (`null` while they do not), the weight in use,
 the weight each run holds, and the steps waiting in admission order with their run, weight,
-`waiting_seconds` and `origin` (`requested`, or `scheduled` for a tick's run and for a run queued last); `null` without a server capacity. `GET
+`waiting_seconds` and `origin` (`requested`, or `scheduled` for a tick's run and for a run queued last); `null` without a server capacity.
+With a memory budget it also has `memory_budget`, `memory_budget_source` and `memory_in_use`
+(the sum of the estimates admitted, not a measurement), each run's `memory_bytes`, and each
+waiting step's `memory_bytes` (its estimate, `null` when it has none) and `waiting_for`:
+`weight`, `memory`, or `turn` (it fits and waits for a step ahead of it). `waiting_for` is set
+without a memory budget too. `GET
 /health` has `queue.capacity: {total, in_use, waiting}`. The web UI's Runs page shows `weight 3
 of 4 in use · 1 step waiting` and the waiting steps.
 

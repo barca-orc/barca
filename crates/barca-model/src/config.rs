@@ -112,6 +112,79 @@ pub struct ExecutionToml {
     /// `"20GB"`, `"500MB"`, `"20GiB"`, a number of bytes, `"10%"` of the filesystem, or
     /// `"off"`. 8 GiB when not set.
     pub sink_staging_max_size: Option<toml::Value>,
+    /// The memory the estimates of a run's steps running at once may add up to (#1152):
+    /// `"12GB"`, `"500MB"`, `"12GiB"`, a number of bytes, or `"off"`. Off when not set.
+    pub memory_budget: Option<toml::Value>,
+}
+
+/// A memory budget that was set, in bytes, and where (#1152).
+pub type MemoryBudget = Option<(u64, &'static str)>;
+
+/// A memory budget from `env` (when set) or `toml` (the key `key` of the file): a size in the
+/// grammar of `[cache] max_size` without a percentage, or `"off"`. `None` when neither sets
+/// one, or it is `"off"`.
+fn memory_budget_with(
+    vars: Vars<'_>,
+    env: &'static str,
+    toml: Option<&toml::Value>,
+    key: &'static str,
+) -> Result<MemoryBudget, BarcaError> {
+    let parse = |raw: &str, source: &'static str| match crate::cache_size::parse(raw) {
+        Ok(crate::cache_size::MaxSize::Off) => Ok(None),
+        Ok(crate::cache_size::MaxSize::Bytes(n)) => Ok(Some((n, source))),
+        Ok(crate::cache_size::MaxSize::Percent(_)) => Err(BarcaError::Usage(format!(
+            "{source}: a memory budget is a size such as \"12GB\" or \"off\", not a percentage"
+        ))),
+        Err(e) => Err(BarcaError::Usage(format!(
+            "{source}: {}",
+            e.replace("cache size", "memory budget")
+        ))),
+    };
+    if let Some(raw) = vars.get(env) {
+        return parse(&raw, env);
+    }
+    match toml {
+        None => Ok(None),
+        Some(toml::Value::String(raw)) => parse(raw, key),
+        Some(toml::Value::Integer(n)) => parse(&n.to_string(), key),
+        Some(other) => Err(BarcaError::Usage(format!(
+            "{key}: expected a string such as \"12GB\" or \"off\", or a number of bytes, got \
+             {other}"
+        ))),
+    }
+}
+
+/// `BARCA_MEMORY_BUDGET` > `[execution] memory_budget` (#1152).
+fn execution_memory_budget(
+    vars: Vars<'_>,
+    file: Option<&ExecutionToml>,
+) -> Result<MemoryBudget, BarcaError> {
+    memory_budget_with(
+        vars,
+        "BARCA_MEMORY_BUDGET",
+        file.and_then(|e| e.memory_budget.as_ref()),
+        "[execution] memory_budget",
+    )
+}
+
+/// `BARCA_SERVER_MEMORY_BUDGET` > `[server] memory_budget` (#1152).
+fn server_memory_budget(
+    vars: Vars<'_>,
+    file: Option<&ServerToml>,
+) -> Result<MemoryBudget, BarcaError> {
+    memory_budget_with(
+        vars,
+        "BARCA_SERVER_MEMORY_BUDGET",
+        file.and_then(|s| s.memory_budget.as_ref()),
+        "[server] memory_budget",
+    )
+}
+
+/// The memory budget of the project at `cwd` (its barca.toml and the environment), for
+/// commands that resolve nothing else (`barca plan`).
+pub fn memory_budget_in(cwd: &Path) -> Result<MemoryBudget, BarcaError> {
+    let file = load_toml(cwd)?.unwrap_or_default();
+    execution_memory_budget(Vars::Process, file.execution.as_ref())
 }
 
 /// A pool size that was set (`BARCA_POOL_SIZE` > `[execution] pool_size`), and where.
@@ -255,6 +328,10 @@ pub struct ServerToml {
     /// it runs a command on this machine instead (#1082): `BARCA_SERVER_HEALTH_TIMEOUT`
     /// overrides it. At least 1; default [`DEFAULT_HEALTH_TIMEOUT_SECS`].
     pub health_timeout_seconds: Option<toml::Value>,
+    /// The memory the estimates of the steps running at once may add up to across every run of
+    /// `barca serve` (#1152), in the grammar of `[execution] memory_budget`. Needs a shared
+    /// capacity (`[server] capacity` or `--capacity`). Off when not set.
+    pub memory_budget: Option<toml::Value>,
 }
 
 /// The default of `[server] scheduled_share`, in thousandths: a quarter.
@@ -515,6 +592,9 @@ pub struct ResolvedConfig {
     /// `[server] scheduled_share` in thousandths (0 under `first_come`): of the shared
     /// capacity's time, what scheduled runs get at least while both kinds wait (#1105).
     pub server_scheduled_share_permille: u16,
+    /// `BARCA_SERVER_MEMORY_BUDGET` > `[server] memory_budget`: the memory budget every run of
+    /// `barca serve` shares (#1152). Only `serve` reads it.
+    pub server_memory_budget: MemoryBudget,
     /// `[server] run_timeout_seconds`: how long a run under `barca serve` may take (`None`:
     /// not set; `Some(0)`: no limit). Only `serve` reads it.
     pub server_run_timeout_secs: Option<(u64, &'static str)>,
@@ -527,6 +607,9 @@ pub struct ResolvedConfig {
     /// `BARCA_POOL_SIZE` > `[execution] pool_size`, when set: how many worker processes a run
     /// may start. `None`: the cores, or the capacity when it is smaller (#628).
     pub pool_size: PoolSetting,
+    /// `BARCA_MEMORY_BUDGET` > `[execution] memory_budget`, when set: the most the memory
+    /// estimates of a run's steps running at once may add up to (#1152).
+    pub memory_budget: MemoryBudget,
     /// The ledger this command runs against: attached by the CLI's `get` and `run` from the
     /// configured server unless `--local`, never by `barca serve`, which is the ledger. The
     /// client lives above the config, which holds it opaquely ([`AttachedLedger`]).
@@ -951,6 +1034,7 @@ pub fn resolve_with(
     let server_admission = server_admission(file.server.as_ref())?;
     let server_scheduled_share_permille =
         server_scheduled_share(file.server.as_ref(), server_admission)?;
+    let server_memory_budget = server_memory_budget(vars, file.server.as_ref())?;
 
     // env name: CLI > BARCA_ENV > default_env in toml > "default"
     let (env, env_source) = match (cli_env, vars.get("BARCA_ENV"), file.default_env) {
@@ -1001,6 +1085,7 @@ pub fn resolve_with(
     let sink_staging_max_size = sink_staging_max_size(vars, file.execution.as_ref())?;
     let capacity = capacity_setting_with(vars, file.execution.as_ref())?;
     let pool_size = pool_setting_with(vars, file.execution.as_ref())?;
+    let memory_budget = execution_memory_budget(vars, file.execution.as_ref())?;
     removed_settings(vars, &remote)?;
     let backup_interval = match vars.var("BARCA_BACKUP_INTERVAL") {
         Ok(raw) => BackupInterval::parse(&raw)
@@ -1042,6 +1127,7 @@ pub fn resolve_with(
                 server_capacity,
                 server_admission,
                 server_scheduled_share_permille,
+                server_memory_budget,
                 server_run_timeout_secs,
                 server_url: vars.get("BARCA_SERVER").or_else(|| {
                     file.server
@@ -1051,6 +1137,7 @@ pub fn resolve_with(
                 }),
                 capacity,
                 pool_size,
+                memory_budget,
                 ledger: None,
                 check_store: false,
             });
@@ -1159,10 +1246,12 @@ pub fn resolve_with(
         server_capacity,
         server_admission,
         server_scheduled_share_permille,
+        server_memory_budget,
         server_run_timeout_secs,
         server_url,
         capacity,
         pool_size,
+        memory_budget,
         ledger: None,
         check_store: false,
     })
@@ -1918,6 +2007,45 @@ mod tests {
             let err = resolve_none(None, dir.path()).unwrap_err().to_string();
             assert!(err.contains("[execution] capacity"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn memory_budgets_are_off_by_default_take_sizes_and_the_env_vars_win() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = resolve_none(None, dir.path()).unwrap();
+        assert_eq!((cfg.memory_budget, cfg.server_memory_budget), (None, None));
+        write_toml(
+            dir.path(),
+            "[execution]\nmemory_budget = \"12GB\"\n[server]\nmemory_budget = 1024\n",
+        );
+        let cfg = resolve_none(None, dir.path()).unwrap();
+        assert_eq!(
+            cfg.memory_budget,
+            Some((12_000_000_000, "[execution] memory_budget"))
+        );
+        assert_eq!(
+            cfg.server_memory_budget,
+            Some((1024, "[server] memory_budget"))
+        );
+        let cfg = resolve_vars(
+            None,
+            dir.path(),
+            &[
+                ("BARCA_MEMORY_BUDGET", "1GiB"),
+                ("BARCA_SERVER_MEMORY_BUDGET", "off"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cfg.memory_budget, Some((1 << 30, "BARCA_MEMORY_BUDGET")));
+        assert_eq!(cfg.server_memory_budget, None);
+        for bad in ["50%", "lots", "0"] {
+            let err = resolve_vars(None, dir.path(), &[("BARCA_MEMORY_BUDGET", bad)]).unwrap_err();
+            assert!(matches!(err, BarcaError::Usage(_)), "{bad}: {err}");
+            assert!(err.to_string().contains("BARCA_MEMORY_BUDGET"), "{err}");
+        }
+        write_toml(dir.path(), "[execution]\nmemory_budget = 1.5\n");
+        let err = resolve_none(None, dir.path()).unwrap_err().to_string();
+        assert!(err.contains("[execution] memory_budget"), "{err}");
     }
 
     #[test]

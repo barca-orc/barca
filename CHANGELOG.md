@@ -60,6 +60,20 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   list: a word right after its value (`--refresh a b`) is still a usage error that says to
   write `--refresh a,b`. A target after the files is an error that says to move it before them.
   `barca status` keeps one target argument.
+- **Memory estimates, and an opt-in memory budget (#1152).** Each node now has a memory
+  estimate from the peaks its earlier runs recorded: a recent peak that rises at once to a
+  higher one and falls by at most a tenth per lower one, so it can come down again where the
+  recorded `max_rss_bytes` only ever grows. `barca get --dry-run --json` shows it per step
+  (`steps[].memory`: bytes, how many peaks it rests on). Off by default,
+  `[execution] memory_budget` (`BARCA_MEMORY_BUDGET`) admits a run's step only when its
+  estimate fits what the running steps leave of the budget, beside the `weight=` check, and
+  `[server] memory_budget` (`BARCA_SERVER_MEMORY_BUDGET`, with `[server] capacity`) does the
+  same across a server's runs; `GET /queue` shows each waiting step's estimate and whether it
+  waits for weight, memory or its turn. A step with no estimate reserves nothing, a step
+  estimated above the budget runs alone rather than never, a batched call counts its peak
+  once, and a step stopped in `parallel()` keeps its memory counted. A step's own peak is
+  known on Linux; elsewhere only for a step that raised its worker's peak, so estimates there
+  are partial. Estimates start with this release: earlier rows have none.
 
 ### Bug Fixes
 
