@@ -137,7 +137,7 @@ pub async fn copy_for_backup(
         hash.update(&buf[..n]);
         tokio::task::yield_now().await;
     }
-    let digest = format!("{:x}", hash.finalize());
+    let digest = barca_model::hash::hex(&hash.finalize());
     if unless == Some(&digest) {
         return Ok(None);
     }

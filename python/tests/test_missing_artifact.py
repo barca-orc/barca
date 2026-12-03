@@ -169,7 +169,8 @@ def project(tmp_path: Path, source: str = PIPELINE) -> Path:
 
 
 def artifacts(root: Path, node: str) -> list[Path]:
-    return sorted((root / ".barca" / "artifacts").glob(f"*--{node}/*"))
+    """The artifact files of `node`: `artifacts/<asset>/<hh>/<run_hash><ext>`."""
+    return sorted((root / ".barca" / "artifacts").glob(f"*--{node}/*/*"))
 
 
 def drop(root: Path, node: str) -> None:
@@ -179,14 +180,14 @@ def drop(root: Path, node: str) -> None:
 
 
 def key_artifacts(root: Path, node: str) -> list[Path]:
-    """The artifact files of a node partitioned by `k`: one directory per key."""
-    return sorted((root / ".barca" / "artifacts").glob(f"*--{node}_k_*/*"))
+    """The artifact files of a node partitioned by `k`: every key's file is in the node's
+    directory."""
+    return artifacts(root, node)
 
 
 def drop_key(root: Path, node: str, key: str) -> None:
     """Delete the artifact of partition `k=<key>` of `node`."""
-    (path,) = (root / ".barca" / "artifacts").glob(f"*--{node}_k_{key}/*")
-    path.unlink()
+    helpers.key_artifact(root, node, f"k={key}").unlink()
 
 
 # ─── On the command line, without a store ────────────────────────────────────
@@ -690,7 +691,7 @@ def test_a_missing_partitions_from_source_is_recomputed_before_expansion(tmp_pat
 
 
 def store_files(store: Path, node: str) -> list[Path]:
-    return sorted(store.glob(f"**/*--{node}/*"))
+    return sorted(store.glob(f"**/*--{node}/*/*"))
 
 
 def test_with_a_store_a_deleted_local_copy_is_fetched_not_recomputed(tmp_path):

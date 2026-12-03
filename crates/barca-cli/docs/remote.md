@@ -137,7 +137,7 @@ not turn off a TOML remote root.
 ## What barca keeps in the bucket
 
 ```
-<uri>/<env>/artifacts/<node>/<run_hash>.<ext>   one file per result
+<uri>/<env>/artifacts/<asset>/<hh>/<run_hash>.<ext>   one file per result
 <uri>/<env>/state/backups/<name>.db              the five newest backups of the metadata DB
 <uri>/<env>/state/backups/<name>.json            what each backup holds (its sidecar)
 ```
@@ -345,7 +345,7 @@ metadata DB. Barca uses that hash to decide whether a local copy is current:
   `[barca] warning: pipeline.py:total: the copy at <location> is not the one this result was
   recorded with (another run overwrote it, or it was changed). Using it. Recompute with
   --refresh pipeline.py:total.` This is not an error and the exit code does not change: an
-  artifact's path is `<node>/<run_hash>`, which identifies the computation and not the bytes,
+  artifact's path is `<asset>/<hh>/<run_hash>`, which identifies the computation and not the bytes,
   so a `--refresh`, or another project writing to the same store, overwrites the object.
   Without a server, the run then records the store copy's hash as the result's: the store's
   copy wins, so the warning is printed by this run only, and the next `barca get` and
@@ -589,7 +589,7 @@ Know before sharing:
 - **A link cannot be revoked before it expires**, except by rotating the key that signed it (an
   S3 access key, an Azure account key) or revoking the Azure user delegation keys. That is why
   the default is one hour and the maximum is 7 days.
-- **An old link keeps serving the old bytes.** Artifacts are stored as `{node}/{run_hash}{ext}`,
+- **An old link keeps serving the old bytes.** Artifacts are stored as `{asset}/{hh}/{run_hash}{ext}`,
   so a newer result is a new object. A link made before a refresh still downloads the result it
   was made for, until it expires.
 - **The URL is printed to stdout only.** It is a bearer credential: barca does not write it to

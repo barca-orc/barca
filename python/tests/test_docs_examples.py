@@ -167,8 +167,8 @@ def test_example_duckdb_dag(binary, topics, tmp_path):
     assert out["final_output"] == {"region": "EMEA", "orders": 3, "revenue": 465.5}
     arts = tmp_path / ".barca" / "artifacts"
     for node in ("orders", "customers", "orders_enriched", "revenue_by_region"):
-        assert list((arts / f"pipeline.py--{node}").glob("*.parquet")), f"{node} not parquet"
-    assert list((arts / "pipeline.py--top_region").glob("*.json"))
+        assert list((arts / f"pipeline.py--{node}").rglob("*.parquet")), f"{node} not parquet"
+    assert list((arts / "pipeline.py--top_region").rglob("*.json"))
     # Parquet steps return a pointer on stdout, as the manual says.
     ptr = result(
         barca(binary, tmp_path, "get", "revenue_by_region", "pipeline.py", "-o", "path", "--json")
@@ -189,7 +189,10 @@ def test_example_partitions(binary, topics, tmp_path, monkeypatch, pool):
     assert first["final_output"] == {"regions": 3, "total": 1200}
     second = result(barca(binary, tmp_path, "get", "summary", "pipeline.py"))
     assert second["steps_executed"] == 0  # every partition and the fan-in come from cache
-    assert (tmp_path / ".barca" / "artifacts" / "pipeline.py--sales_region_emea").is_dir()
+    # Every key of an asset is in the asset's directory: three files there.
+    assert (
+        len(list((tmp_path / ".barca" / "artifacts" / "pipeline.py--sales").rglob("*.json"))) == 3
+    )
 
     # "Add "latam" to the list in the decorator ...: 2 steps run, `sales` for `latam` and
     # `summary`" (#283: up to 0.18 this ran all five).
@@ -238,9 +241,10 @@ def test_partitions_topic_example(binary, topics, tmp_path, monkeypatch, pool):
     margin = result(barca(binary, tmp_path, "get", "margin", "pipeline.py"))
     assert margin["steps_executed"] == 6  # three sales keys, then three margin keys
     arts = tmp_path / ".barca" / "artifacts"
-    for region in ("emea", "amer", "apac"):
-        (art,) = (arts / f"pipeline.py--margin_region_{region}").glob("*.json")
-        assert json.loads(art.read_text()) == {"region": region, "margin": 80.0}
+    margins = [json.loads(a.read_text()) for a in (arts / "pipeline.py--margin").rglob("*.json")]
+    assert sorted(margins, key=lambda m: m["region"]) == [
+        {"region": region, "margin": 80.0} for region in ("amer", "apac", "emea")
+    ]
 
     summary = result(barca(binary, tmp_path, "get", "summary", "pipeline.py"))
     assert summary["steps_executed"] == 1  # every partition of sales comes from cache

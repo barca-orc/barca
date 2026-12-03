@@ -2271,7 +2271,7 @@ async fn return_outputs(
                 artifact_dir: Some(format!(
                     "{}/{}",
                     session.request.cfg.artifact_root.trim_end_matches('/'),
-                    barca_model::safe_node_id(&node)
+                    barca_model::artifact_asset_dir(&node)
                 )),
                 node,
                 message,

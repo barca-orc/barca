@@ -85,7 +85,9 @@ def summary(all_sales: list[dict]) -> dict:
   and its consumer failed with `TypeError: ... missing 2 required positional arguments`.
 - A source that returns an empty list or dict has no keys: its `partitions_from` consumers
   run nothing, and a `collect` over them receives an empty list.
-- `collect(upstream)` inside `inputs=` aggregates all partitions of `upstream` into one list.
+- `collect(upstream)` inside `inputs=` aggregates all partitions of `upstream` into one list,
+  sorted by key as text (`a`, `b`, `c`; `10` before `9`), whatever order the keys were declared
+  or computed in.
 - A partitioned asset in an *unpartitioned* asset's `inputs=` without `collect()`, for example
   `@asset(inputs={"all_sales": sales})`, is a usage error (exit 2) naming both fixes:
   `collect(sales)` for one list of every partition, or `partitions_from(sales)` to run once per
@@ -95,8 +97,9 @@ def summary(all_sales: list[dict]) -> dict:
   function with `k` and `m`. It runs once, before any key, and its run hash is part of every
   key's run hash: changing it, or `--refresh multiplier`, re-runs every key (and, with the
   default cascade, everything downstream of them).
-- Artifacts are stored per key, for example
-  `.barca/artifacts/pipeline.py--sales_region_emea/<run_hash>.json`. `barca plan` lists one step
+- Each key has an artifact file of its own, under the asset's directory:
+  `.barca/artifacts/pipeline.py--sales/<hh>/<run_hash>.json`, where the run hash covers the key
+  (`barca docs layout`). `barca plan` lists one step
   per key, all under the same node id (`pipeline.py:sales`).
 - A fan-in (`collect`) starts after every partition of what it collects has finished, also
   when the asset has one key or barca has one worker. It does not wait for steps it does not

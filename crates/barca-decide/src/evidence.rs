@@ -29,8 +29,10 @@ pub struct Proof {
 
 pub fn key(cfg: &barca_model::config::ResolvedConfig, revision: i64) -> String {
     format!(
-        "freshness-v4:{revision}:{:x}",
-        Sha256::digest(serde_json::to_vec(&(&cfg.artifact_root, &cfg.local_artifact_dir)).unwrap())
+        "freshness-v4:{revision}:{}",
+        barca_model::hash::hex(&Sha256::digest(
+            serde_json::to_vec(&(&cfg.artifact_root, &cfg.local_artifact_dir)).unwrap()
+        ))
     )
 }
 pub fn signatures(dag: &Dag, ids: &HashSet<String>) -> HashMap<String, String> {
@@ -76,7 +78,10 @@ pub fn signatures(dag: &Dag, ids: &HashSet<String>) -> HashMap<String, String> {
             .unwrap(),
         )
         .unwrap();
-        signatures.insert(id.to_owned(), format!("{:x}", Sha256::digest(bytes)));
+        signatures.insert(
+            id.to_owned(),
+            barca_model::hash::hex(&Sha256::digest(bytes)),
+        );
     }
     signatures
 }

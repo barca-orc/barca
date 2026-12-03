@@ -104,7 +104,7 @@ pub(crate) fn keys_digest(keys: &BTreeSet<Vec<String>>) -> String {
         hasher.update(line.as_bytes());
         hasher.update(b"\n");
     }
-    format!("{:x}", hasher.finalize())
+    barca_model::hash::hex(&hasher.finalize())
 }
 
 /// The local directory of a dataset prefix, or `None` for an object store.
