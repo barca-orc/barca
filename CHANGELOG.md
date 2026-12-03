@@ -17,6 +17,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   visible only in traces and the second nowhere. `queued_seconds` is before the run and in no
   other span; `capacity_wait_seconds` is inside `steps_seconds`. Both are absent for a run no
   server hosts.
+- **A server removes old history while its runs are active (#1082).** The automatic trim of
+  the metadata database deleted old results, old runs and their logs only at a moment with no
+  run running or queued, which a busy server never has, so the database stayed over its share
+  until someone ran `barca gc` in a quiet window. Inside `barca serve` the pass now asks what
+  the server's own runs hold before each batch and leaves it (the rows a running or queued run
+  wrote, and the old results whose run hash a live run decided on), and removes the rest. It
+  still waits when a `running` row is not one of the server's runs, or one of its runs has
+  not planned yet. The file itself is shortened only by `barca gc`, as before.
 
 ### Bug Fixes
 

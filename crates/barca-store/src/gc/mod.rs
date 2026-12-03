@@ -2124,13 +2124,30 @@ async fn check_in(
         return Ok(None);
     };
     let envs = envs(project);
+    let serving = SERVING.load(Ordering::Relaxed);
+    // A server's runs are all in this process: the pass asks what they hold before each batch
+    // that deletes history, and goes on beside them (#1082).
+    let watch = barca_db::metadata_size::Watch {
+        held: serving.then(|| {
+            let root = project.root.clone();
+            barca_db::metadata_size::HeldBy(std::sync::Arc::new(move || {
+                let pinned = pinned_except(&root, None);
+                barca_db::metadata_size::Held {
+                    run_ids: pinned.run_ids,
+                    run_hashes: pinned.run_hashes,
+                    unresolved: pinned.unresolved,
+                }
+            }))
+        }),
+        ..Default::default()
+    };
     if trim_metadata(
         project,
         &envs,
         Some(limit),
         Some(AFTER_COMMAND_BUDGET),
-        SERVING.load(Ordering::Relaxed),
-        &Default::default(),
+        serving,
+        &watch,
     )
     .await
     {
@@ -2491,6 +2508,7 @@ async fn gc_in(
         let watch = barca_db::metadata_size::Watch {
             progress: opts.progress,
             stop: opts.stop.clone(),
+            held: None,
         };
         trim_metadata(project, &envs, limit, None, false, &watch).await;
         // Ctrl-C during the metadata pass: what it cleared is kept, nothing is evicted, and
