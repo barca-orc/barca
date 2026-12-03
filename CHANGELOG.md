@@ -63,6 +63,13 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Bug Fixes
 
+- **A run that takes over a step from a cancelled run no longer starts it beside the cancelled attempt (#654).**
+  Under `barca serve`, when the run computing a shared asset step was cancelled (by a user, its
+  run timeout or a drain), its claim on the step was released before its workers were stopped,
+  so a waiting run could start the step while the cancelled attempt still ran, for up to the
+  0.2 s a worker gets to stop (longer for a step's subprocess that ignores SIGTERM). The claim
+  now ends once the workers have stopped. One waiting run then computes the step from the start
+  and the others wait for it, as before; the cancelled run's work so far is still lost.
 - **A tick no longer recomputes a target whose file is gone and that nothing reads (#1129).**
   Under `barca serve` a scheduled tick treated each of its targets as an output returned to a
   caller, so a target whose artifact was evicted or deleted was fetched or computed again on

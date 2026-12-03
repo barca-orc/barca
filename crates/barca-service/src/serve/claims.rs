@@ -22,7 +22,10 @@
 //! retry claims it again), its worker died, or the owner's run ended or was cancelled
 //! ([`SharedSteps::release`], [`SharedSteps::leave`]). A run waiting on a claim that ends
 //! without a result claims the step itself and executes it, so a failed or cancelled owner
-//! never fails the runs that waited on it; the work done so far is lost and done again.
+//! never fails the runs that waited on it; the work done so far is lost and done again. A
+//! cancelled (or timed-out) owner releases its claims only once its workers have stopped, so
+//! the waiter's attempt never runs beside the owner's; one waiter claims the step and the
+//! others wait on it in turn.
 //!
 //! Only steps leased to a worker are held, so the registry is bounded by the work in flight
 //! and [`FINISHED_KEPT`], never by the number of partition keys a run plans. There is no deadlock: a leased step only
