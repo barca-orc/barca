@@ -818,7 +818,7 @@ def _artifact_mismatch_run(binary: str, tmp: Path, env: dict) -> subprocess.Comp
         return proc
 
     barca("producer", ["get", "summary", "pipeline.py", "--json"])
-    (stored,) = store.glob("default/artifacts/*--numbers/*.json")
+    (stored,) = store.glob("default/artifacts/*--numbers/*/*.json")
     stored.write_text("[5, 5]")
     barca("reader", ["state", "restore", "--json"])
     return barca("reader", MISMATCH_ARGV)

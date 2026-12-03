@@ -18,7 +18,6 @@ import os
 import pickle
 import re
 import shutil
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -195,7 +194,7 @@ _duckdb_register_lock = threading.Lock()
 
 
 def _make_temp(directory: Path, prefix: str = "stage-") -> Path:
-    fd, name = tempfile.mkstemp(dir=directory, prefix=prefix, suffix=".tmp")
+    fd, name = _storage.mkstemp_in(directory, prefix)
     os.close(fd)
     return Path(name)
 
@@ -218,7 +217,6 @@ def _staged_write(dest: "Path | str"):
             tmp.unlink(missing_ok=True)
     else:
         dest = Path(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = _make_temp(dest.parent, prefix=f".{dest.name}.")
         try:
             yield tmp
@@ -647,17 +645,24 @@ def artifact_path(
 ) -> "Path | str":
     """Compute the deterministic artifact path for a node + format.
 
-    With a run_hash the path is ``{dir}/{safe_node_id}/{run_hash}{ext}``: it names the
-    computation (code and inputs), so it is the same on every machine and cache hits
-    transfer across machines. It does not name the bytes: computing the result again
-    (a refresh, a missing artifact) overwrites the file. Without a run_hash (a step the
-    coordinator sent none for) the path is ``{dir}/{safe_node_id}{ext}``, one file per node.
+    With a run_hash the path is ``{dir}/{safe_node_id(asset)}/{run_hash[:2]}/{run_hash}{ext}``
+    (``barca_model::artifact_rel_path`` in Rust is the same function). ``asset`` is the node id
+    without its partition key: every partition of an asset shares one directory, split in 256
+    by the first two characters of the run hash, because the key is part of the run hash. A
+    directory per partition cost one more inode per result, which made deleting a cache of
+    many partitions twice as slow, and was left behind empty when its result was evicted.
+
+    The run hash names the computation (code and inputs), so the path is the same on every
+    machine and cache hits transfer across machines. It does not name the bytes: computing the
+    result again (a refresh, a missing artifact) overwrites the file. Without a run_hash (a step
+    the coordinator sent none for) the path is ``{dir}/{safe_node_id}{ext}``, one file per node.
 
     Returns a Path for a local artifact_dir, or a URI string when
     artifact_dir is a remote prefix (e.g. BARCA_ARTIFACT_URI).
     """
     ext = _FORMAT_EXTENSIONS.get(fmt, f".{fmt}")
     if run_hash:
-        subdir = _storage.join(artifact_dir, safe_node_id(node_id))
+        asset = node_id.split("[", 1)[0]
+        subdir = _storage.join(_storage.join(artifact_dir, safe_node_id(asset)), run_hash[:2])
         return _storage.join(subdir, f"{run_hash}{ext}")
     return _storage.join(artifact_dir, f"{safe_node_id(node_id)}{ext}")
