@@ -65,7 +65,13 @@ pub(super) async fn cost_estimates_on(
     conn: &libsql::Connection,
     ids: Option<&[String]>,
 ) -> Result<Vec<(String, barca_model::node_estimate::NodeEstimate)>, BarcaError> {
-    let columns = "SELECT node_id, estimate_seconds, cpu_seconds, max_rss_bytes, samples, memory_bytes, memory_samples FROM cost_estimates";
+    // A read command reads an earlier release's database before (or without) completing it, so
+    // the memory columns (0.52, #1152) may not be there yet: read them as NULL, no estimate.
+    let columns = if has_column(conn, "cost_estimates", "memory_bytes").await? {
+        "SELECT node_id, estimate_seconds, cpu_seconds, max_rss_bytes, samples, memory_bytes, memory_samples FROM cost_estimates"
+    } else {
+        "SELECT node_id, estimate_seconds, cpu_seconds, max_rss_bytes, samples, NULL, NULL FROM cost_estimates"
+    };
     let queries = match ids {
         None => vec![(columns.to_owned(), Vec::new())],
         Some(ids) => ids
@@ -192,5 +198,37 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         let report = loaded.iter().find(|(n, _)| n == "f.py:report").unwrap();
         assert!((report.1.estimate_seconds - 1.5).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn a_table_without_the_memory_columns_reads_as_no_memory_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("old.db").to_string_lossy().to_string();
+        let (_db, conn) = open_conn(&db_path).await.unwrap();
+        // The table as releases before 0.52 created it, which a read command does not complete.
+        conn.execute(
+            "CREATE TABLE cost_estimates (node_id TEXT PRIMARY KEY, base_id TEXT NOT NULL, \
+             estimate_seconds REAL NOT NULL, cpu_seconds REAL NOT NULL, \
+             max_rss_bytes INTEGER NOT NULL, samples INTEGER NOT NULL, updated_at TEXT NOT NULL)",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cost_estimates VALUES ('f.py:a', 'f.py:a', 2.0, 1.5, 1024, 3, '')",
+            (),
+        )
+        .await
+        .unwrap();
+        let loaded = cost_estimates_for(&conn, &["f.py:a".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].1.samples, 3);
+        assert_eq!(
+            (loaded[0].1.memory_bytes, loaded[0].1.memory_samples),
+            (0, 0)
+        );
+        assert!(cost_estimates_on(&conn, None).await.unwrap().len() == 1);
     }
 }

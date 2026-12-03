@@ -357,7 +357,7 @@ fn held_memory(capacity: &SharedCapacity, run_id: &str) -> u64 {
         .runs
         .iter()
         .find(|r| r.run_id == run_id)
-        .map_or(0, |r| r.memory_bytes)
+        .map_or(0, |r| r.memory_bytes.unwrap_or(0))
 }
 
 fn with_memory_budget(total: usize, bytes: u64) -> Arc<SharedCapacity> {
@@ -440,7 +440,7 @@ async fn a_step_is_not_held_back_by_memory_parked_in_parallel() {
         "only parked memory is held, but S still waits: {:?}",
         capacity.snapshot()
     );
-    assert_eq!(capacity.snapshot().memory_in_use, 14);
+    assert_eq!(capacity.snapshot().memory_in_use, Some(14));
     s.stop().await;
 }
 

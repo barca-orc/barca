@@ -28,20 +28,20 @@ scheduled_max_wait_seconds: number | null,
  */
 in_use: number,
 /**
- * The memory budget every run shares (`[server] memory_budget`), in bytes; `null` when
- * there is none (#1152).
+ * The memory budget every run shares (`[server] memory_budget`), in bytes (#1152). The
+ * memory fields are absent without one: the view is what it was before memory counted.
  */
-memory_budget: number | null,
+memory_budget?: number,
 /**
  * Where `memory_budget` came from: `BARCA_SERVER_MEMORY_BUDGET` or `[server]
- * memory_budget`; `null` when there is none.
+ * memory_budget`; absent without a budget.
  */
-memory_budget_source: string | null,
+memory_budget_source?: string,
 /**
  * The memory estimates of the steps running now (or being leased), all runs together, in
- * bytes: estimates from recorded peaks, not what the steps use now. 0 without a budget.
+ * bytes: estimates from recorded peaks, not what the steps use now. Absent without a budget.
  */
-memory_in_use: number,
+memory_in_use?: number,
 /**
  * The weight each run holds, by run id (runs holding nothing are left out).
  */
