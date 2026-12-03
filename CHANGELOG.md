@@ -27,6 +27,27 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   (`identity;q=0`, or `*;q=0`) gets `406 Not Acceptable`, where it used to get the body
   uncompressed. Requests with no `Accept-Encoding`, with `gzip`, or with `identity` are
   answered as before.
+- **A key whose input failed no longer makes its node run once more without a key.** When one
+  key of a partitioned asset failed and a node in a later phase read it key for key (a
+  `batch=` reader of two inputs, for one), the reader's key was skipped as it should be, but
+  with one key per worker the step left without keys ran as an unpartitioned step: the
+  function was called once with no key (`TypeError: ... missing 1 required positional
+  argument`, or the function's body with its default), the node was reported `failed` and
+  listed twice in `steps[]` of `barca get --json`, and the run recorded a failed step
+  (`<node>`, without a key) that `barca history` and `barca logs` showed beside the real
+  failure. The step is now removed with its last key: the node is `ran` once, its blocked key
+  `skipped` (`upstream_key_failed`), and nothing is called without a key.
+- **Datadog: a step trace that did not reach the Agent is counted and said, whatever the
+  reason.** Two losses were not reported. Step traces still queued 2 seconds after the run
+  ended were dropped without a word, which an Agent that answers slowly (well inside the 3
+  seconds a request has) causes on any run of many short steps: at 1 second a request, a run
+  of 2,100 keys delivered 1,025. stderr now says so once (`telemetry 'datadog' dropped 1075
+  step traces of run <id>: the Agent had not taken them 2s after the run ended`), they are
+  dropped for good (under `barca serve` the sender no longer keeps working through the queue
+  after the run), and the run span counts them in `barca.traces.dropped`. That metric now also
+  counts the traces of every request that failed, where stderr names only the first such
+  request. The bounds are unchanged: a step never waits, a request has 3 seconds, the end of a
+  run 2. Manual: `barca docs telemetry`, Limits.
 
 ### Performance
 

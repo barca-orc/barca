@@ -703,6 +703,80 @@ async fn a_stalled_agent_drops_and_counts_what_does_not_fit_and_never_waits() {
     );
 }
 
+#[tokio::test]
+async fn a_slow_agent_leaves_traces_unsent_at_the_end_of_the_run_and_they_are_counted() {
+    // Slow, not down: every request is answered, well inside its 3 seconds.
+    let (agent, seen) = fake_agent(Duration::from_millis(400)).await;
+    let run_id = "live-slow-test";
+    let dispatch = live_dispatch(run_id, agent);
+    let total = 4 * BATCH_TRACES;
+    for i in 0..total {
+        let id = format!("p.py:weekly[week=w{i:05}]");
+        dispatch.send(dispatch.report(&id, StepOutcome::Ran, 1, 1));
+        if i == 0 {
+            // Let the sender take the first request: the rest wait behind it.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let live = take_live(run_id).unwrap();
+    // The end of the run waits less long than the queue needs (four more requests).
+    let lost = live.settle(Duration::from_millis(600)).await;
+    assert_eq!((lost.queue_full, lost.failed), (0, 0), "{lost:?}");
+    assert!(lost.unsent >= BATCH_TRACES, "{lost:?}");
+    assert!(lost.unsent < total, "{lost:?}");
+    let span = Datadog::root_of(&datadog().run_trace(&run("success", vec![]), lost.total()));
+    assert_eq!(span["metrics"]["barca.traces.dropped"], lost.unsent);
+
+    // What was waiting is given up, not sent late: the queue empties without the Agent, and
+    // the Agent got no more than the request that was with it when the wait ended.
+    tokio::time::timeout(Duration::from_secs(5), live.flush())
+        .await
+        .expect("the abandoned queue empties");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let received: usize = seen.lock().unwrap().iter().sum();
+    assert!(received >= total - lost.unsent, "{received} {lost:?}");
+    assert!(
+        received <= total - lost.unsent + BATCH_TRACES,
+        "{received} {lost:?}"
+    );
+    assert_eq!(
+        live.steps.lock().unwrap().len(),
+        total,
+        "nor again with the run's trace"
+    );
+}
+
+#[tokio::test]
+async fn the_traces_of_a_request_that_failed_are_counted() {
+    // A port nothing listens on: every request is refused.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let run_id = "live-refused-test";
+    let dispatch = live_dispatch(
+        run_id,
+        Agent::Tcp {
+            host: "127.0.0.1".to_string(),
+            port,
+        },
+    );
+    for i in 0..300 {
+        let id = format!("p.py:weekly[week=w{i:05}]");
+        dispatch.send(dispatch.report(&id, StepOutcome::Ran, 1, 1));
+    }
+    let live = take_live(run_id).unwrap();
+    let lost = live.settle(Duration::from_secs(5)).await;
+    assert_eq!(
+        lost,
+        Lost {
+            queue_full: 0,
+            failed: 300,
+            unsent: 0
+        }
+    );
+    assert_eq!(lost.total(), 300);
+}
+
 #[test]
 fn a_request_body_is_the_traces_in_one_array_cut_into_bounded_batches() {
     let a = b"[{\"a\":1}]".to_vec();
