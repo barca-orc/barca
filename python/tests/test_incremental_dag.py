@@ -432,3 +432,125 @@ def result(value):
     recovered, _ = run(tmp_path, *args)
     assert recovered["final_output"] == "new", recovered
     assert recovered["steps_executed"] == 2, recovered
+
+
+def unrelated_run(root, value):
+    """Another run, in another process, writes one row for a node unconnected to pipeline.py."""
+    (root / "other.py").write_text(
+        f"from barca import asset\n\n@asset\ndef other():\n    return {value}\n"
+    )
+    result, _ = run(root, "get", "other.py")
+    assert result["steps_executed"] == 1
+
+
+def test_another_runs_unrelated_row_keeps_the_proofs_it_does_not_touch(tmp_path):
+    """#951: a row written by another run for a node outside a proof's cone leaves the proof
+    usable, so the next run decides only the sensor, as it does after its own run."""
+    project(tmp_path, 1001)
+    get(tmp_path)
+    result, trace = get(tmp_path)
+    assert (result["steps_executed"], identities(trace)) == (1, 1)
+    unrelated_run(tmp_path, 1)
+    result, trace = get(tmp_path)
+    assert (result["steps_executed"], identities(trace)) == (1, 1)  # not 2003: every key
+    # The kept proofs are published again at the current generation, and still hold.
+    unrelated_run(tmp_path, 2)
+    unrelated_run(tmp_path, 3)
+    result, trace = get(tmp_path)
+    assert (result["steps_executed"], identities(trace)) == (1, 1)
+
+
+def test_a_missing_artifact_under_a_kept_proof_is_recovered(tmp_path):
+    """As under a proof of its own run, a needed artifact that is gone is computed again."""
+    project(tmp_path)
+    get(tmp_path)
+    with closing(sqlite3.connect(tmp_path / ".barca/metadata.db")) as db:
+        path = db.execute(
+            "SELECT artifact_path FROM materializations "
+            "WHERE node_id = 'pipeline.py:report[customer=c1]' ORDER BY id DESC LIMIT 1"
+        ).fetchone()[0]
+    (tmp_path / path).unlink()
+    unrelated_run(tmp_path, 4)
+    result, _ = get(tmp_path, "-o", "value")
+    assert result["final_output"] == {f"customer=c{i}": {"score": 2} for i in range(3)}
+    assert result["steps_executed"] == 2  # the sensor and the recovered key
+
+
+def test_a_row_below_the_targets_does_not_invalidate_their_proofs(tmp_path):
+    """A failed run (it publishes no proof) writes a row for `after`, below `total`. The proofs
+    of `part` and `total` stay usable: nothing about them depends on what reads them."""
+    (tmp_path / "barca.toml").write_text("")
+    (tmp_path / "pipeline.py").write_text("""from pathlib import Path
+from barca import asset, collect, partitions
+
+@asset(partitions={"k": partitions(["a", "b", "c"])})
+def part(k: str):
+    return k
+
+@asset(inputs={"parts": collect(part)})
+def total(parts):
+    return len(parts)
+
+@asset(inputs={"t": total})
+def after(t):
+    if Path("fail").exists():
+        raise ValueError("fail")
+    return t
+""")
+    run(tmp_path, "get", "after", "pipeline.py")
+    result, trace = run(tmp_path, "get", "total", "pipeline.py")
+    own = identities(trace)
+    assert result["steps_executed"] == 0
+    (tmp_path / "pipeline.py").write_text(
+        (tmp_path / "pipeline.py").read_text().replace("return t\n", "return t + 1\n")
+    )
+    (tmp_path / "fail").touch()
+    run(tmp_path, "get", "after", "pipeline.py", expected=1)
+    result, trace = run(tmp_path, "get", "total", "pipeline.py", "-o", "value")
+    assert (result["steps_executed"], identities(trace)) == (0, own)
+    assert result["final_output"] == 3
+
+
+def test_a_sensor_proof_republished_by_another_run_does_not_vouch_for_what_reads_it(tmp_path):
+    """A run that polls only the sensor publishes the sensor's new observation as its proof
+    and writes no row of `cleaned` or `report`. Their proofs predate the sensor's row, so the
+    next run decides them and computes the changed key; a proof kept because no row of the node
+    itself was written would find the sensor unchanged against its new proof and serve the old
+    score as fresh."""
+    versions = project(tmp_path)
+    get(tmp_path)
+    versions["c0"] = 2
+    (tmp_path / "versions.json").write_text(json.dumps(versions))
+    result, _ = run(tmp_path, "get", "versions", "pipeline.py")
+    assert result["steps_executed"] == 1
+    result, _ = get(tmp_path, "-o", "value")
+    assert result["final_output"]["customer=c0"] == {"score": 4}
+    assert result["steps_executed"] == 3  # the sensor, cleaned[c0] and report[c0]
+
+
+def test_a_key_added_by_another_run_is_computed_by_what_reads_it(tmp_path):
+    """Another run polls the new membership and computes `cleaned` for the new key, and no
+    `report`: the next run must compute `report` for it, not count it among cached keys."""
+    versions = project(tmp_path)
+    get(tmp_path)
+    versions["new"] = 5
+    (tmp_path / "versions.json").write_text(json.dumps(versions))
+    run(tmp_path, "get", "cleaned", "pipeline.py")
+    result, _ = get(tmp_path, "-o", "value")
+    assert result["final_output"]["customer=new"] == {"score": 10}
+    assert result["steps_executed"] == 2  # the sensor and report[new]
+
+
+def test_another_runs_partial_update_of_the_same_node_is_decided_again(tmp_path):
+    """A `--partition` run (it publishes no proof) computes `cleaned` and `report` for one
+    changed key with a different run hash. The next default run must not serve the earlier
+    result for that key from its proof, and finds the new one cached."""
+    versions = project(tmp_path)
+    get(tmp_path)
+    versions["c0"] = 3
+    (tmp_path / "versions.json").write_text(json.dumps(versions))
+    result, _ = get(tmp_path, "--partition", "customer=c0")
+    assert result["steps_executed"] == 3
+    result, trace = get(tmp_path, "-o", "value")
+    assert result["final_output"]["customer=c0"] == {"score": 6}
+    assert result["steps_executed"] == 1  # the sensor; c0 is a cache hit on the other run's row

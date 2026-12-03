@@ -183,10 +183,14 @@ later unchanged reads. Historical selections are bounded; larger sets use normal
 validation. Upgrading the freshness-proof format also causes one normal validation.
 
 The first run validates the full requested graph. Code, declared environment, partition
-membership and upstream changes invalidate the affected evidence; refreshes and writes from
-another run force normal validation. Missing artifacts needed by active work or returned
-values are recovered through the usual cache path. Freshness does not promise that unused
-artifact files still exist.
+membership and upstream changes invalidate the affected evidence; a refresh forces normal
+validation. A result another run records (another command, a schedule's run on a server, a
+failed run, a ledger client) invalidates the evidence of its node and of everything that reads
+it, directly or through other nodes: the next run decides those through the cache. The rest
+stays valid, so a run after an unrelated one decides no more than a run after its own. A sensor
+poll is a recorded result: another run that polls a sensor invalidates everything below it.
+Missing artifacts needed by active work or returned values are recovered through the usual
+cache path. Freshness does not promise that unused artifact files still exist.
 
 A sensor returning every key still discovers and compares every key. A changed `collect`
 consumer still reads all its inputs, and returning every small partition value requires

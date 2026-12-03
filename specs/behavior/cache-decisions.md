@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 10. Status: implemented; the concurrent-version ordering gap is tracked in [freshness](freshness.md).
+Specification version: 11. Status: implemented; the concurrent-version ordering gap is tracked in [freshness](freshness.md).
 Scope: what a cache decision may rely on (complete upstream hashes, conservative dependency provenance), the order in which a
 run's results become durable, and when a run without a recorded outcome is reported as
 `interrupted`. The user-facing description is `barca docs cache`
@@ -14,8 +14,8 @@ arguments count are listed there and checked against `definition.rs`. Upload rec
 ## Entities and state
 
 A cache decision uses a complete computation identity and conservative dependency provenance.
-Validated proofs are rebuildable evidence scoped to a logical node, layout and metadata
-generation. A run has completed artifacts, queued recording, committed progress and a
+Validated proofs are rebuildable evidence scoped to a logical node, layout and the metadata
+generation they were published at. A run has completed artifacts, queued recording, committed progress and a
 terminal outcome; process ownership can be proven alive, proven gone or unknown.
 
 A node's **cache state** is the outcome of the decision `barca status` and `get --dry-run` make
@@ -103,12 +103,30 @@ and compact source observations or an unpartitioned output reference. Cutoff and
 retain their output-based freshness semantics. Tasks and sensors still use normal decisions;
 Manual assets and compound partition nodes validate through the normal cache engine.
 
-A proof is usable only at the current materialization generation (maximum row id). A
-successful run can publish updated proofs only when no other run has materialized work
-since its opening generation. Failed, interrupted and cancelled runs publish no proof.
-Explicit refresh, partition selection and local execution using a remote server ledger
-use normal decisions; their writes invalidate old generations. Missing or malformed proof
-payloads fall back to validation. Database failures remain infrastructure errors.
+A proof records the materialization generation (maximum row id) current when it was
+published. It stays usable while no row with a higher id belongs to its node or to a node
+upstream of it, whoever wrote the row (#951). Upstream is every edge of the graph: inputs,
+collected partitions, sensors and `partitions_from` sources, transitively; a partition key's
+row belongs to its node. Rows of downstream or unconnected nodes leave it usable. A proof
+recorded at a generation above the current one is not used. Ids are not dense: the metadata
+trim deletes rows, but never a node's latest success, so a deleted row after a proof's
+generation always leaves a later row of the same node. Rows without a run id (a server
+ledger's, an older release's) are another run's.
+
+A successful run publishes, at the generation current when it commits, the proofs of the
+nodes into whose upstream cone no other run has written a row since the run opened. For each
+other node it keeps the proof on record, which another run may have published validly, unless
+that proof predates the other run's row; then it deletes it. A proof the run kept across
+another run's rows is published again at the current generation, so the next run reads only
+the rows after it. Failed, interrupted and cancelled runs publish no proof; their rows are
+another run's rows to every proof. Explicit refresh, partition selection and local execution
+using a remote server ledger use normal decisions; their rows invalidate the proofs of their
+cones, and a refresh also advances the revision that scopes every proof. Missing or malformed
+proof payloads fall back to validation. Database failures remain infrastructure errors.
+
+A sensor poll records a row. Another run's poll therefore invalidates every proof below the
+sensor, even when the next run polls the same value: the sensor's own new proof cannot vouch
+for nodes validated against an earlier observation.
 
 Only changed same-dimension source keys propagate into aligned partition consumers.
 Inherited membership edges do not turn a keyed value change into whole-source invalidation;
@@ -345,7 +363,13 @@ entries, nodes counted once) and [real runs](../../python/tests/test_plan_reason
 a changed helper and input, new keys, a failed retry, `--refresh-all`, a cached run recording
 none).
 
-Conformance: [incremental DAG regressions](../../python/tests/test_incremental_dag.py),
+Conformance: [incremental DAG regressions](../../python/tests/test_incremental_dag.py)
+(another run's unrelated row, a downstream row, a sensor proof republished by another run, a key
+added by another run, another run's `--partition` update of the same node, a missing artifact
+under a kept proof), proof publication in
+[publication.rs](../../crates/barca-run/src/incremental/publication.rs) (`publication_tests`:
+upstream, downstream and unrelated rows, partition keys, rows without a run, deleted ids, stale
+proofs),
 [missing artifact recovery](../../python/tests/test_missing_artifact.py), dataset sink,
 cutoff, telemetry and startup suites; [benchmark](../../benchmarks/incremental_dag/bench.py).
 

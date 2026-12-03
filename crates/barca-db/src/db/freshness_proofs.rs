@@ -4,16 +4,37 @@
 use crate::db;
 use libsql::Connection;
 
-/// Delete the proofs of every generation but `generation`.
-pub async fn delete_other_generations(
+/// Delete the proofs of other keys (another revision or artifact layout) published before
+/// `generation`. `prefix` is this key followed by `:`.
+pub async fn delete_other_keys(
     conn: &Connection,
+    prefix: &str,
     generation: i64,
 ) -> Result<u64, libsql::Error> {
     conn.execute(
-        "DELETE FROM freshness_proofs WHERE generation != ?1",
-        [generation],
+        "DELETE FROM freshness_proofs WHERE generation < ?2 AND substr(id, 1, length(?1)) != ?1",
+        (prefix.to_owned(), generation),
     )
     .await
+}
+
+/// Deletes one proof by id when it was published before a given generation: a row written
+/// since then has made it unusable. Prepared once and rebound for each.
+pub struct DeleteOlderProof(db::Prepared);
+
+impl DeleteOlderProof {
+    pub async fn prepare(conn: &Connection) -> Result<Self, libsql::Error> {
+        db::prepare(
+            conn,
+            "DELETE FROM freshness_proofs WHERE id = ?1 AND generation < ?2",
+        )
+        .await
+        .map(Self)
+    }
+
+    pub async fn run(&mut self, id: String, before: i64) -> Result<u64, libsql::Error> {
+        self.0.execute((id, before)).await
+    }
 }
 
 /// Deletes one proof by id. Prepared once and rebound for each.

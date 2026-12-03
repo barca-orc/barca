@@ -1,7 +1,8 @@
-//! Persisted evidence of freshness. A proof is valid only at its metadata generation.
+//! Persisted evidence of freshness. A proof is valid while no row written after the
+//! generation it was published at belongs to its node or to anything upstream of it.
 //! The executor still decides and executes affected work through the normal cache path.
 mod publication;
-use publication::publish_proofs;
+use publication::{Cone, publish_proofs, rows_since, touched};
 
 use barca_compile::dispatch::OutputRef;
 use barca_compile::planner::{ExecutionPlan, Phase, StreamStep};
@@ -32,8 +33,15 @@ enum Change {
 
 pub(crate) struct Incremental {
     key: String,
+    /// The metadata generation (highest `materializations.id`) when the run opened. Rows
+    /// after it that are not this run's are another run's, checked again at publication.
     generation: i64,
+    /// The proofs on record still usable at `generation`.
     previous: Snapshot,
+    /// The generation each proof in `previous` was published at.
+    proved_at: HashMap<String, i64>,
+    /// The planned nodes and everything upstream of them: which rows a proof depends on.
+    cone: Cone,
     next: Snapshot,
     signatures: HashMap<String, String>,
     changes: HashMap<String, Change>,
@@ -83,9 +91,10 @@ impl Incremental {
         let key = barca_decide::evidence::key(cfg, revision);
         let generation = generation(cache.conn()).await?;
         let mut previous = Snapshot::default();
+        let mut proved_at = HashMap::new();
         let mut lookup = db::prepare(
             cache.conn(),
-            "SELECT snapshot FROM freshness_proofs WHERE id = ?1 AND generation = ?2",
+            "SELECT snapshot, generation FROM freshness_proofs WHERE id = ?1 AND generation <= ?2",
         )
         .await
         .map_err(db_error)?;
@@ -95,6 +104,7 @@ impl Incremental {
                 .await
                 .map_err(db_error)?;
             if let Some(row) = rows.next().await.map_err(db_error)?
+                && let Ok(proved) = row.get::<i64>(1)
                 && let Ok(text) = row.get::<String>(0)
                 && let Ok(proof) = serde_json::from_str::<Proof>(&text)
                 && proof.source.as_ref().is_none_or(|s| {
@@ -105,8 +115,27 @@ impl Incremental {
                             .is_some_and(|o| s.matches(&o.path, proof.output_hash.as_deref()))
                 })
             {
+                proved_at.insert(id.clone(), proved);
                 previous.nodes.insert(id, proof);
             }
+        }
+        let planned: Vec<&str> = templates.keys().map(String::as_str).collect();
+        let cone: Cone = dag
+            .subgraph_many(&planned)
+            .into_iter()
+            .map(|id| {
+                let upstream = dag.upstream(id).into_iter().map(str::to_owned).collect();
+                (id.to_owned(), upstream)
+            })
+            .collect();
+        // A proof published before `generation` is usable only if no row since belongs to its
+        // node or to anything upstream of it, whoever wrote it.
+        if let Some(oldest) = proved_at.values().min().copied()
+            && oldest < generation
+        {
+            let reach = touched(&cone, &rows_since(cache.conn(), oldest, None).await?);
+            proved_at.retain(|id, proved| reach.get(id).is_none_or(|last| last <= proved));
+            previous.nodes.retain(|id, _| proved_at.contains_key(id));
         }
         let signatures =
             barca_decide::evidence::signatures(dag, &templates.keys().cloned().collect());
@@ -114,6 +143,8 @@ impl Incremental {
             key,
             generation,
             previous,
+            proved_at,
+            cone,
             next: Snapshot::default(),
             signatures,
             changes: HashMap::new(),
@@ -735,7 +766,10 @@ impl Incremental {
             .held
             .iter()
             .any(|id| self.previous.nodes.contains_key(id));
-        if (!materialized && !unpublished && self.next == self.previous)
+        // A proof kept across rows written elsewhere is published again at the current
+        // generation, so the next run reads only the rows after it.
+        let current = self.proved_at.values().all(|g| *g == self.generation);
+        if (!materialized && !unpublished && current && self.next == self.previous)
             || self.next.nodes.len() != self.templates.len()
         {
             return Ok(());
@@ -805,8 +839,8 @@ impl Incremental {
             cache.conn(),
             &self.key,
             self.generation,
-            generation,
             run_id,
+            &self.cone,
             &proofs,
             &discarded,
         )
