@@ -35,9 +35,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   "may be slow rather than down", with the setting that waits longer. Before, the error said
   only "the request timed out". An invalid value of any of these settings is a usage error
   (exit 2).
-
-### Features
-
 - **A served run reports its time in the queue and waiting for capacity (#951).** `timings`
   in the run JSON of a `barca serve` run gains `queued_seconds`, from the moment the server
   accepted the run to the moment it began, and `capacity_wait_seconds`, how long the run had
