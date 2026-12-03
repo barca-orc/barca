@@ -1746,7 +1746,7 @@ def other(key: str) -> int:
     return 1
 
 
-@asset(inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=__BATCH__)
+@asset(inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=2)
 def reader(key: list[str] = (), v: dict = None, o: dict = None) -> dict:
     with (HERE / "calls.txt").open("a") as f:
         f.write(json.dumps(sorted(key)) + "\\n")
@@ -1762,7 +1762,7 @@ def test_a_key_whose_input_failed_is_skipped_and_the_rest_of_the_batched_node_ra
     """With a worker per key, taking the blocked key out left a step of the node without keys,
     which ran as an unpartitioned step: the function was called once more with no key, and the
     node was reported `failed`, twice."""
-    (tmp_path / "pipeline.py").write_text(BLOCKED_KEY.replace("__BATCH__", batch))
+    (tmp_path / "pipeline.py").write_text(BLOCKED_KEY.replace("batch=2", f"batch={batch}"))
     (tmp_path / "fail-k2").write_text("")
     environment = clean_env(BARCA_POOL_SIZE=pool)
     proc = barca(tmp_path, "get", "reader", "pipeline.py", "--json", env=environment)
