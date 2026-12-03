@@ -871,11 +871,13 @@ fn partition_chain_edges_grow_linearly_with_keys() {
     );
 }
 
-/// The gate keeps the stream's chain ordering: a key of the next step starts only once
-/// every key of the previous step has finished one way or another, and a failed key still
-/// skips only the keys that read it.
+/// A key that reads its own key of the previous step in its stream waits for that key alone,
+/// not for every key of the step's chunk (#1192), and a failed key skips only the keys that
+/// read it. A step that reads nothing of the previous one (an ordering-only input) keeps the
+/// stream's chain ordering through the gate: it starts once every key of that step has
+/// finished one way or another.
 #[test]
-fn partitions_wait_for_the_whole_previous_step_in_their_stream() {
+fn a_key_waits_for_its_own_key_of_the_previous_step_and_an_ordering_only_step_for_all() {
     let mut phase = partition_stream(
         &keys(3),
         &[("f:a", None), ("f:b", Some("f:a")), ("f:c", None)],
@@ -895,8 +897,9 @@ fn partitions_wait_for_the_whole_previous_step_in_their_stream() {
     }
 
     c.on_item_completed(a0);
+    assert_eq!(c.ready_items().collect::<Vec<_>>(), vec![b0], "b[0] reads a[0] only");
     c.on_item_completed(a1);
-    assert_eq!(c.ready_count(), 0, "b waits for every key of a");
+    assert_eq!(c.ready_count(), 2);
     assert_eq!(
         c.on_item_failed(a2, "boom".into(), std::time::Duration::ZERO),
         FailureAction::Failed

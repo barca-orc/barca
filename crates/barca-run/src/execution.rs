@@ -360,6 +360,18 @@ struct RunState {
     /// finished each phase before the next did), whichever failed first (#1192).
     failure_rank: usize,
     step_failure_rank: usize,
+    /// Exact cost history read while steps were prepared, for the cost model: applied when
+    /// the steps are loaded (a preparation beside running steps does not hold the model).
+    cost_seeds: Vec<(String, barca_model::node_estimate::NodeEstimate)>,
+    /// What the workers reported while the run was preparing steps (`prepare_beside`), in
+    /// order: handed to the step and event callbacks as soon as the preparation is over.
+    reported: Vec<Reported>,
+}
+
+/// One call the worker pool made to the run's callbacks while they could not be run.
+enum Reported {
+    Step(String, serde_json::Value, u32),
+    Event(barca_model::RunEvent),
 }
 
 impl RunState {
@@ -1140,13 +1152,24 @@ async fn open_run<'a, 'r>(
         recorder: Some(recorder),
     })
 }
-/// Run what the coordinator holds until a node of it is over (or nothing is left).
+/// Run what the coordinator holds until a node of it is over (or nothing is left). With
+/// `run` false, only hand the callbacks what the workers reported during a preparation.
 async fn run_pool(
     session: &mut RunSession<'_, '_>,
     coord: &mut barca_engine::coordinator::Coordinator,
+    run: bool,
 ) {
     let cached = cached_count(&session.state);
+    let reported = std::mem::take(&mut session.state.reported);
+    if !run && reported.is_empty() {
+        return;
+    }
+    session
+        .cost_model
+        .seed_exact(std::mem::take(&mut session.state.cost_seeds));
     let (phase_err, phase_elapsed, phase_completed, phase_total) = dispatch_phase(DispatchPhase {
+        reported,
+        run,
         coord,
         pool: session.pool.as_mut().expect("workers started"),
         datadog: session.datadog.clone(),
@@ -1433,6 +1456,21 @@ async fn collect_failures(
         let key = item.step_id.partition.suffix();
         let cause = blocked::cause(&failures(session), &base, &key);
         let report = blocked::report(&session.prepared.dag, &base, &cause);
+        // Its node's report counted the key among those that run: it was decided before
+        // the input's key failed (they were loaded together, or the node beside its input).
+        if let Some(counted) = session
+            .state
+            .results
+            .reports
+            .iter_mut()
+            .filter(|r| r.id == base)
+            .filter_map(|r| r.partitions.as_mut())
+            .filter(|p| p.will_run > 0)
+            .max_by_key(|p| p.will_run_keys.contains(&key))
+        {
+            counted.will_run -= 1;
+            counted.will_run_keys.retain(|k| *k != key);
+        }
         session.state.results.reports.push(report);
         session
             .state
@@ -1678,18 +1716,69 @@ struct Batch<'p> {
 }
 
 impl Batch<'_> {
-    /// It computes a missing input again, or is about to: nothing else is prepared meanwhile,
-    /// because a step being computed again is neither a cache hit nor a result yet. A batch
-    /// past `stop_at` does no more work, so only what it has in flight counts.
-    fn recovering(&self, stop_at: Option<usize>) -> bool {
-        (self.recompute && !self.open.is_empty())
-            || (!self.past(stop_at) && self.queue.iter().any(|w| matches!(w, Work::Recompute(_))))
-    }
-
     /// Whether the run, stopping at planned phase `stop_at`, does no more of this batch's work.
     fn past(&self, stop_at: Option<usize>) -> bool {
         stop_at.is_some_and(|stop| self.planned > stop)
     }
+
+    /// The nodes whose missing result this batch is computing again (`in_flight`), or has
+    /// queued to (`queued`; none for a batch past `stop_at`, which does no more work). A node
+    /// computed again is neither a cache hit nor a result until it is read.
+    fn recovering(&self, stop_at: Option<usize>) -> (Vec<&str>, Vec<&str>) {
+        let in_flight = if self.recompute {
+            self.open.values().map(String::as_str).collect()
+        } else {
+            Vec::new()
+        };
+        let queued = if self.past(stop_at) {
+            Vec::new()
+        } else {
+            self.recompute_ids().map(recover::base_of).collect()
+        };
+        (in_flight, queued)
+    }
+
+    /// The steps this batch has queued to compute again.
+    fn recompute_ids(&self) -> impl Iterator<Item = &str> {
+        self.queue
+            .iter()
+            .filter_map(|work| match work {
+                Work::Recompute(ids) => Some(ids),
+                _ => None,
+            })
+            .flatten()
+            .map(String::as_str)
+    }
+
+    /// Whether the work this batch does next reads, or is, one of `nodes`: its own nodes and
+    /// what they read, the steps it has queued to compute again and what those read.
+    fn touches(&self, dag: &Dag, nodes: &std::collections::HashSet<&str>) -> bool {
+        self.nodes
+            .iter()
+            .copied()
+            .chain(self.recompute_ids().map(recover::base_of))
+            .any(|node| nodes.contains(node) || dag.upstream(node).iter().any(|up| nodes.contains(up)))
+    }
+}
+
+/// Whether batch `at` waits for another batch that is computing a missing result again
+/// (#1192): one that it reads or would compute again itself. Any other batch is prepared and
+/// loaded meanwhile. A batch waits for what is in flight anywhere, and for what a batch before
+/// it has queued (never the other way round, so two batches that lost the same input do not
+/// wait for each other).
+fn held_by_recovery(dag: &Dag, batches: &[Batch<'_>], at: usize, stop_at: Option<usize>) -> bool {
+    let mut nodes: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (other, batch) in batches.iter().enumerate() {
+        if other == at {
+            continue;
+        }
+        let (in_flight, queued) = batch.recovering(stop_at);
+        nodes.extend(in_flight);
+        if other < at {
+            nodes.extend(queued);
+        }
+    }
+    !nodes.is_empty() && batches[at].touches(dag, &nodes)
 }
 
 enum Advanced {
@@ -1697,18 +1786,41 @@ enum Advanced {
     Loaded,
     /// The batch has nothing left to do.
     Done,
+    /// The batch has more work, which may have to wait for another batch's.
+    Again,
     /// The run cannot go on (cancelled, an infrastructure or usage error).
     Stopped,
 }
 
-/// Do the work at the front of `batch` until some of it is handed to the coordinator.
-async fn advance<'p>(
+/// What preparing the front of a batch came to.
+enum Front {
+    /// Steps to hand to the coordinator.
+    Load {
+        phase: Phase,
+        provided: HashMap<String, dispatch::ProvidedInput>,
+        calls: Vec<(String, Vec<String>)>,
+        recompute: bool,
+        phase_idx: usize,
+    },
+    /// The batch has nothing left to do.
+    Done,
+    /// The batch queued more work for itself, to be looked at again.
+    Again,
+    /// The run cannot go on (cancelled, an infrastructure or usage error).
+    Stopped,
+}
+
+/// Do the work at the front of `batch` until some of it is ready for the coordinator: decide,
+/// expand, recover the inputs, group the batched calls. Nothing here touches the worker pool
+/// or the coordinator, so it runs beside them (`prepare_beside`). `running` are the nodes
+/// loaded and not read yet.
+async fn prepare<'p>(
     session: &mut RunSession<'_, '_>,
-    coord: &mut barca_engine::coordinator::Coordinator,
     batch: &mut Batch<'p>,
     requested: &std::collections::HashSet<String>,
     prepared_count: &mut usize,
-) -> Result<Advanced, BarcaError> {
+    running: &std::collections::HashSet<String>,
+) -> Result<Front, BarcaError> {
     let prepared = session.prepared;
     session.state.failure_rank = batch.planned;
     loop {
@@ -1717,10 +1829,10 @@ async fn advance<'p>(
                 .state
                 .phase_error
                 .get_or_insert_with(|| "run cancelled".to_string());
-            return Ok(Advanced::Stopped);
+            return Ok(Front::Stopped);
         }
         let Some(work) = batch.queue.pop_front() else {
-            return Ok(Advanced::Done);
+            return Ok(Front::Done);
         };
         let phase_idx = *prepared_count;
         *prepared_count += 1;
@@ -1728,18 +1840,33 @@ async fn advance<'p>(
         let selected = select_work(session, work, &mut batch.queue, requested, phase_idx).await?;
         record_cached_progress(session).await?;
         if session.state.transfer_error.is_some() {
-            return Ok(Advanced::Stopped);
+            return Ok(Front::Stopped);
         }
         let Some((phase, recompute)) = selected else {
+            // An input to compute again was queued in front: whether this batch may do that
+            // now is the run loop's to say (`held_by_recovery`).
+            if matches!(batch.queue.front(), Some(Work::Recompute(_))) {
+                return Ok(Front::Again);
+            }
             continue;
         };
-        let recovered =
-            recover_phase_inputs(session, phase, recompute, &mut batch.queue, phase_idx).await?;
+        let recovered = recover_phase_inputs(
+            session,
+            phase,
+            recompute,
+            &mut batch.queue,
+            phase_idx,
+            running,
+        )
+        .await?;
         record_cached_progress(session).await?;
         if session.state.transfer_error.is_some() {
-            return Ok(Advanced::Stopped);
+            return Ok(Front::Stopped);
         }
         let Some((phase, provided)) = recovered else {
+            if matches!(batch.queue.front(), Some(Work::Recompute(_))) {
+                return Ok(Front::Again);
+            }
             continue;
         };
         let PlannedCalls {
@@ -1756,40 +1883,137 @@ async fn advance<'p>(
         .await;
         if session.started.cancel.is_cancelled() {
             session.state.phase_error = Some("run cancelled".into());
-            return Ok(Advanced::Stopped);
+            return Ok(Front::Stopped);
         }
         if let Some((base, message)) = ungrouped.first() {
             session.state.usage_error = Some(format!("{base}: {message}"));
             for (base, message) in ungrouped {
                 fail_step(session, base, message, "BatchError");
             }
-            return Ok(Advanced::Stopped);
+            return Ok(Front::Stopped);
         }
-        session.state.results.batches.extend(
-            calls
-                .iter()
-                .flat_map(|(id, keys)| keys.iter().map(move |k| (k.clone(), id.clone()))),
-        );
-        session.state.steps_executed += phase_step_count(&phase);
-        let tags = load_phase(
-            coord,
-            LoadPhase {
-                filtered_phase: &phase,
-                calls,
-                next_call: &mut session.state.next_call,
-                batches: &mut session.state.results.batches,
-                provided: &provided,
-                decide_state: &session.state.decide_state,
-                dag: &prepared.dag,
-                pb: &session.pb,
-            },
-        );
-        trace_point!(session.started.trace, "phase{phase_idx}_loaded");
-        batch.load = tags.iter().map(|(tag, _)| *tag).collect();
-        batch.open = tags.into_iter().collect();
-        batch.recompute = recompute;
-        return Ok(Advanced::Loaded);
+        return Ok(Front::Load {
+            phase,
+            provided,
+            calls,
+            recompute,
+            phase_idx,
+        });
     }
+}
+
+/// [`prepare`] while the steps already loaded go on (#1192): finished steps are taken from
+/// their workers and what they unblock is started, so a slow preparation (a store fetch, a
+/// `batches_by` subprocess, cache lookups for many keys) holds up no worker. What the workers
+/// report meanwhile is kept and handed to the run's callbacks when the preparation is over.
+async fn prepare_beside<'p>(
+    session: &mut RunSession<'_, '_>,
+    coord: &mut barca_engine::coordinator::Coordinator,
+    batch: &mut Batch<'p>,
+    requested: &std::collections::HashSet<String>,
+    prepared_count: &mut usize,
+    running: &std::collections::HashSet<String>,
+) -> Result<Front, BarcaError> {
+    let mut pool = session.pool.take().expect("workers started");
+    // The pool keeps the cost model meanwhile; what the preparation learns for it waits in
+    // `cost_seeds`.
+    let mut cost = std::mem::take(&mut session.cost_model);
+    let cancel = session.started.cancel.clone();
+    let reported = std::sync::Mutex::new(Vec::new());
+    let mut out = None;
+    let ran = {
+        let work = async {
+            out = Some(prepare(session, batch, requested, prepared_count, running).await);
+        };
+        let mut work = std::pin::pin!(work);
+        pool.run_beside(
+            coord,
+            &mut cost,
+            Some(Box::new(|id, artifact, attempts| {
+                reported.lock().unwrap().push(Reported::Step(
+                    id.to_string(),
+                    artifact.clone(),
+                    attempts,
+                ));
+            })),
+            Some(Box::new(|event| {
+                reported.lock().unwrap().push(Reported::Event(event));
+            })),
+            &cancel,
+            work.as_mut(),
+        )
+        .await
+    };
+    session.pool = Some(pool);
+    session.cost_model = cost;
+    session
+        .state
+        .reported
+        .extend(reported.into_inner().unwrap_or_default());
+    run_pool(session, coord, false).await;
+    match (ran, out) {
+        (Ok(()), Some(front)) => front,
+        (Err(e), _) => {
+            session.state.phase_error.get_or_insert(e);
+            Ok(Front::Stopped)
+        }
+        (Ok(()), None) => Err(BarcaError::Other(
+            "the worker pool returned before the preparation it ran beside".into(),
+        )),
+    }
+}
+
+/// Do the work at the front of `batch` until some of it is handed to the coordinator.
+async fn advance<'p>(
+    session: &mut RunSession<'_, '_>,
+    coord: &mut barca_engine::coordinator::Coordinator,
+    batch: &mut Batch<'p>,
+    requested: &std::collections::HashSet<String>,
+    prepared_count: &mut usize,
+    running: &std::collections::HashSet<String>,
+) -> Result<Advanced, BarcaError> {
+    // With nothing loaded there is no worker to keep busy.
+    let work = if coord.has_open() {
+        prepare_beside(session, coord, batch, requested, prepared_count, running).await?
+    } else {
+        prepare(session, batch, requested, prepared_count, running).await?
+    };
+    let (phase, provided, calls, recompute, phase_idx) = match work {
+        Front::Load {
+            phase,
+            provided,
+            calls,
+            recompute,
+            phase_idx,
+        } => (phase, provided, calls, recompute, phase_idx),
+        Front::Done => return Ok(Advanced::Done),
+        Front::Again => return Ok(Advanced::Again),
+        Front::Stopped => return Ok(Advanced::Stopped),
+    };
+    session.state.results.batches.extend(
+        calls
+            .iter()
+            .flat_map(|(id, keys)| keys.iter().map(move |k| (k.clone(), id.clone()))),
+    );
+    session.state.steps_executed += phase_step_count(&phase);
+    let tags = load_phase(
+        coord,
+        LoadPhase {
+            filtered_phase: &phase,
+            calls,
+            next_call: &mut session.state.next_call,
+            batches: &mut session.state.results.batches,
+            provided: &provided,
+            decide_state: &session.state.decide_state,
+            dag: &session.prepared.dag,
+            pb: &session.pb,
+        },
+    );
+    trace_point!(session.started.trace, "phase{phase_idx}_loaded");
+    batch.load = tags.iter().map(|(tag, _)| *tag).collect();
+    batch.open = tags.into_iter().collect();
+    batch.recompute = recompute;
+    Ok(Advanced::Loaded)
 }
 
 /// Read the nodes that are over, in dependency order, and tell the frontier. Returns the
@@ -1838,7 +2062,20 @@ async fn collect_closed(
             Some("the coordinator has no step left, but the run still waits for some".into());
     }
     let mut failed_in = None;
+    let dag = &session.prepared.dag;
     for (_, tag, at, base) in closed {
+        // A node is read after the nodes it reads: a key skipped because its input's key
+        // failed names that failure, which is recorded when the input is read. A reader
+        // loaded beside its input can be over before it (its keys are a part of the input's).
+        let unread = dag.upstream(&base).into_iter().any(|up| {
+            batches
+                .iter()
+                .any(|b| !b.recompute && b.open.values().any(|open| open == up))
+        });
+        if unread {
+            held.push(tag);
+            continue;
+        }
         let items = coord.items_of(tag).to_vec();
         session.state.failure_rank = batches[at].planned;
         if collect_items(session, coord, &items, &[base.as_str()]).await? {
@@ -1857,12 +2094,43 @@ async fn collect_closed(
     Ok(failed_in)
 }
 
+/// Whether `down` can be loaded while `up`, which it reads, is still running: the coordinator
+/// then starts each of its keys after its own key of `up`. True for an edge the planner would
+/// keep in one phase (`planner::reads_in_step`), and for a batched reader only when its calls
+/// do not depend on which of its other keys run: a call of its own per key, one call for all,
+/// or groups given by name or by label. `batch=N` and a `max_size` cut the keys that run into
+/// calls by count, so a key left out (its input failed) moves every later key: those are
+/// grouped once every key of the input is over, as before.
+fn reads_in_step(
+    dag: &Dag,
+    over: &barca_engine::batch::BatchOverride,
+    up: &str,
+    down: &str,
+) -> bool {
+    use barca_engine::batch::Grouping;
+    if !barca_compile::planner::reads_in_step(dag, up, down) {
+        return false;
+    }
+    let Some(node) = dag.get_node(down) else {
+        return false;
+    };
+    match barca_engine::batch::effective(node, over) {
+        None | Some(Grouping::One | Grouping::All | Grouping::Size(0 | 1)) => true,
+        Some(Grouping::Groups { strict, .. }) => !strict,
+        Some(Grouping::By { max_size, .. }) => max_size.is_none(),
+        Some(Grouping::Size(_)) => false,
+    }
+}
+
 async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError> {
     let prepared = session.prepared;
     let target_ids: Vec<&str> = prepared.targets.iter().map(|(_, id)| id.as_str()).collect();
     let requested = recover::requested(&prepared.exec_plan, &target_ids);
     let phases = &prepared.exec_plan.phases;
-    let mut frontier = frontier::Frontier::new(&prepared.dag, phases);
+    let batch_override = &session.request.options.batch;
+    let mut frontier = frontier::Frontier::new(&prepared.dag, phases, |up, down| {
+        reads_in_step(&prepared.dag, batch_override, up, down)
+    });
     // One coordinator for the run: steps are loaded into it as their inputs are done, beside
     // the steps still running (#1192).
     let mut coord = barca_engine::coordinator::Coordinator::new();
@@ -1894,23 +2162,29 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
             let mut progressed = false;
             let mut at = 0;
             while at < batches.len() {
-                let recovering = batches.iter().position(|b| b.recovering(stop_at));
                 let batch = &batches[at];
                 if !batch.open.is_empty()
-                    || recovering.is_some_and(|r| r != at)
                     || batch.past(stop_at)
+                    || held_by_recovery(&prepared.dag, &batches, at, stop_at)
                 {
                     at += 1;
                     continue;
                 }
                 progressed = true;
                 let whole_before = session.state.whole_failure;
+                // The nodes loaded and not read: a step prepared now reads them in step.
+                let running: std::collections::HashSet<String> = batches
+                    .iter()
+                    .filter(|b| !b.recompute)
+                    .flat_map(|b| b.open.values().cloned())
+                    .collect();
                 let outcome = advance(
                     session,
                     &mut coord,
                     &mut batches[at],
                     &requested,
                     &mut prepared_count,
+                    &running,
                 )
                 .await?;
                 // A step that could not be expanded failed whole without running.
@@ -1924,8 +2198,12 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
                             // Its other steps are cache hits, proven fresh or blocked: over.
                             let running: std::collections::HashSet<&str> =
                                 batch.open.values().map(String::as_str).collect();
-                            for node in batch.nodes.iter().filter(|n| !running.contains(*n)) {
-                                frontier.finish(node);
+                            for node in &batch.nodes {
+                                if running.contains(node) {
+                                    frontier.loaded(node);
+                                } else {
+                                    frontier.finish(node);
+                                }
                             }
                         }
                         at += 1;
@@ -1935,6 +2213,8 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
                             frontier.finish(node);
                         }
                     }
+                    // Looked at again in this pass: it may now wait for another batch.
+                    Advanced::Again => {}
                     Advanced::Stopped => {
                         stopped = true;
                         break;
@@ -1944,18 +2224,16 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
             if stopped {
                 break;
             }
-            if !batches.iter().any(|b| b.recovering(stop_at)) {
-                for (planned, nodes) in frontier.take_startable(stop_at) {
-                    progressed = true;
-                    batches.push(Batch {
-                        planned,
-                        queue: VecDeque::from([Work::Planned(frontier.steps(planned, &nodes))]),
-                        nodes,
-                        open: HashMap::new(),
-                        load: Vec::new(),
-                        recompute: false,
-                    });
-                }
+            for (planned, nodes) in frontier.take_startable(stop_at) {
+                progressed = true;
+                batches.push(Batch {
+                    planned,
+                    queue: VecDeque::from([Work::Planned(frontier.steps(planned, &nodes))]),
+                    nodes,
+                    open: HashMap::new(),
+                    load: Vec::new(),
+                    recompute: false,
+                });
             }
             // Every step is over: check the output the command returns.
             if !progressed
@@ -1982,7 +2260,7 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
         if session.state.phase_error.is_some() || batches.iter().all(|b| b.open.is_empty()) {
             break;
         }
-        run_pool(session, &mut coord).await;
+        run_pool(session, &mut coord, true).await;
         trace_point!(session.started.trace, "run_until_closed_done");
         if let Some(phase) =
             collect_closed(session, &mut coord, &mut batches, &mut frontier, &mut held).await?

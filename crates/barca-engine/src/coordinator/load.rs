@@ -157,6 +157,8 @@ impl Coordinator {
         let mut prev_sets: Vec<Vec<ItemId>> = Vec::new();
         // The ordering gate standing for each prev set of more than one item, made on first use.
         let mut set_gates: Vec<Option<Option<ItemId>>> = Vec::new();
+        // The node of each prev set.
+        let mut prev_bases: Vec<&str> = Vec::new();
 
         // Pass 1: reserve ids and register every display id this phase will
         // produce. Within-stream ordering chains (`prev_items`) only ever
@@ -191,6 +193,7 @@ impl Coordinator {
                         prev: ordering_prev,
                     });
                     prev_sets.push(vec![item_id]);
+                    prev_bases.push(step.step_id.base_id());
                     prev = Some(prev_sets.len() - 1);
                 } else {
                     let mut partition_item_ids: Vec<ItemId> = Vec::new();
@@ -216,6 +219,7 @@ impl Coordinator {
                     }
 
                     prev_sets.push(partition_item_ids);
+                    prev_bases.push(step.step_id.base_id());
                     prev = Some(prev_sets.len() - 1);
                 }
             }
@@ -234,12 +238,20 @@ impl Coordinator {
                     prev,
                 } => {
                     let mut deps = Vec::new();
+                    let mut earlier = Vec::new();
                     for upstream_id in step.inputs.values() {
                         if let Some(&upstream_item) = node_to_item.get(upstream_id) {
                             deps.push(Dep {
                                 upstream: upstream_item,
                                 kind: DepKind::Data,
                             });
+                        } else if let Some(&upstream_item) = self.by_display.get(upstream_id) {
+                            // Loaded earlier and not released: it may still be running.
+                            deps.push(Dep {
+                                upstream: upstream_item,
+                                kind: DepKind::Data,
+                            });
+                            earlier.push((upstream_item, upstream_id.clone()));
                         }
                     }
                     self.push_ordering_deps(&mut deps, prev, &prev_sets, &mut set_gates);
@@ -262,6 +274,7 @@ impl Coordinator {
 
                     let tag = tags[step.step_id.base_id()];
                     self.finalize_item(item_id, step_id, spec, deps, tag);
+                    self.read_earlier(item_id, earlier);
                 }
                 Pending::Partition {
                     step,
@@ -273,6 +286,10 @@ impl Coordinator {
                 } => {
                     let partition_display = partition_step_id.display();
                     let mut deps = Vec::new();
+                    let mut earlier = Vec::new();
+                    // Whether this key reads the same key of the step before it in its stream:
+                    // that edge orders them, key for key.
+                    let mut reads_prev_key = false;
                     // Resolve partition-aligned upstream dependencies
                     for (param_name, upstream_id) in &step.inputs {
                         if param_name.starts_with('_') {
@@ -285,15 +302,32 @@ impl Coordinator {
                                 upstream: upstream_item,
                                 kind: DepKind::Data,
                             });
+                            reads_prev_key |=
+                                prev.is_some_and(|set| prev_bases[set] == upstream_id.as_str());
                         } else if let Some(&upstream_item) = node_to_item.get(upstream_id) {
                             deps.push(Dep {
                                 upstream: upstream_item,
                                 kind: DepKind::Data,
                             });
+                        } else if let Some((id, &upstream_item)) = self
+                            .by_display
+                            .get_key_value(&aligned_id)
+                            .or_else(|| self.by_display.get_key_value(upstream_id))
+                        {
+                            // Loaded earlier and not released: it may still be running.
+                            deps.push(Dep {
+                                upstream: upstream_item,
+                                kind: DepKind::Data,
+                            });
+                            earlier.push((upstream_item, id.clone()));
                         }
                     }
-                    // Chain ordering from previous step's partitions
-                    self.push_ordering_deps(&mut deps, prev, &prev_sets, &mut set_gates);
+                    // Chain ordering from previous step's partitions. Not for a key that reads
+                    // its own key of that step: it would wait for every key of the step's
+                    // chunk in this stream, not only for its own (#1192).
+                    if !reads_prev_key {
+                        self.push_ordering_deps(&mut deps, prev, &prev_sets, &mut set_gates);
+                    }
 
                     let mut spec = ItemSpec::of(node);
                     spec.run_hash = step.run_hashes.get(&partition_display).cloned();
@@ -315,7 +349,8 @@ impl Coordinator {
                         // collect() fallback in `build_provided_inputs`); taking it would hand
                         // this key a list instead of its own key's output (#189: a new upstream
                         // key, run in the same phase as its consumer key).
-                        let in_phase = node_to_item.contains_key(&aligned_id);
+                        let in_phase = node_to_item.contains_key(&aligned_id)
+                            || self.by_display.contains_key(&aligned_id);
                         if let Some(pi) = provided.get(&aligned_id).or_else(|| {
                             if in_phase {
                                 None
@@ -339,8 +374,11 @@ impl Coordinator {
                         // partition-aligned id for a partitioned upstream, the upstream's own
                         // id for an unpartitioned one (#170: always using the aligned id left
                         // an unpartitioned input unresolved, so the call lacked it).
-                        let produced =
-                            |id: &str| node_to_item.contains_key(id) || provided.contains_key(id);
+                        let produced = |id: &str| {
+                            node_to_item.contains_key(id)
+                                || provided.contains_key(id)
+                                || self.by_display.contains_key(id)
+                        };
                         let resolved = if !produced(&aligned_id) && produced(upstream_id) {
                             upstream_id.clone()
                         } else {
@@ -351,12 +389,30 @@ impl Coordinator {
 
                     let tag = tags[step.step_id.base_id()];
                     self.finalize_item(item_id, partition_step_id, spec, deps, tag);
+                    self.read_earlier(item_id, earlier);
                 }
             }
         }
+        self.by_display.extend(node_to_item);
         self.settle_calls();
 
         count
+    }
+
+    /// `id` was loaded reading `earlier`, items of earlier loads (each with its display id):
+    /// it takes the artifact of each that is done now, and of the others when they end.
+    fn read_earlier(&mut self, id: ItemId, earlier: Vec<(ItemId, String)>) {
+        if earlier.is_empty() {
+            return;
+        }
+        self.foreign.insert(id);
+        for (upstream, display) in earlier {
+            if let Some(path) = self.outputs.get(&upstream).map(|a| a.path.clone())
+                && !path.is_empty()
+            {
+                self.take_input(id, &display, &path);
+            }
+        }
     }
 
     /// Order an item after every item of the previous step in its stream (`prev` indexes

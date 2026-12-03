@@ -36,6 +36,7 @@ impl Coordinator {
         self.done.insert(item_id);
         self.terminal(item_id);
         self.call_reported(item_id);
+        self.hand_over(item_id);
 
         // Check if item belongs to a parallel group
         if let Some(group_id) = self.items[&item_id].group {
@@ -45,6 +46,54 @@ impl Coordinator {
 
         // Unblock dependents
         self.unblock_dependents(item_id);
+    }
+
+    /// Give the artifact of `item_id`, which is done, to the items of later loads that read it
+    /// (`foreign`): its own load may be released before they are dispatched.
+    pub(super) fn hand_over(&mut self, item_id: ItemId) {
+        if self.foreign.is_empty() {
+            return;
+        }
+        let Some(path) = self.outputs.get(&item_id).map(|a| a.path.clone()) else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        let display = self.items[&item_id].step_id.display();
+        let readers: Vec<ItemId> = self
+            .dependents
+            .get(&item_id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|d| self.foreign.contains(d))
+            .collect();
+        for reader in readers {
+            self.take_input(reader, &display, &path);
+        }
+    }
+
+    /// Write `path`, the artifact of the item `display`, into `reader` for each parameter that
+    /// reads it and has no artifact yet.
+    pub(super) fn take_input(&mut self, reader: ItemId, display: &str, path: &str) {
+        let Some(item) = self.items.get_mut(&reader) else {
+            return;
+        };
+        let params: Vec<String> = item
+            .spec
+            .upstream_inputs
+            .iter()
+            .filter(|(param, up)| {
+                up.as_str() == display
+                    && !item.spec.collected_inputs.contains_key(*param)
+                    && item.spec.dag_inputs.get(*param).is_none_or(String::is_empty)
+            })
+            .map(|(param, _)| param.clone())
+            .collect();
+        for param in params {
+            item.spec.dag_inputs.insert(param, path.to_string());
+        }
     }
 
     /// Mark an item as failed after an attempt that ran for `elapsed`. Retries if budget
