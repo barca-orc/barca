@@ -81,18 +81,20 @@ impl Coordinator {
             .map(|d| d.upstream)
             .collect();
 
-        if unsatisfied.is_empty() {
-            let should_skip = deps.iter().any(|d| {
-                d.kind == DepKind::Data
-                    && (self.failed.contains_key(&d.upstream) || self.skipped.contains(&d.upstream))
-            });
-            if should_skip {
-                self.skipped.insert(id);
-                self.terminal(id);
-                self.count_off_call(id);
-            } else {
-                self.mark_ready(id);
-            }
+        // An input that already failed or was skipped: an item of an earlier load (#1192),
+        // which will not be heard of again.
+        let should_skip = deps.iter().any(|d| {
+            d.kind == DepKind::Data
+                && (self.failed.contains_key(&d.upstream) || self.skipped.contains(&d.upstream))
+        });
+        if should_skip {
+            self.skipped.insert(id);
+            self.terminal(id);
+            self.count_off_call(id);
+            // An item of this load that reads it may have been created before it.
+            self.cascade_failure(id);
+        } else if unsatisfied.is_empty() {
+            self.mark_ready(id);
         } else {
             self.pending.insert(id, unsatisfied);
         }
