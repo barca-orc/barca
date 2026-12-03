@@ -371,6 +371,36 @@ pub struct BatchExecution {
     pub split_empty_keys: u64,
     /// Writing and hashing each key's artifact and sinks, in the worker.
     pub write_seconds: f64,
+    /// Calls that wrote no key (they raised, timed out, or every key failed) and the time
+    /// they took (#1181). Their time is in none of the phases above.
+    #[serde(default)]
+    pub abandoned_calls: usize,
+    #[serde(default)]
+    pub abandoned_seconds: f64,
+    /// How many calls had a key fail and its failed keys run again, in smaller calls when the
+    /// call had more than one key.
+    #[serde(default)]
+    pub retried_calls: usize,
+    /// The first 50 of them, in the order they ended.
+    #[serde(default)]
+    pub retried: Vec<BatchRetry>,
+}
+
+/// A batched call whose failed keys ran again (#1181).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct BatchRetry {
+    /// The keys the call ran with, how many of them failed and how many ran again.
+    pub keys: usize,
+    pub failed: usize,
+    pub again: usize,
+    /// The calls they ran again in, and the most keys in one of them.
+    pub next_calls: usize,
+    pub next_size: usize,
+    /// How long the call took.
+    pub seconds: f64,
+    /// The first line of the first failure the call reported.
+    pub error: String,
 }
 
 /// How a dry run groups a batched node's keys into calls (RFC-0013).

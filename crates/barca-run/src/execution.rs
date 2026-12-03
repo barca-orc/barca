@@ -1634,6 +1634,12 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
         );
         let coord = dispatch_ready(session, &phase, &provided, phase_idx, calls).await;
         let phase_outputs = collect_outputs(session, &coord);
+        for attempt in coord.call_attempts() {
+            session.state.results.record_call_attempt(attempt);
+            if let Some(line) = attempt.line() {
+                session.state.logs_buffer.push_note(line);
+            }
+        }
         computed_by_other_runs(session, &phase_outputs);
         record_cached_progress(session).await?;
         collect_failures(session, &coord).await;

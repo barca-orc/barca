@@ -8,6 +8,9 @@ use barca_compile::dispatch::{OutputRef, StepFailure};
 use barca_decide::cache::DecideState;
 use barca_model::dag::Dag;
 use barca_store::results::{BatchExecution, StepReport};
+
+/// How many of a node's retried calls a run's JSON lists; `retried_calls` counts them all.
+const RETRIED_KEPT: usize = 50;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Default)]
@@ -155,6 +158,34 @@ impl RunResults {
             self.clocks.insert(node_id.to_string(), (finished, wall));
         }
         oref
+    }
+
+    /// Add an attempt of a batched call in which a key failed to its node's totals (#1181):
+    /// the time of a call that wrote nothing, and why a call's keys ran again.
+    pub(super) fn record_call_attempt(&mut self, attempt: &barca_engine::coordinator::CallAttempt) {
+        let total = self
+            .batch_execution
+            .entry(attempt.node.clone())
+            .or_default();
+        if attempt.abandoned() {
+            total.abandoned_calls += 1;
+            total.abandoned_seconds += attempt.seconds;
+        }
+        if attempt.again == 0 {
+            return;
+        }
+        total.retried_calls += 1;
+        if total.retried.len() < RETRIED_KEPT {
+            total.retried.push(barca_model::reports::BatchRetry {
+                keys: attempt.keys,
+                failed: attempt.failed,
+                again: attempt.again,
+                next_calls: attempt.next_calls,
+                next_size: attempt.next_size,
+                seconds: attempt.seconds,
+                error: attempt.error.clone(),
+            });
+        }
     }
 
     /// Add a written key of a batched call to its node's totals. The call's own phases come

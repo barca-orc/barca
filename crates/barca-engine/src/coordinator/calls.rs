@@ -131,7 +131,59 @@ impl Coordinator {
         };
         let call = &mut self.calls[c];
         call.outstanding = call.outstanding.saturating_sub(1);
+        if call.outstanding == 0 && call.attempt_failed > 0 {
+            self.record_attempt(c);
+        }
         self.release_retries(c);
+    }
+
+    /// The attempt of call `c` that just ended had failed keys: keep what it was (#1181).
+    fn record_attempt(&mut self, c: usize) {
+        let call = &mut self.calls[c];
+        let failed = std::mem::take(&mut call.attempt_failed);
+        let size = call.members.iter().flatten().count();
+        let again = call.retry.len();
+        // As `release_retries` divides them.
+        let (next_calls, next_size) = match (again, size) {
+            (0, _) => (0, 0),
+            (_, 0 | 1) => (1, again),
+            _ => {
+                let limit = size.div_ceil(2);
+                (again.div_ceil(limit), limit.min(again))
+            }
+        };
+        let node = call
+            .members
+            .iter()
+            .flatten()
+            .next()
+            .and_then(|m| self.items.get(m))
+            .map(|item| item.step_id.base_id().to_string())
+            .unwrap_or_default();
+        let call = &mut self.calls[c];
+        self.call_attempts.push(CallAttempt {
+            node,
+            call: call.id.clone(),
+            keys: call.attempt_keys.max(failed),
+            failed,
+            again,
+            next_calls,
+            next_size,
+            seconds: call.started.map_or(0.0, |t| t.elapsed().as_secs_f64()),
+            error: call.attempt_error.take().unwrap_or_default(),
+        });
+    }
+
+    /// Every attempt of a batched call in which a key failed, in the order they ended.
+    pub fn call_attempts(&self) -> &[CallAttempt] {
+        &self.call_attempts
+    }
+
+    /// The attempts not yet returned by this: what the I/O loop prints as it goes.
+    pub(crate) fn untold_call_attempts(&mut self) -> &[CallAttempt] {
+        let from = self.call_attempts_told;
+        self.call_attempts_told = self.call_attempts.len();
+        &self.call_attempts[from..]
     }
 
     pub(super) fn release_retries(&mut self, c: usize) {
