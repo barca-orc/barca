@@ -160,6 +160,10 @@ struct Inner {
     accrued_at: Option<Instant>,
 }
 
+/// How long after the share's answer changes a waiting run asks again
+/// ([`SharedCapacity::share_change`]).
+const SHARE_CHANGE_MARGIN: Duration = Duration::from_millis(1);
+
 fn slot(origin: Origin) -> usize {
     match origin {
         Origin::Requested => 0,
@@ -338,14 +342,56 @@ impl SharedCapacity {
         let Admission::RequestedFirst { max_wait } = self.admission else {
             return None;
         };
-        inner
+        let limit = inner
             .line
             .iter()
             .filter(|t| t.origin == Origin::Scheduled)
             .filter(|t| now.saturating_duration_since(t.since) < max_wait)
             // A limit too far off to be a moment on the clock is never reached.
             .filter_map(|t| t.since.checked_add(max_wait))
-            .min()
+            .min();
+        match (limit, self.share_change(inner, now)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The moment after `now` at which scheduled work starts or stops being behind its share
+    /// ([`Self::scheduled_is_owed`]) with nothing happening, which moves a waiting scheduled
+    /// ticket to or from the front. The tallies grow at the rate of the weight each origin
+    /// holds, so there is at most one such moment until something is taken or released.
+    /// `None` when no scheduled ticket waits, no share is set, or the answer never changes.
+    fn share_change(&self, inner: &Inner, now: Instant) -> Option<Instant> {
+        if self.scheduled_share <= 0.0
+            || !inner.competing()
+            || !inner.line.iter().any(|t| t.origin == Origin::Scheduled)
+        {
+            return None;
+        }
+        let accrued_at = inner.accrued_at?;
+        let [requested, scheduled] = inner.used;
+        let [r, s] = inner.in_use_by.map(f64::from);
+        // Scheduled work is owed while `owed + rate * t > 0`, `t` seconds after `accrued_at`,
+        // once any time has been used at all.
+        let owed = self.scheduled_share * (requested + scheduled) - scheduled;
+        let rate = self.scheduled_share * (r + s) - s;
+        let after = if requested + scheduled <= 0.0 {
+            // Nothing used yet: the answer is "no" now and follows the rate from the first
+            // moment something is.
+            (rate > 0.0).then_some(0.0)?
+        } else if rate == 0.0 {
+            return None;
+        } else {
+            -owed / rate
+        };
+        if !after.is_finite() || after < 0.0 {
+            return None;
+        }
+        // A moment past the crossing, so that whoever asks then sees the new answer.
+        let at = accrued_at
+            .checked_add(Duration::try_from_secs_f64(after).ok()?)?
+            .checked_add(SHARE_CHANGE_MARGIN)?;
+        (at > now).then_some(at)
     }
 
     /// The ticket at the front of the line: the only one that can be admitted.
@@ -978,6 +1024,58 @@ mod tests {
             cap.inner.lock().unwrap().used_at(at(base, 3700.0)),
             [0.0, 0.0]
         );
+    }
+
+    /// #1152 after #1105: whether scheduled work is behind its share changes with time alone,
+    /// so a refusal names that moment too.
+    #[test]
+    fn a_refusal_names_the_moment_the_share_changes_the_order() {
+        let base = Instant::now();
+        let cap =
+            SharedCapacity::with_admission(2, "[server] capacity", AGING).with_scheduled_share(250);
+        // A request holds 1 of 2. A request of weight 2 waits at the front and does not fit.
+        assert!(cap.acquire_at("a", "x", 1, Requested, at(base, 0.0)));
+        assert!(!cap.acquire_at("r", "y", 2, Requested, at(base, 0.0)));
+        // A scheduled step of weight 1 joins. No time has been used yet, so it is not owed
+        // and stays behind; a moment later it is, long before its 120 s limit.
+        let again = cap
+            .ask_again_at("s", "z", 1, Scheduled, at(base, 0.0))
+            .expect("the order changes as soon as time is used");
+        assert!(again > base && again <= at(base, 0.1), "{:?}", again - base);
+        // Asking then, it is ahead of the request and takes the unit that is free.
+        assert!(cap.acquire_at("s", "z", 1, Scheduled, again));
+    }
+
+    /// The other way round: scheduled work that holds the capacity stops being owed, and a
+    /// waiting scheduled ticket gives the front back to a request.
+    #[test]
+    fn a_refusal_names_the_moment_scheduled_work_has_had_its_share() {
+        let base = Instant::now();
+        let cap =
+            SharedCapacity::with_admission(3, "[server] capacity", AGING).with_scheduled_share(250);
+        // Requested work used 90 weight-seconds and scheduled 10 while they competed. A
+        // request and a scheduled step hold 1 each of 3; a scheduled step of weight 2 and a
+        // request of weight 1 wait. Scheduled is owed (10 < 25), so the scheduled ticket is
+        // in front and does not fit.
+        {
+            let mut inner = cap.inner.lock().unwrap();
+            inner.used = [90.0, 10.0];
+            inner.accrued_at = Some(base);
+            inner.in_use_by = [1, 1];
+            inner.held.insert("a".to_string(), 1);
+            inner.held.insert("s1".to_string(), 1);
+            inner.origin.insert("a".to_string(), Requested);
+            inner.origin.insert("s1".to_string(), Scheduled);
+            inner.in_use = 2;
+        }
+        assert!(!cap.acquire_at("s2", "big", 2, Scheduled, base));
+        let again = cap
+            .ask_again_at("r", "small", 1, Requested, base)
+            .expect("scheduled work catches up with its share");
+        // 0.25 * (100 + 2t) = 10 + t at t = 30.
+        let after = (again - base).as_secs_f64();
+        assert!((30.0..30.1).contains(&after), "{after}");
+        assert!(cap.acquire_at("r", "small", 1, Requested, again));
     }
 
     #[test]

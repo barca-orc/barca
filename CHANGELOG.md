@@ -20,6 +20,13 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   tick also no longer stamps its targets as read or protects them from the size limit, so
   what nobody reads is evicted first and stays evicted. `barca get` is unchanged: it returns
   a file.
+- **A waiting run asks again when the scheduled share changes the order (#1152).** With a
+  share for scheduled runs (`scheduled_share`, 0.51.0, on by default at 25%), a waiting
+  scheduled step moves to the front when scheduled work falls behind its share and back when
+  it has had it, and that happens with time alone. A refused run was told only the moment a
+  step reaches `scheduled_max_wait_seconds`, so capacity that fit the step now in front could
+  stay free until another run released some or that limit (120 s by default) passed. A
+  refusal now also names the moment the share's answer changes, and the run asks again then.
 
 ## 0.51.1 (2026-12-03)
 
