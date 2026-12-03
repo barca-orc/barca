@@ -30,6 +30,42 @@ fn error(e: impl std::fmt::Display) -> BarcaError {
     BarcaError::Other(format!("inspection evidence: {e}"))
 }
 
+/// Threads that check one page of artifact paths. A cold status read of a large partitioned
+/// node is one `stat` per key; on one thread that was most of the read (#656), and the
+/// filesystem answers several at once.
+const FILE_CHECKERS: usize = 16;
+
+/// Whether every path is a regular file, checked on up to [`FILE_CHECKERS`] threads. The
+/// first missing file stops the others.
+fn all_files(paths: &[String]) -> bool {
+    let is_file = |path: &String| std::path::Path::new(path).is_file();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(FILE_CHECKERS);
+    if threads < 2 || paths.len() < 64 {
+        return paths.iter().all(is_file);
+    }
+    let missing = std::sync::atomic::AtomicBool::new(false);
+    let chunk = paths.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        for part in paths.chunks(chunk) {
+            let missing = &missing;
+            scope.spawn(move || {
+                for path in part {
+                    if missing.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    if !is_file(path) {
+                        missing.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    !missing.into_inner()
+}
+
 fn source_matches(proof: &Proof) -> bool {
     let (Some(source), Some(output), Some(hash)) =
         (&proof.source, &proof.output, &proof.output_hash)
@@ -165,7 +201,9 @@ pub async fn explain(
                     current,
                     proof.count,
                     &proof.selected,
-                    |path| cache.allows_artifact(path) && std::path::Path::new(path).is_file(),
+                    |paths| {
+                        paths.iter().all(|path| cache.allows_artifact(path)) && all_files(paths)
+                    },
                 )
                 .await
                 .map_err(error)?
@@ -278,4 +316,36 @@ pub async fn explain(
         memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
         partition_selection: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::all_files;
+
+    /// Every file present is the only yes, on one thread or several, wherever in the page the
+    /// missing one is and whatever stands in its place (#656).
+    #[test]
+    fn all_files_is_false_when_any_path_is_not_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<String> = (0..300)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.json"));
+                std::fs::write(&path, b"1").unwrap();
+                path.display().to_string()
+            })
+            .collect();
+        for len in [1, 63, 64, 300] {
+            assert!(all_files(&paths[..len]), "{len}");
+        }
+        for at in [0, 37, 150, 299] {
+            let mut missing = paths.clone();
+            missing[at] = dir.path().join("gone.json").display().to_string();
+            assert!(!all_files(&missing), "missing at {at}");
+            assert!(!all_files(&missing[..=at]), "missing last of {}", at + 1);
+            // A directory is not a result file.
+            missing[at] = dir.path().display().to_string();
+            assert!(!all_files(&missing), "directory at {at}");
+        }
+        assert!(all_files(&[]));
+    }
 }
