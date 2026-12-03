@@ -208,6 +208,9 @@ pub fn datadog_site_app_url(site: &str) -> Option<String> {
 pub struct CacheToml {
     /// `"20GB"`, `"500MB"`, `"20GiB"`, a number of bytes, `"10%"` of the filesystem, or `"off"`.
     pub max_size: Option<toml::Value>,
+    /// The metadata database's share of `max_size`, in the same grammar. Not set: 10% of
+    /// `max_size`, at most 1 GiB (#1082).
+    pub metadata_max_size: Option<toml::Value>,
 }
 
 /// `[server]`: the `barca serve` this project's commands talk to (RFC-0007), and how
@@ -244,6 +247,14 @@ pub struct ServerToml {
     /// get at least while requested and scheduled steps both wait for it (#1105): a number
     /// from 0 (no share) to 1. Default [`DEFAULT_SCHEDULED_SHARE_PERMILLE`] / 1000.
     pub scheduled_share: Option<toml::Value>,
+    /// Seconds the CLI waits for one answer from a server before it gives up (#1082):
+    /// `BARCA_SERVER_REQUEST_TIMEOUT` overrides it. At least 1; default
+    /// [`DEFAULT_REQUEST_TIMEOUT_SECS`].
+    pub request_timeout_seconds: Option<toml::Value>,
+    /// Seconds the CLI waits for this project's `barca serve` to answer `GET /health` before
+    /// it runs a command on this machine instead (#1082): `BARCA_SERVER_HEALTH_TIMEOUT`
+    /// overrides it. At least 1; default [`DEFAULT_HEALTH_TIMEOUT_SECS`].
+    pub health_timeout_seconds: Option<toml::Value>,
 }
 
 /// The default of `[server] scheduled_share`, in thousandths: a quarter.
@@ -479,6 +490,9 @@ pub struct ResolvedConfig {
     pub cache_max_size: crate::cache_size::MaxSize,
     /// Where [`Self::cache_max_size`] came from, for messages.
     pub cache_max_size_source: &'static str,
+    /// The metadata database's share of the limit: `BARCA_CACHE_METADATA_MAX_SIZE` >
+    /// `[cache] metadata_max_size`; `None`: 10% of the limit, at most 1 GiB (#1082).
+    pub cache_metadata_max_size: Option<crate::cache_size::MaxSize>,
     /// How many bytes of prepared sinks may wait to be published before a step publishes its
     /// own: `BARCA_SINK_STAGING_MAX_SIZE` > `[execution] sink_staging_max_size` > 8 GiB.
     pub sink_staging_max_size: crate::cache_size::MaxSize,
@@ -983,6 +997,7 @@ pub fn resolve_with(
     }
 
     let (cache_max_size, cache_max_size_source) = cache_max_size(vars, file.cache.as_ref())?;
+    let cache_metadata_max_size = cache_metadata_max_size(vars, file.cache.as_ref())?;
     let sink_staging_max_size = sink_staging_max_size(vars, file.execution.as_ref())?;
     let capacity = capacity_setting_with(vars, file.execution.as_ref())?;
     let pool_size = pool_setting_with(vars, file.execution.as_ref())?;
@@ -1018,6 +1033,7 @@ pub fn resolve_with(
                 storage_options_json: None,
                 cache_max_size,
                 cache_max_size_source,
+                cache_metadata_max_size,
                 sink_staging_max_size,
                 drain_timeout_secs,
                 server_max_runs,
@@ -1134,6 +1150,7 @@ pub fn resolve_with(
         storage_options_json,
         cache_max_size,
         cache_max_size_source,
+        cache_metadata_max_size,
         sink_staging_max_size,
         drain_timeout_secs,
         server_max_runs,
@@ -1172,6 +1189,32 @@ fn cache_max_size(
         Some(other) => Err(BarcaError::Usage(format!(
             "[cache] max_size: expected a string such as \"20GB\", \"10%\" or \"off\", or a \
              number of bytes, got {other}"
+        ))),
+    }
+}
+
+/// `BARCA_CACHE_METADATA_MAX_SIZE` > `[cache] metadata_max_size` > `None` (the share follows
+/// `max_size`). Same grammar as `max_size`; an invalid value is a usage error naming its source.
+fn cache_metadata_max_size(
+    vars: Vars<'_>,
+    file: Option<&CacheToml>,
+) -> Result<Option<crate::cache_size::MaxSize>, BarcaError> {
+    const KEY: &str = "[cache] metadata_max_size";
+    let parse = |raw: &str, source: &str| {
+        crate::cache_size::parse(raw)
+            .map(Some)
+            .map_err(|e| BarcaError::Usage(format!("{source}: {e}")))
+    };
+    if let Some(raw) = vars.get("BARCA_CACHE_METADATA_MAX_SIZE") {
+        return parse(&raw, "BARCA_CACHE_METADATA_MAX_SIZE");
+    }
+    match file.and_then(|c| c.metadata_max_size.as_ref()) {
+        None => Ok(None),
+        Some(toml::Value::String(raw)) => parse(raw, KEY),
+        Some(toml::Value::Integer(n)) => parse(&n.to_string(), KEY),
+        Some(other) => Err(BarcaError::Usage(format!(
+            "{KEY}: expected a string such as \"2GB\", \"1%\" or \"off\", or a number of \
+             bytes, got {other}"
         ))),
     }
 }
@@ -1334,6 +1377,71 @@ fn configured_server_with(
     Ok(url.map(|u| (u, ServerSource::Toml)))
 }
 
+/// The default of `[server] request_timeout_seconds`.
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
+/// The default of `[server] health_timeout_seconds`.
+pub const DEFAULT_HEALTH_TIMEOUT_SECS: u64 = 5;
+
+/// How long the CLI waits on a server, in seconds (#1082).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientWaits {
+    /// One request: `BARCA_SERVER_REQUEST_TIMEOUT` > `[server] request_timeout_seconds` > 30.
+    pub request_secs: u64,
+    /// This project's server's `GET /health`: `BARCA_SERVER_HEALTH_TIMEOUT` >
+    /// `[server] health_timeout_seconds` > 5.
+    pub health_secs: u64,
+}
+
+/// [`ClientWaits`] for a command run in `cwd` (barca.toml at or above it). A value that is not
+/// a whole number of seconds of at least 1 is a usage error naming where it came from.
+pub fn client_waits(cwd: &Path) -> Result<ClientWaits, BarcaError> {
+    client_waits_with(cwd, Vars::Process)
+}
+
+fn client_waits_with(cwd: &Path, vars: Vars<'_>) -> Result<ClientWaits, BarcaError> {
+    let mut server: Option<ServerToml> = None;
+    let mut loaded = false;
+    let mut one = |var: &str, key: &str, default: u64| -> Result<u64, BarcaError> {
+        let bad = |source: &str, got: &str| {
+            BarcaError::Usage(format!(
+                "{source}: expected a whole number of seconds of at least 1, got {got}"
+            ))
+        };
+        if let Some(raw) = vars.get(var) {
+            return match raw.trim().parse::<u64>() {
+                Ok(n) if n >= 1 => Ok(n),
+                _ => Err(bad(var, &format!("'{raw}'"))),
+            };
+        }
+        if !loaded {
+            let root = find_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+            server = load_toml(&root)?.and_then(|t| t.server);
+            loaded = true;
+        }
+        let value = server.as_ref().and_then(|s| match key {
+            "request_timeout_seconds" => s.request_timeout_seconds.clone(),
+            _ => s.health_timeout_seconds.clone(),
+        });
+        match value {
+            None => Ok(default),
+            Some(toml::Value::Integer(n)) if n >= 1 => Ok(n as u64),
+            Some(other) => Err(bad(&format!("[server] {key}"), &other.to_string())),
+        }
+    };
+    Ok(ClientWaits {
+        request_secs: one(
+            "BARCA_SERVER_REQUEST_TIMEOUT",
+            "request_timeout_seconds",
+            DEFAULT_REQUEST_TIMEOUT_SECS,
+        )?,
+        health_secs: one(
+            "BARCA_SERVER_HEALTH_TIMEOUT",
+            "health_timeout_seconds",
+            DEFAULT_HEALTH_TIMEOUT_SECS,
+        )?,
+    })
+}
+
 /// The socket of a `barca serve` running in this project (the cwd is its root), for the
 /// environment a command with `--env cli_env` would use, when the file exists. With no server
 /// this costs one `stat` when the environment is named (`--env`, `BARCA_ENV`), and two when it
@@ -1380,6 +1488,90 @@ pub fn check_server_url(url: &str, what: &str) -> Result<String, BarcaError> {
 
 #[cfg(test)]
 mod tests {
+    /// `[cache] metadata_max_size` and `BARCA_CACHE_METADATA_MAX_SIZE` (#1082): the variable
+    /// wins, the grammar is `max_size`'s, and a bad value is a usage error naming its source.
+    #[test]
+    fn metadata_max_size_is_read_from_the_file_and_the_environment() {
+        use crate::cache_size::MaxSize;
+        let file = |raw: &str| -> super::CacheToml { toml::from_str(raw).unwrap() };
+        let read =
+            |vars, cache: Option<&super::CacheToml>| super::cache_metadata_max_size(vars, cache);
+        assert_eq!(read(super::Vars::NONE, None).unwrap(), None);
+        let two = file("metadata_max_size = \"2GiB\"");
+        assert_eq!(
+            read(super::Vars::NONE, Some(&two)).unwrap(),
+            Some(MaxSize::Bytes(2 << 30))
+        );
+        assert_eq!(
+            read(super::Vars::NONE, Some(&file("metadata_max_size = 5000"))).unwrap(),
+            Some(MaxSize::Bytes(5000))
+        );
+        let env = super::Vars::Fixed(&[("BARCA_CACHE_METADATA_MAX_SIZE", "off")]);
+        assert_eq!(read(env, Some(&two)).unwrap(), Some(MaxSize::Off));
+        let bad = super::Vars::Fixed(&[("BARCA_CACHE_METADATA_MAX_SIZE", "lots")]);
+        let Err(super::BarcaError::Usage(msg)) = read(bad, None) else {
+            panic!("a usage error")
+        };
+        assert!(
+            msg.starts_with("BARCA_CACHE_METADATA_MAX_SIZE: invalid cache size"),
+            "{msg}"
+        );
+        let Err(super::BarcaError::Usage(msg)) =
+            read(super::Vars::NONE, Some(&file("metadata_max_size = \"0%\"")))
+        else {
+            panic!("a usage error")
+        };
+        assert!(msg.starts_with("[cache] metadata_max_size:"), "{msg}");
+    }
+
+    /// `[server] request_timeout_seconds` / `health_timeout_seconds` and their variables
+    /// (#1082): the variable wins, the defaults are 30 and 5, and a value that is not a whole
+    /// number of seconds of at least 1 is a usage error naming its source.
+    #[test]
+    fn client_waits_are_read_from_the_file_and_the_environment() {
+        use super::{ClientWaits, Vars, client_waits_with};
+        let dir = tempfile::tempdir().unwrap();
+        let waits = |vars: Vars<'_>| client_waits_with(dir.path(), vars);
+        let defaults = ClientWaits {
+            request_secs: 30,
+            health_secs: 5,
+        };
+        assert_eq!(waits(Vars::NONE).unwrap(), defaults);
+        std::fs::write(
+            dir.path().join("barca.toml"),
+            "[server]\nrequest_timeout_seconds = 300\nhealth_timeout_seconds = 20\n",
+        )
+        .unwrap();
+        assert_eq!(
+            waits(Vars::NONE).unwrap(),
+            ClientWaits {
+                request_secs: 300,
+                health_secs: 20
+            }
+        );
+        let env = Vars::Fixed(&[("BARCA_SERVER_REQUEST_TIMEOUT", "90")]);
+        assert_eq!(waits(env).unwrap().request_secs, 90);
+        for raw in ["0", "-1", "1.5", "soon"] {
+            let vars = [("BARCA_SERVER_HEALTH_TIMEOUT", raw)];
+            let Err(super::BarcaError::Usage(msg)) = waits(Vars::Fixed(&vars)) else {
+                panic!("{raw}: a usage error")
+            };
+            assert!(msg.starts_with("BARCA_SERVER_HEALTH_TIMEOUT:"), "{msg}");
+        }
+        std::fs::write(
+            dir.path().join("barca.toml"),
+            "[server]\nrequest_timeout_seconds = \"30s\"\n",
+        )
+        .unwrap();
+        let Err(super::BarcaError::Usage(msg)) = waits(Vars::NONE) else {
+            panic!("a usage error")
+        };
+        assert!(
+            msg.starts_with("[server] request_timeout_seconds:"),
+            "{msg}"
+        );
+    }
+
     #[test]
     fn app_url_follows_datadog_sites() {
         assert_eq!(

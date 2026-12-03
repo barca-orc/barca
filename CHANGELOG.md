@@ -21,6 +21,23 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Features
 
+- **The metadata database's share of the cache limit and the CLI's waits on a server are
+  settings (#1082).** `[cache] metadata_max_size` (or `BARCA_CACHE_METADATA_MAX_SIZE`) sets
+  the metadata database's share of `max_size`, in the same values. Before, the share was fixed
+  at 10% of the limit, at most 1 GiB, which is still the default, and a project whose
+  retained history was larger got `nothing_eligible` trims that raising `max_size` could not
+  fix. `disk_usage.metadata_trim[].allowance_bytes` in `barca status --json` reports the share
+  in effect. `[server] request_timeout_seconds` (or `BARCA_SERVER_REQUEST_TIMEOUT`, default
+  30) sets how long the CLI waits for one answer from a server, and
+  `[server] health_timeout_seconds` (or `BARCA_SERVER_HEALTH_TIMEOUT`, default 5) how long it
+  waits for this project's own `barca serve` to answer before running a command here. A server
+  that does not answer in time is reported as one that "did not answer within N s", which
+  "may be slow rather than down", with the setting that waits longer. Before, the error said
+  only "the request timed out". An invalid value of any of these settings is a usage error
+  (exit 2).
+
+### Features
+
 - **A served run reports its time in the queue and waiting for capacity (#951).** `timings`
   in the run JSON of a `barca serve` run gains `queued_seconds`, from the moment the server
   accepted the run to the moment it began, and `capacity_wait_seconds`, how long the run had

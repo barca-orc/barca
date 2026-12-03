@@ -94,6 +94,9 @@ include = ["pipelines/**/*.py"]            # only these files (replaces the walk
 # How much disk .barca/ may use. "20GB", "500MB", "20GiB", a number of bytes, "10%" of the
 # filesystem, or "off". Default: 10% of the filesystem. See "Cache size" below.
 max_size = "20GB"
+# The metadata database's share of max_size (experimental), in the same values.
+# Default: 10% of max_size, at most 1 GiB.
+metadata_max_size = "2GB"
 
 [server]
 # The barca serve that is the team's ledger (experimental). get and run still run here,
@@ -119,6 +122,11 @@ scheduled_max_wait_seconds = 120
 scheduled_share = 0.25
 # Seconds a run under `barca serve` may take before it is stopped. Default: 0, no limit.
 run_timeout_seconds = 3600
+# Seconds the CLI waits for one answer from the server (experimental). Default: 30.
+request_timeout_seconds = 30
+# Seconds the CLI waits for this project's barca serve to answer GET /health before it runs a
+# command on this machine (experimental). Default: 5.
+health_timeout_seconds = 5
 
 [execution]
 # The most the weight= of the steps running at once may add up to (experimental).
@@ -162,12 +170,15 @@ endpoint_url = "https://<account-id>.r2.cloudflarestorage.com"
 | `[execution].capacity` | the pool size | Experimental. The most the `weight=` of the steps running at once may add up to; a whole number of at least 1. A step heavier than it runs alone. See [Heavy steps](/reference/api/decorators/#heavy-steps-weight). |
 | `[server].drain_timeout` | 30 | Seconds `barca serve` waits for runs in flight once stopped with SIGTERM or SIGINT, before it puts them back at the head of its run queue (they start again after the restart) and exits 0. `0` requeues at once; a second signal cancels them instead. `--drain-timeout` overrides it. |
 | `[execution].pool_size` | the cores, or the capacity when smaller | How many worker processes a run starts at most; a whole number of at least 1. Without it a run starts no more workers than its capacity (every step weighs at least 1). `BARCA_POOL_SIZE` overrides it. `barca plan` (`pool_source`) and `barca doctor` say which applied. |
+| `[cache].metadata_max_size` | 10% of `max_size`, at most 1 GiB | Experimental. The metadata database's share of `[cache].max_size`, trimmed back to 80% of it when past it; the values of `max_size`. `"off"`: no share, never trimmed for its size, all of it counted in `max_size`. `BARCA_CACHE_METADATA_MAX_SIZE` overrides it. See [Disk Use](/reference/disk/#the-metadata-database). |
 | `[execution].sink_staging_max_size` | 8 GiB | Experimental. How many bytes of prepared sinks may wait on local disk to be published; past it a step publishes its own sinks inside its slot. The values of `[cache].max_size`; `"off"` for no limit. `BARCA_SINK_STAGING_MAX_SIZE` overrides it. See [Sinks](/reference/sinks/). |
 | `[server].capacity` | none | Experimental. The most the `weight=` of the steps of every run of `barca serve` may add up to, admitted in the order of `[server].admission` (a heavy step is not overtaken by lighter ones behind it). Bounds each run's pool too. `--capacity` overrides it. See [Scheduling](/scheduling/). |
 | `[server].admission` | `"requested_first"` | Experimental, with `[server].capacity`. `"requested_first"`: a step of a run someone asked for (`POST /runs`, the web UI, a `--server` client) is admitted before a step of a run a schedule's tick started, requests in the order they first asked and schedules likewise; running steps are not stopped. `"first_come"`: the order the steps asked in, whatever started the run (the order before 0.45.0). Anything else exits 2. See [Operating barca serve](/reference/serve-ops/#a-capacity-shared-by-every-run). |
 | `[server].scheduled_max_wait_seconds` | 120 | Experimental. Under `admission = "requested_first"`, the seconds a scheduled run's step waits at most before it is admitted ahead of requested ones, so a stream of requests cannot starve a schedule. Per step: under requests that never stop, a scheduled run advances about one step per bound. A whole number of at least 1; set with `"first_come"` it exits 2. |
 | `[server].scheduled_share` | 0.25 | Experimental. Under `admission = "requested_first"`, the share of the shared capacity's time scheduled runs get at least while requested and scheduled steps both wait: a scheduled step goes ahead of requested ones while schedules are behind it. A number from 0 (no share) to 1; set with `"first_come"` it exits 2. See [Operating barca serve](/reference/serve-ops/#a-capacity-shared-by-every-run). |
 | `[server].run_timeout_seconds` | `0` (no limit) | Seconds a run under `barca serve` may take, from when it leaves the queue; a run that takes longer is stopped and recorded as an error naming the setting. `--run-timeout` overrides it; `Schedule(..., timeout_seconds=N)` wins for its ticks. Before 0.31.0 the limit was a fixed 600 s. |
+| `[server].request_timeout_seconds` | 30 | Experimental. Seconds the CLI waits for one answer from a server (a run's checks and submit, an inspection command), connection included. No answer in time exits 3 with a message naming the setting. A whole number of at least 1; anything else exits 2. `BARCA_SERVER_REQUEST_TIMEOUT` overrides it. See [Server Mode](/reference/server-mode/#how-long-the-client-waits). |
+| `[server].health_timeout_seconds` | 5 | Experimental. Seconds the CLI waits for this project's `barca serve` (its socket) to answer `GET /health`; past it the command runs on this machine with a warning. A whole number of at least 1; anything else exits 2. `BARCA_SERVER_HEALTH_TIMEOUT` overrides it. |
 | `[telemetry].datadog_site` | `datadoghq.com` with `BARCA_TELEMETRY=datadog`, else none | Experimental. The Datadog site (`datadoghq.com`, `datadoghq.eu`, `us3.datadoghq.com`) whose web app the Runs page's **View trace** links open. `DD_SITE` overrides it. A value that is not a host name stops `barca serve` with exit 2. See [Telemetry](/reference/telemetry/). |
 | `[server].max_runs` | one per core | Experimental. How many runs `barca serve` executes at once; the others wait in its run queue, in order. At least 1. `--max-runs` overrides it. |
 | `[remote].uri` | none | Root of the remote store. |
@@ -199,7 +210,7 @@ had none: every new run hash added a file and kept the old one).
 - `KB`, `MB`, `GB`, `TB` are decimal (`20GB` is 20 × 10⁹ bytes); `KiB`, `MiB`, `GiB`, `TiB` are
   binary; a bare number is bytes. A percentage is of the filesystem's size, read at each check.
 - Budgeted size covers `.barca/` across every environment, including the metadata databases
-  (counted, and each trimmed to a tenth of the limit, at most 1 GiB; [The Cache](/reference/cache/)), except recognized local metadata backup files. Those restore
+  (counted, and each trimmed to a tenth of the limit, at most 1 GiB, or to `[cache].metadata_max_size`; [The Cache](/reference/cache/)), except recognized local metadata backup files. Those restore
   copies, their owned sidecars, markers and temporary copies keep the five-copy rotation
   and are reported outside the budget. Physical totals and free-space usage include them.
   Unrelated files in backup directories and other directories named `backups` remain budgeted.
@@ -255,6 +266,9 @@ Variables that override `barca.toml`:
 | `BARCA_SERVER_AUTH` | `[server].auth` | Experimental. `off` (default) or `token`; overridden by `serve --auth`; anything else exits 2. See [Server Mode](/reference/server-mode/). |
 | `BARCA_SERVER_RECONNECT` | none | Experimental. Seconds a `--server` client following a run (and `logs -f --server`) waits for a restarting server to come back (default 60; `0` gives up at once). Not a number of seconds exits 2. |
 | `BARCA_CACHE_MAX_SIZE` | `[cache].max_size` | Same values; an invalid one exits 2. For a container that sets its limit when it is deployed. |
+| `BARCA_CACHE_METADATA_MAX_SIZE` | `[cache].metadata_max_size` | Experimental. Same values; an invalid one exits 2. |
+| `BARCA_SERVER_REQUEST_TIMEOUT` | `[server].request_timeout_seconds` | Experimental. Seconds; not a whole number of at least 1 exits 2. |
+| `BARCA_SERVER_HEALTH_TIMEOUT` | `[server].health_timeout_seconds` | Experimental. Seconds; not a whole number of at least 1 exits 2. |
 | `BARCA_SINK_STAGING_MAX_SIZE` | `[execution].sink_staging_max_size` | Experimental. Same values; an invalid one exits 2. |
 | `BARCA_REMOTE` | process override | `off` uses local artifacts/history, takes no backups and overrides all remote settings. Unset/empty keeps normal resolution; other values exit 2. |
 | `BARCA_REMOTE_URI` | `[remote].uri` | Enough on its own to turn remote storage and history backups on. |

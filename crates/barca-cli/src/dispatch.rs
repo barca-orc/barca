@@ -91,7 +91,9 @@ pub(crate) fn place(
     if named.is_none()
         && route.project
         && let Some(server) = input::server_flags(&cli)
-            .and_then(|flags| client::project_server(flags, input::env_of(&cli)))
+            .map(|flags| client::project_server(flags, input::env_of(&cli)))
+            .transpose()?
+            .flatten()
     {
         match runtime.get().block_on(server.answers()) {
             Ok(()) => {

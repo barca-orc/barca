@@ -1309,7 +1309,8 @@ async fn over_its_share() -> (Fixture, Vec<EnvDb>) {
     (f, envs)
 }
 
-const LIMIT: Option<u64> = Some(20_000_000);
+/// The default share of a 20 MB limit: 10% of it.
+const ALLOWANCE: u64 = 2_000_000;
 const BUDGET: Option<Duration> = Some(Duration::from_secs(5));
 
 fn remembered(f: &Fixture) -> TrimMemory {
@@ -1327,19 +1328,62 @@ async fn a_budgeted_pass_never_runs_vacuum_and_backs_off_until_gc() {
     let (f, envs) = over_its_share().await;
     let size = || std::fs::metadata(&f.db).unwrap().len();
     let before = size();
-    trim_metadata(&f.project, &envs, LIMIT, BUDGET, true, &Default::default()).await;
+    // `[cache] metadata_max_size` (#1082) is the trim's allowance: with a 50 MB share the 8 MB
+    // database fits, and no pass runs. (Here, not in a test of its own: a pass takes the
+    // process's metadata lock, which this test needs free.)
+    let limits = |share: Option<MaxSize>| Limits {
+        max_size: MaxSize::Bytes(20_000_000),
+        metadata_max_size: share,
+    };
+    let fifty = limits(Some(MaxSize::Bytes(50_000_000)));
+    check_in(&f.project, fifty, &Own::default(), None)
+        .await
+        .unwrap();
+    let passes = read_state(&f.project).map_or(0, |s| s.metadata_trim.len());
+    assert_eq!(
+        passes, 0,
+        "a database within its configured share is not trimmed"
+    );
+    assert_eq!(
+        limits(None).metadata_allowance(&f.project.barca, Some(20_000_000)),
+        ALLOWANCE
+    );
+    assert_eq!(
+        limits(Some(MaxSize::Off)).metadata_allowance(&f.project.barca, Some(20_000_000)),
+        u64::MAX,
+        "off: no share"
+    );
+    trim_metadata(
+        &f.project,
+        &envs,
+        ALLOWANCE,
+        BUDGET,
+        true,
+        &Default::default(),
+    )
+    .await;
     let first = remembered(&f);
     assert!(
         !first.outcome.vacuumed && first.outcome.vacuum_deferred,
         "{first:?}"
     );
-    assert_eq!(first.report().reason.as_deref(), Some("nothing_eligible"));
+    assert_eq!(
+        first.report(first.allowance_bytes).reason.as_deref(),
+        Some("nothing_eligible")
+    );
     assert_eq!((first.streak, size() >= before), (1, true));
     // Skipped inside the backoff, with the lock held by someone else: the check takes none.
     let held = barca_db::db::db_guard().await;
     tokio::time::timeout(
         Duration::from_secs(2),
-        trim_metadata(&f.project, &envs, LIMIT, BUDGET, true, &Default::default()),
+        trim_metadata(
+            &f.project,
+            &envs,
+            ALLOWANCE,
+            BUDGET,
+            true,
+            &Default::default(),
+        ),
     )
     .await
     .expect("a skipped check must not wait for the database lock");
@@ -1357,11 +1401,20 @@ async fn a_budgeted_pass_never_runs_vacuum_and_backs_off_until_gc() {
     // `barca gc` is not skipped: it ran the VACUUM, found nothing to clear, and the streak grew.
     assert!(after_gc.outcome.vacuumed, "{after_gc:?}");
     assert_eq!(
-        after_gc.report().reason.as_deref(),
+        after_gc.report(after_gc.allowance_bytes).reason.as_deref(),
         Some("nothing_eligible")
     );
     assert_eq!(after_gc.streak, 2);
     assert!(after_gc.retry_at > now_secs());
+    // Status reads the pass against the share in effect now.
+    let default = disk_usage_in(&f.project, MaxSize::Bytes(20_000_000));
+    assert_eq!(default.metadata_trim[0].allowance_bytes, ALLOWANCE);
+    let raised = disk_usage_in(&f.project, fifty);
+    assert_eq!(raised.metadata_trim[0].allowance_bytes, 50_000_000);
+    assert_eq!(
+        raised.metadata_trim[0].reason, None,
+        "within the raised share"
+    );
 }
 
 /// A deploy's older generations must not be forgotten when an active reader releases them.

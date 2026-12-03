@@ -90,7 +90,9 @@ pointer to `--local`. Nothing falls back to this machine on its own.
 or two `stat` calls. A server that was killed (SIGKILL, a crash, a power cut) leaves its
 socket file behind; nothing listens on it, so a command ignores it and runs here, and the next
 server on the project replaces it. A socket that accepts a connection but does not answer
-within 5 seconds is ignored with a warning. A server stopped normally removes its socket.
+`GET /health` within 5 seconds is ignored with a warning, and the command runs here; set
+`[server] health_timeout_seconds` (or `BARCA_SERVER_HEALTH_TIMEOUT`) to wait longer for a busy
+server. A server stopped normally removes its socket.
 
 Limits: only the server that holds the environment (the first one started on it) opens the
 socket, so a second server on the same environment is reachable by its URL only. A project
@@ -470,10 +472,32 @@ Ctrl-C (or SIGTERM) asks the server to cancel the run (`DELETE /runs/<run_id>`) 
 printing until the run has stopped; it then exits 130. A second Ctrl-C exits 130 at once, and
 the server still stops the run.
 
+## How long the client waits
+
+Each request to a server (the health and version check before a run is submitted, the submit,
+an inspection command) gets 30 seconds, connection included. A server that answers slowly, for
+example over a large metadata database or while `barca gc` holds its lock, can take longer
+without being down. Give it longer in `barca.toml` or the environment (a whole number of
+seconds, at least 1; anything else is a usage error, exit 2):
+
+```toml
+[server]
+url = "https://barca.internal.example.com"
+request_timeout_seconds = 120   # BARCA_SERVER_REQUEST_TIMEOUT wins; default 30
+health_timeout_seconds = 15     # this project's own barca serve, GET /health; default 5
+```
+
+A request with no answer in time exits 3 with `error: the barca server at URL did not answer
+within N s`, says it may be slow rather than down, and names `BARCA_SERVER_REQUEST_TIMEOUT` and
+`[server] request_timeout_seconds`. The settings do not change how long a client following a
+run waits for a restarting server (`BARCA_SERVER_RECONNECT`), or the 120 seconds a ledger post
+gets.
+
 ## Errors
 
 | Situation | Exit | Message names |
 |---|---|---|
+| a request gets no answer within `[server] request_timeout_seconds` (default 30) | 3 | the server URL, the seconds waited, and the setting |
 | the server cannot be reached, answers with something that is not barca, or speaks another API version | 3 | the server URL (and the request); remediation `--local` for a configured server |
 | this project's own server (the project socket) stops answering mid-command, or is `--read-only` and the command writes | 3 (unreachable), 2 (read-only) | the socket path; remediation `--local` |
 | a command waits 60 seconds for the metadata database's lock (`--local` beside a busy server) | 3 | the lock file and the process holding it (pid and command line, Linux only) |

@@ -66,8 +66,21 @@ use logs::logs;
 pub(crate) use perform::perform;
 use runs::{RunArgs, cancel_run, run};
 
-/// How long one ordinary request (not the event stream) may take, connection included.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one ordinary request (not the event stream) may take, connection included, by
+/// default: `[server] request_timeout_seconds` / `BARCA_SERVER_REQUEST_TIMEOUT` change it
+/// ([`waits`]).
+#[cfg(test)]
+const REQUEST_TIMEOUT: Duration =
+    Duration::from_secs(barca_service::config::DEFAULT_REQUEST_TIMEOUT_SECS);
+
+/// How long the CLI waits on a server ([`barca_service::config::client_waits`]); an invalid
+/// setting is a usage error (exit 2).
+fn waits() -> Result<barca_service::config::ClientWaits, CliError> {
+    let usage = |e: BarcaError| CliError::from_barca(e, &Context::default());
+    let cwd = std::env::current_dir()
+        .map_err(|e| usage(BarcaError::Other(format!("cannot determine cwd: {e}"))))?;
+    barca_service::config::client_waits(&cwd).map_err(usage)
+}
 
 /// How long one ledger request may take: a post waits for the server to check every object in
 /// the store.
@@ -167,32 +180,42 @@ pub(crate) fn configured(flags: &ServerFlags) -> Result<Option<Server>, CliError
     Server::new(url, Some(source), true).map(Some)
 }
 
-/// How long the project's server gets to answer `GET /health` before a command runs on this
-/// machine instead.
-const PROJECT_SERVER_ANSWER: Duration = Duration::from_secs(5);
-
 /// The `barca serve` running in this project, for a command that named no server and did not
 /// say `--local`: its socket beside the metadata database of the environment the command
 /// uses (`.barca/serve.sock`). `None` when there is no socket file (the usual case, one or two
 /// `stat` calls and nothing else) or when nothing listens on it (a killed server's: ignored).
 /// Call from the project root.
-pub(crate) fn project_server(flags: &ServerFlags, env: Option<&str>) -> Option<Server> {
+///
+/// The settings of the waits are read only when the socket is there; an invalid one is a usage
+/// error.
+pub(crate) fn project_server(
+    flags: &ServerFlags,
+    env: Option<&str>,
+) -> Result<Option<Server>, CliError> {
     if flags.local || flags.server.is_some() {
-        return None;
+        return Ok(None);
     }
     // A command a step starts (`barca.get()` inside a task) runs in that step's process, as it
     // did before the socket. Sent to the server that is executing the step, it would wait for
     // a run slot its own caller holds.
     if std::env::var_os("BARCA_WORKER").is_some() {
-        return None;
+        return Ok(None);
     }
-    let path = barca_service::config::project_server_socket(env)?;
+    let Some(path) = barca_service::config::project_server_socket(env) else {
+        return Ok(None);
+    };
     #[cfg(unix)]
     {
         // A socket nobody listens on refuses the connection at once.
-        std::os::unix::net::UnixStream::connect(&path).ok()?;
-        let http = transport::Http::over_socket(&path, REQUEST_TIMEOUT).ok()?;
-        Some(Server {
+        if std::os::unix::net::UnixStream::connect(&path).is_err() {
+            return Ok(None);
+        }
+        let waits = waits()?;
+        let Ok(http) = transport::Http::over_socket(&path, Duration::from_secs(waits.request_secs))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Server {
             shown_url: http.shown_url().into(),
             url: "http://localhost".to_string(),
             http,
@@ -200,12 +223,13 @@ pub(crate) fn project_server(flags: &ServerFlags, env: Option<&str>) -> Option<S
             // Its answers are this machine's own records: nothing of "here" is added to them.
             implicit: false,
             project: true,
-        })
+            waits,
+        }))
     }
     #[cfg(not(unix))]
     {
         let _ = path;
-        None
+        Ok(None)
     }
 }
 
@@ -246,6 +270,8 @@ pub(crate) struct Server {
     implicit: bool,
     /// This project's own `barca serve`, reached over its socket ([`project_server`]).
     project: bool,
+    /// How long it gets to answer ([`waits`]).
+    waits: barca_service::config::ClientWaits,
 }
 
 /// Why a request got no answer, in a few words (the URL is named by the caller).
@@ -281,7 +307,8 @@ impl Server {
                 ));
             }
         };
-        let http = transport::Http::new(&url, token, REQUEST_TIMEOUT)?;
+        let waits = waits()?;
+        let http = transport::Http::new(&url, token, Duration::from_secs(waits.request_secs))?;
         Ok(Self {
             shown_url: http.shown_url().into(),
             url,
@@ -289,20 +316,26 @@ impl Server {
             source,
             implicit,
             project: false,
+            waits,
         })
     }
 
     /// Whether this project's server answers (`GET /health`) within
-    /// [`PROJECT_SERVER_ANSWER`]; the error says why not, in a few words.
+    /// `[server] health_timeout_seconds` (default 5); the error says why not, in a few words.
     pub(crate) async fn answers(&self) -> Result<(), String> {
+        let secs = self.waits.health_secs;
         let request = self
             .http
             .request(reqwest::Method::GET, "/health")
             .map_err(|e| e.error)?
-            .timeout(PROJECT_SERVER_ANSWER);
+            .timeout(Duration::from_secs(secs));
         match request.send().await {
             Ok(response) if response.status().is_success() => Ok(()),
             Ok(response) => Err(format!("GET /health answered HTTP {}", response.status())),
+            Err(e) if e.is_timeout() => Err(format!(
+                "no answer to GET /health within {secs} s; it may be busy rather than down: \
+                 BARCA_SERVER_HEALTH_TIMEOUT or [server] health_timeout_seconds waits longer"
+            )),
             Err(e) => Err(transport_reason(&e)),
         }
     }
@@ -345,6 +378,9 @@ impl Server {
 
     /// The server cannot be reached, or the connection broke.
     fn unreachable(&self, e: &reqwest::Error) -> CliError {
+        if e.is_timeout() {
+            return self.too_slow();
+        }
         CliError::from_prose(
             ErrorKind::Infra,
             format!(
@@ -353,6 +389,24 @@ impl Server {
                  machine. {}",
                 self.shown_url,
                 self.http.redact(&transport_reason(e)),
+                self.instead()
+            ),
+        )
+    }
+
+    /// A request got no answer within `[server] request_timeout_seconds` (#1082): the server
+    /// may be slow (a large metadata database, a `barca gc` holding its lock) rather than down.
+    fn too_slow(&self) -> CliError {
+        CliError::from_prose(
+            ErrorKind::Infra,
+            format!(
+                "error: the barca server at {} did not answer within {} s\n\
+                 It may be slow rather than down (a large metadata database, a `barca gc` \
+                 holding its lock): its log says what it is doing. To wait longer, set BARCA_SERVER_REQUEST_TIMEOUT or \
+                 [server] request_timeout_seconds in barca.toml (seconds; default {}). {}",
+                self.shown_url,
+                self.waits.request_secs,
+                barca_service::config::DEFAULT_REQUEST_TIMEOUT_SECS,
                 self.instead()
             ),
         )
