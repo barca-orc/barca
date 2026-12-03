@@ -1757,7 +1757,9 @@ impl Batch<'_> {
             .iter()
             .copied()
             .chain(self.recompute_ids().map(recover::base_of))
-            .any(|node| nodes.contains(node) || dag.upstream(node).iter().any(|up| nodes.contains(up)))
+            .any(|node| {
+                nodes.contains(node) || dag.upstream(node).iter().any(|up| nodes.contains(up))
+            })
     }
 }
 

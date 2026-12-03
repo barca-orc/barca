@@ -913,7 +913,8 @@ def test_a_late_step_keeps_to_the_capacity_and_its_weight(tmp_path):
 
 # `grouped` is prepared when `names` is over: its `batches_by` function is called then, by
 # barca, and takes a second for each of its four keys. The chain beside it reads none of that.
-PREPARED = """
+PREPARED = (
+    """
 @asset()
 def names() -> list[str]:
     span("names", 0.05)
@@ -932,20 +933,23 @@ def grouped(name: list[str]) -> dict:
 def c0() -> int:
     span("c0", 0.1)
     return 0
-""" + "".join(
-    f"""
+"""
+    + "".join(
+        f"""
 @asset(inputs={{"x": c{i - 1}}})
 def c{i}(x: int) -> int:
     span("c{i}", 0.1)
     return x + 1
 """
-    for i in range(1, 12)
-) + """
+        for i in range(1, 12)
+    )
+    + """
 @asset(inputs={"g": collect(grouped), "c": c11})
 def done(g: list, c: int) -> list:
     span("done", 0.05)
     return sorted(g) + [c]
 """
+)
 
 
 def test_a_slow_preparation_does_not_hold_up_the_steps_that_are_running(tmp_path):
@@ -1017,9 +1021,9 @@ def recovered(root: Path, reader: float, tail: float) -> Path:
 def test_another_step_is_prepared_while_a_missing_input_is_computed_again(tmp_path):
     root = recovered(tmp_path, 0.05, 0.05)
     assert get(root, "end", "p.py", "-o", "value")["final_output"] == 10
-    (path,) = (root / ".barca" / "artifacts").glob("*--keeper/*")
+    (path,) = (root / ".barca" / "artifacts").glob("*--keeper/*/*")
     path.unlink()
-    (path,) = (root / ".barca" / "artifacts").glob("*--lost/*")
+    (path,) = (root / ".barca" / "artifacts").glob("*--lost/*/*")
     path.unlink()
     # `reader` and `tail` run again (their code changed). `reader` reads `keeper`, whose
     # artifact is gone, and so is the artifact of `lost`, which `keeper` reads: both are
@@ -1126,8 +1130,7 @@ def test_a_drained_server_run_keeps_the_later_phases_it_finished(tmp_path):
         assert status == 202, body
         run_id = body["run_id"]
         wait_until(
-            lambda: (root / "spans.txt").exists()
-            and len(spans(root)) == len(CHAIN_BESIDE_SLOW),
+            lambda: (root / "spans.txt").exists() and len(spans(root)) == len(CHAIN_BESIDE_SLOW),
             "the chain beside slow to finish",
         )
         server.send(signal.SIGTERM)

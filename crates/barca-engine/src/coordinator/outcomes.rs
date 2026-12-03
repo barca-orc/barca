@@ -87,7 +87,11 @@ impl Coordinator {
             .filter(|(param, up)| {
                 up.as_str() == display
                     && !item.spec.collected_inputs.contains_key(*param)
-                    && item.spec.dag_inputs.get(*param).is_none_or(String::is_empty)
+                    && item
+                        .spec
+                        .dag_inputs
+                        .get(*param)
+                        .is_none_or(String::is_empty)
             })
             .map(|(param, _)| param.clone())
             .collect();

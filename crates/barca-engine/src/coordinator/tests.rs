@@ -897,7 +897,11 @@ fn a_key_waits_for_its_own_key_of_the_previous_step_and_an_ordering_only_step_fo
     }
 
     c.on_item_completed(a0);
-    assert_eq!(c.ready_items().collect::<Vec<_>>(), vec![b0], "b[0] reads a[0] only");
+    assert_eq!(
+        c.ready_items().collect::<Vec<_>>(),
+        vec![b0],
+        "b[0] reads a[0] only"
+    );
     c.on_item_completed(a1);
     assert_eq!(c.ready_count(), 2);
     assert_eq!(
@@ -1757,7 +1761,10 @@ fn a_node_is_not_over_while_its_branches_run() {
 #[test]
 fn a_later_load_waits_for_its_own_keys_of_an_earlier_one() {
     let mut c = Coordinator::new();
-    c.load_phase(&partition_stream(&keys(3), &[("f:a", None)]), &HashMap::new());
+    c.load_phase(
+        &partition_stream(&keys(3), &[("f:a", None)]),
+        &HashMap::new(),
+    );
     let first: Vec<Tag> = c.take_loaded().into_iter().map(|(tag, _)| tag).collect();
     let a = |c: &Coordinator, k: usize| id_of(c, &format!("f:a[k={k:05}]"));
     let (a0, a1, a2) = (a(&c, 0), a(&c, 1), a(&c, 2));
@@ -1803,7 +1810,10 @@ fn a_later_load_waits_for_its_own_keys_of_an_earlier_one() {
 #[test]
 fn a_reader_of_a_key_that_already_failed_is_skipped_when_it_is_loaded() {
     let mut c = Coordinator::new();
-    c.load_phase(&partition_stream(&keys(2), &[("f:a", None)]), &HashMap::new());
+    c.load_phase(
+        &partition_stream(&keys(2), &[("f:a", None)]),
+        &HashMap::new(),
+    );
     let a0 = id_of(&c, "f:a[k=00000]");
     let a1 = id_of(&c, "f:a[k=00001]");
     c.next_ready().unwrap();
