@@ -80,7 +80,9 @@ pub struct NodeAge {
     /// successful rows whose run hash or observation differs from the
     /// previous success of that step, or whose bytes changed (including the first result). A sensor
     /// polled with the same observation, or a rerun that wrote the same bytes, adds a row and
-    /// no change: what reads the node is not out of date against it.
+    /// no change: what reads the node is not out of date against it. One entry per second of
+    /// recorded time, the earliest row of it (#656): the keys a run changed share a few seconds,
+    /// so a partitioned node keeps a time per second it changed, not one per key.
     pub changed_at: std::sync::Arc<Vec<String>>,
 }
 
@@ -244,6 +246,28 @@ pub struct RunTotals {
     pub calls: u32,
     /// Keys that failed.
     pub failed: u32,
+}
+
+/// Whether two recorded times (`YYYY-MM-DD HH:MM:SS[.fff]`) fall in the same whole second.
+/// Anything else is the same only when it is the same text.
+fn same_second(a: &str, b: &str) -> bool {
+    fn second(at: &str) -> Option<&str> {
+        let (whole, fraction) = at.split_at_checked(19)?;
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        let fraction_ok = fraction.is_empty()
+            || fraction
+                .strip_prefix('.')
+                .is_some_and(|f| !f.is_empty() && digits(f));
+        let b = whole.as_bytes();
+        let shape = b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b' ',
+            13 | 16 => *c == b':',
+            _ => c.is_ascii_digit(),
+        });
+        (fraction_ok && shape).then_some(whole)
+    }
+    a == b || second(a).is_some_and(|s| second(b) == Some(s))
 }
 
 /// The base id of a materialization row's node id (`<base>[k=v]` for a key).
@@ -553,8 +577,16 @@ impl NodeAgesIndex {
             self.uncounted.remove(base);
         }
         if row.changed {
-            let changes = self.changes.entry(base.to_owned()).or_default();
-            if changes.last() != Some(&row.created_at) {
+            let changes = match self.changes.get_mut(base) {
+                Some(changes) => changes,
+                None => self.changes.entry(base.to_owned()).or_default(),
+            };
+            // One entry per second (#656): every key of a partitioned node changes in its
+            // first run, and its readers compare whole seconds.
+            if changes
+                .last()
+                .is_none_or(|last| !same_second(last, &row.created_at))
+            {
                 std::sync::Arc::make_mut(changes).push(row.created_at.clone());
             }
         }
@@ -1360,6 +1392,66 @@ mod tests {
         let ages = index.read(&path).await.unwrap();
         assert_eq!(ages["p.py:a"].rows.as_ref().unwrap().counted, 0);
         assert!(index.successes.values().map(HashMap::len).sum::<usize>() <= 1);
+    }
+
+    /// A partitioned node's first results change every key, at a different time each: the
+    /// index keeps a time per second they were recorded in, not one per key (#656). Read in
+    /// full or folded in as added, the answer is the same.
+    #[tokio::test]
+    async fn changes_of_many_keys_keep_one_time_per_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.db").display().to_string();
+        super::init_db(&path).await.unwrap();
+        let insert = |from: u32, to: u32| {
+            let path = path.clone();
+            async move {
+                let (_db, conn) = super::open_conn(&path).await.unwrap();
+                // Keys 1..=2000 in two seconds, each at its own fraction of it.
+                conn.execute(
+                    &format!(
+                        "WITH RECURSIVE n(i) AS (VALUES({from}) UNION ALL SELECT i+1 FROM n \
+                         WHERE i < {to}) INSERT INTO materializations(node_id, run_hash, \
+                         status, artifact_path, created_at) SELECT 'p.py:a[k=' || i || ']', \
+                         'h' || i, 'success', 'a/' || i, '2026-01-01 00:00:0' || (i / 1001) \
+                         || '.' || printf('%06d', i) FROM n"
+                    ),
+                    (),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        insert(1, 1000).await;
+        let mut kept = NodeAgesIndex::default();
+        kept.read(&path).await.unwrap();
+        insert(1001, 2000).await;
+        let folded = kept.read(&path).await.unwrap();
+        let full = node_ages(&path).await.unwrap();
+        assert_eq!(folded, full);
+        assert_eq!(
+            *full["p.py:a"].changed_at,
+            vec![
+                "2026-01-01 00:00:00.000001".to_string(),
+                "2026-01-01 00:00:01.001001".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn same_second_compares_whole_seconds_of_recorded_times() {
+        assert!(same_second(
+            "2026-01-01 00:00:00.1",
+            "2026-01-01 00:00:00.999999"
+        ));
+        assert!(same_second("2026-01-01 00:00:00", "2026-01-01 00:00:00.5"));
+        assert!(!same_second(
+            "2026-01-01 00:00:00.9",
+            "2026-01-01 00:00:01.0"
+        ));
+        // Not a recorded time: only the same text is the same.
+        assert!(same_second("t", "t"));
+        assert!(!same_second("2026-01-01 00:00:00x", "2026-01-01 00:00:00.5"));
+        assert!(!same_second("2026-01-01T00:00:00.1", "2026-01-01T00:00:00.2"));
     }
 
     /// Kept histories, ages and durations answer what reading every row answers, after each of

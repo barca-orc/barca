@@ -30,6 +30,42 @@ fn error(e: impl std::fmt::Display) -> BarcaError {
     BarcaError::Other(format!("inspection evidence: {e}"))
 }
 
+/// Threads that check one page of artifact paths. A cold status read of a large partitioned
+/// node is one `stat` per key; on one thread that was most of the read (#656), and the
+/// filesystem answers several at once.
+const FILE_CHECKERS: usize = 8;
+
+/// Whether every path is a regular file, checked on up to [`FILE_CHECKERS`] threads. The
+/// first missing file stops the others.
+fn all_files(paths: &[String]) -> bool {
+    let is_file = |path: &String| std::path::Path::new(path).is_file();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(FILE_CHECKERS);
+    if threads < 2 || paths.len() < 64 {
+        return paths.iter().all(is_file);
+    }
+    let missing = std::sync::atomic::AtomicBool::new(false);
+    let chunk = paths.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        for part in paths.chunks(chunk) {
+            let missing = &missing;
+            scope.spawn(move || {
+                for path in part {
+                    if missing.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    if !is_file(path) {
+                        missing.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    !missing.into_inner()
+}
+
 fn source_matches(proof: &Proof) -> bool {
     let (Some(source), Some(output), Some(hash)) =
         (&proof.source, &proof.output, &proof.output_hash)
@@ -165,7 +201,10 @@ pub async fn explain(
                     current,
                     proof.count,
                     &proof.selected,
-                    |path| cache.allows_artifact(path) && std::path::Path::new(path).is_file(),
+                    |paths| {
+                        paths.iter().all(|path| cache.allows_artifact(path))
+                            && all_files(paths)
+                    },
                 )
                 .await
                 .map_err(error)?

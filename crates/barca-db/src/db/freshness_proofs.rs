@@ -68,40 +68,43 @@ pub async fn read(conn: &Connection, id: &str) -> Result<Option<(i64, String)>, 
 
 /// Visit the selected successful paths with constant-size pages. Historical membership
 /// beyond `expected` is deliberately rejected: only the full predictor can resolve it.
+/// `available` checks one page of paths at a time (at most [`PATH_PAGE`]), so the caller can
+/// check a page's files concurrently; a page is all the memory this holds.
 pub async fn inspect_paths(
     conn: &Connection,
     base: &str,
     generation: i64,
     expected: usize,
     selected: &std::collections::HashMap<String, String>,
-    available: impl Fn(&str) -> bool,
+    mut available: impl FnMut(&[String]) -> bool,
 ) -> Result<bool, libsql::Error> {
     let mut after = format!("{base}[");
     let upper = format!("{base}\\");
     let mut count = 0;
-    let page = conn.prepare(
-        "SELECT w.node_id, (SELECT artifact_path FROM materializations m WHERE m.node_id = w.node_id AND m.id <= ?3 AND m.status = 'success' AND m.artifact_path IS NOT NULL ORDER BY m.id DESC LIMIT 1) FROM (SELECT DISTINCT node_id FROM materializations WHERE node_id > ?1 AND node_id < ?2 AND id <= ?3 ORDER BY node_id LIMIT 256) w"
-    ).await?;
+    let page = conn.prepare(&format!(
+        "SELECT w.node_id, (SELECT artifact_path FROM materializations m WHERE m.node_id = w.node_id AND m.id <= ?3 AND m.status = 'success' AND m.artifact_path IS NOT NULL ORDER BY m.id DESC LIMIT 1) FROM (SELECT DISTINCT node_id FROM materializations WHERE node_id > ?1 AND node_id < ?2 AND id <= ?3 ORDER BY node_id LIMIT {PATH_PAGE}) w"
+    )).await?;
     let exception = conn.prepare("SELECT artifact_path FROM materializations WHERE node_id = ?1 AND id <= ?2 AND status = 'success' AND artifact_path IS NOT NULL AND run_hash = ?3 ORDER BY id DESC LIMIT 1").await?;
+    let mut paths = Vec::with_capacity(PATH_PAGE);
     loop {
         page.reset();
         let mut rows = page
             .query((after.clone(), upper.clone(), generation))
             .await?;
-        let mut seen = 0;
+        paths.clear();
+        let mut last = None;
         while let Some(row) = rows.next().await? {
             let id = row.get::<String>(0)?;
             count += 1;
-            seen += 1;
             if count > expected {
                 return Ok(false);
             }
             let path = if let Some(hash) = selected.get(&id) {
                 exception.reset();
-                let mut paths = exception
+                let mut found = exception
                     .query((id.clone(), generation, hash.clone()))
                     .await?;
-                paths
+                found
                     .next()
                     .await?
                     .map(|row| row.get::<String>(0))
@@ -109,17 +112,25 @@ pub async fn inspect_paths(
             } else {
                 row.get::<Option<String>>(1)?
             };
-            if path.as_deref().is_none_or(|path| !available(path)) {
+            let Some(path) = path else {
                 return Ok(false);
-            }
-            after = id;
+            };
+            paths.push(path);
+            last = Some(id);
         }
-        if seen == 0 {
+        let Some(last) = last else {
             break;
+        };
+        if !available(&paths) {
+            return Ok(false);
         }
+        after = last;
     }
     Ok(count == expected)
 }
+
+/// Rows per page of [`inspect_paths`].
+pub const PATH_PAGE: usize = 1024;
 
 /// Refresh changes cache eligibility without inserting a materialization. Advance a separate
 /// revision in the caller's transaction so old in-flight proof publishers cannot make their
