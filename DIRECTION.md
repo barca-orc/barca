@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-12-02, after v0.51.0; release milestones reconciled through 0.52.0. The pinned
+Last updated: 2026-12-03, after v0.53.0; release milestones reconciled through 0.55.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -69,13 +69,56 @@ before it was recorded, and a read during `barca state restore` finding no datab
 Recovered keys of a batched node (#1097) already ran in calls of the declared size: a test
 pins it.
 
-**0.52.0, time outside the steps on a server.** Coordinator memory at partition scale (#655,
-measured again on 0.50.0: about 10 KB per step, spread over per-key state held for a whole
-phase; and the rest of #656), removing old history while runs are active (#1082), what is
-left of the fixed cost of a no-op command on a large project (#1160: the metadata backup
-after a run that computed something, a dry run that evaluates sensors), the two open gaps of
-shared in-flight steps (#654: a cancelled owner, the durable handoff), tracing with one trace
-per step (#845) and measurements (#951).
+**0.52.0, time outside the steps on a server (shipped 2026-12-03).** A server removes old
+history while its own runs are active, and the metadata database's share of the cache limit
+and the CLI's waits on a server are settings (#1082); a backup after a small change uploads
+only the pages that changed, and `get` and `run` take several targets (#1160); a served run
+reports its time in the queue and waiting for capacity, a drain lets the steps running
+finish, and another run's unrelated result no longer makes the next run decide every step
+again (#951); Datadog step traces are sampled by `DD_TRACE_SAMPLE_RATE` (breaking) and go
+through one bounded queue (#845); a run that takes over a step from a cancelled run no longer
+starts it beside the cancelled attempt (#654); a cold run over many keys holds 40-45% less
+coordinator heap per step (#655). Outside the stated scope: memory estimates and an opt-in
+memory budget (#1152), and a tick that no longer recomputes an evicted target nothing reads
+(#1129). Not done: cold work in bounded windows (#655) and the rest of #656, now in 0.55.0;
+the backup still copies and hashes the whole database on this machine, and no dry run
+evaluates sensors (#1160, now in 0.54.0); a cancelled owner's work is still lost and the
+handoff is not durable (#654); history removal still waits on a `running` row that is not one
+of the server's own runs (#1082); #845 and #951 stay open. The last four have no release
+(below).
+
+**0.53.0, the from-scratch run, first part (shipped 2026-12-03).** For a from-scratch run of
+174,000 steps (#1192): the recorder writes on a thread of its own, so recording no longer
+stops steps from starting; a step goes in its upstream's phase when the coordinator can order
+it there, and starts when its own inputs are done; a batched step installs each key with one
+rename; a small upload is one request; the end of a run says what it waits for, and a batched
+step whose calls were divided says so. Also one artifact directory per asset instead of one
+per partition key, with `barca gc` removing the directories it empties (#1220 item 4), and a
+cold status read that checks a partitioned node's artifacts on several threads (#656). Not
+done, and now in 0.54.0: the barriers that remain (a `partitions_from` reader, a `collect()`
+fan-in, the reader of a sensor, a batched step) and the wait after the last step.
+
+**0.54.0, finish the from-scratch run ([#1192](https://github.com/barca-orc/barca/issues/1192)).**
+Overlapping phases: a step starts when the steps it reads are done, across the plan's phases
+(#1222), with its follow-ups (preparation that does not block, key-for-key starts across hard
+edges). The end of a run: uploads that keep up with the steps and the backup overlapped with
+them, and with it the open backup item of #1160. `barca sql` start-up (#1220 item 2). The
+dependency update (#1224, merged) and the benchmark refresh.
+
+**0.55.0, partition scale on disk and in memory.** Pack files for small results (#1218) and
+cold work in bounded windows in the coordinator (#655), with the rest of #656.
+
+**0.56.0, working against a cache ([#1220](https://github.com/barca-orc/barca/issues/1220)).**
+A last-known SQL view for a partitioned asset whose key source is stale, `barca try` (one
+step with a substituted input, recording nothing) and `barca status --disk`. It needs a
+design pass first, and has no milestone until that is done.
+
+**Not scheduled.** The two open gaps of shared in-flight steps (#654: a cancelled owner, the
+durable handoff), one trace per step (#845), the measurements of time outside the steps
+(#951), removing old history while runs that are not the server's are active (#1082),
+splitting batches by memory and reordering the queue (#1152 items 3 and 4), and the
+scheduler liveness validation (#1087). Each stays open without a milestone, except #1087,
+which keeps 0.46.1's.
 
 RFC-0014 pipeline fuzzing is deferred, with no action on its working branch. It has no
 scheduled release. DuckDB 1.x and 2.x remain supported (`duckdb>=1.4,<3`), with CI on both.
@@ -135,11 +178,17 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.49.0 | 2026-12-02 | Breaking: on a server a request reads the sensors its scheduler polled; sensors are not counted against `capacity`. A step is recorded when it is computed; the ledger reports confirmed results only; the sink staging limit is a setting | #1006, part of #1160, #1164 to #1167 |
 | 0.50.0 | 2026-12-02 | Resource bounds: eviction under active runs with overshoot reporting, gc progress and cancellation, WAL checkpoints, reconcile all, validated inspection evidence | #1054, #750, #754, part of #1082, part of #656 |
 | 0.51.0 | 2026-12-02 | Breaking: scheduled runs get a share of a server's capacity. Batched calls: every out-of-call key named, `extra_keys="drop"`, empty keys encoded once, RFC-0017 (draft). Finished steps kept for overlapping runs. Fixes to the run view, the drain mark and `state restore` | #1105, #668, #1104, #1097, part of #654, #1164 |
-| 0.52.0 | planned | Time outside the steps on a server | #655, #656 (the rest), #1082 (the rest), #1160 (the rest), #654 (two gaps), #845, #951 |
+| 0.51.1 | 2026-12-03 | A divided batched call says why; a returned relation's query, memory and plan are visible; `sort_by=` on a batched step | #1181, #1183, #1184 |
+| 0.52.0 | 2026-12-03 | Breaking: `DD_TRACE_SAMPLE_RATE` samples step traces. Time outside the steps on a server: history removed while its runs are active, changed-page backups, queue and capacity-wait timings, a drain that lets steps finish, per-node freshness evidence, 40-45% less coordinator heap per step. Memory estimates and an opt-in memory budget | part of #1082, #1160, #951, #845, #654 and #655; #1152 (items 1 and 2), #1129 |
+| 0.53.0 | 2026-12-03 | The from-scratch run, first part: a recorder thread, steps that start when their inputs are done inside a phase, one rename per batched key, one request per small upload, an end of run that says what it waits for. One artifact directory per asset; a parallel cold status read | part of #1192, #1220 item 4, part of #656 |
+| 0.54.0 | planned | Finish the from-scratch run: overlapping phases, the end of a run, `barca sql` start-up; the dependency update and the benchmark refresh | #1192 (#1222), #1160 (the backup), #1220 item 2, #1224 |
+| 0.55.0 | planned | Partition scale on disk and in memory: pack files, bounded windows in the coordinator | #1218, #655, #656 (the rest) |
+| 0.56.0 | planned, no milestone yet | Working against a cache: a last-known SQL view, `barca try`, `barca status --disk` | #1220 (items 1 and 3) |
 
 The milestone is the authoritative assignment. Tickets that missed an earlier milestone have
-been moved to the release where their remaining work is scheduled. #1087 remains a deployment
-validation follow-up on shipped 0.46.1. Simple tokens remain the authentication scope; roles
+been moved to the release where their remaining work is scheduled, or have none ("Not
+scheduled" above). #1220 is in the 0.54.0 milestone for its item 2; its other items are 0.56.0.
+#1087 remains a deployment validation follow-up on shipped 0.46.1. Simple tokens remain the authentication scope; roles
 and SSO (#187) are parked for the future.
 
 ### Cleanup releases
@@ -161,12 +210,14 @@ Design questions nobody has answered yet, the issue each blocks, and the release
 - Whether `GET /schedule` and the `schedule` block of `GET /state` settle on RFC 3339 times, and
   whether a run in a list takes `barca history`'s key names (`run_id`, `failure`). Proposed with
   #943; blocks 0.47.0.
-- Whether the metadata backup after a run that computed something stays a whole
-  uncompressed copy (#1160). Blocks 0.52.0.
+- Which steps a single-target run still starts after a step fails whole, once phases overlap:
+  none of a later planned phase (what #1222 does), or none at all. Blocks 0.54.0.
+- What working against a cache looks like (#1220): how a last-known view is named and marked
+  stale, and what `barca try` may read and write. Blocks 0.56.0.
 - Whether a "check" is a kind the server knows (the web UI infers it from a `check__` name).
   No release yet.
 
-Settled by what shipped, and documented in the manual: drain defaults (#190: `--drain-timeout` and `[server] drain_timeout`, 30 s; the server exits 0 when the runs in flight finish and when the timeout requeues them, and 1 only when a second SIGTERM or SIGINT cancels them, `barca docs scheduling`, "Stopping the server"; 0.27.0), pause persistence (#435: a pause survives a restart; 0.27.0) and the fixture home (#250: `benchmarks/planning_pipeline/`; 0.29.0).
+Settled by what shipped, and documented in the manual: the metadata backup after a run that computed something (#1160: the store gets the pages that changed, and a whole copy first, after a quarter of the pages changed or after 20 changed-page backups, `barca docs backup`; 0.52.0), drain defaults (#190: `--drain-timeout` and `[server] drain_timeout`, 30 s; the server exits 0 when the runs in flight finish and when the timeout requeues them, and 1 only when a second SIGTERM or SIGINT cancels them, `barca docs scheduling`, "Stopping the server"; 0.27.0), pause persistence (#435: a pause survives a restart; 0.27.0) and the fixture home (#250: `benchmarks/planning_pipeline/`; 0.29.0).
 
 ## Decided, November 2026
 
