@@ -8737,6 +8737,49 @@ components:
           description: The first 50 of them, in the order they ended.
           items:
             $ref: '#/components/schemas/BatchRetry'
+        divided:
+          $ref: '#/components/schemas/BatchDivided'
+    BatchDivided:
+      type: object
+      additionalProperties: false
+      description: When a call failed and its keys ran again in smaller calls, what that division
+        came to by the end of the run (0.52.0). Absent when no call was divided.
+      required: [calls, failed_calls, largest_failed, smallest_failed, failed_seconds, same_error_calls, keys_succeeded, keys_failed, first_error]
+      properties:
+        calls:
+          type: integer
+          minimum: 0
+          description: Calls of more than one key that had a key fail and whose failed keys ran again in smaller calls.
+        failed_calls:
+          type: integer
+          minimum: 0
+          description: Every call in which a key failed, divided or of one key.
+        largest_failed:
+          type: integer
+          minimum: 0
+          description: The most keys of a call in which a key failed.
+        smallest_failed:
+          type: integer
+          minimum: 0
+          description: The fewest keys of a call in which a key failed.
+        failed_seconds:
+          type: number
+          description: The time of the calls in which a key failed.
+        same_error_calls:
+          type: integer
+          minimum: 0
+          description: How many of those calls failed with first_error.
+        keys_succeeded:
+          type: integer
+          minimum: 0
+          description: The node's keys written in this run.
+        keys_failed:
+          type: integer
+          minimum: 0
+          description: The node's keys whose last attempt in this run failed.
+        first_error:
+          type: string
+          description: The first line of the first failure, at most 300 characters.
     BatchRetry:
       type: object
       required: [keys, failed, again, next_calls, next_size, seconds, error]

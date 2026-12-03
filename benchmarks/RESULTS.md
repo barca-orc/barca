@@ -1,11 +1,16 @@
 # Benchmark Results
 
+<<<<<<< HEAD
 Latest passes: 2026-12-03, cold status read over a large partition domain (#656) and coordinator memory on a cold full-domain run (#655); 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
+=======
+Latest passes: 2026-12-03, batched-step bookkeeping per key (#1192) and coordinator memory on a cold full-domain run (#655); 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
+>>>>>>> 040d2264 (perf(batch): install each key with one rename, encode empty keys once, report divided calls (#1192))
 early cutoff and bounded server run records; 2026-10-22, keyed sources and server read routes.
 The latest framework comparison is 2026-10-21 (barca 0.28.0, Dagster 1.13.26, Prefect 3.9.0
 and Airflow 3.3.2, #65); barca's side of it was measured again with 0.39.4 on 2026-11-04. Older passes on other hardware are kept below. Absolute times from
 different machines are not comparable; within one pass, the ratios between frameworks are.
 
+<<<<<<< HEAD
 ## Cold status read over a large partition domain (2026-12-03, #656)
 
 The first `GET /state`, `GET /nodes` and `barca status` on the three-node chain of
@@ -54,6 +59,51 @@ reaches; on main the first read outlasted those five seconds.
 Not met: a cold read at 200,000 keys still makes 400,000 `stat` calls and, on this machine
 under this load, takes tens of seconds, not one. Not measured: a quiet machine, Linux, a
 release (fat LTO) build.
+=======
+## Batched-step bookkeeping per key (#1192, 2026-12-03)
+
+Apple silicon, 16 cores, macOS (APFS), duckdb 2.0.1, Python 3.14; the machine was shared and
+loaded (load average 17-26, another barca run saturating the disk), so only interleaved
+comparisons and counted operations are reported. `benchmarks/batched_bookkeeping/`.
+
+**Where a key's time goes (before).** `bench.py`, one worker, 4,000 keys in calls of 1,000, a
+16-column relation, 8 rows a key, 800 keys empty, median of 3 at the quietest point of the day:
+
+| ms per key | relation | dict of tiny values |
+|---|---|---|
+| split (DuckDB's partitioned copy) | 1.06 (copy 1.02) | 0.00 |
+| write | 1.17 | 0.70 |
+| outside the worker (coordinator, start, recording) | 0.44 | 0.25 |
+| of which metadata recording | 0.17 | 0.14 |
+
+- The write is filesystem metadata, not Python: in a profile of `write_keys` (`write_ab.py`
+  under cProfile) the per-key `os.replace` onto the artifact path, the `mkstemp` beside it and
+  the rename of the split's file onto that temp file were most of it; the footer read is
+  0.035 ms and the result message 0.035 ms. A dict value pays the same temp file and rename.
+- The coordinator's cost per finished key, from 500 to 8,000 keys (dict): about 0.1 ms, plus
+  0.17 ms of recording that partly overlaps the worker. The reporter's 700 keys a second is
+  the worker's write, not the coordinator.
+- The split's copy is DuckDB writing a directory and a file per key: Python creating a
+  directory and a 3 KB file per key costs 0.6 ms here. Dropping the `ORDER BY dims` feeding
+  the writer, or the writer's own `ORDER_BY`, kept the bytes identical in this shape but gave
+  no difference above the noise; `threads=1` looked faster but would slow a relation whose
+  query runs in that copy. None of them was kept.
+
+**Before and after** (`write_ab.py`, the same 1,000-key call in-process, main's package and
+this branch's alternated three times, best of 15 runs each):
+
+| | main | this branch |
+|---|---|---|
+| write, ms per key | 1.21 | 0.63 |
+| filesystem operations per key in the write | rename 1, replace 1, open 2.4, stat 4.0, mkdir 1, copy 0.2 | replace 1, open 1.2, stat 2.6, mkdir 1, copy 0.2 |
+| every key's recorded (path, hash, size, rows) | `28eeb113576b2c97` | `28eeb113576b2c97` |
+
+The target was half the non-compute time per key; the write is halved, the split is not
+(its spread across the six runs, 0.57-1.24 ms, is the machine), so the two together are
+about 30% lower. End-to-end `bench.py` medians taken the same afternoon varied 4-12x between
+samples of the same code and are not reported. On Linux a rename is far cheaper than on APFS,
+so the saving there is smaller in milliseconds; the count of operations is what changed.
+>>>>>>> 040d2264 (perf(batch): install each key with one rename, encode empty keys once, report divided calls (#1192))
 
 ## Coordinator memory on a cold full-domain run (2026-12-03, #655)
 
