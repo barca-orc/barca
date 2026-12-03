@@ -869,6 +869,7 @@ fn shutdown_terminates_all_workers_in_one_shared_grace_window() {
             trace_on: false,
             progress_interval: Duration::ZERO,
             running_hook: None,
+            ticker: None,
             repeated_warnings: Vec::new(),
             branch_root: branch_root.clone(),
             next_branch_group: 0,

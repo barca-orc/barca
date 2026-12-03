@@ -7,6 +7,7 @@ impl Coordinator {
     pub(crate) fn on_item_skipped(&mut self, id: ItemId, reason: String, elapsed: f64) {
         self.executing.remove(&id);
         self.skipped.insert(id);
+        self.terminal(id);
         self.explicit_skips.insert(id, (reason, elapsed));
         self.call_reported(id);
         self.cascade_failure(id);
@@ -33,6 +34,7 @@ impl Coordinator {
     pub(crate) fn on_item_completed(&mut self, item_id: ItemId) {
         self.executing.remove(&item_id);
         self.done.insert(item_id);
+        self.terminal(item_id);
         self.call_reported(item_id);
 
         // Check if item belongs to a parallel group
@@ -126,6 +128,7 @@ impl Coordinator {
             self.call_reported(item_id);
             // Permanent failure
             self.failed.insert(item_id, error);
+            self.terminal(item_id);
             if let Some(phase) = phase {
                 self.failure_phases.insert(item_id, phase);
             }
@@ -225,6 +228,7 @@ impl Coordinator {
             match dep_kind {
                 Some(DepKind::Data) => {
                     self.skipped.insert(dep_id);
+                    self.terminal(dep_id);
                     self.pending.remove(&dep_id);
                     self.ready.remove(dep_id);
                     self.count_off_call(dep_id);
@@ -242,6 +246,7 @@ impl Coordinator {
                             });
                             if should_skip {
                                 self.skipped.insert(dep_id);
+                                self.terminal(dep_id);
                                 self.count_off_call(dep_id);
                                 self.cascade_failure(dep_id);
                             } else {
@@ -279,6 +284,7 @@ impl Coordinator {
                     });
                     if should_skip {
                         self.skipped.insert(dep_id);
+                        self.terminal(dep_id);
                         self.count_off_call(dep_id);
                         self.cascade_failure(dep_id);
                     } else {

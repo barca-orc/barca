@@ -1,0 +1,325 @@
+//! Which steps of the plan can be started (#1192).
+//!
+//! The plan is a list of phases, and a run used to finish one before it looked at the next. A
+//! step now starts when the steps it reads are done, whatever else its phase or the phases
+//! before it still have running. The plan's phases keep one meaning here: two steps of the
+//! same phase that read each other can be handed to the coordinator together (it orders them,
+//! key for key), and a step in a later phase than an upstream is prepared only once that
+//! upstream is over, because preparing it reads the upstream's result (its keys for
+//! `partitions_from`, every key for `collect()`, its output for a run hash, its failed keys for
+//! a batched call).
+//!
+//! So a node is startable when each of its upstreams in the plan is finished, or is in its own
+//! phase and startable with it.
+
+use barca_compile::planner::Phase;
+use barca_model::dag::Dag;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Waiting,
+    Started,
+    Finished,
+}
+
+struct Node<'p> {
+    id: &'p str,
+    phase: usize,
+    /// Its position in the plan's dependency order.
+    order: usize,
+    /// The planned nodes it reads, and those that read it.
+    ups: Vec<usize>,
+    downs: Vec<usize>,
+    stage: Stage,
+}
+
+pub(super) struct Frontier<'p> {
+    phases: &'p [Phase],
+    nodes: Vec<Node<'p>>,
+    index: HashMap<&'p str, usize>,
+    /// The nodes of each phase, in dependency order.
+    by_phase: Vec<Vec<usize>>,
+    /// How many nodes of each phase have not been started.
+    waiting: Vec<usize>,
+    /// Phases where a node may have become startable since they were last looked at.
+    dirty: Vec<bool>,
+}
+
+impl<'p> Frontier<'p> {
+    pub(super) fn new(dag: &Dag, phases: &'p [Phase]) -> Self {
+        let mut index: HashMap<&'p str, usize> = HashMap::new();
+        let mut nodes: Vec<Node<'p>> = Vec::new();
+        for (phase, planned) in phases.iter().enumerate() {
+            for step in planned.streams.iter().flat_map(|s| &s.steps) {
+                let id = step.step_id.base_id();
+                // A partitioned step is split into chunks across streams: one node.
+                if !index.contains_key(id) {
+                    index.insert(id, nodes.len());
+                    nodes.push(Node {
+                        id,
+                        phase,
+                        order: usize::MAX,
+                        ups: Vec::new(),
+                        downs: Vec::new(),
+                        stage: Stage::Waiting,
+                    });
+                }
+            }
+        }
+        for (order, id) in dag
+            .order_for(nodes.iter().map(|n| n.id))
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(&i) = index.get(id) {
+                nodes[i].order = order;
+            }
+        }
+        for i in 0..nodes.len() {
+            let mut ups: Vec<usize> = dag
+                .upstream(nodes[i].id)
+                .into_iter()
+                .filter_map(|up| index.get(up).copied())
+                .filter(|&up| up != i)
+                .collect();
+            ups.sort_unstable();
+            ups.dedup();
+            for &up in &ups {
+                nodes[up].downs.push(i);
+            }
+            nodes[i].ups = ups;
+        }
+        let mut by_phase: Vec<Vec<usize>> = vec![Vec::new(); phases.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            by_phase[node.phase].push(i);
+        }
+        for list in &mut by_phase {
+            list.sort_by_key(|&i| (nodes[i].order, i));
+        }
+        let waiting = by_phase.iter().map(Vec::len).collect();
+        Self {
+            dirty: vec![true; phases.len()],
+            phases,
+            nodes,
+            index,
+            by_phase,
+            waiting,
+        }
+    }
+
+    /// The nodes that can be started now, grouped by the phase they were planned in (those of
+    /// one phase are prepared and loaded together), and marked started. `limit` is the last
+    /// phase a run that is stopping still starts steps of.
+    pub(super) fn take_startable(&mut self, limit: Option<usize>) -> Vec<(usize, Vec<&'p str>)> {
+        let mut out = Vec::new();
+        for phase in 0..self.by_phase.len() {
+            if limit.is_some_and(|limit| phase > limit) {
+                break;
+            }
+            if !self.dirty[phase] || self.waiting[phase] == 0 {
+                continue;
+            }
+            self.dirty[phase] = false;
+            let mut chosen: HashSet<usize> = HashSet::new();
+            let mut ids = Vec::new();
+            for &i in &self.by_phase[phase] {
+                let node = &self.nodes[i];
+                if node.stage != Stage::Waiting {
+                    continue;
+                }
+                let startable = node.ups.iter().all(|&up| {
+                    self.nodes[up].stage == Stage::Finished
+                        || (self.nodes[up].phase == phase && chosen.contains(&up))
+                });
+                if startable {
+                    chosen.insert(i);
+                    ids.push(node.id);
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            for &i in &chosen {
+                self.nodes[i].stage = Stage::Started;
+            }
+            self.waiting[phase] -= chosen.len();
+            out.push((phase, ids));
+        }
+        out
+    }
+
+    /// The steps of `phase` for `nodes`: the planned phase itself when they are all of it.
+    pub(super) fn steps(&self, phase: usize, nodes: &[&str]) -> Cow<'p, Phase> {
+        let planned = &self.phases[phase];
+        if nodes.len() == self.by_phase[phase].len() {
+            return Cow::Borrowed(planned);
+        }
+        let wanted: HashSet<&str> = nodes.iter().copied().collect();
+        let mut part = Phase {
+            reason: planned.reason.clone(),
+            streams: Vec::new(),
+        };
+        for stream in &planned.streams {
+            let steps: Vec<_> = stream
+                .steps
+                .iter()
+                .filter(|step| wanted.contains(step.step_id.base_id()))
+                .cloned()
+                .collect();
+            if !steps.is_empty() {
+                part.streams.push(barca_compile::planner::WorkerStream {
+                    stream_id: stream.stream_id.clone(),
+                    steps,
+                });
+            }
+        }
+        Cow::Owned(part)
+    }
+
+    /// `id` is over: it ran, failed, was served from cache or will not run. What reads it may
+    /// be startable now.
+    pub(super) fn finish(&mut self, id: &str) {
+        let Some(&i) = self.index.get(id) else {
+            return;
+        };
+        if self.nodes[i].stage == Stage::Finished {
+            return;
+        }
+        if self.nodes[i].stage == Stage::Waiting {
+            self.waiting[self.nodes[i].phase] -= 1;
+        }
+        self.nodes[i].stage = Stage::Finished;
+        for d in 0..self.nodes[i].downs.len() {
+            let down = self.nodes[i].downs[d];
+            self.dirty[self.nodes[down].phase] = true;
+        }
+    }
+
+    /// Whether every node of the plan has been started.
+    pub(super) fn all_started(&self) -> bool {
+        self.waiting.iter().all(|&n| n == 0)
+    }
+
+    /// The position of `id` in the plan's dependency order; after every planned node for one
+    /// that is not planned.
+    pub(super) fn order_of(&self, id: &str) -> usize {
+        self.index
+            .get(id)
+            .map_or(usize::MAX, |&i| self.nodes[i].order)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barca_compile::planner::{ResourceConfig, decompose, plan};
+
+    fn dag(source: &str) -> Dag {
+        barca_python::link::build(&barca_python::parse::extract_nodes(source, "p.py").unwrap())
+            .unwrap()
+    }
+
+    fn planned(dag: &Dag) -> Vec<Phase> {
+        plan(
+            dag,
+            &decompose(dag),
+            &ResourceConfig {
+                pool_size: 4,
+                concurrency_groups: HashMap::new(),
+            },
+        )
+        .phases
+    }
+
+    fn short<'a>(batches: &'a [(usize, Vec<&'a str>)]) -> Vec<(usize, Vec<&'a str>)> {
+        batches
+            .iter()
+            .map(|(phase, ids)| {
+                let mut ids: Vec<&str> = ids
+                    .iter()
+                    .map(|id| id.rsplit(':').next().unwrap_or(id))
+                    .collect();
+                ids.sort_unstable();
+                (*phase, ids)
+            })
+            .collect()
+    }
+
+    const FAN_IN: &str = "\
+from barca import asset, partitions, collect
+
+@asset()
+def slow():
+    return 1
+
+@asset(partitions={'k': partitions(['a', 'b'])})
+def part(k):
+    return k
+
+@asset(inputs={'xs': collect(part)})
+def total(xs):
+    return 1
+
+@asset(inputs={'t': total, 's': slow})
+def last(t, s):
+    return 1
+";
+
+    #[test]
+    fn a_fan_in_starts_when_what_it_collects_is_done_not_its_phase() {
+        let dag = dag(FAN_IN);
+        let phases = planned(&dag);
+        let mut frontier = Frontier::new(&dag, &phases);
+        let first = frontier.take_startable(None);
+        assert_eq!(short(&first), vec![(0, vec!["part", "slow"])]);
+        assert!(frontier.take_startable(None).is_empty());
+        // `part` is over while `slow` still runs: the fan-in starts, `last` waits for `slow`.
+        let part = first[0].1.iter().find(|id| id.ends_with(":part")).unwrap();
+        frontier.finish(part);
+        let second = frontier.take_startable(None);
+        assert_eq!(short(&second), vec![(1, vec!["total"])]);
+        // Only that step of the phase: its other steps are not copied.
+        let steps = frontier.steps(second[0].0, &second[0].1);
+        let ids: Vec<&str> = steps
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .map(|st| st.step_id.base_id())
+            .collect();
+        assert_eq!(ids.len(), 1);
+        frontier.finish(second[0].1[0]);
+        assert!(frontier.take_startable(None).is_empty());
+        assert!(!frontier.all_started());
+        let slow = first[0].1.iter().find(|id| id.ends_with(":slow")).unwrap();
+        frontier.finish(slow);
+        assert_eq!(short(&frontier.take_startable(None)).len(), 1);
+        assert!(frontier.all_started());
+    }
+
+    #[test]
+    fn a_stopping_run_starts_nothing_past_its_phase() {
+        let dag = dag(FAN_IN);
+        let phases = planned(&dag);
+        let mut frontier = Frontier::new(&dag, &phases);
+        let first = frontier.take_startable(Some(0));
+        for id in &first[0].1 {
+            frontier.finish(id);
+        }
+        assert!(frontier.take_startable(Some(0)).is_empty());
+        assert_eq!(short(&frontier.take_startable(Some(1))).len(), 1);
+    }
+
+    #[test]
+    fn a_whole_phase_is_borrowed_from_the_plan() {
+        let dag = dag(FAN_IN);
+        let phases = planned(&dag);
+        let mut frontier = Frontier::new(&dag, &phases);
+        let first = frontier.take_startable(None);
+        assert!(matches!(
+            frontier.steps(first[0].0, &first[0].1),
+            Cow::Borrowed(_)
+        ));
+    }
+}
