@@ -36,6 +36,15 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   that server, so a run that produces small artifacts faster than that still waits for some
   after its last step. Not measured against a real object store.
 
+### Documentation
+
+- **Structure and content (#1205): a design.** A plan for a graph format that separates what
+  barca schedules (nodes, edges, partitions, limits, caching) from what a step runs (a Python
+  function, a DuckDB query), so an application can send barca a graph without writing Python.
+  `DIRECTION.md`'s non-goal now reads: barca parses the Python of its own project and never
+  Python a client sent; what a client sends to be run is a whole graph in that format. Not
+  implemented.
+
 ## 0.52.0 (2026-12-03)
 
 ### Breaking

@@ -14,7 +14,9 @@ An embedded orchestrator. You mark Python functions with `@asset`, `@sensor`, `@
 
 - Distributing one run across machines. A remote store holds artifacts and a backup; the server holds the ledger.
 - Sharing state without a server. Two machines writing one bucket is not supported; a store without a server is one machine's backup and cache.
-- Running code sent by a client on the server (experiments, overlays, namespaces).
+- Parsing or running Python sent by a client on the server (experiments, overlays,
+  namespaces). barca parses the Python of its own project. What a client sends to be run is a
+  whole graph in barca's intermediate representation (#1205, design only).
 - Built-in user accounts and SSO/OIDC providers. Opt-in API tokens issued and validated by
   barca are the approved 0.36.0 exception (#187); existing proxy deployments remain supported.
 - More than one project root per server.
