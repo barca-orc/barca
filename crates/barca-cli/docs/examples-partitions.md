@@ -32,7 +32,7 @@ What to notice:
   Remove a region and only `summary` runs. The keys are not part of the function's definition,
   so editing the list never re-runs a key that is already cached (`barca docs hashing`, "Which
   decorator arguments count").
-- Each partition has its own artifact under `.barca/artifacts/`, for example
-  `pipeline.py--sales_region_emea/`.
+- Each partition has its own artifact file, and every partition of `sales` is under
+  `.barca/artifacts/pipeline.py--sales/` (`barca docs layout`).
 
 See also: `barca docs partitions`.

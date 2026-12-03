@@ -1574,23 +1574,31 @@ async fn gc_removes_artifact_directories_left_empty() {
     for dir in [&old_partition, &old_shard, &fresh] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    let kept = f.result("p.py:kept", "cd01", 10, "2026-01-01 00:00:00").await;
+    let kept = f
+        .result("p.py:kept", "cd01", 10, "2026-01-01 00:00:00")
+        .await;
     let grace = EMPTY_DIR_GRACE.as_secs();
     age(&old_partition, grace + 60);
     age(&old_shard, grace + 60);
     age(&art.join("p.py--leaf"), grace + 60);
-    age(&f.root().join(&kept).parent().unwrap(), grace + 60);
+    age(f.root().join(&kept).parent().unwrap(), grace + 60);
     age(&art, grace + 60);
 
     f.gc(MaxSize::Off, true).await;
-    assert!(old_partition.exists() && old_shard.exists(), "a dry run removes nothing");
+    assert!(
+        old_partition.exists() && old_shard.exists(),
+        "a dry run removes nothing"
+    );
 
     f.gc(MaxSize::Off, false).await;
     assert!(!old_partition.exists());
     assert!(!old_shard.exists());
     // Its shard's removal just changed it: it goes at a later pass.
     assert!(art.join("p.py--leaf").exists());
-    assert!(fresh.exists(), "emptied within the grace: a writer may be about to use it");
+    assert!(
+        fresh.exists(),
+        "emptied within the grace: a writer may be about to use it"
+    );
     assert!(f.exists(&kept));
     assert!(art.is_dir(), "the artifact tree itself stays");
 }

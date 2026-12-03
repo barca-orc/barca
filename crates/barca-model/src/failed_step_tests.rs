@@ -51,5 +51,8 @@ fn artifact_paths_match_the_python_layout() {
         crate::artifact_rel_path("f.py:node[t=A]", "beef", ".json"),
         "f.py--node/be/beef.json"
     );
-    assert_eq!(crate::artifact_asset_dir("src/p.py:f[region=eu]"), "src__p.py--f");
+    assert_eq!(
+        crate::artifact_asset_dir("src/p.py:f[region=eu]"),
+        "src__p.py--f"
+    );
 }
