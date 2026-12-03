@@ -1,10 +1,72 @@
 # Benchmark Results
 
-Latest passes: 2026-12-03, cold status read over a large partition domain (#656), batched-step bookkeeping per key (#1192) and coordinator memory on a cold full-domain run (#655); 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
+Latest passes: 2026-12-03, `barca sql` start-up on a wide project (#1220), cold status read over a large partition domain (#656), batched-step bookkeeping per key (#1192) and coordinator memory on a cold full-domain run (#655); 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
 early cutoff and bounded server run records; 2026-10-22, keyed sources and server read routes.
 The latest framework comparison is 2026-10-21 (barca 0.28.0, Dagster 1.13.26, Prefect 3.9.0
 and Airflow 3.3.2, #65); barca's side of it was measured again with 0.39.4 on 2026-11-04. Older passes on other hardware are kept below. Absolute times from
 different machines are not comparable; within one pass, the ratios between frameworks are.
+
+## `barca sql` start-up on a wide project (2026-12-03, #1220)
+
+`benchmarks/sql_startup/`: 841 nodes in one file, 200 of them partitioned at 1,400 keys each
+(ten chains of 20 under a list asset that returns the keys, one row per key), ten `collect`
+fan-ins, 620 unpartitioned json assets in layers over them and one 150,000-row parquet table,
+every result cached (280,641 steps, a 313 MB metadata DB with parquet keys). AMD Ryzen AI Max+ 395 (32 threads),
+62 GiB, Linux 7.2, btrfs on NVMe, Python 3.14, duckdb 2.0.1. Other agents were building on the
+machine throughout (1-minute load average 12 to 87), so times of the same call vary by a
+factor of two; the change is two orders of magnitude. "0.53.0" is the released wheel (fat
+LTO), "after" this change in the `fast` profile (no LTO). Each call is a fresh process; wall
+seconds, with the user and system CPU of the whole process tree in brackets; "after" is the
+median of 5, "0.53.0" one call.
+
+**Where a call went on 0.53.0** (`BARCA_TRACE_TIMING=1`, and the helper's request replayed
+under a timer; `select count(*) from big`, the json fixture, 81 to 120 s a call):
+
+| part | time |
+|---|---:|
+| reading and parsing the project, building the graph | 0.02 to 0.06 s |
+| cache verdicts and partition membership of all 841 nodes (280,000 keys) | 2.8 to 4.5 s |
+| each node's history, store check | 0.1 s |
+| which result each view reads (one metadata query per partitioned node) | 0.9 s |
+| starting Python, importing DuckDB | 0.2 s |
+| parsing the request (65 MB: 280,000 file paths) | 0.4 s |
+| creating the 200 partitioned views (280,000 files opened, twice each) | 95 s |
+| creating the 641 unpartitioned views | 1.3 s |
+| the query | 0.3 s |
+
+No time went to resolving partition domains in a subprocess (the keys come from cached
+results here), and opening the metadata DB did not show in the trace. With parquet keys the views take about
+half as long to create, which is the 50 to 60 s of the first column below; the reporter's
+18 s is the same shape on a quieter machine.
+
+| parquet keys | 0.53.0 | after |
+|---|---:|---:|
+| `select count(*) from big` (the issue's query) | 50.8 (41.8 + 6.8) | 0.24 (0.16 + 0.06) |
+| `count(*)` over one partitioned view, 1,400 keys, 20 deep in its chain | 46.5 (40.3 + 6.0) | 1.09 (0.93 + 0.25) |
+| one json asset below all 200 partitioned assets | 52.0 (41.3 + 6.8) | 1.56 (1.18 + 0.42) |
+| join of the table and a partitioned view | 61.9 (45.4 + 8.0) | 1.35 (1.02 + 0.45) |
+| `select count(*) from barca.runs` | 92.9 (55.8 + 10.2) | 0.43 (0.25 + 0.18) |
+| `select 1` | 62.7 (44.7 + 8.0) | 0.18 (0.15 + 0.04) |
+| `show tables` | 117.0 (71.8 + 12.0) | 62.1 (45.8 + 9.9) |
+| an unknown view (exit 2) | 175.0 (76.9 + 16.6) | 41.3 (35.6 + 5.7) |
+
+With json keys, after: 0.29, 1.27, 1.47, 1.00, 0.43 and 0.25 s for the first six, 426 s for
+`show tables` and 129 s for the unknown view (load average 50 to 88 during those two).
+
+A query is now answered from the views it names: their nodes' upstream cones are decided
+(as `barca status NODE`), and DuckDB is given those views alone. What is left of a call over
+a partitioned view is DuckDB opening its 1,400 files (0.6 s) and the verdicts of the 20
+partitioned assets of its chain (0.4 to 1.0 s); for a view below all 200 partitioned assets,
+their verdicts (1.1 s). Nothing is kept between calls.
+
+Not changed, and as slow as every call was: a query that can list the views (`show tables`,
+the catalog), and a query that fails, which is run again over every view so that the error
+lists the views that can be read. The last two rows differ between the columns by the
+machine's load, not by the code. A query over `barca.nodes` or `barca.schedules` still
+decides every node (`select count(*) from barca.nodes`: 4.8 s, 3.0 s of it the verdicts) but
+no longer opens the views. Not measured: a quiet machine, a release build of this change, a remote
+store, a server (`GET /sql/views` still resolves every view; the helper on the client is
+given the named ones).
 
 ## Cold status read over a large partition domain (2026-12-03, #656)
 

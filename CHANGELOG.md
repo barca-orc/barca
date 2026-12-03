@@ -8,6 +8,26 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **`barca sql` decides and opens only the views a query names (#1220).** Every call used to
+  decide the cache state of every node and create a DuckDB view for each one, which opens
+  every artifact: on a project of 840 nodes, 200 of them partitioned at 1,400 keys each, a
+  `count(*)` over one table took 18 s for the reporter and 50 s on the benchmark machine,
+  nearly all of it creating 200 views over 280,000 files the query never read. A query is now
+  answered from the nodes it names and what is upstream of them (as `barca status NODE`), and
+  DuckDB is given those views alone: 0.24 s for that query, 1.1 s over a partitioned view of
+  1,400 keys, 1.6 s for an asset below all 200 partitioned ones (`benchmarks/RESULTS.md`,
+  `benchmarks/sql_startup/`). Which views exist, their names, the stale note, the refusal for
+  a partitioned asset whose key source must run and every error message are unchanged, and
+  nothing is kept between calls: each one reads the files, the metadata DB and the artifacts
+  as they are. Not faster: a query that can list the views (`show tables`, a bare `describe`,
+  `information_schema`, `duckdb_views()`, `query(...)`) is still given every view, and a query
+  that fails is run again over every view so that its error lists the views that can be read,
+  so a typo costs what every call did. With a server the views are still all resolved by
+  `GET /sql/views`; only the DuckDB on this machine is given the named ones. `barca docs sql`,
+  "What a query opens".
+
 ## 0.53.0 (2026-12-03)
 
 ### Features

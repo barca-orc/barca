@@ -50,6 +50,33 @@ It does not guess membership from old results; unrelated views remain queryable.
 An asset with zero current keys has no partition result view, because SQL cannot
 infer a schema from absent current results.
 
+## What a query opens
+
+A query is answered from the views it names, and a call remembers nothing for the next one:
+
+- barca decides the state of the nodes the query names and of what is upstream of them (as
+  `barca status NODE` does), not of every node, and DuckDB is given those views alone. A view
+  counts as named when its name appears in the query as a word, in a string or a comment too.
+- A query that can list the views is answered over every view: `show tables`, a bare
+  `describe`, the catalog (`information_schema`, `duckdb_views()`, `pg_catalog`), a table
+  named at run time (`query(...)`, `query_table(...)`), `pragma`, `call`, `export`, `attach`.
+  One of those words anywhere in the query is enough, so a column called `show` costs the
+  time and changes nothing else.
+- A query over `barca.nodes` or `barca.schedules` has every node decided, since those tables
+  are the status of all of them; DuckDB is still given only the views it names.
+- A query that fails is run again over every view before the error is printed, unless it
+  named a node that has no result yet. The views an error lists are the ones that can be
+  read, which only opening them tells. An error, like a query that lists the views,
+  therefore costs what every call cost before 0.54.0: on a project of 840 nodes, 200 of them
+  partitioned at 1,400 keys each, 40 to 60 seconds where a query over one view takes 0.2 to
+  1.6 (`benchmarks/RESULTS.md`, "`barca sql` start-up on a wide project").
+- Every call reads the project's files, the metadata DB and the artifacts as they are. No
+  answer is kept between calls, so an edited file, a new result, a changed key list or a
+  deleted artifact is what the next call sees.
+- A partitioned view opens one file per current key, each time it is queried, and a view
+  below many partitioned assets has all of them decided first: both are most of what is left
+  of a call.
+
 ## Remote storage
 
 With remote storage ([Remote Storage](/reference/remote-storage/)) a result that exists only in the bucket is a view like

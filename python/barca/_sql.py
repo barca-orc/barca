@@ -1,7 +1,10 @@
 """`barca sql` — invoked by Rust as `python -m barca._sql`.
 
-Registers one DuckDB view per cached artifact and runs a query over them, in an in-memory
-database. Reads artifact files only: user code is never imported, and nothing is recorded.
+Registers one DuckDB view per cached artifact it is given and runs a query over them, in an
+in-memory database. Reads artifact files only: user code is never imported, and nothing is
+recorded. Rust gives it the views the query names, or every view when the query can list them
+or failed over the named ones (`barca_service::sql::lists_views`): creating a view opens its
+files, one per key of a partitioned asset.
 
 A view whose artifact is in remote storage is fetched, when the query names it, into
 `cache_dir` (`.barca/sql-cache/<scheme>/<bucket>/<path>`, mirroring the object's URI) through
