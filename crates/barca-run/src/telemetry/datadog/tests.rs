@@ -29,6 +29,7 @@ fn datadog() -> Datadog {
             host: "localhost".to_string(),
             port: 8125,
         }),
+        sample_rate: None,
     }
 }
 
@@ -93,23 +94,18 @@ fn run(status: &str, steps: Vec<StepReport>) -> RunReport {
 
 /// The run's trace: its one span.
 fn root(run: &RunReport) -> Value {
-    let body = datadog().run_trace(run);
-    let traces: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(traces.as_array().unwrap().len(), 1, "one trace per request");
-    assert_eq!(traces[0].as_array().unwrap().len(), 1, "the run span alone");
-    Datadog::root_of(&body)
+    let trace = datadog().run_trace(run, 0);
+    let spans: Value = serde_json::from_slice(&trace).unwrap();
+    assert_eq!(spans.as_array().unwrap().len(), 1, "the run span alone");
+    Datadog::root_of(&trace)
 }
 
 /// A step's trace in run `r1`: its one span.
 fn step_root(step: &StepReport) -> Value {
-    let body = datadog().step_trace("r1", "p.py:publish", step);
-    let traces: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        traces[0].as_array().unwrap().len(),
-        1,
-        "the step span alone"
-    );
-    Datadog::root_of(&body)
+    let trace = datadog().step_trace("r1", "p.py:publish", step);
+    let spans: Value = serde_json::from_slice(&trace).unwrap();
+    assert_eq!(spans.as_array().unwrap().len(), 1, "the step span alone");
+    Datadog::root_of(&trace)
 }
 
 #[test]
@@ -246,7 +242,7 @@ async fn put_accepts_a_2xx_and_reports_anything_else() {
             server.write_all(reply.as_bytes()).await.unwrap();
             String::from_utf8(seen).unwrap()
         });
-        let result = put(client, "agent:8126", b"{}").await;
+        let result = put(client, "agent:8126", b"{}", 3).await;
         (result, agent.await.unwrap())
     }
 
@@ -254,6 +250,7 @@ async fn put_accepts_a_2xx_and_reports_anything_else() {
     assert_eq!(ok, Ok(()));
     assert!(request.starts_with("PUT /v0.4/traces HTTP/1.1\r\nHost: agent:8126\r\n"));
     assert!(request.contains("Content-Length: 2\r\n"));
+    assert!(request.contains("X-Datadog-Trace-Count: 3\r\n"));
 
     let (bad, _) = exchange("HTTP/1.1 415 Unsupported Media Type\r\n\r\n").await;
     assert!(bad.unwrap_err().contains("415"));
@@ -563,8 +560,8 @@ fn a_partition_key_is_a_step_of_its_own_with_the_key_in_a_tag_not_the_resource()
     );
 }
 
-#[tokio::test]
-async fn the_end_of_the_run_sends_only_what_the_live_path_did_not() {
+#[test]
+fn the_end_of_the_run_sends_only_what_the_live_path_did_not() {
     let report = run(
         "failed",
         vec![
@@ -574,12 +571,8 @@ async fn the_end_of_the_run_sends_only_what_the_live_path_did_not() {
             step("p.py:report", StepOutcome::Skipped),
         ],
     );
-    let run_id = "sent-test";
-    note_sent(run_id, "p.py:orders".to_string(), tokio::spawn(async {}));
-    let Sent { steps, deliveries } = take_sent(run_id);
-    assert_eq!(deliveries.len(), 1);
-    assert_eq!(steps, ["p.py:orders".to_string()].into());
-    let rest: Vec<&str> = to_send(&report, &steps)
+    let sent: HashSet<String> = ["p.py:orders".to_string()].into();
+    let rest: Vec<&str> = to_send(&report, &sent)
         .map(|s| s.node_id.as_str())
         .collect();
     assert_eq!(
@@ -587,10 +580,199 @@ async fn the_end_of_the_run_sends_only_what_the_live_path_did_not() {
         ["p.py:publish"],
         "the failure nobody sent; never a cached or skipped step"
     );
+}
+
+/// A local Agent that records each request's trace count, answering after `delay`.
+async fn fake_agent(delay: Duration) -> (Agent, Arc<Mutex<Vec<usize>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let record = Arc::clone(&record);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 65536];
+                let body_len = loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length: usize = text[..head_end]
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: "))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if request.len() >= head_end + 4 + length {
+                            break (head_end + 4, length);
+                        }
+                    }
+                };
+                let body: Value =
+                    serde_json::from_slice(&request[body_len.0..body_len.0 + body_len.1]).unwrap();
+                tokio::time::sleep(delay).await;
+                record.lock().unwrap().push(body.as_array().unwrap().len());
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    (
+        Agent::Tcp {
+            host: "127.0.0.1".to_string(),
+            port,
+        },
+        seen,
+    )
+}
+
+fn live_dispatch(run_id: &str, agent: Agent) -> Dispatch {
+    let mut exporter = datadog();
+    exporter.agent = agent;
+    let mut dispatch = dispatch();
+    dispatch.trace = Arc::new(StepTrace {
+        run_id: run_id.to_string(),
+        ..(*dispatch.trace).clone()
+    });
+    dispatch.exporter = Some(Arc::new(exporter));
+    dispatch
+}
+
+#[tokio::test]
+async fn queued_step_traces_go_out_together_and_the_end_of_the_run_waits_for_them() {
+    let (agent, seen) = fake_agent(Duration::from_millis(50)).await;
+    let run_id = "live-batch-test";
+    let dispatch = live_dispatch(run_id, agent);
+    for i in 0..300 {
+        let id = format!("p.py:weekly[week=w{i:05}]");
+        dispatch.send(dispatch.report(&id, StepOutcome::Ran, 1, 1));
+    }
+    let live = take_live(run_id).expect("the first step started the run's queue");
+    tokio::time::timeout(Duration::from_secs(5), live.flush())
+        .await
+        .expect("the queue drains");
+    let counts = seen.lock().unwrap().clone();
+    assert_eq!(counts.iter().sum::<usize>(), 300, "{counts:?}");
     assert!(
-        take_sent(run_id).steps.is_empty(),
-        "a run is forgotten once taken"
+        counts.len() < 300,
+        "requests carry what is waiting: {counts:?}"
     );
+    assert!(counts.iter().all(|&n| n <= BATCH_TRACES), "{counts:?}");
+    assert_eq!(live.dropped.load(Ordering::SeqCst), 0);
+    assert_eq!(live.steps.lock().unwrap().len(), 300);
+}
+
+#[tokio::test]
+async fn a_stalled_agent_drops_and_counts_what_does_not_fit_and_never_waits() {
+    let (agent, _) = fake_agent(Duration::from_secs(60)).await;
+    let run_id = "live-stalled-test";
+    let dispatch = live_dispatch(run_id, agent);
+    let started = std::time::Instant::now();
+    let total = QUEUE_TRACES + BATCH_TRACES + 500;
+    for i in 0..total {
+        let id = format!("p.py:weekly[week=w{i:05}]");
+        dispatch.send(dispatch.report(&id, StepOutcome::Ran, 1, 1));
+        if i == 0 {
+            // Let the sender take the first request, which the Agent will not answer.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "queueing never waits for the Agent: {:?}",
+        started.elapsed()
+    );
+    let live = take_live(run_id).unwrap();
+    let dropped = live.dropped.load(Ordering::SeqCst);
+    assert!(dropped >= 500, "{dropped}");
+    assert!(dropped < total, "{dropped}");
+    assert!(live.first_dropped.lock().unwrap().is_some());
+    assert_eq!(
+        live.steps.lock().unwrap().len(),
+        total,
+        "a dropped step is not sent again at the end"
+    );
+}
+
+#[test]
+fn a_request_body_is_the_traces_in_one_array_cut_into_bounded_batches() {
+    let a = b"[{\"a\":1}]".to_vec();
+    let b = b"[{\"b\":2}]".to_vec();
+    let body: Value = serde_json::from_slice(&request_body(&[&a, &b])).unwrap();
+    assert_eq!(body, json!([[{"a": 1}], [{"b": 2}]]));
+
+    let small = vec![b"[]".to_vec(); BATCH_TRACES + 1];
+    let sizes: Vec<usize> = batches(&small).iter().map(Vec::len).collect();
+    assert_eq!(sizes, [BATCH_TRACES, 1]);
+    let big = vec![vec![b' '; BATCH_BYTES]; 3];
+    assert_eq!(
+        batches(&big).len(),
+        3,
+        "no request grows past BATCH_BYTES by much"
+    );
+}
+
+#[test]
+fn dd_trace_sample_rate_is_a_share_from_zero_to_one() {
+    assert_eq!(sample_rate_from(None), Ok(None));
+    assert_eq!(sample_rate_from(Some("0.25")), Ok(Some(0.25)));
+    assert_eq!(sample_rate_from(Some("1")), Ok(Some(1.0)));
+    for bad in ["1.5", "-0.1", "half", "NaN"] {
+        assert!(sample_rate_from(Some(bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_sampled_step_trace_says_so_and_its_worker_follows_and_the_run_is_always_kept() {
+    let mut exporter = datadog();
+    exporter.sample_rate = Some(0.0);
+    let dropped = Datadog::root_of(&exporter.step_trace(
+        "r1",
+        "p.py:orders",
+        &step("p.py:orders", StepOutcome::Ran),
+    ));
+    assert_eq!(dropped["metrics"]["_sampling_priority_v1"], -1);
+    assert_eq!(dropped["meta"]["_dd.p.dm"], "-3");
+    assert_eq!(dropped["metrics"]["_dd.rule_psr"], 0.0);
+    exporter.sample_rate = Some(1.0);
+    let kept = Datadog::root_of(&exporter.step_trace(
+        "r1",
+        "p.py:orders",
+        &step("p.py:orders", StepOutcome::Ran),
+    ));
+    assert_eq!(kept["metrics"]["_sampling_priority_v1"], 2);
+    exporter.sample_rate = Some(0.0);
+    let run_span = Datadog::root_of(&exporter.run_trace(&run("success", vec![]), 0));
+    assert_eq!(run_span["metrics"]["_sampling_priority_v1"], 2);
+    assert_eq!(run_span["meta"]["_dd.p.dm"], "-4");
+
+    let mut sampled = dispatch();
+    sampled.trace = Arc::new(StepTrace {
+        sample_rate: Some(0.0),
+        ..(*sampled.trace).clone()
+    });
+    let context = sampled.context(&barca_model::StepId::parse("p.py:orders"), 1);
+    assert_eq!(context["sampling_priority"], -1);
+    assert_eq!(context["decision_maker"], "-3");
+    let context = dispatch().context(&barca_model::StepId::parse("p.py:orders"), 1);
+    assert_eq!(context["sampling_priority"], 2);
+    assert_eq!(context["decision_maker"], "-4");
+}
+
+#[test]
+fn a_run_that_dropped_step_traces_counts_them_on_its_span() {
+    let span = Datadog::root_of(&datadog().run_trace(&run("success", vec![]), 7));
+    assert_eq!(span["metrics"]["barca.traces.dropped"], 7);
+    let span = Datadog::root_of(&datadog().run_trace(&run("success", vec![]), 0));
+    assert!(span["metrics"].get("barca.traces.dropped").is_none());
 }
 
 fn dispatch() -> Dispatch {
@@ -605,9 +787,11 @@ fn dispatch() -> Dispatch {
                 ("p.py:weekly".to_string(), node("p.py:weekly")),
             ]
             .into(),
+            sample_rate: None,
         }),
         upstream: [("p.py:weekly".to_string(), vec!["p.py:orders".to_string()])].into(),
         exporter: None,
+        queue: OnceLock::new(),
     }
 }
 
