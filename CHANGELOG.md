@@ -8,6 +8,21 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **Recording a run's results no longer stops steps from starting (#1192).** `get` and `run`
+  drive a run on one thread, and the recorder that writes finished steps to the metadata DB
+  every 0.5 s ran on it. Its SQLite writes are synchronous, so while one lasted no finished
+  step was read and no new one leased; the workers waited and then all started together. That
+  is the reported rhythm of calls starting in bursts the size of the pool about every 2.2 s
+  (0.5 s plus a write on a 2.4 GB database), and the minute backup, which ran in the same
+  recorder, stalled the run for longer. The recorder now runs on a thread of its own. On a
+  generated project of 12,000 one-key calls of 5 ms with 8 workers and a local store, the run's
+  thread was held 92 s and 53 s in two runs (8.6 s at most at once), and the steps took 109 s
+  and 61 s; now 3.6 s and 4.5 s (1.5 s at most), and 29 s and 36 s. A thread of the same
+  process measuring the same way was never held, so the machine's load (16 cores, load 15-40)
+  was not the cause. Not measured on a database of gigabytes.
+
 ## 0.52.0 (2026-12-03)
 
 ### Breaking

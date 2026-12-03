@@ -99,6 +99,41 @@ fn add_busy(busy: &AtomicU64, since: std::time::Instant) {
     busy.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
+/// Run the recorder's task on a thread of its own, with a runtime of its own (#1192). Its
+/// writes and its minute backups are synchronous SQLite work (libsql runs it inside the poll),
+/// and `get` and `run` drive the whole run on one thread: on that thread each write stopped
+/// every worker's next step from starting for as long as it took, which grew with the database
+/// (seconds per write on a database of gigabytes), and a minute backup for longer still.
+fn off_the_run_thread(
+    task: impl std::future::Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let (done, finished) = tokio::sync::oneshot::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("barca-recorder".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the recorder's runtime");
+            runtime.block_on(task);
+            let _ = done.send(());
+        });
+    match spawned {
+        // What the run awaits: the thread's end. A panic there (no `done`) is the recorder
+        // stopping unexpectedly, as a panic of the task itself was.
+        Ok(_) => tokio::spawn(async move {
+            if finished.await.is_err() {
+                panic!("the progress recorder's thread ended before its task");
+            }
+        }),
+        // No thread, no recorder: the rows are written at the end of the run (`persist_run`),
+        // and `finish` says the recorder stopped.
+        Err(e) => tokio::spawn(async move {
+            panic!("cannot start the progress recorder's thread: {e}");
+        }),
+    }
+}
+
 impl StepRecorder {
     #[cfg(test)]
     pub(crate) fn start(db_path: String, run_id: String) -> Self {
@@ -141,7 +176,7 @@ impl StepRecorder {
         let stopped = stop.clone();
         let busy = Arc::new(AtomicU64::new(0));
         let writes = busy.clone();
-        let task = tokio::spawn(async move {
+        let task = off_the_run_thread(async move {
             let mut next_write = tokio::time::Instant::now() + record_interval;
             let mut pending = Vec::new();
             let mut plan_pending: Option<String> = None;
@@ -1723,6 +1758,49 @@ sys.exit(_state.main())
         assert_eq!(outcomes, ["failed", "success"]);
         assert_eq!(recorded.len(), complete("r1").len() + 1);
         assert_eq!(run_record(&db_path, "r1").await.status, "success");
+    }
+
+    /// The recorder writes on a thread of its own (#1192). Here the run's thread (the one of a
+    /// `#[tokio::test]`, like the one of `get`) never yields while the row is due, as when it is
+    /// busy dispatching: the row is written all the same. On the run's thread the write waited
+    /// for it, and, the other way round, every write held the dispatch of steps.
+    #[tokio::test]
+    async fn the_recorder_writes_while_the_run_thread_is_busy() {
+        let fx = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = fresh_db(&dir, "m.db").await;
+        db::create_run(&db_path, "r1", "get", "[]", None, Some(5))
+            .await
+            .unwrap();
+        let recorder = StepRecorder::start_with_intervals(
+            db_path.clone(),
+            "r1".into(),
+            None,
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(3600),
+        );
+        recorder.record(fx.row("f.py:a"));
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let written = loop {
+            // Read from another thread: this one must not yield.
+            let path = db_path.clone();
+            let written = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(rows(&path))
+                    .len()
+            })
+            .join()
+            .unwrap();
+            if written == 1 || Instant::now() > deadline {
+                break written;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(written, 1, "the row waited for the run's thread");
+        recorder.finish().await.unwrap();
     }
 
     #[tokio::test]
