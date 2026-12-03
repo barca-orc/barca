@@ -95,8 +95,10 @@ impl WorkerPool {
             );
         }
         drop(self.acceptor);
-        // The runs waiting on this run's steps execute them themselves.
-        drop(self.steps);
+        // The runs waiting on this run's steps execute them themselves, once the workers that
+        // ran them are gone (below): released first, a waiter's attempt would start while this
+        // run's attempt still runs (#654).
+        let steps = self.steps;
         let workers = self.workers;
         let frozen = self.frozen;
         let pending = self.pending;
@@ -120,6 +122,7 @@ impl WorkerPool {
             drop(connections);
         });
         let _ = kill_task.await;
+        drop(steps);
         // Rejected starts and retired/replaced workers have already left the pool.
         // Their off-loop cleanup still belongs to this run, including at CLI exit.
         for task in self.reaping {

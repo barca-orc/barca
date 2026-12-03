@@ -152,9 +152,12 @@ barca get report --server   # in another, meanwhile: waits for the first run's s
 
 Not shared: tasks (each `barca run` is its own invocation), sensors, `parallel()` branches, steps
 under different run hashes, and runs outside this server (a CLI run in the same project, or a
-local run against the server's ledger). When the run computing a step fails it, or is cancelled,
-or its worker dies, one waiting run computes the step itself; a cancelled run's work so far is
-lost and done again.
+local run against the server's ledger). When the run computing a step fails it, or is cancelled
+(by `barca cancel`, its run timeout or a server's drain), or its worker dies, one waiting run
+computes the step itself and the others wait for that run in turn. A cancelled run's work so far
+is lost and done again from the start: the step is not kept running for the runs that wait on it.
+The waiting run starts it only once the cancelled run's workers have stopped, so the two attempts
+never run at the same time.
 
 ## Stopping the server
 

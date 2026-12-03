@@ -393,8 +393,10 @@ same way (the last 4096 finished steps are kept for this); a run that starts lat
 in the cache. Tasks,
 sensors and `parallel()` branches are never shared; different run hashes and keys the runs do
 not have in common are independent. A claim ends without a result when its step fails an
-attempt, loses its worker, or its run ends or is cancelled; one waiting run then claims and
-executes the step. Conformance: [shared steps](../../python/tests/test_serve_shared_steps.py),
+attempt, loses its worker, or its run ends or is cancelled (a run timeout and a drain cancel it
+too); one waiting run then claims and executes the step, and the others wait on its claim. A
+cancelled run's claims end only after its workers have stopped, so a waiting run's attempt never
+overlaps the cancelled one's. Conformance: [shared steps](../../python/tests/test_serve_shared_steps.py),
 [claims](../../crates/barca-service/src/serve/claims.rs).
 
 Known gaps against [the approved design](current-state-and-execution.md): cancelling the run that

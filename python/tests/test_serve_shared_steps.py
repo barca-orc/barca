@@ -57,6 +57,34 @@ def explicit() -> None:
     hold("explicit")
 
 
+TICKER = (
+    "import signal, sys, time\\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n"
+    "while True:\\n"
+    "    with open(sys.argv[1], 'a') as f:\\n"
+    "        f.write(f'{time.time()}\\\\n')\\n"
+    "    time.sleep(0.01)\\n"
+)
+
+
+@asset()
+def stubborn() -> int:
+    # Each attempt starts a helper that outlives SIGTERM and ticks while it lives: the
+    # attempt's process group is running as long as its ticks go on.
+    import subprocess
+    import sys
+
+    attempt = len(Path("starts").read_text().split()) if Path("starts").exists() else 0
+    with open("starts", "a") as f:
+        f.write(f"{time.time()}\\n")
+    helper = subprocess.Popen([sys.executable, "-c", TICKER, f"ticks-{attempt}"])
+    try:
+        hold("stubborn")
+    finally:
+        helper.kill()
+    return 7
+
+
 @asset(partitions={"k": partitions(["1", "2", "3"])})
 def part(k: str) -> str:
     hold(f"part-{k}")
@@ -187,3 +215,80 @@ def test_the_shared_result_is_recorded_once(project, server):
     assert status.returncode == 0, status.stderr
     node = next(n for n in json.loads(status.stdout)["nodes"] if n["id"] == "pipeline.py:shared")
     assert node["cache"]["state"] == "cached", node
+
+
+def test_a_cancelled_owners_step_has_stopped_before_the_waiter_starts_it(project, server):
+    """The step restarts in the waiting run, never alongside the cancelled owner's attempt.
+
+    The owner's attempt leaves a process that ignores SIGTERM and lives until the worker's
+    process group is killed; the waiter's attempt must start after its last tick.
+    """
+    first = submit(server, "get", "stubborn")
+    wait_until(lambda: calls(project) == ["stubborn"], "the first run to start stubborn")
+    wait_until(lambda: (project / "ticks-0").exists(), "the first attempt's helper to tick")
+    second = submit(server, "get", "stubborn")
+    settle()
+    status, body = server.request("DELETE", f"/runs/{first}")
+    assert status in (200, 202), body
+    wait_until(lambda: calls(project).count("stubborn") == 2, "the waiter to start stubborn")
+    release(project, "stubborn")
+    assert server.finished(first)["run"]["status"] == "cancelled"
+    assert steps(server, second)["pipeline.py:stubborn"]["status"] == "ran"
+    starts = [float(t) for t in (project / "starts").read_text().split()]
+    last_tick = max(float(t) for t in (project / "ticks-0").read_text().split())
+    assert len(starts) == 2, starts
+    assert starts[1] > last_tick, (
+        f"the waiter started the step {last_tick - starts[1]:.3f}s before the cancelled "
+        "owner's attempt stopped"
+    )
+
+
+def test_a_run_waiting_on_a_run_that_timed_out_executes_the_step_itself(tmp_path, serve):
+    """A run timeout cancels the owner like a user's cancel: its waiter takes the step over."""
+    (tmp_path / "pipeline.py").write_text(PIPELINE)
+    (tmp_path / "barca.toml").write_text("[server]\nrun_timeout_seconds = 5\n")
+    server = serve("--no-schedule", "--max-runs", "4", env=clean_env(BARCA_POOL_SIZE="2"))
+    first = submit(server, "get", "shared")
+    wait_until(lambda: calls(tmp_path) == ["shared"], "the first run to start shared")
+    # Started two seconds later, the waiter times out two seconds after the owner.
+    time.sleep(2)
+    second = submit(server, "get", "below")
+    wait_until(
+        lambda: calls(tmp_path) == ["shared", "shared"],
+        "the waiter to start shared when the owner times out",
+    )
+    release(tmp_path, "shared")
+    owner = server.finished(first)
+    assert owner["run"]["status"] == "failed", owner
+    assert "run timed out after 5s" in json.dumps(owner), owner
+    reported = steps(server, second)
+    assert reported["pipeline.py:shared"]["status"] == "ran", reported
+    assert reported["pipeline.py:below"]["status"] == "ran", reported
+
+
+def test_one_of_several_runs_waiting_on_a_cancelled_owner_executes_the_step(project, server):
+    first = submit(server, "get", "shared")
+    wait_until(lambda: calls(project) == ["shared"], "the first run to start shared")
+    waiters = [submit(server, "get", "shared"), submit(server, "get", "below")]
+    settle()
+    status, body = server.request("DELETE", f"/runs/{first}")
+    assert status in (200, 202), body
+    wait_until(lambda: calls(project) == ["shared", "shared"], "a waiter to start shared")
+    settle()
+    assert calls(project) == ["shared", "shared"], "the other waiter waits on the new owner"
+    release(project, "shared")
+    statuses = sorted(steps(server, run)["pipeline.py:shared"]["status"] for run in waiters)
+    assert statuses == ["cached", "ran"], statuses
+
+
+def test_a_waiter_that_is_cancelled_leaves_the_owner_running(project, server):
+    first = submit(server, "get", "shared")
+    wait_until(lambda: calls(project) == ["shared"], "the first run to start shared")
+    second = submit(server, "get", "below")
+    settle()
+    status, body = server.request("DELETE", f"/runs/{second}")
+    assert status in (200, 202), body
+    assert server.finished(second)["run"]["status"] == "cancelled"
+    release(project, "shared")
+    assert steps(server, first)["pipeline.py:shared"]["status"] == "ran"
+    assert calls(project) == ["shared"]
