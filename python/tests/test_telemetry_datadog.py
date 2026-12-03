@@ -578,7 +578,9 @@ def test_a_tick_run_names_every_target_and_is_triggered_by_the_schedule(tmp_path
     )
 
     def roots():
-        return agent.runs()
+        # A tick that comes while the first run is still going is skipped and sends a span of
+        # its own (`barca.status: skipped`), which can arrive first: the run is the other one.
+        return [r for r in agent.runs() if r["meta"]["barca.status"] != "skipped"]
 
     server = serve(tmp_path, **datadog(agent))
     try:
