@@ -210,14 +210,21 @@ Design questions nobody has answered yet, the issue each blocks, and the release
 - Whether `GET /schedule` and the `schedule` block of `GET /state` settle on RFC 3339 times, and
   whether a run in a list takes `barca history`'s key names (`run_id`, `failure`). Proposed with
   #943; blocks 0.47.0.
-- Which steps a single-target run still starts after a step fails whole, once phases overlap:
-  none of a later planned phase (what #1222 does), or none at all. Blocks 0.54.0.
 - What working against a cache looks like (#1220): how a last-known view is named and marked
   stale, and what `barca try` may read and write. Blocks 0.56.0.
 - Whether a "check" is a kind the server knows (the web UI infers it from a `check__` name).
   No release yet.
 
 Settled by what shipped, and documented in the manual: the metadata backup after a run that computed something (#1160: the store gets the pages that changed, and a whole copy first, after a quarter of the pages changed or after 20 changed-page backups, `barca docs backup`; 0.52.0), drain defaults (#190: `--drain-timeout` and `[server] drain_timeout`, 30 s; the server exits 0 when the runs in flight finish and when the timeout requeues them, and 1 only when a second SIGTERM or SIGINT cancels them, `barca docs scheduling`, "Stopping the server"; 0.27.0), pause persistence (#435: a pause survives a restart; 0.27.0) and the fixture home (#250: `benchmarks/planning_pipeline/`; 0.29.0).
+
+## Decided, December 2026
+
+**A whole failure once phases overlap (2026-12-03, #1192, #1222).** After a step fails whole, a
+single-target run without `--keep-going` starts no step of a later planned phase than the
+failed step's. Steps of that phase and of earlier ones still start and finish, a later-phase
+step already running finishes and is recorded, and the run reports the failure of the earliest
+planned phase. Starting nothing at all after a whole failure was the alternative and was not
+chosen. Ships in 0.54.0.
 
 ## Decided, November 2026
 
