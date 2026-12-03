@@ -190,7 +190,9 @@ def test_example_partitions(binary, topics, tmp_path, monkeypatch, pool):
     second = result(barca(binary, tmp_path, "get", "summary", "pipeline.py"))
     assert second["steps_executed"] == 0  # every partition and the fan-in come from cache
     # Every key of an asset is in the asset's directory: three files there.
-    assert len(list((tmp_path / ".barca" / "artifacts" / "pipeline.py--sales").rglob("*.json"))) == 3
+    assert (
+        len(list((tmp_path / ".barca" / "artifacts" / "pipeline.py--sales").rglob("*.json"))) == 3
+    )
 
     # "Add "latam" to the list in the decorator ...: 2 steps run, `sales` for `latam` and
     # `summary`" (#283: up to 0.18 this ran all five).
