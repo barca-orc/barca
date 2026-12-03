@@ -11,6 +11,20 @@ use std::path::Path;
 /// Protocol version — bump when hash computation changes.
 pub(crate) const PROTOCOL_VERSION: &str = "1.0.0";
 
+/// `bytes` as lowercase hex, two digits per byte: how every digest barca stores, compares or
+/// names a file after is written. One function for all of them, because sha2's output type
+/// stopped formatting itself with `{:x}` in 0.11; `tests::digests_are_the_published_sha256`
+/// pins what it must keep producing.
+pub fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[usize::from(byte >> 4)] as char);
+        out.push(DIGITS[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
 /// Compute the definition hash for a node.
 ///
 /// Inputs:
@@ -33,7 +47,7 @@ pub fn definition_hash(function_source: &str, cone_source: &str, metadata_json: 
     hasher.update(cone_source.as_bytes());
     hasher.update(b"\n");
     hasher.update(metadata_json.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hex(&hasher.finalize())
 }
 
 /// Compute the run hash for a materialization.
@@ -88,14 +102,14 @@ pub fn run_hash(
         hasher.update(b"\n");
     }
 
-    format!("{:x}", hasher.finalize())
+    hex(&hasher.finalize())
 }
 
 /// A short digest of `bytes` (the first 16 hex digits of its SHA-256): what a materialization
 /// records per component of its run hash, to say later which one changed (#558). Never part of
 /// a cache key.
 pub fn short_digest(bytes: &[u8]) -> String {
-    let mut hex = format!("{:x}", Sha256::digest(bytes));
+    let mut hex = hex(&Sha256::digest(bytes));
     hex.truncate(16);
     hex
 }
@@ -103,7 +117,7 @@ pub fn short_digest(bytes: &[u8]) -> String {
 /// The SHA-256 of `bytes` as lowercase hex (a deployed file's digest in `GET /project`, and
 /// what the CLI compares its copy against).
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex(&Sha256::digest(bytes))
 }
 
 /// The SHA-256 of the file at `path`, as lowercase hex.
@@ -119,12 +133,63 @@ pub fn file_sha256(path: &Path) -> std::io::Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex(&hasher.finalize()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_is_two_lowercase_digits_per_byte() {
+        assert_eq!(hex(&[]), "");
+        assert_eq!(hex(&[0x00, 0x0f, 0xa0, 0xff, 0x09]), "000fa0ff09");
+        let all: Vec<u8> = (0..=255).collect();
+        let expected: String = all.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex(&all), expected);
+    }
+
+    /// Run hashes and fingerprints address every cached artifact, so a sha2 upgrade must not
+    /// move one bit of them. The SHA-256 test vectors are the published ones (FIPS 180-4);
+    /// the definition and run hashes were computed with Python's `hashlib` over the bytes the
+    /// functions document, and are what sha2 0.10 produced.
+    #[test]
+    fn digests_are_the_published_sha256() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(short_digest(b"abc"), "ba7816bf8f01cfea");
+
+        let definition = definition_hash("def foo(): pass", "# no deps", "{}");
+        assert_eq!(
+            definition,
+            "26a07870ac757b52a8565fcb435bb167839d472f86e972053434740f5b64bc04"
+        );
+        assert_eq!(
+            run_hash(&definition, None, &[], None, None),
+            "699d8363497b3100d20147fb913465bfc3faa6fdb71a34869310849720589891"
+        );
+        assert_eq!(
+            run_hash(
+                &definition,
+                Some("AAPL"),
+                &["b", "a"],
+                Some(r#"{"n":1}"#),
+                Some("TZ=UTC")
+            ),
+            "35e10f5c9d5e9e90a1713db5e67b82bbac2f873ee17d65e7547579a3614b5125"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("abc");
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(file_sha256(&path).unwrap(), sha256_hex(b"abc"));
+    }
 
     #[test]
     fn test_definition_hash_deterministic() {

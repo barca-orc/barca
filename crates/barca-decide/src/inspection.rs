@@ -87,7 +87,7 @@ fn source_matches(proof: &Proof) -> bool {
             Err(_) => return false,
         }
     }
-    format!("{:x}", digest.finalize()) == *hash
+    barca_model::hash::hex(&digest.finalize()) == *hash
 }
 
 pub async fn explain(
@@ -173,20 +173,17 @@ pub async fn explain(
                 .filter_map(|(id, proof)| proof.source.as_ref().map(|source| (id, source)))
                 .collect();
             sources.sort_by_key(|(id, _)| *id);
-            let digest = format!(
-                "{:x}",
-                Sha256::digest(
-                    serde_json::to_vec(&(
-                        std::fs::canonicalize(&cfg.db_path).map_err(error)?,
-                        &cfg.local_artifact_dir,
-                        cfg.remote_off,
-                        id,
-                        &text,
-                        &sources
-                    ))
-                    .map_err(error)?
-                )
-            );
+            let digest = barca_model::hash::hex(&Sha256::digest(
+                serde_json::to_vec(&(
+                    std::fs::canonicalize(&cfg.db_path).map_err(error)?,
+                    &cfg.local_artifact_dir,
+                    cfg.remote_off,
+                    id,
+                    &text,
+                    &sources,
+                ))
+                .map_err(error)?,
+            ));
             let available = AVAILABLE.get_or_init(Default::default);
             let hit = available
                 .lock()

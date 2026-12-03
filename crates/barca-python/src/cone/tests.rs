@@ -1316,7 +1316,7 @@ fn recursive_helper_hash_from_0_17_0_is_unchanged() {
     }
     assert_eq!(
         hash_of(entry, &one("helpers", &format!("{helper}\n")), &[]),
-        format!("{:x}", twice.finalize())
+        barca_model::hash::hex(&twice.finalize())
     );
 }
 

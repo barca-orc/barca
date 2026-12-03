@@ -2046,7 +2046,7 @@ async fn every_error_body_is_the_cli_envelope() {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(bytes))
+    barca_service::hash::hex(&sha2::Sha256::digest(bytes))
 }
 
 /// A server whose store is a directory beside its local artifact directory, as a deployment

@@ -661,7 +661,7 @@ impl StoreCheck {
         let options = cfg
             .storage_options_json
             .as_deref()
-            .map(|o| format!("{:x}", Sha256::digest(o.as_bytes())))
+            .map(|o| barca_model::hash::hex(&Sha256::digest(o.as_bytes())))
             .unwrap_or_default();
         Self {
             env: cfg.env.clone(),

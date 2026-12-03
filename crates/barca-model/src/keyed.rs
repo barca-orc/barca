@@ -167,7 +167,7 @@ fn raw_value_hash(raw: &RawValue) -> Result<String, String> {
 pub(crate) fn value_hash(value: &Value) -> String {
     let mut text = String::new();
     canonical_json(value, &mut text);
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    crate::hash::hex(&Sha256::digest(text.as_bytes()))
 }
 
 /// `value` as JSON with object keys sorted at every level and no whitespace.
@@ -258,7 +258,7 @@ mod tests {
         // The hash is SHA-256 of that text.
         assert_eq!(
             value_hash(&serde_json::json!("a")),
-            format!("{:x}", Sha256::digest(br#""a""#))
+            crate::hash::hex(&Sha256::digest(br#""a""#))
         );
     }
 
