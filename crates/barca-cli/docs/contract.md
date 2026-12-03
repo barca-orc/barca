@@ -766,7 +766,7 @@ value of its first key only.
 | `BARCA_TRANSFER_RETRIES` | whole number: how many times the transfer helper retries a failed artifact upload or download after its first attempt (default 3), waiting 0.5 s, then 1 s, 2 s, ... between attempts; a missing object or an authentication or configuration error is not retried. Read by the Python helper as written, not checked by barca | experimental |
 | `BARCA_STORAGE_OPTIONS` | JSON object keyed by protocol, merged over `[remote.storage_options.*]` | stable |
 | `BARCA_ARTIFACT_URI` | literal artifact root, bypassing the environment prefix (warns with a non-default env) | experimental |
-| `BARCA_PROGRESS_SECS` | seconds between `still running` lines (default 15, `0` turns them off) | experimental |
+| `BARCA_PROGRESS_SECS` | seconds between `still running` lines, and the `still` lines of a run's end (uploads, recording, backup) (default 15, `0` turns them off) | experimental |
 | `BARCA_POOL_SIZE` | the most Python workers a run starts (else `[execution] pool_size`, else the available cores), capped at the capacity when that is smaller (`barca docs assets`, "Heavy steps") | experimental |
 | `BARCA_COMM_COST_SECONDS` | the scheduler's per-dispatch cost estimate | experimental |
 | `BARCA_TRACE_TIMING` | when set, prints a timing waterfall on stderr | experimental |
@@ -4635,7 +4635,7 @@ placeholders:
 [barca] step:pipeline.py:total cached env CONTRACT_API_TOKEN=<unset> CONTRACT_REGION=eu
 [barca] step:pipeline.py:value completed <secs>s (<n>/<total>) attempts=2
 [barca] uploaded <n> pending results
-[barca] uploading <n> artifacts to <store>/default/artifacts (timeout <secs>s per attempt); waiting for confirmation
+[barca] uploading <n> artifacts to <store>/default/artifacts (timeout <secs>s per attempt); waiting for confirmation of <n> (<size>)
 [barca] uploading <n> pending results to <store>/default/artifacts from an earlier run
 [barca] warning: 1 step reads environment variables not declared in env=: CONTRACT_REPORT_TITLE; barca status lists them
 [barca] warning: pipeline.py:report never uses its input `rows`. It is still loaded in full each time the step runs, and it counts toward the step's cache key. Use it, remove it from inputs=, or rename the parameter `_rows` if it is there for ordering only (a `_` input is not loaded and never flagged)
@@ -4655,9 +4655,11 @@ placeholders:
 | `[barca] env <env> (<source>); artifact store <store>; metadata <path> (db format <n>)` | once at startup of `serve`, always, after its metadata DB is set up: the line above plus the database and its format (`PRAGMA user_version`). `(unusable)` in place of `(db format <n>)` when it cannot be used (a writer then exits 3), `(not created yet)` when there is no database yet (the first run creates it) | experimental |
 | `[barca] note: no --env given, so this uses env <env> (<source>); this project has <n> environments (<names>). Pass --env NAME or set BARCA_ENV; require_env = true in barca.toml (or BARCA_REQUIRE_ENV=1) makes it required` | once per command that reads or writes an environment (every mode), when neither `--env` nor `BARCA_ENV` names one and the project has more than one (`.barca/metadata.db` and the directories of `.barca/envs/`) | experimental |
 | `[barca] checking artifact store <store> (timeout <secs>s)` | before workers start whenever a separate artifact store is configured, including state-off runs, except within 5 minutes of a successful check of the same store, environment and storage options when the run does not refresh, is not `get -o url` and has no pending uploads: such a run prints it before its first fetch, if it fetches (`barca docs remote`, "How often the store is checked"); requires bucket/container-root listing and backend existence access, verifies reachability rather than write permission | experimental |
-| `[barca] uploading <n> artifacts to <store> (timeout <secs>s per attempt); waiting for confirmation` | before awaiting queued artifact uploads (every mode) | experimental |
+| `[barca] uploading <n> artifacts to <store> (timeout <secs>s per attempt); waiting for confirmation of <n> (<size>)` | before awaiting queued artifact uploads (every mode): the run's uploads, then how many the store had not confirmed when the last step finished and their bytes | experimental |
 | `[barca] uploading <n> pending results to <store> from an earlier run` | before workers start, when results an earlier run could not upload are retried (every mode); followed by `[barca] uploaded <n> pending results` or `[barca] <n> pending results still not uploaded (<k> uploaded): <why>` | experimental |
-| `[barca] still waiting for artifact uploads to <store> (<secs>s)` | every 10 seconds while the upload drain waits (every mode); destinations omit URI passwords and signed query parameters | experimental |
+| `[barca] still waiting for artifact uploads to <store> (<secs>s): <n> of <n> confirmed (<size> of <size>)` | every `BARCA_PROGRESS_SECS` (15) while the upload drain waits (every mode); destinations omit URI passwords and signed query parameters | experimental |
+| `[barca] still recording this run's results in the metadata DB (<secs>s): <n> steps` | every `BARCA_PROGRESS_SECS` (15) while the end of a run records its results (every mode) | experimental |
+| `[barca] still backing up the metadata DB (<size>) to <store> (<secs>s)` | every `BARCA_PROGRESS_SECS` (15) while the end of a run backs the metadata DB up (every mode) | experimental |
 | `[barca] progress checkpoint failed; recorded results remain local: <cause>` | a mid-run shared-state publication failed; committed local results are retained and retried at the next minute tick, without changing successful user work into a failed step | experimental |
 | `[barca] still running (<n>s): <id>` | a step in flight for `BARCA_PROGRESS_SECS` (every mode) | experimental |
 | `[barca] <n> more: <first line of a warning>` | before the end-of-run line (every mode): a `logging` WARNING printed because logging is unconfigured, or a `warnings` warning, from a step's process was printed once and suppressed `<n>` more times in this run; beyond ten texts, one `[barca] <n> more: <k> other repeated warnings` (`barca docs agents`) | experimental |

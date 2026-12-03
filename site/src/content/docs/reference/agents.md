@@ -222,6 +222,21 @@ step, the process is genuinely stuck. The last progress line of a run that execu
 same with and without `--agent`: `[barca] N/M steps | done in Xs`, or `| failed in Xs` when a step
 failed (never "done").
 
+After that line a run can still be working: with an artifact store it waits for the uploads the
+store has not confirmed yet, then it records its results in the metadata DB and backs the DB up.
+Each of these says what it is waiting for, on the same interval, in every mode:
+
+```
+[barca] uploading 12001 artifacts to s3://bucket/proj/default/artifacts (timeout 600s per attempt); waiting for confirmation of 6414 (154 KB)
+[barca] still waiting for artifact uploads to s3://bucket/proj/default/artifacts (15s): 9216 of 12001 confirmed (280 KB of 344 KB)
+[barca] still recording this run's results in the metadata DB (15s): 174570 steps
+[barca] still backing up the metadata DB (2.4 GB) to s3://bucket/proj/default/state/backups (15s)
+```
+
+The first line counts every upload of the run and how many were not confirmed when the last step
+finished; most are confirmed while the steps run. A phase shorter than the interval prints no
+`still` line.
+
 ## Repeated warnings
 
 Workers write straight to barca's stderr, so a library that warns on every call would print the

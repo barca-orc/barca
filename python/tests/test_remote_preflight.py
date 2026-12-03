@@ -175,7 +175,9 @@ def test_upload_progress_is_visible_while_the_drain_is_still_running(project):
     (root / "barca.toml").write_text(
         '[remote]\nartifacts_uri = "s3://bucket/project/default/artifacts"\ntransfer_timeout = 15\n'
     )
-    env["UPLOAD_DELAY"] = "11"
+    # The line comes every BARCA_PROGRESS_SECS while the upload is unconfirmed (#1192).
+    env["UPLOAD_DELAY"] = "4"
+    env["BARCA_PROGRESS_SECS"] = "1"
     with subprocess.Popen(
         [_find_binary(), "get", "quick", "pipeline.py", "--agent"],
         cwd=root,
@@ -193,6 +195,8 @@ def test_upload_progress_is_visible_while_the_drain_is_still_running(project):
         stdout, stderr = proc.communicate(timeout=QUICK)
         assert proc.returncode == 0, "".join(lines) + stderr
         assert "[barca] uploading 1 artifacts" in "".join(lines)
+        assert "waiting for confirmation of 1 (" in "".join(lines)
         assert "still waiting for artifact uploads" in "".join(lines)
+        assert "0 of 1 confirmed" in "".join(lines)
         assert "uploaded 1 artifact" in stderr
         assert json.loads(stdout)["steps_executed"] == 1

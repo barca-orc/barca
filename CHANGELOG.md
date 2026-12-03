@@ -8,6 +8,34 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **The end of a run says what it is waiting for (#1192).** After the last step a run with a
+  store waits for the uploads the store has not confirmed, records its results and backs the
+  metadata DB up; a from-scratch run of 174,000 steps spent minutes there with nothing on
+  stderr but one line naming every upload of the run. The first line now also says how many
+  uploads were still unconfirmed when the last step finished and their size
+  (`waiting for confirmation of 6414 (154 KB)`), and every `BARCA_PROGRESS_SECS` (15 s) each
+  phase prints a line: `still waiting for artifact uploads to <store> (<secs>s): <n> of <n>
+  confirmed (<size> of <size>)`, `still recording this run's results in the metadata DB
+  (<secs>s): <n> steps` and `still backing up the metadata DB (<size>) to <store> (<secs>s)`.
+  The upload line used to come every 10 s with the seconds alone. A phase shorter than the
+  interval prints no `still` line. Not changed: `barca history --status running` and the web
+  UI still show a run in its last phases as `N waiting`. `barca docs agents`, "Long-running
+  steps".
+
+### Performance
+
+- **A small upload to S3, GCS or Azure is one request, not two (#1192).** Before every upload
+  the transfer helper asked the store whether the bucket or container exists (`makedirs`),
+  which doubled the requests of the many small artifacts of a partitioned run. It now asks once
+  per bucket in a run, and again after an upload to it fails. Against a stand-in S3 server
+  that answers each request after 20 ms, 1,000 one-line artifacts 16 at a time took 10.5-10.8 s
+  instead of 13.2-13.4 s, with no `HEAD` request instead of 1,000. The helper is still one
+  Python process, whose requests share one event loop: about 260 small uploads a second against
+  that server, so a run that produces small artifacts faster than that still waits for some
+  after its last step. Not measured against a real object store.
+
 ## 0.52.0 (2026-12-03)
 
 ### Breaking

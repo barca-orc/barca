@@ -21,6 +21,75 @@ pub(super) fn fmt_eta(secs: f64) -> String {
     }
 }
 
+/// How often a run says what it is still doing: `BARCA_PROGRESS_SECS` (15 by default, as for
+/// the `still running` lines of steps); 0 turns these lines off.
+pub(super) fn progress_interval() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        std::env::var("BARCA_PROGRESS_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(15),
+    )
+}
+
+/// While an end-of-run phase lasts (the upload drain, recording the results, the backup), a
+/// line every [`progress_interval`] saying what the run is waiting for: `line` is given the
+/// whole seconds since the phase began. The lines come from a thread of their own, because
+/// the phase may hold the run's thread (a metadata write is synchronous) for longer than that.
+/// Dropping it ends the lines.
+pub(super) struct Heartbeat {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Heartbeat {
+    pub(super) fn start(line: impl Fn(u64) -> String + Send + 'static) -> Self {
+        Self::every(progress_interval(), line)
+    }
+
+    fn every(every: std::time::Duration, line: impl Fn(u64) -> String + Send + 'static) -> Self {
+        let idle = Self {
+            stop: None,
+            thread: None,
+        };
+        if every.is_zero() {
+            return idle;
+        }
+        let lines = barca_model::lines::Lines::current();
+        let started = std::time::Instant::now();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("barca-progress".into())
+            .spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(every)
+                {
+                    lines.print(
+                        barca_model::lines::LineWhen::Always,
+                        format_args!("{}", line(started.elapsed().as_secs())),
+                    );
+                }
+            });
+        match thread {
+            Ok(thread) => Self {
+                stop: Some(stop),
+                thread: Some(thread),
+            },
+            // No thread, no lines: the phase itself is unaffected.
+            Err(_) => idle,
+        }
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// The progress total, grown to cover steps the plan did not count (the children a `parallel()`
 /// call fans out to complete as extra steps). Keeps `completed <= total` for the counters and
 /// the ETA subtraction.
@@ -125,7 +194,40 @@ pub(super) fn failed_step_line(node_id: &str, error: &str) -> String {
 
 #[cfg(test)]
 mod total_tests {
-    use super::reconcile_total;
+    use super::{Heartbeat, reconcile_total};
+
+    /// A phase that lasts gets a line on each interval and none once it is over; a phase
+    /// shorter than the interval gets none (#1192).
+    #[test]
+    fn a_heartbeat_speaks_on_each_interval_until_its_phase_ends() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let said = std::sync::Arc::new(AtomicU64::new(0));
+        let counted = said.clone();
+        let beat = Heartbeat::every(std::time::Duration::from_millis(50), move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            "[barca] still testing".to_string()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(280));
+        drop(beat);
+        let at_end = said.load(Ordering::SeqCst);
+        assert!(
+            (3..=6).contains(&at_end),
+            "{at_end} lines in 280 ms at 50 ms"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(
+            said.load(Ordering::SeqCst),
+            at_end,
+            "a line after the phase ended"
+        );
+        let quiet = Heartbeat::every(std::time::Duration::from_secs(60), |_| {
+            panic!("a line in a phase shorter than the interval")
+        });
+        drop(quiet);
+        drop(Heartbeat::every(std::time::Duration::ZERO, |_| {
+            panic!("a line with the lines turned off")
+        }));
+    }
 
     #[test]
     fn total_grows_to_cover_steps_the_plan_did_not_count() {

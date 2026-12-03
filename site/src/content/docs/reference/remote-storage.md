@@ -173,7 +173,8 @@ of it, including what a backup contains, the cadence settings and a server's bac
   (its data did not change), is not uploaded again; an asset is uploaded whenever it runs.
 - How many at once: artifacts of up to 8 MiB are uploaded 16 at a time, since each is one
   request that mostly waits for the store; larger ones `transfer_concurrency` (4) at a time
-  beside them. Up to 0.47 every upload shared the 4.
+  beside them. Up to 0.47 every upload shared the 4. Each small upload is one request: whether the bucket or
+  container is there is asked once per run, and again after an upload to it fails.
 - How a file is uploaded: to S3, a file of 10 MiB or more goes as a multipart upload of 5 to
   50 MiB parts, 10 at a time (a file up to 500 MiB goes in one round of parts); a smaller one
   is one request. To Azure, a file over 64 MiB goes as 4 MiB blocks, 64 at a time, and a
