@@ -139,6 +139,14 @@ nothing and names the runs it waited behind, among them one doing the same work.
 not deduplicate identical requests: each is a run, and the later one waits in the queue or
 shares the earlier one's in-flight asset steps. A server drain
 stops admission and waits; its configured deadline/requeue rules determine interrupted work.
+At the deadline no step starts (the next step of a run, another run's step waiting for the
+shared capacity or memory, a `parallel()` branch), and the steps already running get a bounded
+grace to finish: the first half of the stop budget's part for runs, so the supervisor's grace
+period is unchanged. A step that finishes in the grace is recorded and reused by the requeued
+run; one that does not is cancelled with its run (#951,
+`test_a_step_finishing_in_the_drain_grace_is_kept_and_nothing_new_starts` and
+`test_a_step_longer_than_the_drain_grace_is_stopped_and_runs_again` in
+[the run queue](../../python/tests/test_serve_queue.py)).
 A terminal SIGINT reaches the server but not its workers: server-owned workers remain outside
 the terminal process group so the first Ctrl-C drains, and the second cancels through the
 server. Local `get`/`run` workers retain their terminal interruption behavior (#926).

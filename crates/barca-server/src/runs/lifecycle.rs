@@ -219,17 +219,20 @@ async fn execute(
                     scope: Some(spec.scope(&state.config.files)),
                     run_id: Some(run_id.clone()),
                     trigger: spec.trigger.clone(),
-                    host: std::sync::Arc::new(barca_service::serve::ServeHost::new(
-                        state.runs.capacity.clone(),
-                        state.runs.shared_steps.clone(),
-                        // A run asked to queue last waits for capacity as a scheduled
-                        // run does, aging rule included.
-                        if crate::queue::with_scheduled(&spec.trigger, spec.queue) {
-                            barca_service::serve::capacity::Origin::Scheduled
-                        } else {
-                            barca_service::serve::capacity::Origin::Requested
-                        },
-                    )),
+                    host: std::sync::Arc::new(
+                        barca_service::serve::ServeHost::new(
+                            state.runs.capacity.clone(),
+                            state.runs.shared_steps.clone(),
+                            // A run asked to queue last waits for capacity as a scheduled
+                            // run does, aging rule included.
+                            if crate::queue::with_scheduled(&spec.trigger, spec.queue) {
+                                barca_service::serve::capacity::Origin::Scheduled
+                            } else {
+                                barca_service::serve::capacity::Origin::Requested
+                            },
+                        )
+                        .stop_starting_on(state.lifecycle.stop_starting.clone()),
+                    ),
                     batch: barca_service::batch::BatchOverride::parse(&spec.batch)
                         .unwrap_or_default(),
                     // A run someone asked for reads the sensors as the scheduler last

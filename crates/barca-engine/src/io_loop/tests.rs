@@ -978,11 +978,16 @@ async fn commands_sent_while_a_worker_frame_is_half_read_lose_no_frame() {
 struct RecordingHost {
     calls: std::sync::Mutex<Vec<String>>,
     changed: tokio::sync::watch::Sender<u64>,
+    /// Set as a draining server's deadline passes: no step starts (#951).
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl crate::run_host::RunHost for RecordingHost {
     fn server_owned(&self) -> bool {
         true
+    }
+    fn starts_steps(&self) -> bool {
+        !self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn shared_capacity(&self) -> Option<crate::run_host::SharedBudget> {
         Some(crate::run_host::SharedBudget {
@@ -1060,6 +1065,7 @@ async fn a_step_that_ends_gives_its_weight_back_with_the_next_ask() {
     let host = std::sync::Arc::new(RecordingHost {
         calls: Default::default(),
         changed: tokio::sync::watch::channel(0).0,
+        closed: Default::default(),
     });
     let mut config = test_config("release-with-ask", 1);
     config.capacity = 1;
@@ -1117,6 +1123,69 @@ async fn a_step_that_ends_gives_its_weight_back_with_the_next_ask() {
     coord.on_item_completed(second);
     pool.assign_ready(&mut coord, &cost, &cancel).await;
     assert_eq!(host.calls.lock().unwrap()[2..], ["release 1"]);
+    pool.shutdown().await;
+}
+
+/// #951: once a draining server's deadline passes, the step running goes on but nothing else
+/// starts: the run's next ready step is not leased, and does not ask for the shared capacity.
+#[cfg(unix)]
+#[tokio::test]
+async fn past_the_drain_deadline_the_step_running_ends_and_nothing_starts() {
+    let host = std::sync::Arc::new(RecordingHost {
+        calls: Default::default(),
+        changed: tokio::sync::watch::channel(0).0,
+        closed: Default::default(),
+    });
+    let mut config = test_config("drain-gate", 1);
+    config.capacity = 1;
+    config.host = host.clone();
+    let mut pool = WorkerPool::start(config).unwrap();
+    let mut coord = Coordinator::new();
+    let mut cost = CostModel::new();
+    for name in ["a", "b"] {
+        coord.add_item(
+            barca_model::StepId::unpartitioned(format!("p.py:{name}")),
+            test_spec(name),
+            vec![],
+        );
+        // Heavy enough that each step is a batch of its own.
+        cost.observe(&format!("p.py:{name}"), 5.0, 5.0, None);
+    }
+    pool.launch(sh("exec sleep 30"), 0).unwrap();
+    let _client = connect_as(&pool.socket_path.clone(), Some(0)).await;
+    let Some(IoEvent::Connected {
+        worker_id,
+        pid,
+        stream,
+    }) = pool.event_rx.recv().await
+    else {
+        panic!("expected a connection");
+    };
+    assert!(pool.on_connected(worker_id, pid, stream));
+    let cancel = CancellationToken::new();
+
+    pool.assign_ready(&mut coord, &cost, &cancel).await;
+    let first = pool.workers[&0].leases[0];
+    assert_eq!(*host.calls.lock().unwrap(), ["ask p.py:a 1, give back 0"]);
+
+    // The deadline passes while a runs; a ends, and b, ready, starts nothing.
+    host.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    pool.take_lease(0, "p.py:a", &coord).unwrap();
+    coord.record_output(first, crate::coordinator::tests_artifact(""));
+    coord.on_item_completed(first);
+    pool.assign_ready(&mut coord, &cost, &cancel).await;
+    assert!(pool.workers[&0].leases.is_empty(), "b is not leased");
+    assert_eq!(coord.ready_count(), 1, "b stays ready");
+    assert!(
+        !host
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("ask") && c.contains("p.py:b")),
+        "b does not ask for the shared capacity: {:?}",
+        host.calls.lock().unwrap()
+    );
     pool.shutdown().await;
 }
 

@@ -71,6 +71,13 @@ impl WorkerPool {
                 self.leave_line(coord);
                 return;
             }
+            // A draining server past its deadline lets the steps running finish and starts no
+            // other (#951), a `parallel()` branch included: its caller, stopped in
+            // `parallel()`, is cancelled with the run when the grace ends.
+            if !self.config.host.starts_steps() {
+                self.leave_line(coord);
+                return;
+            }
             // The capacity is full for the step next in line: nothing starts until enough of
             // what is running finishes, and nothing queued behind it goes first (#436).
             if !coord.head_fits(self.running_weight(coord), self.capacity()) {
