@@ -306,7 +306,7 @@ def test_several_targets_keep_going_around_a_failure_in_the_same_phase(tmp_path)
 def test_a_missing_input_of_a_step_in_the_same_phase_is_computed_again(tmp_path):
     root = write(tmp_path, DIAMONDS)
     get(root, "final", "p.py")
-    (path,) = (root / ".barca" / "artifacts").glob("*--d2a/*")
+    (path,) = (root / ".barca" / "artifacts").glob("*--d2a/*/*")
     path.unlink()
     # `d2` runs again (its code changed) and reads `d2a`, whose artifact is gone.
     source = (root / "p.py").read_text()

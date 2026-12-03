@@ -39,13 +39,12 @@ def write(project: Path, source: str) -> None:
 
 
 def artifacts(project: Path, node: str = "exported") -> list[Path]:
-    """The node's artifact files (a partition key's are in a directory of their own), oldest
+    """The node's artifact files (every partition key's in the asset's directory), oldest
     first; hidden staging files excluded."""
     root = project / ".barca" / "artifacts"
     files = [
         p
-        for d in root.glob(f"pipeline.py--{node}*")
-        for p in d.iterdir()
+        for p in (root / f"pipeline.py--{node}").rglob("*")
         if p.is_file() and not p.name.startswith(".")
     ]
     return sorted(files, key=lambda p: p.stat().st_mtime_ns)

@@ -82,7 +82,7 @@ def requests(stderr: str, kind: str) -> list[str]:
 
 
 def store_object(root: Path, node: str) -> Path:
-    [found] = (root / "store").rglob(f"pipeline.py--{node}/*.json")
+    [found] = (root / "store").rglob(f"pipeline.py--{node}/*/*.json")
     return found
 
 
@@ -143,7 +143,7 @@ def test_a_run_that_uploads_within_the_window_starts_the_helper_when_it_needs_it
 
 def test_a_run_that_fetches_within_the_window_checks_the_store_first(project):
     get(project)
-    local = next((project / ".barca" / "artifacts").rglob("pipeline.py--constant/*.json"))
+    local = next((project / ".barca" / "artifacts").glob("pipeline.py--constant/*/*.json"))
     local.unlink()
     result, err = get(project, "constant")
     assert helpers(err) == 1, err
@@ -175,7 +175,7 @@ def test_these_runs_check_the_store_within_the_window(project, case):
     elif case == "pending_upload":
         # This machine's result whose upload is pending (its store object is gone).
         store_object(project, "constant").unlink()
-        local = next((project / ".barca" / "artifacts").rglob("pipeline.py--constant/*.json"))
+        local = next((project / ".barca" / "artifacts").glob("pipeline.py--constant/*/*.json"))
         with closing(sqlite3.connect(project / ".barca" / "metadata.db")) as db:
             (at,) = db.execute(
                 "SELECT artifact_path FROM materializations "

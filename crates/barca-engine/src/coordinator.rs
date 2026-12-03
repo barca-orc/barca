@@ -106,7 +106,7 @@ pub struct ItemSpec {
     /// Used at dispatch time to resolve in-phase upstream artifacts.
     pub upstream_inputs: HashMap<String, String>,
     /// Fan-in (`collect()`) params resolved cross-phase: param_name → every
-    /// partition artifact of the upstream base id, sorted by path for
+    /// partition artifact of the upstream base id, sorted by key for
     /// determinism (mirrors `dispatch::build_provided_inputs`). Kept separate
     /// from `dag_inputs` (which is one artifact path per param) because a
     /// collected param resolves to a *list* of artifacts.

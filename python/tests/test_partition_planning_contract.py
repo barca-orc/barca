@@ -89,7 +89,7 @@ def total(parts, doubles): return len(parts) + len(doubles)
         for step in forced["steps"]:
             if "partitions" in step:
                 assert step["partitions"]["will_run_keys"] == expected
-        files = list((project / ".barca" / "artifacts").glob("*--part_k_*/*"))
+        files = list((project / ".barca" / "artifacts").glob("*--part/*/*"))
         assert len(files) == 30
         for artifact in files:
             artifact.unlink()

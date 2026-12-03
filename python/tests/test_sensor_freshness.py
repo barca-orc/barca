@@ -163,7 +163,7 @@ def test_a_partitioned_consumer_re_runs_every_key_when_the_output_changes(projec
     changed = steps(barca(project, "get", "by_region", "pipeline.py"))["by_region"]
     assert changed["status"] == "ran"
     assert changed["partitions"]["will_run"] == 2
-    arts = sorted((project / ".barca" / "artifacts").glob("*by_region_region_us/*.json"))
+    arts = helpers.key_artifact_history(project, "by_region", "region=us")
     assert len(arts) == 2, "one artifact per etag for the `us` key"
     values = sorted(json.loads(a.read_text())["etag"] for a in arts)
     assert values == ["v1", "v2"]
@@ -336,7 +336,7 @@ def sensor_free_run_hashes(root, source: str) -> dict:
     barca(root, "get", "by_region", "pipeline.py")
     got = {name: run_steps[name]["run_hash"] for name in ("raw", "clean", "report")}
     for key in ("us", "eu"):
-        (art,) = (root / ".barca" / "artifacts").glob(f"*by_region_region_{key}/*.json")
+        (art,) = helpers.key_artifact_history(root, "by_region", f"region={key}")
         got[f"by_region[{key}]"] = art.stem
     return got
 

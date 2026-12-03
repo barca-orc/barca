@@ -66,7 +66,7 @@ def part(key): return {"key": key}
         ("key=m", {"key": "m"}),
         ("key=z", {"key": "z"}),
     ]
-    assert len(list((tmp_path / ".barca/artifacts").glob("*--part_key_*/*.json"))) == 3
+    assert len(list((tmp_path / ".barca/artifacts").glob("*--part/*/*.json"))) == 3
     assert run(tmp_path, "get", "part")["steps_executed"] == 0
 
 
