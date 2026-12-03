@@ -192,6 +192,56 @@ def test_backups_are_listed_and_restored_only_when_asked(project):
     assert (root / ".barca" / "metadata.db").read_bytes() == before
 
 
+def test_a_small_change_uploads_only_its_changed_pages_and_restore_rebuilds_them(project):
+    """#1160: after the first whole copy, a backup sends the pages that changed since the
+    previous one (`<name>.pages`); restore from the store alone applies them to the whole copy."""
+    import shutil
+    import sqlite3
+
+    root, store = project
+    ok(cli(root, store, "get", "numbers", "--json"))
+    # A few megabytes of history, so a run's change is a small share of the database.
+    db = sqlite3.connect(root / ".barca" / "metadata.db")
+    db.execute("CREATE TABLE IF NOT EXISTS ballast (b BLOB)")
+    db.executemany("INSERT INTO ballast VALUES (?)", [(os.urandom(64 * 1024),)] * 64)
+    db.commit()
+    db.close()
+    # Each backup needs a run that recorded something: a changed step recomputes.
+    (root / "pipeline.py").write_text(PIPELINE.replace("[3, 4]", "[3, 5]"))
+    ok(cli(root, store, "get", "numbers", "--json"))
+    (root / "pipeline.py").write_text(PIPELINE.replace("[3, 4]", "[3, 6]"))
+    second = cli(root, store, "get", "numbers", "--json")
+    ok(second)
+    backups_dir = store / "default" / "state" / "backups"
+    listed = ok(cli(root, store, "state", "backups", "--json"))["backups"]
+    newest, base = listed[0], listed[1]
+    assert newest["base"] == base["name"], listed
+    assert newest["agree"] is True, newest
+    pages = backups_dir / (newest["name"][: -len(".db")] + ".pages")
+    assert pages.is_file() and not (backups_dir / newest["name"]).exists()
+    assert pages.stat().st_size * 20 < newest["size_bytes"], (pages.stat().st_size, newest)
+    assert f"{newest['name'][: -len('.db')]}.pages in " in second.stderr, second.stderr
+    sidecar = json.loads((backups_dir / (newest["name"][: -len(".db")] + ".json")).read_text())
+    assert sidecar["delta"]["base"] == base["name"]
+    assert sidecar["digest"] == newest["digest"]
+
+    # This machine's backups gone: restore rebuilds the newest from the store's chain.
+    shutil.rmtree(root / ".barca" / "backups")
+    restored = ok(cli(root, store, "state", "restore", "--json"))
+    assert (restored["restored"], restored["from"]) == (newest["name"], "store")
+    assert ok(cli(root, store, "history", "--json"))["total"] == 3
+
+    # Its base gone from the store: refused, nothing changed.
+    shutil.rmtree(root / ".barca" / "backups", ignore_errors=True)
+    for f in backups_dir.glob(base["name"][: -len(".db")] + ".*"):
+        f.unlink()
+    before = (root / ".barca" / "metadata.db").read_bytes()
+    refused = error(cli(root, store, "state", "restore", "--from", newest["name"], "--json"), 2)
+    assert "neither the store nor" in refused["error"], refused
+    assert "Nothing was changed" in refused["error"], refused
+    assert (root / ".barca" / "metadata.db").read_bytes() == before
+
+
 def test_with_no_backup_restore_is_a_usage_error(project):
     root, store = project
     assert error(cli(root, store, "state", "restore", "--json"), 2)["kind"] == "usage"

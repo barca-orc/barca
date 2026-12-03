@@ -28,6 +28,19 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   stay free until another run released some or that limit (120 s by default) passed. A
   refusal now also names the moment the share's answer changes, and the run asks again then.
 
+### Performance
+
+- **A backup after a small change uploads only the pages that changed (#1160).** With a store,
+  a run that computed anything ended with a whole-database upload (604 MB in 23.7 s for a
+  4-byte change). The store now gets `<name>.pages`, the SQLite pages that differ from the
+  previous backup, when it holds that backup; a whole copy is still sent first, when more than
+  a quarter of the pages changed, and after 20 changed-page backups in a row. `barca state
+  restore` rebuilds such a backup from its chain and checks the whole file's digest; a missing
+  or damaged link is refused with nothing changed. Pruning keeps every backup a kept one
+  depends on, `barca state backups --json` adds `base`, and local copies stay whole. The local
+  copy and its hash still read the whole database. An older barca sees only the whole copies
+  (`barca docs backup`).
+
 ## 0.51.1 (2026-12-03)
 
 ### Features

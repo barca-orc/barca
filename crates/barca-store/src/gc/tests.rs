@@ -379,6 +379,8 @@ async fn status_disk_usage_is_read_only_uses_maintained_budget_and_counts_all_ba
         ".barca/backups/2026-10-20T00-00-00Z.db",
         ".barca/envs/test/backups/2026-10-20T00-00-00Z.db",
         ".barca/envs/test/backups/.backup-123.tmp",
+        ".barca/backups/.backup-123.pages.tmp",
+        ".barca/backups/.backup-123.pages-json.tmp",
     ] {
         let path = f.root().join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -387,8 +389,8 @@ async fn status_disk_usage_is_read_only_uses_maintained_budget_and_counts_all_ba
     let before = std::fs::read(f.project.barca.join(STATE_FILE)).unwrap();
     let usage = disk_usage_in(&f.project, MaxSize::Bytes(1000));
     assert_eq!(usage.budget_bytes, Some(measured));
-    assert_eq!(usage.backup_bytes, Some(3000));
-    assert_eq!(usage.size_bytes, Some(measured + 3000));
+    assert_eq!(usage.backup_bytes, Some(5000));
+    assert_eq!(usage.size_bytes, Some(measured + 5000));
     assert_eq!(
         before,
         std::fs::read(f.project.barca.join(STATE_FILE)).unwrap()

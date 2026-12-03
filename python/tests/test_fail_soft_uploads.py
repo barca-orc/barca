@@ -205,7 +205,8 @@ def test_a_failed_backup_upload_after_the_steps_is_a_warning(tmp_path):
     assert "uploads" not in doc
     assert not list((root / ".barca" / "backups").glob("*.unsent"))
     newest = max(p.name for p in (root / ".barca" / "backups").glob("*.db"))
-    assert (backups / newest).is_file()
+    # Whole, or the pages that changed since the backup the store already holds (#1160).
+    assert (backups / newest).is_file() or (backups / newest).with_suffix(".pages").is_file()
 
 
 def test_a_store_that_fails_before_any_step_is_still_an_infra_error(tmp_path):

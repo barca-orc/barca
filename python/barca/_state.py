@@ -6,18 +6,25 @@ ledger database: it moves/lists opaque files and may cache bounded disposable in
 evidence. Every verb prints one JSON object on stdout; a
 failure is one ``error: ...`` line on stderr and exit 1.
 
-  backup <db> <sidecar> <dir> <keep>
+  backup <db> <sidecar> <dir> <keep> [<pages> <pages-sidecar>]
       Upload the backup ``<db>`` (named ``<name>.db``) and its ``<sidecar>`` (``<name>.json``)
       into the store directory ``<dir>``, then remove every backup in ``<dir>`` but the
       ``<keep>`` newest and the newest of every other writer (the ``host`` and ``project`` of
-      a sidecar) taken in the last week, at most ``<keep>`` of those, with their sidecars. The
+      a sidecar) taken in the last week, at most ``<keep>`` of those, with their sidecars, and
+      but every backup a kept one is changed pages of, however far back the chain goes. The
       database goes first: a sidecar is never ahead of
       its database. ``others`` lists the backups another writer took after this writer's
       previous one, newest first: two machines backing up to one store.
-      -> {"uploaded": name, "removed": [names], "others": [{"name", "host", "project"}]}
+      With ``<pages>`` (the pages of ``<db>`` that changed since the base its
+      ``<pages-sidecar>`` names, #1160), those are uploaded as ``<name>.pages`` with
+      ``<pages-sidecar>`` instead, when the store holds that base with the digest the sidecar
+      expects; otherwise the whole ``<db>`` is. ``form`` says which, ``bytes`` its size.
+      -> {"uploaded": name, "form": "db" | "pages", "bytes": n, "removed": [names],
+          "others": [{"name", "host", "project"}]}
   list <dir>
-      The backups in ``<dir>``, newest first. A directory that does not exist holds none.
-      -> {"backups": [{"name", "size_bytes", "sidecar": {...} | null}]}
+      The backups in ``<dir>``, newest first, a backup kept as changed pages under its
+      ``<name>.db`` name with ``delta`` true. A directory that does not exist holds none.
+      -> {"backups": [{"name", "size_bytes", "delta", "sidecar": {...} | null}]}
   fetch <uri> <local>
       Download ``<uri>`` to ``<local>`` through a temp file renamed into place. -> {}
   stat
@@ -26,8 +33,9 @@ failure is one ``error: ...`` line on stderr and exit 1.
       checksum this can compare). -> {"objects": [{"exists", "size_bytes", "sha256"}]}
 
 Only names of the backup form (``YYYY-MM-DDTHH-MM-SS.mmmZ-<8 hex>.db``, or 0.26.0's
-``YYYY-MM-DDTHH-MM-SSZ.db``) are ever listed or removed, newest first; the shared-history object
-of releases before 0.26.0 (``state/metadata.db``) is ignored.
+``YYYY-MM-DDTHH-MM-SSZ.db``), their ``.pages`` and their ``.json`` are ever listed or removed,
+newest first; the shared-history object of releases before 0.26.0 (``state/metadata.db``) is
+ignored.
 """
 
 import json
@@ -39,6 +47,7 @@ from pathlib import Path
 from barca import _helper, _storage
 
 BACKUP_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(Z|\.\d{3}Z-[0-9a-f]{8})\.db$")
+PAGES_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}Z-[0-9a-f]{8}\.pages$")
 
 
 # How long the newest backup of another writer is kept beyond the `keep` newest.
@@ -70,20 +79,37 @@ def _sidecar_name(name: str) -> str:
     return name[: -len(".db")] + ".json"
 
 
+def _pages_name(name: str) -> str:
+    return name[: -len(".db")] + ".pages"
+
+
+def _backup_of(object_name: str) -> "tuple[str, bool] | None":
+    """The backup an object in the store is (its ``.db`` name), and whether it is changed pages."""
+    if BACKUP_NAME.match(object_name):
+        return object_name, False
+    if PAGES_NAME.match(object_name):
+        return object_name[: -len(".pages")] + ".db", True
+    return None
+
+
 def _join(base: str, name: str) -> str:
     return str(_storage.join(base, name))
 
 
-def _names(dir_uri: str) -> "list[tuple[str, int]]":
-    """(name, size) of every backup in the store directory, newest first."""
+def _names(dir_uri: str) -> "list[tuple[str, int, bool]]":
+    """(name, size, changed pages) of every backup in the store directory, newest first.
+
+    A backup is ``<name>.db`` (a whole copy) or ``<name>.pages`` (the pages that changed since
+    its base); with both, the whole copy is the one listed.
+    """
     local = _storage.local_path_of(dir_uri)
-    found: list[tuple[str, int]] = []
+    objects: list[tuple[str, int]] = []
     if local is not None:
         if not local.is_dir():
             return []
         for entry in local.iterdir():
-            if BACKUP_NAME.match(entry.name) and entry.is_file():
-                found.append((entry.name, entry.stat().st_size))
+            if _backup_of(entry.name) and entry.is_file():
+                objects.append((entry.name, entry.stat().st_size))
     else:
         fs = _storage.get_fs(dir_uri)
         try:
@@ -92,8 +118,17 @@ def _names(dir_uri: str) -> "list[tuple[str, int]]":
             return []
         for info in listed:
             name = str(info.get("name", "")).rstrip("/").rsplit("/", 1)[-1]
-            if BACKUP_NAME.match(name) and info.get("type", "file") != "directory":
-                found.append((name, int(info.get("size") or 0)))
+            if _backup_of(name) and info.get("type", "file") != "directory":
+                objects.append((name, int(info.get("size") or 0)))
+    by_name: dict[str, tuple[str, int, bool]] = {}
+    for object_name, size in objects:
+        backup_of = _backup_of(object_name)
+        if backup_of is None:
+            continue
+        name, pages = backup_of
+        if name not in by_name or by_name[name][2]:
+            by_name[name] = (name, size, pages)
+    found = list(by_name.values())
     found.sort(key=lambda f: _order_key(f[0]), reverse=True)
     return found
 
@@ -132,24 +167,73 @@ def _writer(sidecar: "dict | None") -> "tuple[str, str | None] | None":
     return (sidecar["host"], project if isinstance(project, str) else None)
 
 
-def backup(db: str, sidecar: str, dir_uri: str, keep: int) -> dict:
+def _exists(uri: str) -> bool:
+    local = _storage.local_path_of(uri)
+    if local is not None:
+        return local.is_file()
+    return bool(_storage.get_fs(uri).exists(uri))
+
+
+def _base_held(dir_uri: str, delta: dict) -> bool:
+    """Whether the store holds the base a delta applies to: its object, and a sidecar with the
+    digest the delta was taken against."""
+    base = delta.get("base")
+    if not isinstance(base, str) or not BACKUP_NAME.match(base):
+        return False
+    side = _read_sidecar(dir_uri, base)
+    if not side or side.get("digest") != delta.get("base_digest"):
+        return False
+    return _exists(_join(dir_uri, base)) or _exists(_join(dir_uri, _pages_name(base)))
+
+
+def _size(path: str) -> int:
+    try:
+        return Path(path).stat().st_size
+    except OSError:
+        return 0
+
+
+def backup(
+    db: str,
+    sidecar: str,
+    dir_uri: str,
+    keep: int,
+    pages: "str | None" = None,
+    pages_sidecar: "str | None" = None,
+) -> dict:
     name = Path(db).name
     if not BACKUP_NAME.match(name):
         raise ValueError(f"not a backup name: {name}")
-    _storage.put_file(db, _join(dir_uri, name))
-    _storage.put_file(sidecar, _join(dir_uri, _sidecar_name(name)))
+    delta = None
+    if pages and pages_sidecar:
+        try:
+            delta = json.loads(Path(pages_sidecar).read_text()).get("delta")
+        except (OSError, ValueError, AttributeError):
+            delta = None
+    if pages and pages_sidecar and isinstance(delta, dict) and _base_held(dir_uri, delta):
+        form, sent, side = "pages", _size(pages), pages_sidecar
+        _storage.put_file(pages, _join(dir_uri, _pages_name(name)))
+    else:
+        form, sent, side = "db", _size(db), sidecar
+        _storage.put_file(db, _join(dir_uri, name))
+    _storage.put_file(side, _join(dir_uri, _sidecar_name(name)))
     try:
-        ours = _writer(json.loads(Path(sidecar).read_text()))
+        ours_sidecar = json.loads(Path(side).read_text())
     except (OSError, ValueError):
-        ours = None
-    names = [n for n, _ in _names(dir_uri)]
-    # Sidecars are read only as far as needed: one or two on a store only this writer uses.
-    writers: dict = {name: ours}
+        ours_sidecar = None
+    ours = _writer(ours_sidecar if isinstance(ours_sidecar, dict) else None)
+    names = [n for n, _, _ in _names(dir_uri)]
+    # Sidecars are read only as far as needed: one or two on a store only this writer uses,
+    # more when kept backups are changed pages whose chain reaches further back.
+    sidecars: dict = {name: ours_sidecar if isinstance(ours_sidecar, dict) else None}
+
+    def sidecar_of(n: str):
+        if n not in sidecars:
+            sidecars[n] = _read_sidecar(dir_uri, n)
+        return sidecars[n]
 
     def writer_of(n: str):
-        if n not in writers:
-            writers[n] = _writer(_read_sidecar(dir_uri, n))
-        return writers[n]
+        return _writer(sidecar_of(n))
 
     # Backups other writers took after this writer's previous one, which ends the scan; none
     # when there is no previous one (a machine taking over) or an older barca's is in the way.
@@ -165,7 +249,7 @@ def backup(db: str, sidecar: str, dir_uri: str, keep: int) -> dict:
             others = newer
             break
         newer.append({"name": n, "host": w[0], "project": w[1]})
-    removed = []
+    kept = set(names[:keep])
     extra = 0
     for i in range(keep, len(names)):
         old = names[i]
@@ -181,18 +265,38 @@ def backup(db: str, sidecar: str, dir_uri: str, keep: int) -> dict:
             and not any(writer_of(n) == w for n in names[:i])
         ):
             extra += 1
+            kept.add(old)
+    # A kept backup stored as changed pages keeps its base, and the base's base, down to the
+    # whole copy: pruning never orphans a delta.
+    present = set(names)
+    chain = list(kept)
+    while chain:
+        side = sidecar_of(chain.pop())
+        base = side.get("delta", {}).get("base") if isinstance(side, dict) else None
+        if isinstance(base, str) and base in present and base not in kept:
+            kept.add(base)
+            chain.append(base)
+    removed = []
+    for old in names:
+        if old in kept:
             continue
         _remove(_join(dir_uri, old))
+        _remove(_join(dir_uri, _pages_name(old)))
         _remove(_join(dir_uri, _sidecar_name(old)))
         removed.append(old)
-    return {"uploaded": name, "removed": removed, "others": others}
+    return {"uploaded": name, "form": form, "bytes": sent, "removed": removed, "others": others}
 
 
 def list_backups(dir_uri: str) -> dict:
     return {
         "backups": [
-            {"name": name, "size_bytes": size, "sidecar": _read_sidecar(dir_uri, name)}
-            for name, size in _names(dir_uri)
+            {
+                "name": name,
+                "size_bytes": size,
+                "delta": pages,
+                "sidecar": _read_sidecar(dir_uri, name),
+            }
+            for name, size, pages in _names(dir_uri)
         ]
     }
 
@@ -277,6 +381,8 @@ def _work(argv: "list[str]"):
     verb = argv[0] if argv else ""
     if verb == "backup" and len(argv) == 5:
         return lambda: backup(argv[1], argv[2], argv[3], int(argv[4]))
+    if verb == "backup" and len(argv) == 7:
+        return lambda: backup(argv[1], argv[2], argv[3], int(argv[4]), argv[5], argv[6])
     if verb == "list" and len(argv) == 2:
         return lambda: list_backups(argv[1])
     if verb == "fetch" and len(argv) == 3:
@@ -295,7 +401,8 @@ def main(argv: "list[str] | None" = None) -> int:
     work = _work(sys.argv[1:] if argv is None else argv)
     if work is None:
         print(
-            "usage: python -m barca._state backup <db> <sidecar> <dir> <keep>\n"
+            "usage: python -m barca._state backup <db> <sidecar> <dir> <keep> "
+            "[<pages> <pages-sidecar>]\n"
             "       python -m barca._state list <dir>\n"
             "       python -m barca._state fetch <uri> <local>\n"
             '       python -m barca._state stat < {"paths": [...]}',

@@ -38,11 +38,12 @@ a final backup, and graceful shutdown retains its bounded backup budget.
 A completed served run can be recorded locally without yet being in the remote metadata
 backup. Standalone final backups retain the behavior described above.
 
-Backups remain whole uncompressed database copies, including whole-copy hashing and upload.
-At 1.7 GB, changed-state routine uploads can approach 102 GB/hour at `1m`, or 1.7 GB/hour at
-`1h`, plus final backups and retries. Five local copies occupy about 8.5 GB in addition to
-the live database, WAL and temporary copy. These are byte-volume estimates, not throughput
-measurements. A longer interval increases the recovery window.
+Each backup still copies and hashes the whole database on this machine, but from 0.52 it
+uploads only the pages that changed since the previous backup when the store holds that one
+("Changed pages" below): a run that changed a few rows uploads kilobytes, not the database. A
+whole copy is still uploaded for the first backup, after many changes, and every 21st backup.
+Five local copies, each the whole database, occupy five times its size in addition to the live
+database, WAL and temporary copy. A longer interval increases the recovery window.
 
 A machine with a server configured (`[server] url` or `BARCA_SERVER`) takes no backups, with or
 without `--local`: the server is the ledger and backs up its own database ("With a server" below).
@@ -74,12 +75,50 @@ Its sidecar is `2026-10-14T18-02-11.482Z-3f9a1c2e.json`. Names barca 0.26.0 wrot
 materialization rows in the copy, `db_format` its metadata format, `host` and `project` the
 machine and the project directory that took it (absent in a sidecar barca 0.28 or earlier
 wrote; such a backup is still listed and restored, with no host). Then both files are
-uploaded to `<uri>/<env>/state/backups/` (one `python -m barca._state backup` per backup). Each
+uploaded to `<uri>/<env>/state/backups/` (one `python -m barca._state backup` per backup), the
+database either whole as `<name>.db` or as its changed pages, `<name>.pages`. Each
 place keeps the five newest backups, pruned after a successful write; only files named like a
-backup are ever removed. In the store, the newest backup of every *other* host and project
+backup are ever removed. In the store, a kept backup stored as changed pages also keeps the
+backup it was taken against, and that one's, down to a whole copy. In the store, the newest backup of every *other* host and project
 directory taken in the last week is kept as well (at most five of those), so a second machine
 writing to the prefix cannot rotate out the first one's last backup. At the end of a run stderr says
-`[barca] backed up the metadata DB (49.2 KB) to <uri>/<env>/state/backups/<name> in 0.31s`.
+`[barca] backed up the metadata DB (49.2 KB) to <uri>/<env>/state/backups/<name> in 0.31s`, and,
+for changed pages, `[barca] backed up the metadata DB (604 MB; sent 41 KB of changed pages) to
+<uri>/<env>/state/backups/<stem>.pages in 2.10s`.
+
+### Changed pages
+
+The local copies in `.barca/backups/` are always whole. The store gets the whole copy when it
+does not hold the previous backup, and otherwise the pages that differ between the previous
+local copy and the new one (SQLite pages, compared byte for byte), in `<name>.pages`, with a
+sidecar whose `delta` object says how to rebuild the database:
+
+```json
+{"run_id": "7f30b3e9", "rows": 413, "digest": "<sha256 of the whole database>", "...": "...",
+ "delta": {"base": "2026-10-14T18-01-10.907Z-3f9a1c2e.db", "base_digest": "<sha256>",
+           "page_size": 4096, "pages": 9, "size_bytes": 633339904, "depth": 1,
+           "chain_bytes": 36940}}
+```
+
+`base` is the backup the pages apply to (a whole copy or itself changed pages), `pages` how
+many the file holds (the file lists each page's number, then its bytes), `size_bytes` the size
+of the database they produce, `depth` how many changed-page backups lead back to a whole copy,
+and `chain_bytes` their total size. A whole copy is uploaded instead when:
+
+- the store does not hold the previous backup with the digest it was taken from (the first
+  backup, a failed upload, a store that was pruned or wiped, another page size);
+- more than a quarter of the database's pages changed;
+- the previous backup is already 20 changed-page backups from a whole copy, so restore applies
+  at most 20;
+- the changed pages since the last whole copy would add up to more than the database.
+
+Comparing pages reads the new and the previous local copy once more, on top of the whole copy
+and its hash.
+
+An older barca (0.51 and earlier) sees only the whole copies in the store: it does not list,
+restore or remove `.pages` files. Its pruning keeps its own five newest whole copies and can
+remove one that changed-page backups depend on; those are then refused by `barca state restore`
+(below) and pruned by the next backup that is not kept with them.
 
 A backup that does not reach the store never fails the run. At the end of a run it is a warning,
 `[barca] warning: the metadata backup was not uploaded: backup to <store> failed: <why>; the run
@@ -105,7 +144,9 @@ barca state backups --json
 ```
 
 `where` is `local`, `store` or `both`; `agree` (JSON) says whether both copies have the same
-size and digest (`null` with one copy). `host` and `project` (JSON) say who took it, and
+size and digest (`null` with one copy). `size_bytes` is the size of the database, also for a
+backup the store holds as changed pages; `base` (JSON) names the backup those pages apply to
+(`null` for a whole copy in the store, or none). `host` and `project` (JSON) say who took it, and
 `mine` whether it was this host and project directory (`null` for a backup from barca 0.28 or
 earlier). The `HOST` column shows another project directory on this host as `host:/path`. A store that cannot be listed is a warning on stderr and
 `store_error` in JSON; the local copies are still listed.
@@ -123,7 +164,12 @@ barca state restore --from 2026-10-14T18-01-10.907Z-3f9a1c2e
 
 Stop `barca get` and `barca run` in the project first. `restore` copies the chosen backup next
 to the database (the local copy when there is one, else the store's) and checks it before
-touching anything: a whole SQLite file, `PRAGMA integrity_check` answering `ok`, barca's `runs`
+touching anything. A backup the store holds as changed pages is rebuilt first: from the newest
+whole copy its chain reaches (a local copy with the digest the chain expects, else the store's),
+each `.pages` file is downloaded and applied in order, and the result must have the digest the
+chosen backup's sidecar records. A link that is missing (in neither place), a `.pages` file that
+is damaged or does not match its sidecar, and a rebuilt file with another digest are refused
+like any copy that fails the check, naming the link, with nothing changed. The check is then: a whole SQLite file, `PRAGMA integrity_check` answering `ok`, barca's `runs`
 and `materializations` tables, and a metadata format this barca can use (an older one is
 migrated). Then the current database, its write-ahead log folded in, moves to
 `.barca/metadata.db.pre-restore` (replacing an older one) and the copy takes its place. One line

@@ -231,6 +231,8 @@ def test_backup_list_fetch_and_stat_round_trip(backend, tmp_path):
     db, sidecar = _backup_files(tmp_path, "2026-10-14T18-02-11Z.db", data)
     assert _state.backup(db, sidecar, prefix, 5) == {
         "uploaded": "2026-10-14T18-02-11Z.db",
+        "form": "db",
+        "bytes": len(data),
         "removed": [],
         "others": [],
     }
@@ -246,6 +248,54 @@ def test_backup_list_fetch_and_stat_round_trip(backend, tmp_path):
     )["objects"]
     assert there["exists"] and there["size_bytes"] == len(data)
     assert not missing["exists"]
+
+
+def _pages_files(tmp_path, name: str, data: bytes, base: str, base_digest: str = "d"):
+    """A backup's changed pages and their sidecar, as Rust stages them (#1160)."""
+    pages = tmp_path / (name[: -len(".db")] + ".pages.tmp")
+    pages.write_bytes(data)
+    sidecar = tmp_path / (name[: -len(".db")] + ".pages-json.tmp")
+    side = {"run_id": "r1", "rows": 2, "digest": "d", "barca_version": "0", "db_format": 1}
+    side["delta"] = {"base": base, "base_digest": base_digest, "page_size": 4096}
+    sidecar.write_text(json.dumps(side))
+    return str(pages), str(sidecar)
+
+
+def test_changed_pages_are_uploaded_only_onto_a_base_the_store_holds(backend, tmp_path):
+    prefix = backend.make_uri(tmp_path)
+    names = [f"2026-10-14T18-02-1{i}.000Z-0000000{i}.db" for i in range(9)]
+    db, sidecar = _backup_files(tmp_path, names[0], b"whole" * 1000)
+    assert _state.backup(db, sidecar, prefix, 2)["form"] == "db"
+    # Onto a base the store holds with the expected digest: only the pages go up.
+    for i in range(1, 7):
+        db, sidecar = _backup_files(tmp_path, names[i], b"whole" * 1000)
+        pages, pages_side = _pages_files(tmp_path, names[i], b"p" * 10, names[i - 1])
+        done = _state.backup(db, sidecar, prefix, 2, pages, pages_side)
+        assert (done["form"], done["bytes"]) == ("pages", 10), done
+        # The two newest are kept, and every backup down to the whole copy they need.
+        assert done["removed"] == [], done
+    listed = _state.list_backups(prefix)["backups"]
+    assert [(b["name"], b["delta"]) for b in listed] == [
+        (n, i > 0) for i, n in reversed(list(enumerate(names[:7])))
+    ]
+    assert listed[0]["sidecar"]["delta"]["base"] == names[5]
+    out = tmp_path / "fetched.pages"
+    _state.fetch(f"{prefix}/{names[6][: -len('.db')]}.pages", str(out))
+    assert out.read_bytes() == b"p" * 10
+    # A base the store does not hold as expected (another digest): the whole copy goes up.
+    # The newest delta is still kept, so its chain stays too.
+    db, sidecar = _backup_files(tmp_path, names[7], b"whole" * 1000)
+    pages, pages_side = _pages_files(tmp_path, names[7], b"p" * 10, names[6], "other")
+    done = _state.backup(db, sidecar, prefix, 2, pages, pages_side)
+    assert (done["form"], done["removed"]) == ("db", []), done
+    # Once the kept ones need none of it, the old chain goes.
+    db, sidecar = _backup_files(tmp_path, names[8], b"whole" * 1000)
+    done = _state.backup(db, sidecar, prefix, 2)
+    assert done["removed"] == names[:7][::-1], done
+    assert [b["name"] for b in _state.list_backups(prefix)["backups"]] == [names[8], names[7]]
+    assert (
+        _state.stat([f"{prefix}/{names[6][: -len('.db')]}.pages"])["objects"][0]["exists"] is False
+    )
 
 
 def test_only_the_newest_backups_are_kept(backend, tmp_path):

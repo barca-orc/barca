@@ -278,3 +278,25 @@ How the implementation differs from the text above, deliberately:
 - Partitioned nodes get only the pending-upload `local_only` check.
 - `barca get` repairs its targets, not their whole upstream cone. A `mismatch` whose local copy
   is not the recorded one is left to the existing fetch, which takes the store's copy (#247).
+
+## Implementation notes (#1160, 0.52)
+
+The "Incremental backups" alternative of section 8 was revisited when a measured database was
+large: 604 MB uploaded in 23.7 s after a run that changed one 4-byte artifact.
+
+- Local copies stay whole. The store gets `<name>.pages`, the SQLite pages that differ from the
+  previous backup, when it holds that backup with the digest the pages were taken against; its
+  sidecar carries a `delta` object (`base`, `base_digest`, `page_size`, `pages`, `size_bytes`,
+  `depth`, `chain_bytes`), and `digest` stays the SHA-256 of the whole resulting database. The
+  page numbers are in the `.pages` file, not the sidecar, so listing reads small sidecars.
+- A whole copy is uploaded when there is no usable base, when more than 25 % of the pages
+  changed (`MAX_DELTA_PERCENT`), after 20 changed-page backups in a row (`FULL_EVERY`), or when
+  the chain's `.pages` files would together exceed the database.
+- Restore rebuilds from the newest whole copy the chain reaches (local first), applies each
+  `.pages` file, and checks the final digest before the existing validation; a missing or
+  damaged link is refused with nothing changed.
+- Store pruning keeps the five newest and every backup a kept one depends on. An older barca
+  lists only `.db` objects, so it neither restores nor prunes `.pages` files, and its pruning
+  can remove a base; the dependent backups are then refused on restore.
+- The whole local copy and its hash remain, so a backup still reads the database about three
+  times (copy, hash, page comparison) before uploading.

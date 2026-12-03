@@ -3670,7 +3670,10 @@ Each entry of `backups`, newest first: `index` (integer, 1 = newest), `name`
 `barca_version` (strings or `null`; from the backup's sidecar), `agree` (boolean when the
 backup is in both places, else `null`), and, additive in 0.29, `host` and `project` (strings,
 the host and absolute project directory that took it) and `mine` (boolean: this host and
-project directory), all `null` for a backup whose sidecar predates them. No backups is an empty
+project directory), all `null` for a backup whose sidecar predates them, and, additive in 0.52,
+`base` (string or `null`: the backup whose database the store's copy is the changed pages of;
+`null` for a whole copy). `size_bytes` is the database's size also when the store holds only
+its changed pages. No backups is an empty
 array, exit 0. A backup another host or project directory took after this one's newest adds a
 `[barca] warning: ...` line on stderr (not contract); the exit code is unchanged.
 
