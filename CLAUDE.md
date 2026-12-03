@@ -274,10 +274,12 @@ changes `site/` or `CHANGELOG.md` redeploys barca.sh.
   `CHANGELOG.md`) skips clippy, the wheel, Python and perf: its PR runs `checks` (which builds
   the site) and its merge group adds the Rust tests that read site pages
   (`scripts/ci-tier.py`). Nothing runs on push to main: main only
-  moves to a merge group's commit, which the queue has tested. The one exception is the
+  moves to a merge group's commit, which the queue has tested. The exceptions are the
   site: `.github/workflows/site.yml` deploys barca.sh when a commit on main changes `site/`
   or `CHANGELOG.md`, and uploads a preview of a PR that does, linked in a PR comment
-  (`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` secrets). A failure the full tier finds
+  (`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` secrets), and the release tag:
+  `.github/workflows/release-tag.yml` runs on a push to main that changes `pyproject.toml` and
+  tags a `chore(release): vX.Y.Z` commit. A failure the full tier finds
   on a release PR is in one of the PRs merged since the previous release. Details:
   `contributing/testing.md` on the site.
 - **Release**: `scripts/release.sh X.Y.Z`, from the trunk on an up-to-date main
