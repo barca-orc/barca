@@ -254,6 +254,14 @@ async fn named_catalog(
         resolve_nodes(cfg, nodes, &membership, shared, &mut catalog)
             .await
             .ok()?;
+    } else if Path::new(&cfg.db_path).exists() {
+        // What a status does before it reads. A file that is no database is refused, which
+        // is the whole graph's status to say; a database an earlier release wrote is
+        // completed (a complete one is left untouched), so barca's tables read as they did.
+        if crate::db::unusable_file(&cfg.db_path).is_some() {
+            return None;
+        }
+        crate::db::init_db(&cfg.db_path).await.ok()?;
     }
     catalog.duplicates = duplicates(&by_name);
     Some(catalog)

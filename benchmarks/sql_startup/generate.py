@@ -16,6 +16,9 @@ The shape of the project the issue measured: about 840 nodes, 200 of them partit
 - one `collect` fan-in per chain, then `--plain` unpartitioned assets in layers over them,
   each a json dict;
 - `big`: one parquet table of `--rows` rows, the table the timed query counts.
+
+Each chained asset takes the one before as an input it does not read, so filling the cache
+prints one unused-input warning per chained asset.
 """
 
 from __future__ import annotations

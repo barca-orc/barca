@@ -86,7 +86,7 @@ def tick() -> list:
 
 @task(inputs={"t": total})
 def check(t: list) -> dict:
-    return {"ok": True}
+    return {"ok": bool(t)}
 """
 
 # Every view, a join, barca's tables, and each way a query fails.
