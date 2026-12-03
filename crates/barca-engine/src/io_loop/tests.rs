@@ -1171,7 +1171,7 @@ async fn past_the_drain_deadline_the_step_running_ends_and_nothing_starts() {
     // The deadline passes while a runs; a ends, and b, ready, starts nothing.
     host.closed.store(true, std::sync::atomic::Ordering::SeqCst);
     pool.take_lease(0, "p.py:a", &coord).unwrap();
-    coord.record_output(first, serde_json::json!({}));
+    coord.record_output(first, crate::coordinator::tests_artifact(""));
     coord.on_item_completed(first);
     pool.assign_ready(&mut coord, &cost, &cancel).await;
     assert!(pool.workers[&0].leases.is_empty(), "b is not leased");
