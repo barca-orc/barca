@@ -2,6 +2,6 @@
 
 export type HeldWeight = { run_id: string, weight: number,
 /**
- * The memory estimates of the run's steps, in bytes (0 without a memory budget).
+ * The memory estimates of the run's steps, in bytes; absent without a memory budget.
  */
-memory_bytes: number, };
+memory_bytes?: number, };

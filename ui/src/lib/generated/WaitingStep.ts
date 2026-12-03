@@ -17,10 +17,10 @@ weight: number, waiting_seconds: number,
  */
 origin: Origin,
 /**
- * Under a memory budget, the step's memory estimate in bytes (at most the budget); `null`
- * without a budget or when the step has no estimate (#1152).
+ * Under a memory budget, the step's memory estimate in bytes (at most the budget), `null`
+ * when the step has none (#1152); absent without a budget.
  */
-memory_bytes: number | null,
+memory_bytes?: number | null,
 /**
  * Why it waits now: `weight` (its weight does not fit what is left of the capacity),
  * `memory` (its weight fits, its memory estimate does not fit what is left of the memory

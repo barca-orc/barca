@@ -249,20 +249,21 @@ pub struct CapacitySnapshot {
     pub scheduled_max_wait_seconds: Option<u64>,
     /// The weight the steps running now (or being leased) take, all runs together.
     pub in_use: u32,
-    /// The memory budget every run shares (`[server] memory_budget`), in bytes; `null` when
-    /// there is none (#1152).
-    #[serde(default)]
-    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    /// The memory budget every run shares (`[server] memory_budget`), in bytes (#1152). The
+    /// memory fields are absent without one: the view is what it was before memory counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<f64>"))]
     pub memory_budget: Option<u64>,
     /// Where `memory_budget` came from: `BARCA_SERVER_MEMORY_BUDGET` or `[server]
-    /// memory_budget`; `null` when there is none.
-    #[serde(default)]
+    /// memory_budget`; absent without a budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub memory_budget_source: Option<String>,
     /// The memory estimates of the steps running now (or being leased), all runs together, in
-    /// bytes: estimates from recorded peaks, not what the steps use now. 0 without a budget.
-    #[serde(default)]
-    #[cfg_attr(feature = "ts", ts(type = "number"))]
-    pub memory_in_use: u64,
+    /// bytes: estimates from recorded peaks, not what the steps use now. Absent without a budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<f64>"))]
+    pub memory_in_use: Option<u64>,
     /// The weight each run holds, by run id (runs holding nothing are left out).
     pub runs: Vec<HeldWeight>,
     /// The steps waiting for weight to come free, in the order they are admitted.
@@ -285,10 +286,10 @@ pub struct CapacitySnapshot {
 pub struct HeldWeight {
     pub run_id: String,
     pub weight: u32,
-    /// The memory estimates of the run's steps, in bytes (0 without a memory budget).
-    #[serde(default)]
-    #[cfg_attr(feature = "ts", ts(type = "number"))]
-    pub memory_bytes: u64,
+    /// The memory estimates of the run's steps, in bytes; absent without a memory budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<f64>"))]
+    pub memory_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -303,10 +304,10 @@ pub struct WaitingStep {
     /// Whether its run was requested or scheduled: under `requested_first`, a requested run's
     /// step goes ahead of a scheduled run's that has not waited `scheduled_max_wait_seconds`.
     pub origin: Origin,
-    /// Under a memory budget, the step's memory estimate in bytes (at most the budget); `null`
-    /// without a budget or when the step has no estimate (#1152).
-    #[serde(default)]
-    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    /// Under a memory budget, the step's memory estimate in bytes (at most the budget), `null`
+    /// when the step has none (#1152); absent without a budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null", optional))]
     pub memory_bytes: Option<u64>,
     /// Why it waits now: `weight` (its weight does not fit what is left of the capacity),
     /// `memory` (its weight fits, its memory estimate does not fit what is left of the memory
@@ -792,7 +793,7 @@ impl SharedCapacity {
             in_use: inner.in_use,
             memory_budget: self.memory_budget(),
             memory_budget_source: self.memory_budget.map(|(_, source)| source.to_string()),
-            memory_in_use: inner.memory_in_use,
+            memory_in_use: self.memory_budget.map(|_| inner.memory_in_use),
             runs: inner
                 .held
                 .iter()
@@ -800,7 +801,7 @@ impl SharedCapacity {
                 .map(|(run_id, held)| HeldWeight {
                     run_id: run_id.clone(),
                     weight: held.weight,
-                    memory_bytes: held.memory,
+                    memory_bytes: self.memory_budget.map(|_| held.memory),
                 })
                 .collect(),
             waiting: at
@@ -919,7 +920,7 @@ mod tests {
             [HeldWeight {
                 run_id: "c".into(),
                 weight: 1,
-                memory_bytes: 0,
+                memory_bytes: None,
             }]
         );
     }
@@ -1779,14 +1780,14 @@ mod tests {
         let s = cap.snapshot();
         assert_eq!(
             (s.in_use, s.memory_in_use, s.memory_budget),
-            (1, 6, Some(10))
+            (1, Some(6), Some(10))
         );
         assert_eq!(s.waiting[0].memory_bytes, Some(6));
-        assert_eq!(s.runs[0].memory_bytes, 6);
+        assert_eq!(s.runs[0].memory_bytes, Some(6));
         // a's step ends: b's estimate fits now.
         cap.release_load("a", load(1, 6));
         assert!(cap.ask("b", "big", load(1, 6)));
-        assert_eq!(cap.snapshot().memory_in_use, 6);
+        assert_eq!(cap.snapshot().memory_in_use, Some(6));
     }
 
     #[test]
@@ -1795,7 +1796,7 @@ mod tests {
         assert!(cap.ask("a", "x", load(1, 4)));
         assert!(cap.ask("b", "y", load(1, 4)));
         assert!(!cap.ask("c", "z", load(1, 4)), "4 + 4 + 4 of 10");
-        assert_eq!(cap.snapshot().memory_in_use, 8);
+        assert_eq!(cap.snapshot().memory_in_use, Some(8));
     }
 
     #[test]
@@ -1817,7 +1818,7 @@ mod tests {
         cap.release_load("a", load(1, 2));
         assert!(cap.ask("b", "huge", load(1, 25)));
         // It counts as the whole budget: a step with an estimate waits for it.
-        assert_eq!(cap.snapshot().memory_in_use, 10);
+        assert_eq!(cap.snapshot().memory_in_use, Some(10));
         assert!(!cap.ask("a", "small", load(1, 2)));
         cap.release_load("b", load(1, 10));
         assert!(cap.ask("a", "small", load(1, 2)));
@@ -1863,7 +1864,7 @@ mod tests {
         cap.release_load("o", load(1, 3));
         assert!(cap.ask("p", "branch", load(1, 4)));
         let s = cap.snapshot();
-        assert_eq!(s.memory_in_use, 10);
+        assert_eq!(s.memory_in_use, Some(10));
         // The branch ends and the parent resumes: its memory is running again.
         cap.release_load(
             "p",
@@ -1874,11 +1875,11 @@ mod tests {
             },
         );
         cap.force_load("p", load(1, 0));
-        assert_eq!(cap.snapshot().memory_in_use, 6);
+        assert_eq!(cap.snapshot().memory_in_use, Some(6));
         assert!(!cap.ask("o", "other", load(1, 6)));
         cap.leave("p");
         let s = cap.snapshot();
-        assert_eq!((s.in_use, s.memory_in_use), (0, 0));
+        assert_eq!((s.in_use, s.memory_in_use), (0, Some(0)));
         assert!(cap.ask("o", "other", load(1, 6)));
     }
 
@@ -1907,6 +1908,9 @@ mod tests {
         assert!(cap.ask("a", "x", load(1, cap.memory_of(1 << 40))));
         assert!(cap.ask("b", "y", load(1, cap.memory_of(1 << 40))));
         let s = cap.snapshot();
-        assert_eq!((s.memory_budget, s.memory_in_use), (None, 0));
+        assert_eq!((s.memory_budget, s.memory_in_use), (None, None));
+        // Without a budget the view has no memory field at all: what it was before #1152.
+        let json = serde_json::to_value(&s).unwrap();
+        assert!(!json.to_string().contains("memory"), "{json}");
     }
 }

@@ -5313,22 +5313,19 @@ components:
           minimum: 0
           description: The weight the running steps of every run take together.
         memory_budget:
+          type: integer
+          minimum: 1
           description: The memory budget every run shares in bytes ([server] memory_budget,
-            BARCA_SERVER_MEMORY_BUDGET); null without one. Experimental (#1152).
-          anyOf:
-          - type: 'null'
-          - type: integer
-            minimum: 1
+            BARCA_SERVER_MEMORY_BUDGET). The memory fields here and in runs and waiting are
+            absent without one. Experimental (#1152).
         memory_budget_source:
-          description: Where memory_budget came from; null without one.
-          anyOf:
-          - type: 'null'
-          - type: string
+          type: string
+          description: Where memory_budget came from; absent without a memory budget.
         memory_in_use:
           type: integer
           minimum: 0
           description: The memory estimates of the running steps of every run together, in bytes
-            (estimates from recorded peaks, not a measurement); 0 without a memory budget.
+            (estimates from recorded peaks, not a measurement); absent without a memory budget.
         runs:
           type: array
           description: What each run holds.
@@ -5347,7 +5344,8 @@ components:
               memory_bytes:
                 type: integer
                 minimum: 0
-                description: The memory estimates of the run's steps; 0 without a memory budget.
+                description: The memory estimates of the run's steps; absent without a memory
+                  budget.
         waiting:
           type: array
           description: The steps waiting for capacity, in the order they are admitted.
@@ -5380,7 +5378,7 @@ components:
                   queue last (queue of POST /runs), requested for any other.
               memory_bytes:
                 description: Under a memory budget, the step's memory estimate in bytes (at most
-                  the budget); null without a budget or an estimate.
+                  the budget), null when it has none; absent without a memory budget.
                 anyOf:
                 - type: 'null'
                 - type: integer

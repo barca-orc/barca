@@ -26,6 +26,8 @@ Normalized, because they differ by design (the declared differences, listed in
 - The hint of `barca history RUN_ID` names the server it read (`--server <url>`): dropped.
 - The commands of a rollup root's action (`roots[].action.command` and `run_once`) end in
   `--server` when a server answered, so the run joins that server's queue: the suffix is dropped.
+- A dry run's `memory` estimate is a recorded peak RSS, measured per process: its `bytes` read
+  `<rss>` (its presence, `observations` and `source` still compare).
 - `disk_usage` measures each host's storage and cache budget, not graph equivalence. Its
   fields and accounting invariants are checked, then host-specific counts are normalized.
 
@@ -228,6 +230,12 @@ def _value(v, roots: list[str], key: str = ""):
         return [None if x is None else f"<{key}>" for x in v]
     if key == "attempted_base":
         return "<t>"
+    if key == "memory" and isinstance(v, dict) and "bytes" in v:
+        # A dry run's memory estimate (#1152) is a recorded peak RSS, measured per process like
+        # `*_rss_bytes`: its bytes differ between the two copies' runs. That it is there, how
+        # many peaks it rests on and where they come from must agree.
+        assert isinstance(v["bytes"], int) and v["bytes"] > 0, v
+        v = {**v, "bytes": "<rss>"}
     if isinstance(v, dict) and v.get("partitioned") is True:
         v = {**v, "last_materialization": "<key>", "shape": "<key>"}
     if isinstance(v, dict):
