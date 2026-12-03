@@ -3,6 +3,10 @@ name: Release tag
 # When a release PR (branch release/vX.Y.Z, opened by scripts/release.sh) merges into main,
 # tag its merge commit vX.Y.Z and start the release workflow on that tag.
 #
+# The merge queue squash-merges the release PR as one commit on main whose subject is
+# `chore(release): vX.Y.Z (#N)` and which bumps pyproject.toml; that push is the trigger. The
+# subject and the version in pyproject.toml must agree, so an ordinary commit is never tagged.
+#
 # A tag pushed with the workflow's GITHUB_TOKEN does not trigger `on: push: tags` workflows,
 # so release.yml is started with `workflow_dispatch` on the tag ref instead (dispatch is the
 # one event GITHUB_TOKEN may trigger). That run has github.ref refs/tags/vX.Y.Z,
@@ -10,13 +14,14 @@ name: Release tag
 # (GitHub Release, PyPI, barca.sh, published-artifact checks) runs exactly as for
 # `git push origin vX.Y.Z`. If the tag already exists (pushed by hand), nothing is done.
 #
-# pull_request_target runs this file as it is on main, with a token that can push; it never
-# checks out or runs code from the PR branch, only the merge commit already on main.
+# This used to run on `pull_request_target: closed`. Since 2 December 2026 GitHub blocks that
+# event on public repositories unless an Actions event policy allows it, so every run ended in
+# startup_failure; a push to main needs no such policy and runs no code from a PR branch.
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [main]
+    paths: ["pyproject.toml"]
 
 permissions:
   contents: read
@@ -28,9 +33,7 @@ concurrency:
 jobs:
   tag:
     if: >-
-      github.event.pull_request.merged == true &&
-      startsWith(github.event.pull_request.head.ref, 'release/v') &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      startsWith(github.event.head_commit.message, 'chore(release): v')
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -39,22 +42,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0   # tags and main, to check the commit is on main
       - name: Tag the merge commit and start the release
         env:
           GH_TOKEN: ${{ github.token }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          TAG="${HEAD_REF#release/}"
-          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::release branch $HEAD_REF does not name a version release/vX.Y.Z"; exit 1
+          SUBJECT=$(git log -1 --format=%s "$SHA")
+          if ! [[ "$SUBJECT" =~ ^chore\(release\):\ (v[0-9]+\.[0-9]+\.[0-9]+)(\ \(#[0-9]+\))?$ ]]; then
+            echo "::error::commit subject '$SUBJECT' does not name a version chore(release): vX.Y.Z"; exit 1
           fi
+          TAG="${BASH_REMATCH[1]}"
           VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           if [ "$TAG" != "v$VERSION" ]; then
-            echo "::error::branch $HEAD_REF but pyproject.toml at $SHA has version $VERSION; not tagging"; exit 1
+            echo "::error::commit says $TAG but pyproject.toml at $SHA has version $VERSION; not tagging"; exit 1
           fi
           git merge-base --is-ancestor "$SHA" origin/main || { echo "::error::$SHA is not on main"; exit 1; }
           python3 scripts/changelog-section.py "$VERSION" > /dev/null
