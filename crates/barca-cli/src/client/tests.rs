@@ -97,3 +97,52 @@ fn node_ids_are_filtered_by_file_and_encoded() {
     assert!(in_files("b.py:x", &[]));
     assert_eq!(encode("sub/a.py:x y"), "sub%2Fa.py:x%20y");
 }
+
+/// A server that accepts the connection and never answers (#1082): the request gives up after
+/// `[server] request_timeout_seconds`, and the error says the server did not answer within
+/// that many seconds, that it may be slow rather than down, and which setting waits longer.
+/// The project server's health check gives up after `health_timeout_seconds` the same way.
+#[tokio::test]
+async fn a_server_that_does_not_answer_is_given_the_configured_wait() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    // Hold every connection open without a byte of answer.
+    let task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let waits = barca_service::config::ClientWaits {
+        request_secs: 1,
+        health_secs: 1,
+    };
+    let server = Server {
+        http: transport::Http::new(&url, None, Duration::from_secs(waits.request_secs)).unwrap(),
+        url: url.clone(),
+        shown_url: url,
+        source: None,
+        implicit: false,
+        project: false,
+        waits,
+    };
+    let started = std::time::Instant::now();
+    let Err(err) = server.health(None).await else {
+        panic!("a server that never answers cannot be healthy")
+    };
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(900) && waited < Duration::from_secs(10),
+        "{waited:?}"
+    );
+    assert_eq!(err.code(), 3, "the server, not the command, failed");
+    let text = err.render(false);
+    assert!(text.contains("did not answer within 1 s"), "{text}");
+    assert!(text.contains("slow rather than down"), "{text}");
+    assert!(text.contains("BARCA_SERVER_REQUEST_TIMEOUT"), "{text}");
+    assert!(text.contains("[server] request_timeout_seconds"), "{text}");
+    let why = server.answers().await.unwrap_err();
+    assert!(why.contains("within 1 s"), "{why}");
+    assert!(why.contains("[server] health_timeout_seconds"), "{why}");
+    task.abort();
+}

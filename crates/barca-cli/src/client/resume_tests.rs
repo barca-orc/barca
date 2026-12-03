@@ -90,6 +90,10 @@ async fn mock(handler: impl Fn(&str) -> Reply + Send + 'static) -> Mock {
             source: None,
             implicit: false,
             project: false,
+            waits: barca_service::config::ClientWaits {
+                request_secs: 30,
+                health_secs: 5,
+            },
         },
         calls,
         task,

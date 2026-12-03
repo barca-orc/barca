@@ -549,3 +549,16 @@ def test_periodic_gc_collects_generations_from_previous_deploys(tmp_path, serve)
     manual = gc(tmp_path, "--dry-run")
     assert not any(e["tier"] == "superseded" for e in manual["evicted"]), manual
     assert server.get("/health")["status"] == "ok"
+
+
+def test_an_invalid_metadata_share_is_a_usage_error_naming_where_it_came_from(project):
+    # `[cache] metadata_max_size` takes the values of `max_size` (#1082).
+    out = barca(
+        project, "get", "report", "pipeline.py", code=2, BARCA_CACHE_METADATA_MAX_SIZE="lots"
+    )
+    assert "BARCA_CACHE_METADATA_MAX_SIZE: invalid cache size 'lots'" in out.stderr
+    (project / "barca.toml").write_text('[cache]\nmetadata_max_size = "20XB"\n')
+    out = barca(project, "get", "report", "pipeline.py", code=2)
+    assert "[cache] metadata_max_size: invalid cache size '20XB'" in out.stderr
+    (project / "barca.toml").write_text('[cache]\nmetadata_max_size = "2GB"\n')
+    barca(project, "get", "report", "pipeline.py")

@@ -439,13 +439,15 @@ pub struct MetadataTrim {
 }
 
 impl TrimMemory {
-    fn report(&self) -> MetadataTrim {
+    /// The pass, read against the share in effect now (`allowance`): a share raised since the
+    /// pass can leave the database within it.
+    fn report(&self, allowance: u64) -> MetadataTrim {
         let o = &self.outcome;
-        let reason = trim_reason(o, self.allowance_bytes);
+        let reason = trim_reason(o, allowance);
         MetadataTrim {
             env: self.env.clone(),
             at: barca_model::time::rfc3339(self.at as i64),
-            allowance_bytes: self.allowance_bytes,
+            allowance_bytes: allowance,
             before_bytes: o.before_bytes,
             after_bytes: o.after_bytes,
             used_after_bytes: o.used_after_bytes,
@@ -482,15 +484,62 @@ pub fn disk_usage(cfg: &ResolvedConfig) -> DiskUsage {
     let Ok(project) = Project::here() else {
         return DiskUsage::default();
     };
-    disk_usage_in(&project, cfg.cache_max_size)
+    disk_usage_in(&project, Limits::of(cfg))
 }
 
-fn disk_usage_in(project: &Project, max_size: MaxSize) -> DiskUsage {
+/// `[cache] max_size` and the metadata database's share of it (`[cache] metadata_max_size`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Limits {
+    pub max_size: MaxSize,
+    /// `None`: [`barca_db::metadata_size::allowance`] of the limit.
+    pub metadata_max_size: Option<MaxSize>,
+}
+
+impl From<MaxSize> for Limits {
+    fn from(max_size: MaxSize) -> Self {
+        Self {
+            max_size,
+            metadata_max_size: None,
+        }
+    }
+}
+
+impl Limits {
+    fn of(cfg: &ResolvedConfig) -> Self {
+        Self {
+            max_size: cfg.cache_max_size,
+            metadata_max_size: cfg.cache_metadata_max_size,
+        }
+    }
+
+    /// What the metadata database may use, given the resolved `limit`: the configured share
+    /// (`off`: no share, never trimmed for size), else 10% of the limit, at most 1 GiB. A
+    /// percentage whose filesystem cannot be read falls back to the default.
+    fn metadata_allowance(&self, barca: &Path, limit: Option<u64>) -> u64 {
+        match self.metadata_max_size {
+            Some(MaxSize::Off) => u64::MAX,
+            Some(share) => share
+                .resolve(barca)
+                .unwrap_or_else(|| barca_db::metadata_size::allowance(limit)),
+            None => barca_db::metadata_size::allowance(limit),
+        }
+    }
+}
+
+fn disk_usage_in(project: &Project, limits: impl Into<Limits>) -> DiskUsage {
+    let limits = limits.into();
+    let max_size = limits.max_size;
     let backup_bytes = measure_backups(project);
     let state = read_state(project);
+    let allowance = limits.metadata_allowance(&project.barca, max_size.resolve(&project.barca));
     let metadata_trim = state
         .as_ref()
-        .map(|s| s.metadata_trim.values().map(TrimMemory::report).collect())
+        .map(|s| {
+            s.metadata_trim
+                .values()
+                .map(|m| m.report(allowance))
+                .collect()
+        })
         .unwrap_or_default();
     let budget_bytes = state
         .and_then(|s| s.measurement)
@@ -1793,7 +1842,7 @@ async fn check_after(cfg: &ResolvedConfig, own: &Own, pin: Option<&Pin>) -> Opti
         return None;
     }
     let started = Instant::now();
-    let checked = off_the_event_loop(check(cfg.cache_max_size, own, pin)).await;
+    let checked = off_the_event_loop(check(Limits::of(cfg), own, pin)).await;
     if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
         barca_model::errln!(
             "[trace] cache size check {:.1}ms",
@@ -1906,13 +1955,12 @@ fn db_and_log_bytes(db_path: &str) -> u64 {
 async fn trim_metadata(
     project: &Project,
     envs: &[EnvDb],
-    limit: Option<u64>,
+    allowance: u64,
     time: Option<Duration>,
     serving: bool,
     watch: &barca_db::metadata_size::Watch,
 ) -> bool {
     let mut under_way = false;
-    let allowance = barca_db::metadata_size::allowance(limit);
     for env in envs {
         let size = std::fs::metadata(&env.db_path).map_or(0, |m| m.len());
         if size <= allowance {
@@ -2061,10 +2109,10 @@ async fn trim_metadata(
 /// must free: the DB is [`trim_metadata`]'s to shrink, and deleting artifacts cannot do it, so
 /// counting it would delete artifacts that fit (a 41 GB file against a 13 GB limit evicts them
 /// all). Artifacts stay within the limit less the DB's share either way.
-fn metadata_excess(envs: &[EnvDb], limit: Option<u64>) -> u64 {
+fn metadata_excess(envs: &[EnvDb], allowance: u64) -> u64 {
     // Under this a database is little more than its schema, which no trim can remove.
     const SMALL: u64 = 1 << 20;
-    let allowance = barca_db::metadata_size::allowance(limit).max(SMALL);
+    let allowance = allowance.max(SMALL);
     envs.iter()
         .map(|env| {
             let bytes = |path: &str| std::fs::metadata(path).map_or(0, |m| m.len());
@@ -2079,11 +2127,11 @@ pub async fn checkpoint(cfg: &ResolvedConfig) -> Option<CacheReport> {
 }
 
 async fn check(
-    max_size: MaxSize,
+    limits: Limits,
     own: &Own,
     pin: Option<&Pin>,
 ) -> Result<Option<CacheReport>, BarcaError> {
-    check_in(&Project::here()?, max_size, own, pin).await
+    check_in(&Project::here()?, limits, own, pin).await
 }
 
 /// The `.barca/` directories this process is surveying now ([`check_in`]).
@@ -2113,16 +2161,18 @@ impl Drop for Surveying {
 
 async fn check_in(
     project: &Project,
-    max_size: MaxSize,
+    limits: impl Into<Limits>,
     own: &Own,
     pin: Option<&Pin>,
 ) -> Result<Option<CacheReport>, BarcaError> {
     if !project.barca.is_dir() {
         return Ok(None);
     }
-    let Some(limit) = max_size.resolve(&project.barca) else {
+    let limits = limits.into();
+    let Some(limit) = limits.max_size.resolve(&project.barca) else {
         return Ok(None);
     };
+    let allowance = limits.metadata_allowance(&project.barca, Some(limit));
     let envs = envs(project);
     let serving = SERVING.load(Ordering::Relaxed);
     // A server's runs are all in this process: the pass asks what they hold before each batch
@@ -2144,7 +2194,7 @@ async fn check_in(
     if trim_metadata(
         project,
         &envs,
-        Some(limit),
+        allowance,
         Some(AFTER_COMMAND_BUDGET),
         serving,
         &watch,
@@ -2177,7 +2227,7 @@ async fn check_in(
         let measured = estimate(project, &envs, state).await?;
         let size = measured
             .budget_bytes()
-            .saturating_sub(metadata_excess(&envs, Some(limit)));
+            .saturating_sub(metadata_excess(&envs, allowance));
         remember(measured.size_bytes, limit);
         if size <= limit {
             checked(project, size, limit);
@@ -2198,7 +2248,7 @@ async fn check_in(
     let budget_bytes = survey
         .total
         .saturating_sub(backup_bytes)
-        .saturating_sub(metadata_excess(&envs, Some(limit)));
+        .saturating_sub(metadata_excess(&envs, allowance));
     remember(survey.total, limit);
     if budget_bytes <= limit {
         checked(project, budget_bytes, limit);
@@ -2482,16 +2532,18 @@ pub struct GcResult {
 /// `barca gc`: evict now, to [`LOW_WATERMARK_PERCENT`] of the limit, or with the limit off
 /// every leftover and superseded result. A metadata DB that cannot be read is an error.
 pub async fn gc(cfg: &ResolvedConfig, opts: &GcOptions) -> Result<GcResult, BarcaError> {
-    gc_in(&Project::here()?, cfg.cache_max_size, opts).await
+    gc_in(&Project::here()?, Limits::of(cfg), opts).await
 }
 
 async fn gc_in(
     project: &Project,
-    configured: MaxSize,
+    configured: impl Into<Limits>,
     opts: &GcOptions,
 ) -> Result<GcResult, BarcaError> {
-    let max_size = opts.max_size.unwrap_or(configured);
+    let configured = configured.into();
+    let max_size = opts.max_size.unwrap_or(configured.max_size);
     let limit = max_size.resolve(&project.barca);
+    let allowance = configured.metadata_allowance(&project.barca, limit);
     if matches!(max_size, MaxSize::Percent(_)) && limit.is_none() {
         return Err(BarcaError::Other(format!(
             "cannot read the size of the filesystem {} is on, so a limit of {} cannot be \
@@ -2510,7 +2562,7 @@ async fn gc_in(
             stop: opts.stop.clone(),
             held: None,
         };
-        trim_metadata(project, &envs, limit, None, false, &watch).await;
+        trim_metadata(project, &envs, allowance, None, false, &watch).await;
         // Ctrl-C during the metadata pass: what it cleared is kept, nothing is evicted, and
         // the next `barca gc` goes on from there.
         if opts
@@ -2546,7 +2598,7 @@ async fn gc_in(
         }
     };
     let plan = plan::plan(
-        budget_before_bytes.saturating_sub(metadata_excess(&envs, limit)),
+        budget_before_bytes.saturating_sub(metadata_excess(&envs, allowance)),
         &survey.rows,
         &survey.leftovers,
         &protect,

@@ -119,11 +119,29 @@ protection without stopping the server or taking its metadata lock from a second
 ## The metadata database
 
 Each environment's database may use a tenth of the limit, at most
-1 GiB. When its file is past that, barca trims it down to 80% of its share, at the same moments as
+1 GiB, unless `[cache] metadata_max_size` (or `BARCA_CACHE_METADATA_MAX_SIZE`, which wins) sets
+its share:
+
+```toml
+[cache]
+max_size = "40GB"
+metadata_max_size = "4GB"   # the values of max_size: bytes, "1%" of the filesystem, or "off"
+```
+
+Raise it when a project's retained history (the last 1000 runs and their logs, every node's
+latest results) is larger than 1 GiB, so trims stop reporting `nothing_eligible`; the share is
+still counted in `max_size`, so artifacts get less room. `"off"` gives the database no share: it
+is never trimmed for its size, and all of it counts against `max_size`, so eviction removes
+artifacts to make room for it. An invalid value is a usage error (exit 2) naming where it came
+from. `disk_usage.metadata_trim[].allowance_bytes` in `barca status --json` is the share in
+effect now, and the last pass's `reason` is read against it.
+
+When its file is past its share, barca trims it down to 80% of its share, at the same moments as
 eviction and for at most 5 seconds at a time, and nothing is evicted in a check that ran out of
 that time still trimming. Eviction counts a database as at most its share, so one past it never
 deletes artifacts that fit: `.barca/` can exceed the limit by what the database holds past its
-share until a trim gets it back. `barca gc` trims until done, and `barca gc --dry-run` trims nothing. With the limit `off` only `barca gc` trims, to 1 GiB. The order:
+share until a trim gets it back. `barca gc` trims until done, and `barca gc --dry-run` trims nothing. With the limit `off` only `barca gc` trims, to 1 GiB (or to
+`metadata_max_size`). The order:
 
 | Order | What goes | What you notice |
 |---|---|---|
