@@ -617,10 +617,17 @@ async fn routine_backups(
 /// the backup the drain timeout (at least 5 s). Stopping runs takes well under a second unless
 /// a step ignores SIGTERM; a run that has not recorded itself when its time is up is found
 /// `draining` by the next server and put back in the queue.
+///
+/// When the drain timeout passes, the first half of the runs' part is `finish` (#951): the
+/// runs start no new step, and the steps they are running get that long to finish before
+/// they are stopped. It comes out of the runs' part, so the grace period a supervisor must
+/// give is unchanged. A drain timeout of 0 stops them at once (no `finish`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StopBudget {
     pub drain: std::time::Duration,
     pub runs: std::time::Duration,
+    /// The part of `runs` the steps running get to finish after the drain timeout.
+    pub finish: std::time::Duration,
     pub connections: std::time::Duration,
     /// The last backup's budget; it counts only with a store.
     pub backup: std::time::Duration,
@@ -640,9 +647,15 @@ impl StopBudget {
             Duration::from_secs(1)
         };
         let backup = drain.clamp(Duration::from_secs(5), barca_service::backup::BUDGET);
+        let finish = if drain_secs == 0 {
+            Duration::ZERO
+        } else {
+            runs / 2
+        };
         Self {
             drain,
             runs,
+            finish,
             connections,
             backup,
             with_backup,
@@ -750,6 +763,20 @@ fn runs_in_flight(state: &AppState) -> usize {
         .count()
 }
 
+/// Returns once no run in flight has a step running on a worker (checked every 20 ms).
+async fn no_step_running(state: &AppState) {
+    loop {
+        let running = state.runs.registry.iter().any(|r| {
+            r.status == run_model::RunStatus::Running
+                && !state.runs.shared_steps.executing(&r.handle).is_empty()
+        });
+        if !running {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// Runs waiting in the queue.
 fn runs_queued(state: &AppState) -> usize {
     // Waiting in the queue, or put back in it by this drain.
@@ -841,11 +868,43 @@ async fn drain_then_stop(
         Requeue,
         Cancel(String),
     }
-    let stop = tokio::select! {
+    tokio::pin!(again);
+    let mut stop = tokio::select! {
         _ = state.runs.tasks.wait() => None,
         _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => Some(Stop::Requeue),
-        name = again => Some(Stop::Cancel(format!("{name} received again"))),
+        name = &mut again => Some(Stop::Cancel(format!("{name} received again"))),
     };
+    // Past the deadline the runs start no new step, and the steps they are running get
+    // `budget.finish` to finish: a step that does is kept, and not computed again after the
+    // restart (#951). It ends early when no run has a step running.
+    let mut finishing = std::time::Duration::ZERO;
+    if matches!(stop, Some(Stop::Requeue)) && !budget.finish.is_zero() {
+        let n = runs_in_flight(state);
+        if n > 0 {
+            barca_service::errln!(
+                "[barca] the drain timeout ({secs}s) passed: {} no new step; waiting up to {}s \
+                 for the steps running to finish",
+                if n == 1 {
+                    "the run in flight starts"
+                } else {
+                    "the runs in flight start"
+                },
+                budget.finish.as_secs_f64(),
+            );
+        }
+        state
+            .lifecycle
+            .stop_starting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let began = tokio::time::Instant::now();
+        stop = tokio::select! {
+            _ = state.runs.tasks.wait() => None,
+            _ = tokio::time::sleep(budget.finish) => stop,
+            _ = no_step_running(state) => stop,
+            name = &mut again => Some(Stop::Cancel(format!("{name} received again"))),
+        };
+        finishing = began.elapsed();
+    }
     let stopped = match stop {
         None => {
             if in_flight > 0 {
@@ -887,7 +946,11 @@ async fn drain_then_stop(
         }
     };
     state.lifecycle.shutdown.cancel();
-    let _ = tokio::time::timeout(budget.runs, state.runs.tasks.wait()).await;
+    let _ = tokio::time::timeout(
+        budget.runs.saturating_sub(finishing),
+        state.runs.tasks.wait(),
+    )
+    .await;
     let queued = runs_queued(state);
     if queued > 0 {
         barca_service::errln!(
@@ -971,6 +1034,26 @@ mod tests {
         assert_eq!(StopBudget::of(0, false, true).grace_secs(), 6);
         // Long drains keep the full budgets.
         assert_eq!(StopBudget::of(300, false, false).after_drain_secs(), 12);
+    }
+
+    #[test]
+    fn the_steps_running_finish_within_the_runs_part_of_the_budget() {
+        use std::time::Duration;
+        // Half of the runs' part, so the grace period a supervisor gives is unchanged.
+        assert_eq!(
+            StopBudget::of(30, false, false).finish,
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            StopBudget::of(5, false, false).finish,
+            Duration::from_millis(1250)
+        );
+        assert_eq!(
+            StopBudget::of(2, false, false).finish,
+            Duration::from_secs(1)
+        );
+        // 0 stops them at once.
+        assert_eq!(StopBudget::of(0, false, false).finish, Duration::ZERO);
     }
 
     #[test]

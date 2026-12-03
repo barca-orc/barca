@@ -97,6 +97,10 @@ pub struct Lifecycle {
     /// Why the server cancelled its runs (`server shutdown`), set before [`Self::shutdown`]
     /// is cancelled. Every run executes inside its scope, so the run records the reason.
     pub cancel_reason: barca_service::interrupt::CancelReason,
+    /// Set when the drain timeout passes: the runs in flight start no new step, and the steps
+    /// they are running get the stop budget's `finish` to finish before [`Self::shutdown`]
+    /// stops them (#951).
+    pub stop_starting: Arc<std::sync::atomic::AtomicBool>,
     /// When this server started (unix seconds), for `GET /project`'s `deployed_at`.
     pub started_at: i64,
     /// The same, RFC 3339 with milliseconds (`GET /health` `started_at`): a client that
@@ -218,6 +222,7 @@ impl AppState {
                 shutdown: CancellationToken::new(),
                 draining: CancellationToken::new(),
                 cancel_reason: barca_service::interrupt::CancelReason::new(),
+                stop_starting: Arc::default(),
                 started_at: now.timestamp(),
                 started: now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             },

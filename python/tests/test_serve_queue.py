@@ -708,3 +708,54 @@ def item(key: str) -> int:
     again = restarted.finished(restarted.submit("item", "get")["run_id"])
     assert again["run"]["status"] == "success", again
     assert started(project, "retry") == 2, "the successful retry must be cached"
+
+
+# ─── the drain timeout lets the steps running finish (#951) ─────────────────
+
+FINISHING = """
+import time
+
+from barca import asset
+
+
+def started(name):
+    with open(f"{name}.starts", "a") as f:
+        f.write("start\\n")
+
+
+@asset()
+def slow() -> int:
+    started("slow")
+    time.sleep(2.5)
+    return 1
+
+
+@asset(inputs={"slow": slow})
+def after(slow: int) -> int:
+    started("after")
+    return slow + 1
+"""
+
+
+def test_a_step_running_at_the_drain_timeout_finishes_and_is_not_run_again(project, serve):
+    """Past the drain timeout (2 s) the run starts no new step, and `slow`, still running, gets
+    the stop budget's `finish` (1 s) to end. It does at 2.5 s: kept, and the requeued run
+    executes only `after` after the restart."""
+    (project / "pipeline.py").write_text(FINISHING)
+    server = serve("--no-schedule", "--drain-timeout", "2")
+    run_id = server.submit("after", "get")["run_id"]
+    wait_until(lambda: started(project, "slow") > 0, "slow to start")
+    assert server.stop() == 0, server.stderr
+    log = server.stderr
+    assert (
+        "the drain timeout (2s) passed: the run in flight starts no new step; waiting up to 1s "
+        "for the steps running to finish" in log
+    ), log
+    assert f"[barca] run {run_id} stopped and put back in the queue" in log, log
+    assert started(project, "after") == 0, "no step starts past the drain timeout"
+
+    restarted = serve("--no-schedule")
+    run = restarted.finished(run_id)
+    assert run["run"]["status"] == "success", run
+    assert started(project, "slow") == 1, "finished in the drain, reused after the restart"
+    assert started(project, "after") == 1

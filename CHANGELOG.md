@@ -28,6 +28,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Bug Fixes
 
+- **A server's drain lets the steps running finish before it stops its runs (#951).** When
+  `drain_timeout` passed, `barca serve` cancelled every run in flight at once, so a step a
+  second from done was lost and executed again after the restart. Now the runs start no new
+  step at the deadline, and the steps already running get half of the time the runs have to
+  stop (a quarter of the drain timeout, from 1 s to 5 s; 5 s by default; none with
+  `--drain-timeout 0`) to finish; one that does is kept and
+  reused by the requeued run. The time comes out of the existing stop budget, so the stop grace
+  a supervisor must give is unchanged.
 - **A tick no longer recomputes a target whose file is gone and that nothing reads (#1129).**
   Under `barca serve` a scheduled tick treated each of its targets as an output returned to a
   caller, so a target whose artifact was evicted or deleted was fetched or computed again on

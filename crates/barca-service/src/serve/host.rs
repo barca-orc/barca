@@ -2,6 +2,7 @@
 //! and its in-flight asset steps.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::capacity::{Origin, SharedCapacity};
 use super::claims::{self, Claim, SharedSteps};
@@ -19,6 +20,8 @@ pub struct ServeHost {
     started: u64,
     /// Where the run came from: a requested run's ready steps go ahead of a scheduled run's.
     origin: Origin,
+    /// Set by a draining server whose deadline passed: the run starts no new step (#951).
+    stop_starting: Option<Arc<AtomicBool>>,
 }
 
 impl ServeHost {
@@ -34,7 +37,15 @@ impl ServeHost {
             steps,
             started,
             origin,
+            stop_starting: None,
         }
+    }
+
+    /// The run starts no new step once `flag` is set ([`RunHost::starts_steps`]); the steps it
+    /// is running go on.
+    pub fn stop_starting_on(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.stop_starting = Some(flag);
+        self
     }
 }
 
@@ -51,6 +62,12 @@ impl RunHost for ServeHost {
     }
     fn server_owned(&self) -> bool {
         true
+    }
+    fn starts_steps(&self) -> bool {
+        !self
+            .stop_starting
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
     fn shared_capacity(&self) -> Option<SharedBudget> {
         self.capacity.as_ref().map(|c| SharedBudget {

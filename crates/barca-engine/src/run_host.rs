@@ -61,6 +61,12 @@ impl Admit {
 pub trait RunHost: Send + Sync + std::fmt::Debug {
     /// Replace this run's snapshot of active worker steps, grouped by base node.
     fn set_executing(&self, _run_id: &str, _nodes: std::collections::HashMap<String, usize>) {}
+    /// Whether the run may start a step now, other than a `parallel()` branch of a step it is
+    /// running. A server whose drain timeout passed says no: the steps already running get a
+    /// grace to finish, and nothing new starts (#951).
+    fn starts_steps(&self) -> bool {
+        true
+    }
     /// Whether the run belongs to a server, which owns terminal signals and the final
     /// shutdown backup: workers stay outside the terminal's job to let the server drain,
     /// and the run's own end takes a routine backup instead.

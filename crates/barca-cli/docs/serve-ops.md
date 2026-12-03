@@ -201,9 +201,16 @@ When they have all finished it prints `[barca] drained: every run finished; shut
 how many runs wait in the queue), ends the open `/events` streams and exits 0. With nothing in
 flight that takes well under a second.
 
-When the drain timeout passes before the runs in flight have finished, they are stopped and put
-back at the head of the queue: `[barca] the drain timeout (30s) passed: stopping 1 run and
-putting it back in the queue`. Their workers are stopped, completed asset results are kept (and
+When the drain timeout passes before the runs in flight have finished, they start no new step,
+and the steps already running get half of the time the runs have to stop (a quarter of the drain
+timeout, at least 1 second and at most 5; none with `--drain-timeout 0`) to finish: `[barca] the drain timeout (30s) passed: the run in flight starts
+no new step; waiting up to 5s for the steps running to finish`. A step that finishes in that time
+is kept and not executed again after the restart. The wait ends as soon as no run has a step
+running; a `parallel()` branch of a running step still starts. This time comes out of the runs'
+part of the stop budget (below), so the stop grace a supervisor must give is unchanged, but a
+drain whose runs still have a step running now ends up to that much later. Then the runs are
+stopped and put back at the head of the queue: `[barca] the drain timeout (30s) passed: stopping
+1 run and putting it back in the queue`. Their workers are stopped, completed asset results are kept (and
 reused when their code and inputs still match), and the stopped attempt is not recorded as a run that ended:
 its row and lines are replaced by the next attempt's. The server exits 0, and the next server
 starts them again from the beginning, first, under the same run ids.
@@ -277,7 +284,7 @@ drain the server takes:
 
 | Part | Drain timeout 10 s or more | Drain timeout under 10 s |
 |---|---|---|
-| Stopped runs terminate their workers and record themselves | 10 s | half the drain timeout, at least 2 s |
+| The steps running finish, then stopped runs terminate their workers and record themselves | 10 s (5 s and 5 s) | half the drain timeout, at least 2 s (split in half the same way; with `drain_timeout = 0`, all of it to stop) |
 | Open connections finish | 2 s | 1 s |
 | The last metadata backup (only with a store) | 31 s | the drain timeout, at least 5 s, plus 1 s |
 | The telemetry flush (only with `BARCA_TELEMETRY`) | 3 s | 3 s |
