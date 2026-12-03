@@ -371,6 +371,40 @@ pub async fn take_requested(
     request: Request,
     until: Until<'_>,
 ) -> Result<Taken, BarcaError> {
+    match copy_requested(cfg, run_id, request, until).await? {
+        Copy::Done(taken) => Ok(taken),
+        Copy::Unsent(copied) => copied.upload(python, cfg, until).await,
+    }
+}
+
+/// The first half of a backup ([`copy_requested`]): either there is nothing to upload, or a
+/// local copy the store does not hold yet.
+pub enum Copy {
+    /// Admission skipped it, or the database is still the newest copy and the store has it.
+    Done(Taken),
+    Unsent(Copied),
+}
+
+/// A local backup the store does not hold yet. [`Self::upload`] sends it; until then, and
+/// when it is dropped instead, the copy stays marked unsent and the next backup sends it.
+/// Holds the backup admission of its database, so no other backup of it starts meanwhile.
+pub struct Copied {
+    taken: Taken,
+    name: String,
+    dir: PathBuf,
+    store_dir: String,
+    _admission: cadence::Admission,
+}
+
+/// Take the local copy of a backup: admission, the copy, its hash, its name and sidecar, and
+/// pruning the local directory. This is the part that reads the database; a run's recorder
+/// waits for it and leaves the upload to a task of its own ([`Copied::upload`]).
+pub async fn copy_requested(
+    cfg: &ResolvedConfig,
+    run_id: Option<&str>,
+    request: Request,
+    until: Until<'_>,
+) -> Result<Copy, BarcaError> {
     let mut taken = Taken {
         skipped: false,
         name: None,
@@ -379,14 +413,14 @@ pub async fn take_requested(
         sent: None,
     };
     let Some(store_dir) = cfg.backup_uri.as_deref() else {
-        return Ok(taken);
+        return Ok(Copy::Done(taken));
     };
     if !Path::new(&cfg.db_path).exists() {
-        return Ok(taken);
+        return Ok(Copy::Done(taken));
     }
-    let Some(_admission) = cadence::admit(cfg, request, until).await? else {
+    let Some(admission) = cadence::admit(cfg, request, until).await? else {
         taken.skipped = true;
-        return Ok(taken);
+        return Ok(Copy::Done(taken));
     };
     let dir = cfg.local_backup_dir();
     std::fs::create_dir_all(&dir).map_err(|e| {
@@ -417,47 +451,83 @@ pub async fn take_requested(
         }
         None => match newest {
             Some(name) if unsent_path(&dir, &name).exists() => name,
-            _ => return Ok(taken),
+            _ => return Ok(Copy::Done(taken)),
         },
     };
-    let uploading = std::time::Instant::now();
-    // The backup before this one, which the store may already hold: the base of a delta.
-    let base = local_names(&dir)
+    Ok(Copy::Unsent(Copied {
+        taken,
+        name,
+        dir,
+        store_dir: store_dir.to_string(),
+        _admission: admission,
+    }))
+}
+
+/// The newest local backup older than `name` that the store has confirmed: the base its
+/// changed pages are taken against. A copy still marked unsent is not in the store (its
+/// upload failed, or was stopped), and changed pages against it could not be applied; taking
+/// it as the base made the next backup a whole copy again, so a database whose whole copy
+/// did not upload within one checkpoint's time never got a base at all (#1192).
+fn confirmed_base(dir: &Path, name: &str) -> Option<String> {
+    local_names(dir)
         .into_iter()
-        .skip_while(|n| *n != name)
-        .nth(1);
-    let pages = match base {
-        Some(base) => stage_delta(&dir, &name, &base, until).await?,
-        None => None,
-    };
-    let delta_seconds = uploading.elapsed().as_secs_f64();
-    let sent = upload(python, cfg, &dir, &name, pages.as_ref(), store_dir, until).await;
-    if let Some(pages) = &pages {
-        pages.discard();
+        .skip_while(|n| n != name)
+        .skip(1)
+        .find(|n| !unsent_path(dir, n).exists())
+}
+
+impl Copied {
+    /// Upload the copy to the store, as the pages that changed since the newest backup the
+    /// store confirmed when that is smaller, and prune the store. `Err` is `until` stopping
+    /// the comparison of the pages ([`BarcaError::Cancelled`]); a failed upload is
+    /// [`Taken::upload`].
+    pub async fn upload(
+        self,
+        python: &Path,
+        cfg: &ResolvedConfig,
+        until: Until<'_>,
+    ) -> Result<Taken, BarcaError> {
+        let Copied {
+            mut taken,
+            name,
+            dir,
+            store_dir,
+            _admission,
+        } = self;
+        let uploading = std::time::Instant::now();
+        let pages = match confirmed_base(&dir, &name) {
+            Some(base) => stage_delta(&dir, &name, &base, until).await?,
+            None => None,
+        };
+        let delta_seconds = uploading.elapsed().as_secs_f64();
+        let sent = upload(python, cfg, &dir, &name, pages.as_ref(), &store_dir, until).await;
+        if let Some(pages) = &pages {
+            pages.discard();
+        }
+        taken.upload = Some(sent.map(|(at, sent)| {
+            taken.sent = Some(sent);
+            at
+        }));
+        if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
+            let bytes = std::fs::metadata(dir.join(&name))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            barca_model::errln!(
+                "[timing] metadata backup upload: {bytes}-byte copy, {} bytes sent{} in {:.3} ms \
+                 ({:.3} ms comparing pages; confirmed={})",
+                taken.sent.as_ref().map_or(0, |s| s.bytes),
+                if taken.sent.as_ref().is_some_and(|s| s.base.is_some()) {
+                    " as changed pages"
+                } else {
+                    ""
+                },
+                uploading.elapsed().as_secs_f64() * 1000.0,
+                delta_seconds * 1000.0,
+                matches!(taken.upload, Some(Ok(_)))
+            );
+        }
+        Ok(taken)
     }
-    taken.upload = Some(sent.map(|(at, sent)| {
-        taken.sent = Some(sent);
-        at
-    }));
-    if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
-        let bytes = std::fs::metadata(dir.join(&name))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        barca_model::errln!(
-            "[timing] metadata backup upload: {bytes}-byte copy, {} bytes sent{} in {:.3} ms \
-             ({:.3} ms comparing pages; confirmed={})",
-            taken.sent.as_ref().map_or(0, |s| s.bytes),
-            if taken.sent.as_ref().is_some_and(|s| s.base.is_some()) {
-                " as changed pages"
-            } else {
-                ""
-            },
-            uploading.elapsed().as_secs_f64() * 1000.0,
-            delta_seconds * 1000.0,
-            matches!(taken.upload, Some(Ok(_)))
-        );
-    }
-    Ok(taken)
 }
 
 /// The changed pages of local backup `name` against local backup `base`, staged beside them
@@ -615,9 +685,16 @@ async fn count_rows(path: &Path) -> Result<(u64, i64), BarcaError> {
     Ok((count.max(0) as u64, format))
 }
 
-/// Keep the [`BACKUPS_KEPT`] newest local backups.
+/// Keep the [`BACKUPS_KEPT`] newest local backups, and the newest one the store has
+/// confirmed when it is older than those: it is the base of the next backup's changed pages
+/// ([`confirmed_base`]), and copies whose upload failed must not push it out.
 fn prune_local(dir: &Path) {
-    for old in local_names(dir).iter().skip(BACKUPS_KEPT) {
+    let names = local_names(dir);
+    let base = names.iter().find(|n| !unsent_path(dir, n).exists());
+    for old in names.iter().skip(BACKUPS_KEPT) {
+        if Some(old) == base {
+            continue;
+        }
         let _ = std::fs::remove_file(dir.join(old));
         let _ = std::fs::remove_file(sidecar_path(dir, old));
         let _ = std::fs::remove_file(unsent_path(dir, old));
@@ -2271,6 +2348,128 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(barca_model::hash::file_sha256(&staged).unwrap(), want);
+    }
+
+    /// #1192: a checkpoint whose upload did not finish leaves a copy the store does not have.
+    /// The next backup took that copy as its base, found it missing in the store and sent the
+    /// whole database, so a database too large for one checkpoint's time was sent whole at
+    /// the end of every run. The base is the newest copy the store confirmed, however many
+    /// uploads failed since, and that copy outlives the local pruning.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_failed_uploads_the_changed_pages_are_against_the_last_backup_the_store_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg(dir.path());
+        let python = python(dir.path());
+        let store = store_dir(&cfg);
+        let local = cfg.local_backup_dir();
+        with_history(&cfg, 4).await;
+        let first = take(&python, &cfg, Some("r1"), Until::done())
+            .await
+            .unwrap();
+        let confirmed = first.name.clone().unwrap();
+        assert_eq!(first.sent.as_ref().unwrap().base, None);
+        // More failed uploads than local copies are kept.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"").unwrap();
+        let good = cfg
+            .backup_uri
+            .replace(blocked.join("backups").to_string_lossy().into_owned());
+        let mut unsent = Vec::new();
+        for i in 0..BACKUPS_KEPT + 1 {
+            barca_db::db::create_run(&cfg.db_path, &format!("f-{i}"), "get", "[]", None, Some(1))
+                .await
+                .unwrap();
+            let taken = take(&python, &cfg, Some("r"), Until::done()).await.unwrap();
+            assert!(matches!(taken.upload, Some(Err(_))), "{taken:?}");
+            unsent.push(taken.name.unwrap());
+        }
+        let kept = local_names(&local);
+        assert_eq!(kept.len(), BACKUPS_KEPT + 1, "{kept:?}");
+        assert!(kept.contains(&confirmed), "{kept:?}");
+        assert!(!kept.contains(&unsent[0]), "{kept:?}");
+        assert_eq!(
+            confirmed_base(&local, unsent.last().unwrap()).as_deref(),
+            Some(confirmed.as_str())
+        );
+        // The store is back: one more row, and only changed pages go, against the first copy.
+        cfg.backup_uri = good;
+        barca_db::db::create_run(&cfg.db_path, "last", "get", "[]", None, Some(1))
+            .await
+            .unwrap();
+        let taken = take(&python, &cfg, Some("r"), Until::done()).await.unwrap();
+        let name = taken.name.clone().unwrap();
+        let sent = taken.sent.clone().unwrap();
+        assert_eq!(sent.base.as_deref(), Some(confirmed.as_str()));
+        assert!(
+            sent.bytes * 20 < taken.size_bytes,
+            "{} of {} bytes",
+            sent.bytes,
+            taken.size_bytes
+        );
+        assert!(store.join(format!("{}.pages", stem(&name))).is_file());
+        assert_eq!(store_sidecar(&cfg, &name).delta.unwrap().depth, 1);
+        // The store alone restores it: the whole copy and the one delta, to the local digest.
+        let want = barca_model::hash::file_sha256(&local.join(&name)).unwrap();
+        std::fs::remove_dir_all(&local).unwrap();
+        let restored = restore(&python, &cfg, None).await.unwrap();
+        assert_eq!(
+            (restored.restored.as_str(), restored.from.as_str()),
+            (name.as_str(), "store")
+        );
+        assert_eq!(
+            barca_db::db::count_runs(&cfg.db_path).await.unwrap(),
+            BACKUPS_KEPT + 3
+        );
+        let staged = dir.path().join("rebuilt.db");
+        let found = find(&python, &cfg).await.0;
+        stage_chain(&python, &cfg, &found, &name, &staged)
+            .await
+            .unwrap();
+        assert_eq!(barca_model::hash::file_sha256(&staged).unwrap(), want);
+    }
+
+    /// The two halves of a backup: the copy is taken and marked unsent, and the upload,
+    /// later and holding the database's admission, sends it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_is_unsent_until_its_upload_and_holds_the_admission_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg(dir.path());
+        let python = python(dir.path());
+        with_runs(&cfg, 1).await;
+        let Copy::Unsent(copied) = copy_requested(&cfg, None, Request::Early, Until::done())
+            .await
+            .unwrap()
+        else {
+            panic!("a first backup has a copy to send");
+        };
+        let name = copied.name.clone();
+        let local = cfg.local_backup_dir();
+        assert!(local.join(&name).is_file() && unsent_path(&local, &name).exists());
+        assert!(!store_dir(&cfg).join(&name).exists());
+        // Another optional backup of the database is skipped while this one is under way.
+        for request in [Request::Routine, Request::Early] {
+            let Copy::Done(other) = copy_requested(&cfg, None, request, Until::done())
+                .await
+                .unwrap()
+            else {
+                panic!("admitted beside a backup under way");
+            };
+            assert!(other.skipped);
+        }
+        let taken = copied.upload(&python, &cfg, Until::done()).await.unwrap();
+        assert!(matches!(taken.upload, Some(Ok(_))), "{taken:?}");
+        assert!(store_dir(&cfg).join(&name).is_file());
+        assert!(!unsent_path(&local, &name).exists());
+        // An early request does not wait for the interval, and finds nothing new.
+        let Copy::Done(again) = copy_requested(&cfg, None, Request::Early, Until::done())
+            .await
+            .unwrap()
+        else {
+            panic!("nothing changed since the copy the store has");
+        };
+        assert!(!again.skipped && again.name.is_none());
     }
 
     #[cfg(unix)]

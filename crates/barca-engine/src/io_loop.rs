@@ -105,6 +105,9 @@ pub type StepCallback<'a> = Box<dyn FnMut(&str, &serde_json::Value, u32) + Send 
 /// Callback invoked with each live [`RunEvent`] as a run progresses.
 pub type EventCallback<'a> = Box<dyn FnMut(RunEvent) + Send + 'a>;
 
+/// What a run does while its steps go on ([`WorkerPool::run_beside`]).
+pub type Beside<'a> = std::pin::Pin<&'a mut (dyn std::future::Future<Output = ()> + Send + 'a)>;
+
 /// Called periodically while steps are running, with `(node_id, seconds running)` for each
 /// step that has been in flight longer than the progress interval.
 pub(crate) type RunningHook = Box<dyn FnMut(&[(String, f64)]) + Send + 'static>;

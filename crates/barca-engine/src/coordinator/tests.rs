@@ -871,11 +871,13 @@ fn partition_chain_edges_grow_linearly_with_keys() {
     );
 }
 
-/// The gate keeps the stream's chain ordering: a key of the next step starts only once
-/// every key of the previous step has finished one way or another, and a failed key still
-/// skips only the keys that read it.
+/// A key that reads its own key of the previous step in its stream waits for that key alone,
+/// not for every key of the step's chunk (#1192), and a failed key skips only the keys that
+/// read it. A step that reads nothing of the previous one (an ordering-only input) keeps the
+/// stream's chain ordering through the gate: it starts once every key of that step has
+/// finished one way or another.
 #[test]
-fn partitions_wait_for_the_whole_previous_step_in_their_stream() {
+fn a_key_waits_for_its_own_key_of_the_previous_step_and_an_ordering_only_step_for_all() {
     let mut phase = partition_stream(
         &keys(3),
         &[("f:a", None), ("f:b", Some("f:a")), ("f:c", None)],
@@ -895,8 +897,13 @@ fn partitions_wait_for_the_whole_previous_step_in_their_stream() {
     }
 
     c.on_item_completed(a0);
+    assert_eq!(
+        c.ready_items().collect::<Vec<_>>(),
+        vec![b0],
+        "b[0] reads a[0] only"
+    );
     c.on_item_completed(a1);
-    assert_eq!(c.ready_count(), 0, "b waits for every key of a");
+    assert_eq!(c.ready_count(), 2);
     assert_eq!(
         c.on_item_failed(a2, "boom".into(), std::time::Duration::ZERO),
         FailureAction::Failed
@@ -1746,4 +1753,86 @@ fn a_node_is_not_over_while_its_branches_run() {
     c.on_item_completed(parent);
     assert_eq!(c.take_closed(), vec![tag]);
     assert_eq!(c.items_of(tag), &[parent, child]);
+}
+
+/// #1192: a step loaded after its input was loaded reads it key for key. Each key waits for
+/// its own key of the earlier load, takes that key's artifact when it ends, and still has it
+/// after the earlier load is released.
+#[test]
+fn a_later_load_waits_for_its_own_keys_of_an_earlier_one() {
+    let mut c = Coordinator::new();
+    c.load_phase(
+        &partition_stream(&keys(3), &[("f:a", None)]),
+        &HashMap::new(),
+    );
+    let first: Vec<Tag> = c.take_loaded().into_iter().map(|(tag, _)| tag).collect();
+    let a = |c: &Coordinator, k: usize| id_of(c, &format!("f:a[k={k:05}]"));
+    let (a0, a1, a2) = (a(&c, 0), a(&c, 1), a(&c, 2));
+    for _ in 0..3 {
+        c.next_ready().unwrap();
+    }
+    c.record_output(a0, tests_artifact("/a0.json"));
+    c.on_item_completed(a0);
+
+    // `b` is loaded while `a[1]` and `a[2]` run: `b[0]` is ready with the artifact of `a[0]`.
+    c.load_phase(
+        &partition_stream(&keys(3), &[("f:b", Some("f:a"))]),
+        &HashMap::new(),
+    );
+    let b = |c: &Coordinator, k: usize| id_of(c, &format!("f:b[k={k:05}]"));
+    let (b0, b1, b2) = (b(&c, 0), b(&c, 1), b(&c, 2));
+    assert_eq!(c.ready_items().collect::<Vec<_>>(), vec![b0]);
+    assert_eq!(c.item(b0).spec.dag_inputs["data"], "/a0.json");
+
+    c.record_output(a1, tests_artifact("/a1.json"));
+    c.on_item_completed(a1);
+    assert_eq!(c.ready_items().collect::<Vec<_>>(), vec![b0, b1]);
+    // A key of the input that fails skips its own key of the reader, and no other.
+    assert_eq!(
+        c.on_item_failed(a2, "boom".into(), std::time::Duration::ZERO),
+        FailureAction::Failed
+    );
+    assert!(c.skipped_items().contains(&b2));
+
+    // The input's load is over and released: the reader's keys keep what they were handed.
+    assert_eq!(c.take_closed(), first);
+    c.release(&first);
+    assert_eq!(c.item(b1).spec.dag_inputs["data"], "/a1.json");
+    assert_eq!(c.next_ready(), Some(b0));
+    assert_eq!(c.next_ready(), Some(b1));
+    c.on_item_completed(b0);
+    c.on_item_completed(b1);
+    assert!(c.is_finished());
+}
+
+/// A reader loaded after a key of its input failed is skipped at once, with what reads it in
+/// its own load, whichever of them was created first.
+#[test]
+fn a_reader_of_a_key_that_already_failed_is_skipped_when_it_is_loaded() {
+    let mut c = Coordinator::new();
+    c.load_phase(
+        &partition_stream(&keys(2), &[("f:a", None)]),
+        &HashMap::new(),
+    );
+    let a0 = id_of(&c, "f:a[k=00000]");
+    let a1 = id_of(&c, "f:a[k=00001]");
+    c.next_ready().unwrap();
+    c.next_ready().unwrap();
+    assert_eq!(
+        c.on_item_failed(a0, "boom".into(), std::time::Duration::ZERO),
+        FailureAction::Failed
+    );
+    // `c` is placed before `b`, which it reads, in the stream.
+    let phase = partition_stream(&keys(2), &[("f:c", Some("f:b")), ("f:b", Some("f:a"))]);
+    c.load_phase(&phase, &HashMap::new());
+    let skipped = c.skipped_items();
+    assert!(skipped.contains(&id_of(&c, "f:b[k=00000]")));
+    assert!(skipped.contains(&id_of(&c, "f:c[k=00000]")));
+    assert_eq!(c.ready_count(), 0);
+    c.record_output(a1, tests_artifact("/a1.json"));
+    c.on_item_completed(a1);
+    assert_eq!(
+        c.ready_items().collect::<Vec<_>>(),
+        vec![id_of(&c, "f:b[k=00001]")]
+    );
 }

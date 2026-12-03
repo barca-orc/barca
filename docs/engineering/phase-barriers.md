@@ -95,10 +95,10 @@ known (`test_batched_partitions.py::test_a_failed_key_blocks_only_its_own_key_do
 
 Decisions made on the way:
 
-- **Recovery is exclusive.** While a batch computes a missing cached input again
-  (`Work::Recompute`), no other batch is prepared: the step being computed again is neither in
-  `cached_node_ids` nor in `results.outputs`, and a batch prepared then that reads it would be
-  handed nothing. Steps already loaded go on.
+- **Recovery was exclusive** (no longer, see the follow-ups below). While a batch computed a
+  missing cached input again (`Work::Recompute`), no other batch was prepared: the step being
+  computed again is neither in `cached_node_ids` nor in `results.outputs`, and a batch prepared
+  then that reads it would be handed nothing. Steps already loaded went on.
 - **Infrastructure and usage errors drain.** A transfer error or a `batches_by` error used to
   be found between phases, with nothing running. Now steps may be running: nothing more is
   prepared, what is loaded finishes and is recorded, then the run ends.
@@ -135,19 +135,100 @@ build, 3 runs each, against the commit before this change:
 `chains` and `keys` are one phase each since the planner change and did not move. Not measured:
 the reporter's pipeline (420 steps, 57 phases).
 
+## What shipped after: key for key, preparation and recovery beside running steps
+
+Four waits were left by the change above. Each is on recorded step spans in
+`python/tests/test_phase_barriers.py`.
+
+**Key for key across loads.** The coordinator kept dependencies inside one load, so a step
+loaded after its upstream had to wait for the whole upstream. It now keeps the items of every
+load that is not released by node (`by_display`): `load_phase` resolves an input that is not in
+the load against them, as a `Data` dependency like any in-load one (`foreign` marks the items
+other loads read; `hand_over` gives a finished item's output path to its readers of later
+loads, `take_input` when the item finished before the reader was loaded). A reader of an item
+that had already failed or been skipped is skipped when it is loaded and cascades, as it would
+have been had it been loaded with it. In the run loop the frontier has a stage between
+"waiting" and "finished": a node is `Loaded` when its batch was handed to the coordinator, and
+a reader over an edge the coordinator can order (`planner::reads_in_step`: every case that is
+not a barrier in the plan) is startable then. A closed tag is read only after the tags of the
+nodes it reads, so a blocked key's report names the key that failed.
+
+**A chain of partitioned steps.** Found on the way: in a planner chain (`a -> b -> c`, one
+stream) the coordinator made `b[k]` wait for every key of `a` in its chunk, an ordering gate
+that predates data dependencies. A key that reads its own key of the previous step of its
+stream no longer takes the gate. This is the reporter's wide stage (54 steps × 29 keys): step
+`i` of a key no longer waits for step `i - 1` of the slowest key.
+
+**A batched reader beside its input.** The plan still puts a batched step in a later phase (a
+maintainer pinned that, `planner::tests::a_batched_consumer_stays_a_phase_barrier`); the run
+treats the edge as in step when the calls do not depend on which keys run
+(`execution::reads_in_step`): `batch=1`, `batch="all"`, `batches(...)` not `strict`,
+`batches_by(...)` without `max_size`. The calls are grouped from the keys handed to the node
+when its input is loaded, each call waits for its keys in the coordinator as before, and a key
+whose input failed is left out of its call by the coordinator, as for a call loaded with its
+input; `will_run` is
+corrected when the node is read. Counted groupings (`batch=N`, `max_size`) are not: with a key
+left out every later key moves to another call, so the calls a phase-by-phase run made would
+change. `strict` groups are not either: their usage error is raised from the keys that run.
+
+**Preparation beside the pool.** `WorkerPool::run_beside` drives the coordinator as
+`run_until_closed` does and polls one more future at its top-level `select!`: the preparation
+of the next batch (`execution::prepare_beside`). The preparation has the session; the pool's
+step and event callbacks cannot, so while a preparation runs they are buffered (`Reported`)
+and replayed in order when it returns. That delays the recording and the progress line of a
+step that finished during a preparation by at most that preparation, not the step's workers:
+they are leased the next ready step at once. `prepare` no longer touches the coordinator or
+the pool: it returns what to load (`Front::Load`), and loading is done by the run loop.
+
+**Recovery beside other steps.** A batch computing a lost input again no longer stops the
+others: `held_by_recovery` holds a batch only when it reads, or would itself compute again, a
+node another batch is computing again (in flight in any batch, or queued by an earlier one, so
+two batches that lost the same input do not wait for each other). `recover_phase_inputs` and
+`build_provided_inputs_beside` take the nodes still running so that they are not taken for lost
+or for a `collect()` over nothing.
+
+### Measured
+
+`wide`: 12 steps × 8 keys of a `partitions_from` source, each step reading the one before key
+for key, every third step batched (a named group per key) and reading the step two before it
+too, which makes it a later phase of the plan (6 phases), the middle one also reading an
+unrelated step; in step `i` one key takes 2 s and the others 0.1 s (32.4 s of steps: 8.1 s is
+the least 4 workers can take). `prep`: a chain of 12 steps of 0.1 s beside
+a batched step whose `batches_by` function takes 2 s to label its keys. Linux x86-64, `fast`
+build, 3 runs each, against the commit before this change:
+
+| Scenario | Workers | Before | After | By inputs alone | Busy workers |
+| --- | --- | --- | --- | --- | --- |
+| `wide` | 8 | 10.93–10.97 s | 5.17–5.18 s | 5.10 s | 3.0 → 6.3 |
+| `wide` | 4 | 18.66–18.79 s | 8.66–8.83 s | 5.10 s (8.1 s with 4 workers) | 1.76 → 3.7 |
+| `prep`: the chain's last step ended at | 8 | 3.34–3.50 s | 1.22–1.24 s | 1.20 s | |
+| `prep`: every step | 8 | 3.34–3.50 s | 2.32–2.35 s | 2.2 s (`names`, 2 s of labels, a call) | |
+
+The figures are first step start to last step end. Before, each batched step of `wide` waited
+for the slow key of both steps it reads, and in the chains between them a key waited for every
+key packed in its chunk (with 4 workers, two keys a chunk). `hard`, `chains` and `keys` did not
+move (4.25 s, 4.25 s, 14.3 s with 4 workers and 9.0 s with 8). Not measured: the reporter's
+pipeline (420 steps, 57 phases), and a `batch=N` step, which this change does not start
+earlier.
+
 ## What remains
 
-- **Preparing is not concurrent with running.** The run prepares a batch between worker
-  events: during a slow preparation (a store fetch, a `batches_by` subprocess, cache lookups
-  for many keys) finished steps are not read and idle workers get nothing new. It was the same
-  at a phase boundary; it now happens more often and with steps running. Making it concurrent
-  needs the session's borrows split so that the step callback and a preparation can hold it at
-  once.
-- **Key for key across loads.** A node that becomes startable after an upstream of its own
-  phase was already loaded waits for that whole upstream. Resolving its keys against items of
-  an earlier load would keep it key for key.
-- **Key for key across a hard edge.** A batched step still waits for every key of its input
-  before any of its calls is grouped, and a `collect()` for every key (by definition). A
-  batched step could group and start a call when that call's keys are done.
+- **Counted calls.** A batched step with `batch=N` above 1, `max_size` or `strict` groups waits
+  for every key of its input. Starting its calls earlier means forming them as the input
+  settles: a call of N is fixed once its N keys, and every key before them in key order, are
+  over (ran, failed or cached), so the coordinator would form calls from a settled prefix.
+  That keeps the calls a whole wait makes. It needs dynamic items in the coordinator (calls
+  are loaded up front today) and `plan_calls` run incrementally; the reporter's steps of
+  about 1,400 keys with `batch=N` are this case.
+- **Recovery inside a batch.** The steps prepared together with the step that found its input
+  missing wait while it is computed again, also those that do not read it: the recomputation
+  is queued in front of the whole batch. Splitting the batch at that point (the readers of the
+  lost node, the rest) would let the rest load.
+- **One preparation at a time.** `run_beside` polls one preparation; a second batch that
+  becomes startable during it waits for it. Preparations share the session's results, which is
+  what keeps them serial.
+- **Hard edges stay whole**: a `collect()` needs every key by definition; a `partitions_from`
+  reader's key set, a folded output (sensor, `Manual`, `cutoff=True`) and a differently
+  partitioned or `_`-prefixed input need the upstream's whole result.
 - **One ready queue for the graph** (option d): with the above, phases would only be a way to
   lay out `barca plan`.

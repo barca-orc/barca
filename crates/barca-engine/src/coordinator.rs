@@ -409,6 +409,14 @@ pub struct Coordinator {
     closed: Vec<Tag>,
     /// The tags made since [`Self::take_loaded`] was last called, with their node.
     loaded: Vec<(Tag, String)>,
+    /// The item of each display id that is loaded and not released: a later load resolves
+    /// its inputs against the items of earlier ones, so a key waits for the same key of an
+    /// input that is still running, not for the whole of it (#1192).
+    by_display: HashMap<String, ItemId>,
+    /// Items that depend on an item of an earlier load. Such an input's artifact is written
+    /// into the item when the input ends: the earlier load may be released before the item
+    /// is dispatched.
+    foreign: HashSet<ItemId>,
     /// ID generators.
     next_item_id: u64,
     next_group_id: u64,
@@ -551,6 +559,8 @@ impl Coordinator {
             tag_open: HashMap::new(),
             closed: Vec::new(),
             loaded: Vec::new(),
+            by_display: HashMap::new(),
+            foreign: HashSet::new(),
             next_item_id: 0,
             next_group_id: 0,
             next_tag: 0,
@@ -784,6 +794,11 @@ impl Coordinator {
         std::mem::take(&mut self.closed)
     }
 
+    /// Whether a tag is open: something loaded is not over.
+    pub fn has_open(&self) -> bool {
+        !self.tag_open.is_empty()
+    }
+
     /// The tags that have not closed: what a run that ends early (cancelled, a pool that
     /// failed) still reads the finished items of.
     pub fn open_tags(&self) -> Vec<Tag> {
@@ -799,7 +814,8 @@ impl Coordinator {
 
     /// Forget the items of `tags`, all terminal and read: a run keeps one coordinator, and
     /// what it holds of a load goes when the load is over, as a phase's coordinator used to
-    /// (#655). Items of one load depend only on each other, so nothing left refers to them.
+    /// (#655). An item of a later load that reads one of these was given its artifact when
+    /// that one ended ([`Self::hand_over`]), so nothing left refers to them.
     pub fn release(&mut self, tags: &[Tag]) {
         for tag in tags {
             self.tag_open.remove(tag);
@@ -814,6 +830,10 @@ impl Coordinator {
                 if self.output_by_display.get(&display) == Some(&id) {
                     self.output_by_display.remove(&display);
                 }
+                if self.by_display.get(&display) == Some(&id) {
+                    self.by_display.remove(&display);
+                }
+                self.foreign.remove(&id);
                 for dep in &item.deps {
                     self.gates.remove(&dep.upstream);
                     self.dependents.remove(&dep.upstream);

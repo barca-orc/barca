@@ -104,6 +104,12 @@ def summary(all_sales: list[dict]) -> dict:
 - A fan-in (`collect`) starts after every partition of what it collects has finished, also
   when the asset has one key or barca has one worker. It does not wait for steps it does not
   read (#1192).
+- A key of a step that reads a step partitioned like it starts when its own key of that step
+  is done, whatever the other keys are doing and whichever phase of `barca plan` the two steps
+  are in. A batched step does too when its calls do not depend on which keys run (`batch=1`,
+  `batch="all"`, `batches(...)` that is not `strict`, `batches_by(...)` without `max_size`): a
+  call starts when its own keys are done in the input. With `batch=N` above 1, `max_size` or
+  `strict` groups, the calls are formed once every key of the input is over (#1192).
 - Which keys run, and each key's run hash, do not depend on the number of workers
   (`BARCA_POOL_SIZE`, else `[execution] pool_size`, else the machine's core count, capped at
   the capacity; `barca docs assets`, "Heavy steps"). Up to 0.18.1 they could: with a
@@ -307,9 +313,8 @@ barca status planning.py                    # promo_plan: blocked, 39 of 39 miss
 - **In JSON**, each blocked key is a step with `status` `skipped`, `reason` `upstream_key_failed`
   and a `detail` naming the step it reads: `depends on 'demand_forecast[account=ra-00693]', which
   failed`, or `..., which was skipped` further down the chain. The node's own step line counts
-  the keys the planner handed it: the blocked keys are left out when the failure was known
-  before the node was started, counted when the node was started together with the step that
-  failed (a node partitioned like it, in the same phase of `barca plan`). A node skipped as a whole keeps
+  the keys that run (`will_run`): the blocked keys are left out, whether the failure was known
+  before the node was started or happened while it ran. A node skipped as a whole keeps
   `reason` `upstream_failed` and `depends on 'demand_forecast', which failed`. The stderr summary
   counts both: `80 downstream steps skipped`.
 - **`barca status` and `GET /state`** report such a node `blocked` (reason `upstream_failed`,

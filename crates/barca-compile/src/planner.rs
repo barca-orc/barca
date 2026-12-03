@@ -453,21 +453,30 @@ fn assign_phases(dag: &Dag, topology: &Topology) -> HashMap<usize, usize> {
 ///   run when its phase starts, after the failures before it are known, and a call waits for
 ///   every key's inputs anyway.
 fn needs_barrier(dag: &Dag, up: &str, down: &str) -> bool {
+    !reads_in_step(dag, up, down) || dag.get_node(down).is_some_and(|n| n.decl.batch.is_some())
+}
+
+/// True when the coordinator alone can order `down` after `up`: both unpartitioned, or both
+/// partitioned alike and read key for key, with nothing of `up`'s result needed to prepare
+/// `down` (every case of [`needs_barrier`] but the batched consumer). The run starts such a
+/// reader while `up` is still running, each key after its own key of `up` (#1192); whether a
+/// batched reader can be started that way depends on how its calls are grouped, which the run
+/// knows (`--batch`).
+pub fn reads_in_step(dag: &Dag, up: &str, down: &str) -> bool {
     let (Some(upstream), Some(node)) = (dag.get_node(up), dag.get_node(down)) else {
-        return true;
+        return false;
     };
-    barca_model::dag::folds_output(dag, up)
+    !(barca_model::dag::folds_output(dag, up)
         || dag.partition_sources(down).contains(&up)
         || node.resolved_collected.values().any(|id| id == up)
         || !node.resolved_inputs.values().any(|id| id == up)
         || upstream.decl.partitions != node.decl.partitions
         || sorted(dag.partition_sources(up)) != sorted(dag.partition_sources(down))
-        || node.decl.batch.is_some()
         || (!node.decl.partitions.is_empty()
             && node
                 .resolved_inputs
                 .iter()
-                .any(|(param, id)| id == up && param.starts_with('_')))
+                .any(|(param, id)| id == up && param.starts_with('_'))))
 }
 
 fn sorted(mut ids: Vec<&str>) -> Vec<&str> {

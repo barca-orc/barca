@@ -166,10 +166,21 @@ of it, including what a backup contains, the cadence settings and a server's bac
   uploads each artifact in the background as soon as its step finishes. A sensor that returned
   what the store already holds at that location, by this machine's record of a confirmed upload
   (its data did not change), is not uploaded again; an asset is uploaded whenever it runs.
-- How many at once: artifacts of up to 8 MiB are uploaded 16 at a time, since each is one
-  request that mostly waits for the store; larger ones `transfer_concurrency` (4) at a time
-  beside them. Up to 0.47 every upload shared the 4. Each small upload is one request: whether the bucket or
-  container is there is asked once per run, and again after an upload to it fails.
+- How many at once: artifacts of up to 8 MiB are uploaded 64 at a time, since each is one
+  request that mostly waits for the store, with at most 128 MiB of them in flight together
+  (16 of the largest); larger ones `transfer_concurrency` (4) at a time beside them. Up to
+  0.47 every upload shared the 4, and up to 0.53 small ones went 16 at a time, of which an S3
+  store saw 10 (the client's connection pool; it is now sized to the uploads). Each small
+  upload is one request: whether the bucket or container is there is asked once per run, and
+  again after an upload to it fails.
+- More processes for a backlog: one Python process signs and sends several hundred small
+  requests a second and no more. When 512 uploads of up to 256 KiB each are waiting, the
+  helper starts another process of itself and shares the small uploads with it, up to
+  `BARCA_TRANSFER_PROCESSES` in all (default: a quarter of the cores, at most 4; `1` keeps
+  one process). Each sends up to 64 at once, so a store sees up to 256 requests from a run of
+  many small artifacts. A run with few or large artifacts never starts a second process. The
+  processes end with the helper, and when barca is killed. An upload a process had not
+  answered when it died is reported as failed and stays a pending upload.
 - How a file is uploaded: to S3, a file of 10 MiB or more goes as a multipart upload of 5 to
   50 MiB parts, 10 at a time (a file up to 500 MiB goes in one round of parts); a smaller one
   is one request. To Azure, a file over 64 MiB goes as 4 MiB blocks, 64 at a time, and a
@@ -182,7 +193,8 @@ of it, including what a backup contains, the cadence settings and a server's bac
 - Before results are recorded, barca waits for every upload. A result whose upload failed is
   still recorded, and kept on this machine as a pending upload (see "When an upload fails
   after the steps succeeded"); every other row points at an object that is in the store.
-- The metadata DB is backed up on the minute checkpoint and at the end, unless the run
+- The metadata DB is backed up on the minute checkpoint, once more when the last step has
+  finished and many uploads are still unconfirmed, and at the end, unless the run
   recorded no new result (`barca docs backup`).
 - Within 5 minutes of a successful startup check of the same store, a run that uploads and
   fetches nothing starts no transfer helper at all (next section).
@@ -462,7 +474,7 @@ file it was writing.
 
 | `[remote]` key | Env var | Default | Meaning |
 |---|---|---|---|
-| `transfer_concurrency` | `BARCA_TRANSFER_CONCURRENCY` | 4 | Downloads, and uploads over 8 MiB, in flight at once. Uploads of up to 8 MiB go 16 at once beside them |
+| `transfer_concurrency` | `BARCA_TRANSFER_CONCURRENCY` | 4 | Downloads, and uploads over 8 MiB, in flight at once. Uploads of up to 8 MiB go 64 at once beside them ("What happens during a run") |
 | `transfer_timeout` | `BARCA_TRANSFER_TIMEOUT` | 600 | Seconds one transfer attempt may run (counted from when it starts) |
 | `backup_interval` | `BARCA_BACKUP_INTERVAL` | `"1m"` | Routine metadata backup cadence; `off` disables routine work, final backups remain |
 

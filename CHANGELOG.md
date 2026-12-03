@@ -27,6 +27,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   (`identity;q=0`, or `*;q=0`) gets `406 Not Acceptable`, where it used to get the body
   uncompressed. Requests with no `Accept-Encoding`, with `gzip`, or with `identity` are
   answered as before.
+- **After a backup that did not upload, the next one no longer sends the whole database
+  (#1160).** Changed pages were compared with the previous local copy even when the store
+  had never received it, which the upload then noticed and replaced with a whole copy, every
+  time until one whole copy got through. They are now compared with the newest copy the store
+  confirmed, and that copy is kept on this machine (as a sixth, if need be) until a newer one
+  is confirmed.
+- **An upload to S3 asks whether the bucket is there once per run, not once per thread.** The
+  first uploads of a run started together and each asked.
 - **A key whose input failed no longer makes its node run once more without a key.** When one
   key of a partitioned asset failed and a node in a later phase read it key for key (a
   `batch=` reader of two inputs, for one), the reader's key was skipped as it should be, but
@@ -60,15 +68,66 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   by everything running. On `benchmarks/phase_barriers` with 4 workers, a sensor, a
   `partitions_from` stage, a batched step and a `collect()` beside an unrelated 4 s step take
   4.3 s instead of 5.7 s, the time of the longest chain by declared inputs. The plan, run
-  hashes, cache verdicts and keys are unchanged. Still waiting: such a step waits for every
-  key of the step it reads, and a step is prepared (cache lookups, `batches_by`, a store
-  fetch) between worker events, not during them. After a step fails whole, a run with one
+  hashes, cache verdicts and keys are unchanged. What still waited is the next entry. After a step fails whole, a run with one
   target starts no step of a later phase of `barca plan` than the failed step's, lets the
   steps of that phase and the earlier ones start and finish, and reports the failure of the
   earliest phase. Before, the steps of the failed step's phase finished and no later phase
   started; a step of a later phase that was already running when the step failed now also
   finishes. Not measured on a
   pipeline of the reporter's size (420 steps, 57 phases).
+- **Key for key across phases, and preparation and recovery beside running steps (#1192).**
+  Four waits were left. (1) A key of a partitioned step in a chain waited for every key of the
+  step before it that shared its worker stream; it now starts when its own key is done. (2) A
+  batched step waited for every key of its input before any call started; with `batch="all"`,
+  `batches([...])` (not `strict`) and `batches_by(f)` (no `max_size`) each call now starts
+  when its own keys are done. With `batch=N` above 1, `max_size=` or `strict=True` the calls
+  are still formed once every key of the input is over, because which keys share a call
+  depends on which keys run. (3) A step that became ready after a step it reads key for key
+  had started waited for all of that step; it now starts key for key. (4) While a step was
+  prepared (cache lookups, a `batches_by` or key resolver subprocess, a store fetch) finished
+  workers were not read and got nothing new, and while a missing cached input was computed
+  again no other step was prepared; both now happen beside the running steps (a step that
+  reads the input being computed again still waits for it, as do the steps prepared together
+  with the one that found it missing). On `benchmarks/phase_barriers`, a wide stage of 12
+  steps over 8 keys with batched steps in it takes 5.2 s instead of 10.9 s with 8 workers
+  (5.1 s by declared inputs) and 8.8 s instead of 18.7 s with 4 (8.1 s is the least 4 workers
+  can take), and a chain beside a step whose `batches_by` labels take 2 s ends after 1.2 s
+  instead of 3.4 s. A `collect()`, a `partitions_from` reader and the reader of a sensor still
+  wait for the whole of what they read. One visible change: a node's `will_run` in
+  `barca get --json` no longer counts a key that was skipped because its input's key failed
+  during the run (it was left out only when the failure was known before the node started).
+  Not measured on a pipeline of the reporter's size.
+- **Small artifacts upload several times faster at the end of a run (#1192).** A run that
+  writes many small artifacts to a store finished its steps long before its uploads: the
+  transfer helper sent 16 small uploads at a time, of which an S3 store saw 10 (the client's
+  connection pool), so its rate was 10 divided by the store's response time whatever the
+  machine or the network could do, and one Python process signs and sends no more than
+  several hundred requests a second in any case. Small uploads (up to 8 MiB) now go 64 at a
+  time with at most 128 MiB of them in flight, the S3 connection pool is sized to the
+  uploads, and when 512 uploads of up to 256 KiB are waiting the helper starts more processes
+  of itself and shares them, up to `BARCA_TRANSFER_PROCESSES` (default a quarter of the
+  cores, at most 4; experimental). What a run promises is unchanged: a result is reported as
+  stored only when the store confirmed it, and what was not confirmed (a refused upload, a
+  cancelled or killed run, a helper process that died) stays a pending upload that the next
+  command sends without computing anything again. Numbers, against a stand-in store on one
+  machine, are in `benchmarks/RESULTS.md`; a real object store was not measured.
+  `barca docs remote`, "What happens during a run".
+- **Recording a run's uploads no longer takes one transaction per statement (#1192).** Each
+  confirmed upload was settled in the metadata DB by two statements that each committed on
+  their own, and the end of the run settled every receipt of the run a second time, under the
+  lock a `barca status` waits for. A batch of receipts is now one transaction with prepared
+  statements, and the end settles only the receipts the recorder had not written.
+- **A checkpoint's upload no longer stops the run's recording, and the backup at the end sends
+  what changed since it (#1192, #1160).** A minute checkpoint had 10 s for its copy and its
+  upload together, during which no step was recorded; a database too large to upload in that
+  time failed every checkpoint, and the backup at the end then uploaded the whole database
+  while the run waited. The copy is now taken between two writes (60 s at most) and its upload
+  runs beside the run (10 minutes at most), one at a time. When the last step has finished
+  and 1000 uploads or 256 MiB are still unconfirmed, one more checkpoint starts at once, so
+  its upload shares the wait for the artifacts. A checkpoint still uploading when everything
+  is recorded is stopped, and the final backup replaces it. Not changed: each backup still
+  copies and hashes the whole database on this machine (about 4 s per GB measured here), and
+  `barca serve`'s routine backup keeps its own budget. `barca docs backup`.
 
 ## 0.53.0 (2026-12-03)
 

@@ -1,10 +1,70 @@
 # Benchmark Results
 
-Latest passes: 2026-12-03, cold status read over a large partition domain (#656), batched-step bookkeeping per key (#1192) and coordinator memory on a cold full-domain run (#655); 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
+Latest passes: 2026-12-03, the end of a run with a store (#1192, #1160); 2026-12-03, cold status read over a large partition domain (#656), batched-step bookkeeping per key (#1192) and coordinator memory on a cold full-domain run (#655); 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
 early cutoff and bounded server run records; 2026-10-22, keyed sources and server read routes.
 The latest framework comparison is 2026-10-21 (barca 0.28.0, Dagster 1.13.26, Prefect 3.9.0
 and Airflow 3.3.2, #65); barca's side of it was measured again with 0.39.4 on 2026-11-04. Older passes on other hardware are kept below. Absolute times from
 different machines are not comparable; within one pass, the ratios between frameworks are.
+
+## The end of a run with a store (2026-12-03, #1192, #1160)
+
+What a run spends after its last step: waiting for the store to confirm uploads
+(`publish_seconds` of the run JSON's `timings`), recording (`record_seconds`) and the metadata
+backup (`backup_seconds`). `benchmarks/end_of_run/bench.py` against `s3_stub.py`, an S3
+stand-in on the same machine that answers each request after a fixed delay. AMD Ryzen AI Max+
+395 (32 threads), 62 GiB, Linux 7.2, btrfs. Other agents were building and testing on the
+machine throughout (1-minute load average 10 to 110), so absolute times are not comparable with
+other passes and vary between rounds; each round ran main and then this change, one run each,
+from scratch. Both binaries are the `fast` profile; "main" is bdfa0db1 (0.53.0) with its own
+`python/barca`, "after" is this change. Pool of 4 workers.
+
+**Not measured:** a real object store (the stand-in answers after the same delay whatever the
+load: no throttling, no TLS, no network), a metadata database of several GB, and Azure or GCS
+(the connection pool applies to S3; the 64 at once and the extra processes to all three).
+
+Many small artifacts (2 batched steps, one JSON artifact of about 40 bytes per key):
+
+| after the last step, seconds | main | after |
+|---|---:|---:|
+| 40,000 artifacts, 20 ms per request, 3 rounds: waiting for uploads | 85 / 80 / 170 | 15 / 11 / 16 |
+| recording | 45 / 41 / 395 | 0.7 / 0.6 / 0.6 |
+| backup (17 MB database) | 1.3 / 1.5 / 7.3 | 1.3 / 1.5 / 1.3 |
+| total | 131 / 123 / 573 | 17 / 13 / 18 |
+| 10,000 artifacts, 100 ms per request, 2 rounds: waiting for uploads | 106 / 102 | 3.7 / 5.5 |
+| recording | 0.5 / 0.4 | 0.1 / 0.1 |
+| total | 109 / 105 | 5.2 / 7.2 |
+| most requests in flight at the server (20 ms / 100 ms) | 16 to 18 / 14 | 170 to 248 / 251 to 257 |
+
+What limited it on main:
+
+- Uploads: 10 PutObject requests in flight (16 threads behind the S3 client's pool of 10
+  connections; the server's count above includes the backup's requests), so the rate was 10
+  divided by the response time: about 95 a second at 100 ms, 450 at 20 ms. With no delay at
+  all one helper process sends 600 to 950 a second, most of its time spent signing requests.
+  After: 64 in flight per process and up to 4 processes when a backlog builds.
+- Recording: every statement that settles a confirmed upload committed on its own, during
+  the run and again for every receipt at its end (the third round's 395 s is that many
+  commits while another build was writing to the same disk). After: one transaction per
+  batch, and the end settles only what the recorder had not written.
+
+A large metadata database in a run long enough for checkpoints (1 GB of unrelated rows added to
+the metadata DB before the run, 4,000 artifacts, each call of a step sleeps 6 s so the steps
+take 61 s, `BARCA_BACKUP_INTERVAL=15s`, the server's uplink limited to 50 MB/s, 20 ms per
+request), 3 rounds:
+
+| seconds | main | after |
+|---|---:|---:|
+| backup at the end | 28.8 / 26.7 / 32.2 | 4.5 / 10.2 / 6.6 |
+| total after the last step | 29.9 / 27.5 / 35.4 | 8.5 / 11.0 / 7.2 |
+| wall | 92 / 89 / 97 | 69 / 72 / 68 |
+| sent by the backup at the end | 1,006 MB (the whole database) | 2.3 to 2.8 MB of changed pages |
+| backups in the store | 1 | 3 (a whole copy sent during the run, two of changed pages) |
+
+On main no checkpoint reached the store: a whole copy of 1 GB takes 20 s to send at this rate,
+each checkpoint had 10 s for its copy and its upload, and the next one started again from a
+whole copy. After, the checkpoint's upload runs beside the run for as long as it takes and
+later backups send the pages changed since it. What remains at the end is local: the copy of
+the database, its hash and the comparison of its pages, 4 to 10 s for 1 GB here.
 
 ## Cold status read over a large partition domain (2026-12-03, #656)
 

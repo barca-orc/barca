@@ -289,6 +289,7 @@ Variables that override `barca.toml`:
 | `BARCA_REMOTE_URI` | `[remote].uri` | Enough on its own to turn remote storage and history backups on. |
 | `BARCA_TRANSFER_CONCURRENCY` | `[remote].transfer_concurrency` | A positive integer. In 0.18.0 an invalid value exits 3, not 2. |
 | `BARCA_TRANSFER_TIMEOUT` | `[remote].transfer_timeout` | Positive integer seconds, per attempt. In 0.18.0 an invalid value exits 3, not 2. |
+| `BARCA_TRANSFER_PROCESSES` | none | Experimental. The most processes the transfer helper uses when many small uploads are waiting (default a quarter of the cores, at most 4; `1` never starts another). Read by the Python transfer helper as written, not checked by barca. |
 | `BARCA_TRANSFER_RETRIES` | none | Experimental. How many times a failed artifact upload or download is retried after its first attempt (default 3), with waits of 0.5 s, 1 s, 2 s, ...; a missing object or an authentication error is not retried. Read by the Python transfer helper as written, not checked by barca. |
 | `BARCA_BACKUP_INTERVAL` | `[remote].backup_interval` | Overrides routine backup cadence, including served-run completion; `off` retains final CLI/server shutdown backups. |
 | `BARCA_STORAGE_OPTIONS` | `[remote.storage_options.*]` | JSON keyed by protocol, merged over the toml tables key by key. |
