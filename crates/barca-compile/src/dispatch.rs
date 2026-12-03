@@ -382,6 +382,17 @@ pub fn build_provided_inputs(
     phase: &Phase,
     all_outputs: &HashMap<String, OutputRef>,
 ) -> HashMap<String, ProvidedInput> {
+    build_provided_inputs_beside(phase, all_outputs, &HashSet::new())
+}
+
+/// [`build_provided_inputs`] for steps loaded while the nodes of `running` (base ids) are still
+/// running (#1192): like a node of the phase itself, a running node is read at dispatch time,
+/// from the coordinator, never as a fan-in of what is recorded of it so far.
+pub fn build_provided_inputs_beside(
+    phase: &Phase,
+    all_outputs: &HashMap<String, OutputRef>,
+    running: &HashSet<String>,
+) -> HashMap<String, ProvidedInput> {
     let mut provided: HashMap<String, ProvidedInput> = HashMap::new();
     // Nodes this phase produces: a reader in the same phase gets their keys at dispatch time,
     // never a fan-in of what is cached (a `collect()` runs in a later phase than what it reads).
@@ -438,7 +449,7 @@ pub fn build_provided_inputs(
                 }
                 // Fan-in collect(): upstream is partitioned but consumer is unpartitioned.
                 // Gather all partition-suffixed outputs for this base id.
-                if in_phase.contains(upstream_id.as_str()) {
+                if in_phase.contains(upstream_id.as_str()) || running.contains(upstream_id) {
                     continue;
                 }
                 let prefix = format!("{upstream_id}[");

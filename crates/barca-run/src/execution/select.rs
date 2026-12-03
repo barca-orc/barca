@@ -453,7 +453,7 @@ pub(super) async fn expand_and_decide<'p>(
         cfg: session.request.cfg,
         phase_ref,
         decide_state: &mut session.state.decide_state,
-        cost_model: &mut session.cost_model,
+        cost_seeds: &mut session.state.cost_seeds,
         store: &mut session.store,
         step_reports: &mut session.state.results.reports,
         all_outputs: &mut session.state.results.outputs,
@@ -623,6 +623,7 @@ pub(super) async fn recover_phase_inputs<'p>(
     recompute: bool,
     queue: &mut VecDeque<Work<'p>>,
     phase_idx: usize,
+    running: &std::collections::HashSet<String>,
 ) -> Result<Option<(Phase, HashMap<String, dispatch::ProvidedInput>)>, BarcaError> {
     // A phase that waited for a recompute may since have lost an upstream to a failure
     // (several targets keep going around one): its blocked steps do not run.
@@ -666,8 +667,11 @@ pub(super) async fn recover_phase_inputs<'p>(
     // Cache hits recorded by other machines are fetched (less the parquet inputs every
     // reader in the phase scans lazily, which are read in place). An input that is
     // neither on disk nor in the store has its step computed again first.
-    let mut provided =
-        dispatch::build_provided_inputs(&filtered_phase, &session.state.results.outputs);
+    let mut provided = dispatch::build_provided_inputs_beside(
+        &filtered_phase,
+        &session.state.results.outputs,
+        running,
+    );
     let check = recover::input_paths(&provided);
     if let Some(s) = session.store.as_ref() {
         s.read_in_place(

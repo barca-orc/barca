@@ -8,17 +8,21 @@ the chains beside them, so the order holds on a loaded machine.
 
 import contextlib
 import json
+import os
+import signal
+import sqlite3
+import subprocess
 import textwrap
 from pathlib import Path
 
-from .helpers import barca, clean_env
+from .helpers import _find_binary, barca, clean_env, wait_until
 from .served import Serve
 
 SPAN = """
 import os, time
 from pathlib import Path
 
-from barca import asset, collect, partitions, partitions_from, sensor
+from barca import asset, batches_by, collect, partitions, partitions_from, sensor
 
 def span(name, seconds, fail=False):
     start = time.time()
@@ -651,3 +655,491 @@ def test_a_server_run_overlaps_phases_and_keeps_to_its_capacity(tmp_path):
     # Beside it, the chain went through its six phases one step at a time.
     for name in CHAIN_BESIDE_SLOW:
         assert s[name][1] < s["slow"][1], f"{name} waited for slow: {s}"
+
+
+# ─── A key starts when its own keys are done, whenever its step was prepared (#1192) ─────────
+
+# One chain of two partitioned steps: the planner cuts its keys into a chunk per worker.
+CHAIN_OF_KEYS = """
+KEYS = [f"k{i}" for i in range(8)]
+
+@asset(partitions={"key": partitions(KEYS)})
+def a(key: str) -> str:
+    span(f"a[{key}]", 3.0 if key == "k0" else 0.05)
+    return key
+
+@asset(inputs={"x": a}, partitions={"key": partitions(KEYS)})
+def b(key: str, x: str) -> str:
+    span(f"b[{key}]", 0.05)
+    return x + "!"
+"""
+
+
+def test_a_key_in_a_chain_waits_for_its_own_key_not_for_the_keys_of_its_chunk(tmp_path):
+    root = write(tmp_path, CHAIN_OF_KEYS)
+    doc = get(root, "b", "p.py", "-o", "value")
+    assert doc["final_output"] == {f"key=k{i}": f"k{i}!" for i in range(8)}
+    s = spans(root)
+    # With four workers `k1` shares a chunk with the slow `k0`: it used to wait for it.
+    for i in range(1, 8):
+        assert s[f"b[k{i}]"][1] < s["a[k0]"][1], f"b[k{i}] waited for a[k0]: {s}"
+        assert s[f"b[k{i}]"][0] >= s[f"a[k{i}]"][1]
+    assert s["b[k0]"][0] >= s["a[k0]"][1]
+
+
+# Batched readers of `base` (with a second input, so the planner puts each a phase after it).
+# `single` and `labelled` are grouped without counting keys; `pairs` cuts the keys that run
+# into calls of two.
+WIDE = """
+KEYS = ["k0", "k1", "k2", "k3"]
+
+@asset(partitions={"key": partitions(KEYS)})
+def base(key: str) -> int:
+    span(f"base[{key}]", SLOW if key == "k0" else 0.05, fail=os.path.exists(f"fail-{key}"))
+    return 1
+
+@asset(partitions={"key": partitions(KEYS)})
+def other(key: str) -> int:
+    span(f"other[{key}]", 0.05)
+    return 1
+
+@asset(inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=1)
+def single(key: list[str], v: dict, o: dict) -> dict:
+    span("single[" + ",".join(key) + "]", 0.05)
+    return {k: v[k] + o[k] for k in key}
+
+def half(key: str) -> str:
+    return "low" if key in ("k0", "k1") else "high"
+
+@asset(
+    inputs={"v": base, "o": other},
+    partitions={"key": partitions(KEYS)},
+    batch=batches_by(half),
+)
+def labelled(key: list[str], v: dict, o: dict) -> dict:
+    span("labelled[" + ",".join(key) + "]", 0.05)
+    return {k: v[k] + o[k] for k in key}
+
+@asset(inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=2)
+def pairs(key: list[str], v: dict, o: dict) -> dict:
+    span("pairs[" + ",".join(key) + "]", 0.05)
+    return {k: v[k] + o[k] for k in key}
+
+@asset(inputs={"s": single}, partitions={"key": partitions(KEYS)})
+def below(key: str, s: int) -> int:
+    span(f"below[{key}]", 0.05)
+    return s + 1
+
+@asset(inputs={"a": collect(below), "b": collect(labelled), "c": collect(pairs)})
+def total(a: list, b: list, c: list) -> int:
+    span("total", 0.05)
+    return sum(a) + sum(b) + sum(c)
+"""
+
+
+def wide(root: Path, slow: float = 3.0) -> Path:
+    return write(root, f"SLOW = {slow}\n" + WIDE)
+
+
+def test_a_batched_call_starts_when_the_inputs_of_its_own_keys_are_done(tmp_path):
+    root = wide(tmp_path)
+    doc = get(root, "total", "p.py", "-o", "value")
+    assert doc["final_output"] == 4 * 3 + 4 * 2 + 4 * 2
+    s = spans(root)
+    slow_end = s["base[k0]"][1]
+    # A call per key, and what reads it key for key: only `k0` waits for `base[k0]`.
+    for k in ("k1", "k2", "k3"):
+        assert s[f"single[{k}]"][1] < slow_end, f"single[{k}] waited for base[k0]: {s}"
+        assert s[f"single[{k}]"][0] >= max(s[f"base[{k}]"][1], s[f"other[{k}]"][1])
+        assert s[f"below[{k}]"][1] < slow_end, f"below[{k}] waited for base[k0]: {s}"
+    assert s["single[k0]"][0] >= slow_end
+    # Calls by label: the call that `k0` is not in does not wait for it.
+    assert s["labelled[k2,k3]"][1] < slow_end, s
+    assert s["labelled[k0,k1]"][0] >= slow_end
+    # Calls cut by count are grouped from the keys that run, once every key of the input is
+    # over: a key left out would move every key after it into another call.
+    assert s["pairs[k0,k1]"][0] >= slow_end and s["pairs[k2,k3]"][0] >= slow_end, s
+    assert s["total"][0] >= max(end for name, (_, end) in s.items() if name != "total")
+    # Cached the same way.
+    assert set(statuses(get(root, "total", "p.py")).values()) == {"cached"}
+
+
+def test_a_key_whose_input_failed_is_left_out_of_a_call_grouped_beside_that_input(tmp_path):
+    root = wide(tmp_path, slow=1.5)
+    (root / "fail-k2").write_text("")
+    doc = get(root, "total", "p.py", code=1)
+    assert doc["failed_node"] == "p.py:base[key=k2]"
+    s = spans(root)
+    # Grouped while `base` ran, with `k2` in a call: the key is left out of it.
+    assert {n for n in s if n.startswith("single[")} == {"single[k0]", "single[k1]", "single[k3]"}
+    assert {n for n in s if n.startswith("labelled[")} == {"labelled[k0,k1]", "labelled[k3]"}
+    assert s["labelled[k3]"][1] < s["base[k0]"][1], s
+    # Grouped after `base` was over, from the keys that run, as before.
+    assert {n for n in s if n.startswith("pairs[")} == {"pairs[k0,k1]", "pairs[k3]"}
+    assert {n for n in s if n.startswith("below[")} == {"below[k0]", "below[k1]", "below[k3]"}
+    skipped = {
+        step["id"].split(":", 1)[1]: (step.get("reason"), step.get("detail"))
+        for step in doc["steps"]
+        if step["status"] == "skipped" and "[" in step["id"]
+    }
+    failed = ("upstream_key_failed", "depends on 'base[key=k2]', which failed")
+    assert skipped == {
+        "single[key=k2]": failed,
+        "labelled[key=k2]": failed,
+        "pairs[key=k2]": failed,
+        "below[key=k2]": (
+            "upstream_key_failed",
+            "depends on 'single[key=k2]', which was skipped",
+        ),
+    }, doc["steps"]
+    # Each reports the keys that ran, however it came to leave `k2` out.
+    will_run = {
+        step["id"].split(":", 1)[1]: step["partitions"]["will_run"]
+        for step in doc["steps"]
+        if step.get("partitions")
+    }
+    assert will_run == {
+        "base": 4,
+        "other": 4,
+        "single": 3,
+        "labelled": 3,
+        "pairs": 3,
+        "below": 3,
+    }, doc["steps"]
+    got = statuses(doc)
+    assert got["single"] == got["labelled"] == got["below"] == "ran", got
+    assert statuses(doc)["total"] == "skipped" and "total" not in s
+
+    # The key runs once it can: it and what was skipped, nothing else.
+    (root / "fail-k2").unlink()
+    (root / "spans.txt").unlink()
+    again = get(root, "total", "p.py", "-o", "value")
+    assert again["final_output"] == 28
+    assert set(spans(root)) == {
+        "base[k2]",
+        "single[k2]",
+        "labelled[k2]",
+        "pairs[k2]",
+        "below[k2]",
+        "total",
+    }
+
+
+# `second` reads `first` key for key and `gate` whole (an unpartitioned producer of a
+# partitioned step): it is prepared when `gate` is over, after `first` was loaded.
+LATE = """
+KEYS = ["k0", "k1", "k2", "k3"]
+
+@asset(GATE)
+def gate() -> str:
+    span("gate", 0.4)
+    return "!"
+
+@asset(partitions={"key": partitions(KEYS)})
+def first(key: str) -> str:
+    span(f"first[{key}]", SLOW if key == "k0" else 0.05, fail=os.path.exists(f"fail-{key}"))
+    return key
+
+@asset(inputs={"v": first, "g": gate}, partitions={"key": partitions(KEYS)})
+def second(key: str, v: str, g: str) -> str:
+    span(f"second[{key}]", 0.05)
+    return v + g
+
+@asset(inputs={"all": collect(second)})
+def joined(all: list) -> list:
+    span("joined", 0.05)
+    return sorted(all)
+"""
+
+
+def late(root: Path, slow: float = 3.0, gate: str = "") -> Path:
+    return write(root, f"SLOW = {slow}\n" + LATE.replace("GATE", gate))
+
+
+def test_a_step_prepared_after_its_input_was_loaded_reads_it_key_for_key(tmp_path):
+    root = late(tmp_path)
+    doc = get(root, "joined", "p.py", "-o", "value")
+    assert doc["final_output"] == ["k0!", "k1!", "k2!", "k3!"]
+    s = spans(root)
+    for k in ("k1", "k2", "k3"):
+        # After `gate`, which it reads whole, and its own key of `first`; not after `first`.
+        assert s[f"second[{k}]"][0] >= max(s["gate"][1], s[f"first[{k}]"][1])
+        assert s[f"second[{k}]"][1] < s["first[k0]"][1], f"second[{k}] waited for first: {s}"
+    assert s["second[k0]"][0] >= s["first[k0]"][1]
+    assert s["joined"][0] >= s["second[k0]"][1]
+
+
+def test_a_key_that_fails_before_or_after_its_reader_is_loaded_blocks_that_key(tmp_path):
+    root = late(tmp_path, slow=1.5)
+    # `k2` fails before `second` is prepared, the slow `k0` after it was loaded.
+    (root / "fail-k0").write_text("")
+    (root / "fail-k2").write_text("")
+    doc = get(root, "joined", "p.py", code=1)
+    s = spans(root)
+    assert {n for n in s if n.startswith("second[")} == {"second[k1]", "second[k3]"}
+    assert s["second[k1]"][1] < s["first[k0]"][1], s
+    skipped = {
+        step["id"].split(":", 1)[1]: (step.get("reason"), step.get("detail"))
+        for step in doc["steps"]
+        if step["status"] == "skipped" and "[" in step["id"]
+    }
+    assert skipped == {
+        f"second[key={k}]": ("upstream_key_failed", f"depends on 'first[key={k}]', which failed")
+        for k in ("k0", "k2")
+    }, doc["steps"]
+    by_id = {step["id"].split(":", 1)[1]: step for step in doc["steps"]}
+    assert by_id["second"]["status"] == "ran" and by_id["second"]["partitions"]["will_run"] == 2
+    assert by_id["joined"]["status"] == "skipped"
+
+
+def test_a_late_step_keeps_to_the_capacity_and_its_weight(tmp_path):
+    root = late(tmp_path, slow=1.0, gate="weight=2")
+    doc = get(root, "joined", "p.py", "-o", "value", BARCA_CAPACITY="3")
+    assert doc["final_output"] == ["k0!", "k1!", "k2!", "k3!"]
+    s = spans(root)
+    events = []
+    for name, (start, end) in s.items():
+        weight = 2 if name == "gate" else 1
+        events += [(start, weight), (end, -weight)]
+    running = peak = 0
+    for _, delta in sorted(events, key=lambda e: (e[0], e[1])):
+        running += delta
+        peak = max(peak, running)
+    assert peak <= 3, s
+    assert s["second[k1]"][1] < s["first[k0]"][1], s
+
+
+# ─── Preparing a step does not hold up the steps that are running (#1192) ────────────────────
+
+# `grouped` is prepared when `names` is over: its `batches_by` function is called then, by
+# barca, and takes a second for each of its four keys. The chain beside it reads none of that.
+PREPARED = (
+    """
+@asset()
+def names() -> list[str]:
+    span("names", 0.05)
+    return ["n0", "n1", "n2", "n3"]
+
+def label(name: str) -> str:
+    time.sleep(1.0)
+    return name
+
+@asset(partitions={"name": partitions_from(names)}, batch=batches_by(label))
+def grouped(name: list[str]) -> dict:
+    span("grouped[" + ",".join(name) + "]", 0.05)
+    return {n: n.upper() for n in name}
+
+@asset()
+def c0() -> int:
+    span("c0", 0.1)
+    return 0
+"""
+    + "".join(
+        f"""
+@asset(inputs={{"x": c{i - 1}}})
+def c{i}(x: int) -> int:
+    span("c{i}", 0.1)
+    return x + 1
+"""
+        for i in range(1, 12)
+    )
+    + """
+@asset(inputs={"g": collect(grouped), "c": c11})
+def done(g: list, c: int) -> list:
+    span("done", 0.05)
+    return sorted(g) + [c]
+"""
+)
+
+
+def test_a_slow_preparation_does_not_hold_up_the_steps_that_are_running(tmp_path):
+    root = write(tmp_path, PREPARED)
+    doc = get(root, "done", "p.py", "-o", "value")
+    assert doc["final_output"] == ["N0", "N1", "N2", "N3", 11]
+    s = spans(root)
+    calls = [n for n in s if n.startswith("grouped[")]
+    assert len(calls) == 4, s
+    started = min(s[n][0] for n in calls)
+    # The labels took their time, and the chain went on meanwhile: it was over before the
+    # first call started. It used to stand still until the calls were grouped.
+    assert started - s["names"][1] >= 1.0, s
+    assert s["c11"][1] < started, f"the chain waited for the preparation: {s}"
+    for i in range(1, 12):
+        assert s[f"c{i}"][0] >= s[f"c{i - 1}"][1]
+    # Every step that finished meanwhile is recorded like any other.
+    assert set(statuses(doc).values()) == {"ran"}
+    assert set(statuses(get(root, "done", "p.py")).values()) == {"cached"}
+
+
+# ─── A missing input is computed again beside the preparation of other steps (#1192) ─────────
+
+# `reader` reads `lost`, whose artifact is deleted before the second run, in which computing
+# it again takes long. `tail` reads a sensor: it is prepared when the poll is over, in the
+# middle of that.
+RECOVERED = """
+@asset()
+def lost() -> int:
+    span("lost", 2.5 if os.path.exists("slow-lost") else 0.05)
+    return 1
+
+@asset(inputs={"x": lost})
+def keeper(x: int) -> int:
+    span("keeper", 0.05)
+    return x
+
+@asset(partitions={"p": partitions(["a"])})
+def parts(p: str) -> str:
+    span(f"parts[{p}]", 0.05)
+    return p
+
+@asset(inputs={"k": keeper, "x": collect(parts)})
+def reader(k: int, x: list) -> int:
+    span("reader", READER)
+    return k + len(x)
+
+@sensor()
+def poll() -> int:
+    span("poll", 0.5)
+    return 7
+
+@asset(inputs={"n": poll})
+def tail(n: int) -> int:
+    span("tail", TAIL)
+    return n + 1
+
+@asset(inputs={"r": reader, "t": tail})
+def end(r: int, t: int) -> int:
+    span("end", 0.05)
+    return r + t
+"""
+
+
+def recovered(root: Path, reader: float, tail: float) -> Path:
+    return write(root, f"READER = {reader}\nTAIL = {tail}\n" + RECOVERED)
+
+
+def test_another_step_is_prepared_while_a_missing_input_is_computed_again(tmp_path):
+    root = recovered(tmp_path, 0.05, 0.05)
+    assert get(root, "end", "p.py", "-o", "value")["final_output"] == 10
+    (path,) = (root / ".barca" / "artifacts").glob("*--keeper/*/*")
+    path.unlink()
+    (path,) = (root / ".barca" / "artifacts").glob("*--lost/*/*")
+    path.unlink()
+    # `reader` and `tail` run again (their code changed). `reader` reads `keeper`, whose
+    # artifact is gone, and so is the artifact of `lost`, which `keeper` reads: both are
+    # computed again first, one after the other.
+    recovered(root, 0.06, 0.06)
+    (root / "slow-lost").write_text("")
+    doc = get(root, "end", "p.py", "-o", "value")
+    assert doc["final_output"] == 10
+    got = statuses(doc)
+    reasons = {step["id"].split(":", 1)[1]: step.get("reason") for step in doc["steps"]}
+    assert got["lost"] == got["keeper"] == got["reader"] == got["tail"] == "ran", got
+    assert reasons["lost"] == reasons["keeper"] == "artifact_missing", reasons
+    s = spans(root)
+    assert s["lost"][1] <= s["keeper"][0] and s["keeper"][1] <= s["reader"][0], s
+    # `tail` was prepared and ran while `lost` was being computed again: it read nothing
+    # of it. It used to wait for the recovery to end.
+    assert s["lost"][0] < s["tail"][0] and s["tail"][1] < s["lost"][1], s
+
+
+# ─── Limits, cancellation and a drain while phases overlap (#1192) ───────────────────────────
+
+
+def seed_memory(root: Path, estimates: dict[str, int]) -> None:
+    with contextlib.closing(sqlite3.connect(root / ".barca" / "metadata.db")) as conn:
+        for node, memory in estimates.items():
+            conn.execute(
+                "INSERT INTO cost_estimates (node_id, base_id, estimate_seconds, cpu_seconds, "
+                "max_rss_bytes, samples, memory_bytes, memory_samples) "
+                "VALUES (?1, ?1, 1.0, 1.0, ?2, 3, ?2, 3) "
+                "ON CONFLICT(node_id) DO UPDATE SET memory_bytes = ?2, memory_samples = 3",
+                (node, memory),
+            )
+        conn.commit()
+
+
+def test_a_step_of_a_later_phase_waits_for_the_memory_a_running_step_holds(tmp_path):
+    root = overlap(tmp_path, slow=0.05)
+    get(root, "done", "p.py")
+    gb = 1_000_000_000
+    seed_memory(root, {"p.py:slow": 6 * gb, "p.py:count": 6 * gb})
+    # Both run again. Without a budget `count`, five phases later, runs beside `slow`.
+    overlap(root, slow=2.0, count=0.06)
+    get(root, "done", "p.py")
+    s = spans(root)
+    assert s["count"][1] < s["slow"][1], s
+    # 6 GB + 6 GB does not fit 10 GB: `count` waits for `slow`, and the run says why.
+    seed_memory(root, {"p.py:slow": 6 * gb, "p.py:count": 6 * gb})
+    overlap(root, slow=2.01, count=0.07)
+    proc = barca(
+        root,
+        "get",
+        "done",
+        "p.py",
+        "--json",
+        "-o",
+        "value",
+        env=clean_env(BARCA_REMOTE="off", BARCA_POOL_SIZE="4", BARCA_MEMORY_BUDGET="10GB"),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["final_output"] == ["aaa", "bbb"]
+    s = spans(root)
+    assert s["count"][0] >= s["slow"][1], s
+    assert "waits for memory" in proc.stderr, proc.stderr
+
+
+def test_ctrl_c_while_phases_overlap_keeps_what_finished(tmp_path):
+    root = overlap(tmp_path, slow=120.0)
+    job = subprocess.Popen(
+        [_find_binary(), "get", "done", "p.py", "--json"],
+        cwd=root,
+        env=clean_env(BARCA_REMOTE="off", BARCA_POOL_SIZE="4"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        # The chain is over, six phases of it, and `slow` (the first phase) still runs.
+        wait_until(
+            lambda: (root / "spans.txt").exists() and "sided[b]" in spans(root),
+            "the chain beside slow to finish",
+            proc=job,
+        )
+        wait_until(lambda: len(spans(root)) == len(CHAIN_BESIDE_SLOW), "both sides", proc=job)
+        os.killpg(job.pid, signal.SIGINT)
+        out, err = job.communicate(timeout=60)
+    finally:
+        if job.poll() is None:
+            os.killpg(job.pid, signal.SIGKILL)
+    assert job.returncode == 130, err
+    assert "slow" not in spans(root)
+    # What finished is recorded: the next run computes `slow` and `done`, and polls the sensor.
+    overlap(root, slow=0.05)
+    doc = get(root, "done", "p.py", "-o", "value")
+    assert doc["final_output"] == ["aaa", "bbb"]
+    assert set(spans(root)) == {"feed", "slow", "done"}, spans(root)
+
+
+def test_a_drained_server_run_keeps_the_later_phases_it_finished(tmp_path):
+    root = overlap(tmp_path, slow=120.0)
+    (root / "barca.toml").write_text("[server]\ndrain_timeout = 1\nscheduled_share = 0\n")
+    with serving(root, "--no-schedule") as server:
+        status, body = server.request("POST", "/runs", {"command": "get", "targets": ["done"]})
+        assert status == 202, body
+        run_id = body["run_id"]
+        wait_until(
+            lambda: (root / "spans.txt").exists() and len(spans(root)) == len(CHAIN_BESIDE_SLOW),
+            "the chain beside slow to finish",
+        )
+        server.send(signal.SIGTERM)
+        assert server.exited() == 0, server.stderr
+        assert f"[barca] run {run_id} stopped and put back in the queue" in server.stderr
+    # The requeued run computes what the drain interrupted, and nothing that had finished
+    # (the sensor is polled again).
+    overlap(root, slow=0.05)
+    with serving(root, "--no-schedule") as server:
+        run = server.finished(run_id)["run"]
+        assert run["status"] == "success", run
+    assert set(spans(root)) - {"feed"} == {"slow", "done"}, spans(root)

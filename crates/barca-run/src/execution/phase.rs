@@ -9,7 +9,7 @@ pub(super) struct DecidePhase<'a> {
     pub(super) cfg: &'a barca_model::config::ResolvedConfig,
     pub(super) phase_ref: &'a Phase,
     pub(super) decide_state: &'a mut DecideState,
-    pub(super) cost_model: &'a mut barca_engine::cost::CostModel,
+    pub(super) cost_seeds: &'a mut Vec<(String, barca_model::node_estimate::NodeEstimate)>,
     pub(super) store: &'a mut Option<StoreSync>,
     pub(super) step_reports: &'a mut Vec<StepReport>,
     pub(super) all_outputs: &'a mut HashMap<String, OutputRef>,
@@ -27,7 +27,7 @@ pub(super) async fn decide_phase(ctx: DecidePhase<'_>) -> Result<Phase, BarcaErr
         cfg,
         phase_ref,
         decide_state,
-        cost_model,
+        cost_seeds,
         store,
         step_reports,
         all_outputs,
@@ -242,7 +242,7 @@ pub(super) async fn decide_phase(ctx: DecidePhase<'_>) -> Result<Phase, BarcaErr
         }
     }
     if !due_costs.is_empty() {
-        cost_model.seed_exact(db::cost_estimates_for(cache.conn(), &due_costs).await?);
+        cost_seeds.extend(db::cost_estimates_for(cache.conn(), &due_costs).await?);
     }
     barca_decide::plan_reasons::explain(&cache, dag, decide_state, missed).await;
     for (stream, uncached_steps) in phase_ref.streams.iter().zip(uncached) {
@@ -289,6 +289,10 @@ fn sensor_warning(node_id: &str, artifact: &serde_json::Value) -> Option<String>
 }
 
 pub(super) struct DispatchPhase<'a> {
+    /// What the workers reported during a preparation, for the callbacks, in order.
+    pub(super) reported: Vec<Reported>,
+    /// Whether to run the pool after that.
+    pub(super) run: bool,
     /// The run's coordinator, with everything loaded and not yet over.
     pub(super) coord: &'a mut barca_engine::coordinator::Coordinator,
     pub(super) pool: &'a mut barca_engine::io_loop::WorkerPool,
@@ -441,6 +445,8 @@ pub(super) async fn dispatch_phase(
     ctx: DispatchPhase<'_>,
 ) -> (Result<(), String>, f64, usize, usize) {
     let DispatchPhase {
+        reported,
+        run,
         coord,
         pool,
         datadog,
@@ -466,7 +472,7 @@ pub(super) async fn dispatch_phase(
     } = ctx;
     // Progress callback — update bar as each step completes.
     let run_hashes = decide_state.run_hashes();
-    let on_step_cb: barca_engine::io_loop::StepCallback<'_> = Box::new(
+    let mut on_step_cb: barca_engine::io_loop::StepCallback<'_> = Box::new(
         |node_id: &str, artifact: &serde_json::Value, attempts: u32| {
             let handling = std::time::Instant::now();
             // The step's trace goes out now, not at the end of the run. parallel() children
@@ -648,7 +654,7 @@ pub(super) async fn dispatch_phase(
     // event live to the caller's channel (the HTTP server) if present.
     let event_tx_phase = event_tx.clone();
     let logs_sink = logs_buffer;
-    let on_event_cb: barca_engine::io_loop::EventCallback<'_> =
+    let mut on_event_cb: barca_engine::io_loop::EventCallback<'_> =
         Box::new(move |ev: barca_model::RunEvent| {
             if let barca_model::RunEvent::Log {
                 ref node_id,
@@ -688,6 +694,17 @@ pub(super) async fn dispatch_phase(
             }
         });
 
+    for report in reported {
+        match report {
+            Reported::Step(id, artifact, attempts) => on_step_cb(&id, &artifact, attempts),
+            Reported::Event(event) => on_event_cb(event),
+        }
+    }
+    if !run {
+        drop(on_step_cb);
+        drop(on_event_cb);
+        return (Ok(()), elapsed_so_far, completed_steps, total_steps);
+    }
     // Drive what is loaded against the persistent pool, until a node is over. The cost model
     // both sizes the batch pulls and absorbs the timings coming back.
     let phase_err = pool
