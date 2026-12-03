@@ -153,12 +153,24 @@ counted: only a checkpoint shrinks it, and deleting history cannot.
 A CLI command (`barca get`, `barca run`) keeps what it did before: its check may wait for the
 lock, and compacts with a `VACUUM` when no run is alive, which lets it delete less history.
 
-**On a server that is never idle, automatic trim does not remove history** (orders 3 and 4: old
-results, old runs and their logs). Those tiers run only when no run is `running` or queued, of any
-owner (a `running` row left by another process or host counts), because a pass with a budget cannot
-tell which rows such a run, a pin or a store-backed consumer still reads. Orders 1 and 2 (component
-records, run reports) run as before. Run `barca gc` in a quiet window. Removing history while
-runs are active is not implemented.
+**A server removes history beside its own runs** (0.51.2, #1082; orders 3 and 4: old results,
+old runs and their logs). Its runs are all in its process, so before each batch the pass asks
+what they hold and leaves it: every result row a run that is running or queued wrote, and every
+old result whose run hash a live run has decided on. A run that is queued reads nothing until
+it starts. Before 0.51.2 these tiers waited for a moment with no run running or queued, which a
+busy server never has.
+
+The pass still removes no history, and says `live_run`, in two cases: a row is `running` that is
+not one of the server's own runs (left by another process or host; its owner cannot be asked
+what it reads, see `barca history --reconcile all`), or one of its runs has started and not
+planned yet (`run_id` is then `unplanned`; the next pass goes on). Outside a server (a CLI
+command with a time budget) nothing changes: any run running or queued, of any owner, stops
+those tiers.
+
+Known limits: a live run's later phases may have matched an old evicted result under a hash it
+has not decided on yet; if that row goes first, the step is computed instead of fetched. A
+laptop reading this server's ledger holds no pin here, as with `barca gc` today. The file does
+not get shorter: only `barca gc` runs the `VACUUM`. Not tested: a server under sustained load.
 
 ### A long `barca gc`: what it says, stopping it, and the space it needs
 
@@ -210,7 +222,7 @@ A pass that ends over its share says why, on stderr and in `disk_usage.metadata_
 
 | `reason` | Meaning |
 |---|---|
-| `live_run` | The data (`used_after_bytes`) is over the share and a run is running or queued (`run_id` names one), so no history was removed. `barca gc` in a quiet window removes it. |
+| `live_run` | The data (`used_after_bytes`) is over the share and no history was removed because of a run (`run_id` names one). In a server: a `running` row that is not one of its own runs, or a run of its own that has not planned yet (`unplanned`). In a CLI command: any run running or queued. `barca gc` in a quiet window removes it. |
 | `nothing_eligible` | The data is over the share and the pass cleared no component records, run reports, old results or old runs under the current retention (the last 100 outcomes, the last 1000 runs; fixed in this release). What is left is the current working set and the history retention keeps. |
 | `vacuum_deferred` | The data fits the share (`used_after_bytes` is at or below `allowance_bytes`) but the file is longer (`after_bytes` is above it), because it only shrinks through a `VACUUM`. Run `barca gc` when a pause is acceptable. |
 | `busy` | The pass could not get the metadata lock within 250 ms and stopped; it tries again in a minute. |

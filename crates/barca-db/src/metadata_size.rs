@@ -37,7 +37,7 @@ use barca_model::BarcaError;
 use barca_model::cache_size::human;
 use libsql::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -126,6 +126,31 @@ pub struct Watch {
     /// Set (by Ctrl-C) to stop the pass between two batches. A `VACUUM` that has started
     /// cannot be stopped; one that has not is not started.
     pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// What the runs in flight in this process hold, asked before each batch that deletes
+    /// history (#1082). With it, a pass inside `barca serve` deletes old history beside its
+    /// own live runs; without it, it waits for a moment with no run running or queued.
+    pub held: Option<HeldBy>,
+}
+
+/// What the runs in flight in one process hold of a database's history.
+#[derive(Debug, Clone, Default)]
+pub struct Held {
+    /// The ids of those runs.
+    pub run_ids: HashSet<String>,
+    /// The run hashes they decided on: a result with one of them is theirs to read.
+    pub run_hashes: HashSet<String>,
+    /// One of them has not planned yet: what it will read is not known.
+    pub unresolved: bool,
+}
+
+/// The process's answer to "what do your runs hold now" ([`Watch::held`]).
+#[derive(Clone)]
+pub struct HeldBy(pub std::sync::Arc<dyn Fn() -> Held + Send + Sync>);
+
+impl std::fmt::Debug for HeldBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeldBy")
+    }
 }
 
 impl Watch {
@@ -238,20 +263,46 @@ const LATEST_SUCCESS: &str = "(SELECT s.id FROM materializations s INDEXED BY id
      ORDER BY s.id DESC LIMIT 1)";
 
 async fn ids_in(conn: &Connection, filter: &str, from: i64) -> Result<Vec<i64>, BarcaError> {
+    Ok(rows_in(conn, filter, from)
+        .await?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// The rows after `from` that match `filter`: each one's id and run hash.
+async fn rows_in(
+    conn: &Connection,
+    filter: &str,
+    from: i64,
+) -> Result<Vec<(i64, Option<String>)>, BarcaError> {
     let sql = format!(
-        "SELECT m.id FROM materializations m WHERE m.id > {from} AND m.id <= {} AND {filter}",
+        "SELECT m.id, m.run_hash FROM materializations m WHERE m.id > {from} AND m.id <= {} \
+         AND {filter}",
         from.saturating_add(ID_SPAN)
     );
     let mut rows = conn.query(&sql, ()).await.map_err(failed("find rows"))?;
-    let mut ids = Vec::new();
+    let mut found = Vec::new();
     while let Some(row) = rows.next().await.map_err(failed("find rows"))? {
-        ids.push(row.get::<i64>(0).map_err(failed("find rows"))?);
+        found.push((
+            row.get::<i64>(0).map_err(failed("find rows"))?,
+            row.get::<Option<String>>(1).map_err(failed("find rows"))?,
+        ));
     }
-    Ok(ids)
+    Ok(found)
 }
 
 /// One batch of step 1 or 3, over the ids after `from`. The number of rows changed.
-async fn row_batch(conn: &Connection, step: u8, from: i64) -> Result<u64, BarcaError> {
+///
+/// With `held` (a pass beside live runs, #1082), step 3 leaves the rows those runs wrote, the
+/// rows of every run that is running or queued, and the results whose run hash one of them
+/// decided on.
+async fn row_batch(
+    conn: &Connection,
+    step: u8,
+    from: i64,
+    held: Option<&Held>,
+) -> Result<u64, BarcaError> {
     if step == 0 {
         let filter = format!(
             "m.components IS NOT NULL AND (octet_length(m.components) > {OVERSIZED_COMPONENTS} \
@@ -272,7 +323,24 @@ async fn row_batch(conn: &Connection, step: u8, from: i64) -> Result<u64, BarcaE
          AND NOT (m.bytes_changed = 1 AND m.id = (SELECT max(c.id) FROM materializations c \
              INDEXED BY idx_mat_changed WHERE c.node_id = m.node_id AND c.bytes_changed = 1))"
     );
-    let ids = ids_in(conn, &filter, from).await?;
+    let ids: Vec<i64> = match held {
+        None => ids_in(conn, &filter, from).await?,
+        Some(held) => {
+            let filter = format!(
+                "{filter} AND (m.run_id IS NULL OR (m.run_id NOT IN (SELECT run_id FROM runs \
+                 WHERE status = 'running') AND m.run_id NOT IN (SELECT run_id FROM run_queue)))"
+            );
+            rows_in(conn, &filter, from)
+                .await?
+                .into_iter()
+                .filter(|(_, hash)| {
+                    hash.as_ref()
+                        .is_none_or(|hash| !held.run_hashes.contains(hash))
+                })
+                .map(|(id, _)| id)
+                .collect()
+        }
+    };
     if ids.is_empty() {
         return Ok(0);
     }
@@ -469,13 +537,21 @@ pub async fn trim_as(
         // moment with no run running or queued, of any owner: a pass with a budget cannot tell a
         // run that is gone from one that is only not ours, and a row a live run or a pin still
         // reads is not told from one nothing reads. `barca gc` makes its own check.
-        if !vacuum_allowed
-            && step >= 2
-            && let Some(run) = live_run(&conn, db_path).await
-        {
-            done.live_run = Some(run);
-            done.finished = false;
-            break;
+        //
+        // With the process's own answer to what its runs hold ([`Watch::held`], #1082), the
+        // pass goes on beside them: every run that is running is one of this process's, each
+        // has planned, and their rows and the results they decided on are left.
+        let mut held = None;
+        if !vacuum_allowed && step >= 2 {
+            let now = watch.held.as_ref().map(|by| (by.0)());
+            match foreign_run(&conn, db_path, now.as_ref()).await {
+                Some(run) => {
+                    done.live_run = Some(run);
+                    done.finished = false;
+                    break;
+                }
+                None => held = now,
+            }
         }
         match step {
             0 | 2 => {
@@ -484,7 +560,7 @@ pub async fn trim_as(
                     (step, from) = (step + 1, 0);
                     continue 'steps;
                 }
-                let changed = row_batch(&conn, step, from).await?;
+                let changed = row_batch(&conn, step, from, held.as_ref()).await?;
                 dirty |= changed > 0;
                 if step == 0 {
                     done.components += changed;
@@ -600,6 +676,36 @@ async fn used_now(
     // `init_db`, left to `barca gc` here, would add).
     let ready = !crate::db::schema::ddl::additions_missing(&conn).await?;
     Ok(Some((used_bytes(&conn).await?, ready)))
+}
+
+/// The run that keeps a pass with a budget from deleting history. Without `held`, any run that
+/// is running or queued ([`live_run`]). With it: a running run that is not one of the
+/// process's own (its owner cannot be asked what it reads), or `unplanned` while one of its own
+/// has not planned yet. A queued run reads nothing until it starts, and then it is one of them.
+async fn foreign_run(conn: &Connection, db_path: &str, held: Option<&Held>) -> Option<String> {
+    let Some(held) = held else {
+        return live_run(conn, db_path).await;
+    };
+    if held.unresolved {
+        return Some("unplanned".to_string());
+    }
+    let Ok(mut rows) = conn
+        .query("SELECT run_id FROM runs WHERE status = 'running'", ())
+        .await
+    else {
+        return Some("unknown".to_string());
+    };
+    loop {
+        match rows.next().await {
+            Ok(Some(row)) => match row.get::<String>(0) {
+                Ok(run) if held.run_ids.contains(&run) => {}
+                Ok(run) => return Some(run),
+                Err(_) => return Some("unknown".to_string()),
+            },
+            Ok(None) => return None,
+            Err(_) => return Some("unknown".to_string()),
+        }
+    }
 }
 
 /// Per database, SQL a test makes the check run in place of its own: to make it fail.
@@ -961,6 +1067,7 @@ mod tests {
         let watch = Watch {
             progress: false,
             stop: Some(stop.clone()),
+            held: None,
         };
         let done = trim_as(&path, 8_000_000, None, false, &watch)
             .await
@@ -1090,6 +1197,97 @@ mod tests {
             done.live_run.is_none() && done.rows > 0 && done.runs > 0,
             "{done:?}"
         );
+    }
+
+    fn held(runs: &[&str], hashes: &[&str], unresolved: bool) -> Watch {
+        let held = Held {
+            run_ids: runs.iter().map(|r| r.to_string()).collect(),
+            run_hashes: hashes.iter().map(|h| h.to_string()).collect(),
+            unresolved,
+        };
+        Watch {
+            held: Some(HeldBy(std::sync::Arc::new(move || held.clone()))),
+            ..Watch::default()
+        }
+    }
+
+    /// #1082: a server's pass knows what its own runs hold, so it deletes old history beside
+    /// them and leaves their rows and the results they decided on.
+    #[tokio::test]
+    async fn beside_its_own_run_a_servers_pass_deletes_history_and_leaves_what_the_run_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db").display().to_string();
+        bloated(&path, 1500).await;
+        exec(
+            &path,
+            "INSERT INTO runs (run_id, command, files, status) \
+             VALUES ('mine', 'get', 'p.py', 'running')",
+        )
+        .await;
+        // Ten old rows the live run wrote, and one old result it decided on (by its hash).
+        exec(
+            &path,
+            "UPDATE materializations SET run_id = 'mine' WHERE id <= 10",
+        )
+        .await;
+        let watch = held(&["mine"], &["h20"], false);
+        let done = trim_as(&path, 8192, Some(Duration::from_secs(60)), true, &watch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(done.live_run.is_none(), "{done:?}");
+        assert!(done.rows > 1900 && done.runs > 0, "{done:?}");
+        assert!(
+            !done.vacuumed,
+            "a pass with a budget never compacts: {done:?}"
+        );
+        for (sql, want) in [
+            (
+                "SELECT count(*) FROM materializations WHERE run_id = 'mine'",
+                10,
+            ),
+            (
+                "SELECT count(*) FROM materializations WHERE run_hash = 'h20'",
+                1,
+            ),
+            (
+                "SELECT count(*) FROM materializations WHERE run_hash = 'h21'",
+                0,
+            ),
+            ("SELECT count(*) FROM runs WHERE run_id = 'mine'", 1),
+            (
+                "SELECT count(*) FROM materializations WHERE node_id = 'p.py:live'",
+                100,
+            ),
+        ] {
+            assert_eq!(count(&path, sql).await, want, "{sql}");
+        }
+    }
+
+    /// A run of another process, or one of its own that has not planned, still stops it: what
+    /// such a run reads cannot be asked.
+    #[tokio::test]
+    async fn a_servers_pass_still_waits_for_a_run_it_cannot_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db").display().to_string();
+        bloated(&path, 1500).await;
+        exec(
+            &path,
+            "INSERT INTO runs (run_id, command, files, status) VALUES \
+             ('mine', 'get', 'p.py', 'running'), ('foreign', 'get', 'p.py', 'running')",
+        )
+        .await;
+        for (watch, stopped_by) in [
+            (held(&["mine"], &[], false), "foreign"),
+            (held(&["mine", "foreign"], &[], true), "unplanned"),
+        ] {
+            let done = trim_as(&path, 8192, Some(Duration::from_secs(60)), true, &watch)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(done.live_run.as_deref(), Some(stopped_by), "{done:?}");
+            assert_eq!((done.rows, done.runs), (0, 0), "{done:?}");
+        }
     }
 
     /// The cross-process lock held by another connection: a pass with a budget gives up within
