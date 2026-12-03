@@ -515,7 +515,7 @@ def test_a_failed_key_is_left_out_of_a_batched_call_started_beside_a_running_ste
 def test_a_missing_input_across_phases_is_computed_again_beside_a_running_step(tmp_path):
     root = overlap(tmp_path, slow=0.05)
     get(root, "done", "p.py")
-    (path,) = (root / ".barca" / "artifacts").glob("*--gathered/*")
+    (path,) = (root / ".barca" / "artifacts").glob("*--gathered/*/*")
     path.unlink()
     # `slow` and `count` run again (their code changed); `count` reads `gathered`, whose
     # artifact is gone, so that is computed again first, from inputs that are still cached.
