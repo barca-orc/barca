@@ -8,6 +8,18 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **A cold status read of a large partitioned node checks its artifacts on several threads
+  (#656).** The first `GET /state`, `GET /nodes` or `barca status` over a validated
+  partition chain checks that every key's selected artifact is a file: one `stat` per key, one
+  at a time, which on a three-node chain over 200,000 keys was most of the read. Each page of
+  1,024 keys is now checked on up to 16 threads, and a missing file still sends the read to
+  the full prediction. A node's recorded value changes are kept once per second they were
+  recorded in instead of once per key, the precision their readers compare at, so the server
+  no longer retains a time per key of a partitioned node. Measurements in
+  `benchmarks/RESULTS.md`.
+
 ## 0.52.0 (2026-12-03)
 
 ### Breaking

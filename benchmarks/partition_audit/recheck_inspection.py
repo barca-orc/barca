@@ -1,4 +1,5 @@
-"""Measure #656 on an existing PROJECT_DIR with BARCA_BIN and Linux /proc.
+"""Measure #656 on an existing PROJECT_DIR with BARCA_BIN (Linux /proc or macOS
+proc_pid_rusage: process_memory.py).
 
 Cold/cached /state, legacy /nodes, and invalidation after unchanged CLI gets.
 Concurrent /health requests expose event-loop stalls. Keeps response summaries
@@ -8,13 +9,14 @@ and server logs; never mutates source files or deletes the seed database.
 import json
 import os
 from pathlib import Path
-import re
 import signal
 import socket
 import subprocess
 import threading
 import time
 import urllib.request
+
+import process_memory
 
 
 def main():
@@ -75,14 +77,13 @@ def main():
                 start = time.monotonic()
                 data = read(path)
                 elapsed = time.monotonic() - start
-                status = Path(f"/proc/{server.pid}/status").read_text()
+                memory = process_memory.sample(server.pid)
                 row = {
                     "case": case,
                     "route": path,
                     "seconds": round(elapsed, 6),
                     "response_bytes": len(data),
-                    "rss_kib": int(re.search(r"VmRSS:\s+(\d+)", status)[1]),
-                    "peak_kib": int(re.search(r"VmHWM:\s+(\d+)", status)[1]),
+                    **memory,
                     "health_samples_during_request": len(health) - before,
                 }
                 records.append(row)

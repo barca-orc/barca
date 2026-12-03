@@ -1,10 +1,59 @@
 # Benchmark Results
 
-Latest passes: 2026-12-03, coordinator memory on a cold full-domain run (#655); 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
+Latest passes: 2026-12-03, cold status read over a large partition domain (#656) and coordinator memory on a cold full-domain run (#655); 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
 early cutoff and bounded server run records; 2026-10-22, keyed sources and server read routes.
 The latest framework comparison is 2026-10-21 (barca 0.28.0, Dagster 1.13.26, Prefect 3.9.0
 and Airflow 3.3.2, #65); barca's side of it was measured again with 0.39.4 on 2026-11-04. Older passes on other hardware are kept below. Absolute times from
 different machines are not comparable; within one pass, the ratios between frameworks are.
+
+## Cold status read over a large partition domain (2026-12-03, #656)
+
+The first `GET /state`, `GET /nodes` and `barca status` on the three-node chain of
+`benchmarks/partition_audit/compact_inspection.py` (a sensor and two partitioned assets), seeded
+at 200,000 and 50,000 keys. Apple M4 Max (16 cores), 64 GiB, macOS 26.2, APFS. Other agents
+were building on the machine throughout: the 1-minute load average was 17 to 65, and one
+`stat` of an artifact took 100 to 500 µs (200,000 of them on one thread: 43 s; on 16: 4.7 s).
+Absolute times are not comparable with other passes; each pair below ran back to back,
+alternating. Both binaries are the `fast` profile (release `opt-level`, no fat LTO): "main" is
+4cfc75a1, "after" is this change. Server memory is `ri_lifetime_max_phys_footprint`
+(`benchmarks/partition_audit/process_memory.py`, macOS's closest equivalent of Linux
+`VmHWM`), the CLI's `/usr/bin/time -l` peak footprint.
+
+Where the cold read went on main (`sample`, `BARCA_TRACE_TIMING=1`): checking that each key's
+selected artifact is a file, one `stat` per key on one thread, was 83 of 107 s of a
+`barca status`; the rest was SQLite reads (ages, histories). Memory was already bounded:
+0.50.0's validated evidence (#1174) replaced the full-domain expansion that took 1.2 to 2.1 GiB
+in the October measurements, so the peak was 55 to 104 MB on main here.
+
+| 200,000 keys | main | after |
+|---|---:|---:|
+| `barca status --json`, artifact check (3 pairs) | 277 / 517 / 165 s | 18 / 24 / 60 s |
+| `barca status --json`, wall | 363 / 554 / 200 s | 23 / 40 / 87 s |
+| `barca status --json`, peak footprint | 76 / 75 / 75 MB | 52 / 52 / 52 MB |
+| Cold `GET /state` (`recheck_inspection.py`) | 94.6 s; twice over the 180 s client timeout | 90.5 / 29.3 s |
+| Cold `GET /nodes?sample=0` | 158.9 s | 95.3 / 45.1 s |
+| Server peak through both | 104 MB | 97 / 126 MB |
+| Slowest `GET /health` during them | 58 ms | 58 / 450 ms |
+
+| 50,000 keys, server (5 pairs) | main | after |
+|---|---:|---:|
+| Cold `GET /state` | 24.1 to 53.2 s | 3.0 to 8.6 s |
+| Cold `GET /nodes?sample=0` (right after it) | 23.1 to 80.1 s | 0.29 to 5.4 s |
+| Server peak through both | 55 to 58 MB | 54 to 91 MB |
+| First `GET /state` after an unchanged `barca get` | 1.0 s | 0.03 to 0.08 s |
+| Slowest `GET /health` | 62 to 93 ms | 50 to 71 ms |
+
+The artifact check runs each page of 1,024 keys on up to 16 threads; the CLI's peak fell by a
+third because a partitioned node's value changes are kept once per second they were recorded in
+rather than once per key. The server's peak moved by as much between runs of one binary as
+between the binaries: with the thread count forced to 1, 4 and 16, one binary peaked at 55 to
+77 MB over six runs, so no change in server memory is claimed. A cold `GET /nodes` within five
+seconds of a cold `GET /state` reuses its availability check, which the faster check now
+reaches; on main the first read outlasted those five seconds.
+
+Not met: a cold read at 200,000 keys still makes 400,000 `stat` calls and, on this machine
+under this load, takes tens of seconds, not one. Not measured: a quiet machine, Linux, a
+release (fat LTO) build.
 
 ## Coordinator memory on a cold full-domain run (2026-12-03, #655)
 
