@@ -44,6 +44,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   without the table's name), and with several unknown keys in one table the message names the
   first alphabetically, not the first in the file. Site: Configuration.
 
+### Bug Fixes
+
 - **`barca serve` answers 406 to a request that refuses every encoding.** The response
   compression layer (`tower-http` 0.6 to 0.7) follows RFC 9110: a request whose
   `Accept-Encoding` rules out the uncompressed body and names nothing the server has
