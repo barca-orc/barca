@@ -81,6 +81,7 @@ pub(crate) const SIGNATURES: &[Signature] = &[
             "cutoff",
             "batch",
             "extra_keys",
+            "sort_by",
         ],
         deferred: &[],
         usage: "@asset(inputs={\"param\": upstream}, ...)",
@@ -127,6 +128,7 @@ pub(crate) const SIGNATURES: &[Signature] = &[
             "weight",
             "batch",
             "extra_keys",
+            "sort_by",
         ],
         deferred: &[],
         usage: "@task(inputs={\"param\": upstream}, ...)",
@@ -1198,7 +1200,7 @@ mod tests {
         asset.retain(|k| *k != "cutoff");
         assert_eq!(asset, keywords("task"));
         let mut sensor = asset.clone();
-        sensor.retain(|k| *k != "inputs" && *k != "batch" && *k != "extra_keys");
+        sensor.retain(|k| *k != "inputs" && *k != "batch" && *k != "extra_keys" && *k != "sort_by");
         assert_eq!(keywords("sensor"), sensor);
     }
 

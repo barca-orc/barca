@@ -22,8 +22,9 @@ dimension names, sorted.
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -285,10 +286,21 @@ def unbind() -> None:
 # `copy_seconds` is DuckDB's partitioned write (a returned relation's own query runs in it),
 # `reorder_seconds` the second pass over keys it could not leave sorted in one file,
 # `reordered_keys` how many those were, `empty_keys` the keys it returned no rows for.
+# `query_calls` is 1 when the result was a DuckDB relation, whose own query the copy ran
+# (#1183); `duckdb_peak_bytes` the most memory DuckDB held during the split, as sampled, and
+# `duckdb_memory_limit_bytes` its `memory_limit` then.
 last_split: dict[str, float] = {}
 
 
-def split(result, keys: list, dims: list[str], staging: Path, drop_extra: bool = False) -> dict:
+def split(
+    result,
+    keys: list,
+    dims: list[str],
+    staging: Path,
+    drop_extra: bool = False,
+    sort_by: list[str] | None = None,
+    profile: Path | None = None,
+) -> dict:
     """What a batched call returned, as {normalized key: value}. A missing key is absent; an
     extra key, or a result that is neither a dict nor a table with the dimension columns, is a
     ``TypeError``/``ValueError`` for the whole call. With ``drop_extra``
@@ -297,6 +309,9 @@ def split(result, keys: list, dims: list[str], staging: Path, drop_extra: bool =
 
     A DuckDB relation (and a polars or Arrow table) is written by DuckDB with
     ``COPY ... PARTITION_BY`` into ``staging``: such a key's value is ``("parquet", [files])``.
+    Each key's rows are sorted by every column, or by ``sort_by`` (the step's ``sort_by=``,
+    #1184) when given. ``profile`` is a file DuckDB's JSON profile of that copy is written to
+    (#1183).
     """
     last_split.clear()
     wanted = {_norm(k, dims): k for k in keys}
@@ -330,7 +345,15 @@ def split(result, keys: list, dims: list[str], staging: Path, drop_extra: bool =
         )
     if kind == "pandas":
         return _split_pandas(result, dims, wanted, drop_extra)
-    return _split_duckdb(result, kind, dims, wanted, staging, drop_extra)
+    if sort_by:
+        absent = [c for c in sort_by if c not in columns]
+        if absent:
+            raise ValueError(
+                f"sort_by= names the column{'s' if len(absent) > 1 else ''} "
+                f"{', '.join(absent)}, which the table the batched step returned does not have "
+                f"(its columns: {', '.join(columns)})"
+            )
+    return _split_duckdb(result, kind, dims, wanted, staging, drop_extra, sort_by, profile)
 
 
 def _columns(value, kind: str) -> list[str]:
@@ -428,8 +451,112 @@ def _without_statistics_propagation(con):
         con.execute("SET disabled_optimizers = ?", [before])
 
 
+_BYTE_UNITS = {
+    "bytes": 1,
+    "kb": 10**3,
+    "mb": 10**6,
+    "gb": 10**9,
+    "tb": 10**12,
+    "kib": 2**10,
+    "mib": 2**20,
+    "gib": 2**30,
+    "tib": 2**40,
+}
+
+
+def _memory_limit_bytes(con) -> int | None:
+    """DuckDB's `memory_limit` on `con` in bytes (it reads as text, `768.0 MiB`)."""
+    try:
+        text = con.execute("SELECT current_setting('memory_limit')").fetchall()[0][0]
+        number, _, unit = str(text).strip().partition(" ")
+        return int(float(number) * _BYTE_UNITS[unit.strip().lower() or "bytes"])
+    except Exception:
+        return None
+
+
+class _MemorySampler:
+    """The most memory DuckDB's buffer manager held while the block ran (#1183), read from
+    `duckdb_memory()` on a second cursor several times a second: a sample, so a peak shorter
+    than the interval can be missed. Left in `last_split`, unless it could not be read at all."""
+
+    INTERVAL = 0.1
+
+    def __init__(self, con):
+        self.peak: int | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        try:
+            self._cursor = con.cursor()
+        except Exception:
+            self._cursor = None
+
+    def _sample(self) -> bool:
+        if self._cursor is None:
+            return False
+        try:
+            used = self._cursor.execute(
+                "SELECT coalesce(sum(memory_usage_bytes), 0) FROM duckdb_memory()"
+            ).fetchall()[0][0]
+        except Exception:
+            return False
+        self.peak = max(self.peak or 0, int(used))
+        return True
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.INTERVAL):
+            if not self._sample():
+                return
+
+    def __enter__(self):
+        if self._sample():
+            self._thread = threading.Thread(target=self._run, name="barca-memory", daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+            self._sample()
+        if self.peak is not None:
+            last_split["duckdb_peak_bytes"] = self.peak
+        if self._cursor is not None:
+            try:
+                self._cursor.close()
+            except Exception:
+                pass
+
+
+@contextmanager
+def _profiled(con, path: Path | None):
+    """Have DuckDB write its JSON profile of the statements in the block to `path` (#1183):
+    the plan as run, with each operator's time and rows. Nothing when `path` is None."""
+    if path is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    escaped = str(path).replace("'", "''")
+    con.execute("SET enable_profiling = 'json'")
+    con.execute(f"SET profiling_output = '{escaped}'")
+    try:
+        yield
+    finally:
+        try:
+            con.execute("RESET enable_profiling")
+            con.execute("RESET profiling_output")
+        except Exception:
+            pass
+
+
 def _split_duckdb(
-    value, kind: str, dims: list[str], wanted: dict, staging: Path, drop_extra: bool = False
+    value,
+    kind: str,
+    dims: list[str],
+    wanted: dict,
+    staging: Path,
+    drop_extra: bool = False,
+    sort_by: list[str] | None = None,
+    profile: Path | None = None,
 ) -> dict:
     """Stream a table into one parquet file per key with DuckDB's ``COPY ... PARTITION_BY``."""
     import shutil
@@ -454,21 +581,31 @@ def _split_duckdb(
         staging.mkdir(parents=True, exist_ok=True)
         dim_list = ", ".join(q(d) for d in dims)
         # Equal rows must give equal bytes whatever order the producer emitted them in, so
-        # each key is sorted by every column. DuckDB 2's partition writer sorts each file it
-        # writes (ORDER_BY); a key that spans several files, DuckDB 1.x and the types the
+        # each key is sorted by every column, or by the columns the step declares are a total
+        # order within a key (`sort_by=`, #1184). DuckDB 2's partition writer sorts each file
+        # it writes (ORDER_BY); a key that spans several files, DuckDB 1.x and the types the
         # writer cannot sort are read back and rewritten sorted. Feeding the writer rows
         # grouped by key keeps a key in one file, so most keys skip that second pass.
         native = int(duckdb.__version__.split(".")[0]) >= 2 and all(map(_native_order, rel.types))
-        order_by = f", ORDER_BY ({', '.join(q(c) for c in rel.columns)})" if native else ""
+        sort_list = ", ".join(q(c) for c in (sort_by or rel.columns))
+        order_by = f", ORDER_BY ({sort_list})" if native else ""
         import time
 
-        with _without_statistics_propagation(con) if native else nullcontext():
+        last_split["query_calls"] = 1 if kind == "duckdb" else 0
+        limit = _memory_limit_bytes(con)
+        if limit is not None:
+            last_split["duckdb_memory_limit_bytes"] = limit
+        with ExitStack() as stack:
+            if native:
+                stack.enter_context(_without_statistics_propagation(con))
+            stack.enter_context(_MemorySampler(con))
             copy_start = time.perf_counter()
-            con.execute(
-                f"COPY (SELECT * FROM {q(name)} ORDER BY {dim_list}) TO '{staging}' "
-                f"(FORMAT parquet, PARTITION_BY ({dim_list}), WRITE_PARTITION_COLUMNS true, "
-                f"OVERWRITE_OR_IGNORE true{order_by})"
-            )
+            with _profiled(con, profile):
+                con.execute(
+                    f"COPY (SELECT * FROM {q(name)} ORDER BY {dim_list}) TO '{staging}' "
+                    f"(FORMAT parquet, PARTITION_BY ({dim_list}), WRITE_PARTITION_COLUMNS true, "
+                    f"OVERWRITE_OR_IGNORE true{order_by})"
+                )
             last_split["copy_seconds"] = time.perf_counter() - copy_start
             reorder_seconds, reordered = 0.0, 0
             empty = None
@@ -499,9 +636,9 @@ def _split_duckdb(
                 if not native or len(paths) > 1:
                     reorder_start = time.perf_counter()
                     ordered = str(Path(root) / "__ordered.parquet")
-                    con.read_parquet(paths, hive_partitioning=False).order("ALL").write_parquet(
-                        ordered
-                    )
+                    con.read_parquet(paths, hive_partitioning=False).order(
+                        sort_list if sort_by else "ALL"
+                    ).write_parquet(ordered)
                     for path in paths:
                         os.remove(path)
                     paths = [ordered]

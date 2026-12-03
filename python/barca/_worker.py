@@ -72,6 +72,19 @@ def _default_artifact_dir() -> str:
     return str(Path(".barca/artifacts").resolve())
 
 
+def _batch_profile_path(node: str, call_id: str) -> Path | None:
+    """Where DuckDB's profile of this batched call's split is written (#1183), when
+    `BARCA_BATCH_PROFILE` names the node: its id (`file.py:fn`), its function name, or `all`.
+    One file per call, under `.barca/profiles/`; barca does not delete them."""
+    wanted = [w.strip() for w in os.environ.get("BARCA_BATCH_PROFILE", "").split(",")]
+    function = node.rsplit(":", 1)[-1]
+    if not any(w in (node, function, "all") for w in wanted if w):
+        return None
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in f"{function}-{call_id}")
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+    return Path(".barca/profiles").resolve() / f"{stamp}-{safe}-{os.getpid()}.json"
+
+
 def _run_with_timeout(
     fn: Callable[..., Any],
     kwargs: dict[str, Any],
@@ -993,10 +1006,23 @@ def _run_daemon_call(
 
         run.phase = SPLIT_OUTPUT
         split_start = time.perf_counter()
+        profile = _batch_profile_path(base, call_id)
         values = _batch.split(
-            result, batch.keys, batch.dims, staging, drop_extra=call.get("extra_keys") == "drop"
+            result,
+            batch.keys,
+            batch.dims,
+            staging,
+            drop_extra=call.get("extra_keys") == "drop",
+            sort_by=call.get("sort_by"),
+            profile=profile,
         )
         split_end = time.perf_counter()
+        if profile is not None and profile.is_file():
+            # On stderr and, recorded by hand (a captured `[barca]` line is not), in the
+            # call's log.
+            line = f"[barca] batch:{base} DuckDB profile of the split: {profile}"
+            print(line, file=sys.stderr, flush=True)
+            _runtime.emit_log(log_id, line, "stderr")
 
         # The call ran: write and report each key. Its time and memory are the call's, shared.
         share = run.wall() / max(n, 1)
@@ -1009,6 +1035,10 @@ def _run_daemon_call(
             "split_seconds": split_end - split_start,
             **{f"split_{name}": value for name, value in _batch.last_split.items()},
         }
+        # The call's peak so far (load, compute and split), where it is known (`_rss`).
+        peak = _rss.step_peak_bytes(run.rss_window)
+        if peak:
+            phases["peak_rss_bytes"] = peak
 
         def write(st: Step, value: Any, prewritten: str | None) -> dict[str, Any]:
             nonlocal phases

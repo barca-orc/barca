@@ -135,6 +135,7 @@ def asset(
     cutoff: bool = False,
     batch: Batch = None,
     extra_keys: Literal["error", "drop"] = "error",
+    sort_by: list[str] | None = None,
 ) -> Callable[[F], F]: ...
 def asset[F: Callable[..., Any]](
     fn: F | None = None,
@@ -156,6 +157,7 @@ def asset[F: Callable[..., Any]](
     cutoff: bool = False,
     batch: Batch = None,
     extra_keys: Literal["error", "drop"] = "error",
+    sort_by: list[str] | None = None,
 ) -> F | Callable[[F], F]:
     """Declare a cached asset node.
 
@@ -202,6 +204,12 @@ def asset[F: Callable[..., Any]](
     `extra_keys` (with `batch`) says what happens when a call returns a result or rows for a
     key that is not one of the call's: `"error"` (the default) fails the call, naming those
     keys; `"drop"` leaves them out with a warning. Not part of the run hash.
+
+    `sort_by` (with `batch`) names the columns each key's rows are sorted by when a call
+    returns a table that DuckDB divides into keys (a DuckDB relation, a polars or Arrow
+    table), instead of every column. You promise they order the rows of one key completely:
+    two rows of a key that are equal in every one of them may be stored in either order.
+    Part of the run hash.
 
     `retries` is the total number of attempts on failure (1 = no retry).
     `retry_backoff` is the base delay in seconds between attempts (delay grows
@@ -293,6 +301,7 @@ def task(
     weight: int = 1,
     batch: Batch = None,
     extra_keys: Literal["error", "drop"] = "error",
+    sort_by: list[str] | None = None,
 ) -> Callable[[F], F]: ...
 def task[F: Callable[..., Any]](
     fn: F | None = None,
@@ -312,6 +321,7 @@ def task[F: Callable[..., Any]](
     weight: int = 1,
     batch: Batch = None,
     extra_keys: Literal["error", "drop"] = "error",
+    sort_by: list[str] | None = None,
 ) -> F | Callable[[F], F]:
     """Declare a task node (always re-runs; never cached).
 
@@ -331,7 +341,8 @@ def task[F: Callable[..., Any]](
     `partitions` runs the task once per key, with the key passed as the parameter
     named in the dict, as on `asset`. `serializer` forces the format its return
     value is stored in ("json", "pickle", "parquet" or "csv"). `batch` groups the keys
-    into fewer calls, and `extra_keys` handles keys outside a call, as on `asset`.
+    into fewer calls, `extra_keys` handles keys outside a call and `sort_by` names the
+    columns each key's rows are sorted by, as on `asset`.
     """
     if fn is not None:
         return fn

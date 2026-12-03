@@ -19,6 +19,23 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   its keys, failures, seconds and error), and `abandoned_calls` and `abandoned_seconds` for
   the calls that wrote no key, whose time was in none of the phases; the `batch:` line names
   them. The manual said a failed call was not divided: it is, and now says so.
+- **A returned relation's query, memory and plan are visible (#1183).** A batched step that
+  returns a lazy DuckDB relation has its query run inside the split's copy, so the run showed
+  seconds of compute and minutes of split. The copy is one streamed statement and its query
+  cannot be timed apart from the write, so the run now says what the split was:
+  `batch_execution.split_query_calls` counts the calls whose split ran the step's own query and
+  the `batch:` line ends `| split includes the returned relation's query`. For a table DuckDB
+  split, `split_duckdb_peak_bytes` (sampled about ten times a second) and
+  `split_duckdb_memory_limit_bytes` say how close a split came to DuckDB's `memory_limit`,
+  shown as `| DuckDB peak 700 MiB of 768 MiB`, and `peak_rss_bytes` is the worker's peak over
+  a call where the platform gives one. `BARCA_BATCH_PROFILE=<step>` (experimental) writes
+  DuckDB's JSON profile of each call's copy for that step, the plan as it ran with each
+  operator's time, to `.barca/profiles/` and prints the path.
+- **`sort_by=` on a batched step (#1184).** The split sorts each key's rows by every column so
+  that equal rows give equal bytes. `@asset(..., batch=..., sort_by=["a", "b"])` (and `@task`)
+  sorts by those columns only, for a step that can promise they order the rows of one key
+  completely. Part of the run hash. Rows are still sorted, so there is no `ordered=True`:
+  a key written as several files is put back together by sorting it.
 
 ## 0.51.0 (2026-12-02)
 

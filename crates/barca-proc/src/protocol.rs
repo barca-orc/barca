@@ -227,6 +227,20 @@ pub struct BatchPhases {
     /// How many of the call's keys had no rows: one empty table is encoded for them all.
     #[serde(default)]
     pub split_empty_keys: u64,
+    /// 1 when the call returned a DuckDB relation, whose own query ran in the split's copy
+    /// (#1183).
+    #[serde(default)]
+    pub split_query_calls: u64,
+    /// The most memory DuckDB held during the split, as the worker sampled it, and DuckDB's
+    /// `memory_limit` then. Absent when DuckDB did not split the result.
+    #[serde(default)]
+    pub split_duckdb_peak_bytes: Option<u64>,
+    #[serde(default)]
+    pub split_duckdb_memory_limit_bytes: Option<u64>,
+    /// The worker's peak resident memory from the start of the call to the end of its split,
+    /// where the platform gives one.
+    #[serde(default)]
+    pub peak_rss_bytes: Option<u64>,
 }
 
 /// Outcome of a single `@sink` write. A sink that fails fails its step (0.30.0), so a

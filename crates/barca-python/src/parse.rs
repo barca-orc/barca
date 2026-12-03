@@ -302,6 +302,18 @@ fn try_extract_function(
                 .to_string(),
         }
     })?;
+    let sort_by = extract_sort_by(&keywords, source).map_err(|(offset, message)| {
+        ParseError::InvalidArguments {
+            file: file_path.to_string(),
+            function: func.name.to_string(),
+            line: source[..offset].matches('\n').count() + 1,
+            message,
+            fix: "write sort_by=[\"column\", ...]: a list of string literals, the columns \
+                  that order the rows of one key, on a node that declares batch= (see `barca \
+                  docs batched-partitions`)"
+                .to_string(),
+        }
+    })?;
     let batch = extract_batch(func, &keywords, source, &names.barca, &partitions).map_err(
         |(offset, message)| ParseError::InvalidArguments {
             file: file_path.to_string(),
@@ -370,6 +382,7 @@ fn try_extract_function(
         deterministic,
         cutoff,
         drop_extra_keys,
+        sort_by,
         retry_backoff_seconds,
         description,
         tags,
@@ -971,6 +984,45 @@ fn extract_extra_keys(keywords: &[&Keyword], source: &str) -> Result<bool, (usiz
         range.start().to_usize(),
         format!(
             "extra_keys= must be \"drop\" or \"error\", got `{}`",
+            source
+                .get(range.start().to_usize()..range.end().to_usize())
+                .unwrap_or("?")
+        ),
+    ))
+}
+
+/// `sort_by=["a", "b"]` (#1184): a list or tuple of string literals, with at least one and
+/// none twice. Empty when not written. Anything else is refused rather than ignored.
+fn extract_sort_by(keywords: &[&Keyword], source: &str) -> Result<Vec<String>, (usize, String)> {
+    let Some(kw) = keywords
+        .iter()
+        .find(|kw| kw.arg.as_ref().map(|a| a.as_str()) == Some("sort_by"))
+    else {
+        return Ok(Vec::new());
+    };
+    let elts = match &kw.value {
+        Expr::List(list) => Some(&list.elts),
+        Expr::Tuple(tuple) => Some(&tuple.elts),
+        _ => None,
+    };
+    let columns: Option<Vec<String>> =
+        elts.and_then(|elts| elts.iter().map(extract_string_literal).collect());
+    if let Some(columns) = columns
+        && !columns.is_empty()
+        && columns.iter().all(|c| !c.is_empty())
+        && columns
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == columns.len()
+    {
+        return Ok(columns);
+    }
+    let range = kw.value.range();
+    Err((
+        range.start().to_usize(),
+        format!(
+            "sort_by= must be a list of column names, each once, got `{}`",
             source
                 .get(range.start().to_usize()..range.end().to_usize())
                 .unwrap_or("?")

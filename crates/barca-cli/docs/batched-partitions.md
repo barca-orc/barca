@@ -108,6 +108,18 @@ The function returns either:
   one key of a million rows and four columns took 102-112 ms against 53 ms unsorted with 32
   DuckDB threads, and 154-166 ms against 73 ms with 4; the extra pass took 101-103 ms and
   136-149 ms (barca 0.39.4, DuckDB 2.0.0, `benchmarks/RESULTS.md`).
+- **`sort_by=["col", ...]`** beside `batch=` (on `@asset` and `@task`, 0.51.1) sorts each key's
+  rows by those columns only, in that order, instead of by every column. It applies to the
+  tables DuckDB splits (a DuckDB relation, a polars or Arrow table); a dict and a pandas frame
+  are not sorted either way. You promise the columns order the rows of one key completely:
+  two rows of a key that are equal in every one of them can be stored in either order, so the
+  same rows can then give different bytes from one run to the next. The dimension columns need
+  not be listed. A column the table does not have fails the call (`sort_by= names the column
+  ...`). The argument must be a list of string literals; it is part of the run hash, so
+  changing it runs the keys again. There is no way to skip the sort altogether (an `ordered=True`): a key the
+  writer leaves in several files is put back together by sorting it, and without a declared
+  order nothing fixes the order of its rows.
+  Not measured on a wide table: how much of the sort `sort_by=` saves.
 
 ```python
 import pandas as pd
@@ -195,6 +207,31 @@ def scored(retailer: list[str], cleaned: dict[str, pd.DataFrame]) -> dict:
   it, and a returned DuckDB relation runs during `split`, so read the two together for such a
   step. `write` is writing and hashing each key's artifact and preparing its sinks; publishing
   them happens outside the call (`sink_seconds`).
+- **A returned DuckDB relation** (0.51.1): its query runs inside the split's copy, as one
+  streamed statement, so barca cannot time the query apart from the write. `batch_execution`
+  says so instead: `split_query_calls` counts the calls whose split ran the step's own query,
+  and the `batch:` line then ends `| split includes the returned relation's query`. For those
+  calls `split_copy_seconds` is the query, the sort and the partitioned write together.
+- **Memory** (0.51.1): for a table DuckDB split, `split_duckdb_peak_bytes` is the most memory
+  DuckDB's buffer manager held during a split (the largest over the node's calls) and
+  `split_duckdb_memory_limit_bytes` DuckDB's `memory_limit` in that worker; the `batch:` line
+  shows them as `| DuckDB peak 700 MiB of 768 MiB`. The peak is sampled about ten times a
+  second, so a shorter peak can be missed, and it covers the split only, not a query the
+  function ran itself. `peak_rss_bytes` is the largest peak resident memory of a worker over
+  one call, from its start to the end of its split; it is present where a step's own peak is
+  known (Linux, as `max_rss_bytes`). A call that fails at the limit reports no figures: its
+  error, DuckDB's out-of-memory message with the memory used and the limit, is the reason on
+  the `call of N keys failed` line.
+- **The plan of a split** (0.51.1, experimental): `BARCA_BATCH_PROFILE=<step>` writes DuckDB's
+  JSON profile of each call's copy for that step (`enable_profiling = 'json'`: the plan as it
+  ran, each operator's time and rows, the peak buffer memory) to
+  `.barca/profiles/<UTC time>-<function>-<call>-<pid>.json`, and prints `[barca] batch:<node>
+  DuckDB profile of the split: <path>` on stderr and in `barca logs RUN_ID`. `<step>` is the
+  node's id (`pipeline.py:scored`), its function name, a comma-separated list of them, or
+  `all`. It profiles the copy only, so a returned relation's query is in it and a query the
+  function ran itself is not. barca does not delete the files, and they count toward the size
+  of `.barca/`. Set it in the environment of the process that starts the workers (`barca get`,
+  `barca run`, or `barca serve`).
 - **A call whose keys run again** prints, when it ends: `[barca] batch:<node> call of 1250 keys
   failed after 71.3s (TimeoutError: ...); 1250 keys run again in 2 calls of at most 625`, or
   `3 of a call's 1250 keys failed after ...` when the others were written. The reason is the

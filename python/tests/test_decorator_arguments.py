@@ -24,7 +24,7 @@ from .helpers import barca as run_barca
 
 ASSET_ACCEPTS = (
     "@asset accepts: name, inputs, partitions, serializer, freshness, timeout_seconds, "
-    "retries, retry_backoff, description, tags, env, weight, deterministic, cutoff, batch, extra_keys"
+    "retries, retry_backoff, description, tags, env, weight, deterministic, cutoff, batch, extra_keys, sort_by"
 )
 
 GOOD = """
@@ -71,7 +71,7 @@ def envelope(proc: subprocess.CompletedProcess) -> dict:
         (
             "@task(when='always')",
             "`when` is not an argument of @task. @task accepts: name, inputs, partitions, serializer, freshness, "
-            "timeout_seconds, retries, retry_backoff, description, tags, env, weight, batch, extra_keys",
+            "timeout_seconds, retries, retry_backoff, description, tags, env, weight, batch, extra_keys, sort_by",
             "Remove `when`, or replace it with an argument @task accepts. See `barca docs tasks`.",
         ),
         (

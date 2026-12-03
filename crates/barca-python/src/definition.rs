@@ -154,6 +154,12 @@ pub(crate) const RULES: &[Rule] = &[
                  the call's own keys get the same results",
     },
     Rule {
+        part: "sort_by",
+        counts: Counts::Yes,
+        reason: "decides the order of the rows in each key's stored table, so the bytes of \
+                 the result",
+    },
+    Rule {
         part: "description",
         counts: Counts::No,
         reason: "documentation",
