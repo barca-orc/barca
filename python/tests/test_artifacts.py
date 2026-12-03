@@ -563,11 +563,17 @@ class TestRemoteRoundTrip:
 class TestContentAddressedPaths:
     def test_run_hash_layout_local(self, tmp_path):
         p = artifact_path(tmp_path, "f.py:node", "parquet", run_hash="3fa9c2e1")
-        assert p == tmp_path / "f.py--node" / "3fa9c2e1.parquet"
+        assert p == tmp_path / "f.py--node" / "3f" / "3fa9c2e1.parquet"
 
     def test_run_hash_layout_remote(self):
         p = artifact_path("memory://arts", "f.py:node[t=A]", "json", run_hash="beef")
-        assert p == "memory://arts/f.py--node_t_A/beef.json"
+        # Every partition of an asset shares its directory: the key is in the run hash.
+        assert p == "memory://arts/f.py--node/be/beef.json"
+
+    def test_partitions_share_the_asset_directory(self, tmp_path):
+        a = artifact_path(tmp_path, "f.py:node[t=A]", "json", run_hash="ab01")
+        b = artifact_path(tmp_path, "f.py:node[t=B]", "json", run_hash="ab02")
+        assert a.parent == b.parent == tmp_path / "f.py--node" / "ab"
 
     def test_no_run_hash_is_legacy_layout(self, tmp_path):
         p = artifact_path(tmp_path, "f.py:node", "json")

@@ -385,7 +385,7 @@ impl StoreSync {
             );
             barca_model::lines::Lines::current().note(pb, &msg);
         }
-        // An artifact path is `{node}/{run_hash}`, so a refresh or another machine computing
+        // An artifact path is `{asset}/{hh}/{run_hash}`, so a refresh or another machine computing
         // the same step overwrites it; the store's copy is as valid a result as the recorded
         // one. Say so rather than fail.
         let mut differing: Vec<(String, &str, usize)> = Vec::new();

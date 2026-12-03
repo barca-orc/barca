@@ -788,6 +788,24 @@ struct Walk {
     files: Vec<(PathBuf, u64, u64)>,
     /// The bytes outside the artifact directories, by what holds them.
     outside: BTreeMap<Held, u64>,
+    /// Directories in the artifact trees (never a tree itself) that hold nothing and have not
+    /// changed for [`EMPTY_DIR_GRACE`]: [`prune_empty_dirs`] removes them.
+    empty_dirs: Vec<PathBuf>,
+}
+
+/// How long a directory in an artifact tree stays empty before gc removes it. A writer creates
+/// the directory and then its temp file in it, and evicting a directory's last file sets the
+/// directory's modification time, so the directory a gc just emptied goes at a later pass.
+const EMPTY_DIR_GRACE: Duration = Duration::from_secs(300);
+
+/// Remove the empty directories a walk found (`rmdir`: one that is not empty now stays). Barca
+/// used to give every partition a directory of its own, left behind when its results were
+/// evicted. A writer that loses its directory to this between creating it and creating its temp file
+/// creates it again (`_storage.staged_beside`).
+fn prune_empty_dirs(dirs: &[PathBuf]) {
+    for dir in dirs {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 /// What holds the space under `.barca/`, as `barca gc` reports it (`held`).
@@ -875,18 +893,23 @@ fn walk(project: &Project, artifacts: bool) -> Walk {
     barca_db::db::close_connections();
     let trees: HashSet<PathBuf> = project.artifact_trees().into_iter().collect();
     let mut out = Walk::default();
+    let idle_before = now_secs().saturating_sub(EMPTY_DIR_GRACE.as_secs());
+    /// Returns how many entries `dir` has.
     fn visit(
         barca: &Path,
         dir: &Path,
         in_tree: bool,
         artifacts: bool,
         trees: &HashSet<PathBuf>,
+        idle_before: u64,
         out: &mut Walk,
-    ) {
+    ) -> usize {
         let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+            return 1;
         };
+        let mut seen = 0;
         for entry in entries.flatten() {
+            seen += 1;
             let path = entry.path();
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
@@ -923,7 +946,14 @@ fn walk(project: &Project, artifacts: bool) -> Walk {
                     });
                     continue;
                 }
-                visit(barca, &path, tree, artifacts, trees, out);
+                let held = visit(barca, &path, tree, artifacts, trees, idle_before, out);
+                if held == 0
+                    && in_tree
+                    && !trees.contains(&path)
+                    && modified_secs(&meta) < idle_before
+                {
+                    out.empty_dirs.push(path);
+                }
             } else if tree {
                 out.artifacts += meta.len();
                 out.files.push((path, meta.len(), modified_secs(&meta)));
@@ -932,6 +962,7 @@ fn walk(project: &Project, artifacts: bool) -> Walk {
                 *out.outside.entry(outside_kind(barca, &path)).or_default() += meta.len();
             }
         }
+        seen
     }
     visit(
         &project.barca,
@@ -939,6 +970,7 @@ fn walk(project: &Project, artifacts: bool) -> Walk {
         false,
         artifacts,
         &trees,
+        idle_before,
         &mut out,
     );
     out
@@ -1205,6 +1237,8 @@ struct Survey {
     leftovers: Vec<plan::Leftover>,
     /// The total by what holds it.
     held: BTreeMap<Held, u64>,
+    /// Empty directories in the artifact trees ([`Walk::empty_dirs`]).
+    empty_dirs: Vec<PathBuf>,
 }
 
 /// The successful rows of one environment, with their files. `walked` is the size of each file
@@ -1446,6 +1480,7 @@ async fn survey(project: &Project, envs: &[EnvDb]) -> Result<Survey, BarcaError>
             ..Default::default()
         },
     );
+    let empty_dirs = walked.empty_dirs;
     let mut leftovers = staging_leftovers(project);
     leftovers.extend(walked.moved_aside);
     leftovers.extend(unnamed);
@@ -1457,6 +1492,7 @@ async fn survey(project: &Project, envs: &[EnvDb]) -> Result<Survey, BarcaError>
         rows,
         leftovers,
         held,
+        empty_dirs,
     })
 }
 
@@ -2244,6 +2280,7 @@ async fn check_in(
         return Ok(None);
     };
     let survey = survey(project, &envs).await?;
+    prune_empty_dirs(&survey.empty_dirs);
     let backup_bytes = survey.held.get(&Held::Backups).copied().unwrap_or(0);
     let budget_bytes = survey
         .total
@@ -2581,8 +2618,12 @@ async fn gc_in(
             rows: Vec::new(),
             leftovers: Vec::new(),
             held: BTreeMap::new(),
+            empty_dirs: Vec::new(),
         }
     };
+    if !opts.dry_run {
+        prune_empty_dirs(&survey.empty_dirs);
+    }
     let pinned = pinned_except(&project.root, None);
     let backup_bytes = survey.held.get(&Held::Backups).copied().unwrap_or(0);
     let budget_before_bytes = survey.total.saturating_sub(backup_bytes);

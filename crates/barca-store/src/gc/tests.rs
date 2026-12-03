@@ -1552,3 +1552,53 @@ async fn checkpoint_sweeps_predeploy_backlog_and_unrelated_current_results_while
     assert!(!f.exists(&unrelated));
     assert!(f.exists(&current));
 }
+
+/// Barca used to give each partition a directory of its own and left it behind, empty, when its
+/// results were evicted: 200k partitions left 200k directories nothing ever removed. `barca gc`
+/// removes an artifact directory that has been empty for [`EMPTY_DIR_GRACE`]; it keeps one
+/// emptied more recently (a writer may be about to fill it), one that holds anything, and the
+/// artifact tree itself. A dry run removes nothing.
+#[tokio::test]
+async fn gc_removes_artifact_directories_left_empty() {
+    let f = Fixture::new().await;
+    let art = f.root().join(".barca/artifacts");
+    let age = |path: &Path, ago: u64| {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(ago))
+            .unwrap();
+    };
+    let old_partition = art.join("p.py--leaf_k_a");
+    let old_shard = art.join("p.py--leaf/ab");
+    let fresh = art.join("p.py--leaf_k_b");
+    for dir in [&old_partition, &old_shard, &fresh] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let kept = f
+        .result("p.py:kept", "cd01", 10, "2026-01-01 00:00:00")
+        .await;
+    let grace = EMPTY_DIR_GRACE.as_secs();
+    age(&old_partition, grace + 60);
+    age(&old_shard, grace + 60);
+    age(&art.join("p.py--leaf"), grace + 60);
+    age(f.root().join(&kept).parent().unwrap(), grace + 60);
+    age(&art, grace + 60);
+
+    f.gc(MaxSize::Off, true).await;
+    assert!(
+        old_partition.exists() && old_shard.exists(),
+        "a dry run removes nothing"
+    );
+
+    f.gc(MaxSize::Off, false).await;
+    assert!(!old_partition.exists());
+    assert!(!old_shard.exists());
+    // Its shard's removal just changed it: it goes at a later pass.
+    assert!(art.join("p.py--leaf").exists());
+    assert!(
+        fresh.exists(),
+        "emptied within the grace: a writer may be about to use it"
+    );
+    assert!(f.exists(&kept));
+    assert!(art.is_dir(), "the artifact tree itself stays");
+}
