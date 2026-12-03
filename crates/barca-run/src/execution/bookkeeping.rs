@@ -345,12 +345,12 @@ impl RunResults {
     /// whose facts may be observed but whose artifacts are never terminal materializations.
     pub(super) fn merge_plan_outputs(
         &mut self,
-        phase_outputs: &HashMap<String, OutputRef>,
+        phase_outputs: HashMap<String, OutputRef>,
         run_hashes: &HashMap<String, String>,
     ) {
         for (node_id, output) in phase_outputs {
-            if run_hashes.contains_key(node_id) {
-                self.outputs.insert(node_id.clone(), output.clone());
+            if run_hashes.contains_key(&node_id) {
+                self.outputs.insert(node_id, output);
             }
         }
     }

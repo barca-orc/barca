@@ -185,7 +185,7 @@ impl WorkerPool {
                 IoEvent::Message { worker_id, msg } => match *msg {
                     WorkerMessage::StepCompleted {
                         ref node_id,
-                        ref artifact,
+                        artifact,
                     } => {
                         if self.trace_on {
                             barca_model::errln!(
@@ -215,20 +215,25 @@ impl WorkerPool {
                         }
 
                         // Record output and fire progress callback
-                        let artifact_val = serde_json::to_value(artifact).unwrap_or_default();
+                        // The JSON form is for the callbacks and lives only as long as they
+                        // run; the coordinator keeps the typed artifact (#655).
+                        let artifact_val = serde_json::to_value(&artifact).unwrap_or_default();
                         self.finish_claim(coord, item_id, &artifact_val);
-                        coord.record_output(item_id, artifact_val.clone());
+                        let (elapsed_seconds, import_seconds) =
+                            (artifact.elapsed_seconds, artifact.import_seconds);
+                        coord.record_output(item_id, artifact);
                         if let Some(ref mut cb) = on_step {
                             cb(node_id, &artifact_val, coord.item(item_id).attempts);
                         }
+                        drop(artifact_val);
                         if let Some(ref mut ev) = on_event {
                             ev(RunEvent::StepFinished {
                                 node_id: node_id.clone(),
                                 ok: true,
                                 cached: false,
-                                elapsed_seconds: artifact.elapsed_seconds,
+                                elapsed_seconds,
                                 error: None,
-                                import_seconds: artifact.import_seconds,
+                                import_seconds,
                             });
                         }
                         coord.on_item_completed(item_id);
@@ -390,28 +395,25 @@ impl WorkerPool {
                                     .map(|(f, n)| (f.to_string(), n.to_string()))
                                     .unwrap_or_else(|| (String::new(), si.fn_ref.clone()));
                                 ItemSpec {
-                                    fn_ref: si.fn_ref,
-                                    function_name,
-                                    source_file,
                                     direct_args: si.args,
                                     direct_kwargs: si.kwargs,
-                                    dag_inputs: HashMap::new(),
-                                    timeout_seconds: 300,
-                                    retries: 1,
-                                    // Set to the caller's by `on_parallel_requested`.
-                                    weight: 1,
-                                    retry_backoff_seconds: 0.0,
-                                    serializer: None,
-                                    sinks: Vec::new(),
-                                    run_hash: None,
-                                    upstream_inputs: HashMap::new(),
-                                    collected_inputs: HashMap::new(),
-                                    param_types: HashMap::new(),
-                                    return_type: None,
-                                    kind: "task".to_string(),
-                                    keyed_inputs: HashMap::new(),
-                                    partition_source: false,
-                                    previous_sensor: None,
+                                    ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
+                                        fn_ref: si.fn_ref,
+                                        function_name,
+                                        source_file,
+                                        timeout_seconds: 300,
+                                        retries: 1,
+                                        // Set to the caller's by `on_parallel_requested`.
+                                        weight: 1,
+                                        retry_backoff_seconds: 0.0,
+                                        serializer: None,
+                                        sinks: Vec::new(),
+                                        param_types: HashMap::new(),
+                                        return_type: None,
+                                        kind: "task".to_string(),
+                                        partition_source: false,
+                                        keyed_sources: Vec::new(),
+                                    }))
                                 }
                             })
                             .collect();

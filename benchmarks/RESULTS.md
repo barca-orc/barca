@@ -1,10 +1,70 @@
 # Benchmark Results
 
-Latest passes: 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
+Latest passes: 2026-12-03, coordinator memory on a cold full-domain run (#655); 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
 early cutoff and bounded server run records; 2026-10-22, keyed sources and server read routes.
 The latest framework comparison is 2026-10-21 (barca 0.28.0, Dagster 1.13.26, Prefect 3.9.0
 and Airflow 3.3.2, #65); barca's side of it was measured again with 0.39.4 on 2026-11-04. Older passes on other hardware are kept below. Absolute times from
 different machines are not comparable; within one pass, the ratios between frameworks are.
+
+## Coordinator memory on a cold full-domain run (2026-12-03, #655)
+
+The reproduction of #655: a sensor returning N keys and two `batch=1000` assets over them
+(`benchmarks/batched_partitions/bench.py`'s `pipeline("1000")`, as `incremental_dag`'s `seed`
+case builds it), 2N + 1 steps, every one computed (a fresh `.barca/`). Then the same command
+again, with nothing to do (warm). Machine: Apple M-series (macOS 26.2, arm64), release builds
+(`maturin develop --release`) of main at `9d4b4063` (before) and of the change (after), pool
+size 16. Other agents were building on the machine throughout; the 1-minute load average was
+16-20 for every row below, and runs of the two builds were interleaved.
+
+Two measures of the coordinator, never of its Python workers:
+
+- **Heap**: the peak of live Rust allocations, counted by a global allocator wrapped around
+  `System` in a throwaway build of each side (not part of the change). Exact, and what the
+  issue's dhat profile measured; it misses memory C code allocates itself (libSQL).
+- **Resident**: the process's own `RUSAGE_SELF` peak, as `BARCA_TRACE_TIMING`'s `coordinator
+  resources peak_kib` prints it (equal to `/usr/bin/time -l` here). On macOS it counts freed
+  pages the allocator keeps as well as live ones.
+
+| Keys | Steps | Heap before | Heap after | Resident before | Resident after | Cold wall before | Cold wall after |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 20,001 | 172-176 MB | 97.5-98.0 MB | 290-296 MB | 213-237 MB | 5.9-6.6 s | 5.6-6.7 s |
+| 20,000 | 40,001 | 313-323 MB | 188-190 MB | 464-525 MB | 422-438 MB | 18.0-18.1 s | 14.3-17.1 s |
+
+Per step that is 8.4 KB of heap before and 4.6 KB after at 10,000 keys, and 7.7 KB and 4.5 KB
+at 20,000 (the warm run's 5 and 10 MB subtracted). The warm run is unchanged: 0.08-0.33 s,
+35 and 40 MB resident, 5 and 10 MB of heap, before and after. Wall times are ranges of three
+(10,000) and two (20,000) runs per build on a loaded machine; they show no regression, and no
+gain either.
+
+What went (dhat, 10,000 keys, the issue's profile before): one `NodeSpec` per step shared by
+its keys instead of the function, file, kind, limits and types copied into every key's item;
+a key's keyword arguments and its dict-source input made from its key at dispatch; items
+boxed, so the item table's buckets hold a pointer and not 500 bytes; each finished step's
+result kept as the typed `ArtifactRef` (496 bytes and three allocations) instead of a JSON
+object of about 1.4 KB and 17 allocations, and `batch_phases` boxed in it; a batch's result
+receipts kept as SHA-256 digests instead of JSON values, and the journal's read buffer given
+back after each read; the coordinator dropped before a phase's outputs are merged, and the
+merge moves them instead of copying.
+
+What is left (dhat of the change, 10,000 keys: 98.7 MB in 735k blocks at the peak, which is
+now at the end of the execution phase, as the phase's outputs are collected): two copies of
+every key's `PartitionKey`, each a one-entry `BTreeMap` whose leaf node is 544 bytes (the
+coordinator's `StepId` per item and the decided plan's keys, 10.6 MB each, 21% of the peak);
+the boxed items (7.8 MB, about 390 bytes each); the recorded artifacts (7.3 MB, about 370
+bytes each); each worker connection's frame buffer, at most 1 MB by design (6.4 MB for 11
+connections); and the run's own per-key result maps as the phase's outputs are collected into
+them (about 10 MB). Sharing the keys between the plan and the coordinator needs `StepId` and
+`PartitionKey` to share them, a change across the model (57 places in 29 files).
+
+Resident memory falls less than the heap because its peak has moved. Sampled every 100 ms at
+20,000 keys, the resident high-water mark is about 259-285 MB while the steps run (heap
+180-195 MB), then climbs to 377-432 MB in the second after the phase ends, while the run's
+results are collected and written (`persist_run`, 7 s here) and `.barca/` is measured, with
+the Rust heap at 43-91 MB. libSQL keeps its default 2 MB page cache per connection, so this
+is most likely the allocator keeping the pages the coordinator's state freed while the
+result maps and the terminal write allocate new ones; this pass did not establish it.
+Bounding that write, and executing cold work in bounded windows (the rest of #655), are what
+remain for resident memory to scale with a window rather than the domain.
 
 ## 0.39.4 pass: fixed cost per run, incremental budgets, partition sort (2026-11-04)
 

@@ -202,8 +202,10 @@ pub struct ArtifactRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_seconds: Option<f64>,
     /// What the batched call spent before its keys were written; on the first key it wrote.
+    /// Boxed: every other key's artifact, which a run keeps until its phase ends, carries
+    /// none (#655).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub batch_phases: Option<BatchPhases>,
+    pub batch_phases: Option<Box<BatchPhases>>,
 }
 
 /// Where one batched call's time went before its keys were written (RFC-0013).

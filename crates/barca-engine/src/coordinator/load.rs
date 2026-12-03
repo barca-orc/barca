@@ -53,7 +53,7 @@ impl Coordinator {
             group: None,
             deps: deps.clone(),
         };
-        self.items.insert(id, item);
+        self.items.insert(id, Box::new(item));
 
         // Register in dependents map
         for dep in &deps {
@@ -127,6 +127,7 @@ impl Coordinator {
             Partition {
                 step: &'p barca_compile::planner::StreamStep,
                 pk: &'p barca_model::model::PartitionKey,
+                node: std::sync::Arc<NodeSpec>,
                 partition_step_id: barca_model::StepId,
                 item_id: ItemId,
                 prev: Option<usize>,
@@ -176,6 +177,8 @@ impl Coordinator {
                     prev = Some(prev_sets.len() - 1);
                 } else {
                     let mut partition_item_ids: Vec<ItemId> = Vec::new();
+                    // One copy of what the step's keys share (#655).
+                    let node = std::sync::Arc::new(NodeSpec::from_step(step));
 
                     for pk in &step.partition_keys {
                         let partition_step_id =
@@ -187,6 +190,7 @@ impl Coordinator {
                         pending.push(Pending::Partition {
                             step,
                             pk,
+                            node: node.clone(),
                             partition_step_id,
                             item_id,
                             prev: ordering_prev,
@@ -243,6 +247,7 @@ impl Coordinator {
                 Pending::Partition {
                     step,
                     pk,
+                    node,
                     partition_step_id,
                     item_id,
                     prev,
@@ -271,21 +276,13 @@ impl Coordinator {
                     // Chain ordering from previous step's partitions
                     self.push_ordering_deps(&mut deps, prev, &prev_sets, &mut set_gates);
 
-                    let mut spec = ItemSpec::from_step(step);
+                    let mut spec = ItemSpec::of(node);
                     spec.run_hash = step.run_hashes.get(&partition_display).cloned();
-                    // Add partition values as direct_kwargs so they're
-                    // injected into the function call.
-                    for (k, v) in &pk.0 {
-                        spec.direct_kwargs
-                            .insert(k.clone(), serde_json::Value::String(v.clone()));
-                    }
-                    // A dict `partitions_from` source: this key's value, read by the worker.
-                    for ks in step.keyed.direct() {
-                        if let (Some(param), Some(key)) = (&ks.param, pk.0.get(&ks.dim)) {
-                            spec.keyed_inputs
-                                .insert(param.clone(), (ks.path.clone(), key.clone()));
-                        }
-                    }
+                    spec.upstream_inputs = step.inputs.clone();
+                    // The partition values are passed as keyword arguments, and a dict
+                    // `partitions_from` source's value for this key is read by the worker: both
+                    // made from the key at dispatch (`build_step_json`).
+                    spec.by_partition = true;
                     // Fill dag_inputs from provided (cross-phase) or
                     // rely on in-phase resolution at dispatch time via upstream_inputs.
                     for (param_name, upstream_id) in &step.inputs {

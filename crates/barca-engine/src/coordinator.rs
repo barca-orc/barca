@@ -35,14 +35,14 @@ pub struct Dep {
 
 // ─── Item specification ───────────────────────────────────────────────────────
 
+/// What every item of one plan step shares: its function, limits and types. Built once per
+/// step and held by each of its items behind an `Arc` ([`ItemSpec::node`]), so a step of
+/// 50,000 partition keys keeps one copy of it rather than 50,000 (#655).
 #[derive(Debug, Clone)]
-pub struct ItemSpec {
+pub struct NodeSpec {
     pub fn_ref: String,
     pub function_name: String,
     pub source_file: String,
-    pub direct_args: Vec<serde_json::Value>,
-    pub direct_kwargs: HashMap<String, serde_json::Value>,
-    pub dag_inputs: HashMap<String, String>,
     pub timeout_seconds: u32,
     pub retries: u32,
     /// How much of the pool's capacity this item takes while it runs (`weight=`, #436).
@@ -52,6 +52,53 @@ pub struct ItemSpec {
     pub serializer: Option<String>,
     /// Sink outputs from stacked `@sink(...)` decorators.
     pub sinks: Vec<barca_model::model::SinkDecl>,
+    /// Parameter frame types from function annotations.
+    pub param_types: HashMap<String, barca_model::model::ValueType>,
+    /// Return frame type from the function's return annotation.
+    pub return_type: Option<barca_model::model::ValueType>,
+    pub kind: String,
+    /// The step's output is read by a `partitions_from(...)` for keys: the worker checks it is
+    /// a list or a dict it can write as JSON (`barca_model::keyed`).
+    pub partition_source: bool,
+    /// The dict `partitions_from` sources whose value for its key a partition item receives
+    /// (`barca_model::keyed`): (param, the source's JSON artifact, the dimension). The item's
+    /// key picks the value at dispatch ([`ItemSpec::by_partition`]).
+    pub keyed_sources: Vec<(String, String, String)>,
+}
+
+impl NodeSpec {
+    pub(crate) fn from_step(step: &barca_compile::planner::StreamStep) -> Self {
+        Self {
+            fn_ref: format!("{}:{}", step.source_file, step.function_name),
+            function_name: step.function_name.to_string(),
+            source_file: step.source_file.to_string(),
+            timeout_seconds: step.timeout_seconds,
+            retries: step.retries,
+            weight: uncounted_sensor(step).map_or(step.weight, |()| 0),
+            retry_backoff_seconds: step.retry_backoff_seconds,
+            serializer: step.serializer.as_ref().map(|s| s.to_string()),
+            sinks: step.sinks.clone(),
+            param_types: step.param_types.clone(),
+            return_type: step.return_type,
+            kind: format!("{:?}", step.kind).to_lowercase(),
+            partition_source: step.keyed.is_source,
+            keyed_sources: step
+                .keyed
+                .direct()
+                .filter_map(|ks| Some((ks.param.clone()?, ks.path.clone(), ks.dim.clone())))
+                .collect(),
+        }
+    }
+}
+
+/// One item's work: its step's shared [`NodeSpec`] (reached through `Deref`, so
+/// `spec.weight` reads the node's) and what is this item's own.
+#[derive(Debug, Clone)]
+pub struct ItemSpec {
+    pub node: std::sync::Arc<NodeSpec>,
+    pub direct_args: Vec<serde_json::Value>,
+    pub direct_kwargs: HashMap<String, serde_json::Value>,
+    pub dag_inputs: HashMap<String, String>,
     /// Content-addressing run hash for this item's artifact (None → legacy
     /// node-id-keyed layout, e.g. parallel() children).
     pub run_hash: Option<String>,
@@ -64,44 +111,53 @@ pub struct ItemSpec {
     /// from `dag_inputs` (which is one artifact path per param) because a
     /// collected param resolves to a *list* of artifacts.
     pub collected_inputs: HashMap<String, Vec<barca_compile::dispatch::OutputRef>>,
-    /// Parameter frame types from function annotations.
-    pub param_types: HashMap<String, barca_model::model::ValueType>,
-    /// Return frame type from the function's return annotation.
-    pub return_type: Option<barca_model::model::ValueType>,
-    pub kind: String,
     /// A dict `partitions_from` source's value for this key (`barca_model::keyed`): param ->
     /// (the source's JSON artifact, the key). The worker reads the value from the artifact.
     pub keyed_inputs: HashMap<String, (String, String)>,
-    /// The step's output is read by a `partitions_from(...)` for keys: the worker checks it is
-    /// a list or a dict it can write as JSON (`barca_model::keyed`).
-    pub partition_source: bool,
-    pub previous_sensor: Option<barca_compile::dispatch::OutputRef>,
+    /// A sensor's last output (boxed: only a sensor's item has one).
+    pub previous_sensor: Option<Box<barca_compile::dispatch::OutputRef>>,
+    /// A partition key of a plan step: its partition values are passed as keyword arguments
+    /// and its node's [`NodeSpec::keyed_sources`] give it their value for its key, both made
+    /// from its step id when it is dispatched rather than kept for every key (#655).
+    pub by_partition: bool,
+}
+
+impl std::ops::Deref for ItemSpec {
+    type Target = NodeSpec;
+
+    fn deref(&self) -> &NodeSpec {
+        &self.node
+    }
 }
 
 impl ItemSpec {
-    pub(crate) fn from_step(step: &barca_compile::planner::StreamStep) -> Self {
+    /// An item of `node` with nothing of its own yet.
+    pub(crate) fn of(node: std::sync::Arc<NodeSpec>) -> Self {
         Self {
-            fn_ref: format!("{}:{}", step.source_file, step.function_name),
-            function_name: step.function_name.to_string(),
-            source_file: step.source_file.to_string(),
+            node,
             direct_args: Vec::new(),
             direct_kwargs: HashMap::new(),
             dag_inputs: HashMap::new(),
-            timeout_seconds: step.timeout_seconds,
-            retries: step.retries,
-            weight: uncounted_sensor(step).map_or(step.weight, |()| 0),
-            retry_backoff_seconds: step.retry_backoff_seconds,
-            serializer: step.serializer.as_ref().map(|s| s.to_string()),
-            sinks: step.sinks.clone(),
+            run_hash: None,
+            upstream_inputs: HashMap::new(),
+            collected_inputs: HashMap::new(),
+            keyed_inputs: HashMap::new(),
+            previous_sensor: None,
+            by_partition: false,
+        }
+    }
+
+    /// The node's fields to change for this item alone (a `parallel()` branch's weight, a
+    /// test's): a copy of them when other items share them.
+    pub(crate) fn node_mut(&mut self) -> &mut NodeSpec {
+        std::sync::Arc::make_mut(&mut self.node)
+    }
+
+    pub(crate) fn from_step(step: &barca_compile::planner::StreamStep) -> Self {
+        Self {
             run_hash: step.run_hashes.get(&step.step_id.display()).cloned(),
             upstream_inputs: step.inputs.clone(),
-            collected_inputs: HashMap::new(),
-            param_types: step.param_types.clone(),
-            return_type: step.return_type,
-            kind: format!("{:?}", step.kind).to_lowercase(),
-            keyed_inputs: HashMap::new(),
-            partition_source: step.keyed.is_source,
-            previous_sensor: None,
+            ..Self::of(std::sync::Arc::new(NodeSpec::from_step(step)))
         }
     }
 }
@@ -269,8 +325,9 @@ impl ReadyQueue {
 // ─── Coordinator ──────────────────────────────────────────────────────────────
 
 pub struct Coordinator {
-    /// All items.
-    items: HashMap<ItemId, Item>,
+    /// All items. Boxed: the table's buckets, of which a grown table has up to twice as many
+    /// as items, then hold a pointer each rather than a whole item (#655).
+    items: HashMap<ItemId, Box<Item>>,
     /// Reverse dep graph: item → items that depend on it.
     dependents: HashMap<ItemId, Vec<ItemId>>,
     /// Items waiting for deps: item → set of unsatisfied upstream ids.
@@ -296,8 +353,10 @@ pub struct Coordinator {
     worker_failures: HashMap<ItemId, String>,
     /// Items parked for retry backoff — not ready until requeue() is called.
     waiting_retry: HashSet<ItemId>,
-    /// Output artifacts from completed items.
-    outputs: HashMap<ItemId, serde_json::Value>,
+    /// Output artifacts from completed items, as the worker reported them. Typed, not a JSON
+    /// value: a phase holds one per key until it ends, and a JSON object of the same fields
+    /// costs several times the memory in allocations of its own (#655).
+    outputs: HashMap<ItemId, Box<barca_proc::protocol::ArtifactRef>>,
     /// Parallel groups.
     groups: HashMap<GroupId, ParallelGroup>,
     /// Ordering gates, by gate id: how many member items are not yet terminal (done, failed or
@@ -604,7 +663,8 @@ impl Coordinator {
     ) {
         for item in self.items.values_mut() {
             if item.spec.kind == "sensor" {
-                item.spec.previous_sensor = previous.get(&item.step_id.display()).cloned();
+                item.spec.previous_sensor =
+                    previous.get(&item.step_id.display()).cloned().map(Box::new);
             }
         }
     }
@@ -665,3 +725,10 @@ impl Coordinator {
 
 #[cfg(test)]
 mod tests;
+
+/// A recorded output at `path`, for tests.
+#[cfg(test)]
+pub(crate) fn tests_artifact(path: &str) -> Box<barca_proc::protocol::ArtifactRef> {
+    serde_json::from_value(serde_json::json!({"path": path, "format": "json", "size_bytes": 0}))
+        .expect("an artifact")
+}
