@@ -79,6 +79,16 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   sending its own trace, and sends it with any step the live path did not in one request.
   Measured with an Agent that never answers and ddtrace off in the workers: a 20-key run
   finishes 3 seconds after its steps, as before. `barca docs telemetry`, Limits.
+- **Another run's unrelated result no longer makes the next run decide every step again
+  (#951).** A run reuses the freshness evidence the previous run published instead of deciding
+  each cached step, but any row another run recorded (a scheduled run on a server, another
+  command, a failed run) discarded all of it, and a run that overlapped another published
+  none. Evidence is now kept per node: it is discarded only when another run records a result
+  for the node or for something upstream of it, and a run publishes the evidence of every
+  node no other run touched. On a generated project of 40,310 steps, a no-op run after
+  another run wrote one row for an unconnected node decided 1 step instead of 40,310 and took
+  about 0.2 s instead of 1.1-2.9 s, as after its own run. Another run's sensor poll still
+  invalidates everything below the sensor.
 
 ## 0.51.1 (2026-12-03)
 

@@ -37,6 +37,8 @@ fn incremental_for(phase: &Phase) -> Incremental {
     Incremental {
         key: "k".into(),
         generation: 1,
+        proved_at: previous.nodes.keys().map(|id| (id.clone(), 1)).collect(),
+        cone: Vec::new(),
         previous,
         next: Snapshot::default(),
         signatures,
