@@ -131,6 +131,18 @@ pub struct UploadsReport {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct RunTimings {
+    /// On a server (#951): from the moment the server accepted the run to the moment it began,
+    /// the time in the server's queue. Before the run, so not part of `elapsed_seconds` or of
+    /// the spans below. Absent for a run no server queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub queued_seconds: Option<f64>,
+    /// On a server: how long the run had a step ready and waiting for the capacity the
+    /// server's runs share. Inside `steps_seconds`; steps of the run that already held
+    /// capacity may have been running meanwhile. Absent for a run on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub capacity_wait_seconds: Option<f64>,
     /// Reading the files, building the graph and the plan.
     pub plan_seconds: f64,
     /// Starting the run: its row, the artifact store's helper and check, the worker pool.

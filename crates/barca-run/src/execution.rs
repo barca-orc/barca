@@ -451,9 +451,23 @@ async fn execute_started(
     let opened = session.started.trace.start.elapsed().as_secs_f64();
     session.state.timings.plan_seconds = planned;
     session.state.timings.start_seconds = opened - planned;
+    // The time since the server accepted the run, less the time since the run began.
+    session.state.timings.queued_seconds = request
+        .options
+        .accepted_at
+        .map(|at| (barca_model::time::now_secs_f64() - at - opened).max(0.0));
     drive_phases(&mut session).await?;
     session.state.timed_to = session.started.trace.start.elapsed().as_secs_f64();
     session.state.timings.steps_seconds = session.state.timed_to - opened;
+    if request.options.host.shared_capacity().is_some() {
+        // No pool: nothing ran, so nothing waited.
+        session.state.timings.capacity_wait_seconds = Some(
+            session
+                .pool
+                .as_ref()
+                .map_or(0.0, |pool| pool.capacity_waited().as_secs_f64()),
+        );
+    }
     trace_point!(
         session.started.trace,
         "incremental identities {}",
@@ -1972,6 +1986,9 @@ pub struct RunOptions {
     /// Set by `barca serve` for a run its scheduler did not start, while the scheduler is
     /// running: the run reads a sensor as the scheduler last polled it (#1160).
     pub polling: Option<barca_decide::schedule::Polling>,
+    /// Set by `barca serve`: when it accepted the run, in seconds since the epoch, for the
+    /// run's `timings.queued_seconds` (#951).
+    pub accepted_at: Option<f64>,
 }
 
 impl Default for RunOptions {
@@ -1983,6 +2000,7 @@ impl Default for RunOptions {
             host: barca_engine::run_host::LocalHost::shared(),
             batch: barca_engine::batch::BatchOverride::default(),
             polling: None,
+            accepted_at: None,
         }
     }
 }

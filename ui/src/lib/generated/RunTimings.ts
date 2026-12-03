@@ -7,6 +7,18 @@
  */
 export type RunTimings = {
 /**
+ * On a server (#951): from the moment the server accepted the run to the moment it began,
+ * the time in the server's queue. Before the run, so not part of `elapsed_seconds` or of
+ * the spans below. Absent for a run no server queued.
+ */
+queued_seconds?: number,
+/**
+ * On a server: how long the run had a step ready and waiting for the capacity the
+ * server's runs share. Inside `steps_seconds`; steps of the run that already held
+ * capacity may have been running meanwhile. Absent for a run on its own.
+ */
+capacity_wait_seconds?: number,
+/**
  * Reading the files, building the graph and the plan.
  */
 plan_seconds: number,
