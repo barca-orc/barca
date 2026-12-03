@@ -305,6 +305,8 @@ pub struct Coordinator {
     call_attempts_told: usize,
     /// The batched nodes (base ids) that declare `extra_keys="drop"` (#668).
     drop_extra: HashSet<String>,
+    /// The batched nodes (base ids) that declare `sort_by=` (#1184), and its columns.
+    sort_by: HashMap<String, Vec<String>>,
     /// Calls assigned before the phase is loaded: display id -> call index.
     call_assign: HashMap<String, (usize, usize)>,
     /// The nodes (base ids) that declare `batch=`: their function takes a list of keys, so
@@ -446,6 +448,7 @@ impl Coordinator {
             call_attempts: Vec::new(),
             call_attempts_told: 0,
             drop_extra: HashSet::new(),
+            sort_by: HashMap::new(),
             call_assign: HashMap::new(),
             batched: HashSet::new(),
             unassigned: Vec::new(),
@@ -548,6 +551,19 @@ impl Coordinator {
     /// Whether `id`'s node declares `extra_keys="drop"`.
     pub(crate) fn drops_extra_keys(&self, id: ItemId) -> bool {
         self.drop_extra.contains(self.items[&id].step_id.base_id())
+    }
+
+    /// The batched nodes of this phase that declare the columns each key's rows are sorted
+    /// by (`sort_by=`, #1184), by base id.
+    pub fn sort_by(&mut self, nodes: HashMap<String, Vec<String>>) {
+        self.sort_by = nodes;
+    }
+
+    /// The `sort_by=` columns of `id`'s node, if it declares any.
+    pub(crate) fn sorted_by(&self, id: ItemId) -> Option<&[String]> {
+        self.sort_by
+            .get(self.items[&id].step_id.base_id())
+            .map(Vec::as_slice)
     }
 
     /// The ready items in the order `next_ready` hands them out, left in the queue.

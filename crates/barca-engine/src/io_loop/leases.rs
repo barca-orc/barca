@@ -113,6 +113,9 @@ impl WorkerPool {
                 if coord.drops_extra_keys(batch[0]) {
                     msg["call"]["extra_keys"] = serde_json::json!("drop");
                 }
+                if let Some(columns) = coord.sorted_by(batch[0]) {
+                    msg["call"]["sort_by"] = serde_json::json!(columns);
+                }
                 msg
             } else if batch.len() == 1 {
                 let step = self.traced_step(coord.item(batch[0]), coord);

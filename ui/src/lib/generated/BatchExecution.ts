@@ -40,6 +40,26 @@ split_reordered_keys: bigint,
  */
 split_empty_keys: bigint,
 /**
+ * How many calls returned a DuckDB relation (#1183): its own query ran in the split's
+ * copy, so `split_copy_seconds` is that query and the write together for those calls.
+ */
+split_query_calls: bigint,
+/**
+ * The most memory DuckDB held during a split, the largest over the calls: sampled about
+ * ten times a second, so a shorter peak can be missed. Absent when DuckDB split no call.
+ */
+split_duckdb_peak_bytes?: bigint,
+/**
+ * DuckDB's `memory_limit` in the worker during those splits (the largest, if they
+ * differ).
+ */
+split_duckdb_memory_limit_bytes?: bigint,
+/**
+ * The largest peak resident memory of a worker over one call, from its start to the end
+ * of its split. Absent where a step's own peak is not known (`max_rss_bytes`).
+ */
+peak_rss_bytes?: bigint,
+/**
  * Writing and hashing each key's artifact and sinks, in the worker.
  */
 write_seconds: number,

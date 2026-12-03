@@ -402,6 +402,18 @@ pub(super) async fn dispatch_phase(
             .map(str::to_string)
             .collect(),
     );
+    coord.sort_by(
+        filtered_phase
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .map(|step| step.step_id.base_id())
+            .filter_map(|base| {
+                let columns = &dag.get_node(base)?.decl.sort_by;
+                (!columns.is_empty()).then(|| (base.to_string(), columns.clone()))
+            })
+            .collect(),
+    );
     // A batched node's function takes a list of keys: every key of one that is loaded runs in
     // a call, the plan's or, if it gave a key none, one of its own.
     let batched: std::collections::HashSet<String> = filtered_phase

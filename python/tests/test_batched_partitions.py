@@ -1508,3 +1508,110 @@ def scored(r: list[str]) -> dict:
     assert report["abandoned_seconds"] > 0
     logs = run(project, "logs", res["run_id"]).stdout
     assert "call of 8 keys failed" in logs, logs
+
+
+RELATION = """
+import duckdb
+
+from barca import asset, partitions
+
+KEYS = [f"k{i}" for i in range(4)]
+
+
+@asset(partitions={"k": partitions(KEYS)}, batch="all"SORT)
+def rows(k: list[str]) -> duckdb.DuckDBPyRelation:
+    wanted = ", ".join(f"'{x}'" for x in k)
+    return duckdb.sql(
+        "SELECT 'k' || (i % 4)::VARCHAR AS k, i AS n, (i * 7) % 5 AS m "
+        f"FROM range(40) t(i) WHERE 'k' || (i % 4)::VARCHAR IN ({wanted}) ORDER BY m"
+    )
+"""
+
+
+def test_a_returned_relation_reports_its_query_memory_and_plan(tmp_path):
+    """#1183: the run says the split ran the step's query and what DuckDB held; the plan of
+    that copy is written when the step is named in BARCA_BATCH_PROFILE."""
+    write(tmp_path, RELATION.replace("SORT", ""))
+    proc = barca(
+        tmp_path,
+        "get",
+        "rows",
+        "pipeline.py",
+        "--json",
+        env=env() | {"BARCA_BATCH_PROFILE": "rows"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    report = next(
+        s["batch_execution"] for s in json.loads(proc.stdout)["steps"] if s.get("batch_execution")
+    )
+    assert report["split_query_calls"] == 1, report
+    assert report["split_duckdb_peak_bytes"] >= 0, report
+    assert report["split_duckdb_memory_limit_bytes"] > 0, report
+    summary = next(
+        line for line in proc.stderr.splitlines() if "batch:pipeline.py:rows 1 call" in line
+    )
+    assert "| split includes the returned relation's query | DuckDB peak " in summary, summary
+    # One profile for the one call: DuckDB's own JSON, with the copy's operators.
+    profiles = list((tmp_path / ".barca/profiles").glob("*-rows-*.json"))
+    assert len(profiles) == 1, profiles
+    assert "COPY" in profiles[0].read_text().upper()
+    logs = run(tmp_path, "logs", json.loads(proc.stdout)["run_id"]).stdout
+    assert f"DuckDB profile of the split: {profiles[0]}" in proc.stderr
+    assert f"DuckDB profile of the split: {profiles[0]}" in logs
+
+    # Not named: no profile.
+    other = tmp_path / "other"
+    other.mkdir()
+    write(other, RELATION.replace("SORT", ""))
+    assert run(other, "get", "rows", "pipeline.py").returncode == 0
+    assert not (other / ".barca/profiles").exists()
+
+
+def test_sort_by_orders_each_key_by_the_declared_columns(tmp_path):
+    """#1184: a step that declares sort_by= has each key sorted by those columns only, the
+    same bytes one key per call or all in one; a column it does not return fails the call."""
+    import pyarrow.parquet as pq
+
+    def artifacts(root: Path, sort: str, *flags: str) -> dict[str, bytes]:
+        root.mkdir()
+        write(root, RELATION.replace("SORT", sort))
+        proc = run(root, "get", "rows", "pipeline.py", *flags)
+        assert proc.returncode == 0, proc.stderr
+        return {p.parent.name: p for p in (root / ".barca/artifacts").rglob("*.parquet")}
+
+    by_n = artifacts(tmp_path / "n", ', sort_by=["n"]')
+    assert len(by_n) == 4
+    for path in by_n.values():
+        n = pq.read_table(path).column("n").to_pylist()
+        assert n == sorted(n) and len(n) == 10
+    # Sorted by m first, where the default (every column, n before m) is not.
+    by_m = artifacts(tmp_path / "m", ', sort_by=["m", "n"]')
+    for path in by_m.values():
+        table = pq.read_table(path)
+        pairs = list(zip(table.column("m").to_pylist(), table.column("n").to_pylist()))
+        assert pairs == sorted(pairs)
+        assert table.column("n").to_pylist() != sorted(table.column("n").to_pylist())
+    alone = artifacts(tmp_path / "alone", ', sort_by=["m", "n"]', "--batch", "1")
+    assert {k: p.read_bytes() for k, p in by_m.items()} == {
+        k: p.read_bytes() for k, p in alone.items()
+    }
+
+    # Changing sort_by changes the stored bytes, so it is a new definition: the keys run again.
+    write(tmp_path / "n", RELATION.replace("SORT", ', sort_by=["m", "n"]'))
+    again = get(tmp_path / "n", "rows")
+    assert step(again, "rows")["status"] == "ran", again
+    assert step(get(tmp_path / "n", "rows"), "rows")["status"] == "cached"
+
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    write(bad, RELATION.replace("SORT", ', sort_by=["nope"]'))
+    proc = run(bad, "get", "rows", "pipeline.py")
+    assert proc.returncode == 1
+    assert "sort_by= names the column nope" in proc.stderr, proc.stderr
+
+    unread = tmp_path / "unread"
+    unread.mkdir()
+    write(unread, RELATION.replace("SORT", ', sort_by="n"'))
+    proc = run(unread, "get", "rows", "pipeline.py")
+    assert proc.returncode == 2, proc.stderr
+    assert "sort_by= must be a list of column names" in proc.stderr, proc.stderr

@@ -88,6 +88,10 @@ pub struct ExtractedNode {
     /// outside the call is left out instead of failing the call. Not part of the run hash.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drop_extra_keys: bool,
+    /// `sort_by=[...]` on a node with `batch=` (#1184): the columns each key's rows are sorted
+    /// by when the call's table is divided, instead of every column. Empty when not declared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sort_by: Vec<String>,
     /// Base backoff in seconds between attempts; delay = `retry_backoff_seconds * attempt`.
     pub retry_backoff_seconds: f64,
     /// Human-readable description.

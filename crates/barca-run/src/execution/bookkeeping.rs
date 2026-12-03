@@ -215,6 +215,14 @@ impl RunResults {
         total.split_reorder_seconds += phases.split_reorder_seconds;
         total.split_reordered_keys += phases.split_reordered_keys;
         total.split_empty_keys += phases.split_empty_keys;
+        total.split_query_calls += phases.split_query_calls;
+        total.split_duckdb_peak_bytes = total
+            .split_duckdb_peak_bytes
+            .max(phases.split_duckdb_peak_bytes);
+        total.split_duckdb_memory_limit_bytes = total
+            .split_duckdb_memory_limit_bytes
+            .max(phases.split_duckdb_memory_limit_bytes);
+        total.peak_rss_bytes = total.peak_rss_bytes.max(phases.peak_rss_bytes);
     }
 
     /// What the run's publisher made of the sinks the steps prepared: each step's recorded

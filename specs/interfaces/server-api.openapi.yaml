@@ -8641,6 +8641,22 @@ components:
           type: integer
           minimum: 0
           description: Keys with no rows; one empty table is encoded per call and copied for them.
+        split_query_calls:
+          type: integer
+          minimum: 0
+          description: Calls that returned a DuckDB relation, whose own query ran in the split's copy.
+        split_duckdb_peak_bytes:
+          type: integer
+          minimum: 0
+          description: The most memory DuckDB held during a split, sampled, the largest over the calls. Absent when DuckDB split no call.
+        split_duckdb_memory_limit_bytes:
+          type: integer
+          minimum: 0
+          description: DuckDB's memory_limit in the worker during those splits.
+        peak_rss_bytes:
+          type: integer
+          minimum: 0
+          description: The largest peak resident memory of a worker over one call, where a step's own peak is known.
         write_seconds:
           type: number
         abandoned_calls:

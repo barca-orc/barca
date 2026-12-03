@@ -253,6 +253,7 @@ mod tests {
             retries: 1,
             cutoff: false,
             drop_extra_keys: false,
+            sort_by: Vec::new(),
             weight: 1,
             deterministic: true,
             retry_backoff_seconds: 0.0,

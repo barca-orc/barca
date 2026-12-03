@@ -57,6 +57,17 @@ pub(super) fn batch_line(node: &str, b: &barca_store::results::BatchExecution) -
         b.split_seconds,
         b.write_seconds
     );
+    if b.split_query_calls > 0 {
+        // A returned DuckDB relation is computed by the split's copy (#1183): the split is
+        // the step's own query and the write together.
+        line.push_str(" | split includes the returned relation's query");
+    }
+    if let Some(peak) = b.split_duckdb_peak_bytes {
+        line.push_str(&format!(" | DuckDB peak {}", mebibytes(peak)));
+        if let Some(limit) = b.split_duckdb_memory_limit_bytes {
+            line.push_str(&format!(" of {}", mebibytes(limit)));
+        }
+    }
     if b.abandoned_calls > 0 {
         let calls = if b.abandoned_calls == 1 {
             "call"
@@ -69,6 +80,11 @@ pub(super) fn batch_line(node: &str, b: &barca_store::results::BatchExecution) -
         ));
     }
     line
+}
+
+/// A byte count as whole mebibytes: `768 MiB`.
+fn mebibytes(bytes: u64) -> String {
+    format!("{} MiB", bytes.div_ceil(1 << 20))
 }
 
 /// The last progress line of a run that executed steps, with or without `--agent`:
@@ -146,6 +162,26 @@ mod run_line_tests {
         assert_eq!(
             batch_line("p.py:orders", &b),
             "[barca] batch:p.py:orders 1 call, 3077 keys | import 0.1s, load 1.2s, compute 8.4s, split 3.1s, write 14.2s"
+        );
+    }
+
+    #[test]
+    fn a_batched_node_that_returned_a_relation_says_what_its_split_ran_and_held() {
+        let b = barca_model::reports::BatchExecution {
+            calls: 4,
+            keys: 1250,
+            compute_seconds: 4.5,
+            split_seconds: 187.1,
+            split_query_calls: 4,
+            split_duckdb_peak_bytes: Some(700 << 20),
+            split_duckdb_memory_limit_bytes: Some(768 << 20),
+            ..Default::default()
+        };
+        assert_eq!(
+            batch_line("p.py:a", &b),
+            "[barca] batch:p.py:a 4 calls, 1250 keys | import 0.0s, load 0.0s, compute 4.5s, \
+             split 187.1s, write 0.0s | split includes the returned relation's query | DuckDB \
+             peak 700 MiB of 768 MiB"
         );
     }
 

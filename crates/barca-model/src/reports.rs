@@ -369,6 +369,25 @@ pub struct BatchExecution {
     /// How many keys had no rows: one empty table is encoded per call and copied for them.
     #[serde(default)]
     pub split_empty_keys: u64,
+    /// How many calls returned a DuckDB relation (#1183): its own query ran in the split's
+    /// copy, so `split_copy_seconds` is that query and the write together for those calls.
+    #[serde(default)]
+    pub split_query_calls: u64,
+    /// The most memory DuckDB held during a split, the largest over the calls: sampled about
+    /// ten times a second, so a shorter peak can be missed. Absent when DuckDB split no call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub split_duckdb_peak_bytes: Option<u64>,
+    /// DuckDB's `memory_limit` in the worker during those splits (the largest, if they
+    /// differ).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub split_duckdb_memory_limit_bytes: Option<u64>,
+    /// The largest peak resident memory of a worker over one call, from its start to the end
+    /// of its split. Absent where a step's own peak is not known (`max_rss_bytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub peak_rss_bytes: Option<u64>,
     /// Writing and hashing each key's artifact and sinks, in the worker.
     pub write_seconds: f64,
     /// Calls that wrote no key (they raised, timed out, or every key failed) and the time
