@@ -207,6 +207,11 @@ invalid ./barca.toml: TOML parse error at line 1, column 1
 unknown field `defualt_env`, expected one of `default_env`, `require_env`, `remote`, `discovery`, `cache`, `server`, `execution`, `telemetry`
 ```
 
+The file is read as TOML 1.1, so an inline table may span lines and end with a comma, and
+strings take the `\e` and `\xHH` escapes. The text of a syntax error (after the line and column)
+is the TOML parser's and can change between releases; with several unknown keys in one table,
+the one named is the first alphabetically.
+
 Keep credentials out of `barca.toml`; they come from the environment.
 
 ## Cache size

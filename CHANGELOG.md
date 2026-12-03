@@ -35,6 +35,15 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   keys_succeeded, keys_failed, first_error}`). How calls are divided does not change, nor does
   the exit code (`barca docs batched-partitions`, "Seeing calls").
 
+- **`barca.toml` is read as TOML 1.1.** The `toml` parser moved from 0.8 to 1.x: an inline
+  table may span lines and end with a comma (`storage_options = {` ... `}` over several
+  lines), and strings take the `\e` and `\xHH` escapes; a file that parsed before parses to
+  the same values. A malformed file is still a usage error (exit 2) with the line, the column
+  and the offending line, but the parser words it differently (`key with no value, expected
+  `=`` for `expected `.`, `=``; a repeated key is `duplicate key` under the underlined key,
+  without the table's name), and with several unknown keys in one table the message names the
+  first alphabetically, not the first in the file. Site: Configuration.
+
 ### Performance
 
 - **A small upload to S3, GCS or Azure is one request, not two (#1192).** Before every upload
