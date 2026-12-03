@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.51.1 (2026-12-03)
+
 ### Features
 
 - **A batched call that is divided says why (#1181).** A call in which a key fails (it
