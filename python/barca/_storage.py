@@ -468,15 +468,45 @@ def put_file(local_path: "str | Path", dest: str) -> None:
         return
     fs = get_fs(dest)
     parent = dest.rsplit("/", 1)[0]
+    bucket = _bucket_of(dest)
     if "://" not in parent:
         parent = dest  # degenerate URI with no path segment; let put_file fail clearly
-    else:
+    elif bucket is None or bucket not in _buckets_made:
         try:
             fs.makedirs(parent, exist_ok=True)
+            if bucket is not None:
+                _buckets_made.add(bucket)
         except Exception:
             # Object stores have no real directories; makedirs is best-effort.
             pass
-    fs.put_file(str(local_path), dest, **upload_options(dest, os.path.getsize(local_path)))
+    try:
+        fs.put_file(str(local_path), dest, **upload_options(dest, os.path.getsize(local_path)))
+    except BaseException:
+        # The bucket may have gone: the next upload to it (a retry) makes sure of it again.
+        if bucket is not None:
+            _buckets_made.discard(bucket)
+        raise
+
+
+# On S3, GCS and Azure `makedirs` makes or checks the bucket or container and nothing below it
+# (object stores have no directories), at the cost of a request: with one per upload, a small
+# artifact took two requests, not one (#1192). Each bucket is made sure of once per process,
+# and again after an upload to it fails.
+_BUCKET_PROTOCOLS = frozenset({"s3", "gcs", "abfs"})
+_buckets_made: set[str] = set()
+
+
+def _bucket_of(uri: str) -> "str | None":
+    """`<protocol>://<bucket>` of an object-store URI whose `makedirs` only concerns the bucket;
+    None for any other store."""
+    try:
+        protocol = protocol_of(uri)
+    except KeyError:
+        return None
+    if protocol not in _BUCKET_PROTOCOLS:
+        return None
+    bucket = uri.split("://", 1)[1].split("/", 1)[0]
+    return f"{protocol}://{bucket}" if bucket else None
 
 
 def get_file(src: str, local_path: "str | Path") -> None:

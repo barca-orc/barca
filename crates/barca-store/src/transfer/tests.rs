@@ -584,6 +584,37 @@ async fn drain_after_earlier_drain_only_waits_for_new_uploads() {
     within(c.shutdown()).await;
 }
 
+/// What the end of a run reports while it waits (#1192): the answers and bytes of the uploads
+/// queued since the last drain, failed ones counted as answered and not as bytes.
+#[tokio::test]
+async fn upload_progress_counts_the_answers_since_the_last_drain() {
+    let fx = Fixture::new();
+    let mut c = fx.client().await;
+    let a = fx.write_local("a/h.json", b"1");
+    c.upload("a", &a).unwrap();
+    within(c.drain()).await;
+    let b = fx.write_local("b/h.json", b"22");
+    let bad = fx.write_local("fail/h.json", b"333");
+    c.upload("b", &b).unwrap();
+    c.upload("bad", &bad).unwrap();
+    let reader = c.upload_progress_reader();
+    let queued = reader.read();
+    assert_eq!((queued.queued, queued.queued_bytes), (2, 5));
+    within(c.drain()).await;
+    assert_eq!(
+        reader.read(),
+        UploadProgress {
+            answered: 2,
+            queued: 2,
+            bytes: 2,
+            queued_bytes: 5,
+        }
+    );
+    // A new drain starts from nothing.
+    assert_eq!(c.upload_progress_reader().read(), UploadProgress::default());
+    within(c.shutdown()).await;
+}
+
 /// A helper that is started and never used must not outlive the launch: a command that
 /// ended early would otherwise leave it to find the socket gone (#249).
 #[tokio::test]
@@ -784,6 +815,7 @@ async fn requests_sent_while_a_reply_is_half_read_lose_no_reply() {
                 },
                 reply: tx,
                 uploaded: None,
+                tally: None,
             })
             .expect("the I/O loop ended: the connection lost its framing");
         rx
@@ -853,6 +885,7 @@ async fn a_request_waiting_for_room_does_not_stop_replies_being_read() {
                 frame: TransferRequest::Stat { id, remote },
                 reply: tx,
                 uploaded: None,
+                tally: None,
             })
             .unwrap();
         waiters.push(rx);

@@ -647,6 +647,8 @@ def runs(tmp_path_factory) -> dict:
         ):
             line = line.replace(str(store_case / "store"), "<store>")
             line = re.sub(r"uploading \d+ artifacts", "uploading <n> artifacts", line)
+            # How many were left when the steps ended depends on timing (#1192).
+            line = re.sub(r"confirmation of \d+ \([^)]*\)", "confirmation of <n> (<size>)", line)
             agent.add(normalize_agent_line(line))
     for line in timing.stderr.splitlines():
         if line.startswith("[barca] "):

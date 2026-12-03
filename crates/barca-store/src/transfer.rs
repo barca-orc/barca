@@ -23,6 +23,8 @@ use barca_proc::protocol::{FrameReader, TransferReply, TransferRequest, encode_m
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
 use tokio::process::{Child, Command};
@@ -173,6 +175,58 @@ struct Request {
     frame: TransferRequest,
     reply: ReplyTx,
     uploaded: Option<UploadNotice>,
+    /// Counts the reply of an upload, confirmed or failed.
+    tally: Option<Arc<UploadTally>>,
+}
+
+/// Uploads that have their answer from the helper, counted by the I/O loop as replies arrive
+/// ([`TransferClient::upload_progress_reader`]).
+#[derive(Debug, Default)]
+struct UploadTally {
+    answered: AtomicU64,
+    /// Bytes of the confirmed ones.
+    bytes: AtomicU64,
+}
+
+/// Where the uploads queued since the last [`TransferClient::drain`] are: how many have their
+/// answer (confirmed or failed) of how many, and the bytes of the confirmed ones of the bytes
+/// queued (each local file's size when it was queued).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadProgress {
+    pub answered: u64,
+    pub queued: u64,
+    pub bytes: u64,
+    pub queued_bytes: u64,
+}
+
+/// Reads the progress of the uploads a [`TransferClient::drain`] is waiting for, without the
+/// client ([`TransferClient::upload_progress_reader`]).
+#[derive(Debug, Clone)]
+pub struct UploadProgressReader {
+    tally: Arc<UploadTally>,
+    base: UploadProgress,
+    queued: u64,
+    queued_bytes: u64,
+}
+
+impl UploadProgressReader {
+    pub fn read(&self) -> UploadProgress {
+        UploadProgress {
+            answered: self
+                .tally
+                .answered
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.base.answered)
+                .min(self.queued),
+            queued: self.queued,
+            bytes: self
+                .tally
+                .bytes
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.base.bytes),
+            queued_bytes: self.queued_bytes,
+        }
+    }
 }
 
 struct Pending {
@@ -268,6 +322,9 @@ impl Launching {
             socket_path: self.socket_path,
             next_id: 0,
             uploads_queued: 0,
+            tally: Arc::default(),
+            drained: UploadProgress::default(),
+            queued_bytes: 0,
             uploads: VecDeque::new(),
             settled: Vec::new(),
             fetches: HashMap::new(),
@@ -337,6 +394,11 @@ pub struct TransferClient {
     next_id: u64,
     /// Uploads queued since the helper started ([`Self::uploads_queued`]).
     uploads_queued: usize,
+    /// The answers to every upload since the helper started, and what of them and of the
+    /// queued bytes earlier drains collected ([`Self::upload_progress_reader`]).
+    tally: Arc<UploadTally>,
+    drained: UploadProgress,
+    queued_bytes: u64,
     /// Uploads queued and not yet collected by [`Self::drain`], oldest first.
     uploads: VecDeque<Pending>,
     /// Outcomes `drain` has collected but not reported yet: (key, store, outcome). Only
@@ -380,6 +442,9 @@ impl TransferClient {
             socket_path,
             next_id: 0,
             uploads_queued: 0,
+            tally: Arc::default(),
+            drained: UploadProgress::default(),
+            queued_bytes: 0,
             uploads: VecDeque::new(),
             settled: Vec::new(),
             fetches: HashMap::new(),
@@ -471,13 +536,14 @@ impl TransferClient {
     }
 
     fn send(&mut self, build: impl FnOnce(u64) -> TransferRequest) -> ReplyRx {
-        self.send_observed(build, None)
+        self.send_observed(build, None, None)
     }
 
     fn send_observed(
         &mut self,
         build: impl FnOnce(u64) -> TransferRequest,
         uploaded: Option<UploadNotice>,
+        tally: Option<Arc<UploadTally>>,
     ) -> ReplyRx {
         self.start_deferred();
         self.next_id += 1;
@@ -486,8 +552,12 @@ impl TransferClient {
             frame: build(self.next_id),
             reply: tx,
             uploaded,
+            tally,
         };
         if let Err(mpsc::error::SendError(request)) = self.req_tx.send(request) {
+            if let Some(tally) = &request.tally {
+                tally.answered.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = request.reply.send(Err(Failed {
                 message: "transfer helper is not running".to_string(),
                 attempts: 0,
@@ -522,6 +592,8 @@ impl TransferClient {
     ) -> Option<String> {
         let store = self.layout.store_for(local)?;
         self.uploads_queued += 1;
+        self.queued_bytes += std::fs::metadata(source).map_or(0, |m| m.len());
+        let tally = Some(self.tally.clone());
         let rx = self.send_observed(
             |id| TransferRequest::Put {
                 id,
@@ -529,6 +601,7 @@ impl TransferClient {
                 remote: store.clone(),
             },
             uploaded,
+            tally,
         );
         self.uploads.push_back(Pending {
             key: key.to_string(),
@@ -677,6 +750,17 @@ impl TransferClient {
         self.uploads.len()
     }
 
+    /// How far the uploads queued since the last drain are, read while [`Self::drain`] holds
+    /// the client: the ones the helper has answered of the ones queued, and their bytes.
+    pub fn upload_progress_reader(&self) -> UploadProgressReader {
+        UploadProgressReader {
+            tally: self.tally.clone(),
+            base: self.drained,
+            queued: (self.uploads.len() + self.settled.len()) as u64,
+            queued_bytes: self.queued_bytes.saturating_sub(self.drained.queued_bytes),
+        }
+    }
+
     /// Await every upload queued since the last drain.
     ///
     /// Safe to drop midway (a cancelled run does): an upload leaves the queue only together
@@ -689,6 +773,12 @@ impl TransferClient {
             let p = self.uploads.pop_front().expect("the upload just awaited");
             self.settled.push((p.key, p.store, outcome));
         }
+        self.drained = UploadProgress {
+            answered: self.tally.answered.load(Ordering::Relaxed),
+            queued: 0,
+            bytes: self.tally.bytes.load(Ordering::Relaxed),
+            queued_bytes: self.queued_bytes,
+        };
         let mut report = TransferReport::default();
         for (key, store, outcome) in self.settled.drain(..) {
             match outcome {
@@ -720,6 +810,7 @@ impl TransferClient {
             frame: TransferRequest::Shutdown,
             reply: oneshot::channel().0,
             uploaded: None,
+            tally: None,
         });
         if tokio::time::timeout(Duration::from_secs(30), child.wait())
             .await
@@ -794,8 +885,14 @@ async fn settle(rx: ReplyRx) -> Outcome {
 async fn io_task(mut stream: tokio::net::UnixStream, mut req_rx: mpsc::UnboundedReceiver<Request>) {
     use tokio::io::AsyncWriteExt;
     let trace = std::env::var("BARCA_TRACE_TIMING").is_ok();
-    let mut pending: HashMap<u64, (ReplyTx, Option<UploadNotice>, Instant, String)> =
-        HashMap::new();
+    type Waiter = (
+        ReplyTx,
+        Option<UploadNotice>,
+        Option<Arc<UploadTally>>,
+        Instant,
+        String,
+    );
+    let mut pending: HashMap<u64, Waiter> = HashMap::new();
     let (mut reader, mut writer) = stream.split();
     let mut replies = FrameReader::new();
     // Encoded requests not yet taken by the socket.
@@ -804,7 +901,7 @@ async fn io_task(mut stream: tokio::net::UnixStream, mut req_rx: mpsc::Unbounded
     loop {
         tokio::select! {
             req = req_rx.recv(), if requests_open => {
-                let Some(Request { frame: req, reply: tx, uploaded }) = req else {
+                let Some(Request { frame: req, reply: tx, uploaded, tally }) = req else {
                     // No more requests: send what is queued, then stop.
                     requests_open = false;
                     if outgoing.is_empty() { break }
@@ -825,7 +922,7 @@ async fn io_task(mut stream: tokio::net::UnixStream, mut req_rx: mpsc::Unbounded
                     }
                 }
                 if let Some((id, what)) = entry {
-                    pending.insert(id, (tx, uploaded, Instant::now(), what));
+                    pending.insert(id, (tx, uploaded, tally, Instant::now(), what));
                 }
             }
             // `write` is cancel safe: when another branch wins, nothing was written.
@@ -853,7 +950,13 @@ async fn io_task(mut stream: tokio::net::UnixStream, mut req_rx: mpsc::Unbounded
                     }
                     Ok(None) | Err(_) => break,
                 };
-                if let Some((tx, uploaded, t0, what)) = pending.remove(&id) {
+                if let Some((tx, uploaded, tally, t0, what)) = pending.remove(&id) {
+                    if let Some(tally) = tally {
+                        if let Ok(t) = &result {
+                            tally.bytes.fetch_add(t.bytes, Ordering::Relaxed);
+                        }
+                        tally.answered.fetch_add(1, Ordering::Relaxed);
+                    }
                     if trace {
                         barca_model::errln!(
                             "[trace]  transfer {what} {} in {:.1}ms",

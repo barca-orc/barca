@@ -302,7 +302,7 @@ Variables with no `barca.toml` key:
 | Variable | Effect |
 |---|---|
 | `BARCA_OUTPUT` | `json` or `pretty`: the output format when no flag is given. Any other value exits 2. |
-| `BARCA_PROGRESS_SECS` | Seconds between `still running` lines on stderr (default 15; `0` turns them off). |
+| `BARCA_PROGRESS_SECS` | Seconds between `still running` lines on stderr, and the `still` lines of a run's end while it waits for uploads, records its results or backs up the metadata DB (default 15; `0` turns them off). |
 | `BARCA_POOL_SIZE` | Number of Python worker processes (default: `[execution].pool_size`, else the available cores, or the capacity when it is smaller). |
 | `BARCA_TRACE_TIMING` | When set, prints a timing breakdown on stderr. |
 | `BARCA_TELEMETRY` | `datadog` sends finished runs to Datadog. See [Telemetry](/reference/telemetry/) for it and the `DD_*` variables. |

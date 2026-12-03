@@ -357,6 +357,12 @@ pub(super) async fn finalize_run(
     // written yet, and the backup checkpoints the WAL, which requires no other open handle
     // on the file. It stops before the pending uploads below are written, so a row it was
     // still writing cannot put an upload that failed back to "not confirmed yet".
+    // Recording ends with the ledger and the logs below (`persist_run_done`).
+    let recording_heartbeat = super::progress::Heartbeat::start(move |secs| {
+        format!(
+            "[barca] still recording this run's results in the metadata DB ({secs}s): {steps_executed} steps"
+        )
+    });
     let recording = recorder.busy_seconds();
     let receipts = recorder.receipts();
     let recorder_error = recorder.finish().await.err();
@@ -453,6 +459,7 @@ pub(super) async fn finalize_run(
     if let Some(spool) = spool {
         let _ = std::fs::remove_file(spool);
     }
+    drop(recording_heartbeat);
     trace_point!("persist_run_done");
 
     if !telemetry.is_empty() {
@@ -738,28 +745,35 @@ pub(super) async fn drain_store(ctx: DrainStore<'_>, trace: &impl Fn(&str)) -> b
             let queued = s.client.pending_uploads();
             let t_drain = Instant::now();
             let location = barca_store::transfer::diagnostic_uri(s.layout.store_root());
-            if queued > 0 {
+            // What is left when the steps are done: most uploads were confirmed while the run
+            // went on (#1192), and the line says how many were not.
+            let uploads = s.client.upload_progress_reader();
+            let _heartbeat = (queued > 0).then(|| {
+                let at = uploads.read();
                 barca_model::run_line!(
                     Always,
-                    "[barca] uploading {queued} artifacts to {location} (timeout {timeout_secs}s per attempt); waiting for confirmation"
+                    "[barca] uploading {queued} artifacts to {location} (timeout {timeout_secs}s per attempt); waiting for confirmation of {} ({})",
+                    at.queued.saturating_sub(at.answered),
+                    barca_store::text::human(at.queued_bytes.saturating_sub(at.bytes))
                 );
-            }
+                let location = location.clone();
+                super::progress::Heartbeat::start(move |secs| {
+                    let at = uploads.read();
+                    format!(
+                        "[barca] still waiting for artifact uploads to {location} ({secs}s): {} of {} confirmed ({} of {})",
+                        at.answered,
+                        at.queued,
+                        barca_store::text::human(at.bytes),
+                        barca_store::text::human(at.queued_bytes)
+                    )
+                })
+            });
             let drain = s.client.drain();
             tokio::pin!(drain);
-            let mut progress = tokio::time::interval_at(
-                tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-                std::time::Duration::from_secs(10),
-            );
-            let report = loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break None,
-                    report = &mut drain => break Some(report),
-                    _ = progress.tick(), if queued > 0 => barca_model::run_line!(Always,
-                        "[barca] still waiting for artifact uploads to {location} ({:.0}s)",
-                        t_drain.elapsed().as_secs_f64()
-                    ),
-                }
+            let report = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                report = &mut drain => Some(report),
             };
             trace_point!("store_sync_drained ({queued} uploads)");
             was_cancelled = report.is_none();
@@ -914,9 +928,24 @@ pub(super) async fn final_backup(
             interrupt.cancel.is_cancelled()
         }
     };
-    let taken = match barca_store::backup::take_requested(python, cfg, Some(run_id), request, until)
-        .await
-    {
+    let heartbeat = {
+        let size = std::fs::metadata(&cfg.db_path).map_or(0, |m| m.len());
+        let to = cfg
+            .backup_uri
+            .as_deref()
+            .map(barca_store::transfer::diagnostic_uri)
+            .unwrap_or_default();
+        super::progress::Heartbeat::start(move |secs| {
+            format!(
+                "[barca] still backing up the metadata DB ({}) to {to} ({secs}s)",
+                barca_store::text::human(size)
+            )
+        })
+    };
+    let taken =
+        barca_store::backup::take_requested(python, cfg, Some(run_id), request, until).await;
+    drop(heartbeat);
+    let taken = match taken {
         Ok(taken) if !(matches!(taken.upload, Some(Err(_))) && stopped()) => taken,
         Ok(_) | Err(BarcaError::Cancelled) => {
             if !wrap_up {
