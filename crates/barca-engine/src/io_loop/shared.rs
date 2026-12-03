@@ -157,6 +157,10 @@ impl WorkerPool {
         if steps.awaiting.remove(&item_id).is_none() {
             return false;
         }
+        // The owner's artifact is one this build serialized (`finish_claim`), so it reads back;
+        // one that did not would be treated as no artifact: this run executes the step.
+        let artifact = artifact
+            .and_then(|a| serde_json::from_value::<Box<barca_proc::protocol::ArtifactRef>>(a).ok());
         match artifact {
             Some(artifact) => {
                 let node_id = coord.item(item_id).step_id.display();

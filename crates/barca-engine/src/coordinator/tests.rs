@@ -1,29 +1,22 @@
 use super::*;
 
 fn spec(name: &str) -> ItemSpec {
-    ItemSpec {
+    ItemSpec::of(std::sync::Arc::new(NodeSpec {
         fn_ref: format!("test.py:{name}"),
         function_name: name.to_string(),
         source_file: "test.py".to_string(),
-        direct_args: Vec::new(),
-        direct_kwargs: HashMap::new(),
-        dag_inputs: HashMap::new(),
         timeout_seconds: 300,
         retries: 1,
         weight: 1,
         retry_backoff_seconds: 0.0,
         serializer: None,
         sinks: Vec::new(),
-        run_hash: None,
-        upstream_inputs: HashMap::new(),
-        collected_inputs: HashMap::new(),
         param_types: HashMap::new(),
         return_type: None,
         kind: "asset".to_string(),
-        keyed_inputs: HashMap::new(),
         partition_source: false,
-        previous_sensor: None,
-    }
+        keyed_sources: Vec::new(),
+    }))
 }
 
 fn dummy_step_id(name: &str) -> barca_model::StepId {
@@ -229,7 +222,7 @@ fn parallel_group_completes_when_all_children_done() {
 fn retry_pushes_back_to_ready() {
     let mut c = Coordinator::new();
     let mut s = spec("a");
-    s.retries = 3; // 3 attempts total
+    s.node_mut().retries = 3; // 3 attempts total
     let a = c.add_item(dummy_step_id("a"), s, vec![]);
     c.next_ready();
     c.on_item_failed(a, "fail 1".into(), std::time::Duration::ZERO);
@@ -256,7 +249,7 @@ fn failure_clock_spans_first_attempt_to_permanent_failure() {
     use std::time::Duration;
     let mut c = Coordinator::new();
     let mut s = spec("a");
-    s.retries = 2;
+    s.node_mut().retries = 2;
     let a = c.add_item(dummy_step_id("a"), s, vec![]);
 
     c.next_ready();
@@ -284,7 +277,7 @@ fn failure_clock_spans_first_attempt_to_permanent_failure() {
 fn attempts_count_dispatches() {
     let mut c = Coordinator::new();
     let mut s = spec("a");
-    s.retries = 3;
+    s.node_mut().retries = 3;
     let a = c.add_item(dummy_step_id("a"), s, vec![]);
 
     c.next_ready();
@@ -311,8 +304,8 @@ fn attempts_count_dispatches() {
 fn backoff_parks_item_until_requeue() {
     let mut c = Coordinator::new();
     let mut s = spec("a");
-    s.retries = 3;
-    s.retry_backoff_seconds = 0.2;
+    s.node_mut().retries = 3;
+    s.node_mut().retry_backoff_seconds = 0.2;
     let a = c.add_item(dummy_step_id("a"), s, vec![]);
 
     c.next_ready();
@@ -987,12 +980,13 @@ fn a_recorded_output_is_found_by_its_display_id() {
     c.next_ready();
     c.next_ready();
     c.on_item_completed(a1);
-    c.record_output(a1, serde_json::json!({"path": "/x"}));
+    c.record_output(a1, tests_artifact("/x"));
     assert_eq!(
-        c.output_for_display("f:a[k=00001]"),
-        Some(&serde_json::json!({"path": "/x"}))
+        c.output_for_display("f:a[k=00001]")
+            .map(|a| a.path.as_str()),
+        Some("/x")
     );
-    assert_eq!(c.output_for_display("f:a[k=00000]"), None);
+    assert!(c.output_for_display("f:a[k=00000]").is_none());
 }
 
 #[test]
@@ -1059,6 +1053,75 @@ fn load_phase_assigns_run_hashes_per_item_and_partition() {
             ("f:plain".to_string(), Some("hash-plain".to_string())),
         ]
     );
+}
+
+/// A partition key keeps no copy of its keyword arguments or of its dict source's value
+/// (#655): both are made from its key when it is dispatched, and the worker gets what it got
+/// when they were stored per key.
+#[test]
+fn a_partition_key_is_dispatched_with_its_values_and_its_keyed_input() {
+    use barca_compile::planner::{Phase, PhaseReason, StreamStep, WorkerStream};
+    use barca_model::keyed::{KeyedSource, StepKeyed};
+    use barca_model::{PartitionKey, StepId};
+
+    let pk = |r: &str| PartitionKey::from(HashMap::from([("retailer".to_string(), r.to_string())]));
+    let source = |param: Option<&str>| KeyedSource {
+        dim: "retailer".to_string(),
+        source_id: "f:versions".to_string(),
+        path: "artifacts/versions/h.json".to_string(),
+        param: param.map(str::to_string),
+        hashes: Default::default(),
+    };
+    let step = StreamStep {
+        step_id: StepId::unpartitioned("f:cleaned"),
+        kind: barca_model::NodeKind::Asset,
+        function_name: std::sync::Arc::from("cleaned"),
+        source_file: std::sync::Arc::from("f"),
+        inputs: HashMap::new(),
+        pending_partitions: HashMap::new(),
+        serializer: None,
+        sinks: vec![],
+        run_hashes: HashMap::new(),
+        timeout_seconds: 300,
+        retries: 1,
+        weight: 1,
+        retry_backoff_seconds: 0.0,
+        partition_keys: vec![pk("r1"), pk("r2")],
+        param_types: HashMap::new(),
+        return_type: None,
+        keyed: StepKeyed {
+            // A source without a parameter gives the step its keys and no value.
+            sources: Some(std::sync::Arc::new(vec![
+                source(Some("versions")),
+                source(None),
+            ])),
+            ..Default::default()
+        },
+    };
+    let phase = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![step],
+        }],
+    };
+    let mut c = Coordinator::new();
+    assert_eq!(c.load_phase(&phase, &HashMap::new()), 2);
+    // One copy of what the keys share, not one per key.
+    let first = c.item(id_of(&c, "f:cleaned[retailer=r1]"));
+    let second = c.item(id_of(&c, "f:cleaned[retailer=r2]"));
+    assert!(std::sync::Arc::ptr_eq(&first.spec.node, &second.spec.node));
+    for key in ["r1", "r2"] {
+        let item = c.item(id_of(&c, &format!("f:cleaned[retailer={key}]")));
+        let frame = crate::step_json::build_step_json(item, &c);
+        assert_eq!(frame["direct_kwargs"], serde_json::json!({"retailer": key}));
+        assert_eq!(
+            frame["inputs"],
+            serde_json::json!({"versions": {
+                "_keyed": true, "path": "artifacts/versions/h.json", "key": key,
+            }})
+        );
+    }
 }
 
 /// Regression test for a bug where a partitioned consumer's data dependency
@@ -1328,10 +1391,9 @@ fn load_phase_delivers_full_collected_list_cross_phase() {
 // ─── Capacity (#436) ────────────────────────────────────────────────────
 
 fn weighted(name: &str, weight: u32) -> ItemSpec {
-    ItemSpec {
-        weight,
-        ..spec(name)
-    }
+    let mut spec = spec(name);
+    spec.node_mut().weight = weight;
+    spec
 }
 
 #[test]

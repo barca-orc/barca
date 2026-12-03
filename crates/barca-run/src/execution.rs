@@ -1198,9 +1198,10 @@ fn collect_outputs(
 ) -> HashMap<String, OutputRef> {
     // Collect results from coordinator
     let mut phase_outputs: HashMap<String, dispatch::OutputRef> = HashMap::new();
-    for (&item_id, artifact_val) in coord.outputs() {
+    for (&item_id, artifact) in coord.outputs() {
         let item = coord.item(item_id);
         let node_id = item.step_id.display();
+        let artifact_val = &serde_json::to_value(artifact).unwrap_or_default();
         let oref = session
             .state
             .results
@@ -1662,10 +1663,13 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
         computed_by_other_runs(session, &phase_outputs);
         record_cached_progress(session).await?;
         collect_failures(session, &coord).await;
+        // Everything the run keeps of the phase is recorded now: its items and their outputs
+        // go before the outputs are merged, not after (#655).
+        drop(coord);
         session
             .state
             .results
-            .merge_plan_outputs(&phase_outputs, session.state.decide_state.run_hashes());
+            .merge_plan_outputs(phase_outputs, session.state.decide_state.run_hashes());
         if let Some(incremental) = &mut session.state.incremental {
             incremental.observe(
                 &prepared.dag,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::coordinator::ItemSpec;
+use crate::coordinator::{ItemSpec, NodeSpec};
 use barca_proc::protocol::read_frame;
 use std::collections::HashMap;
 
@@ -138,38 +138,34 @@ async fn completed_receipts_do_not_overtake_their_stdout_frames() {
 fn build_step_json_includes_sinks() {
     let mut coord = Coordinator::new();
     let spec = ItemSpec {
-        fn_ref: "f.py:a".to_string(),
-        function_name: "a".to_string(),
-        source_file: "f.py".to_string(),
-        direct_args: Vec::new(),
-        direct_kwargs: HashMap::new(),
-        dag_inputs: HashMap::new(),
-        timeout_seconds: 300,
-        retries: 1,
-        weight: 1,
-        retry_backoff_seconds: 0.0,
-        serializer: Some("parquet".to_string()),
         run_hash: Some("abc123".to_string()),
-        sinks: vec![
-            barca_model::model::SinkDecl {
-                path: "abfss://cont@acct.dfs.core.windows.net/exports/a.parquet".to_string(),
-                serializer: Some(barca_model::model::SerializerKind::Parquet),
-                ..Default::default()
-            },
-            barca_model::model::SinkDecl {
-                path: "exports/a.pkl".to_string(),
-                serializer: None,
-                ..Default::default()
-            },
-        ],
-        upstream_inputs: HashMap::new(),
-        collected_inputs: HashMap::new(),
-        param_types: HashMap::new(),
-        return_type: None,
-        kind: "asset".to_string(),
-        keyed_inputs: HashMap::new(),
-        partition_source: false,
-        previous_sensor: None,
+        ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
+            fn_ref: "f.py:a".to_string(),
+            function_name: "a".to_string(),
+            source_file: "f.py".to_string(),
+            timeout_seconds: 300,
+            retries: 1,
+            weight: 1,
+            retry_backoff_seconds: 0.0,
+            serializer: Some("parquet".to_string()),
+            sinks: vec![
+                barca_model::model::SinkDecl {
+                    path: "abfss://cont@acct.dfs.core.windows.net/exports/a.parquet".to_string(),
+                    serializer: Some(barca_model::model::SerializerKind::Parquet),
+                    ..Default::default()
+                },
+                barca_model::model::SinkDecl {
+                    path: "exports/a.pkl".to_string(),
+                    serializer: None,
+                    ..Default::default()
+                },
+            ],
+            param_types: HashMap::new(),
+            return_type: None,
+            kind: "asset".to_string(),
+            partition_source: false,
+            keyed_sources: Vec::new(),
+        }))
     };
     let id = coord.add_item(
         barca_model::StepId::unpartitioned("f.py:a"),
@@ -194,27 +190,23 @@ fn build_step_json_includes_param_types_from_spec() {
 
     let mut coord = Coordinator::new();
     let spec = ItemSpec {
-        fn_ref: "f.py:downstream".to_string(),
-        function_name: "downstream".to_string(),
-        source_file: "f.py".to_string(),
-        direct_args: Vec::new(),
-        direct_kwargs: HashMap::new(),
-        dag_inputs: HashMap::new(),
-        timeout_seconds: 300,
-        retries: 1,
-        weight: 1,
-        retry_backoff_seconds: 0.0,
-        serializer: None,
-        sinks: Vec::new(),
-        run_hash: None,
         upstream_inputs: HashMap::from([("orders".to_string(), "f.py:upstream".to_string())]),
-        collected_inputs: HashMap::new(),
-        param_types: HashMap::from([("orders".to_string(), ValueType::Polars)]),
-        return_type: Some(ValueType::Polars),
-        kind: "asset".to_string(),
-        keyed_inputs: HashMap::new(),
-        partition_source: false,
-        previous_sensor: None,
+        ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
+            fn_ref: "f.py:downstream".to_string(),
+            function_name: "downstream".to_string(),
+            source_file: "f.py".to_string(),
+            timeout_seconds: 300,
+            retries: 1,
+            weight: 1,
+            retry_backoff_seconds: 0.0,
+            serializer: None,
+            sinks: Vec::new(),
+            param_types: HashMap::from([("orders".to_string(), ValueType::Polars)]),
+            return_type: Some(ValueType::Polars),
+            kind: "asset".to_string(),
+            partition_source: false,
+            keyed_sources: Vec::new(),
+        }))
     };
     let id = coord.add_item(
         barca_model::StepId::unpartitioned("f.py:downstream"),
@@ -231,27 +223,22 @@ fn build_step_json_includes_param_types_from_spec() {
 fn build_step_json_empty_sinks_serializes_as_empty_array() {
     let mut coord = Coordinator::new();
     let spec = ItemSpec {
-        fn_ref: "f.py:a".to_string(),
-        function_name: "a".to_string(),
-        source_file: "f.py".to_string(),
-        direct_args: Vec::new(),
-        direct_kwargs: HashMap::new(),
-        dag_inputs: HashMap::new(),
-        timeout_seconds: 300,
-        retries: 1,
-        weight: 1,
-        retry_backoff_seconds: 0.0,
-        serializer: None,
-        sinks: Vec::new(),
-        run_hash: None,
-        upstream_inputs: HashMap::new(),
-        collected_inputs: HashMap::new(),
-        param_types: HashMap::new(),
-        return_type: None,
-        kind: "asset".to_string(),
-        keyed_inputs: HashMap::new(),
-        partition_source: false,
-        previous_sensor: None,
+        ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
+            fn_ref: "f.py:a".to_string(),
+            function_name: "a".to_string(),
+            source_file: "f.py".to_string(),
+            timeout_seconds: 300,
+            retries: 1,
+            weight: 1,
+            retry_backoff_seconds: 0.0,
+            serializer: None,
+            sinks: Vec::new(),
+            param_types: HashMap::new(),
+            return_type: None,
+            kind: "asset".to_string(),
+            partition_source: false,
+            keyed_sources: Vec::new(),
+        }))
     };
     let id = coord.add_item(
         barca_model::StepId::unpartitioned("f.py:a"),
@@ -270,27 +257,23 @@ fn build_step_json_empty_sinks_serializes_as_empty_array() {
 fn build_step_json_sends_collected_param_as_artifact_list() {
     let mut coord = Coordinator::new();
     let mut spec = ItemSpec {
-        fn_ref: "f.py:sink".to_string(),
-        function_name: "sink".to_string(),
-        source_file: "f.py".to_string(),
-        direct_args: Vec::new(),
-        direct_kwargs: HashMap::new(),
-        dag_inputs: HashMap::new(),
-        timeout_seconds: 300,
-        retries: 1,
-        weight: 1,
-        retry_backoff_seconds: 0.0,
-        serializer: None,
-        sinks: Vec::new(),
-        run_hash: None,
         upstream_inputs: HashMap::from([("data".to_string(), "f.py:source".to_string())]),
-        collected_inputs: HashMap::new(),
-        param_types: HashMap::new(),
-        return_type: None,
-        kind: "asset".to_string(),
-        keyed_inputs: HashMap::new(),
-        partition_source: false,
-        previous_sensor: None,
+        ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
+            fn_ref: "f.py:sink".to_string(),
+            function_name: "sink".to_string(),
+            source_file: "f.py".to_string(),
+            timeout_seconds: 300,
+            retries: 1,
+            weight: 1,
+            retry_backoff_seconds: 0.0,
+            serializer: None,
+            sinks: Vec::new(),
+            param_types: HashMap::new(),
+            return_type: None,
+            kind: "asset".to_string(),
+            partition_source: false,
+            keyed_sources: Vec::new(),
+        }))
     };
     spec.collected_inputs.insert(
         "data".to_string(),
@@ -399,27 +382,22 @@ fn a_failed_branch_is_answered_with_its_error_and_a_missing_artifact_is_an_error
 fn build_step_json_marks_parallel_branches() {
     let mut coord = Coordinator::new();
     let spec = ItemSpec {
-        fn_ref: "f.py:a".to_string(),
-        function_name: "a".to_string(),
-        source_file: "f.py".to_string(),
-        direct_args: Vec::new(),
-        direct_kwargs: HashMap::new(),
-        dag_inputs: HashMap::new(),
-        timeout_seconds: 300,
-        retries: 1,
-        weight: 1,
-        retry_backoff_seconds: 0.0,
-        serializer: None,
-        sinks: Vec::new(),
-        run_hash: None,
-        upstream_inputs: HashMap::new(),
-        collected_inputs: HashMap::new(),
-        param_types: HashMap::new(),
-        return_type: None,
-        kind: "task".to_string(),
-        keyed_inputs: HashMap::new(),
-        partition_source: false,
-        previous_sensor: None,
+        ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
+            fn_ref: "f.py:a".to_string(),
+            function_name: "a".to_string(),
+            source_file: "f.py".to_string(),
+            timeout_seconds: 300,
+            retries: 1,
+            weight: 1,
+            retry_backoff_seconds: 0.0,
+            serializer: None,
+            sinks: Vec::new(),
+            param_types: HashMap::new(),
+            return_type: None,
+            kind: "task".to_string(),
+            partition_source: false,
+            keyed_sources: Vec::new(),
+        }))
     };
     let parent = coord.add_item(
         barca_model::StepId::unpartitioned("f.py:a"),
@@ -440,27 +418,22 @@ fn build_step_json_marks_parallel_branches() {
 fn build_step_json_gives_a_branch_its_own_result_path() {
     let mut coord = Coordinator::new();
     let spec = ItemSpec {
-        fn_ref: "f.py:a".to_string(),
-        function_name: "a".to_string(),
-        source_file: "f.py".to_string(),
-        direct_args: Vec::new(),
-        direct_kwargs: HashMap::new(),
-        dag_inputs: HashMap::new(),
-        timeout_seconds: 300,
-        retries: 1,
-        weight: 1,
-        retry_backoff_seconds: 0.0,
-        serializer: None,
-        sinks: Vec::new(),
-        run_hash: None,
-        upstream_inputs: HashMap::new(),
-        collected_inputs: HashMap::new(),
-        param_types: HashMap::new(),
-        return_type: None,
-        kind: "task".to_string(),
-        keyed_inputs: HashMap::new(),
-        partition_source: false,
-        previous_sensor: None,
+        ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
+            fn_ref: "f.py:a".to_string(),
+            function_name: "a".to_string(),
+            source_file: "f.py".to_string(),
+            timeout_seconds: 300,
+            retries: 1,
+            weight: 1,
+            retry_backoff_seconds: 0.0,
+            serializer: None,
+            sinks: Vec::new(),
+            param_types: HashMap::new(),
+            return_type: None,
+            kind: "task".to_string(),
+            partition_source: false,
+            keyed_sources: Vec::new(),
+        }))
     };
     let parent = coord.add_item(
         barca_model::StepId::unpartitioned("f.py:a"),
@@ -541,29 +514,22 @@ fn sh(script: &str) -> Command {
 }
 
 fn test_spec(name: &str) -> ItemSpec {
-    ItemSpec {
+    ItemSpec::of(std::sync::Arc::new(NodeSpec {
         fn_ref: format!("p.py:{name}"),
         function_name: name.to_string(),
         source_file: "p.py".to_string(),
-        direct_args: Vec::new(),
-        direct_kwargs: HashMap::new(),
-        dag_inputs: HashMap::new(),
         timeout_seconds: 300,
         retries: 1,
         weight: 1,
         retry_backoff_seconds: 0.0,
         serializer: None,
         sinks: Vec::new(),
-        run_hash: None,
-        upstream_inputs: HashMap::new(),
-        collected_inputs: HashMap::new(),
         param_types: HashMap::new(),
         return_type: None,
         kind: "asset".to_string(),
-        keyed_inputs: HashMap::new(),
         partition_source: false,
-        previous_sensor: None,
-    }
+        keyed_sources: Vec::new(),
+    }))
 }
 
 fn test_config(run_id: &str, pool_size: usize) -> IoConfig {
@@ -1136,7 +1102,7 @@ async fn a_step_that_ends_gives_its_weight_back_with_the_next_ask() {
 
     // a ends: b is ready, and its ask carries a's weight.
     pool.take_lease(0, "p.py:a", &coord).unwrap();
-    coord.record_output(first, serde_json::json!({}));
+    coord.record_output(first, crate::coordinator::tests_artifact(""));
     coord.on_item_completed(first);
     pool.assign_ready(&mut coord, &cost, &cancel).await;
     assert_eq!(
@@ -1147,7 +1113,7 @@ async fn a_step_that_ends_gives_its_weight_back_with_the_next_ask() {
     // b ends with nothing more ready: its weight goes back on its own.
     let second = pool.workers[&0].leases[0];
     pool.take_lease(0, "p.py:b", &coord).unwrap();
-    coord.record_output(second, serde_json::json!({}));
+    coord.record_output(second, crate::coordinator::tests_artifact(""));
     coord.on_item_completed(second);
     pool.assign_ready(&mut coord, &cost, &cancel).await;
     assert_eq!(host.calls.lock().unwrap()[2..], ["release 1"]);
@@ -1215,7 +1181,7 @@ async fn a_plain_lease_does_not_take_keys_of_a_call() {
         for id in ids {
             let name = coord.item(id).step_id.display();
             pool.take_lease(0, &name, &coord).unwrap();
-            coord.record_output(id, serde_json::json!({}));
+            coord.record_output(id, crate::coordinator::tests_artifact(""));
             coord.on_item_completed(id);
         }
         pool.assign_ready(&mut coord, &cost, &cancel).await;

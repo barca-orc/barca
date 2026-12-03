@@ -81,7 +81,8 @@ impl Coordinator {
                 }
             }
         }
-        self.call_assign.clear();
+        // Its table is read only while loading: give its memory back, not just its keys.
+        self.call_assign = HashMap::new();
     }
 
     /// The id of the call `item` belongs to, if it is a key of a batched call.

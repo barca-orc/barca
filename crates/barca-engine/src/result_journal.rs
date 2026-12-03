@@ -2,6 +2,7 @@
 //! A worker crash preserves completed leases without sending one result frame per item.
 use barca_proc::protocol::WorkerMessage;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
 
@@ -9,7 +10,18 @@ pub(crate) struct ResultJournal {
     file: tempfile::NamedTempFile,
     pending: Vec<u8>,
     expected: Vec<String>,
-    seen: HashMap<String, Value>,
+    /// Each accepted receipt's digest ([`receipt_digest`]), by node id: enough to tell the same
+    /// receipt sent again from a conflicting one, without keeping every receipt of a batch of
+    /// thousands of keys as a JSON value until the batch ends (#655).
+    seen: HashMap<String, [u8; 32]>,
+}
+
+/// SHA-256 of the receipt's JSON value, written out. A value's objects are sorted maps, so two
+/// receipts that are equal as JSON values have the same digest.
+fn receipt_digest(message: &WorkerMessage) -> Result<[u8; 32], String> {
+    let value = serde_json::to_value(message).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    Ok(Sha256::digest(bytes).into())
 }
 
 impl ResultJournal {
@@ -50,7 +62,7 @@ impl ResultJournal {
             | WorkerMessage::Blocked { node_id, .. } => node_id,
             _ => return Ok(true),
         };
-        let value = serde_json::to_value(message).map_err(|e| e.to_string())?;
+        let value = receipt_digest(message)?;
         if let Some(previous) = self.seen.get(id) {
             return if *previous == value {
                 Ok(false)
@@ -117,6 +129,8 @@ impl ResultJournal {
             consumed = end + 1;
         }
         self.pending.drain(..consumed);
+        // What is left is at most a partial row: the capacity a large read grew to goes back.
+        self.pending.shrink_to_fit();
         Ok(messages)
     }
 }

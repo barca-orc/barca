@@ -44,8 +44,14 @@ impl WorkerPool {
                     .items
                     .iter()
                     .map(|iid| {
-                        let outcome = if coord.is_done(*iid) {
-                            Ok(coord.outputs().get(iid))
+                        let done = coord.is_done(*iid);
+                        let artifact = coord
+                            .outputs()
+                            .get(iid)
+                            .filter(|_| done)
+                            .and_then(|a| serde_json::to_value(a).ok());
+                        let outcome = if done {
+                            Ok(artifact.as_ref())
                         } else {
                             Err(failed.get(iid).copied().unwrap_or("failed"))
                         };

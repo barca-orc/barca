@@ -174,7 +174,11 @@ impl Coordinator {
     }
 
     /// Record an output artifact for a completed item.
-    pub(crate) fn record_output(&mut self, item_id: ItemId, artifact: serde_json::Value) {
+    pub(crate) fn record_output(
+        &mut self,
+        item_id: ItemId,
+        artifact: Box<barca_proc::protocol::ArtifactRef>,
+    ) {
         if let Some(item) = self.items.get(&item_id) {
             self.output_by_display
                 .insert(item.step_id.display(), item_id);
@@ -183,14 +187,18 @@ impl Coordinator {
     }
 
     /// The recorded output of the item whose display id is `display_id`, if any.
-    pub(crate) fn output_for_display(&self, display_id: &str) -> Option<&serde_json::Value> {
+    pub(crate) fn output_for_display(
+        &self,
+        display_id: &str,
+    ) -> Option<&barca_proc::protocol::ArtifactRef> {
         self.output_by_display
             .get(display_id)
             .and_then(|id| self.outputs.get(id))
+            .map(|artifact| &**artifact)
     }
 
     /// Return all recorded outputs.
-    pub fn outputs(&self) -> &HashMap<ItemId, serde_json::Value> {
+    pub fn outputs(&self) -> &HashMap<ItemId, Box<barca_proc::protocol::ArtifactRef>> {
         &self.outputs
     }
 

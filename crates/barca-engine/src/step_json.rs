@@ -24,11 +24,13 @@ pub(crate) fn build_step_json(item: &Item, coord: &Coordinator) -> serde_json::V
         if inputs.get(param).is_some_and(|v| v.as_str() != Some("")) {
             continue;
         }
-        if let Some(artifact) = coord.output_for_display(upstream_node_id) {
-            let path = artifact.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            if !path.is_empty() {
-                inputs.insert(param.clone(), serde_json::Value::String(path.to_string()));
-            }
+        if let Some(artifact) = coord.output_for_display(upstream_node_id)
+            && !artifact.path.is_empty()
+        {
+            inputs.insert(
+                param.clone(),
+                serde_json::Value::String(artifact.path.clone()),
+            );
         }
     }
 
@@ -55,6 +57,29 @@ pub(crate) fn build_step_json(item: &Item, coord: &Coordinator) -> serde_json::V
             serde_json::json!({"_keyed": true, "path": path, "key": key}),
         );
     }
+    let partition = &item.step_id.partition.0;
+    if item.spec.by_partition {
+        for (param, path, dim) in &item.spec.keyed_sources {
+            if let Some(key) = partition.get(dim) {
+                inputs.insert(
+                    param.clone(),
+                    serde_json::json!({"_keyed": true, "path": path, "key": key}),
+                );
+            }
+        }
+    }
+    // A partition key's values are its keyword arguments.
+    let mut direct_kwargs: serde_json::Map<String, serde_json::Value> = item
+        .spec
+        .direct_kwargs
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if item.spec.by_partition {
+        for (k, v) in partition {
+            direct_kwargs.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+    }
 
     // A key of a batched call (RFC-0013): which inputs come from the same key of a partitioned
     // upstream, so the call passes them as a dict of key to value (or a lazy table).
@@ -80,7 +105,7 @@ pub(crate) fn build_step_json(item: &Item, coord: &Coordinator) -> serde_json::V
         "inputs": inputs,
         "timeout_seconds": item.spec.timeout_seconds,
         "direct_args": item.spec.direct_args,
-        "direct_kwargs": item.spec.direct_kwargs,
+        "direct_kwargs": direct_kwargs,
         "serializer": item.spec.serializer.as_deref(),
         "sinks": item.spec.sinks,
         "run_hash": item.spec.run_hash,

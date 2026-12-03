@@ -134,6 +134,19 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   another run wrote one row for an unconnected node decided 1 step instead of 40,310 and took
   about 0.2 s instead of 1.1-2.9 s, as after its own run. Another run's sensor poll still
   invalidates everything below the sensor.
+- **A cold run over many partition keys holds 40-45% less heap in the coordinator per step
+  (#655).** The keys of one step now share their function, file, limits and types instead of
+  each holding a copy; a key's keyword arguments and its dict `partitions_from` value are made
+  from its key when it is dispatched; a finished step's result is kept typed until its phase
+  ends, not as a JSON object; a batch's result receipts are kept as digests; and a phase's
+  items are freed before its outputs are merged into the run's. On a sensor of 10,000 keys
+  with two `batch=1000` assets (20,001 steps, macOS arm64, release build) the coordinator's
+  peak heap fell from 172-176 MB to 98 MB, and its peak resident memory from 290-296 MB to
+  213-237 MB; at 20,000 keys from 313-323 MB to 188-190 MB of heap and 464-525 MB to
+  422-438 MB resident. Resident memory falls less than the heap: its peak now comes after the
+  steps have run, while the run's results are written (`benchmarks/RESULTS.md`). Wall time
+  and a run with nothing to do are unchanged. Running cold work in bounded windows, the rest
+  of #655, is still to do.
 
 ## 0.51.1 (2026-12-03)
 

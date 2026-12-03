@@ -20,7 +20,7 @@ impl Coordinator {
 
         let mut child_ids = Vec::with_capacity(specs.len());
         for mut spec in specs {
-            spec.weight = weight;
+            spec.node_mut().weight = weight;
             let child_id = ItemId(self.next_item_id);
             self.next_item_id += 1;
 
@@ -40,7 +40,7 @@ impl Coordinator {
                 group: Some(group_id),
                 deps: Vec::new(),
             };
-            self.items.insert(child_id, item);
+            self.items.insert(child_id, Box::new(item));
             self.ready.push_back(child_id);
             child_ids.push(child_id);
         }
