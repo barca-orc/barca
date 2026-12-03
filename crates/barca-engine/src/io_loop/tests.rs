@@ -1320,7 +1320,7 @@ fn finish(pool: &mut WorkerPool, coord: &mut Coordinator, node: &str) {
         .expect("leased")
         .0;
     let id = pool.take_lease(wid, node, coord).unwrap();
-    coord.record_output(id, serde_json::json!({}));
+    coord.record_output(id, crate::coordinator::tests_artifact(""));
     coord.on_item_completed(id);
 }
 
