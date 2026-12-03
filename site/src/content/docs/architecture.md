@@ -117,7 +117,10 @@ manifests keep this shape and which crates link libsql.
    ends where a step needs the whole result of an earlier one before it can be planned: the keys
    of a `partitions_from` source, every key a `collect()` gathers, a sensor's output. Inside a
    phase each step, and each key of a partitioned step, starts as soon as its own inputs are
-   done.
+   done. A run does not finish one phase before it starts the next: a step of a later phase is
+   prepared and started when the steps it reads are over, while the rest of the earlier phases
+   still runs. A step that reads another key for key does not wait for all of it either: each
+   key starts when its own key is done, also in a batched step whose calls are known in advance.
 4. **Cache check.** Each asset's run hash is looked up in the metadata database. A hit is
    served from its artifact file. Sensors and tasks always run.
 5. **Execute.** Steps that need to run go on a ready queue. A pool of Python workers, one per

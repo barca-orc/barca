@@ -8,8 +8,66 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **`barca.toml` is read as TOML 1.1.** The `toml` parser moved from 0.8 to 1.x: an inline
+  table may span lines and end with a comma (`storage_options = {` ... `}` over several
+  lines), and strings take the `\e` and `\xHH` escapes; a file that parsed before parses to
+  the same values. A malformed file is still a usage error (exit 2) with the line, the column
+  and the offending line, but the parser words it differently (`key with no value, expected
+  `=`` for `expected `.`, `=``; a repeated key is `duplicate key` under the underlined key,
+  without the table's name), and with several unknown keys in one table the message names the
+  first alphabetically, not the first in the file. Site: Configuration.
+
+### Bug Fixes
+
+- **`barca serve` answers 406 to a request that refuses every encoding.** The response
+  compression layer (`tower-http` 0.6 to 0.7) follows RFC 9110: a request whose
+  `Accept-Encoding` rules out the uncompressed body and names nothing the server has
+  (`identity;q=0`, or `*;q=0`) gets `406 Not Acceptable`, where it used to get the body
+  uncompressed. Requests with no `Accept-Encoding`, with `gzip`, or with `identity` are
+  answered as before.
+
 ### Performance
 
+- **A run no longer finishes one phase before it starts the next (#1192).** A
+  `partitions_from` reader, a `collect()` fan-in, the reader of a sensor, `Manual` or
+  `cutoff=True` asset, a reader of an input partitioned differently and a batched step
+  (`batch=`) stay in a later phase than what they read, and waited for every step of the
+  phases before them. Each now starts when the steps it reads are over, beside whatever else
+  is still running; workers, weights, `concurrency` groups and the memory budget are shared
+  by everything running. On `benchmarks/phase_barriers` with 4 workers, a sensor, a
+  `partitions_from` stage, a batched step and a `collect()` beside an unrelated 4 s step take
+  4.3 s instead of 5.7 s, the time of the longest chain by declared inputs. The plan, run
+  hashes, cache verdicts and keys are unchanged. What still waited is the next entry. After a step fails whole, a run with one
+  target starts no step of a later phase of `barca plan` than the failed step's, lets the
+  steps of that phase and the earlier ones start and finish, and reports the failure of the
+  earliest phase. Before, the steps of the failed step's phase finished and no later phase
+  started; a step of a later phase that was already running when the step failed now also
+  finishes. Not measured on a
+  pipeline of the reporter's size (420 steps, 57 phases).
+- **Key for key across phases, and preparation and recovery beside running steps (#1192).**
+  Four waits were left. (1) A key of a partitioned step in a chain waited for every key of the
+  step before it that shared its worker stream; it now starts when its own key is done. (2) A
+  batched step waited for every key of its input before any call started; with `batch="all"`,
+  `batches([...])` (not `strict`) and `batches_by(f)` (no `max_size`) each call now starts
+  when its own keys are done. With `batch=N` above 1, `max_size=` or `strict=True` the calls
+  are still formed once every key of the input is over, because which keys share a call
+  depends on which keys run. (3) A step that became ready after a step it reads key for key
+  had started waited for all of that step; it now starts key for key. (4) While a step was
+  prepared (cache lookups, a `batches_by` or key resolver subprocess, a store fetch) finished
+  workers were not read and got nothing new, and while a missing cached input was computed
+  again no other step was prepared; both now happen beside the running steps (a step that
+  reads the input being computed again still waits for it, as do the steps prepared together
+  with the one that found it missing). On `benchmarks/phase_barriers`, a wide stage of 12
+  steps over 8 keys with batched steps in it takes 5.2 s instead of 10.9 s with 8 workers
+  (5.1 s by declared inputs) and 8.8 s instead of 18.7 s with 4 (8.1 s is the least 4 workers
+  can take), and a chain beside a step whose `batches_by` labels take 2 s ends after 1.2 s
+  instead of 3.4 s. A `collect()`, a `partitions_from` reader and the reader of a sensor still
+  wait for the whole of what they read. One visible change: a node's `will_run` in
+  `barca get --json` no longer counts a key that was skipped because its input's key failed
+  during the run (it was left out only when the failure was known before the node started).
+  Not measured on a pipeline of the reporter's size.
 - **`barca sql` decides and opens only the views a query names (#1220).** Every call used to
   decide the cache state of every node and create a DuckDB view for each one, which opens
   every artifact: on a project of 840 nodes, 200 of them partitioned at 1,400 keys each, a
@@ -27,6 +85,7 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   so a typo costs what every call did. With a server the views are still all resolved by
   `GET /sql/views`; only the DuckDB on this machine is given the named ones. `barca docs sql`,
   "What a query opens".
+
 
 ## 0.53.0 (2026-12-03)
 
@@ -56,24 +115,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   (`{calls, failed_calls, largest_failed, smallest_failed, failed_seconds, same_error_calls,
   keys_succeeded, keys_failed, first_error}`). How calls are divided does not change, nor does
   the exit code (`barca docs batched-partitions`, "Seeing calls").
-
-- **`barca.toml` is read as TOML 1.1.** The `toml` parser moved from 0.8 to 1.x: an inline
-  table may span lines and end with a comma (`storage_options = {` ... `}` over several
-  lines), and strings take the `\e` and `\xHH` escapes; a file that parsed before parses to
-  the same values. A malformed file is still a usage error (exit 2) with the line, the column
-  and the offending line, but the parser words it differently (`key with no value, expected
-  `=`` for `expected `.`, `=``; a repeated key is `duplicate key` under the underlined key,
-  without the table's name), and with several unknown keys in one table the message names the
-  first alphabetically, not the first in the file. Site: Configuration.
-
-### Bug Fixes
-
-- **`barca serve` answers 406 to a request that refuses every encoding.** The response
-  compression layer (`tower-http` 0.6 to 0.7) follows RFC 9110: a request whose
-  `Accept-Encoding` rules out the uncompressed body and names nothing the server has
-  (`identity;q=0`, or `*;q=0`) gets `406 Not Acceptable`, where it used to get the body
-  uncompressed. Requests with no `Accept-Encoding`, with `gzip`, or with `identity` are
-  answered as before.
 
 ### Performance
 

@@ -13,7 +13,9 @@ impl Coordinator {
         deps: Vec<Dep>,
     ) -> ItemId {
         let id = self.reserve_item_id();
-        self.finalize_item(id, step_id, spec, deps);
+        let tag = self.open_tag(step_id.base_id());
+        self.tag_item(tag, id);
+        self.finalize_item(id, step_id, spec, deps, tag);
         id
     }
 
@@ -37,6 +39,7 @@ impl Coordinator {
         step_id: barca_model::StepId,
         spec: ItemSpec,
         deps: Vec<Dep>,
+        tag: Tag,
     ) {
         if let Some(&(call, position)) = self.call_assign.get(&step_id.display()) {
             self.call_of.insert(id, call);
@@ -52,6 +55,7 @@ impl Coordinator {
             fresh_retries: 0,
             group: None,
             deps: deps.clone(),
+            tag,
         };
         self.items.insert(id, Box::new(item));
 
@@ -77,17 +81,20 @@ impl Coordinator {
             .map(|d| d.upstream)
             .collect();
 
-        if unsatisfied.is_empty() {
-            let should_skip = deps.iter().any(|d| {
-                d.kind == DepKind::Data
-                    && (self.failed.contains_key(&d.upstream) || self.skipped.contains(&d.upstream))
-            });
-            if should_skip {
-                self.skipped.insert(id);
-                self.count_off_call(id);
-            } else {
-                self.mark_ready(id);
-            }
+        // An input that already failed or was skipped: an item of an earlier load (#1192),
+        // which will not be heard of again.
+        let should_skip = deps.iter().any(|d| {
+            d.kind == DepKind::Data
+                && (self.failed.contains_key(&d.upstream) || self.skipped.contains(&d.upstream))
+        });
+        if should_skip {
+            self.skipped.insert(id);
+            self.terminal(id);
+            self.count_off_call(id);
+            // An item of this load that reads it may have been created before it.
+            self.cascade_failure(id);
+        } else if unsatisfied.is_empty() {
+            self.mark_ready(id);
         } else {
             self.pending.insert(id, unsatisfied);
         }
@@ -135,12 +142,25 @@ impl Coordinator {
         }
 
         let mut node_to_item: HashMap<String, ItemId> = HashMap::new();
+        // One tag per node of this load: a step split into chunks across streams is one node.
+        let mut tags: HashMap<&str, Tag> = HashMap::new();
+        for step in phase.streams.iter().flat_map(|s| &s.steps) {
+            let base = step.step_id.base_id();
+            if !tags.contains_key(base) {
+                let tag = self.open_tag(base);
+                tags.insert(base, tag);
+            }
+        }
         let mut pending: Vec<Pending> = Vec::new();
+        // Every item is counted under its tag in pass 1, before any is created: an item
+        // skipped as it is created must not close a tag whose other items are still to come.
         // The items of each step in each stream, shared by every item of the next step in that
         // stream (`prev` indexes it) instead of copied into each one.
         let mut prev_sets: Vec<Vec<ItemId>> = Vec::new();
         // The ordering gate standing for each prev set of more than one item, made on first use.
         let mut set_gates: Vec<Option<Option<ItemId>>> = Vec::new();
+        // The node of each prev set.
+        let mut prev_bases: Vec<&str> = Vec::new();
 
         // Pass 1: reserve ids and register every display id this phase will
         // produce. Within-stream ordering chains (`prev_items`) only ever
@@ -166,6 +186,7 @@ impl Coordinator {
                     let step_id = step.step_id.clone();
                     let display_id = step_id.display();
                     let item_id = self.reserve_item_id();
+                    self.tag_item(tags[step.step_id.base_id()], item_id);
                     node_to_item.insert(display_id, item_id);
                     pending.push(Pending::Plain {
                         step,
@@ -174,6 +195,7 @@ impl Coordinator {
                         prev: ordering_prev,
                     });
                     prev_sets.push(vec![item_id]);
+                    prev_bases.push(step.step_id.base_id());
                     prev = Some(prev_sets.len() - 1);
                 } else {
                     let mut partition_item_ids: Vec<ItemId> = Vec::new();
@@ -185,6 +207,7 @@ impl Coordinator {
                             barca_model::StepId::new(step.step_id.base.clone(), pk.clone());
                         let partition_display = partition_step_id.display();
                         let item_id = self.reserve_item_id();
+                        self.tag_item(tags[step.step_id.base_id()], item_id);
                         node_to_item.insert(partition_display, item_id);
                         partition_item_ids.push(item_id);
                         pending.push(Pending::Partition {
@@ -198,6 +221,7 @@ impl Coordinator {
                     }
 
                     prev_sets.push(partition_item_ids);
+                    prev_bases.push(step.step_id.base_id());
                     prev = Some(prev_sets.len() - 1);
                 }
             }
@@ -216,12 +240,20 @@ impl Coordinator {
                     prev,
                 } => {
                     let mut deps = Vec::new();
+                    let mut earlier = Vec::new();
                     for upstream_id in step.inputs.values() {
                         if let Some(&upstream_item) = node_to_item.get(upstream_id) {
                             deps.push(Dep {
                                 upstream: upstream_item,
                                 kind: DepKind::Data,
                             });
+                        } else if let Some(&upstream_item) = self.by_display.get(upstream_id) {
+                            // Loaded earlier and not released: it may still be running.
+                            deps.push(Dep {
+                                upstream: upstream_item,
+                                kind: DepKind::Data,
+                            });
+                            earlier.push((upstream_item, upstream_id.clone()));
                         }
                     }
                     self.push_ordering_deps(&mut deps, prev, &prev_sets, &mut set_gates);
@@ -242,7 +274,9 @@ impl Coordinator {
                         }
                     }
 
-                    self.finalize_item(item_id, step_id, spec, deps);
+                    let tag = tags[step.step_id.base_id()];
+                    self.finalize_item(item_id, step_id, spec, deps, tag);
+                    self.read_earlier(item_id, earlier);
                 }
                 Pending::Partition {
                     step,
@@ -254,6 +288,10 @@ impl Coordinator {
                 } => {
                     let partition_display = partition_step_id.display();
                     let mut deps = Vec::new();
+                    let mut earlier = Vec::new();
+                    // Whether this key reads the same key of the step before it in its stream:
+                    // that edge orders them, key for key.
+                    let mut reads_prev_key = false;
                     // Resolve partition-aligned upstream dependencies
                     for (param_name, upstream_id) in &step.inputs {
                         if param_name.starts_with('_') {
@@ -266,15 +304,32 @@ impl Coordinator {
                                 upstream: upstream_item,
                                 kind: DepKind::Data,
                             });
+                            reads_prev_key |=
+                                prev.is_some_and(|set| prev_bases[set] == upstream_id.as_str());
                         } else if let Some(&upstream_item) = node_to_item.get(upstream_id) {
                             deps.push(Dep {
                                 upstream: upstream_item,
                                 kind: DepKind::Data,
                             });
+                        } else if let Some((id, &upstream_item)) = self
+                            .by_display
+                            .get_key_value(&aligned_id)
+                            .or_else(|| self.by_display.get_key_value(upstream_id))
+                        {
+                            // Loaded earlier and not released: it may still be running.
+                            deps.push(Dep {
+                                upstream: upstream_item,
+                                kind: DepKind::Data,
+                            });
+                            earlier.push((upstream_item, id.clone()));
                         }
                     }
-                    // Chain ordering from previous step's partitions
-                    self.push_ordering_deps(&mut deps, prev, &prev_sets, &mut set_gates);
+                    // Chain ordering from previous step's partitions. Not for a key that reads
+                    // its own key of that step: it would wait for every key of the step's
+                    // chunk in this stream, not only for its own (#1192).
+                    if !reads_prev_key {
+                        self.push_ordering_deps(&mut deps, prev, &prev_sets, &mut set_gates);
+                    }
 
                     let mut spec = ItemSpec::of(node);
                     spec.run_hash = step.run_hashes.get(&partition_display).cloned();
@@ -296,7 +351,8 @@ impl Coordinator {
                         // collect() fallback in `build_provided_inputs`); taking it would hand
                         // this key a list instead of its own key's output (#189: a new upstream
                         // key, run in the same phase as its consumer key).
-                        let in_phase = node_to_item.contains_key(&aligned_id);
+                        let in_phase = node_to_item.contains_key(&aligned_id)
+                            || self.by_display.contains_key(&aligned_id);
                         if let Some(pi) = provided.get(&aligned_id).or_else(|| {
                             if in_phase {
                                 None
@@ -320,8 +376,11 @@ impl Coordinator {
                         // partition-aligned id for a partitioned upstream, the upstream's own
                         // id for an unpartitioned one (#170: always using the aligned id left
                         // an unpartitioned input unresolved, so the call lacked it).
-                        let produced =
-                            |id: &str| node_to_item.contains_key(id) || provided.contains_key(id);
+                        let produced = |id: &str| {
+                            node_to_item.contains_key(id)
+                                || provided.contains_key(id)
+                                || self.by_display.contains_key(id)
+                        };
                         let resolved = if !produced(&aligned_id) && produced(upstream_id) {
                             upstream_id.clone()
                         } else {
@@ -330,13 +389,32 @@ impl Coordinator {
                         spec.upstream_inputs.insert(param_name.clone(), resolved);
                     }
 
-                    self.finalize_item(item_id, partition_step_id, spec, deps);
+                    let tag = tags[step.step_id.base_id()];
+                    self.finalize_item(item_id, partition_step_id, spec, deps, tag);
+                    self.read_earlier(item_id, earlier);
                 }
             }
         }
+        self.by_display.extend(node_to_item);
         self.settle_calls();
 
         count
+    }
+
+    /// `id` was loaded reading `earlier`, items of earlier loads (each with its display id):
+    /// it takes the artifact of each that is done now, and of the others when they end.
+    fn read_earlier(&mut self, id: ItemId, earlier: Vec<(ItemId, String)>) {
+        if earlier.is_empty() {
+            return;
+        }
+        self.foreign.insert(id);
+        for (upstream, display) in earlier {
+            if let Some(path) = self.outputs.get(&upstream).map(|a| a.path.clone())
+                && !path.is_empty()
+            {
+                self.take_input(id, &display, &path);
+            }
+        }
     }
 
     /// Order an item after every item of the previous step in its stream (`prev` indexes

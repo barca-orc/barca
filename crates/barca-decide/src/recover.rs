@@ -36,8 +36,9 @@ use std::collections::{HashMap, HashSet};
 
 /// What a run does next (see the loop in `execution::execute`).
 pub enum Work<'p> {
-    /// A phase of the plan: expand its partitions, decide each step, run what is not cached.
-    Planned(&'p Phase),
+    /// A phase of the plan, or the steps of one whose inputs are done (#1192): expand its
+    /// partitions, decide each step, run what is not cached.
+    Planned(std::borrow::Cow<'p, Phase>),
     /// Steps already decided to run, waiting for an input to be computed again.
     Ready(Phase),
     /// Cached outputs (by id) whose artifact is missing and needed: run their steps again.

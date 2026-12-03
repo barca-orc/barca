@@ -247,7 +247,11 @@ jobs:
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 30
     # The upload uses the PYPI_API_TOKEN secret, so it needs no GitHub permission of its own
-    # (trusted publishing would need `id-token: write` here).
+    # (trusted publishing would need `id-token: write` here). PEP 740 attestations need
+    # trusted publishing: with a password the action ignores its `attestations` input
+    # (default true) and warns on every release, so the step turns it off. To publish
+    # attestations: add this workflow as a trusted publisher of the barca project on PyPI,
+    # then give this job `id-token: write` and remove `password` and `attestations: false`.
     permissions:
       contents: read
     steps:
@@ -265,6 +269,7 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
+          attestations: false
           verbose: true
 
   # One sandbox waits for PyPI's CDN to serve the new version (its simple index is cached for up

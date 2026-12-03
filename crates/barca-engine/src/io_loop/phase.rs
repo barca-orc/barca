@@ -87,23 +87,105 @@ impl WorkerPool {
         &mut self,
         coord: &mut Coordinator,
         cost: &mut CostModel,
+        on_step: Option<StepCallback<'_>>,
+        on_event: Option<EventCallback<'_>>,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        self.run(coord, cost, on_step, on_event, cancel, false, None)
+            .await
+    }
+
+    /// [`Self::run_phase`] that also returns, `Ok`, as soon as every item of a node is terminal
+    /// ([`Coordinator::has_closed`]), with the other steps still running on their workers: the
+    /// run reads that node's results and loads what was waiting for it, then calls this again
+    /// (#1192). Nothing is lost between calls: the workers' messages wait in the pool's queue.
+    pub async fn run_until_closed(
+        &mut self,
+        coord: &mut Coordinator,
+        cost: &mut CostModel,
+        on_step: Option<StepCallback<'_>>,
+        on_event: Option<EventCallback<'_>>,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        self.run(coord, cost, on_step, on_event, cancel, true, None)
+            .await
+    }
+
+    /// Keep what is loaded going while `beside` runs, and return, `Ok`, when it is done: the
+    /// run prepares its next steps (cache lookups, store fetches, `batches_by`) without the
+    /// workers waiting for it (#1192). Steps that end are handed to the callbacks and their
+    /// dependents started; a node that is over stays for the next
+    /// [`Self::run_until_closed`]. `beside` is polled only between events, so nothing of the
+    /// pool is left half done when it ends. `Err` (cancelled, no worker) leaves `beside`
+    /// unfinished.
+    pub async fn run_beside(
+        &mut self,
+        coord: &mut Coordinator,
+        cost: &mut CostModel,
+        on_step: Option<StepCallback<'_>>,
+        on_event: Option<EventCallback<'_>>,
+        cancel: &CancellationToken,
+        beside: Beside<'_>,
+    ) -> Result<(), String> {
+        self.run(coord, cost, on_step, on_event, cancel, false, Some(beside))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        &mut self,
+        coord: &mut Coordinator,
+        cost: &mut CostModel,
+        on_step: Option<StepCallback<'_>>,
+        on_event: Option<EventCallback<'_>>,
+        cancel: &CancellationToken,
+        until_closed: bool,
+        beside: Option<Beside<'_>>,
+    ) -> Result<(), String> {
+        // The "still running" report keeps its beat across calls: made anew by each, a run
+        // that returns more often than the interval would never say a step is still running.
+        let mut ticker = match self.ticker.take() {
+            Some(t) => Some(t),
+            None if self.running_hook.is_some() && !self.progress_interval.is_zero() => {
+                let mut t = tokio::time::interval(self.progress_interval);
+                t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                t.tick().await; // the first tick fires immediately
+                Some(t)
+            }
+            None => None,
+        };
+        let result = self
+            .drive(
+                coord,
+                cost,
+                on_step,
+                on_event,
+                cancel,
+                until_closed,
+                &mut ticker,
+                beside,
+            )
+            .await;
+        self.ticker = ticker;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive(
+        &mut self,
+        coord: &mut Coordinator,
+        cost: &mut CostModel,
         mut on_step: Option<StepCallback<'_>>,
         mut on_event: Option<EventCallback<'_>>,
         cancel: &CancellationToken,
+        until_closed: bool,
+        ticker: &mut Option<tokio::time::Interval>,
+        mut beside: Option<Beside<'_>>,
     ) -> Result<(), String> {
         if cancel.is_cancelled() {
             return Err("run cancelled".to_string());
         }
         self.assign_ready(coord, cost, cancel).await;
-
-        let mut ticker = if self.running_hook.is_some() && !self.progress_interval.is_zero() {
-            let mut t = tokio::time::interval(self.progress_interval);
-            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            t.tick().await; // the first tick fires immediately
-            Some(t)
-        } else {
-            None
-        };
 
         // Polls the workers still starting (`fail_dead_starts`).
         let mut start_watch = tokio::time::interval(Duration::from_millis(10));
@@ -112,6 +194,10 @@ impl WorkerPool {
         loop {
             self.publish_executing(coord);
             if coord.is_finished() {
+                // Nothing is left to keep going: only `beside` is waited for.
+                if let Some(beside) = beside.as_mut() {
+                    beside.as_mut().await;
+                }
                 break;
             }
             // Before the check below: a worker whose start was cancelled is not a pool that
@@ -123,6 +209,10 @@ impl WorkerPool {
             // that are no longer leased.
             self.sync_share(coord);
             self.sync_claims(coord);
+            // A node is over: its results are the run's to read now, the rest goes on.
+            if until_closed && coord.has_closed() {
+                break;
+            }
             let waiting_for_share = self.share.as_ref().is_some_and(|s| s.waiting);
             if self.workers.is_empty()
                 && self.pending.is_empty()
@@ -144,6 +234,14 @@ impl WorkerPool {
                     // Cooperative cancellation: the caller's shutdown()
                     // terminates every worker (frozen ones included).
                     return Err("run cancelled".to_string());
+                }
+                _ = async {
+                    match beside.as_mut() {
+                        Some(beside) => beside.as_mut().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Ok(());
                 }
                 ev = self.event_rx.recv() => match ev {
                     Some(e) => e,

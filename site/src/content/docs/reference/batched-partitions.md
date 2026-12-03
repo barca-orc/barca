@@ -64,6 +64,13 @@ pipeline.py:scored[3 keys]          success  1         0.2s  189 MB    -        
 - **Only keys that need to run are grouped.** With a keyed sensor where 3 of 200k retailers
   changed, `batch="all"` makes one call with 3 keys; a call whose keys are all cached makes no
   step, and a partly cached group runs its stale keys together.
+- **When a call starts.** A batched step that reads a step partitioned like it does not wait
+  for every key of that step when its calls are known without them: with `batch=1`,
+  `batch="all"`, `batches([...])` (not `strict`) and `batches_by(f)` (no `max_size`), each call
+  starts when its own keys are done in the input, and a key whose input failed is left out of
+  its call (the call runs with the others; no call runs when none is left). With `batch=20`,
+  `max_size=` or `strict=True`, which keys share a call depends on which keys run, so the calls
+  are formed once every key of the input is over (#1192).
 - **`batches(<expression>)`**: a literal list is read without importing anything; any other
   expression is evaluated when barca loads the pipeline, with the project importable, as for
   `partitions(<expression>)`; one that raises is a load error naming the node (exit 2; under
