@@ -8,6 +8,32 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **A batched step whose calls were divided says so at the end of the run (#1192).** When a
+  call fails and its keys pass in smaller calls, the step ends successfully, and a failure
+  that depends on the size of the call (a query that grows with the keys, a memory limit)
+  went unseen. Each such node now gets a line before the end-of-run line, on stderr in every
+  output mode and in `barca logs`: `[barca] batch:<node> 3 calls divided after a failure
+  (failed with 8 down to 4 keys in 3 calls, 0.4s); 8 keys succeeded, 0 failed; first error:
+  ... (the same in all 3 calls) | succeeded only in smaller calls: this may be a size-dependent
+  failure`. `steps[].batch_execution.divided` in `get`/`run` JSON holds the same facts
+  (`{calls, failed_calls, largest_failed, smallest_failed, failed_seconds, same_error_calls,
+  keys_succeeded, keys_failed, first_error}`). How calls are divided does not change, nor does
+  the exit code (`barca docs batched-partitions`, "Seeing calls").
+
+### Performance
+
+- **A batched step installs each key with one rename, and its empty keys without reading them
+  back (#1192).** A key a DuckDB split wrote was moved into a temp file beside its artifact
+  and renamed again: three filesystem operations where one rename of the split's file does.
+  A key with no rows was copied, hashed and its footer read; the call's empty table is now
+  encoded once and each such key gets a copy with that size, hash and row count. Paths and
+  bytes are unchanged (the same rows give the same bytes, one key per call or all in one). In
+  a 1,000-key call of a 16-column relation, 20% of keys empty, the worker's write fell from
+  1.21 to 0.63 ms per key (`benchmarks/batched_bookkeeping`). The split's DuckDB write of a
+  file per key is unchanged and is now most of the remaining cost.
+
 ## 0.52.0 (2026-12-03)
 
 ### Breaking

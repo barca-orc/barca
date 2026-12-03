@@ -280,17 +280,25 @@ pub(super) async fn finalize_run(
     macro_rules! trace_point {
         ($($arg:tt)*) => { trace(&format!($($arg)*)); };
     }
+    results.settle_divided();
     let batch_lines: Vec<String> = results
         .batch_execution
         .iter()
         .map(|(node, calls)| batch_line(node, calls))
         .collect();
-    for line in &batch_lines {
+    // A node whose calls were divided says so at the end, whatever the output mode (#1192).
+    let divided_lines: Vec<String> = results
+        .batch_execution
+        .iter()
+        .filter_map(|(node, calls)| Some(divided_line(node, calls.divided.as_ref()?)))
+        .collect();
+    for line in batch_lines.iter().chain(&divided_lines) {
         logs_buffer.push_note(line.clone());
     }
     stop_workers(
         StopProgress {
             batch_lines: &batch_lines,
+            divided_lines: &divided_lines,
             pool,
             pb,
             agent_mode,
@@ -626,6 +634,8 @@ pub(super) const STORE_PREFLIGHT_FIX: &str =
 
 pub(super) struct StopProgress<'a> {
     pub(super) batch_lines: &'a [String],
+    /// The divided calls of each node (#1192), printed in every mode.
+    pub(super) divided_lines: &'a [String],
     pub(super) pool: barca_engine::io_loop::WorkerPool,
     pub(super) pb: &'a Option<indicatif::ProgressBar>,
     pub(super) agent_mode: bool,
@@ -641,6 +651,7 @@ pub(super) struct StopProgress<'a> {
 pub(super) async fn stop_workers(ctx: StopProgress<'_>, trace: &impl Fn(&str)) {
     let StopProgress {
         batch_lines,
+        divided_lines,
         mut pool,
         pb,
         agent_mode,
@@ -678,10 +689,16 @@ pub(super) async fn stop_workers(ctx: StopProgress<'_>, trace: &impl Fn(&str)) {
             rest.len()
         );
     }
-    if (pb.is_some() || agent_mode) && steps_executed > 0 {
+    let progress = (pb.is_some() || agent_mode) && steps_executed > 0;
+    if progress {
         for line in batch_lines {
             barca_model::run_line!(Always, "{line}");
         }
+    }
+    for line in divided_lines {
+        barca_model::run_line!(Always, "{line}");
+    }
+    if progress {
         let outcome = if cancel.is_cancelled() {
             RunOutcome::Cancelled
         } else if phase_error.is_some() || step_failure.is_some() {
