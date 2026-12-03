@@ -27,6 +27,10 @@ tempfile = "3"
 sha2 = "0.11"
 chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = "0.10.4"
+# The IANA time zone database for `--timezone <name>`, bundled always (never the machine's
+# zoneinfo): one table of bytes read when a named zone is asked for. chrono-tz above is a test
+# dependency only: its tables are 32,000 relocated entries, a megabyte of every process (#1231).
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 croner = "3.0.1"
 futures = "0.3"
 libc = "0.2"
