@@ -931,7 +931,7 @@ class TestContentAddressedArtifacts:
         msgs, _ = _run_batch_capture_protocol(batch)
 
         path = msgs[0]["artifact"]["path"]
-        assert path.endswith("mod.py--my_func/de/deadbeef01.json")
+        assert path.endswith("mod.py--my_func/deadbeef01.json")
         assert deserialize(Path(path), "json") == {"x": 1}
 
     def test_step_without_run_hash_uses_legacy_layout(self, tmp_path):

@@ -182,7 +182,7 @@ materialization by `barca pin`), and for `barca serve`
 that queue is paused) and `schedule_ticks` (what each due tick of a schedule decided and what
 its run did with each target; the newest 1,000 per schedule, none older than 14 days).
 
-Artifacts are files at `.barca/artifacts/{asset}/{hh}/{run_hash}{ext}`, in json, pickle, parquet or CSV.
+Artifacts are files at `.barca/artifacts/{node}/{run_hash}{ext}`, in json, pickle, parquet or CSV.
 They are cached by run hash: the hash covers the function's code, the helper code it reaches
 and its inputs, not the bytes of the result. A step's result is always written to a file, and
 the next step reads that file.

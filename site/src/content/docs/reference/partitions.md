@@ -101,9 +101,8 @@ def summary(all_sales: list[dict]) -> dict:
   function with `k` and `m`. It runs once, before any key, and its run hash is part of every
   key's run hash: changing it, or `--refresh multiplier`, re-runs every key (and, with the
   default cascade, everything downstream of them).
-- Each key has an artifact file of its own, under the asset's directory:
-  `.barca/artifacts/pipeline.py--sales/<hh>/<run_hash>.json`, where the run hash covers the key
-  ([Where Things Live](/reference/layout/)). `barca plan` lists one step
+- Artifacts are stored per key, for example
+  `.barca/artifacts/pipeline.py--sales_region_emea/<run_hash>.json`. `barca plan` lists one step
   per key, all under the same node id (`pipeline.py:sales`).
 - A fan-in (`collect`) runs in its own phase after every partition has finished, also when the
   asset has one key or barca has one worker.

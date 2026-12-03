@@ -250,7 +250,7 @@ class TestChecksums:
         assert local.read_bytes() == self.BODY
 
     def test_store_copy_with_other_bytes_is_used_and_flagged(self, helper, tmp_path):
-        # The path is {asset}/{hh}/{run_hash}: a refresh or another machine overwrites it.
+        # The path is {node}/{run_hash}: a refresh or another machine overwrites it.
         local = tmp_path / "h.json"
         reply = self._get(helper, self._store(b'{"x": 2}'), local)
         assert (reply["type"], reply["fetched"], reply["mismatch"]) == ("done", True, True)

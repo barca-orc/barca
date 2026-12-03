@@ -41,7 +41,7 @@ backups of the metadata database. The entries you may care about:
 | Path | What it is | Safe to delete |
 |---|---|---|
 | `.barca/metadata.db` | Run history and the record of every cached result (a local libSQL database; `-wal` and `-shm` belong to it). | Only to discard local history: every asset then recomputes on the next run (with a store, `barca state restore` puts a backup back instead). Delete `metadata.db-wal` and `metadata.db-shm` with it, with no barca command running. |
-| `.barca/artifacts/<asset>/<hh>/<run_hash>.<ext>` | One file per cached result: `.json`, `.pkl`, `.parquet` or `.csv`. Every partition of an asset shares its directory (`pipeline.py--sales/`), split in 256 by the first two characters of the run hash (`<hh>`). | Yes. A result whose file is gone is computed again when a run needs to read it, or downloaded again if it is in a remote store. Prefer `--refresh <asset>` to force a recompute. |
+| `.barca/artifacts/<node>/<run_hash>.<ext>` | One file per cached result: `.json`, `.pkl`, `.parquet` or `.csv`. A partitioned asset has one directory per key (`pipeline.py--sales_region_emea/`). | Yes. A result whose file is gone is computed again when a run needs to read it, or downloaded again if it is in a remote store. Prefer `--refresh <asset>` to force a recompute. |
 | `.barca/envs/<name>/` | The same `metadata.db`, `artifacts/`, `backups/` and `live-logs/` for a named environment (`--env <name>`). | As above, per environment. |
 | `.barca/backups/` | With a store (`[remote] uri`): the five newest backups of `metadata.db`, each with its sidecar, and a marker on one the store has not confirmed yet. | Yes; then only the store's copies are left to restore from. |
 

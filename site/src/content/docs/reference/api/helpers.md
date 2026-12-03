@@ -115,7 +115,7 @@ Up to 0.11 this passed the list without an error.
 - An unpartitioned asset in a partitioned asset's `inputs=` is passed whole to every key. It
   runs once, before any key, and its run hash is part of every key's run hash, so changing it,
   or `--refresh` on it, re-runs every key.
-- Each key has an artifact file of its own, under the asset's directory: `.barca/artifacts/pipeline.py--sales/<hh>/<run_hash>.json`.
+- Artifacts are stored per key: `.barca/artifacts/pipeline.py--sales_region_emea/<run_hash>.json`.
 - `barca get sales` on a partitioned asset returns every key: one artifact path per key, and a
   `final_output` object keyed by partition key (`region=emea`); past 1000 keys, only the keys
   the run computed ([many partition keys](/reference/cli/get/#many-partition-keys)). `--partition region=emea`

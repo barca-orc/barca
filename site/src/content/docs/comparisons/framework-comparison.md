@@ -207,7 +207,7 @@ Independent barca steps run in parallel worker processes.
 `barca get file.py` starts the Rust binary. It parses the source without importing it, builds
 the dependency graph, starts Python worker processes, and collects the results. `barca plan
 file.py` prints the execution plan as JSON without running anything. Each result is a file under
-`.barca/artifacts/<asset>/<hh>/<run_hash>.<ext>`, and run history is in `.barca/metadata.db`.
+`.barca/artifacts/<node>/<run_hash>.<ext>`, and run history is in `.barca/metadata.db`.
 
 This section used to describe the internals of the other three tools as well. Those descriptions
 were written from memory and could not be verified, so they have been removed. One of them, a

@@ -68,7 +68,7 @@ def test_the_uploaded_hash_is_recorded_with_the_row(shared, tmp_path):
     import hashlib
     import sqlite3
 
-    artifact = _one(store, "default/artifacts/*numbers*/*/*.json")
+    artifact = _one(store, "default/artifacts/*numbers*/*.json")
     db = sqlite3.connect(tmp_path / "producer" / ".barca" / "metadata.db")
     (recorded,) = db.execute(
         "select output_hash from materializations where node_id like '%:numbers'"
@@ -82,7 +82,7 @@ def test_a_changed_local_copy_is_replaced_before_a_step_reads_it(shared):
     assert cli(root, store, "get", "total", "-o", "value", "--json").returncode == 0
     # A new step makes this machine read `numbers`, whose copy it now holds is wrong.
     assert cli(root, store, "get", "numbers", "-o", "value", "--json").returncode == 0
-    _one(root, ".barca/artifacts/*numbers*/*/*.json").write_text("[9, 9, 9]")
+    _one(root, ".barca/artifacts/*numbers*/*.json").write_text("[9, 9, 9]")
     (root / "pipeline.py").write_text(
         PIPELINE + '\n\n@asset(inputs={"numbers": numbers})\ndef doubled(numbers: list) -> list:\n'
         "    return [n * 2 for n in numbers]\n"
@@ -92,7 +92,7 @@ def test_a_changed_local_copy_is_replaced_before_a_step_reads_it(shared):
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["final_output"] == [2, 4, 6]
     assert "fetched 1 cached artifact" in proc.stderr, proc.stderr
-    assert _one(root, ".barca/artifacts/*numbers*/*/*.json").read_text() == "[1, 2, 3]"
+    assert _one(root, ".barca/artifacts/*numbers*/*.json").read_text() == "[1, 2, 3]"
 
 
 def test_an_intact_local_copy_is_not_fetched_again(shared):
@@ -105,9 +105,9 @@ def test_an_intact_local_copy_is_not_fetched_again(shared):
 
 
 def test_a_store_copy_that_differs_from_the_recorded_hash_is_used_with_a_warning(shared):
-    # An artifact path is {asset}/{hh}/{run_hash}, so the object can be overwritten legitimately.
+    # An artifact path is {node}/{run_hash}, so the object can be overwritten legitimately.
     store, make = shared
-    _one(store, "default/artifacts/*total*/*/*.json").write_text('{"sum": 7}')
+    _one(store, "default/artifacts/*total*/*.json").write_text('{"sum": 7}')
     root = make("reader")
     proc = cli(root, store, "get", "total", "-o", "value", "--json")
     assert proc.returncode == 0, proc.stderr
@@ -135,7 +135,7 @@ def test_a_store_copy_that_differs_from_the_recorded_hash_is_used_with_a_warning
 
 def test_a_step_that_read_a_differing_input_reports_it_too(shared):
     store, make = shared
-    _one(store, "default/artifacts/*numbers*/*/*.json").write_text("[5, 5]")
+    _one(store, "default/artifacts/*numbers*/*.json").write_text("[5, 5]")
     root = make("reader")
     # `total` is recomputed, so it reads the store's (differing) copy of `numbers`.
     proc = cli(root, store, "get", "total", "--refresh", "total", "-o", "value", "--json")
@@ -167,7 +167,7 @@ def _marked(proc: subprocess.CompletedProcess) -> list[str]:
 def test_a_refresh_overwrites_the_store_copy_and_clears_the_mismatch(shared):
     """`barca docs remote`: `--refresh <step>` uploads over the object and records its hash."""
     store, make = shared
-    stored = _one(store, "default/artifacts/*total*/*/*.json")
+    stored = _one(store, "default/artifacts/*total*/*.json")
     stored.write_text('{"sum": 7}')
     reader = make("reader")
     assert _marked(cli(reader, store, "get", "total", "-o", "value", "--json")) == ["total"]
@@ -186,7 +186,7 @@ def test_a_refresh_overwrites_the_store_copy_and_clears_the_mismatch(shared):
 
 def test_the_marker_is_in_a_multi_target_result_and_survives_fields(shared):
     store, make = shared
-    _one(store, "default/artifacts/*numbers*/*/*.json").write_text("[5, 5]")
+    _one(store, "default/artifacts/*numbers*/*.json").write_text("[5, 5]")
     proc = cli(
         make("reader"), store, "get", "numbers,total", "--refresh", "total", "-o", "value", "--json"
     )
@@ -205,7 +205,7 @@ def test_the_marker_is_in_a_multi_target_result_and_survives_fields(shared):
         {"id": "pipeline.py:total", "artifact_mismatch": True},
     ]
     # Without a mismatch the selected key is simply absent: it is never `false`.
-    _one(store, "default/artifacts/*numbers*/*/*.json").write_text("[1, 2, 3]")
+    _one(store, "default/artifacts/*numbers*/*.json").write_text("[1, 2, 3]")
     clean = cli(make("clean"), store, "get", "total", "--fields", "id,artifact_mismatch")
     assert json.loads(clean.stdout)["steps"] == [
         {"id": "pipeline.py:numbers"},
@@ -215,7 +215,7 @@ def test_the_marker_is_in_a_multi_target_result_and_survives_fields(shared):
 
 def test_a_step_that_fails_after_reading_a_differing_input_reports_it(shared):
     store, make = shared
-    _one(store, "default/artifacts/*numbers*/*/*.json").write_text("[5, 5]")
+    _one(store, "default/artifacts/*numbers*/*.json").write_text("[5, 5]")
     root = make("reader")
     (root / "pipeline.py").write_text(
         PIPELINE + '\n\n@asset(inputs={"numbers": numbers})\ndef broken(numbers: list) -> int:\n'
@@ -236,8 +236,8 @@ def test_a_differing_copy_and_a_missing_object_are_told_apart(shared):
     """One object overwritten, another deleted: the first is used and flagged, the second is
     computed again. Neither is taken for the other."""
     store, make = shared
-    _one(store, "default/artifacts/*numbers*/*/*.json").write_text("[5, 5]")
-    _one(store, "default/artifacts/*total*/*/*.json").unlink()
+    _one(store, "default/artifacts/*numbers*/*.json").write_text("[5, 5]")
+    _one(store, "default/artifacts/*total*/*.json").unlink()
     proc = cli(make("reader"), store, "get", "total", "-o", "value", "--json")
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["final_output"] == {"sum": 10}
@@ -249,7 +249,7 @@ def test_a_differing_copy_and_a_missing_object_are_told_apart(shared):
     assert steps["total"]["warning"].startswith("input numbers: ")
     assert "the artifact of its cached result is missing" in proc.stderr
     assert proc.stderr.count("is not the one this result was recorded with") == 1
-    assert json.loads(_one(store, "default/artifacts/*total*/*/*.json").read_text()) == {"sum": 10}
+    assert json.loads(_one(store, "default/artifacts/*total*/*.json").read_text()) == {"sum": 10}
 
 
 def test_barca_serve_reports_the_marker_in_the_run_result(tmp_path, serve):
@@ -263,8 +263,8 @@ def test_barca_serve_reports_the_marker_in_the_run_result(tmp_path, serve):
     first = helpers.barca(root, "get", "total", "-o", "value", "--json", env=env)
     assert first.returncode == 0, first.stderr
     # The store's copy is overwritten and this machine no longer has its own.
-    _one(store, "default/artifacts/*total*/*/*.json").write_text('{"sum": 7}')
-    _one(root, ".barca/artifacts/*total*/*/*.json").unlink()
+    _one(store, "default/artifacts/*total*/*.json").write_text('{"sum": 7}')
+    _one(root, ".barca/artifacts/*total*/*.json").unlink()
 
     server = serve("--no-schedule", root=root, env=env)
     handle = server.request("POST", "/get/total")[1]["run_id"]
@@ -315,7 +315,7 @@ def test_barca_serve_hashes_an_unchanged_local_copy_once(tmp_path, serve):
     env = clean_env(BARCA_REMOTE_URI=str(store), BARCA_TRACE_TIMING="1")
     first = helpers.barca(root, "get", "total", "-o", "value", "--json", env=env)
     assert first.returncode == 0, first.stderr
-    copy = _one(root, ".barca/artifacts/*numbers*/*/*.json")
+    copy = _one(root, ".barca/artifacts/*numbers*/*.json")
     assert copy.read_text() == "[1, 2, 3]"
     time.sleep(SETTLED)  # A copy written just before a check is checked again next time.
     server = serve("--no-schedule", root=root, env=env)
@@ -368,7 +368,7 @@ def test_barca_serve_hashes_an_unchanged_local_copy_once(tmp_path, serve):
 
 def test_a_dry_run_does_not_contact_the_store_and_reports_no_mismatch(shared):
     store, make = shared
-    _one(store, "default/artifacts/*numbers*/*/*.json").write_text("[5, 5]")
+    _one(store, "default/artifacts/*numbers*/*.json").write_text("[5, 5]")
     proc = cli(make("reader"), store, "get", "total", "--refresh", "total", "--dry-run", "--json")
     assert proc.returncode == 0, proc.stderr
     assert all("artifact_mismatch" not in st for st in json.loads(proc.stdout)["steps"])
@@ -429,7 +429,7 @@ def test_overlapping_runs_of_the_same_step_leave_other_machines_working(tmp_path
     b = _start(_machine(tmp_path, "b"), store, "get", "slow", "-o", "value", "--json", SLOW="6")
     # `b` has computed `up` and put it in the store, and is now in `slow` for 6 s.
     wait_until(
-        lambda: list(store.glob("default/artifacts/*up*/*/*.json")), "b's `up` in the store", proc=b
+        lambda: list(store.glob("default/artifacts/*up*/*.json")), "b's `up` in the store", proc=b
     )
     a = _finish(_start(_machine(tmp_path, "a"), store, "get", "quick", "-o", "value", "--json"))
     assert a.returncode == 0, a.stderr
@@ -444,7 +444,7 @@ def test_overlapping_runs_of_the_same_step_leave_other_machines_working(tmp_path
 
 def _stored_up(store: Path) -> dict[str, bytes]:
     """The store's copies of `up`, by path."""
-    return {str(p): p.read_bytes() for p in store.glob("default/artifacts/*up*/*/*.json")}
+    return {str(p): p.read_bytes() for p in store.glob("default/artifacts/*up*/*.json")}
 
 
 def test_a_refresh_killed_after_its_upload_does_not_lock_the_step(tmp_path):
@@ -487,7 +487,7 @@ def test_fetch_and_warning_lines_reach_a_terminal_through_the_progress_bar(share
     import select
 
     store, make = shared
-    _one(store, "default/artifacts/*numbers*/*/*.json").write_text("[5, 5]")
+    _one(store, "default/artifacts/*numbers*/*.json").write_text("[5, 5]")
     root = make("reader")
     master, slave = pty.openpty()
     proc = subprocess.Popen(

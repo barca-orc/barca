@@ -231,21 +231,6 @@ pub fn safe_node_id(node_id: &str) -> String {
         .collect()
 }
 
-/// The directory, relative to the artifact root, that holds every result of `node_id`'s asset:
-/// the node id without its partition key, as one path segment. A partition key is part of the
-/// run hash, so the partitions of an asset share it (`specs/interfaces/dot-barca-layout.md`).
-pub fn artifact_asset_dir(node_id: &str) -> String {
-    safe_node_id(node_id.split('[').next().unwrap_or(node_id))
-}
-
-/// Where a result with `run_hash` is written, relative to the artifact root:
-/// `<asset>/<run_hash[..2]>/<run_hash><ext>` — mirrors `artifact_path` in
-/// python/barca/_artifacts.py. `ext` includes its dot.
-pub fn artifact_rel_path(node_id: &str, run_hash: &str, ext: &str) -> String {
-    let shard: String = run_hash.chars().take(2).collect();
-    format!("{}/{shard}/{run_hash}{ext}", artifact_asset_dir(node_id))
-}
-
 #[cfg(test)]
 mod failed_step_tests;
 

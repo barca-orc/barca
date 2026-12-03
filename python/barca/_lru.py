@@ -1,6 +1,6 @@
 """The tier-1 artifact cache: deserialized values hot in one worker process.
 
-Keyed by (path, frame type). Paths are named by run hash (`{asset}/{hh}/{run_hash}{ext}`), so a path
+Keyed by (path, frame type). Paths are named by run hash (`{node}/{run_hash}{ext}`), so a path
 identifies its content and invalidation is automatic. The cache never gates correctness: a miss
 reads the artifact from the store (tier 2).
 """
@@ -138,7 +138,7 @@ class _ArtifactLRU:
     """Tier-1 read-through cache: deserialized artifacts hot in this process.
 
     Keyed by (path, frame_type) — paths are named by run hash
-    ({asset}/{hh}/{run_hash}{ext}), so a path uniquely identifies content and
+    ({node}/{run_hash}{ext}), so a path uniquely identifies content and
     invalidation is automatic (changed input → changed hash → new path → miss).
     Frame type is part of the key so a polars consumer never hits a cached pandas
     materialization of the same path.

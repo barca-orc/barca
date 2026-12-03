@@ -25,7 +25,7 @@ reply carries the request id.
        "sha256" identifies the exact uploaded snapshot for a put and the local copy for a get;
        "fetched" is false when a get left the local file as it
        was; "mismatch" is true when the store's copy does not have the recorded hash. That
-       is not an error: an artifact path is `{asset}/{hh}/{run_hash}`, so a refresh or a second
+       is not an error: an artifact path is `{node}/{run_hash}`, so a refresh or a second
        machine computing the same step overwrites it, and the store's copy is still used.
   ← {"type": "error", "id", "message", "attempts", "missing"}
                                                 final — transient errors are retried here;

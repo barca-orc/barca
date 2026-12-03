@@ -1,6 +1,6 @@
 # The `.barca/` directory
 
-Status: implemented. Specification version: 4 (#800; `serve.sock`, #1056; one artifact directory per asset, not per partition, and empty ones removed by gc).
+Status: implemented. Specification version: 3 (#800; `serve.sock`, #1056).
 Scope: every path barca creates under a project's `.barca/`, which process owns it (creates
 and removes it), and whether `barca gc` and the cache size budget (`[cache] max_size`) count
 it. What the files contain is owned elsewhere: the metadata DB by
@@ -66,7 +66,7 @@ Conformance: `checkpoint_revisits_old_generations_when_busy_run_protections_chan
 | `metadata.db.lock` | Rust (`db::acquire_file_lock`) | cross-process lock file, held for each operation a process makes on the DB (the read commands and a server's read routes read without it); a process waiting for it sets its modification time, which is how the holder knows to give way (#1056) | never (empty) | no | yes |
 | `metadata.db.pre-restore` | Rust (`barca state restore`) | the database a restore replaced | the user | no | yes |
 | `metadata.db.reset-<UTC>` | Rust (`barca state reset`) | a database a reset moved aside, with its `-wal` and `-shm` | the user | no | yes |
-| `artifacts/` | Rust names and records paths; Python writes the files | `<asset>/<hh>/<run_hash><ext>`: `<asset>` is the node id without its partition key, as one path segment (`barca_model::artifact_asset_dir`), and `<hh>` the run hash's first two characters; `<node><ext>` for a step without a run hash; `<node>/<run_hash><ext>` for a pinned upload (its run hash does not include the partition key); results of earlier barca under `<node>/<run_hash><ext>`, read where their row records them; `*.moved-aside*` directories, and a batched call's `.batch-<pid>-<call>/` split directory | eviction; `barca gc`, which also removes a directory of the tree that has been empty for 5 minutes | yes: results by tier, unreferenced files and moved-aside directories as leftovers | yes |
+| `artifacts/` | Rust names and records paths; Python writes the files | `<node>/<run_hash><ext>` (`<node><ext>` for a step without a run hash), `*.moved-aside*` directories, and a batched call's `.batch-<pid>-<call>/` split directory | eviction; `barca gc` | yes: results by tier, unreferenced files and moved-aside directories as leftovers | yes |
 | `backups/` | Rust (`backup.rs`, `backup/cadence.rs`) | with a store: the five newest metadata backups (`<name>.db`, `<name>.json`, `<name>.unsent`) and `.admission.lock`, `.last-attempt`, `.covered-run`, `.backup-*.tmp` (with `.backup-<pid>.pages.tmp` and `.backup-<pid>.pages-json.tmp` while changed pages are staged) | rotation keeps five | no | no (reported as `backup_bytes`) |
 | `live-logs/` | Rust (`run_logs.rs`) | `<run_id>.jsonl`, a run's output spooled while it runs | the run, once its lines are in the DB; a killed run's file stays | no | yes |
 | `run-owners/` | Rust (`run_owner.rs`) | `<token>.fifo`, held open while a process has a run in flight | its process; a later `get`/`run` removes one an hour after no `running` run names it | no | yes |
