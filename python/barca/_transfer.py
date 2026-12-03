@@ -41,25 +41,38 @@ behave exactly as they do for workers and the state helper. The native coordinat
 puts/fetches. This private configuration does not change request/reply frames.
 """
 
+import asyncio
 import os
 import signal
 import socket
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 from barca import _lifeline, _runtime, _storage
 from barca._artifacts import _pin_file
 
 _DEFAULT_CONCURRENCY = 4
-# Uploads of up to `_SMALL_BYTES` go `_SMALL_CONCURRENCY` at once beside the larger transfers
-# (#1158): a small upload is one request that mostly waits for the store, so thousands of
-# small artifacts are bound by the store, not by `concurrency` large files at a time. The
-# bytes in flight stay under `_SMALL_CONCURRENCY * _SMALL_BYTES` plus the large transfers.
-_SMALL_CONCURRENCY = 16
+# Uploads of up to `_SMALL_BYTES` go beside the larger transfers (#1158): a small upload is
+# one request that mostly waits for the store, so thousands of small artifacts are bound by
+# the store, not by `concurrency` large files at a time.
 _SMALL_BYTES = 8 * 1024 * 1024
+# To a store that is a directory (or memory://), `_SMALL_CONCURRENCY` threads at once.
+_SMALL_CONCURRENCY = 16
+# To an object store (S3, GCS, Azure), small uploads run as coroutines on the filesystem's own
+# event loop (#1192), where its requests run anyway: a thread per upload only waited for the
+# loop, and that hand-off held one process to about 90 uploads a second. Up to
+# `_LOOP_UPLOADS` at once, holding at most `_LOOP_BYTES` of artifacts between them (one
+# upload is always let in, however large); S3's connection pool matches
+# (`_storage.S3_POOL_CONNECTIONS`).
+_LOOP_UPLOADS = 64
+_LOOP_BYTES = 128 * 1024 * 1024
+# Threads that make, hash and remove the snapshots of the uploads on the loop.
+_LOOP_FILE_THREADS = 8
 _DEFAULT_RETRIES = 3
 _DEFAULT_BACKOFF = 0.5
 # Per-attempt limit, from when the attempt starts. Generous: it exists to
@@ -228,8 +241,9 @@ class _Requests:
                 self._sending -= 1
                 self._idle.notify_all()
 
-    def expire(self) -> None:
-        """Fail every attempt that has run past the timeout."""
+    def expire(self, force: int | None = None) -> None:
+        """Fail every attempt that has run past the timeout (and request `force`'s running
+        attempt, which its owner found stalled)."""
         if self.timeout is None:
             return
         now = time.monotonic()
@@ -237,7 +251,7 @@ class _Requests:
             stalled = [
                 (rid, attempt)
                 for rid, (attempt, started) in self._running.items()
-                if now - started > self.timeout
+                if now - started > self.timeout or rid == force
             ]
         for rid, attempt in stalled:
             self.resolve(
@@ -314,6 +328,173 @@ def _error(msg: dict, exc: BaseException, attempts: int) -> dict:
     }
 
 
+class _LoopLane:
+    """Small uploads to an object store, as coroutines on the filesystem's event loop.
+
+    Admission is by count and by bytes (`_LOOP_UPLOADS`, `_LOOP_BYTES`). Retries, the
+    per-attempt timeout and the replies behave as in `_handle`: the watchdog may resolve a
+    stalled attempt first, and here the attempt is also cancelled, so it gives its place back.
+    Replies are written by a thread of their own, so a coordinator slow to read never stops
+    the loop (it carries every request of this process's filesystem).
+    """
+
+    def __init__(self, requests: _Requests, retries: int, backoff: float, observer=None):
+        self.requests = requests
+        self.retries = retries
+        self.backoff = backoff
+        self.observer = observer
+        self._replies = ThreadPoolExecutor(max_workers=1, thread_name_prefix="barca-xfer-reply")
+        self._files = ThreadPoolExecutor(
+            max_workers=_LOOP_FILE_THREADS, thread_name_prefix="barca-xfer-files"
+        )
+        # Touched only on the loop.
+        self._count = 0
+        self._bytes = 0
+        self._waiting: deque[tuple[asyncio.Future, int]] = deque()
+        self._futures: set = set()
+        self._futures_lock = threading.Lock()
+
+    def submit(self, msg: dict, size: int, loop: asyncio.AbstractEventLoop) -> None:
+        future = asyncio.run_coroutine_threadsafe(self._handle(msg, size), loop)
+        with self._futures_lock:
+            self._futures.add(future)
+        future.add_done_callback(self._forget)
+
+    def _forget(self, future) -> None:
+        with self._futures_lock:
+            self._futures.discard(future)
+
+    def close(self) -> None:
+        """Stop what is still running or waiting; no reply is sent for it."""
+        with self._futures_lock:
+            futures = list(self._futures)
+        for future in futures:
+            future.cancel()
+        self._replies.shutdown(wait=False, cancel_futures=False)
+        self._files.shutdown(wait=False, cancel_futures=False)
+
+    def _reply(self, reply: dict) -> None:
+        self._reply_with(self.requests.resolve, reply)
+
+    def _reply_with(self, send, arg) -> None:
+        try:
+            self._replies.submit(send, arg)
+        except RuntimeError:
+            pass  # closing: the coordinator is gone or the helper is leaving
+
+    def _fits(self, size: int) -> bool:
+        return self._count == 0 or (
+            self._count < _LOOP_UPLOADS and self._bytes + size <= _LOOP_BYTES
+        )
+
+    async def _admit(self, size: int) -> None:
+        """Wait for a place, first come first served (only the head of the queue is ever
+        woken, so thousands queued cost nothing per release)."""
+        if not self._waiting and self._fits(size):
+            self._count += 1
+            self._bytes += size
+            return
+        place = asyncio.get_running_loop().create_future()
+        self._waiting.append((place, size))
+        try:
+            await place
+        except asyncio.CancelledError:
+            if place.done() and not place.cancelled():
+                self._leave(size)  # admitted as it was cancelled: give the place back
+            else:
+                self._waiting.remove((place, size))
+            raise
+
+    def _leave(self, size: int) -> None:
+        self._count -= 1
+        self._bytes -= size
+        while self._waiting and self._fits(self._waiting[0][1]):
+            place, waiting = self._waiting.popleft()
+            self._count += 1
+            self._bytes += waiting
+            place.set_result(None)
+
+    async def _handle(self, msg: dict, size: int) -> None:
+        await self._admit(size)
+        try:
+            await self._attempts(msg)
+        finally:
+            self._leave(size)
+
+    async def _attempts(self, msg: dict) -> None:
+        req_id = msg["id"]
+        attempt = 0
+        while True:
+            attempt += 1
+            if not self.requests.start_attempt(req_id, attempt):
+                return  # timed out (or abandoned) meanwhile: never retried
+            # A little past the watchdog's limit: it replies, this frees the place.
+            limit = None if self.requests.timeout is None else self.requests.timeout + 1.0
+            deadline = asyncio.timeout(limit)
+            try:
+                async with deadline:
+                    fields = await _put_on_loop(msg, self._files, self.observer)
+            except Exception as exc:
+                if deadline.expired():
+                    # Stalled: never retried. The watchdog has normally replied already.
+                    self._reply_with(self.requests.expire, req_id)
+                    return
+                if _is_permanent(exc) or attempt > self.retries:
+                    self._reply(_error(msg, exc, attempt))
+                    return
+                await asyncio.sleep(self.backoff * 2 ** (attempt - 1))
+                continue
+            self._reply({"type": "done", "id": req_id, **fields})
+            return
+
+
+async def _put_on_loop(msg: dict, files: ThreadPoolExecutor, observer=None) -> dict:
+    """`_transfer` of a put, as a coroutine: the same snapshot, upload and reply fields.
+
+    Only the requests run on the loop. The snapshot (a hard link beside the artifact), the
+    hash and the snapshot's removal are file system calls, done on `files`' threads so the
+    loop keeps sending meanwhile. As in `_transfer`, the snapshot is gone before the reply.
+    """
+    loop = asyncio.get_running_loop()
+    local, remote = msg["local"], msg["remote"]
+    stack = ExitStack()
+
+    def stage() -> Path:
+        try:
+            snapshot = stack.enter_context(_storage.staged_beside(Path(local)))
+            _pin_file(local, snapshot)
+            return snapshot
+        except BaseException:
+            stack.close()
+            raise
+
+    def receipt(snapshot: Path) -> dict:
+        with stack:
+            if observer is not None:
+                observer.changed(remote)
+            return {
+                "size_bytes": snapshot.stat().st_size,
+                "sha256": _storage.sha256_file(snapshot),
+                "fetched": True,
+                "mismatch": False,
+            }
+
+    staging = loop.run_in_executor(files, stage)
+    try:
+        snapshot = await asyncio.shield(staging)
+    except asyncio.CancelledError:
+        # Still staging in its thread: remove the snapshot once it exists.
+        staging.add_done_callback(lambda _: stack.close())
+        raise
+    try:
+        await _storage.put_file_async(str(snapshot), remote)
+    except BaseException:
+        stack.close()
+        raise
+    # Shielded: once uploaded, the receipt's thread also removes the snapshot.
+    return await asyncio.shield(loop.run_in_executor(files, receipt, snapshot))
+
+
 def _watchdog(requests: _Requests, stop: threading.Event) -> None:
     assert requests.timeout is not None
     tick = min(1.0, max(requests.timeout / 4, 0.02))
@@ -349,6 +530,7 @@ def serve(
     small = ThreadPoolExecutor(
         max_workers=_SMALL_CONCURRENCY, thread_name_prefix="barca-xfer-small"
     )
+    on_loop = _LoopLane(requests, retries, backoff, observer)
     try:
         while True:
             try:
@@ -365,21 +547,40 @@ def serve(
                 return
             if kind in ("put", "get", "probe", "stat"):
                 requests.accept(msg["id"])
-                lane = small if kind == "put" and _is_small(msg.get("local")) else pool
+                size = _small_size(msg.get("local")) if kind == "put" else None
+                loop = _upload_loop(msg["remote"]) if size is not None else None
+                if loop is not None:
+                    on_loop.submit(msg, size, loop)
+                    continue
+                lane = small if size is not None else pool
                 lane.submit(_handle, msg, requests, retries, backoff, observer)
     finally:
         stop.set()
+        on_loop.close()
         pool.shutdown(wait=False, cancel_futures=True)
         small.shutdown(wait=False, cancel_futures=True)
 
 
-def _is_small(local: "str | None") -> bool:
-    """Whether an upload is small enough to go beside the others (a file that cannot be
-    measured is not: it fails in its turn, with the error that says why)."""
+def _small_size(local: "str | None") -> int | None:
+    """The size of an upload small enough to go beside the others, else None (a file that
+    cannot be measured is not small: it fails in its turn, with the error that says why)."""
     try:
-        return local is not None and os.path.getsize(local) <= _SMALL_BYTES
+        size = os.path.getsize(local) if local is not None else None
     except OSError:
-        return False
+        return None
+    return size if size is not None and size <= _SMALL_BYTES else None
+
+
+def _upload_loop(remote: str) -> "asyncio.AbstractEventLoop | None":
+    """The event loop that runs the store's requests, when an upload to `remote` can go
+    there as a coroutine; None sends it to a thread (also when the store cannot even be
+    set up: the thread then fails it with the error that says why)."""
+    try:
+        if not _storage.is_async_store(remote):
+            return None
+        return _storage.get_fs(remote).loop
+    except Exception:
+        return None
 
 
 def _env_int(name: str, default: int) -> int:

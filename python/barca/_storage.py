@@ -177,8 +177,15 @@ def get_fs(path: "str | Path") -> Any:
             hint = f"pip install 'barca[{extra}]'" if extra else "pip install fsspec"
             raise ImportError(f"{scheme}:// paths require fsspec ({hint})") from exc
 
+        options = storage_options(protocol)
+        if protocol == "s3":
+            # botocore keeps 10 connections by default, fewer than the uploads the transfer
+            # helper has in flight; a `config_kwargs.max_pool_connections` given wins.
+            config = dict(options.get("config_kwargs") or {})
+            config.setdefault("max_pool_connections", S3_POOL_CONNECTIONS)
+            options = {**options, "config_kwargs": config}
         try:
-            fs = fsspec.filesystem(protocol, **storage_options(protocol))
+            fs = fsspec.filesystem(protocol, **options)
         except ImportError as exc:
             hint = f"pip install 'barca[{extra}]'" if extra else f"pip install {package}"
             raise ImportError(
@@ -205,6 +212,9 @@ MIB = 1 << 20
 S3_PART_MIN = 5 * MIB
 S3_PART_MAX = 50 * MIB
 S3_CONCURRENCY = 10  # s3fs's default
+# Connections one process keeps open to S3 at most (botocore's default is 10). The transfer
+# helper has up to 64 small uploads in flight (barca._transfer), plus its larger ones.
+S3_POOL_CONNECTIONS = 64
 # S3 allows 10,000 parts; a file too big for that many S3_PART_MAX parts gets larger parts.
 S3_MAX_PARTS = 10_000
 # Azure: blocks of one file in flight at once. adlfs passes fsspec's batch size for one file
@@ -456,6 +466,31 @@ def _copy_local(src: "str | Path", dst: "str | Path") -> None:
         os.replace(tmp, dst)
 
 
+# Buckets (S3, GCS) and containers (Azure) a put has reached in this process (#1192). On those
+# stores `makedirs` concerns only the bucket: s3fs asks for it (HEAD) and creates it when
+# missing, adlfs does the same for the container, gcsfs creates a missing bucket. Object stores
+# have no directories. Asking before every upload doubled the requests of a small artifact, so
+# it is asked until a put to the bucket succeeds, and again after any put to it fails (a
+# bucket deleted during the run is then created again, as before). Other stores (memory://)
+# keep the call before every put.
+_BUCKET_PROTOCOLS = ("s3", "gcs", "abfs")
+_reached_buckets: set[str] = set()
+
+
+def _bucket_of(parent: str) -> str | None:
+    """`scheme://bucket` of an object-store URI, or None when its store has directories."""
+    if _SCHEMES.get(scheme_of(parent) or "", ("",))[0] not in _BUCKET_PROTOCOLS:
+        return None
+    scheme, _, rest = parent.partition("://")
+    return f"{scheme}://{rest.split('/', 1)[0]}"
+
+
+def _put_parent(dest: str) -> str:
+    parent = dest.rsplit("/", 1)[0]
+    # A degenerate URI with no path segment: let the put itself fail clearly.
+    return dest if "://" not in parent else parent
+
+
 def put_file(local_path: "str | Path", dest: str) -> None:
     """Upload a local file to the store at dest (chunked from disk, never in memory).
 
@@ -467,16 +502,53 @@ def put_file(local_path: "str | Path", dest: str) -> None:
         _copy_local(local_path, local_dest)
         return
     fs = get_fs(dest)
-    parent = dest.rsplit("/", 1)[0]
-    if "://" not in parent:
-        parent = dest  # degenerate URI with no path segment; let put_file fail clearly
-    else:
+    parent = _put_parent(dest)
+    bucket = _bucket_of(parent)
+    if parent != dest and bucket not in _reached_buckets:
         try:
             fs.makedirs(parent, exist_ok=True)
         except Exception:
             # Object stores have no real directories; makedirs is best-effort.
             pass
-    fs.put_file(str(local_path), dest, **upload_options(dest, os.path.getsize(local_path)))
+    try:
+        fs.put_file(str(local_path), dest, **upload_options(dest, os.path.getsize(local_path)))
+    except BaseException:
+        _reached_buckets.discard(bucket or "")
+        raise
+    if bucket is not None:
+        _reached_buckets.add(bucket)
+
+
+def is_async_store(dest: str) -> bool:
+    """Whether uploads to `dest` can go through `put_file_async`: an object store whose
+    fsspec filesystem runs its requests on its own event loop (s3fs, gcsfs, adlfs)."""
+    if _SCHEMES.get(scheme_of(dest) or "", ("",))[0] not in _BUCKET_PROTOCOLS:
+        return False
+    fs = get_fs(dest)
+    return bool(getattr(fs, "async_impl", False)) and getattr(fs, "loop", None) is not None
+
+
+async def put_file_async(local_path: "str | Path", dest: str) -> None:
+    """`put_file` as a coroutine on the filesystem's own event loop (`get_fs(dest).loop`),
+    for a store `is_async_store` accepts. The same requests, with the same options: the sync
+    `put_file` of these filesystems is this coroutine run on that loop from a thread."""
+    fs = get_fs(dest)
+    parent = _put_parent(dest)
+    bucket = _bucket_of(parent)
+    if parent != dest and bucket not in _reached_buckets:
+        try:
+            await fs._makedirs(parent, exist_ok=True)
+        except Exception:
+            pass
+    try:
+        await fs._put_file(
+            str(local_path), dest, **upload_options(dest, os.path.getsize(local_path))
+        )
+    except BaseException:
+        _reached_buckets.discard(bucket or "")
+        raise
+    if bucket is not None:
+        _reached_buckets.add(bucket)
 
 
 def get_file(src: str, local_path: "str | Path") -> None:
