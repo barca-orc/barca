@@ -20,6 +20,7 @@ pub(super) async fn finalize_outputs(
     store: &mut Option<StoreSync>,
     cancel: &CancellationToken,
     adopt_digests_in: Option<&str>,
+    returned_to_a_caller: bool,
 ) -> Result<
     (
         Vec<StepReport>,
@@ -114,6 +115,8 @@ pub(super) async fn finalize_outputs(
                     .chain(o.partitions.iter().flatten().map(|(_, r)| r))
             }))
             .map(|o| o.path.clone())
+            // A tick's targets are returned to nobody: none is fetched for it (#1129).
+            .filter(|_| returned_to_a_caller)
             .collect();
         let fetched = s.ensure_local(paths.iter().map(String::as_str), None).await;
         if fetched.is_err() && cancel.is_cancelled() {
