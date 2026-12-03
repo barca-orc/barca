@@ -1,6 +1,8 @@
 """Tests for barca._artifacts — format detection, round-trip serialization, path sanitization."""
 
 import datetime
+import os
+from pathlib import Path
 
 import pytest
 
@@ -603,3 +605,58 @@ class TestFrameLikeOutputsMaterializeAsParquet:
         assert fmt == "parquet"
         assert str(path).endswith(".parquet")
         assert deserialize(path, fmt, frame_type="pyarrow").num_rows == 2
+
+
+def test_publish_file_installs_the_producers_file_with_one_rename(tmp_path, monkeypatch):
+    """#1192: a batched key's split file is renamed over its artifact path, hashed where it
+    is, and pinned for upload before it is published; nothing is left beside it."""
+    import hashlib
+
+    from barca import _artifacts
+
+    source = tmp_path / "staging" / "k=a" / "data_0.parquet"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"PAR1-bytes")
+    dest = tmp_path / "art" / "node" / "abc.parquet"
+    snapshots = tmp_path / "snapshots"
+    snapshots.mkdir()
+    replaced = []
+    real_replace = os.replace
+    monkeypatch.setattr(os, "replace", lambda a, b: (replaced.append((a, b)), real_replace(a, b)))
+    size, digest, pinned = _artifacts.publish_file(
+        source, dest, want_hash=True, snapshot_prefix=str(snapshots / "snap-")
+    )
+    assert (size, digest) == (10, hashlib.sha256(b"PAR1-bytes").hexdigest())
+    assert dest.read_bytes() == b"PAR1-bytes" and not source.exists()
+    assert pinned is not None and Path(pinned).read_bytes() == b"PAR1-bytes"
+    assert replaced == [(source, dest)]
+    assert sorted(p.name for p in dest.parent.iterdir()) == ["abc.parquet"]
+
+
+def test_publish_file_takes_known_facts_and_falls_back_across_filesystems(tmp_path, monkeypatch):
+    """A copy of a call's empty table is not read again (`known`), and a staging directory on
+    another filesystem than the artifact (EXDEV) is installed by a copy and a rename."""
+    import errno
+
+    from barca import _artifacts
+
+    source = tmp_path / "empty-1.parquet"
+    source.write_bytes(b"empty")
+    dest = tmp_path / "art" / "e.parquet"
+    real_replace = os.replace
+    calls = []
+
+    def replace(a, b):
+        calls.append(a)
+        if len(calls) == 1:
+            raise OSError(errno.EXDEV, "cross-device link")
+        return real_replace(a, b)
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(_artifacts, "_file_sha256", lambda _: pytest.fail("read again"))
+    size, digest, pinned = _artifacts.publish_file(
+        source, dest, want_hash=True, known=(5, "d" * 64)
+    )
+    assert (size, digest, pinned) == (5, "d" * 64, None)
+    assert dest.read_bytes() == b"empty" and not source.exists()
+    assert len(calls) == 2 and sorted(p.name for p in dest.parent.iterdir()) == ["e.parquet"]

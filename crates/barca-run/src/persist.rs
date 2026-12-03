@@ -90,6 +90,8 @@ pub(crate) struct StepRecorder {
     /// The run's plan reasons as JSON (#925), written with the next batch.
     plan: tokio::sync::watch::Sender<Option<String>>,
     stop: CancellationToken,
+    /// Dropped to tell a recorder thread that has not built its runtime yet to end now.
+    wake: Option<std::sync::mpsc::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
     /// Nanoseconds spent handling finished steps and writing their rows.
     busy: Arc<AtomicU64>,
@@ -97,6 +99,54 @@ pub(crate) struct StepRecorder {
 
 fn add_busy(busy: &AtomicU64, since: std::time::Instant) {
     busy.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// Run the recorder's task on a thread of its own, with a runtime of its own (#1192). Its
+/// writes and its minute backups are synchronous SQLite work (libsql runs it inside the poll),
+/// and `get` and `run` drive the whole run on one thread: on that thread each write stopped
+/// every worker's next step from starting for as long as it took, which grew with the database
+/// (seconds per write on a database of gigabytes), and a minute backup for longer still.
+///
+/// The task does nothing before `idle` has passed (its first write or checkpoint), so the
+/// thread builds the runtime only then, and a run that ends sooner (`wake` dropped) never
+/// builds one: a short `get` does not pay for a second runtime's memory. The runtime has a
+/// time driver, and an I/O driver only for `io` (the backup helper is a child process).
+fn off_the_run_thread(
+    idle: std::time::Duration,
+    wake: std::sync::mpsc::Receiver<()>,
+    io: bool,
+    task: impl std::future::Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let (done, finished) = tokio::sync::oneshot::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("barca-recorder".into())
+        .spawn(move || {
+            // Only a timeout means the task has work to do; the sender dropped means it stops.
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wake.recv_timeout(idle) {
+                let mut builder = tokio::runtime::Builder::new_current_thread();
+                builder.enable_time();
+                if io {
+                    builder.enable_io();
+                }
+                let runtime = builder.build().expect("the recorder's runtime");
+                runtime.block_on(task);
+            }
+            let _ = done.send(());
+        });
+    match spawned {
+        // What the run awaits: the thread's end. A panic there (no `done`) is the recorder
+        // stopping unexpectedly, as a panic of the task itself was.
+        Ok(_) => tokio::spawn(async move {
+            if finished.await.is_err() {
+                panic!("the progress recorder's thread ended before its task");
+            }
+        }),
+        // No thread, no recorder: the rows are written at the end of the run (`persist_run`),
+        // and `finish` says the recorder stopped.
+        Err(e) => tokio::spawn(async move {
+            panic!("cannot start the progress recorder's thread: {e}");
+        }),
+    }
 }
 
 impl StepRecorder {
@@ -141,88 +191,95 @@ impl StepRecorder {
         let stopped = stop.clone();
         let busy = Arc::new(AtomicU64::new(0));
         let writes = busy.clone();
-        let task = tokio::spawn(async move {
-            let mut next_write = tokio::time::Instant::now() + record_interval;
-            let mut pending = Vec::new();
-            let mut plan_pending: Option<String> = None;
-            let mut generation = 0u64;
-            let mut backed_up = 0u64;
-            // Consecutive checkpoints that did not reach the store, and whether that was said.
-            let mut failures = 0u32;
-            let mut warned = false;
-            let mut checkpoint = tokio::time::interval_at(
-                tokio::time::Instant::now() + checkpoint_interval,
-                checkpoint_interval,
-            );
-            checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = stopped.cancelled() => break,
-                    _ = tokio::time::sleep_until(next_write), if !pending.is_empty() || plan_pending.is_some() => {
-                        while let Ok(note) = rx.try_recv() { pending.push(note); }
-                        // A successful no-op replay never marks unchanged state dirty.
-                        let writing = std::time::Instant::now();
-                        let recorded = record_notes(
-                            &db_path, &run_id, &pending, plan_pending.as_deref(),
-                            barca_model::process::Until::cancelled(&stopped),
-                        ).await;
-                        add_busy(&writes, writing);
-                        if let Ok(inserted) = recorded {
-                            generation += inserted;
-                            pending.clear();
-                            plan_pending = None;
+        // Timed from the start, not from when the thread first polls the task.
+        let started = tokio::time::Instant::now();
+        let (wake, idle) = std::sync::mpsc::channel::<()>();
+        let task = off_the_run_thread(
+            record_interval.min(checkpoint_interval),
+            idle,
+            backups.is_some(),
+            async move {
+                let mut next_write = started + record_interval;
+                let mut pending = Vec::new();
+                let mut plan_pending: Option<String> = None;
+                let mut generation = 0u64;
+                let mut backed_up = 0u64;
+                // Consecutive checkpoints that did not reach the store, and whether that was said.
+                let mut failures = 0u32;
+                let mut warned = false;
+                let mut checkpoint =
+                    tokio::time::interval_at(started + checkpoint_interval, checkpoint_interval);
+                checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stopped.cancelled() => break,
+                        _ = tokio::time::sleep_until(next_write), if !pending.is_empty() || plan_pending.is_some() => {
+                            while let Ok(note) = rx.try_recv() { pending.push(note); }
+                            // A successful no-op replay never marks unchanged state dirty.
+                            let writing = std::time::Instant::now();
+                            let recorded = record_notes(
+                                &db_path, &run_id, &pending, plan_pending.as_deref(),
+                                barca_model::process::Until::cancelled(&stopped),
+                            ).await;
+                            add_busy(&writes, writing);
+                            if let Ok(inserted) = recorded {
+                                generation += inserted;
+                                pending.clear();
+                                plan_pending = None;
+                            }
+                            next_write = tokio::time::Instant::now() + record_interval;
                         }
-                        next_write = tokio::time::Instant::now() + record_interval;
-                    }
-                    _ = checkpoint.tick(), if backups.is_some() => {
-                        // Only when something was recorded since, or the last copy has not
-                        // reached the store yet.
-                        if generation == backed_up && failures == 0 {
-                            continue;
-                        }
-                        let snapshot_generation = generation;
-                        let b = backups.as_ref().expect("backups enabled");
-                        let outcome = barca_store::backup::take_requested(&b.python, &b.cfg, Some(&run_id), barca_store::backup::Request::Routine, barca_model::process::Until {
-                            cancel: Some(&stopped),
-                            deadline: Some(std::time::Instant::now() + CHECKPOINT_BUDGET),
-                        }).await;
-                        let failed = match outcome {
-                            Ok(taken) if taken.skipped => continue,
-                            Ok(taken) => {
-                                backed_up = snapshot_generation;
-                                match taken.upload {
-                                    Some(Err(why)) => Some(why),
-                                    _ => None,
+                        _ = checkpoint.tick(), if backups.is_some() => {
+                            // Only when something was recorded since, or the last copy has not
+                            // reached the store yet.
+                            if generation == backed_up && failures == 0 {
+                                continue;
+                            }
+                            let snapshot_generation = generation;
+                            let b = backups.as_ref().expect("backups enabled");
+                            let outcome = barca_store::backup::take_requested(&b.python, &b.cfg, Some(&run_id), barca_store::backup::Request::Routine, barca_model::process::Until {
+                                cancel: Some(&stopped),
+                                deadline: Some(std::time::Instant::now() + CHECKPOINT_BUDGET),
+                            }).await;
+                            let failed = match outcome {
+                                Ok(taken) if taken.skipped => continue,
+                                Ok(taken) => {
+                                    backed_up = snapshot_generation;
+                                    match taken.upload {
+                                        Some(Err(why)) => Some(why),
+                                        _ => None,
+                                    }
+                                }
+                                Err(_) if stopped.is_cancelled() => None,
+                                Err(error) => Some(error.to_string()),
+                            };
+                            match failed {
+                                None => failures = 0,
+                                Some(why) => {
+                                    failures += 1;
+                                    if failures >= CHECKPOINT_FAILURES_REPORTED && !std::mem::replace(&mut warned, true) {
+                                        barca_model::errln!(
+                                            "[barca] warning: the metadata backup failed {failures} checkpoints in a row ({why}); the run goes on, its results are recorded on this machine, and the next checkpoint tries again"
+                                        );
+                                    }
                                 }
                             }
-                            Err(_) if stopped.is_cancelled() => None,
-                            Err(error) => Some(error.to_string()),
-                        };
-                        match failed {
-                            None => failures = 0,
-                            Some(why) => {
-                                failures += 1;
-                                if failures >= CHECKPOINT_FAILURES_REPORTED && !std::mem::replace(&mut warned, true) {
-                                    barca_model::errln!(
-                                        "[barca] warning: the metadata backup failed {failures} checkpoints in a row ({why}); the run goes on, its results are recorded on this machine, and the next checkpoint tries again"
-                                    );
-                                }
-                            }
                         }
-                    }
-                    row = rx.recv() => match row {
-                        Some(row) => pending.push(row),
-                        None => break,
-                    },
-                    Ok(()) = plan_rx.changed() => {
-                        plan_pending = plan_rx.borrow_and_update().clone();
+                        row = rx.recv() => match row {
+                            Some(row) => pending.push(row),
+                            None => break,
+                        },
+                        Ok(()) = plan_rx.changed() => {
+                            plan_pending = plan_rx.borrow_and_update().clone();
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
         Self {
             tx,
+            wake: Some(wake),
             receipts: Receipts::default(),
             plan,
             stop,
@@ -315,6 +372,7 @@ impl StepRecorder {
     /// not written yet are left to [`persist_run`].
     pub(crate) async fn finish(mut self) -> Result<(), BarcaError> {
         self.stop.cancel();
+        self.wake.take();
         self.task
             .take()
             .expect("recorder task owned")
@@ -1131,6 +1189,7 @@ mod persist_tests {
             receipts: Receipts::default(),
             plan: tokio::sync::watch::channel(None).0,
             stop: CancellationToken::new(),
+            wake: None,
             task: Some(tokio::spawn(async {})),
             busy: Arc::new(AtomicU64::new(0)),
         };
@@ -1723,6 +1782,74 @@ sys.exit(_state.main())
         assert_eq!(outcomes, ["failed", "success"]);
         assert_eq!(recorded.len(), complete("r1").len() + 1);
         assert_eq!(run_record(&db_path, "r1").await.status, "success");
+    }
+
+    /// The recorder writes on a thread of its own (#1192). Here the run's thread (the one of a
+    /// `#[tokio::test]`, like the one of `get`) never yields while the row is due, as when it is
+    /// busy dispatching: the row is written all the same. On the run's thread the write waited
+    /// for it, and, the other way round, every write held the dispatch of steps.
+    #[tokio::test]
+    async fn the_recorder_writes_while_the_run_thread_is_busy() {
+        let fx = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = fresh_db(&dir, "m.db").await;
+        db::create_run(&db_path, "r1", "get", "[]", None, Some(5))
+            .await
+            .unwrap();
+        let recorder = StepRecorder::start_with_intervals(
+            db_path.clone(),
+            "r1".into(),
+            None,
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(3600),
+        );
+        recorder.record(fx.row("f.py:a"));
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let written = loop {
+            // Read from another thread: this one must not yield.
+            let path = db_path.clone();
+            let written = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(rows(&path))
+                    .len()
+            })
+            .join()
+            .unwrap();
+            if written == 1 || Instant::now() > deadline {
+                break written;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(written, 1, "the row waited for the run's thread");
+        recorder.finish().await.unwrap();
+    }
+
+    /// A run that ends before the recorder's first write (a short `get`) does not wait for
+    /// it: the thread ends without building its runtime, and the rows are left to
+    /// `persist_run` as before.
+    #[tokio::test]
+    async fn a_recorder_finished_before_its_first_write_ends_at_once() {
+        let fx = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = fresh_db(&dir, "m.db").await;
+        db::create_run(&db_path, "r1", "get", "[]", None, Some(5))
+            .await
+            .unwrap();
+        let recorder = StepRecorder::start_with_intervals(
+            db_path.clone(),
+            "r1".into(),
+            None,
+            std::time::Duration::from_secs(3600),
+            std::time::Duration::from_secs(3600),
+        );
+        recorder.record(fx.row("f.py:a"));
+        let finishing = Instant::now();
+        recorder.finish().await.unwrap();
+        assert!(finishing.elapsed() < std::time::Duration::from_secs(10));
+        assert!(rows(&db_path).await.is_empty());
     }
 
     #[tokio::test]

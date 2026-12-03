@@ -12,6 +12,7 @@ then finalized with an atomic os.replace (local) or a chunked upload
 crash mid-write never leaves a partial artifact at the destination.
 """
 
+import errno
 import hashlib
 import json
 import os
@@ -330,32 +331,55 @@ def publish_file(
     *,
     want_hash: bool,
     snapshot_prefix: "str | None" = None,
+    known: "tuple[int, str] | None" = None,
 ) -> tuple[int, str | None, str | None]:
     """Install a file already written (a batched call's per-key parquet, RFC-0013) as the
     artifact at ``path``, as :func:`serialize_hashed` / :func:`serialize_for_upload` would have
-    written it: atomically, with its size, its SHA-256 and a pinned upload snapshot."""
+    written it: atomically, with its size, its SHA-256 and a pinned upload snapshot.
+
+    ``source`` is the producer's own file, not read by anyone else. On a local store it is
+    hashed and pinned where it is and renamed over ``path``: one rename, a reader sees the old
+    artifact or the new one (#1192; a temp file beside ``path`` and a second rename cost two
+    more filesystem operations per key). ``known`` is the file's (size, SHA-256) when the
+    caller already has them (the copies of a call's one empty table): not read again."""
     snapshot = None
     if snapshot_prefix:
         prefix_path = Path(snapshot_prefix)
         snapshot = _make_temp(prefix_path.parent, prefix=prefix_path.name)
-    digest = None
     try:
+        if known is not None:
+            size, digest = known[0], (known[1] if want_hash else None)
+        else:
+            size = os.stat(source).st_size
+            digest = _file_sha256(source) if want_hash else None
+        if snapshot is not None:
+            _pin_file(source, snapshot)
+        if not _storage.is_remote(path):
+            dest = Path(path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.replace(source, dest)
+                return size, digest, (str(snapshot) if snapshot is not None else None)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # Staging and the artifact are on different filesystems: copied beside the
+                # artifact and renamed, as before.
         with _staged_write(path) as tmp:
             shutil.move(str(source), str(tmp))
-            size = tmp.stat().st_size
-            if want_hash:
-                h = hashlib.sha256()
-                with open(tmp, "rb") as f:
-                    for chunk in iter(lambda: f.read(1 << 20), b""):
-                        h.update(chunk)
-                digest = h.hexdigest()
-            if snapshot is not None:
-                _pin_file(tmp, snapshot)
     except BaseException:
         if snapshot is not None:
             snapshot.unlink(missing_ok=True)
         raise
     return size, digest, (str(snapshot) if snapshot is not None else None)
+
+
+def _file_sha256(path: "str | Path") -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def row_count(value: Any, path: "Path | str | None", fmt: str) -> int | None:

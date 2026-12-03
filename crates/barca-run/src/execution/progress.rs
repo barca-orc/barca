@@ -151,6 +151,40 @@ pub(super) fn batch_line(node: &str, b: &barca_store::results::BatchExecution) -
     line
 }
 
+/// A node whose failed calls were run again in smaller calls (#1192), at the end of the run:
+/// `[barca] batch:<node> 3 calls divided after a failure (failed with 1209 down to 1 keys,
+/// 15.2s); 4836 keys succeeded, 0 failed; first error: ...`, and, when every key succeeded,
+/// that they did only in smaller calls.
+pub(super) fn divided_line(node: &str, d: &barca_model::reports::BatchDivided) -> String {
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let sizes = if d.largest_failed == d.smallest_failed {
+        plural(d.largest_failed, "key", "keys")
+    } else {
+        format!(
+            "{} down to {}",
+            d.largest_failed,
+            plural(d.smallest_failed, "key", "keys")
+        )
+    };
+    let mut line = format!(
+        "[barca] batch:{node} {} divided after a failure (failed with {sizes} in {}, {:.1}s); {} succeeded, {} failed; first error: {}",
+        plural(d.calls, "call", "calls"),
+        plural(d.failed_calls, "call", "calls"),
+        d.failed_seconds,
+        plural(d.keys_succeeded, "key", "keys"),
+        d.keys_failed,
+        d.first_error,
+    );
+    if d.failed_calls > 1 && d.same_error_calls == d.failed_calls {
+        line.push_str(&format!(" (the same in all {} calls)", d.failed_calls));
+    }
+    if d.keys_failed == 0 {
+        line.push_str(" | succeeded only in smaller calls: this may be a size-dependent failure");
+    }
+    line
+}
+
 /// A byte count as whole mebibytes: `768 MiB`.
 fn mebibytes(bytes: u64) -> String {
     format!("{} MiB", bytes.div_ceil(1 << 20))
@@ -315,5 +349,44 @@ mod run_line_tests {
             failed_step_line("p.py:x", ""),
             "[barca] step:p.py:x failed: unknown error"
         );
+    }
+}
+
+#[cfg(test)]
+mod divided_tests {
+    use super::divided_line;
+    use barca_model::reports::BatchDivided;
+
+    fn divided(keys_failed: usize, same: usize) -> BatchDivided {
+        BatchDivided {
+            calls: 3,
+            failed_calls: 3,
+            largest_failed: 1209,
+            smallest_failed: 604,
+            failed_seconds: 15.24,
+            same_error_calls: same,
+            keys_succeeded: 4836 - keys_failed,
+            keys_failed,
+            first_error: "BinderException: max expression depth".into(),
+        }
+    }
+
+    #[test]
+    fn a_node_whose_keys_passed_only_in_smaller_calls_says_so() {
+        assert_eq!(
+            divided_line("p.py:scored", &divided(0, 3)),
+            "[barca] batch:p.py:scored 3 calls divided after a failure (failed with 1209 down \
+             to 604 keys in 3 calls, 15.2s); 4836 keys succeeded, 0 failed; first error: \
+             BinderException: max expression depth (the same in all 3 calls) | succeeded only \
+             in smaller calls: this may be a size-dependent failure"
+        );
+    }
+
+    #[test]
+    fn a_key_that_failed_for_good_is_counted_and_no_size_is_blamed() {
+        let line = divided_line("p.py:scored", &divided(1, 2));
+        assert!(line.contains("4835 keys succeeded, 1 failed"), "{line}");
+        assert!(!line.contains("the same in all"), "{line}");
+        assert!(!line.contains("size-dependent"), "{line}");
     }
 }

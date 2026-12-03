@@ -433,21 +433,23 @@ def _materialize(
     before_emit: Callable[[], None] | None = None,
     prewritten: str | None = None,
     extra: dict[str, Any] | None = None,
+    prewritten_facts: tuple[int, str, int] | None = None,
 ) -> dict[str, Any]:
     """Serialize a result to its artifact and emit a `result` protocol message.
 
-    `prewritten` is a parquet file already holding the result (one key of a batched call that
-    DuckDB split, RFC-0013): it is moved into place instead of `result` being written. `extra`
-    is added to the artifact dict (a batched call's `batch` id).
+        `prewritten` is a parquet file already holding the result (one key of a batched call that
+        DuckDB split, RFC-0013): it is moved into place instead of `result` being written. `extra`
+        is added to the artifact dict (a batched call's `batch` id). `prewritten_facts` is that
+    file's (size, SHA-256, rows) when they are already known (#1192): not read again.
 
-    `timing` (cpu_seconds, max_rss_bytes) rides on the artifact dict — the
-    completion message does triple duty: closes the lease, carries the output
-    ref, and feeds the coordinator's cost estimator. `elapsed`/`timing` as
-    passed in cover only the step function's own execution; this adds the
-    serialization time measured here on top, so a step's true cost — what the
-    cost model, `barca stats`, and `barca history` all see — isn't
-    systematically undercounted for large payloads (serialization can be the
-    majority of a step's real wall time and was previously invisible).
+        `timing` (cpu_seconds, max_rss_bytes) rides on the artifact dict — the
+        completion message does triple duty: closes the lease, carries the output
+        ref, and feeds the coordinator's cost estimator. `elapsed`/`timing` as
+        passed in cover only the step function's own execution; this adds the
+        serialization time measured here on top, so a step's true cost — what the
+        cost model, `barca stats`, and `barca history` all see — isn't
+        systematically undercounted for large payloads (serialization can be the
+        majority of a step's real wall time and was previously invisible).
     """
     # The step has returned: a result it left unread would block writing a returned relation.
     _duckdb.finish_open_result()
@@ -492,7 +494,11 @@ def _materialize(
         from barca._artifacts import publish_file
 
         size, content_hash, pinned = publish_file(
-            prewritten, path, want_hash=True, snapshot_prefix=pin_prefix
+            prewritten,
+            path,
+            want_hash=True,
+            snapshot_prefix=pin_prefix,
+            known=prewritten_facts[:2] if prewritten_facts is not None else None,
         )
     elif pin_prefix:
         size, content_hash, pinned = serialize_for_upload(
@@ -525,11 +531,12 @@ def _materialize(
         # Rows of a tabular result (a frame's length, or a parquet file's footer); absent when
         # unknown, never guessed. A parallel() branch's file is the caller's input, not a result.
         # A batched call's key was written by the split: its file is what counts.
-        rows = (
-            None
-            if branch_path
-            else row_count(None if prewritten is not None else result, local, fmt)
-        )
+        if prewritten_facts is not None:
+            rows = prewritten_facts[2]
+        elif branch_path:
+            rows = None
+        else:
+            rows = row_count(None if prewritten is not None else result, local, fmt)
         if rows is not None:
             artifact["rows"] = rows
         if upload_snapshot is not None:
@@ -1040,7 +1047,12 @@ def _run_daemon_call(
         if peak:
             phases["peak_rss_bytes"] = peak
 
-        def write(st: Step, value: Any, prewritten: str | None) -> dict[str, Any]:
+        def write(
+            st: Step,
+            value: Any,
+            prewritten: str | None,
+            facts: tuple[int, str, int] | None = None,
+        ) -> dict[str, Any]:
             nonlocal phases
             sent = phases
             phases = None
@@ -1053,6 +1065,7 @@ def _run_daemon_call(
                 elapsed_in_artifact=True,
                 timing=_timing(cpu_share, run.rss_window),
                 prewritten=prewritten,
+                prewritten_facts=facts,
                 extra={
                     "batch": call_id,
                     "batch_keys": n,

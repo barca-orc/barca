@@ -677,6 +677,18 @@ def is_empty_key(value: Any) -> bool:
     )
 
 
+def _encode_empty(empty: str) -> tuple[str, int, str]:
+    """The call's empty table (`__empty.parquet`, the split's) encoded as an artifact of it
+    is, as `_materialize` would encode the relation over it: (file, size, SHA-256)."""
+    import duckdb
+
+    from barca._artifacts import serialize_hashed
+
+    encoded = str(Path(empty).with_name("__empty-encoded.parquet"))
+    size, digest = serialize_hashed(duckdb.read_parquet([empty]), encoded, "parquet")
+    return encoded, size, digest
+
+
 def key_result(value: Any, explicit: str | None) -> tuple[Any, str | None]:
     """One key's value as `split` left it: the value itself, or, for a key DuckDB wrote to
     parquet, `(None, file)` when that file can be installed as the artifact as it is, else a
@@ -700,7 +712,7 @@ def write_keys(
     steps: list[dict],
     values: dict,
     explicit: str | None,
-    write: Callable[[dict, Any, str | None], Any],
+    write: Callable[..., Any],
     elapsed: float,
     *,
     at: Any,
@@ -709,24 +721,26 @@ def write_keys(
     """Write and report each key of a call that ran, on its own: `values` is what `split` made
     of the call's result, `explicit` the step's declared serializer.
 
-    `write(step, value, prewritten)` writes one key's artifact, reports it and returns the
-    artifact (the worker's `_materialize`). A call's keys with no rows all hold the same empty
-    table: it is encoded for the first of them, and the others get a copy of that artifact's
-    bytes (#1104). A key the call returned `barca.Failed` or nothing for, or whose write
-    fails, is reported as that key's error, and the keys after it are still written: the
-    worker goes on. A failure that leaves duckdb's database invalidated is raised on instead:
-    it is the worker's, and the keys left would all fail on it. `elapsed` is each key's share
-    of the call's time. Every key dealt with
-    is added to `reported`, and `at.phase` is kept at where the key in hand is, so that
-    whoever catches what this lets through (an interrupt, a socket that is gone) knows which
+    `write(step, value, prewritten[, facts])` writes one key's artifact, reports it and
+    returns the artifact (the worker's `_materialize`). A call's keys with no rows all hold
+    the same empty table: it is encoded once per call, and each of them gets a copy of those
+    bytes with their size, hash and row count, which are not read again (#1104, #1192). A
+    key the call returned `barca.Failed` or nothing for, or whose write fails, is reported
+    as that key's error, and the keys after it are still written: the worker goes on. A
+    failure that leaves duckdb's database invalidated is raised on instead: it is the
+    worker's, and the keys left would all fail on it. `elapsed` is each key's share of the
+    call's time. Every key dealt with is added to `reported`, and `at.phase` is kept at where
+    the key in hand is, so that whoever catches what this lets through (an interrupt, a
+    socket that is gone) knows which
     keys are left and where the call was.
     """
     import shutil
 
-    from barca import _duckdb, _failure, _runtime, _storage
+    from barca import _duckdb, _failure, _runtime
 
-    # The first empty key's artifact, when it is a local parquet file to copy for the others.
-    empty_artifact: str | None = None
+    # The call's empty table as an artifact encodes it: (file, size, SHA-256), made for the
+    # first key with no rows.
+    empty_encoded: tuple[str, int, str] | None = None
     copies = 0
     for k, text, st in zip(batch.keys, batch.texts, steps, strict=True):
         node_id = st["node_id"]
@@ -740,21 +754,24 @@ def write_keys(
             if isinstance(value, Failed):
                 at.phase = _failure.USER_CODE
                 raise BatchFailed(value.reason or f"{text} failed")
-            empty = is_empty_key(value)
-            if empty and empty_artifact is not None and os.path.isfile(empty_artifact):
-                # The bytes the first empty key was encoded to, installed as this key's.
+            facts = None
+            if is_empty_key(value) and explicit in (None, "parquet"):
+                at.phase = _failure.WRITE_OUTPUT
+                if empty_encoded is None:
+                    empty_encoded = _encode_empty(value[1][0])
+                # The encoded bytes, installed as this key's artifact.
                 copies += 1
                 prewritten = str(Path(value[1][0]).with_name(f"__empty-{copies}.parquet"))
-                shutil.copyfile(empty_artifact, prewritten)
+                shutil.copyfile(empty_encoded[0], prewritten)
+                facts = (empty_encoded[1], empty_encoded[2], 0)
                 value = None
             else:
                 value, prewritten = key_result(value, explicit)
             at.phase = _failure.WRITE_OUTPUT
-            written = write(st, value, prewritten)
-            if empty and empty_artifact is None and isinstance(written, dict):
-                local = _storage.local_path_of(written.get("path", ""))
-                if written.get("format") == "parquet" and local is not None:
-                    empty_artifact = str(local)
+            if facts is None:
+                write(st, value, prewritten)
+            else:
+                write(st, value, prewritten, facts)
             reported.add(node_id)
         except (BrokenPipeError, ConnectionResetError):
             raise

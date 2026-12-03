@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 15. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 16. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -75,6 +75,29 @@ Wire and metadata status spellings are intentionally left to their owners; queue
 terminal and historical states are not interchangeable. See the [run
 queue](../../crates/barca-server/src/queue.rs)
 and [durability rules](cache-decisions.md#recording-progress).
+
+### Phases and readiness
+
+A run executes its plan one phase at a time; within a phase the coordinator starts each step,
+and each key of a partitioned step, as soon as its own inputs in that phase are done (and the
+pool's workers, capacity and memory budget admit it), not when the other steps of an earlier
+level are. The planner puts a node in its upstream's phase when that upstream is unpartitioned
+and so is the node, or both are partitioned alike (the same dimensions and keys, read key for
+key) (#1192). It puts the node in a later phase than its upstream when the node:
+
+- takes its keys from that upstream (`partitions_from`): the keys are read when the phase starts;
+- collects it (`collect()`): the fan-in is handed every key of the upstream when its phase starts;
+- reads a sensor, a `Manual` asset or a `cutoff=True` asset: that output is part of the reader's
+  run hash, decided before the reader's phase executes;
+- reads an upstream partitioned differently from itself (other dimensions or keys, or other
+  `partitions_from` sources), an unpartitioned producer of a partitioned node included, or reads
+  an upstream through a `_`-prefixed parameter while partitioned;
+- is batched (`batch=`): its keys are grouped into calls from the keys that run when its phase
+  starts, so a key its input failed is left out of its calls.
+
+Everything decided per phase (cache decisions in dependency order, partition expansion, recovery
+of missing inputs, batched calls) covers the steps of the same phase that read each other. A
+step's run hash, cache verdict, keys and calls do not depend on which phase it is in.
 
 ### Batches and partial failure
 
@@ -305,6 +328,11 @@ controls, independent I/O admission and concurrent GC.
 - **INV-POOL-01:** Ordinary partition execution reuses the configured worker pool across the
   run's phases. Processes are started on demand, not per partition.
 
+- **INV-READY-01:** A step in the same phase as an upstream it reads starts when that upstream
+  (the same key, for steps partitioned alike) is done, never before; a step in a later phase
+  starts after every step of the earlier phases ended. A phase boundary exists only for the
+  reasons under "Phases and readiness".
+
 - **INV-PROGRESS-01:** Completed work, failures, cache reuse and skipped dependents must be
   accounted for in the run; cached references do not create fictitious computations.
 
@@ -386,10 +414,22 @@ refuses writes; named environments; a subdirectory; a socket that accepts and ne
 and [the lock's holder and wait count](../../crates/barca-db/src/db/mod.rs). Not exercised: the
 path-length warning end to end (unit-tested only), a second local user, and macOS.
 
+Conformance (phases and readiness): [step spans](../../python/tests/test_phase_barriers.py)
+(a chain of fan-ins beside an unrelated slow step, key for key readiness, the sources, fan-ins and
+sensors that still end before their readers, failures, several targets, a recomputed input, a
+server's shared capacity), [the planner](../../crates/barca-compile/src/planner/tests.rs).
+
 Conformance: [process storage overrides](../../python/tests/test_process_storage_overrides.py).
 Configuration details: [remote manual](../../crates/barca-cli/docs/remote.md).
 
 ## Open questions and gaps
+
+Phase barriers remain where a phase boundary is needed (#1192, "Phases and readiness"): a
+`partitions_from` reader, a `collect()` fan-in or a sensor's reader waits for every step of the
+earlier phase, including steps it does not read. Removing those needs the run to prepare a later
+phase's steps (decide, expand, recover) while the earlier phase still runs. A step that fails
+whole stops a single-target run at the end of its phase; since phases now hold more of the graph,
+more steps unrelated to the failure may run before the run stops than before.
 
 Runs of one `barca serve` share the asset steps they have in flight
 ([#654](https://github.com/barca-orc/barca/issues/654), [`claims.rs`](../../crates/barca-service/src/serve/claims.rs)):

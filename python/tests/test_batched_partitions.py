@@ -8,10 +8,13 @@ a column. Each key keeps the run hash, artifact and materialization it has witho
 Contract: specs/behavior/execution.md (INV-BATCH-01, INV-BATCH-02, INV-BATCH-03).
 """
 
+import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import textwrap
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -1459,6 +1462,18 @@ def test_keys_with_no_rows_get_the_bytes_an_encode_of_their_own_gives(tmp_path):
     # Six keys (k4 to k9) have no rows: one table, the same bytes for each.
     empty = {name: data for name, data in together.items() if name[-1] in "456789"}
     assert len(empty) == 6 and len(set(empty.values())) == 1
+    # Their hash and row count are the encoded table's, not read back per key (#1192): what
+    # is recorded is what the files hold.
+    with closing(sqlite3.connect(tmp_path / "together" / ".barca/metadata.db")) as db:
+        recorded = db.execute(
+            "SELECT artifact_path, artifact_size_bytes, output_hash, rows FROM materializations "
+            "WHERE status = 'success' AND node_id LIKE '%rows[%'"
+        ).fetchall()
+    assert len(recorded) == 10
+    for path, size, digest, rows in recorded:
+        data = (tmp_path / "together" / path).read_bytes()
+        assert (size, digest) == (len(data), hashlib.sha256(data).hexdigest()), path
+        assert rows == (0 if data in empty.values() else 10), (path, rows)
     step = next(s for s in res["steps"] if s.get("batch_execution"))
     report = step["batch_execution"]
     assert report["calls"] == 1 and report["keys"] == 10, report
@@ -1506,8 +1521,96 @@ def scored(r: list[str]) -> dict:
     ]
     assert report["retried"][0]["error"] == "RuntimeError: cannot do 8 keys with r5"
     assert report["abandoned_seconds"] > 0
+    # #1192: at the end, what the division came to: r5 failed for good, so no size is blamed.
+    divided = report["divided"]
+    assert divided["first_error"] == "RuntimeError: cannot do 8 keys with r5", divided
+    assert {k: divided[k] for k in divided if k not in ("failed_seconds", "first_error")} == {
+        "calls": 3,
+        "failed_calls": 4,
+        "largest_failed": 8,
+        "smallest_failed": 1,
+        "same_error_calls": 1,
+        "keys_succeeded": 7,
+        "keys_failed": 1,
+    }, divided
+    assert divided["failed_seconds"] >= report["abandoned_seconds"] > 0, divided
+    line = next(x for x in proc.stderr.splitlines() if "divided after a failure" in x)
+    assert line.startswith(
+        "[barca] batch:pipeline.py:scored 3 calls divided after a failure (failed with 8 down "
+        "to 1 key in 4 calls, "
+    ), line
+    assert line.endswith(
+        "s); 7 keys succeeded, 1 failed; first error: RuntimeError: cannot do 8 keys with r5"
+    ), line
     logs = run(project, "logs", res["run_id"]).stdout
     assert "call of 8 keys failed" in logs, logs
+    assert "3 calls divided after a failure" in logs, logs
+
+
+def test_a_call_that_passes_only_when_smaller_is_named_at_the_end(tmp_path):
+    """#1192: a call that fails above a size and whose keys all pass in smaller calls ends
+    the run successfully, and the end of the run says the failure may be size-dependent:
+    on stderr in every output mode, in `barca logs` and in the JSON."""
+    project = tmp_path
+    write(
+        project,
+        """
+from barca import asset, partitions
+
+@asset(partitions={"r": partitions([f"r{i}" for i in range(8)])}, batch="all")
+def scored(r: list[str]) -> dict:
+    if len(r) > 2:
+        raise RuntimeError("expression depth exceeded")
+    return {k: 1 for k in r}
+""",
+    )
+    proc = run(project, "get", "scored", "pipeline.py", "--json")
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+    report = next(s for s in res["steps"] if s.get("batch_execution"))["batch_execution"]
+    # 8 fails, its halves of 4 fail, and the four calls of 2 pass.
+    assert report["calls"] == 4 and report["keys"] == 8, report
+    divided = report["divided"]
+    assert {k: divided[k] for k in divided if k != "failed_seconds"} == {
+        "calls": 3,
+        "failed_calls": 3,
+        "largest_failed": 8,
+        "smallest_failed": 4,
+        "same_error_calls": 3,
+        "keys_succeeded": 8,
+        "keys_failed": 0,
+        "first_error": "RuntimeError: expression depth exceeded",
+    }, divided
+    lines = [x for x in proc.stderr.splitlines() if "divided after a failure" in x]
+    assert len(lines) == 1, proc.stderr
+    assert lines[0].startswith(
+        "[barca] batch:pipeline.py:scored 3 calls divided after a failure (failed with 8 down "
+        "to 4 keys in 3 calls, "
+    ), lines[0]
+    assert lines[0].endswith(
+        "s); 8 keys succeeded, 0 failed; first error: RuntimeError: expression depth exceeded "
+        "(the same in all 3 calls) | succeeded only in smaller calls: this may be a "
+        "size-dependent failure"
+    ), lines[0]
+    logs = run(project, "logs", res["run_id"]).stdout
+    assert "succeeded only in smaller calls" in logs, logs
+    # A run with no divided call has no `divided` and no line.
+    write(
+        project,
+        """
+from barca import asset, partitions
+
+@asset(partitions={"r": partitions([f"r{i}" for i in range(8)])}, batch="all")
+def scored(r: list[str]) -> dict:
+    return {k: 2 for k in r}
+""",
+    )
+    proc = run(project, "get", "scored", "pipeline.py", "--json")
+    assert proc.returncode == 0 and "divided" not in proc.stderr, proc.stderr
+    report = next(s for s in json.loads(proc.stdout)["steps"] if s.get("batch_execution"))[
+        "batch_execution"
+    ]
+    assert "divided" not in report, report
 
 
 RELATION = """

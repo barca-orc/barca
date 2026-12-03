@@ -23,6 +23,17 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   interval prints no `still` line. Not changed: `barca history --status running` and the web
   UI still show a run in its last phases as `N waiting`. `barca docs agents`, "Long-running
   steps".
+- **A batched step whose calls were divided says so at the end of the run (#1192).** When a
+  call fails and its keys pass in smaller calls, the step ends successfully, and a failure
+  that depends on the size of the call (a query that grows with the keys, a memory limit)
+  went unseen. Each such node now gets a line before the end-of-run line, on stderr in every
+  output mode and in `barca logs`: `[barca] batch:<node> 3 calls divided after a failure
+  (failed with 8 down to 4 keys in 3 calls, 0.4s); 8 keys succeeded, 0 failed; first error:
+  ... (the same in all 3 calls) | succeeded only in smaller calls: this may be a size-dependent
+  failure`. `steps[].batch_execution.divided` in `get`/`run` JSON holds the same facts
+  (`{calls, failed_calls, largest_failed, smallest_failed, failed_seconds, same_error_calls,
+  keys_succeeded, keys_failed, first_error}`). How calls are divided does not change, nor does
+  the exit code (`barca docs batched-partitions`, "Seeing calls").
 
 ### Performance
 
@@ -35,6 +46,53 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   Python process, whose requests share one event loop: about 260 small uploads a second against
   that server, so a run that produces small artifacts faster than that still waits for some
   after its last step. Not measured against a real object store.
+- **Recording a run's results no longer stops steps from starting (#1192).** `get` and `run`
+  drive a run on one thread, and the recorder that writes finished steps to the metadata DB
+  every 0.5 s ran on it. Its SQLite writes are synchronous, so while one lasted no finished
+  step was read and no new one leased; the workers waited and then all started together. That
+  is the reported rhythm of calls starting in bursts the size of the pool about every 2.2 s
+  (0.5 s plus a write on a 2.4 GB database), and the minute backup, which ran in the same
+  recorder, stalled the run for longer. The recorder now runs on a thread of its own. On a
+  generated project of 12,000 one-key calls of 5 ms with 8 workers and a local store, the run's
+  thread was held 92 s and 53 s in two runs (8.6 s at most at once), and the steps took 109 s
+  and 61 s; now 3.6 s and 4.5 s (1.5 s at most), and 29 s and 36 s. A thread of the same
+  process measuring the same way was never held, so the machine's load (16 cores, load 15-40)
+  was not the cause. Not measured on a database of gigabytes. The thread builds its runtime
+  only when its first write is due, so a run shorter than 0.5 s does not pay for it: the
+  coordinator's peak memory on a warm one-key update of `benchmarks/incremental_dag` at 5,000
+  keys is the same as without the thread.
+- **A cold status read of a large partitioned node checks its artifacts on several threads
+  (#656).** The first `GET /state`, `GET /nodes` or `barca status` over a validated
+  partition chain checks that every key's selected artifact is a file: one `stat` per key, one
+  at a time, which on a three-node chain over 200,000 keys was most of the read. Each page of
+  1,024 keys is now checked on up to 16 threads, and a missing file still sends the read to
+  the full prediction. A node's recorded value changes are kept once per second they were
+  recorded in instead of once per key, the precision their readers compare at, so the server
+  no longer retains a time per key of a partitioned node. Measurements in
+  `benchmarks/RESULTS.md`.
+- **A batched step installs each key with one rename, and its empty keys without reading them
+  back (#1192).** A key a DuckDB split wrote was moved into a temp file beside its artifact
+  and renamed again: three filesystem operations where one rename of the split's file does.
+  A key with no rows was copied, hashed and its footer read; the call's empty table is now
+  encoded once and each such key gets a copy with that size, hash and row count. Paths and
+  bytes are unchanged (the same rows give the same bytes, one key per call or all in one). In
+  a 1,000-key call of a 16-column relation, 20% of keys empty, the worker's write fell from
+  1.21 to 0.63 ms per key (`benchmarks/batched_bookkeeping`). The split's DuckDB write of a
+  file per key is unchanged and is now most of the remaining cost.
+- **A step starts when its own inputs are done, not at the next phase (#1192).** The planner
+  put every fan-in in a phase of its own, and a phase starts only when every step of the one
+  before it has ended: a step whose inputs were done waited for any slow step that merely
+  shared its upstream's phase, and a key waited for every key of the steps it reads. Now a step
+  goes in its upstream's phase whenever the coordinator can order it there (both unpartitioned,
+  or partitioned alike, read key for key) and starts the moment its inputs are done. On
+  `benchmarks/phase_barriers` with 4 workers, a chain of diamonds beside an unrelated 4 s step
+  takes 4.3 s instead of 7.4–9.2 s, and 6 layers of key for key fan-ins take 14.6 s instead of
+  25–28.5 s (9.1 s instead of 24.2 s with 8 workers, from 2.4 to 6.3 steps running on
+  average). A `partitions_from` reader, a `collect()` fan-in, the reader of a sensor, `Manual`
+  or `cutoff=True` asset, a reader of an input partitioned differently and a batched step
+  (`batch=`) still wait for the whole phase before them. Run hashes, cache verdicts and keys are unchanged; `barca plan` shows
+  fewer phases. A step that fails whole still stops a single-target run at the end of its phase,
+  which now holds more of the graph, so more unrelated steps may finish before it stops.
 
 ## 0.52.0 (2026-12-03)
 
