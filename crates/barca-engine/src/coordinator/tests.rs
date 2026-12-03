@@ -1607,3 +1607,143 @@ fn a_sensor_without_a_weight_is_not_counted_against_the_capacity() {
     assert_eq!(started.len(), 3, "the three uncounted sensors");
     assert_eq!(running, 1, "they took nothing");
 }
+
+/// Two loads into one coordinator (#1192): each node of each load closes on its own when all
+/// of its keys are terminal, a failed key and the key it blocks included, and a load's items
+/// go when the run releases them while the other load's stay.
+#[test]
+fn a_node_closes_when_its_keys_are_terminal_and_a_load_is_released_alone() {
+    use barca_compile::planner::{Phase, PhaseReason, StreamStep, WorkerStream};
+    use barca_model::{PartitionKey, StepId};
+
+    let pk = |k: &str| PartitionKey::from(HashMap::from([("t".to_string(), k.to_string())]));
+    let mk = |name: &str, inputs: HashMap<String, String>, pks: Vec<PartitionKey>| StreamStep {
+        step_id: StepId::unpartitioned(name),
+        kind: barca_model::NodeKind::Asset,
+        function_name: std::sync::Arc::from(name.rsplit(':').next().unwrap()),
+        source_file: std::sync::Arc::from("f"),
+        inputs,
+        pending_partitions: HashMap::new(),
+        serializer: None,
+        sinks: vec![],
+        run_hashes: HashMap::new(),
+        timeout_seconds: 300,
+        retries: 1,
+        weight: 1,
+        retry_backoff_seconds: 0.0,
+        partition_keys: pks,
+        param_types: HashMap::new(),
+        return_type: None,
+        keyed: Default::default(),
+    };
+    let phase_of = |steps: Vec<StreamStep>| Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps,
+        }],
+    };
+
+    let mut c = Coordinator::new();
+    let first = phase_of(vec![
+        mk("f:fetch", HashMap::new(), vec![pk("A"), pk("B")]),
+        mk(
+            "f:enrich",
+            HashMap::from([("data".to_string(), "f:fetch".to_string())]),
+            vec![pk("A"), pk("B")],
+        ),
+    ]);
+    assert_eq!(c.load_phase(&first, &HashMap::new()), 4);
+    let tags: HashMap<String, Tag> = c
+        .take_loaded()
+        .into_iter()
+        .map(|(tag, node)| (node, tag))
+        .collect();
+    assert_eq!(tags.len(), 2);
+    assert!(c.take_loaded().is_empty());
+    assert!(!c.has_closed());
+
+    // A second load beside the first, before anything of the first is over.
+    let second = phase_of(vec![mk("f:other", HashMap::new(), vec![])]);
+    assert_eq!(c.load_phase(&second, &HashMap::new()), 1);
+    let other = c.take_loaded()[0].0;
+
+    let by_display = |c: &Coordinator, display: &str| {
+        c.items
+            .values()
+            .find(|it| it.step_id.display() == display)
+            .map(|it| it.id)
+            .unwrap()
+    };
+    let take = |c: &mut Coordinator, id: ItemId| {
+        let mut held = Vec::new();
+        loop {
+            let next = c.next_ready().expect("ready");
+            if next == id {
+                break;
+            }
+            held.push(next);
+        }
+        for h in held.into_iter().rev() {
+            c.return_leased(h);
+        }
+    };
+
+    // fetch[A] fails for good: enrich[A] is skipped with it. Neither node is over yet.
+    let fetch_a = by_display(&c, "f:fetch[t=A]");
+    take(&mut c, fetch_a);
+    c.on_item_failed(fetch_a, "boom".into(), std::time::Duration::ZERO);
+    assert!(!c.has_closed());
+    assert!(c.was_skipped(by_display(&c, "f:enrich[t=A]")));
+
+    // fetch[B] finishes: `fetch` is over, `enrich` still has a key to run.
+    let fetch_b = by_display(&c, "f:fetch[t=B]");
+    take(&mut c, fetch_b);
+    c.record_output(fetch_b, tests_artifact("/a/fetch-b"));
+    c.on_item_completed(fetch_b);
+    assert_eq!(c.take_closed(), vec![tags["f:fetch"]]);
+    assert_eq!(c.failure(fetch_a), Some("boom"));
+    assert_eq!(
+        c.output(fetch_b).map(|a| a.path.as_str()),
+        Some("/a/fetch-b")
+    );
+    assert_eq!(c.items_of(tags["f:fetch"]).len(), 2);
+    assert_eq!(c.open_tags(), {
+        let mut open = vec![tags["f:enrich"], other];
+        open.sort();
+        open
+    });
+
+    let enrich_b = by_display(&c, "f:enrich[t=B]");
+    take(&mut c, enrich_b);
+    c.on_item_completed(enrich_b);
+    assert_eq!(c.take_closed(), vec![tags["f:enrich"]]);
+
+    // The first load is read: its items go, the second load's stay and still run.
+    c.release(&[tags["f:fetch"], tags["f:enrich"]]);
+    assert_eq!(c.items.len(), 1);
+    assert!(c.done.is_empty() && c.failed.is_empty() && c.skipped.is_empty());
+    assert!(!c.is_finished());
+    let last = c.next_ready().expect("the second load's step");
+    c.on_item_completed(last);
+    assert_eq!(c.take_closed(), vec![other]);
+    assert!(c.is_finished());
+}
+
+/// A `parallel()` branch counts toward its caller's node (#1192): the node is not over while
+/// a branch runs.
+#[test]
+fn a_node_is_not_over_while_its_branches_run() {
+    let mut c = Coordinator::new();
+    let parent = c.add_item(dummy_step_id("a"), spec("a"), vec![]);
+    let tag = c.take_loaded()[0].0;
+    assert_eq!(c.next_ready(), Some(parent));
+    let (_, children) = c.on_parallel_requested(parent, vec![spec("child")]);
+    let child = c.next_ready().expect("the branch");
+    assert_eq!(child, children[0]);
+    c.on_item_completed(child);
+    assert!(!c.has_closed());
+    c.on_item_completed(parent);
+    assert_eq!(c.take_closed(), vec![tag]);
+    assert_eq!(c.items_of(tag), &[parent, child]);
+}

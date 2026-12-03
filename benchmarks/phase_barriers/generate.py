@@ -15,9 +15,10 @@ Scenarios (one file each, `barca get <file>` runs one):
   of the one before (a fan-in per layer, key for key). In layer i the key `k{i % K}` is slow.
   Key for key, a key is slow in only some layers; phase by phase, every layer waits for its
   slow key.
-- `hard.py`: the edges that still need their upstream's whole result before the consumer is
-  planned: a `partitions_from` source, a `collect()` fan-in and a sensor. Correctness, not
-  speed: every key is computed and the fan-in sees every key.
+- `hard.py`: the edges that need their upstream's whole result before the consumer is
+  prepared: a sensor's reader, a `partitions_from` source, a batched consumer (`batch=`) and a
+  `collect()` fan-in, in one chain beside an unrelated slow step. Each of them is a later phase
+  than its upstream; none of them reads `unrelated`, so the chain should finish while it runs.
 """
 
 import json
@@ -131,7 +132,9 @@ def hard() -> str:
         "names": ["feed"],
         **{f"per_name[{n}]": ["names"] for n in names},
         **{f"per_name_twice[{n}]": [f"per_name[{n}]"] for n in names},
-        "gathered": [f"per_name_twice[{n}]" for n in names],
+        # One call computes every key: each key waits for every key of the input.
+        **{f"batched[{n}]": [f"per_name_twice[{m}]" for m in names] for n in names},
+        "gathered": [f"batched[{n}]" for n in names],
         "done": ["gathered", "unrelated"],
     }
     out = [SPAN]
@@ -156,7 +159,20 @@ def hard() -> str:
         '    span(f"per_name_twice[{name}]", FAST)',
         "    return v + v",
         "",
-        "@asset(inputs={'all': collect(per_name_twice)})",
+        "@asset(",
+        "    partitions={'name': partitions_from(names)},",
+        "    batch='all',",
+        "    inputs={'v': per_name_twice},",
+        ")",
+        "def batched(name: list[str], v: dict) -> dict:",
+        "    start = time.time()",
+        "    time.sleep(FAST)",
+        '    with open(Path(__file__).parent / "spans.txt", "a") as f:',
+        "        for n in name:",
+        '            f.write(f"batched[{n}] {start} {time.time()}\\n")',
+        "    return {n: v[n].lower() for n in name}",
+        "",
+        "@asset(inputs={'all': collect(batched)})",
         "def gathered(all: list) -> list:",
         '    span("gathered", FAST)',
         "    return sorted(all)",

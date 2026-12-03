@@ -229,11 +229,11 @@ pub(super) async fn seed_fresh_targets(
 
 pub(super) async fn expand_and_decide<'p>(
     session: &mut RunSession<'_, '_>,
-    phase: &'p Phase,
+    planned_phase: std::borrow::Cow<'p, Phase>,
     phase_idx: usize,
     queue: &mut VecDeque<Work<'p>>,
 ) -> Result<Option<(Phase, bool)>, BarcaError> {
-    let planned_phase = phase;
+    let phase: &Phase = &planned_phase;
     // Multi-target run after a failure: drop the steps that depend on a failed
     // step before they are decided; the rest of the phase still runs.
     let unblocked_phase;
@@ -313,10 +313,9 @@ pub(super) async fn expand_and_decide<'p>(
     match lost {
         Ok(lost) if lost.is_empty() => {}
         Ok(lost) => {
+            let recompute = Work::Recompute(session.state.cached_steps.first_layer(&lost));
             queue.push_front(Work::Planned(planned_phase));
-            queue.push_front(Work::Recompute(
-                session.state.cached_steps.first_layer(&lost),
-            ));
+            queue.push_front(recompute);
             return Ok(None);
         }
         Err(e) => {
@@ -523,9 +522,9 @@ pub(super) fn fail_step(
     }
     session.state.failed_bases.insert(base.clone());
     session.state.whole_failure = true;
-    if session.state.step_failure.is_none() {
-        session.state.step_failure = Some((base.clone(), message.clone()));
-    }
+    session
+        .state
+        .note_step_failure(base.clone(), message.clone(), None);
     session
         .state
         .results

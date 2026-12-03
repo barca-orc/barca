@@ -4418,8 +4418,9 @@ and metadata database schema. Consumers of persisted plans must reject unsupport
 versions; a missing field identifies a legacy, unversioned plan.
 
 `phases[].reason` is `{"type": "initial"}` for the first phase or `{"type": "fan_in", "node_id":
-"<id>"}` for a later one, which starts when the phases before it have ended (it holds a step that
-needs an earlier step's whole result: a `partitions_from` source, a `collect()`, a sensor; #1192). `plan` reads no
+"<id>"}` for a later one, which holds a step that needs an earlier step's whole result (a
+`partitions_from` source, a `collect()`, a sensor). A run does not finish a phase before it
+starts the next: each step starts when the steps it reads are done (#1192). `plan` reads no
 state and takes no `--env`.
 
 The phase/stream layout uses the same pool as execution: available cores, or a positive

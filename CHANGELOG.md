@@ -88,11 +88,26 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   `benchmarks/phase_barriers` with 4 workers, a chain of diamonds beside an unrelated 4 s step
   takes 4.3 s instead of 7.4–9.2 s, and 6 layers of key for key fan-ins take 14.6 s instead of
   25–28.5 s (9.1 s instead of 24.2 s with 8 workers, from 2.4 to 6.3 steps running on
-  average). A `partitions_from` reader, a `collect()` fan-in, the reader of a sensor, `Manual`
-  or `cutoff=True` asset, a reader of an input partitioned differently and a batched step
-  (`batch=`) still wait for the whole phase before them. Run hashes, cache verdicts and keys are unchanged; `barca plan` shows
-  fewer phases. A step that fails whole still stops a single-target run at the end of its phase,
-  which now holds more of the graph, so more unrelated steps may finish before it stops.
+  average). Run hashes, cache verdicts and keys are unchanged; `barca plan` shows fewer
+  phases. The steps that stayed in a later phase are the next entry.
+- **A run no longer finishes one phase before it starts the next (#1192).** A
+  `partitions_from` reader, a `collect()` fan-in, the reader of a sensor, `Manual` or
+  `cutoff=True` asset, a reader of an input partitioned differently and a batched step
+  (`batch=`) stay in a later phase than what they read, and waited for every step of the
+  phases before them. Each now starts when the steps it reads are over, beside whatever else
+  is still running; workers, weights, `concurrency` groups and the memory budget are shared
+  by everything running. On `benchmarks/phase_barriers` with 4 workers, a sensor, a
+  `partitions_from` stage, a batched step and a `collect()` beside an unrelated 4 s step take
+  4.3 s instead of 5.7 s, the time of the longest chain by declared inputs. The plan, run
+  hashes, cache verdicts and keys are unchanged. Still waiting: such a step waits for every
+  key of the step it reads, and a step is prepared (cache lookups, `batches_by`, a store
+  fetch) between worker events, not during them. After a step fails whole, a run with one
+  target starts no step of a later phase of `barca plan` than the failed step's, lets the
+  steps of that phase and the earlier ones start and finish, and reports the failure of the
+  earliest phase. Before, the steps of the failed step's phase finished and no later phase
+  started; a step of a later phase that was already running when the step failed now also
+  finishes. Not measured on a
+  pipeline of the reporter's size (420 steps, 57 phases).
 
 ## 0.52.0 (2026-12-03)
 

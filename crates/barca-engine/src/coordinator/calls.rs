@@ -28,7 +28,7 @@ impl Coordinator {
     /// batched node is never called with a single key (RFC-0013). They are listed by
     /// [`Self::unassigned_calls`].
     pub fn require_calls(&mut self, batched: HashSet<String>, first_id: u64) {
-        self.batched = batched;
+        self.batched.extend(batched);
         self.next_unassigned = first_id;
     }
 
@@ -36,6 +36,11 @@ impl Coordinator {
     /// id, the key's display id), in load order. Empty when the planner assigned every key.
     pub fn unassigned_calls(&self) -> &[(String, String)] {
         &self.unassigned
+    }
+
+    /// [`Self::unassigned_calls`], taken: a run that loads more than once reads each load's.
+    pub fn take_unassigned_calls(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.unassigned)
     }
 
     /// Give a key of a batched node that was assigned no call a call of its own (see
@@ -68,7 +73,9 @@ impl Coordinator {
 
     /// After loading: a call whose keys were not all loaded waits only for the ones that were.
     pub(super) fn settle_calls(&mut self) {
-        for c in 0..self.calls.len() {
+        // The calls of earlier loads are settled, and may be in flight.
+        let first = std::mem::replace(&mut self.calls_settled, self.calls.len());
+        for c in first..self.calls.len() {
             let loaded = self.calls[c].members.iter().flatten().count();
             let call = &mut self.calls[c];
             let missing = call

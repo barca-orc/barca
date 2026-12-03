@@ -13,7 +13,9 @@ impl Coordinator {
         deps: Vec<Dep>,
     ) -> ItemId {
         let id = self.reserve_item_id();
-        self.finalize_item(id, step_id, spec, deps);
+        let tag = self.open_tag(step_id.base_id());
+        self.tag_item(tag, id);
+        self.finalize_item(id, step_id, spec, deps, tag);
         id
     }
 
@@ -37,6 +39,7 @@ impl Coordinator {
         step_id: barca_model::StepId,
         spec: ItemSpec,
         deps: Vec<Dep>,
+        tag: Tag,
     ) {
         if let Some(&(call, position)) = self.call_assign.get(&step_id.display()) {
             self.call_of.insert(id, call);
@@ -52,6 +55,7 @@ impl Coordinator {
             fresh_retries: 0,
             group: None,
             deps: deps.clone(),
+            tag,
         };
         self.items.insert(id, Box::new(item));
 
@@ -84,6 +88,7 @@ impl Coordinator {
             });
             if should_skip {
                 self.skipped.insert(id);
+                self.terminal(id);
                 self.count_off_call(id);
             } else {
                 self.mark_ready(id);
@@ -135,7 +140,18 @@ impl Coordinator {
         }
 
         let mut node_to_item: HashMap<String, ItemId> = HashMap::new();
+        // One tag per node of this load: a step split into chunks across streams is one node.
+        let mut tags: HashMap<&str, Tag> = HashMap::new();
+        for step in phase.streams.iter().flat_map(|s| &s.steps) {
+            let base = step.step_id.base_id();
+            if !tags.contains_key(base) {
+                let tag = self.open_tag(base);
+                tags.insert(base, tag);
+            }
+        }
         let mut pending: Vec<Pending> = Vec::new();
+        // Every item is counted under its tag in pass 1, before any is created: an item
+        // skipped as it is created must not close a tag whose other items are still to come.
         // The items of each step in each stream, shared by every item of the next step in that
         // stream (`prev` indexes it) instead of copied into each one.
         let mut prev_sets: Vec<Vec<ItemId>> = Vec::new();
@@ -166,6 +182,7 @@ impl Coordinator {
                     let step_id = step.step_id.clone();
                     let display_id = step_id.display();
                     let item_id = self.reserve_item_id();
+                    self.tag_item(tags[step.step_id.base_id()], item_id);
                     node_to_item.insert(display_id, item_id);
                     pending.push(Pending::Plain {
                         step,
@@ -185,6 +202,7 @@ impl Coordinator {
                             barca_model::StepId::new(step.step_id.base.clone(), pk.clone());
                         let partition_display = partition_step_id.display();
                         let item_id = self.reserve_item_id();
+                        self.tag_item(tags[step.step_id.base_id()], item_id);
                         node_to_item.insert(partition_display, item_id);
                         partition_item_ids.push(item_id);
                         pending.push(Pending::Partition {
@@ -242,7 +260,8 @@ impl Coordinator {
                         }
                     }
 
-                    self.finalize_item(item_id, step_id, spec, deps);
+                    let tag = tags[step.step_id.base_id()];
+                    self.finalize_item(item_id, step_id, spec, deps, tag);
                 }
                 Pending::Partition {
                     step,
@@ -330,7 +349,8 @@ impl Coordinator {
                         spec.upstream_inputs.insert(param_name.clone(), resolved);
                     }
 
-                    self.finalize_item(item_id, partition_step_id, spec, deps);
+                    let tag = tags[step.step_id.base_id()];
+                    self.finalize_item(item_id, partition_step_id, spec, deps, tag);
                 }
             }
         }

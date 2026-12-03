@@ -289,14 +289,8 @@ fn sensor_warning(node_id: &str, artifact: &serde_json::Value) -> Option<String>
 }
 
 pub(super) struct DispatchPhase<'a> {
-    pub(super) filtered_phase: &'a Phase,
-    /// The batched calls of this phase (RFC-0013), as [`plan_calls`] made them.
-    pub(super) calls: Vec<(String, Vec<String>)>,
-    /// The run's call counter and the batch of each key: calls made at load for keys the plan
-    /// gave none are numbered from it and added to it.
-    pub(super) next_call: &'a mut u64,
-    pub(super) batches: &'a mut HashMap<String, String>,
-    pub(super) provided: &'a HashMap<String, dispatch::ProvidedInput>,
+    /// The run's coordinator, with everything loaded and not yet over.
+    pub(super) coord: &'a mut barca_engine::coordinator::Coordinator,
     pub(super) pool: &'a mut barca_engine::io_loop::WorkerPool,
     /// The run's Datadog exporter, when that integration is on.
     pub(super) datadog: Option<std::sync::Arc<crate::telemetry::datadog::Dispatch>>,
@@ -324,12 +318,12 @@ pub(super) struct DispatchPhase<'a> {
 /// Keys of a batched node the plan put in no call: they were given one each, which the
 /// plan should have done. Say so, and record each call as the key's batch.
 fn warn_unplanned_calls(
-    coord: &barca_engine::coordinator::Coordinator,
+    coord: &mut barca_engine::coordinator::Coordinator,
     next_call: &mut u64,
     batches: &mut HashMap<String, String>,
     pb: &Option<indicatif::ProgressBar>,
 ) {
-    let made = coord.unassigned_calls();
+    let made = coord.take_unassigned_calls();
     if made.is_empty() {
         return;
     }
@@ -337,9 +331,9 @@ fn warn_unplanned_calls(
     let mut per_node: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for (call, key) in made {
         *per_node
-            .entry(barca_model::StepId::parse(key).base_id().to_string())
+            .entry(barca_model::StepId::parse(&key).base_id().to_string())
             .or_default() += 1;
-        batches.insert(key.clone(), call.clone());
+        batches.insert(key, call);
     }
     for (node, keys) in per_node {
         note(
@@ -353,44 +347,38 @@ fn warn_unplanned_calls(
     }
 }
 
-pub(super) async fn dispatch_phase(
-    ctx: DispatchPhase<'_>,
-) -> (
-    barca_engine::coordinator::Coordinator,
-    Result<(), String>,
-    f64,
-    usize,
-    usize,
-) {
-    let DispatchPhase {
+/// What [`load_phase`] needs besides the phase.
+pub(super) struct LoadPhase<'a> {
+    pub(super) filtered_phase: &'a Phase,
+    /// The batched calls of this phase (RFC-0013), as [`plan_calls`] made them.
+    pub(super) calls: Vec<(String, Vec<String>)>,
+    /// The run's call counter and the batch of each key: calls made at load for keys the plan
+    /// gave none are numbered from it and added to it.
+    pub(super) next_call: &'a mut u64,
+    pub(super) batches: &'a mut HashMap<String, String>,
+    pub(super) provided: &'a HashMap<String, dispatch::ProvidedInput>,
+    pub(super) decide_state: &'a DecideState,
+    pub(super) dag: &'a Dag,
+    pub(super) pb: &'a Option<indicatif::ProgressBar>,
+}
+
+/// Hand the steps of `filtered_phase` to the run's coordinator, beside whatever it is still
+/// running (#1192). Returns the tag of each node loaded: the run is told when one is over
+/// (`Coordinator::take_closed`).
+pub(super) fn load_phase(
+    coord: &mut barca_engine::coordinator::Coordinator,
+    ctx: LoadPhase<'_>,
+) -> Vec<(barca_engine::coordinator::Tag, String)> {
+    let LoadPhase {
         filtered_phase,
-        provided,
         calls,
         next_call,
         batches,
-        pool,
-        datadog,
-        cost_model,
+        provided,
         decide_state,
-        store,
-        publisher,
-        recorder,
-        run_id,
-        store_paths,
         dag,
         pb,
-        agent_mode,
-        total_estimated,
-        mut elapsed_so_far,
-        mut completed_steps,
-        cached_steps,
-        mut total_steps,
-        event_tx,
-        logs_buffer,
-        step_durations,
-        cancel,
     } = ctx;
-    let mut coord = barca_engine::coordinator::Coordinator::new();
     coord.assign_calls(calls);
     coord.drop_extra_keys(
         filtered_phase
@@ -427,7 +415,7 @@ pub(super) async fn dispatch_phase(
         .collect();
     coord.require_calls(batched, *next_call);
     let loaded = coord.load_phase(filtered_phase, provided);
-    warn_unplanned_calls(&coord, next_call, batches, pb);
+    warn_unplanned_calls(coord, next_call, batches, pb);
     coord.sensor_previous(&decide_state.sensor_previous);
     let expected: usize = filtered_phase
         .streams
@@ -445,7 +433,37 @@ pub(super) async fn dispatch_phase(
         loaded, expected,
         "plan/coordinator step count mismatch: loaded {loaded}, expected {expected}"
     );
+    coord.take_loaded()
+}
 
+/// Run the pool until a node the coordinator holds is over, or nothing is left to run.
+pub(super) async fn dispatch_phase(
+    ctx: DispatchPhase<'_>,
+) -> (Result<(), String>, f64, usize, usize) {
+    let DispatchPhase {
+        coord,
+        pool,
+        datadog,
+        cost_model,
+        decide_state,
+        store,
+        publisher,
+        recorder,
+        run_id,
+        store_paths,
+        dag,
+        pb,
+        agent_mode,
+        total_estimated,
+        mut elapsed_so_far,
+        mut completed_steps,
+        cached_steps,
+        mut total_steps,
+        event_tx,
+        logs_buffer,
+        step_durations,
+        cancel,
+    } = ctx;
     // Progress callback — update bar as each step completes.
     let run_hashes = decide_state.run_hashes();
     let on_step_cb: barca_engine::io_loop::StepCallback<'_> = Box::new(
@@ -670,22 +688,16 @@ pub(super) async fn dispatch_phase(
             }
         });
 
-    // Drive this phase against the persistent pool. The cost model both
-    // sizes the batch pulls and absorbs the timings coming back.
+    // Drive what is loaded against the persistent pool, until a node is over. The cost model
+    // both sizes the batch pulls and absorbs the timings coming back.
     let phase_err = pool
-        .run_phase(
-            &mut coord,
+        .run_until_closed(
+            coord,
             cost_model,
             Some(on_step_cb),
             Some(on_event_cb),
             cancel,
         )
         .await;
-    (
-        coord,
-        phase_err,
-        elapsed_so_far,
-        completed_steps,
-        total_steps,
-    )
+    (phase_err, elapsed_so_far, completed_steps, total_steps)
 }

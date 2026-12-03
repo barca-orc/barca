@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 16. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 17. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -78,26 +78,38 @@ and [durability rules](cache-decisions.md#recording-progress).
 
 ### Phases and readiness
 
-A run executes its plan one phase at a time; within a phase the coordinator starts each step,
-and each key of a partitioned step, as soon as its own inputs in that phase are done (and the
-pool's workers, capacity and memory budget admit it), not when the other steps of an earlier
-level are. The planner puts a node in its upstream's phase when that upstream is unpartitioned
-and so is the node, or both are partitioned alike (the same dimensions and keys, read key for
-key) (#1192). It puts the node in a later phase than its upstream when the node:
+A step starts when the steps it reads are done (and the pool's workers, capacity and memory
+budget admit it), whatever else is still running: a run does not finish one phase of its plan
+before it starts the next (#1192). One coordinator holds the steps of a run that are loaded and
+not over, from any phase.
 
-- takes its keys from that upstream (`partitions_from`): the keys are read when the phase starts;
-- collects it (`collect()`): the fan-in is handed every key of the upstream when its phase starts;
-- reads a sensor, a `Manual` asset or a `cutoff=True` asset: that output is part of the reader's
-  run hash, decided before the reader's phase executes;
-- reads an upstream partitioned differently from itself (other dimensions or keys, or other
+The plan's phases say how a step is handed to that coordinator. The planner puts a node in its
+upstream's phase when that upstream is unpartitioned and so is the node, or both are
+partitioned alike (the same dimensions and keys, read key for key). Steps of one phase that
+read each other are prepared and loaded together, and the coordinator starts each step, and
+each key of a partitioned step, as soon as its own inputs are done. The planner puts the node
+in a later phase than its upstream when preparing the node reads that upstream's result:
+
+- it takes its keys from that upstream (`partitions_from`): the keys are read from its output;
+- it collects it (`collect()`): the fan-in is handed every key of the upstream;
+- it reads a sensor, a `Manual` asset or a `cutoff=True` asset: that output is part of the
+  reader's run hash;
+- it reads an upstream partitioned differently from itself (other dimensions or keys, or other
   `partitions_from` sources), an unpartitioned producer of a partitioned node included, or reads
   an upstream through a `_`-prefixed parameter while partitioned;
-- is batched (`batch=`): its keys are grouped into calls from the keys that run when its phase
-  starts, so a key its input failed is left out of its calls.
+- it is batched (`batch=`): its keys are grouped into calls from the keys that run, so a key
+  its input failed is left out of its calls.
 
-Everything decided per phase (cache decisions in dependency order, partition expansion, recovery
-of missing inputs, batched calls) covers the steps of the same phase that read each other. A
-step's run hash, cache verdict, keys and calls do not depend on which phase it is in.
+Such a node is prepared (expanded, decided against the cache, its missing inputs recovered, its
+batched calls grouped) and loaded once every node it reads in the plan is over: ran, failed,
+served from cache or not going to run. It does not wait for any other step, of its upstream's
+phase or of its own. A node of the same phase as an upstream that had already been loaded when
+the node became ready is handled the same way: it waits for that whole upstream, not key for
+key.
+
+A step's run hash, cache verdict, keys and calls do not depend on which phase it is in, nor on
+what else was running when it was prepared. While a missing cached input is computed again
+(`artifact_missing`), no other step is prepared; the steps already loaded go on.
 
 ### Batches and partial failure
 
@@ -328,10 +340,11 @@ controls, independent I/O admission and concurrent GC.
 - **INV-POOL-01:** Ordinary partition execution reuses the configured worker pool across the
   run's phases. Processes are started on demand, not per partition.
 
-- **INV-READY-01:** A step in the same phase as an upstream it reads starts when that upstream
-  (the same key, for steps partitioned alike) is done, never before; a step in a later phase
-  starts after every step of the earlier phases ended. A phase boundary exists only for the
-  reasons under "Phases and readiness".
+- **INV-READY-01:** A step loaded with an upstream it reads starts when that upstream (the same
+  key, for steps partitioned alike) is done, never before. A step in a later phase than an
+  upstream is prepared and starts after that upstream is over, every key of it, never before,
+  and does not wait for a step it does not read. A phase boundary exists only for the reasons
+  under "Phases and readiness".
 
 - **INV-PROGRESS-01:** Completed work, failures, cache reuse and skipped dependents must be
   accounted for in the run; cached references do not create fictitious computations.
@@ -366,7 +379,11 @@ A failed key preserves successful peers and blocks applicable data dependents: t
 dependent on exactly the same dimensions that reads it as a plain input, down the chain, and the
 whole of a dependent that reads every key (a `collect()` fan-in, an unpartitioned node, other
 dimensions). `barca status` reports a node with keys blocked this way `blocked`. A step that
-fails whole stops a single-target run at its phase, as before. Cancellation
+fails whole stops a single-target run at its planned phase: steps of that phase and of the
+phases before it still start, each when its own inputs are done, and the steps that were
+already running finish, those of later phases started early included; no other step of a later
+phase starts. Of whole or key failures in several phases the run reports the one in the
+earliest phase (`failed_node`), whichever happened first. Cancellation
 stops run-owned work and persists completed progress. Restart follows durable queue and
 owner-diagnosis rules; it does not establish exactly-once external side effects. The completion
 and lifecycle rules below define the precise existing behavior.
@@ -424,12 +441,14 @@ Configuration details: [remote manual](../../crates/barca-cli/docs/remote.md).
 
 ## Open questions and gaps
 
-Phase barriers remain where a phase boundary is needed (#1192, "Phases and readiness"): a
-`partitions_from` reader, a `collect()` fan-in or a sensor's reader waits for every step of the
-earlier phase, including steps it does not read. Removing those needs the run to prepare a later
-phase's steps (decide, expand, recover) while the earlier phase still runs. A step that fails
-whole stops a single-target run at the end of its phase; since phases now hold more of the graph,
-more steps unrelated to the failure may run before the run stops than before.
+Readiness (#1192, "Phases and readiness"). Preparing a step is done by the run between the
+events of its workers, not beside them: while it prepares (cache lookups, a store fetch, a
+`batches_by` evaluation) finished steps are not read and no worker is given new work, as at a
+phase boundary before, though the steps running keep running. A node that becomes ready after
+an upstream of its own phase was loaded waits for all of that upstream's keys. Whether a
+single-target run should stop starting steps altogether once a step has failed whole, instead
+of finishing the failed step's planned phase, is undecided; the rule above keeps every step
+that ran before overlapping phases, and lets steps of later phases that had started finish.
 
 Runs of one `barca serve` share the asset steps they have in flight
 ([#654](https://github.com/barca-orc/barca/issues/654), [`claims.rs`](../../crates/barca-service/src/serve/claims.rs)):

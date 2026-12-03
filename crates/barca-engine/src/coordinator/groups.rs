@@ -17,6 +17,8 @@ impl Coordinator {
         self.next_group_id += 1;
         // A branch runs the caller's kind of work: it takes the caller's weight (#436).
         let weight = self.items[&parent_id].spec.weight;
+        // A branch is part of its caller's node: the node is over when its branches are too.
+        let tag = self.items[&parent_id].tag;
 
         let mut child_ids = Vec::with_capacity(specs.len());
         for mut spec in specs {
@@ -39,8 +41,10 @@ impl Coordinator {
                 fresh_retries: 0,
                 group: Some(group_id),
                 deps: Vec::new(),
+                tag,
             };
             self.items.insert(child_id, Box::new(item));
+            self.tag_item(tag, child_id);
             self.ready.push_back(child_id);
             child_ids.push(child_id);
         }
@@ -77,6 +81,7 @@ impl Coordinator {
         for id in &waiting {
             self.ready.remove(*id);
             self.skipped.insert(*id);
+            self.terminal(*id);
         }
         if let Some(group) = self.groups.get_mut(&group_id) {
             group.completed_count += waiting.len();

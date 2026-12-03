@@ -365,6 +365,8 @@ pub struct WorkerPool {
     /// `BARCA_PROGRESS_SECS`, default 15.
     progress_interval: Duration,
     running_hook: Option<RunningHook>,
+    /// The beat of the "still running" report, kept between calls of `run_until_closed`.
+    ticker: Option<tokio::time::Interval>,
     /// Library warnings the workers suppressed as repeats: (first line, times suppressed).
     repeated_warnings: Vec<(String, u64)>,
     /// Where this run's `parallel()` branches write their results: see [`branch_results_root`].
