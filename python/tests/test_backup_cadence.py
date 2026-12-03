@@ -14,6 +14,16 @@ from .served import Serve
 from .test_remote_cancel import HOLD_SHIM, alive
 
 
+def _stored(backups):
+    """The backups in the store, oldest first, by `.db` name: a whole copy (`<name>.db`) or the
+    pages that changed since the previous one (`<name>.pages`, #1160)."""
+    if not backups.is_dir():
+        return []
+    return sorted(
+        p.with_suffix(".db").name for p in backups.iterdir() if p.suffix in (".db", ".pages")
+    )
+
+
 def _env() -> dict[str, str]:
     """A scrubbed shell with a pool of two workers."""
     return clean_env(BARCA_POOL_SIZE="2")
@@ -46,12 +56,13 @@ def test_served_runs_share_cadence_and_shutdown_covers_every_run(tmp_path, inter
                 "served task completion",
             )
             assert view["run"]["status"] == "success", view
-        routine = sorted(backups.glob("*.db"))
+        routine = _stored(backups)
         assert len(routine) == (0 if interval == "off" else 1), server.stderr
         assert server.stop() == 0, server.stderr
-        copies = sorted(backups.glob("*.db"))
+        copies = _stored(backups)
         assert len(copies) == len(routine) + 1, server.stderr
-        with sqlite3.connect(copies[-1]) as conn:
+        # The local copy is whole; the store's may be changed pages.
+        with sqlite3.connect(tmp_path / ".barca/backups" / copies[-1]) as conn:
             assert (
                 conn.execute("SELECT count(*) FROM runs WHERE status = 'success'").fetchone()[0]
                 == 3
@@ -72,7 +83,7 @@ def test_off_retains_standalone_final_backup_and_environment_overrides_toml(tmp_
     env = _env() | {"BARCA_BACKUP_INTERVAL": "off"}
     out = helpers.barca(tmp_path, "get", "pipeline.py", "--agent", env=env, timeout=QUICK)
     assert out.returncode == 0, out.stderr
-    assert len(list((store / "default/state/backups").glob("*.db"))) == 1
+    assert len(_stored(store / "default/state/backups")) == 1
     env["BARCA_BACKUP_INTERVAL"] = ""
     out = helpers.barca(tmp_path, "status", "--json", env=env, timeout=QUICK)
     assert out.returncode == 2 and "BARCA_BACKUP_INTERVAL" in out.stderr
@@ -92,7 +103,7 @@ def test_server_timer_uses_the_configured_interval_after_restart(tmp_path):
     )
     assert seeded.returncode == 0, seeded.stderr
     backups = store / "default/state/backups"
-    before = set(backups.glob("*.db"))
+    before = set(_stored(backups))
     # Restart with future wall-clock evidence: suppression must still end within one
     # configured interval of observing it. No served run end or recorder can take a copy.
     (tmp_path / ".barca/backups/.last-attempt").write_text(str(time.time_ns() + 3_600_000_000_000))
@@ -103,7 +114,7 @@ def test_server_timer_uses_the_configured_interval_after_restart(tmp_path):
                 "INSERT INTO runs (run_id, command, files, status) VALUES ('dirty', 'get', '[]', 'success')"
             )
         wait_until(
-            lambda: set(backups.glob("*.db")) - before,
+            lambda: set(_stored(backups)) - before,
             "configured one-second timer backup",
             timeout=10,
         )

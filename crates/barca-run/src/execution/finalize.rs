@@ -954,8 +954,15 @@ pub(super) async fn final_backup(
         Some(Ok(at)) if taken.name.is_some() => {
             barca_model::run_line!(
                 Always,
-                "[barca] backed up the metadata DB ({}) to {at} in {:.2}s",
+                "[barca] backed up the metadata DB ({}{}) to {at} in {:.2}s",
                 barca_store::text::human(taken.size_bytes),
+                match &taken.sent {
+                    Some(sent) if sent.base.is_some() => format!(
+                        "; sent {} of changed pages",
+                        barca_store::text::human(sent.bytes)
+                    ),
+                    _ => String::new(),
+                },
                 started.elapsed().as_secs_f64()
             );
             Ok(None)

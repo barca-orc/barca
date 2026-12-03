@@ -81,7 +81,10 @@ cadence and separate local-backup accounting, shipped in 0.36.0. The manual and 
 the implementation. Conformance includes
 [backup cadence](../python/tests/test_backup_cadence.py),
 [backup accounting](../python/tests/test_backup_storage_accounting.py), the core admission
-and GC tests, and the recorder's skipped-progress test.
+and GC tests, and the recorder's skipped-progress test. Changed-page backups (#1160, 0.52:
+`<name>.pages` in the store, restored through their chain) are documented in the
+[backup manual](../crates/barca-cli/docs/backup.md) and RFC-0009's implementation notes, with
+the page format and its tests in [`backup/delta.rs`](../crates/barca-store/src/backup/delta.rs).
 Slack configuration/behavior remains in the [telemetry manual](../crates/barca-cli/docs/telemetry.md),
 with [webhook controls](../python/tests/test_telemetry_slack.py); message prose is not a stable surface.
 These owners have not been relocated or copied into new schemas.

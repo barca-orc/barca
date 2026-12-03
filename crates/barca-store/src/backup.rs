@@ -32,7 +32,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod cadence;
+pub mod delta;
 pub use cadence::{BUDGET, Request, SLACK, interval};
+use delta::Delta;
 
 /// What a backup's `<name>.json` sidecar says about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +55,11 @@ pub(crate) struct Sidecar {
     /// The project directory that wrote it, absolute (`null` before 0.29).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// In the store, a backup kept as the pages that changed since another one
+    /// (`<name>.pages`); absent for a whole copy (`<name>.db`) and in sidecars before 0.52.
+    /// A local sidecar carries it once the store has confirmed the delta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<Delta>,
 }
 
 /// Who writes backups: this host and this project directory.
@@ -241,6 +248,12 @@ pub(crate) fn owned_local_file(rel: &Path) -> bool {
         .unwrap_or(name);
     tmp.strip_prefix(".backup-")
         .and_then(|s| s.strip_suffix(".tmp"))
+        .map(|s| {
+            // A delta being staged: `.backup-<pid>.pages.tmp` and its `.pages-json.tmp`.
+            s.strip_suffix(".pages")
+                .or_else(|| s.strip_suffix(".pages-json"))
+                .unwrap_or(s)
+        })
         .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -324,6 +337,17 @@ pub struct Taken {
     /// The upload to the store, when one was made: `Err` says why it failed. The local copy
     /// stands either way, and the next backup uploads it.
     pub upload: Option<Result<String, String>>,
+    /// What a confirmed upload sent: the whole copy or its changed pages.
+    pub sent: Option<Sent>,
+}
+
+/// What one upload put in the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    /// Bytes of the database file uploaded (`<name>.db` or `<name>.pages`), sidecar excluded.
+    pub bytes: u64,
+    /// The backup the changed pages apply to; `None` for a whole copy.
+    pub base: Option<String>,
 }
 
 /// Take a backup of the database at `cfg.db_path` when a store is configured: write the local
@@ -352,6 +376,7 @@ pub async fn take_requested(
         name: None,
         size_bytes: 0,
         upload: None,
+        sent: None,
     };
     let Some(store_dir) = cfg.backup_uri.as_deref() else {
         return Ok(taken);
@@ -396,18 +421,135 @@ pub async fn take_requested(
         },
     };
     let uploading = std::time::Instant::now();
-    taken.upload = Some(upload(python, cfg, &dir, &name, store_dir, until).await);
+    // The backup before this one, which the store may already hold: the base of a delta.
+    let base = local_names(&dir)
+        .into_iter()
+        .skip_while(|n| *n != name)
+        .nth(1);
+    let pages = match base {
+        Some(base) => stage_delta(&dir, &name, &base, until).await?,
+        None => None,
+    };
+    let delta_seconds = uploading.elapsed().as_secs_f64();
+    let sent = upload(python, cfg, &dir, &name, pages.as_ref(), store_dir, until).await;
+    if let Some(pages) = &pages {
+        pages.discard();
+    }
+    taken.upload = Some(sent.map(|(at, sent)| {
+        taken.sent = Some(sent);
+        at
+    }));
     if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
         let bytes = std::fs::metadata(dir.join(&name))
             .map(|m| m.len())
             .unwrap_or(0);
         barca_model::errln!(
-            "[timing] metadata backup upload: {bytes}-byte copy in {:.3} ms (confirmed={})",
+            "[timing] metadata backup upload: {bytes}-byte copy, {} bytes sent{} in {:.3} ms \
+             ({:.3} ms comparing pages; confirmed={})",
+            taken.sent.as_ref().map_or(0, |s| s.bytes),
+            if taken.sent.as_ref().is_some_and(|s| s.base.is_some()) {
+                " as changed pages"
+            } else {
+                ""
+            },
             uploading.elapsed().as_secs_f64() * 1000.0,
+            delta_seconds * 1000.0,
             matches!(taken.upload, Some(Ok(_)))
         );
     }
     Ok(taken)
+}
+
+/// The changed pages of local backup `name` against local backup `base`, staged beside them
+/// with the sidecar the store gets for them ([`delta`]). `None` when a whole copy is due: no
+/// sidecar for either, a different page size, too many changed pages, or a chain that is long
+/// enough. A failure to stage them is not an error: the whole copy is uploaded instead.
+async fn stage_delta(
+    dir: &Path,
+    name: &str,
+    base: &str,
+    until: Until<'_>,
+) -> Result<Option<StagedPages>, BarcaError> {
+    let (Some(mine), Some(theirs)) = (
+        read_sidecar(&sidecar_path(dir, name)),
+        read_sidecar(&sidecar_path(dir, base)),
+    ) else {
+        return Ok(None);
+    };
+    if theirs
+        .delta
+        .as_ref()
+        .is_some_and(|d| d.depth >= delta::FULL_EVERY)
+    {
+        return Ok(None);
+    }
+    let staged = StagedPages {
+        pages: dir.join(format!(".backup-{}.pages.tmp", std::process::id())),
+        sidecar: dir.join(format!(".backup-{}.pages-json.tmp", std::process::id())),
+    };
+    let Ok(Some(mut differ)) = delta::Differ::open(&dir.join(base), &dir.join(name), &staged.pages)
+    else {
+        staged.discard();
+        return Ok(None);
+    };
+    loop {
+        if let Err(e) = until.check() {
+            drop(differ);
+            staged.discard();
+            return Err(e);
+        }
+        match differ.step(1024) {
+            Ok(false) => tokio::task::yield_now().await,
+            Ok(true) => break,
+            Err(_) => {
+                drop(differ);
+                staged.discard();
+                return Ok(None);
+            }
+        }
+    }
+    let Ok(Some(written)) = differ.finish() else {
+        staged.discard();
+        return Ok(None);
+    };
+    if delta::full_needed(theirs.delta.as_ref(), written.bytes, written.size_bytes) {
+        staged.discard();
+        return Ok(None);
+    }
+    let sidecar = Sidecar {
+        delta: Some(Delta {
+            base: base.to_string(),
+            base_digest: theirs.digest.clone(),
+            page_size: written.page_size,
+            pages: written.pages,
+            size_bytes: written.size_bytes,
+            depth: theirs.delta.as_ref().map_or(0, |d| d.depth) + 1,
+            chain_bytes: theirs.delta.as_ref().map_or(0, |d| d.chain_bytes) + written.bytes,
+        }),
+        ..mine
+    };
+    let written = serde_json::to_vec(&sidecar)
+        .ok()
+        .and_then(|json| std::fs::write(&staged.sidecar, json).ok());
+    if written.is_none() {
+        staged.discard();
+        return Ok(None);
+    }
+    Ok(Some(staged))
+}
+
+/// A backup's changed pages and their sidecar, staged in the local backup directory for one
+/// upload, then removed.
+struct StagedPages {
+    pages: PathBuf,
+    sidecar: PathBuf,
+}
+
+impl StagedPages {
+    fn discard(&self) {
+        let _ = std::fs::remove_file(&self.pages);
+        let _ = std::fs::remove_file(&self.sidecar);
+    }
 }
 
 /// Give the staged copy its name and its sidecar. Returns the name and the size.
@@ -432,6 +574,7 @@ async fn write_local(
         db_format,
         host: Some(writer.host),
         project: Some(writer.project),
+        delta: None,
     };
     let json = serde_json::to_vec(&sidecar).map_err(|e| failed("write a backup sidecar", &e))?;
     let size = std::fs::metadata(staged)
@@ -488,9 +631,10 @@ async fn upload(
     cfg: &ResolvedConfig,
     dir: &Path,
     name: &str,
+    pages: Option<&StagedPages>,
     store_dir: &str,
     until: Until<'_>,
-) -> Result<String, String> {
+) -> Result<(String, Sent), String> {
     let display = crate::transfer::diagnostic_uri(store_dir);
     // A store that is a plain directory (a network share) must be there: a share that is not
     // mounted leaves an empty mount point, and writing into it would put the backup on this
@@ -509,11 +653,35 @@ async fn upload(
         .arg(sidecar_path(dir, name))
         .arg(store_dir)
         .arg(BACKUPS_KEPT.to_string());
+    if let Some(pages) = pages {
+        cmd.arg(&pages.pages).arg(&pages.sidecar);
+    }
     let out = helper(cmd, until)
         .await
         .map_err(|e| format!("backup to {display} failed: {e}"))?;
+    let done = serde_json::from_slice::<Uploaded>(&out).ok();
+    let as_pages = done.as_ref().is_some_and(|d| d.form == "pages");
+    let sent = Sent {
+        bytes: done.as_ref().map_or(0, |d| d.bytes),
+        base: None,
+    };
+    let sent = match pages {
+        Some(pages) if as_pages => {
+            // The store holds this backup as changed pages: its local sidecar says so, so the
+            // next backup knows how long the chain is.
+            let side_tmp = dir.join(format!(".{}.json.tmp", stem(name)));
+            let base = read_sidecar(&pages.sidecar)
+                .and_then(|s| s.delta)
+                .map(|d| d.base);
+            if std::fs::copy(&pages.sidecar, &side_tmp).is_ok() {
+                let _ = std::fs::rename(&side_tmp, sidecar_path(dir, name));
+            }
+            Sent { base, ..sent }
+        }
+        _ => sent,
+    };
     // Backups another writer took after this one's previous backup: two machines on one store.
-    if let Ok(done) = serde_json::from_slice::<Uploaded>(&out)
+    if let Some(done) = &done
         && let Some(newest) = done.others.first()
     {
         let here = Writer::of(&cfg.db_path);
@@ -527,12 +695,23 @@ async fn upload(
     for old in local_names(dir) {
         let _ = std::fs::remove_file(unsent_path(dir, &old));
     }
-    Ok(format!("{}/{name}", display.trim_end_matches('/')))
+    let object = if as_pages {
+        format!("{}.pages", stem(name))
+    } else {
+        name.to_string()
+    };
+    Ok((format!("{}/{object}", display.trim_end_matches('/')), sent))
 }
 
 /// What `barca._state backup` reports.
 #[derive(Debug, Deserialize)]
 struct Uploaded {
+    /// `db` for a whole copy, `pages` for changed pages.
+    #[serde(default)]
+    form: String,
+    /// Bytes of the database file it uploaded.
+    #[serde(default)]
+    bytes: u64,
     /// Backups another writer took after this writer's previous one, newest first.
     #[serde(default)]
     others: Vec<OtherBackup>,
@@ -622,6 +801,10 @@ pub struct BackupEntry {
     pub project: Option<String>,
     /// Whether this host and project directory took it (`null` when the sidecar does not say).
     pub mine: Option<bool>,
+    /// The backup whose database the store's copy is changed pages of (`<name>.pages` in the
+    /// store); `null` when the store holds a whole copy, or none. Additive in 0.52.
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 /// The newest backup another writer took after this writer's newest one, when there is one
@@ -657,12 +840,35 @@ struct StoreBackup {
     name: String,
     size_bytes: u64,
     sidecar: Option<Sidecar>,
+    /// Stored as changed pages (`<name>.pages`), not a whole copy.
+    #[serde(default)]
+    delta: bool,
 }
 
 /// One backup, wherever its copies are.
 struct Found {
     local: Option<(u64, Option<Sidecar>)>,
-    store: Option<(u64, Option<Sidecar>)>,
+    store: Option<Stored>,
+}
+
+/// A backup's copy in the store.
+struct Stored {
+    /// Size of the object: the whole database, or its changed pages.
+    size: u64,
+    sidecar: Option<Sidecar>,
+    /// How it was stored, when it is changed pages: from its sidecar. A `.pages` object whose
+    /// sidecar is missing or says nothing of a base is `Err`, and cannot be restored.
+    delta: Option<Result<Delta, ()>>,
+}
+
+impl Stored {
+    /// The size of the database it stands for.
+    fn db_size(&self) -> u64 {
+        match &self.delta {
+            Some(Ok(d)) => d.size_bytes,
+            _ => self.size,
+        }
+    }
 }
 
 /// Every backup of this environment, local and in the store, merged and newest first. A store
@@ -702,7 +908,13 @@ async fn find(python: &Path, cfg: &ResolvedConfig) -> (BTreeMap<String, Found>, 
                             local: None,
                             store: None,
                         })
-                        .store = Some((b.size_bytes, b.sidecar));
+                        .store = Some(Stored {
+                        size: b.size_bytes,
+                        delta: b
+                            .delta
+                            .then(|| b.sidecar.as_ref().and_then(|s| s.delta.clone()).ok_or(())),
+                        sidecar: b.sidecar,
+                    });
                 }
             }
             Err(why) => store_error = Some(why),
@@ -748,11 +960,11 @@ fn entries(
                 .local
                 .as_ref()
                 .and_then(|(_, s)| s.clone())
-                .or_else(|| f.store.as_ref().and_then(|(_, s)| s.clone()));
+                .or_else(|| f.store.as_ref().and_then(|s| s.sidecar.clone()));
             let agree = match (&f.local, &f.store) {
-                (Some((ls, lside)), Some((ss, sside))) => Some(
-                    ls == ss
-                        && match (lside, sside) {
+                (Some((ls, lside)), Some(stored)) => Some(
+                    *ls == stored.db_size()
+                        && match (lside, &stored.sidecar) {
                             (Some(l), Some(s)) => l.digest == s.digest,
                             _ => true,
                         },
@@ -768,7 +980,12 @@ fn entries(
                     _ => "store",
                 }
                 .to_string(),
-                size_bytes: f.local.as_ref().or(f.store.as_ref()).map_or(0, |(s, _)| *s),
+                size_bytes: f
+                    .local
+                    .as_ref()
+                    .map(|(s, _)| *s)
+                    .or_else(|| f.store.as_ref().map(Stored::db_size))
+                    .unwrap_or(0),
                 run_id: sidecar.as_ref().and_then(|s| s.run_id.clone()),
                 rows: sidecar.as_ref().map(|s| s.rows),
                 digest: sidecar.as_ref().map(|s| s.digest.clone()),
@@ -780,6 +997,12 @@ fn entries(
                 mine: sidecar
                     .as_ref()
                     .and_then(|s| here.is(s.host.as_deref(), s.project.as_deref())),
+                base: f
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.delta.as_ref())
+                    .and_then(|d| d.as_ref().ok())
+                    .map(|d| d.base.clone()),
             }
         })
         .collect();
@@ -895,6 +1118,9 @@ pub async fn restore(
             "local" => std::fs::copy(dir.join(&chosen.name), &staged)
                 .map(drop)
                 .map_err(|e| format!("could not copy {source}: {e}")),
+            _ if copies.store.as_ref().is_some_and(|s| s.delta.is_some()) => {
+                stage_chain(python, cfg, &found, &chosen.name, &staged).await
+            }
             _ => fetch(python, cfg, &chosen.name, &staged).await,
         };
         if let Err(why) = staged_ok {
@@ -1018,6 +1244,103 @@ fn select(backups: &[BackupEntry], sel: &str) -> Result<usize, BarcaError> {
     })
 }
 
+/// Rebuild the store's backup `name`, kept as changed pages, at `staged`: from the newest
+/// whole copy its chain reaches (a local copy with the digest the chain expects, or the store's
+/// whole copy), apply each `.pages` file in order, then check the result against the digest in
+/// `name`'s sidecar. `Err` names the broken or missing link; the caller discards `staged`.
+async fn stage_chain(
+    python: &Path,
+    cfg: &ResolvedConfig,
+    found: &BTreeMap<String, Found>,
+    name: &str,
+    staged: &Path,
+) -> Result<(), String> {
+    let dir = cfg.local_backup_dir();
+    let mut deltas: Vec<(String, Delta)> = Vec::new();
+    let mut current = name.to_string();
+    // The digest `current` must have: the one the delta after it was taken against.
+    let mut expected: Option<String> = None;
+    let local_base = loop {
+        let after = deltas.last().map(|(n, _)| n.clone());
+        if deltas.len() > 4 * delta::FULL_EVERY as usize {
+            return Err(format!(
+                "the chain of changed pages from {name} is longer than barca writes; it is \
+                 damaged"
+            ));
+        }
+        let f = found.get(&current);
+        if let (Some(after), Some(want)) = (&after, &expected) {
+            let local = f.and_then(|f| f.local.as_ref());
+            if local.is_some_and(|(_, side)| side.as_ref().is_some_and(|s| &s.digest == want)) {
+                break true;
+            }
+            let Some(stored) = f.and_then(|f| f.store.as_ref()) else {
+                return Err(format!(
+                    "{after} is stored as the pages that changed since {current}, which is in \
+                     neither the store nor {}",
+                    dir.display()
+                ));
+            };
+            if stored.sidecar.as_ref().map(|s| &s.digest) != Some(want) {
+                return Err(format!(
+                    "{after} is stored as the pages that changed since {current}, but the \
+                     store's {current} is not the database they were taken against"
+                ));
+            }
+        }
+        let Some(stored) = f.and_then(|f| f.store.as_ref()) else {
+            return Err(format!("{current} is not in the store"));
+        };
+        match &stored.delta {
+            None => break false,
+            Some(Err(())) => {
+                return Err(format!(
+                    "the store's {current} is changed pages without a sidecar naming their base"
+                ));
+            }
+            Some(Ok(d)) => {
+                expected = Some(d.base_digest.clone());
+                deltas.push((current.clone(), d.clone()));
+                current = d.base.clone();
+            }
+        }
+    };
+    if local_base {
+        std::fs::copy(dir.join(&current), staged)
+            .map_err(|e| format!("could not copy {}: {e}", dir.join(&current).display()))?;
+    } else {
+        fetch(python, cfg, &current, staged).await?;
+    }
+    let pages = PathBuf::from(format!("{}.pages", staged.display()));
+    for (link, d) in deltas.iter().rev() {
+        let object = format!("{}.pages", stem(link));
+        let applied = match fetch(python, cfg, &object, &pages).await {
+            Ok(()) => delta::apply(&pages, staged, d)
+                .map_err(|e| format!("the store's {object} cannot be applied: {e}")),
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_file(&pages);
+        applied?;
+    }
+    let want = found
+        .get(name)
+        .and_then(|f| f.store.as_ref())
+        .and_then(|s| s.sidecar.as_ref())
+        .map(|s| s.digest.clone())
+        .unwrap_or_default();
+    let got = barca_model::hash::file_sha256(staged)
+        .map_err(|e| format!("could not read {}: {e}", staged.display()))?;
+    if got != want {
+        return Err(format!(
+            "{name} rebuilt from {current} and {} changed-page backups has digest {got}, not \
+             the {want} its sidecar records",
+            deltas.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Download the store's `name` (a backup's `.db`, or its `.pages`) to `staged`.
 async fn fetch(
     python: &Path,
     cfg: &ResolvedConfig,
@@ -1545,7 +1868,8 @@ mod tests {
                 skipped: false,
                 name: None,
                 size_bytes: 0,
-                upload: None
+                upload: None,
+                sent: None
             }
         );
         assert_eq!(local_names(&local), vec![name]);
@@ -1842,6 +2166,289 @@ mod tests {
                 Err(BarcaError::Usage(_))
             ));
         }
+    }
+
+    /// About `mb` megabytes of history, so a one-row change is a small share of the database.
+    async fn with_history(cfg: &ResolvedConfig, mb: usize) {
+        with_runs(cfg, 1).await;
+        let _g = barca_db::db::db_guard().await;
+        let (_db, conn) = barca_db::db::open_conn(&cfg.db_path).await.unwrap();
+        for i in 0..mb * 16 {
+            conn.execute(
+                "INSERT INTO logs (run_id, node_id, seq, line) VALUES ('r', 'n', ?1, \
+                 printf('%.65000c', 'x'))",
+                [i as i64],
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    fn store_dir(cfg: &ResolvedConfig) -> PathBuf {
+        PathBuf::from(cfg.backup_uri.as_ref().unwrap())
+    }
+
+    fn store_sidecar(cfg: &ResolvedConfig, name: &str) -> Sidecar {
+        read_sidecar(&sidecar_path(&store_dir(cfg), name)).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_a_one_row_change_only_the_changed_pages_are_uploaded_and_restore_rebuilds_the_copy()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg(dir.path());
+        let python = python(dir.path());
+        let store = store_dir(&cfg);
+        let local = cfg.local_backup_dir();
+        with_history(&cfg, 4).await;
+        let first = take(&python, &cfg, Some("r1"), Until::done())
+            .await
+            .unwrap();
+        let first_name = first.name.clone().unwrap();
+        // No base yet: a whole copy.
+        assert_eq!(first.sent.as_ref().unwrap().base, None);
+        assert!(store.join(&first_name).is_file());
+        assert!(store_sidecar(&cfg, &first_name).delta.is_none());
+        let mut names = vec![first_name.clone()];
+        for i in 0..3 {
+            barca_db::db::create_run(
+                &cfg.db_path,
+                &format!("one-{i}"),
+                "get",
+                "[]",
+                None,
+                Some(1),
+            )
+            .await
+            .unwrap();
+            let taken = take(&python, &cfg, Some("r"), Until::done()).await.unwrap();
+            let name = taken.name.clone().unwrap();
+            let sent = taken.sent.clone().unwrap();
+            assert_eq!(sent.base.as_deref(), Some(names.last().unwrap().as_str()));
+            // A one-row change is a few pages of a database of megabytes.
+            assert!(
+                sent.bytes * 50 < taken.size_bytes,
+                "{} of {} bytes",
+                sent.bytes,
+                taken.size_bytes
+            );
+            let pages = store.join(format!("{}.pages", stem(&name)));
+            assert_eq!(std::fs::metadata(&pages).unwrap().len(), sent.bytes);
+            assert!(!store.join(&name).exists());
+            let side = store_sidecar(&cfg, &name);
+            let d = side.delta.clone().unwrap();
+            assert_eq!(d.depth, i + 1);
+            // The local copy is whole, and its sidecar says how the store holds it.
+            assert_eq!(read_sidecar(&sidecar_path(&local, &name)).unwrap(), side);
+            assert_eq!(
+                side.digest,
+                barca_model::hash::file_sha256(&local.join(&name)).unwrap()
+            );
+            names.push(name);
+        }
+        let listed = list(&python, &cfg).await.unwrap();
+        let newest = &listed.backups[0];
+        assert_eq!(newest.base.as_deref(), Some(names[2].as_str()));
+        assert_eq!(newest.agree, Some(true));
+        assert_eq!(listed.backups[3].base, None);
+        // From the store alone: whole copy plus three deltas, the digest of the local copy.
+        let want = barca_model::hash::file_sha256(&local.join(&names[3])).unwrap();
+        for n in &names {
+            std::fs::remove_file(local.join(n)).unwrap();
+            std::fs::remove_file(sidecar_path(&local, n)).unwrap();
+        }
+        let restored = restore(&python, &cfg, None).await.unwrap();
+        assert_eq!(
+            (restored.restored.as_str(), restored.from.as_str()),
+            (names[3].as_str(), "store")
+        );
+        assert_eq!(barca_db::db::count_runs(&cfg.db_path).await.unwrap(), 4);
+        // What restore put in place is the backup, byte for byte, before any migration wrote.
+        let staged = dir.path().join("rebuilt.db");
+        let found = find(&python, &cfg).await.0;
+        stage_chain(&python, &cfg, &found, &names[3], &staged)
+            .await
+            .unwrap();
+        assert_eq!(barca_model::hash::file_sha256(&staged).unwrap(), want);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_or_damaged_link_is_refused_and_nothing_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg(dir.path());
+        let python = python(dir.path());
+        let store = store_dir(&cfg);
+        let local = cfg.local_backup_dir();
+        with_history(&cfg, 2).await;
+        let mut names = Vec::new();
+        for i in 0..3 {
+            barca_db::db::create_run(&cfg.db_path, &format!("x{i}"), "get", "[]", None, Some(1))
+                .await
+                .unwrap();
+            names.push(
+                take(&python, &cfg, None, Until::done())
+                    .await
+                    .unwrap()
+                    .name
+                    .unwrap(),
+            );
+        }
+        for n in &names {
+            std::fs::remove_file(local.join(n)).unwrap();
+            std::fs::remove_file(sidecar_path(&local, n)).unwrap();
+        }
+        let before = std::fs::read(&cfg.db_path).unwrap();
+        // A damaged delta: one byte of a page flipped. (Its last in the chain: a later delta
+        // that rewrites the same page would hide damage to an earlier one, and the result
+        // would still be the backup.)
+        let newest = store.join(format!("{}.pages", stem(&names[2])));
+        let good_newest = std::fs::read(&newest).unwrap();
+        let mut bad = good_newest.clone();
+        let at = bad.len() - 10;
+        bad[at] ^= 0xff;
+        std::fs::write(&newest, &bad).unwrap();
+        match restore(&python, &cfg, Some("1")).await {
+            Err(BarcaError::Usage(msg)) => {
+                assert!(msg.contains("Nothing was changed"), "{msg}");
+                assert!(msg.contains("digest"), "{msg}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read(&cfg.db_path).unwrap(), before);
+        std::fs::write(&newest, &good_newest).unwrap();
+        // Truncated, in the middle of the chain.
+        let middle = store.join(format!("{}.pages", stem(&names[1])));
+        let good = std::fs::read(&middle).unwrap();
+        std::fs::write(&middle, &good[..good.len() - 1]).unwrap();
+        match restore(&python, &cfg, Some("1")).await {
+            Err(BarcaError::Usage(msg)) => assert!(msg.contains("truncated"), "{msg}"),
+            other => panic!("{other:?}"),
+        }
+        std::fs::write(&middle, &good).unwrap();
+        // The whole copy at the root gone.
+        std::fs::remove_file(store.join(&names[0])).unwrap();
+        std::fs::remove_file(sidecar_path(&store, &names[0])).unwrap();
+        match restore(&python, &cfg, Some("1")).await {
+            Err(BarcaError::Usage(msg)) => {
+                assert!(msg.contains(&names[0]), "{msg}");
+                assert!(msg.contains("neither the store nor"), "{msg}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read(&cfg.db_path).unwrap(), before);
+        assert!(!Path::new(&format!("{}.pre-restore", cfg.db_path)).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pruning_keeps_every_base_a_kept_delta_needs_and_the_chain_restarts_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg(dir.path());
+        let python = python(dir.path());
+        let store = store_dir(&cfg);
+        with_history(&cfg, 1).await;
+        let mut taken = Vec::new();
+        for i in 0..(delta::FULL_EVERY + 3) {
+            barca_db::db::create_run(&cfg.db_path, &format!("p{i}"), "get", "[]", None, Some(1))
+                .await
+                .unwrap();
+            taken.push(take(&python, &cfg, None, Until::done()).await.unwrap());
+        }
+        let bases: Vec<Option<String>> = taken
+            .iter()
+            .map(|t| t.sent.as_ref().unwrap().base.clone())
+            .collect();
+        // One whole copy, FULL_EVERY deltas, then whole again.
+        let whole: Vec<usize> = (0..bases.len()).filter(|&i| bases[i].is_none()).collect();
+        assert_eq!(whole, vec![0, delta::FULL_EVERY as usize + 1]);
+        // In the store: the five newest, and every backup a kept delta needs.
+        let listed = list(&python, &cfg).await.unwrap();
+        let in_store: Vec<&BackupEntry> = listed
+            .backups
+            .iter()
+            .filter(|b| b.location != "local")
+            .collect();
+        let names: std::collections::HashSet<&str> =
+            in_store.iter().map(|b| b.name.as_str()).collect();
+        for b in &in_store {
+            if let Some(base) = &b.base {
+                assert!(
+                    names.contains(base.as_str()),
+                    "{} lost its base {base}",
+                    b.name
+                );
+            }
+        }
+        // The five newest are the newest whole copy, the delta after it, and the old chain's
+        // last three deltas, which need the rest of that chain down to its whole copy.
+        assert_eq!(in_store.len(), taken.len());
+        // Every kept backup restores from the store alone.
+        for b in &in_store {
+            let _ = std::fs::remove_file(cfg.local_backup_dir().join(&b.name));
+        }
+        let restored = restore(&python, &cfg, Some("5")).await.unwrap();
+        assert_eq!(restored.from, "store");
+        // Once the five newest are past the old chain, all of it goes.
+        for i in 0..3 {
+            barca_db::db::create_run(&cfg.db_path, &format!("q{i}"), "get", "[]", None, Some(1))
+                .await
+                .unwrap();
+            take(&python, &cfg, None, Until::done()).await.unwrap();
+        }
+        let listed = list(&python, &cfg).await.unwrap();
+        let left: Vec<&BackupEntry> = listed
+            .backups
+            .iter()
+            .filter(|b| b.location != "local")
+            .collect();
+        assert_eq!(left.len(), BACKUPS_KEPT, "{left:?}");
+        let root = taken[delta::FULL_EVERY as usize + 1].name.clone().unwrap();
+        assert_eq!(left.last().unwrap().name, root);
+        assert!(store.join(&root).is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_whole_copy_an_older_barca_wrote_still_lists_and_restores() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg(dir.path());
+        let python = python(dir.path());
+        let store = store_dir(&cfg);
+        with_runs(&cfg, 2).await;
+        // What 0.51 wrote: a whole copy and a sidecar with no `delta`, in the store only.
+        std::fs::create_dir_all(&store).unwrap();
+        let name = "2026-10-14T18-02-11.482Z-3f9a1c2e.db";
+        {
+            let _lock = barca_db::db::lock_db(&cfg.db_path).await.unwrap();
+            barca_db::db::fold_log(&cfg.db_path).await.unwrap();
+        }
+        std::fs::copy(&cfg.db_path, store.join(name)).unwrap();
+        let digest = barca_model::hash::file_sha256(&store.join(name)).unwrap();
+        std::fs::write(
+            sidecar_path(&store, name),
+            format!(
+                r#"{{"run_id": null, "rows": 4, "digest": "{digest}", "barca_version": "0.51.1", "db_format": 1, "host": "elsewhere", "project": "/p"}}"#
+            ),
+        )
+        .unwrap();
+        let listed = list(&python, &cfg).await.unwrap();
+        assert_eq!(listed.backups.len(), 1);
+        assert_eq!(listed.backups[0].base, None);
+        assert_eq!(listed.backups[0].location, "store");
+        with_runs(&cfg, 1).await;
+        let restored = restore(&python, &cfg, None).await.unwrap();
+        assert_eq!(
+            (restored.restored.as_str(), restored.from.as_str()),
+            (name, "store")
+        );
+        assert_eq!(barca_db::db::count_runs(&cfg.db_path).await.unwrap(), 2);
+        // A backup after it uses it as a base only when this machine has the local copy: here
+        // it has none, so the next backup is whole.
+        with_runs(&cfg, 1).await;
+        let next = take(&python, &cfg, None, Until::done()).await.unwrap();
+        assert_eq!(next.sent.unwrap().base, None);
     }
 
     #[cfg(unix)]
