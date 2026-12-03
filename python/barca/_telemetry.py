@@ -102,9 +102,10 @@ class Execution:
                 child_of=Context(
                     trace_id=trace_id,
                     span_id=context["parent_id"],
-                    # Keep: a job's trace is not a sampled request (as the coordinator's spans).
-                    sampling_priority=2,
-                    meta={"_dd.p.dm": "-4"},
+                    # The coordinator's decision for the step's trace: keep (2), unless
+                    # DD_TRACE_SAMPLE_RATE sampled it out (-1); the spans of one trace agree.
+                    sampling_priority=int(context.get("sampling_priority", 2)),
+                    meta={"_dd.p.dm": str(context.get("decision_maker", "-4"))},
                 ),
                 service=service,
                 resource=context.get("resource") or step.get("node_id", "unknown"),

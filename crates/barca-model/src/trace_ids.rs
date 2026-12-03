@@ -80,3 +80,67 @@ pub fn log_ids(run_id: &str, node: Option<&str>) -> (u64, u64) {
         None => (trace_id(run_id), run_span_id(run_id)),
     }
 }
+
+/// How a trace is kept: Datadog's sampling priority and decision maker (`_dd.p.dm`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sampling {
+    /// `_sampling_priority_v1`: 2 keeps the trace, -1 drops it after the Agent has counted it
+    /// in the trace metrics.
+    pub priority: i32,
+    /// `_dd.p.dm`: `-4` (kept by the user: every trace) or `-3` (a sampling rule).
+    pub decision_maker: &'static str,
+    /// `_dd.rule_psr`: the rate the rule applied, when one did.
+    pub rate: Option<f64>,
+}
+
+/// Every trace kept: a run's, and a step's when no sample rate is set.
+pub const KEEP: Sampling = Sampling {
+    priority: 2,
+    decision_maker: "-4",
+    rate: None,
+};
+
+/// Datadog's sampling hash (the Knuth factor the tracers and the Agent share).
+const KNUTH_FACTOR: u64 = 1_111_111_111_111_111_111;
+
+/// Whether a step's trace is kept under `DD_TRACE_SAMPLE_RATE` = `rate`, decided from its
+/// trace id (the lower 64 bits) as Datadog's tracers decide, so the coordinator's `barca.step`
+/// and the worker's Python spans make the same choice without a message. No rate keeps it.
+pub fn step_sampling(trace_id: u64, rate: Option<f64>) -> Sampling {
+    let Some(rate) = rate else {
+        return KEEP;
+    };
+    let keep = if rate >= 1.0 {
+        true
+    } else if rate <= 0.0 {
+        false
+    } else {
+        trace_id.wrapping_mul(KNUTH_FACTOR) as f64 <= rate * u64::MAX as f64
+    };
+    Sampling {
+        priority: if keep { 2 } else { -1 },
+        decision_maker: "-3",
+        rate: Some(rate),
+    }
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+
+    #[test]
+    fn no_rate_keeps_every_trace_and_a_rate_keeps_about_that_share() {
+        assert_eq!(step_sampling(42, None), KEEP);
+        assert_eq!(step_sampling(42, Some(1.0)).priority, 2);
+        assert_eq!(step_sampling(42, Some(0.0)).priority, -1);
+        let kept = (0..10_000)
+            .filter(|i| {
+                step_sampling(step_trace_id("r", &format!("p.py:a[k={i}]")), Some(0.25)).priority
+                    == 2
+            })
+            .count();
+        assert!((2_200..2_800).contains(&kept), "{kept}");
+        let rule = step_sampling(7, Some(0.5));
+        assert_eq!((rule.decision_maker, rule.rate), ("-3", Some(0.5)));
+    }
+}

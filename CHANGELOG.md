@@ -8,6 +8,17 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- **Datadog: `DD_TRACE_SAMPLE_RATE` now samples step traces (#845).** It was ignored, and every
+  step trace was kept. Set from 0 to 1, it keeps that share of the step traces, decided from
+  the trace id as Datadog's tracers decide, so a step's Python spans follow its `barca.step`
+  span (`_dd.p.dm:-3`, `_dd.rule_psr`). Every trace is still sent, the ones sampled out with
+  priority -1, so the Agent's trace metrics per asset stay exact; run traces are always kept.
+  An environment that sets `DD_TRACE_SAMPLE_RATE` for its other services now samples barca's
+  steps too: unset it for barca, or set it to `1`, to keep every step trace as before. A value
+  that is not a number from 0 to 1 is a warning and keeps every trace.
+
 ### Features
 
 - **A served run reports its time in the queue and waiting for capacity (#951).** `timings`
@@ -58,6 +69,16 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   depends on, `barca state backups --json` adds `base`, and local copies stay whole. The local
   copy and its hash still read the whole database. An older barca sees only the whole copies
   (`barca docs backup`).
+- **Datadog: a run's step traces go through one bounded queue, several to a request (#845).**
+  Each step that ended opened its own connection to the Agent in a task of its own, with no
+  limit, so a 20,000-key run against a slow Agent held thousands of connections and tasks.
+  Step traces now wait in a queue of 1,024 per run, sent one request at a time with every
+  trace waiting (up to 256), each request with 3 seconds. When the queue is full a step's
+  trace is dropped and counted instead of waited for: stderr says so once, and the run span
+  carries `barca.traces.dropped`. A run's end waits at most 2 seconds for the queue before
+  sending its own trace, and sends it with any step the live path did not in one request.
+  Measured with an Agent that never answers and ddtrace off in the workers: a 20-key run
+  finishes 3 seconds after its steps, as before. `barca docs telemetry`, Limits.
 
 ## 0.51.1 (2026-12-03)
 

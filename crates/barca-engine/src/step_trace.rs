@@ -3,7 +3,7 @@
 //! worker loop attaches it to each step it sends; the Datadog exporter
 //! (`barca_service::telemetry::datadog`) sends the traces themselves.
 
-use barca_model::trace_ids::{step_span_id, step_trace_id, step_trace_id_high};
+use barca_model::trace_ids::{step_sampling, step_span_id, step_trace_id, step_trace_id_high};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -147,6 +147,9 @@ pub struct StepTrace {
     pub project: Option<String>,
     pub job: String,
     pub nodes: HashMap<String, Arc<NodeContext>>,
+    /// `DD_TRACE_SAMPLE_RATE`: the share of step traces kept, when set. A worker's Python
+    /// spans follow the same decision as the step's `barca.step` span.
+    pub sample_rate: Option<f64>,
 }
 
 impl StepTrace {
@@ -156,11 +159,13 @@ impl StepTrace {
         run_id: &str,
         service: String,
         project: Option<String>,
+        sample_rate: Option<f64>,
     ) -> Self {
         Self {
             run_id: run_id.to_string(),
             service,
             project,
+            sample_rate,
             job: job.to_string(),
             nodes: node_contexts(dag)
                 .into_iter()
@@ -195,14 +200,18 @@ impl StepTrace {
         if let Some(project) = &self.project {
             tags.insert("barca.project".into(), json!(project));
         }
+        let trace_id = step_trace_id(&self.run_id, &display);
+        let sampling = step_sampling(trace_id, self.sample_rate);
         json!({
-            "trace_id": step_trace_id(&self.run_id, &display),
+            "trace_id": trace_id,
             "trace_id_high": step_trace_id_high(&self.run_id, &display),
             "parent_id": step_span_id(&self.run_id, &display),
             "service": self.service,
             "resource": node.name,
             "tags": tags,
             "attempt": attempt,
+            "sampling_priority": sampling.priority,
+            "decision_maker": sampling.decision_maker,
         })
     }
 }

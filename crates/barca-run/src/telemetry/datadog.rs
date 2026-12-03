@@ -19,12 +19,16 @@
 //! with 20,000 traces behind it. A cached or skipped step sends nothing; the run span counts
 //! them. A run's traces share `barca.run_id`.
 //!
-//! A step's trace is sent when the step ends ([`Dispatch::step_finished`],
-//! [`Dispatch::step_failed`]), in the background, so a failure is in Datadog seconds after it
-//! happens and a killed run has sent every step that finished. The run's trace goes at the end
-//! of the run ([`Integration::export`]), which also sends any step the live path did not. Each
-//! goes to the Agent's trace intake as JSON over plain HTTP, the same place `ddtrace` sends
-//! to, so nothing but the Agent is needed.
+//! A step's trace is queued when the step ends ([`Dispatch::step_finished`],
+//! [`Dispatch::step_failed`]) and one background sender per run delivers the queue, each
+//! request carrying every trace waiting at the time, so a failure is in Datadog seconds after
+//! it happens and a killed run has sent every step that finished. The queue is bounded
+//! ([`QUEUE_TRACES`]): when the Agent cannot keep up a step's trace is dropped and counted,
+//! never waited for, and a run's memory does not grow with its steps' spans. The run's trace
+//! goes at the end of the run ([`Integration::export`]), after the queue has drained (bounded
+//! by [`FLUSH_TIMEOUT`]), with any step the live path did not send. Each request goes to the
+//! Agent's trace intake as JSON over plain HTTP, the same place `ddtrace` sends to, so nothing
+//! but the Agent is needed.
 //!
 //! Settings are Datadog's own environment variables:
 //!
@@ -36,18 +40,23 @@
 //!   whole stack;
 //! - `DD_SERVICE` (default `barca`), `DD_ENV`, `DD_VERSION`;
 //! - `DD_TAGS` (`key:value` pairs separated by commas or spaces), added to every span;
+//! - `DD_TRACE_SAMPLE_RATE` (0 to 1): the share of step traces kept (run traces are always
+//!   kept); the Agent still counts the others in the trace metrics;
 //! - DogStatsD for `barca serve` metrics: see [`super::dogstatsd`].
 
 use super::dogstatsd;
 use super::{Integration, NodeContext, RunReport, ServerReport, StepOutcome, StepReport};
 use barca_engine::step_trace::{StepTrace, node_meta};
 pub use barca_model::trace_ids::step_trace_ref;
+use barca_model::trace_ids::{KEEP, Sampling, step_sampling};
 pub(crate) use barca_model::trace_ids::{
     run_span_id, step_span_id, step_trace_id, step_trace_id_high, trace_id, trace_id_high,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The trace intake. It takes JSON (by `Content-Type`) as well as `ddtrace`'s msgpack.
@@ -56,6 +65,15 @@ const INTAKE_PATH: &str = "/v0.4/traces";
 /// oversized payload makes the Agent refuse the trace, which loses the failed step.
 const MAX_MESSAGE_CHARS: usize = 2000;
 const MAX_STACK_CHARS: usize = 4000;
+/// How many step traces of a run may wait for the Agent. Past it a step's trace is dropped and
+/// counted: a slow or stalled Agent never holds a step up, and memory does not grow with a run.
+pub(crate) const QUEUE_TRACES: usize = 1024;
+/// The most traces one request carries, and the size past which no more are added.
+const BATCH_TRACES: usize = 256;
+const BATCH_BYTES: usize = 1 << 20;
+/// How long the end of a run waits for the step traces still queued before sending its own,
+/// within the run's [`super::EXPORT_TIMEOUT`].
+pub(crate) const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) use barca_engine::step_trace::BARCA_VERSION;
 
 /// The first `max_chars` characters of `text`, marked when something was dropped.
@@ -97,6 +115,8 @@ pub struct Datadog {
     project: Option<String>,
     /// Where `barca serve` metrics go, or why that is not configured right.
     statsd: Result<dogstatsd::Target, String>,
+    /// `DD_TRACE_SAMPLE_RATE`: the share of step traces kept, when set.
+    sample_rate: Option<f64>,
 }
 
 pub(crate) fn env_var(name: &str) -> Option<String> {
@@ -176,6 +196,28 @@ pub(crate) fn parse_tags(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `DD_TRACE_SAMPLE_RATE` read: a number from 0 to 1, else `Err` with what is wrong.
+fn sample_rate_from(raw: Option<&str>) -> Result<Option<f64>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.parse::<f64>() {
+        Ok(rate) if (0.0..=1.0).contains(&rate) => Ok(Some(rate)),
+        _ => Err(format!(
+            "DD_TRACE_SAMPLE_RATE={raw} is not a number from 0 to 1; every step trace is kept"
+        )),
+    }
+}
+
+/// `DD_TRACE_SAMPLE_RATE`: the share of step traces kept. A malformed value keeps every trace
+/// and is a warning, once: sampling is never a reason to switch tracing off.
+pub(crate) fn sample_rate_from_env() -> Option<f64> {
+    sample_rate_from(env_var("DD_TRACE_SAMPLE_RATE").as_deref()).unwrap_or_else(|problem| {
+        barca_compile::warnings::warn_once(&format!("telemetry 'datadog': {problem}"));
+        None
+    })
+}
+
 /// `DD_TRACE_ENABLED`: on when unset, and when set only for `true` or `1` (any case). This is
 /// what Python's `ddtrace` does, so `false`, `0`, `no`, `off` and an empty value all silence
 /// barca together with the services around it.
@@ -183,34 +225,205 @@ fn tracing_enabled(raw: Option<&str>) -> bool {
     raw.is_none_or(|v| v.eq_ignore_ascii_case("true") || v == "1")
 }
 
-/// The steps of a run whose traces the live path sent (or is sending), so the end-of-run
-/// export sends only the run's own trace and the steps nobody sent.
+/// What the live path did for one run, shared by its sender and the end of the run.
 #[derive(Default)]
-struct Sent {
-    steps: HashSet<String>,
-    deliveries: Vec<tokio::task::JoinHandle<()>>,
+struct Live {
+    /// Steps whose traces were queued or dropped: the end of the run sends only the others.
+    steps: Mutex<HashSet<String>>,
+    /// Traces queued or in flight.
+    pending: AtomicUsize,
+    /// Woken when `pending` reaches zero.
+    idle: tokio::sync::Notify,
+    /// Traces dropped because [`QUEUE_TRACES`] were already waiting, and the first of them.
+    dropped: AtomicUsize,
+    first_dropped: Mutex<Option<String>>,
 }
 
-fn sent() -> &'static Mutex<HashMap<String, Sent>> {
-    static SENT: OnceLock<Mutex<HashMap<String, Sent>>> = OnceLock::new();
-    SENT.get_or_init(Default::default)
-}
+impl Live {
+    fn note(&self, node_id: String) {
+        if let Ok(mut steps) = self.steps.lock() {
+            steps.insert(node_id);
+        }
+    }
 
-fn note_sent(run_id: &str, node_id: String, delivery: tokio::task::JoinHandle<()>) {
-    if let Ok(mut all) = sent().lock() {
-        let run = all.entry(run_id.to_string()).or_default();
-        run.steps.insert(node_id);
-        run.deliveries.push(delivery);
+    /// `n` traces left the queue, delivered or not.
+    fn done(&self, n: usize) {
+        if self.pending.fetch_sub(n, Ordering::SeqCst) == n {
+            self.idle.notify_waiters();
+        }
+    }
+
+    /// Wait until nothing is queued or in flight.
+    async fn flush(&self) {
+        loop {
+            let idle = self.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if self.pending.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            idle.await;
+        }
     }
 }
 
-/// What the live path sent for run `run_id`; forgets the run.
-fn take_sent(run_id: &str) -> Sent {
-    sent()
+fn live_runs() -> &'static Mutex<HashMap<String, Arc<Live>>> {
+    static LIVE: OnceLock<Mutex<HashMap<String, Arc<Live>>>> = OnceLock::new();
+    LIVE.get_or_init(Default::default)
+}
+
+/// The live path of run `run_id`; forgets the run.
+fn take_live(run_id: &str) -> Option<Arc<Live>> {
+    live_runs()
         .lock()
         .ok()
         .and_then(|mut all| all.remove(run_id))
-        .unwrap_or_default()
+}
+
+/// One run's queue of step traces and the task that sends it.
+struct Queue {
+    tx: tokio::sync::mpsc::Sender<Queued>,
+    live: Arc<Live>,
+}
+
+/// A step's trace ready to send: its spans as a JSON array.
+struct Queued {
+    node_id: String,
+    trace: Vec<u8>,
+}
+
+impl std::fmt::Debug for Queue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Queue")
+            .field("pending", &self.live.pending.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Queue {
+    /// The queue of run `run_id` and its sender, on the current runtime; `None` without one
+    /// (a test's sync caller), and then the end of the run sends every step.
+    fn start(exporter: Arc<Datadog>, run_id: &str) -> Option<Self> {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let (tx, rx) = tokio::sync::mpsc::channel(QUEUE_TRACES);
+        let live = Arc::new(Live::default());
+        if let Ok(mut all) = live_runs().lock() {
+            all.insert(run_id.to_string(), Arc::clone(&live));
+        }
+        runtime.spawn(deliver(exporter, Arc::clone(&live), rx));
+        Some(Self { tx, live })
+    }
+
+    /// Queue `trace`, or drop and count it when the queue is full. Never waits.
+    fn push(&self, node_id: String, trace: Vec<u8>) {
+        self.live.note(node_id.clone());
+        self.live.pending.fetch_add(1, Ordering::SeqCst);
+        if let Err(refused) = self.tx.try_send(Queued { node_id, trace }) {
+            let node_id = match refused {
+                tokio::sync::mpsc::error::TrySendError::Full(q)
+                | tokio::sync::mpsc::error::TrySendError::Closed(q) => q.node_id,
+            };
+            self.live.dropped.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut first) = self.live.first_dropped.lock() {
+                first.get_or_insert(node_id);
+            }
+            self.live.done(1);
+        }
+    }
+}
+
+/// Send a run's queued step traces until the run's [`Dispatch`] is gone: each request takes
+/// what is waiting (up to [`BATCH_TRACES`] and [`BATCH_BYTES`]) and has
+/// [`super::EXPORT_TIMEOUT`]. One request is in flight at a time.
+async fn deliver(
+    exporter: Arc<Datadog>,
+    live: Arc<Live>,
+    mut rx: tokio::sync::mpsc::Receiver<Queued>,
+) {
+    while let Some(first) = rx.recv().await {
+        let mut bytes = first.trace.len();
+        let mut batch = vec![first];
+        while batch.len() < BATCH_TRACES && bytes < BATCH_BYTES {
+            let Ok(next) = rx.try_recv() else {
+                break;
+            };
+            bytes += next.trace.len();
+            batch.push(next);
+        }
+        let traces: Vec<&[u8]> = batch.iter().map(|q| q.trace.as_slice()).collect();
+        let result = tokio::time::timeout(
+            super::EXPORT_TIMEOUT,
+            exporter.send(&request_body(&traces), traces.len()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "no reply within {}s",
+                super::EXPORT_TIMEOUT.as_secs()
+            ))
+        });
+        let what = match batch.len() {
+            1 => format!("step {}", batch[0].node_id),
+            n => format!("step {} and {} more", batch[0].node_id, n - 1),
+        };
+        super::delivered("datadog", &what, result);
+        live.done(batch.len());
+    }
+}
+
+/// A request body of `traces`, each a JSON array of spans: `[[...],[...]]`.
+fn request_body(traces: &[&[u8]]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(traces.iter().map(|t| t.len() + 1).sum::<usize>() + 2);
+    body.push(b'[');
+    for (i, trace) in traces.iter().enumerate() {
+        if i > 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(trace);
+    }
+    body.push(b']');
+    body
+}
+
+/// `traces` in request-sized groups: at most [`BATCH_TRACES`] each, and no more once one
+/// reaches [`BATCH_BYTES`].
+fn batches(traces: &[Vec<u8>]) -> Vec<Vec<&[u8]>> {
+    let mut out: Vec<Vec<&[u8]>> = Vec::new();
+    let mut bytes = 0;
+    for trace in traces {
+        match out.last_mut() {
+            Some(last) if last.len() < BATCH_TRACES && bytes < BATCH_BYTES => {
+                bytes += trace.len();
+                last.push(trace);
+            }
+            _ => {
+                bytes = trace.len();
+                out.push(vec![trace]);
+            }
+        }
+    }
+    out
+}
+
+/// Whether the last run's live path dropped traces: the warning is printed when dropping
+/// starts, not on every run, like a delivery failure.
+static DROPPING: AtomicBool = AtomicBool::new(false);
+
+/// Say once, when it starts, that the Agent did not keep up and traces were dropped.
+fn report_dropped(run_id: &str, dropped: usize, first: Option<&str>) {
+    if dropped == 0 {
+        DROPPING.store(false, Ordering::SeqCst);
+        return;
+    }
+    if !DROPPING.swap(true, Ordering::SeqCst) {
+        let first = first
+            .map(|f| format!(", the first {f}"))
+            .unwrap_or_default();
+        barca_model::errln!(
+            "[barca] warning: telemetry 'datadog' dropped {dropped} step traces of run \
+             {run_id}{first}: {QUEUE_TRACES} were already waiting for the Agent"
+        );
+    }
 }
 
 /// The steps of `run` whose traces the end of the run sends: those that ran or failed and
@@ -231,7 +444,7 @@ pub(crate) fn service_from_env() -> String {
 
 /// One run's live exporter: it tells each worker the trace its `barca.execute` span joins,
 /// and sends a step's trace the moment the step ends.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Dispatch {
     /// What each step sent to a worker carries; the worker loop holds it too.
     trace: Arc<StepTrace>,
@@ -240,6 +453,8 @@ pub(crate) struct Dispatch {
     /// `None` when `DD_TRACE_ENABLED` switches tracing off or the settings are malformed;
     /// the configured integration has already said so.
     exporter: Option<Arc<Datadog>>,
+    /// The run's queue of step traces, started by the first step that ends.
+    queue: OnceLock<Option<Queue>>,
 }
 
 impl Dispatch {
@@ -262,9 +477,11 @@ impl Dispatch {
                 run_id,
                 service_from_env(),
                 project_from_cwd(),
+                sample_rate_from_env(),
             )),
             upstream,
             exporter: Datadog::from_env().ok().flatten().map(Arc::new),
+            queue: OnceLock::new(),
         }
     }
 
@@ -376,29 +593,19 @@ impl Dispatch {
         step
     }
 
-    /// Send `step`'s trace in the background. Without a runtime to run it on (a test's sync
-    /// caller) nothing is sent here, and the end of the run sends it.
+    /// Queue `step`'s trace for the run's sender. Never waits: a full queue drops it.
     fn send(&self, step: StepReport) {
-        let Some(exporter) = self.exporter.clone() else {
+        let Some(exporter) = &self.exporter else {
             return;
         };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let queue = self
+            .queue
+            .get_or_init(|| Queue::start(Arc::clone(exporter), &self.trace.run_id));
+        let Some(queue) = queue else {
             return;
         };
-        let body = exporter.step_trace(&self.trace.run_id, &self.trace.job, &step);
-        let what = format!("step {}", step.node_id);
-        let delivery = runtime.spawn(async move {
-            let result = tokio::time::timeout(super::EXPORT_TIMEOUT, exporter.send(&body))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(format!(
-                        "no reply within {}s",
-                        super::EXPORT_TIMEOUT.as_secs()
-                    ))
-                });
-            super::delivered("datadog", &what, result);
-        });
-        note_sent(&self.trace.run_id, step.node_id, delivery);
+        let trace = exporter.step_trace(&self.trace.run_id, &self.trace.job, &step);
+        queue.push(step.node_id, trace);
     }
 }
 
@@ -508,7 +715,7 @@ impl Datadog {
     }
 
     /// `barca.run`: what ran, how it ended and, when it failed, which asset failed first.
-    fn root_span(&self, run: &RunReport) -> Value {
+    fn root_span(&self, run: &RunReport, dropped: usize) -> Value {
         let subject = if !run.targets.is_empty() {
             run.targets.join(",")
         } else if !run.files.is_empty() {
@@ -595,6 +802,9 @@ impl Datadog {
             "barca.steps.skipped".into(),
             json!(count(StepOutcome::Skipped)),
         );
+        if dropped > 0 {
+            metrics.insert("barca.traces.dropped".into(), json!(dropped));
+        }
         self.finish(
             &run.run_id,
             Span {
@@ -655,36 +865,52 @@ impl Datadog {
         )
     }
 
-    /// One trace as a request body, `[[root, ...]]`. The root carries what Datadog reads from
-    /// a trace's first span: the sampling decision (keep: these are jobs, not sampled
-    /// requests) and the trace id's upper half.
-    fn trace_body(&self, mut spans: Vec<Value>, trace_id_high: u64) -> Vec<u8> {
+    /// One trace, `[root, ...]` (a request body holds several: [`request_body`]). The root
+    /// carries what Datadog reads from a trace's first span: the sampling decision and the
+    /// trace id's upper half.
+    fn trace_spans(
+        &self,
+        mut spans: Vec<Value>,
+        trace_id_high: u64,
+        sampling: Sampling,
+    ) -> Vec<u8> {
         if let Some(root) = spans.first_mut() {
             root["meta"]["_dd.p.tid"] = json!(format!("{trace_id_high:016x}"));
-            root["meta"]["_dd.p.dm"] = json!("-4");
-            root["metrics"]["_sampling_priority_v1"] = json!(2);
+            root["meta"]["_dd.p.dm"] = json!(sampling.decision_maker);
+            root["metrics"]["_sampling_priority_v1"] = json!(sampling.priority);
+            if let Some(rate) = sampling.rate {
+                root["metrics"]["_dd.rule_psr"] = json!(rate);
+            }
         }
-        serde_json::to_vec(&json!([spans])).unwrap_or_default()
+        serde_json::to_vec(&Value::Array(spans)).unwrap_or_default()
     }
 
-    /// The run's own trace: its `barca.run` span.
-    pub(crate) fn run_trace(&self, run: &RunReport) -> Vec<u8> {
-        self.trace_body(vec![self.root_span(run)], trace_id_high(&run.run_id))
+    /// The run's own trace: its `barca.run` span, always kept (these are jobs, not sampled
+    /// requests). `dropped` counts the step traces the live path could not queue.
+    pub(crate) fn run_trace(&self, run: &RunReport, dropped: usize) -> Vec<u8> {
+        self.trace_spans(
+            vec![self.root_span(run, dropped)],
+            trace_id_high(&run.run_id),
+            KEEP,
+        )
     }
 
-    /// A step's trace: its `barca.step` span (the worker's Python spans join it on their own).
+    /// A step's trace: its `barca.step` span (the worker's Python spans join it on their own),
+    /// kept unless `DD_TRACE_SAMPLE_RATE` samples it out.
     pub(crate) fn step_trace(&self, run_id: &str, job: &str, step: &StepReport) -> Vec<u8> {
-        self.trace_body(
+        let trace_id = step_trace_id(run_id, &step.node_id);
+        self.trace_spans(
             vec![self.step_span(run_id, job, step)],
             step_trace_id_high(run_id, &step.node_id),
+            step_sampling(trace_id, self.sample_rate),
         )
     }
 
     /// The root span of a trace body (tests).
     #[cfg(test)]
-    fn root_of(body: &[u8]) -> Value {
-        let traces: Value = serde_json::from_slice(body).unwrap();
-        traces[0][0].clone()
+    fn root_of(trace: &[u8]) -> Value {
+        let spans: Value = serde_json::from_slice(trace).unwrap();
+        spans[0].clone()
     }
 }
 
@@ -710,6 +936,7 @@ impl Datadog {
                 .unwrap_or_default(),
             project: project_from_cwd(),
             statsd: dogstatsd::Target::from_env(),
+            sample_rate: sample_rate_from_env(),
         }))
     }
 }
@@ -719,10 +946,11 @@ async fn put<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     host: &str,
     body: &[u8],
+    traces: usize,
 ) -> Result<(), String> {
     let head = format!(
         "PUT {INTAKE_PATH} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nX-Datadog-Trace-Count: 1\r\nDatadog-Meta-Lang: rust\r\n\
+         Content-Length: {}\r\nX-Datadog-Trace-Count: {traces}\r\nDatadog-Meta-Lang: rust\r\n\
          Datadog-Meta-Tracer-Version: {}\r\nConnection: close\r\n\r\n",
         body.len(),
         env!("CARGO_PKG_VERSION")
@@ -793,7 +1021,8 @@ impl Datadog {
         packets
     }
 
-    async fn send(&self, body: &[u8]) -> Result<(), String> {
+    /// `PUT` a request body of `traces` traces to the Agent.
+    async fn send(&self, body: &[u8], traces: usize) -> Result<(), String> {
         match &self.agent {
             Agent::Tcp { host, port } => {
                 let stream = tokio::net::TcpStream::connect((host.as_str(), *port))
@@ -804,13 +1033,13 @@ impl Datadog {
                 } else {
                     format!("{host}:{port}")
                 };
-                put(stream, &authority, body).await
+                put(stream, &authority, body, traces).await
             }
             Agent::Unix { path } => {
                 let stream = tokio::net::UnixStream::connect(path)
                     .await
                     .map_err(|e| format!("cannot reach the Datadog Agent at {path}: {e}"))?;
-                put(stream, "localhost", body).await
+                put(stream, "localhost", body, traces).await
             }
         }
     }
@@ -824,23 +1053,33 @@ impl Integration for Datadog {
         })
     }
 
-    /// The run's trace, then the trace of every step that ran or failed and that the live
-    /// path did not send (a failure recorded without a worker, a run without a runtime).
-    /// Cached and skipped steps send nothing.
+    /// The run's trace and the trace of every step that ran or failed and that the live
+    /// path did not queue (a failure recorded without a worker, a run without a runtime), once
+    /// the live queue has drained or [`FLUSH_TIMEOUT`] has passed. Cached and skipped steps
+    /// send nothing.
     fn export<'a>(
         &'a self,
         run: &'a RunReport,
         _history: &'a super::JobHistory,
     ) -> super::Export<'a> {
         Box::pin(async move {
-            let Sent { steps, deliveries } = take_sent(&run.run_id);
-            for delivery in deliveries {
-                let _ = delivery.await;
-            }
-            self.send(&self.run_trace(run)).await?;
-            for step in to_send(run, &steps) {
-                self.send(&self.step_trace(&run.run_id, &run.job, step))
-                    .await?;
+            let (sent, dropped) = match take_live(&run.run_id) {
+                Some(live) => {
+                    let _ = tokio::time::timeout(FLUSH_TIMEOUT, live.flush()).await;
+                    let dropped = live.dropped.load(Ordering::SeqCst);
+                    let first = live.first_dropped.lock().ok().and_then(|f| f.clone());
+                    report_dropped(&run.run_id, dropped, first.as_deref());
+                    let sent = live.steps.lock().map(|s| s.clone()).unwrap_or_default();
+                    (sent, dropped)
+                }
+                None => (HashSet::new(), 0),
+            };
+            let mut traces = vec![self.run_trace(run, dropped)];
+            traces.extend(
+                to_send(run, &sent).map(|step| self.step_trace(&run.run_id, &run.job, step)),
+            );
+            for batch in batches(&traces) {
+                self.send(&request_body(&batch), batch.len()).await?;
             }
             Ok(())
         })

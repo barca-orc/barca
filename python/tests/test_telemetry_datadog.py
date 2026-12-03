@@ -64,17 +64,20 @@ class FakeAgent:
     a Python span is recorded once per `(trace_id, span_id)` however often it arrives (#530).
     """
 
-    def __init__(self, status: int = 200):
+    def __init__(self, status: int = 200, delay: float = 0.0):
         self.requests: list[dict] = []
         self.python_spans: list[dict] = []
         seen: set[tuple[int, int]] = set()
         lock = threading.Lock()
+        self.lock = lock
         agent = self
 
         class Handler(BaseHTTPRequestHandler):
             # barca's coordinator sends JSON; ddtrace in the worker sends msgpack.
             def do_PUT(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                if delay:
+                    time.sleep(delay)
                 if self.headers.get("Content-Type") == "application/json":
                     with lock:
                         agent.requests.append(
@@ -111,11 +114,14 @@ class FakeAgent:
         self.server.server_close()
 
     def traces(self) -> list[list[dict]]:
-        """Every trace the coordinator sent, one per request, in arrival order."""
+        """Every trace the coordinator sent, in arrival order. A request carries every trace
+        that was waiting when it was sent, and says how many (`X-Datadog-Trace-Count`)."""
         out = []
-        for request in self.requests:
-            (trace,) = request["body"]
-            out.append(trace)
+        with self.lock:
+            requests = list(self.requests)
+        for request in requests:
+            assert int(request["headers"]["X-Datadog-Trace-Count"]) == len(request["body"])
+            out.extend(request["body"])
         return out
 
     def spans(self) -> list[dict]:
@@ -198,14 +204,14 @@ def test_each_step_is_a_trace_of_its_own_and_the_run_one_more(project, agent):
     )
     after = time.time_ns()
     assert proc.returncode == 0, proc.stderr
-    # Three steps ran: three traces, then the run's. Each request is one trace.
-    assert len(agent.requests) == 4
+    # Three steps ran: three traces, then the run's, each trace one span. A request carries
+    # the traces waiting when it is sent, so steps that end together share one.
+    assert len(agent.traces()) == 4
     for request in agent.requests:
         assert request["path"] == "/v0.4/traces"
         assert request["headers"]["Content-Type"] == "application/json"
-        assert request["headers"]["X-Datadog-Trace-Count"] == "1"
-        assert len(request["body"]) == 1 and len(request["body"][0]) == 1
-    assert agent.requests[-1]["body"][0][0]["name"] == "barca.run", "the run's trace comes last"
+    assert all(len(trace) == 1 for trace in agent.traces())
+    assert agent.traces()[-1][0]["name"] == "barca.run", "the run's trace comes last"
 
     root = agent.run()
     assert root["resource"] == "run publish"
@@ -304,6 +310,133 @@ def test_a_step_trace_is_sent_when_the_step_ends_not_when_the_run_does(tmp_path,
     assert proc.returncode == 0, err
     assert set(agent.by_node_id()) == {"pipeline.py:first", "pipeline.py:slow"}
     assert agent.run()["metrics"]["barca.steps.executed"] == 2
+
+
+SLOW_LAST = (
+    "import time\n"
+    "from barca import task\n\n\n"
+    "@task()\n"
+    "def first() -> int:\n"
+    "    return 30\n\n\n"
+    "@task(inputs={'first': first})\n"
+    "def slow(first: int) -> None:\n"
+    "    time.sleep(first)\n"
+)
+
+
+def test_a_killed_run_has_sent_the_steps_that_finished(tmp_path, agent):
+    (tmp_path / "pipeline.py").write_text(SLOW_LAST)
+    proc = subprocess.Popen(
+        [_find_binary(), "run", "slow", "--json"],
+        cwd=tmp_path,
+        env={**base_env(), **datadog(agent)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        wait_until(
+            lambda: "pipeline.py:first" in agent.by_node_id(),
+            "the first step's trace",
+            timeout=QUICK,
+            proc=proc,
+        )
+    finally:
+        # The coordinator and its workers, as an OOM killer or `kill -9` would.
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate(timeout=QUICK)
+    assert agent.by_node_id()["pipeline.py:first"]["meta"]["barca.outcome"] == "ran"
+    assert "pipeline.py:slow" not in agent.by_node_id(), "the step in flight is lost"
+    assert agent.runs() == [], "the run's trace goes at its end"
+
+
+KEYS = 2_100  # more than the old cap of 2,000 key spans a run
+
+
+def test_every_key_of_a_partitioned_node_has_a_trace(tmp_path, agent):
+    (tmp_path / "pipeline.py").write_text(
+        "from barca import asset, partitions\n\n\n"
+        f"@asset(partitions={{'k': partitions([str(i) for i in range({KEYS})])}})\n"
+        "def wide(k: str) -> int:\n"
+        "    return int(k)\n"
+    )
+    proc = cli(tmp_path, "get", "wide", "--json", **datadog(agent))
+    assert proc.returncode == 0, proc.stderr
+    assert "dropped" not in proc.stderr, proc.stderr
+    keys = [s for s in agent.steps() if s["resource"] == "wide"]
+    assert len(keys) == KEYS
+    assert {k["meta"]["barca.partition"] for k in keys} == {f"k={i}" for i in range(KEYS)}
+    assert len({k["trace_id"] for k in keys}) == KEYS, "one trace per key"
+    assert agent.run()["metrics"]["barca.steps.executed"] == KEYS
+    assert "barca.traces.dropped" not in agent.run()["metrics"]
+    # Steps that end together share a request: far fewer requests than traces.
+    assert len(agent.requests) < KEYS / 2, len(agent.requests)
+
+
+def test_a_stalled_agent_neither_fails_nor_holds_up_the_run(tmp_path):
+    (tmp_path / "pipeline.py").write_text(
+        "from barca import asset, partitions\n\n\n"
+        "@asset(partitions={'k': partitions([str(i) for i in range(20)])})\n"
+        "def wide(k: str) -> int:\n"
+        "    return int(k)\n"
+    )
+    refresh = ("get", "wide", "--refresh-all", "--json")
+    assert cli(tmp_path, *refresh).returncode == 0  # warm, untraced
+    started = time.monotonic()
+    baseline = cli(tmp_path, *refresh)
+    untraced = time.monotonic() - started
+    assert baseline.returncode == 0, baseline.stderr
+
+    # The coordinator's sending is what is measured: ddtrace in the workers flushes before each
+    # step reports, which a stalled Agent does delay (`barca docs telemetry`), so the workers
+    # here import a `ddtrace` that is not there.
+    hidden = tmp_path / "no_ddtrace"
+    (hidden / "ddtrace").mkdir(parents=True)
+    (hidden / "ddtrace" / "__init__.py").write_text("raise ImportError('hidden by the test')\n")
+    stalled = FakeAgent(delay=60)
+    try:
+        started = time.monotonic()
+        proc = cli(tmp_path, *refresh, PYTHONPATH=str(hidden), **datadog(stalled))
+        traced = time.monotonic() - started
+    finally:
+        stalled.close()
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["status"] == "success"
+    # The steps never wait for the Agent; the end of the run waits at most 3 seconds.
+    assert traced < untraced + 4.5, (traced, untraced)
+    assert proc.stderr.count("telemetry 'datadog' did not receive") == 1, proc.stderr
+
+
+def test_dd_trace_sample_rate_samples_step_traces_and_never_the_run(project, agent):
+    proc = cli(project, "run", "publish", "--json", **datadog(agent, DD_TRACE_SAMPLE_RATE="0"))
+    assert proc.returncode == 0, proc.stderr
+    # Every trace is still sent: the Agent counts a dropped one in the trace metrics.
+    steps = agent.steps()
+    assert len(steps) == 3
+    for step in steps:
+        assert step["metrics"]["_sampling_priority_v1"] == -1
+        assert step["meta"]["_dd.p.dm"] == "-3"
+        assert step["metrics"]["_dd.rule_psr"] == 0
+    assert agent.run()["metrics"]["_sampling_priority_v1"] == 2
+
+    proc = cli(project, "run", "publish", "--json", **datadog(agent, DD_TRACE_SAMPLE_RATE="lots"))
+    assert proc.returncode == 0, proc.stderr
+    assert "DD_TRACE_SAMPLE_RATE=lots is not a number from 0 to 1" in proc.stderr
+
+
+def test_python_spans_follow_the_steps_sampling_decision(project, agent):
+    pytest.importorskip("ddtrace")
+    pytest.importorskip("msgpack")
+    with (project / "pipeline.py").open("a") as f:
+        f.write(TRACED)
+    proc = cli(project, "run", "traced", "--json", **datadog(agent, DD_TRACE_SAMPLE_RATE="0"))
+    assert proc.returncode == 0, proc.stderr
+    (step,) = by_node(agent.spans()).values()
+    (execution,) = [s for s in agent.python_spans if s["name"] == "barca.execute"]
+    assert execution["trace_id"] == step["trace_id"]
+    assert execution["metrics"]["_sampling_priority_v1"] == -1
+    assert execution["meta"]["_dd.p.dm"] == "-3"
 
 
 def test_a_cached_step_sends_no_trace_and_the_run_counts_it(project, agent):
@@ -415,9 +548,7 @@ def test_scheduled_runs_under_serve_are_reported(tmp_path, agent):
     )
 
     def runs() -> int:
-        return sum(
-            span["name"] == "barca.run" for request in agent.requests for span in request["body"][0]
-        )
+        return len(agent.runs())
 
     server = serve(tmp_path, **datadog(agent, DD_SERVICE="scheduler"))
     try:
@@ -425,7 +556,7 @@ def test_scheduled_runs_under_serve_are_reported(tmp_path, agent):
     finally:
         server.stop()
 
-    roots = [s for r in agent.requests for s in r["body"][0] if s["name"] == "barca.run"]
+    roots = agent.runs()
     assert len(roots) >= 2, "each tick's run should send its own trace"
     assert len({r["trace_id"] for r in roots}) == len(roots)
     assert all(r["service"] == "scheduler" and r["resource"] == "run heartbeat" for r in roots)
@@ -447,7 +578,9 @@ def test_a_tick_run_names_every_target_and_is_triggered_by_the_schedule(tmp_path
     )
 
     def roots():
-        return [s for r in agent.requests for s in r["body"][0] if s["name"] == "barca.run"]
+        # A tick that comes while the first run is still going is skipped and sends a span of
+        # its own (`barca.status: skipped`), which can arrive first: the run is the other one.
+        return [r for r in agent.runs() if r["meta"]["barca.status"] != "skipped"]
 
     server = serve(tmp_path, **datadog(agent))
     try:
@@ -498,7 +631,7 @@ def test_a_run_cancelled_by_a_stopping_server_says_why(tmp_path, agent, stop, ex
     err = server.stderr
     assert code == exit_code, err
 
-    roots = [s for r in agent.requests for s in r["body"][0] if s["name"] == "barca.run"]
+    roots = agent.runs()
     assert len(roots) == 1, roots
     assert roots[0]["meta"]["barca.status"] == "cancelled", roots[0]
     assert roots[0]["meta"]["barca.reason"] == reason, roots[0]
@@ -532,7 +665,7 @@ def test_barca_log_json_under_serve_writes_json_lines_joined_to_the_trace(tmp_pa
     (tmp_path / "pipeline.py").write_text(SCHEDULED)
 
     def two_runs():
-        return sum(s["name"] == "barca.run" for r in agent.requests for s in r["body"][0]) >= 2
+        return len(agent.runs()) >= 2
 
     code, out, err = serve_for(
         tmp_path, 60, {"BARCA_LOG": "json", **datadog(agent)}, until=two_runs
@@ -550,18 +683,8 @@ def test_barca_log_json_under_serve_writes_json_lines_joined_to_the_trace(tmp_pa
     # The worker's own notice is a line too, without a run.
     assert any(line["msg"].startswith("importing ") for line in lines), lines
 
-    roots = {
-        s["meta"]["barca.run_id"]: s
-        for r in agent.requests
-        for s in r["body"][0]
-        if s["name"] == "barca.run"
-    }
-    steps = {
-        (s["meta"]["barca.run_id"], s["meta"]["barca.node_id"]): s
-        for r in agent.requests
-        for s in r["body"][0]
-        if s["name"] == "barca.step"
-    }
+    roots = {s["meta"]["barca.run_id"]: s for s in agent.runs()}
+    steps = {(s["meta"]["barca.run_id"], s["meta"]["barca.node_id"]): s for s in agent.steps()}
     # The task's print() is an info line with its run and node, joined to the step's span.
     ticks = [line for line in lines if line["msg"] == "tick 3"]
     assert ticks, lines

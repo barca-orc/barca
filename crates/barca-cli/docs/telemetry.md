@@ -58,7 +58,8 @@ barca.run        get daily_revenue        one trace per run; error.message names
   short name (`orders`). Short names are unique in a project; when two files define a node of
   the same name, both are named by their id (`a.py:orders`, `b.py:orders`). Its trace is sent
   the moment the step ends, so a failure is in Datadog seconds after it happens, hours before a
-  long run finishes, and a run that is killed has sent every step that finished.
+  long run finishes, and a run that is killed has sent every step that finished. Steps that
+  end while a request is on its way go together in the next one (up to 256 traces a request).
 - **A partition key is a step of its own**, and never in a resource: a node with 20,000 keys is
   one resource, `regional`, with a trace per key behind it, the key in `barca.partition` and in
   `barca.node_id` (`pipeline.py:regional[region=apac]`). There is no cap on keys.
@@ -89,6 +90,7 @@ services needs only `BARCA_TELEMETRY=datadog` (and usually its own `DD_SERVICE`)
 | `DD_SERVICE` | the service of every span and metric | `barca` |
 | `DD_ENV`, `DD_VERSION` | `env` and `version` tags | unset |
 | `DD_TAGS` | `key:value` pairs, separated by commas or spaces, added to every span and metric | unset |
+| `DD_TRACE_SAMPLE_RATE` | the share of step traces kept, from `0` to `1`; run traces are always kept (see below) | every trace kept |
 | `DD_DOGSTATSD_URL` | where `barca serve` metrics go: `udp://host:port` or `unix:///path/to/dsd.socket` | unset |
 | `DD_DOGSTATSD_SOCKET` | a DogStatsD Unix socket, when `DD_DOGSTATSD_URL` is unset | unset |
 | `DD_DOGSTATSD_PORT` | DogStatsD port on `DD_AGENT_HOST`, when neither is set | `8125` |
@@ -110,6 +112,7 @@ What the spans carry:
 | run | `barca.trigger` | what started the run: `manual` (a command typed on a machine), `api` (an HTTP request to `barca serve`), `schedule` (a cron tick) or `client` |
 | run | `barca.scheduled_at`, `barca.schedule_id` | on a scheduled run or skipped tick only: the tick it was for (RFC 3339, UTC) and the scheduled node's id. `barca.run` start minus `barca.scheduled_at` is how late the run started |
 | run | `barca.steps.total`, `.executed`, `.cached`, `.failed`, `.skipped` | step counts; a partition key counts as a step |
+| run | `barca.traces.dropped` | when the Agent did not keep up: how many step traces of the run were dropped, not sent (see Limits); absent otherwise |
 | step | `barca.asset`, `barca.node_id` | the node's short name; the step's full id, with its partition key (`pipeline.py:regional[region=apac]`) |
 | step | `barca.file`, `barca.kind` | the file that defines the node; `asset`, `task` or `sensor` |
 | step | `barca.group` | the `group()`s the node is in, outermost first, joined by `/` (`Company/Sales`); absent outside every group |
@@ -139,6 +142,14 @@ Timing:
   own), so the run's waterfall is one span.
 
 Every trace is kept: each is sent with sampling priority 2 (kept by the user, `_dd.p.dm:-4`).
+`DD_TRACE_SAMPLE_RATE` keeps a share of the step traces instead, as a sampling rule does in
+`ddtrace` (`_dd.p.dm:-3`, the rate in `_dd.rule_psr`): every step trace is still sent, the ones
+sampled out with priority -1, so the Agent counts them in the trace metrics (hits, errors,
+latency per asset stay exact) and then drops them. The decision is the trace id's, as in
+Datadog's tracers, so a step's Python spans follow its `barca.step` span. A failed step can be
+sampled out too: the run span still names the first failure, and `barca history` has every
+step. **View trace** in the web UI finds nothing for a step sampled out. Run traces are always
+kept. A value that is not a number from 0 to 1 is a warning and keeps every trace.
 Trace ids are 128 bits: the span's `trace_id` is the lower half and `_dd.p.tid` the upper. A
 `barca.step` span is the entry span of its trace, so Datadog computes trace metrics (hits,
 errors, latency) for it per `resource`, the asset, as it does for an endpoint.
@@ -296,16 +307,23 @@ tracebacks, SQL and HTTP metadata; the Rust exporter's error truncation does not
   same-name check the other spans get.
 - Calls made through `parallel()` are not in `barca.steps.total` and have no trace of their
   own; the optional Python SDK reports their executions inside the calling step's trace.
-- A step's trace is one request to the Agent. A run of 20,000 keys makes 20,000 requests over
-  its course, as 20,000 web requests would; Datadog's ingestion controls apply per `resource`.
+- Step traces wait for the Agent in a queue of 1,024 per run, sent one request at a time, each
+  request carrying what is waiting (up to 256 traces). When the Agent does not keep up (it is
+  slow, or stops answering, and each request has 3 seconds) and the queue is full, a step's
+  trace is dropped, not waited for: stderr says so once
+  (`telemetry 'datadog' dropped 37 step traces of run <id>, the first <node id>: 1024 were
+  already waiting for the Agent`) and the run span counts them in `barca.traces.dropped`. A
+  dropped trace is not sent again at the end of the run. Datadog's ingestion controls apply per
+  `resource`.
 - The traceback of a chained exception (`raise ... from e`) does not include its cause.
 - A failed upload to a remote store is not in the trace: the step shows as succeeded, and
   the upload is retried by the next command (`barca docs remote`).
 - The run is reported before the history is backed up. A backup that then fails is not
   reflected in the trace.
 - Uploads to a remote store, and the time spent waiting for them, are not spans.
-- A step's trace is sent in the background and never delays the run. The run's trace is sent at
-  the end and can add up to 3 seconds to it when the Agent does not answer. Under `barca serve`
+- A step's trace is sent in the background and never delays the run. At the end the run waits
+  up to 2 seconds for the step traces still queued, then sends its own trace; together they can
+  add up to 3 seconds to the run when the Agent does not answer. Under `barca serve`
   that run counts as still going, so a schedule faster than that skips ticks. Resolving an Agent
   host name that does not resolve can keep the process alive a little longer than the 3 seconds.
 - `https://` Agent URLs and URLs with credentials are not supported. An IPv6 address goes in
