@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.53.0 (2026-12-03)
+
 ### Features
 
 - **The end of a run says what it is waiting for (#1192).** After the last step a run with a
