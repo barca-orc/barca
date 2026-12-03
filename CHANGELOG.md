@@ -86,7 +86,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   `GET /sql/views`; only the DuckDB on this machine is given the named ones. `barca docs sql`,
   "What a query opens".
 
-
 ## 0.53.0 (2026-12-03)
 
 ### Features
