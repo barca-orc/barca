@@ -129,6 +129,9 @@ impl WorkerPool {
                 && self.frozen.is_empty()
                 && coord.ready_count() > 0
                 && !waiting_for_share
+                // A draining server past its deadline starts nothing (#951): the run waits,
+                // with no worker, until the server stops it.
+                && self.config.host.starts_steps()
             {
                 // Ready work exists but spawning failed — nothing will ever
                 // produce a completion event.

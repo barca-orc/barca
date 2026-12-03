@@ -81,6 +81,16 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   0.2 s a worker gets to stop (longer for a step's subprocess that ignores SIGTERM). The claim
   now ends once the workers have stopped. One waiting run then computes the step from the start
   and the others wait for it, as before; the cancelled run's work so far is still lost.
+- **A server's drain lets the steps running finish before it stops its runs (#951).** When
+  `drain_timeout` passed, `barca serve` cancelled every run in flight at once, so a step a
+  second from done was lost and executed again after the restart. Now no step starts at the
+  deadline (not the next step of a run, not another run's step waiting for capacity, not a
+  `parallel()` branch), and the steps already running get a grace to finish: half of the time
+  the runs have to stop, leaving them at least 2 s (5 s with the default drain timeout of 30,
+  0.5 s at 5, none at 4 or less). A step that
+  finishes in it is recorded and reused by the requeued run; one that does not is cancelled as
+  before. The grace comes out of the existing stop budget, so the stop grace a supervisor must
+  give is unchanged; a drain with a step still running ends up to the grace later.
 - **A tick no longer recomputes a target whose file is gone and that nothing reads (#1129).**
   Under `barca serve` a scheduled tick treated each of its targets as an output returned to a
   caller, so a target whose artifact was evicted or deleted was fetched or computed again on

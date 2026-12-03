@@ -209,12 +209,32 @@ When they have all finished it prints `[barca] drained: every run finished; shut
 how many runs wait in the queue), ends the open `/events` streams and exits 0. With nothing in
 flight that takes well under a second.
 
-When the drain timeout passes before the runs in flight have finished, they are stopped and put
-back at the head of the queue: `[barca] the drain timeout (30s) passed: stopping 1 run and
-putting it back in the queue`. Their workers are stopped, completed asset results are kept (and
-reused when their code and inputs still match), and the stopped attempt is not recorded as a run that ended:
-its row and lines are replaced by the next attempt's. The server exits 0, and the next server
-starts them again from the beginning, first, under the same run ids.
+When the drain timeout passes before the runs in flight have finished, no new step starts: not
+the next step of a run, not a step of another run waiting for the shared capacity or memory, not
+a `parallel()` branch. The steps already running get a grace to finish, the first half of the
+time the runs have to stop (below), leaving the runs at least 2 seconds to stop: a quarter of
+the drain timeout, at most 5 seconds, from a drain timeout of 8 (5 with the default 30); half
+the drain timeout less 2 seconds between 4 and 8 (0.5 at 5); none at 4 or less.
+
+```text
+[barca] the drain timeout (30s) passed: no new step starts; waiting up to 5s for the steps running to finish
+```
+
+A step that finishes in the grace is recorded, and the run put back in the queue reuses it after
+the restart instead of executing it again. The grace ends as soon as no run has a step running,
+so a run waiting only for capacity, or a step stopped in `parallel()` waiting for branches that
+cannot start now, does not hold it. The grace comes out of the stop budget, so the stop grace a
+supervisor must give is unchanged; a drain whose runs still have a step running at the deadline
+ends up to the grace later than before. One limitation: short steps sent to a worker together
+in one batch (barca groups steps of a few milliseconds) run to the end of that batch.
+
+Then the runs are stopped and put back at the head of the queue: `[barca] the drain timeout
+(30s) passed: stopping 1 run and putting it back in the queue`. Their workers are stopped (a
+step still running is cancelled, and executes again after the restart), completed asset
+results are kept (and reused when their code and inputs still match), and the stopped attempt
+is not recorded as a run that ended: its row and lines are replaced by the next attempt's. The
+server exits 0, and the next server starts them again from the beginning, first, under the
+same run ids.
 
 A refresh-all or selective refresh keeps its original acceptance time across attempts. A
 successful asset result with the current run hash recorded at or after that time satisfies
@@ -285,7 +305,7 @@ drain the server takes:
 
 | Part | Drain timeout 10 s or more | Drain timeout under 10 s |
 |---|---|---|
-| Stopped runs terminate their workers and record themselves | 10 s | half the drain timeout, at least 2 s |
+| The steps running finish (the first half), then stopped runs terminate their workers and record themselves | half the drain timeout, at most 10 s | half the drain timeout, at least 2 s (at least 2 s of it to stop) |
 | Open connections finish | 2 s | 1 s |
 | The last metadata backup (only with a store) | 31 s | the drain timeout, at least 5 s, plus 1 s |
 | The telemetry flush (only with `BARCA_TELEMETRY`) | 3 s | 3 s |

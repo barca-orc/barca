@@ -708,3 +708,105 @@ def item(key: str) -> int:
     again = restarted.finished(restarted.submit("item", "get")["run_id"])
     assert again["run"]["status"] == "success", again
     assert started(project, "retry") == 2, "the successful retry must be cached"
+
+
+# ─── the drain timeout lets the steps running finish (#951) ─────────────────
+
+FINISHING = """
+import time
+from pathlib import Path
+
+from barca import asset
+
+
+def started(name):
+    with open(f"{name}.starts", "a") as f:
+        f.write("start\\n")
+
+
+def hold(name):
+    started(name)
+    deadline = time.time() + 120
+    while not Path(f"release-{name}").exists() and time.time() < deadline:
+        time.sleep(0.05)
+
+
+@asset()
+def slow() -> int:
+    hold("slow")
+    return 1
+
+
+@asset(inputs={"slow": slow})
+def after(slow: int) -> int:
+    started("after")
+    return slow + 1
+
+
+@asset()
+def other() -> int:
+    started("other")
+    return 3
+"""
+
+GRACE_LINE = (
+    "the drain timeout ({drain}s) passed: no new step starts; waiting up to {grace}s for the "
+    "steps running to finish"
+)
+
+
+def test_a_step_finishing_in_the_drain_grace_is_kept_and_nothing_new_starts(project, serve):
+    """Past the drain timeout (8 s) no step starts, and `slow`, still running, gets 2 s (half
+    of the runs' 4 s of the stop budget) to finish. It is released once the grace begins, so it
+    finishes inside it: kept, and the requeued run executes only `after` after the restart.
+    `after` (ready once `slow` ends) and `other` (another run's step waiting for the shared
+    capacity `slow` held) do not start in the grace."""
+    (project / "pipeline.py").write_text(FINISHING)
+    server = serve("--no-schedule", "--drain-timeout", "8", "--capacity", "1", "--max-runs", "2")
+    first = server.submit("after", "get")["run_id"]
+    wait_until(lambda: started(project, "slow") > 0, "slow to start")
+    second = server.submit("other", "get")["run_id"]
+    server.wait("the second run to start", lambda: server.run(second)["run"]["status"] == "running")
+
+    server.send(signal.SIGTERM)
+    server.wait("the drain grace", lambda: GRACE_LINE.format(drain=8, grace=2) in server.stderr, 30)
+    (project / "release-slow").write_text("")
+    assert server.exited() == 0, server.stderr
+    log = server.stderr
+    assert f"[barca] run {first} stopped and put back in the queue" in log, log
+    assert f"[barca] run {second} stopped and put back in the queue" in log, log
+    assert started(project, "after") == 0, "a step ready in the grace does not start"
+    assert started(project, "other") == 0, "another run's waiting step does not start"
+
+    restarted = serve("--no-schedule", "--capacity", "1", "--max-runs", "2")
+    for run_id in (first, second):
+        run = restarted.finished(run_id)
+        assert run["run"]["status"] == "success", run
+    assert started(project, "slow") == 1, "finished in the grace, reused after the restart"
+    assert started(project, "after") == 1
+    assert started(project, "other") == 1
+
+
+def test_a_step_longer_than_the_drain_grace_is_stopped_and_runs_again(project, serve):
+    """`slow` is still running when the grace (1 s with a 6 s drain timeout) ends: stopped as
+    before the grace existed, and executed again after the restart."""
+    (project / "pipeline.py").write_text(FINISHING)
+    server = serve("--no-schedule", "--drain-timeout", "6")
+    run_id = server.submit("after", "get")["run_id"]
+    wait_until(lambda: started(project, "slow") > 0, "slow to start")
+    began = time.monotonic()
+    assert server.stop() == 0, server.stderr
+    # The drain timeout, the grace and the stop: inside the 6 + 4 s of the stop budget.
+    assert time.monotonic() - began < 15
+    log = server.stderr
+    assert GRACE_LINE.format(drain=6, grace=1) in log, log
+    assert f"[barca] run {run_id} stopped and put back in the queue" in log, log
+    assert started(project, "slow") == 1
+    assert started(project, "after") == 0
+
+    (project / "release-slow").write_text("")
+    restarted = serve("--no-schedule")
+    run = restarted.finished(run_id)
+    assert run["run"]["status"] == "success", run
+    assert started(project, "slow") == 2, "the stopped attempt and the new one"
+    assert started(project, "after") == 1
