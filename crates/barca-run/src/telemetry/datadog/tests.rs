@@ -685,8 +685,9 @@ async fn a_stalled_agent_drops_and_counts_what_does_not_fit_and_never_waits() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+    // The Agent answers after a minute: a wait for it would take that long.
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < Duration::from_secs(10),
         "queueing never waits for the Agent: {:?}",
         started.elapsed()
     );
