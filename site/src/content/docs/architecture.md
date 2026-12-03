@@ -113,8 +113,11 @@ manifests keep this shape and which crates link libsql.
 2. **Graph.** `link.rs` resolves each input to the node it means and `dag.rs` builds a petgraph
    graph from the result; together they reject cycles, unknown inputs, a sensor with inputs, a
    task used as an input to an asset or sensor, and two nodes with the same id.
-3. **Plan.** `planner.rs` splits the part of the graph the target needs into phases. A phase is
-   a set of steps whose inputs are available when it starts.
+3. **Plan.** `planner.rs` splits the part of the graph the target needs into phases. A phase
+   ends where a step needs the whole result of an earlier one before it can be planned: the keys
+   of a `partitions_from` source, every key a `collect()` gathers, a sensor's output. Inside a
+   phase each step, and each key of a partitioned step, starts as soon as its own inputs are
+   done.
 4. **Cache check.** Each asset's run hash is looked up in the metadata database. A hit is
    served from its artifact file. Sensors and tasks always run.
 5. **Execute.** Steps that need to run go on a ready queue. A pool of Python workers, one per

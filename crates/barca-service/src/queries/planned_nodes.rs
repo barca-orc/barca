@@ -39,10 +39,18 @@ pub fn planned_run_nodes(
     let mut phase_of: HashMap<&str, usize> = HashMap::new();
     let mut planned: Vec<&str> = Vec::new();
     for (i, phase) in plan.phases.iter().enumerate() {
-        for step in phase.streams.iter().flat_map(|s| &s.steps) {
-            if !phase_of.contains_key(step.step_id.base_id()) {
-                phase_of.insert(step.step_id.base_id(), i);
-                planned.push(step.step_id.base_id());
+        // A phase holds nodes that read each other in different streams (#1192): list them in
+        // dependency order, not stream by stream.
+        let in_phase = phase
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .map(|step| step.step_id.base_id())
+            .filter(|id| !phase_of.contains_key(id));
+        for id in dag.order_for(in_phase) {
+            if !phase_of.contains_key(id) {
+                phase_of.insert(id, i);
+                planned.push(id);
             }
         }
     }
