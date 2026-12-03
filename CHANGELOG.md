@@ -8,6 +8,23 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **A step starts when its own inputs are done, not at the next phase (#1192).** The planner
+  put every fan-in in a phase of its own, and a phase starts only when every step of the one
+  before it has ended: a step whose inputs were done waited for any slow step that merely
+  shared its upstream's phase, and a key waited for every key of the steps it reads. Now a step
+  goes in its upstream's phase whenever the coordinator can order it there (both unpartitioned,
+  or partitioned alike, read key for key) and starts the moment its inputs are done. On
+  `benchmarks/phase_barriers` with 4 workers, a chain of diamonds beside an unrelated 4 s step
+  takes 4.3 s instead of 7.4–9.2 s, and 6 layers of key for key fan-ins take 14.6 s instead of
+  25–28.5 s (9.1 s instead of 24.2 s with 8 workers, from 2.4 to 6.3 steps running on
+  average). A `partitions_from` reader, a `collect()` fan-in, the reader of a sensor, `Manual`
+  or `cutoff=True` asset, a reader of an input partitioned differently and a batched step
+  (`batch=`) still wait for the whole phase before them. Run hashes, cache verdicts and keys are unchanged; `barca plan` shows
+  fewer phases. A step that fails whole still stops a single-target run at the end of its phase,
+  which now holds more of the graph, so more unrelated steps may finish before it stops.
+
 ## 0.52.0 (2026-12-03)
 
 ### Breaking

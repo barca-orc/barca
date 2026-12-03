@@ -315,8 +315,8 @@ barca status planning.py                    # promo_plan: blocked, 39 of 39 miss
   of its own is reported by those first.
 - **The fix** is upstream: once the failed keys succeed, the next `get` computes exactly the
   blocked keys below them, from cache for the rest.
-- **Within one phase** (a chain the planner fused into one stream, such as nodes with static
-  keys), the coordinator already ran the other keys; what is new is that their node is no longer
+- **Within one phase** (nodes partitioned alike that read each other key for key are planned in
+  one phase, #1192), the coordinator already ran the other keys; what is new is that their node is no longer
   reported `skipped` as a whole: its skipped keys are steps of their own, as above.
 
 ### Many keys

@@ -370,22 +370,41 @@ fn plan_independent_nodes_fan_out_to_streams() {
 }
 
 #[test]
-fn plan_diamond_creates_phase_barrier() {
+fn plan_diamond_is_one_phase() {
     // a → [b, c] → d
     //
-    // Phase 0: [a] (1 stream)
-    // Phase 1: [b], [c] (2 streams, parallel)
-    // Phase 2: [d] (1 stream, barrier — needs both b and c)
-    //
-    // But phases 0 and 2 are single-stream → merge kicks in:
-    // Phase 0: [a] merged with... wait, phase 1 has 2 streams so no merge.
-    // Final: 3 phases.
+    // Every edge is an unpartitioned input: the coordinator orders each step after its own
+    // upstreams inside one phase, so no step waits for a step it does not read (#1192).
+    // Chains [a], [b], [c], [d] in one phase, 4 streams.
     let dag = build_test_dag(&[("a", &[]), ("b", &["a"]), ("c", &["a"]), ("d", &["b", "c"])]);
     let p = plan_from_dag(&dag, &cfg(10));
-    assert_eq!(p.phases.len(), 3);
-    assert_eq!(phase_step_count(&p.phases[0]), 1); // a
-    assert_eq!(phase_step_count(&p.phases[1]), 2); // b, c
-    assert_eq!(phase_step_count(&p.phases[2]), 1); // d
+    assert_eq!(p.phases.len(), 1);
+    assert_eq!(phase_step_count(&p.phases[0]), 4);
+}
+
+/// #1192: a chain is planned in its upstream's phase when it reads that upstream through an
+/// input the coordinator orders within a phase, so an unrelated slow step beside it does not
+/// hold it at a barrier.
+#[test]
+fn a_step_is_not_held_behind_an_unrelated_step_of_its_upstreams_phase() {
+    // slow    a → [b, c] → d → e → [f, g] → h      final(h, slow)
+    let dag = build_test_dag(&[
+        ("slow", &[]),
+        ("a", &[]),
+        ("b", &["a"]),
+        ("c", &["a"]),
+        ("d", &["b", "c"]),
+        ("e", &["d"]),
+        ("f", &["e"]),
+        ("g", &["e"]),
+        ("h", &["f", "g"]),
+        ("final", &["h", "slow"]),
+    ]);
+    for pool in [1, 2, 4, 10] {
+        let p = plan_from_dag(&dag, &cfg(pool));
+        assert_eq!(p.phases.len(), 1, "pool={pool}");
+        assert_eq!(p.total_steps, 10, "pool={pool}");
+    }
 }
 
 #[test]
@@ -394,11 +413,8 @@ fn plan_chain_then_fan_out_then_fan_in() {
     //
     // Decomposition: chain [a,b,c], then 10 single-node chains [d0]..[d9], then [e]
     //
-    // Phase 0: 1 stream [a, b, c]
-    // Phase 1: up to 5 streams with 10 d-nodes distributed
-    // Phase 2: 1 stream [e]
-    //
-    // Phase 2 is single-stream but phase 1 has multiple → no merge.
+    // One phase: the chain [a, b, c], the 10 d-nodes and [e], each started by the
+    // coordinator when its own inputs are done.
     let mut specs: Vec<(&str, Vec<&str>)> = vec![("a", vec![]), ("b", vec!["a"]), ("c", vec!["b"])];
     let d_names: Vec<String> = (0..10).map(|i| format!("d{i}")).collect();
     for name in &d_names {
@@ -411,11 +427,16 @@ fn plan_chain_then_fan_out_then_fan_in() {
     let dag = build_test_dag(&specs_ref);
     let p = plan_from_dag(&dag, &cfg(5));
 
-    assert_eq!(p.phases[0].streams.len(), 1);
-    assert_eq!(p.phases[0].streams[0].steps.len(), 3); // [a, b, c]
-    assert_eq!(phase_step_count(&p.phases[1]), 10); // d0..d9
-    assert!(p.phases[1].streams.len() <= 5); // distributed
-    assert_eq!(phase_step_count(p.phases.last().unwrap()), 1); // [e]
+    // One phase: every edge is ordered by the coordinator (#1192). The chain [a, b, c] stays
+    // one work unit, in one stream; the d's are distributed.
+    assert_eq!(p.phases.len(), 1);
+    assert_eq!(phase_step_count(&p.phases[0]), 14);
+    assert!(p.phases[0].streams.len() <= 5);
+    assert!(p.phases[0].streams.iter().any(|s| {
+        step_ids(s)
+            .windows(3)
+            .any(|w| w == ["test.py:a", "test.py:b", "test.py:c"])
+    }));
 }
 
 #[test]
@@ -445,8 +466,7 @@ fn plan_spaceflights_diamond() {
     // raw_c→prep_c ──├→ master→split→train
     // raw_r→prep_r ──┘              ↘ eval
     //
-    // Phase 0: 3 streams [raw_s,prep_s], [raw_c,prep_c], [raw_r,prep_r]
-    // Phase 1: 1 stream [master,split,train,eval] (merged single-stream phases)
+    // One phase: the source→prep chains and everything below them.
     let dag = build_test_dag(&[
         ("raw_s", &[]),
         ("raw_c", &[]),
@@ -461,14 +481,10 @@ fn plan_spaceflights_diamond() {
     ]);
     let p = plan_from_dag(&dag, &cfg(10));
 
-    // Phase 0: 3 parallel source→prep chains
-    assert_eq!(p.phases[0].streams.len(), 3);
-    for stream in &p.phases[0].streams {
-        assert_eq!(stream.steps.len(), 2);
-    }
-    // Remaining: master→split, train, eval = 4 steps (merged into 1 stream)
-    let remaining: usize = p.phases[1..].iter().map(phase_step_count).sum();
-    assert_eq!(remaining, 4);
+    // One phase (#1192): the 3 source→prep chains and the fan-in below them; the coordinator
+    // starts `master` when the three preps are done.
+    assert_eq!(p.phases.len(), 1);
+    assert_eq!(phase_step_count(&p.phases[0]), 10);
     assert_eq!(p.total_steps, 10);
 }
 
@@ -476,8 +492,7 @@ fn plan_spaceflights_diamond() {
 fn plan_wide_fan_in() {
     // [a, b, c, d, e, f, g, h, i, j] → merge
     //
-    // Phase 0: 10 independent nodes → distributed across pool_size streams
-    // Phase 1: [merge] → 1 stream (merged with nothing since phase 0 is multi-stream)
+    // One phase: 11 chains distributed across pool_size streams.
     let dag = build_test_dag(&[
         ("a", &[]),
         ("b", &[]),
@@ -492,9 +507,10 @@ fn plan_wide_fan_in() {
         ("merge", &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]),
     ]);
     let p = plan_from_dag(&dag, &cfg(5));
-    assert_eq!(p.phases[0].streams.len(), 5); // 10 nodes across 5 streams
-    assert_eq!(phase_step_count(&p.phases[0]), 10);
-    assert_eq!(phase_step_count(p.phases.last().unwrap()), 1); // merge
+    // One phase (#1192): `merge` starts when its 10 inputs are done.
+    assert_eq!(p.phases.len(), 1);
+    assert_eq!(p.phases[0].streams.len(), 5); // 11 nodes across 5 streams
+    assert_eq!(phase_step_count(&p.phases[0]), 11);
     assert_eq!(p.total_steps, 11);
 }
 
@@ -603,13 +619,8 @@ fn plan_wide_layers_with_sync_barriers() {
     // Layer 1: [b0, b1, b2] depend on merge0
     // Sync: merge1 depends on all of layer 1
     //
-    // Phase 0: [a0], [a1], [a2] → 3 streams
-    // Phase 1: [merge0] → 1 stream (barrier)
-    // Phase 2: [b0], [b1], [b2] → 3 streams
-    // Phase 3: [merge1] → 1 stream (barrier)
-    //
-    // But phases 1+2 can't merge (1 is single-stream, 2 is multi-stream — no merge)
-    // Phases 3 is single-stream, preceded by multi-stream — no merge.
+    // Unpartitioned inputs only: one phase, each merge started by the coordinator when its
+    // layer is done (#1192).
     let dag = build_test_dag(&[
         ("a0", &[]),
         ("a1", &[]),
@@ -622,10 +633,9 @@ fn plan_wide_layers_with_sync_barriers() {
     ]);
     let p = plan_from_dag(&dag, &cfg(10));
 
-    assert_eq!(phase_step_count(&p.phases[0]), 3); // a0, a1, a2
+    assert_eq!(p.phases.len(), 1);
+    assert_eq!(phase_step_count(&p.phases[0]), 8);
     assert_eq!(p.total_steps, 8);
-    // Should have barriers at merge points
-    assert!(p.phases.len() >= 3); // at least: layer0, merge0+layer1, merge1
 }
 
 #[test]
@@ -635,8 +645,7 @@ fn plan_deep_diamond_benchmark() {
     // src_1→prep_1→feat_1 ──├→ merge → transform → output
     // ...                   ┘
     //
-    // Phase 0: 5 parallel streams, each [src, prep, feat]
-    // Phase 1: [merge, transform, output] (merged single-stream)
+    // One phase: 5 streams [src, prep, feat] and 1 stream [merge, transform, output].
     let dag = build_test_dag(&[
         ("s0", &[]),
         ("s1", &[]),
@@ -659,14 +668,12 @@ fn plan_deep_diamond_benchmark() {
     ]);
     let p = plan_from_dag(&dag, &cfg(10));
 
-    // Phase 0: 5 streams of 3 steps each
-    assert_eq!(p.phases[0].streams.len(), 5);
+    // One phase (#1192): 6 chains, the 5 [src, prep, feat] and [merge, transform, output].
+    assert_eq!(p.phases.len(), 1);
+    assert_eq!(p.phases[0].streams.len(), 6);
     for stream in &p.phases[0].streams {
         assert_eq!(stream.steps.len(), 3);
     }
-    // Remaining: merge + transform + output = 3 steps
-    let remaining: usize = p.phases[1..].iter().map(phase_step_count).sum();
-    assert_eq!(remaining, 3);
     assert_eq!(p.total_steps, 18);
 }
 
@@ -958,6 +965,79 @@ fn unpartitioned_producer_of_partitioned_chain_runs_once() {
         .min()
         .unwrap();
     assert!(producer[0].0 < first_partitioned_phase);
+}
+
+/// #1192: steps partitioned alike read each other key for key inside one phase, so key `k` of a
+/// fan-in starts when key `k` of each input is done (the coordinator's aligned dependency),
+/// not when every key of every input is.
+#[test]
+fn a_key_for_key_fan_in_is_planned_in_its_inputs_phase() {
+    let keys: &[&str] = &["k0", "k1", "k2", "k3"];
+    let dag = build_partitioned_dag(&[
+        ("a0", &[], &[("key", keys)]),
+        ("b0", &[], &[("key", keys)]),
+        ("a1", &["a0", "b0"], &[("key", keys)]),
+        ("b1", &["a0", "b0"], &[("key", keys)]),
+        ("a2", &["a1", "b1"], &[("key", keys)]),
+    ]);
+    for pool in [1, 2, 4, 10] {
+        let p = plan_from_dag(&dag, &cfg(pool));
+        assert_eq!(p.phases.len(), 1, "pool={pool}");
+        assert_eq!(p.total_steps, 20, "pool={pool}");
+    }
+}
+
+/// An input partitioned differently from its consumer has no key for key ordering in the
+/// coordinator: the consumer stays in a later phase. (With one worker, single-stream phases are
+/// merged into one stream as before, `merge_single_stream_phases`.)
+#[test]
+fn an_input_partitioned_differently_stays_a_phase_barrier() {
+    let dag = build_partitioned_dag(&[
+        ("x", &[], &[("key", &["a", "b"])]),
+        ("y", &[], &[("key", &["a", "b"])]),
+        ("z", &["x", "y"], &[("key", &["a", "b", "c"])]),
+    ]);
+    for pool in [2, 10] {
+        let p = plan_from_dag(&dag, &cfg(pool));
+        let x = positions(&p, "test.py:x");
+        for (zp, _, _) in positions(&p, "test.py:z") {
+            assert!(x.iter().all(|(xp, _, _)| *xp < zp), "pool={pool}");
+        }
+    }
+}
+
+/// A batched consumer (`batch=`) groups its keys into calls when its phase starts, from the keys
+/// that run: it stays in a later phase than its inputs, so a failed key of an input is left out of
+/// its calls as before (#1192).
+#[test]
+fn a_batched_consumer_stays_a_phase_barrier() {
+    let source = "@asset(partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
+                  def scored(k: str) -> int:\n    return 1\n\n\n\
+                  @asset(partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
+                  def other(k: str) -> int:\n    return 1\n\n\n\
+                  @asset(inputs={\"s\": scored, \"o\": other}, \
+                  partitions={\"k\": partitions([\"a\", \"b\", \"c\"])}, batch=\"all\")\n\
+                  def promo(k: list[str], s, o) -> dict:\n    return {}\n\n\n\
+                  @asset(inputs={\"s\": scored, \"o\": other}, \
+                  partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
+                  def plain(k: str, s: int, o: int) -> int:\n    return 1\n";
+    let nodes = barca_python::parse::extract_nodes(source, "t.py").unwrap();
+    let dag = barca_python::link::build(&nodes).unwrap();
+    for pool in [2, 10] {
+        let p = plan_from_dag(&dag, &cfg(pool));
+        let scored = positions(&p, "t.py:scored");
+        for (bp, _, _) in positions(&p, "t.py:promo") {
+            assert!(scored.iter().all(|(sp, _, _)| *sp < bp), "pool={pool}");
+        }
+        // The same reads without `batch=` share the inputs' phase.
+        let plain = positions(&p, "t.py:plain");
+        assert!(
+            plain
+                .iter()
+                .all(|(pp, _, _)| scored.iter().all(|(sp, _, _)| sp == pp)),
+            "pool={pool}"
+        );
+    }
 }
 
 #[test]
