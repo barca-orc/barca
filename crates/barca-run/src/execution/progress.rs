@@ -47,7 +47,7 @@ pub(super) enum RunOutcome {
 pub(super) fn batch_line(node: &str, b: &barca_store::results::BatchExecution) -> String {
     let calls = if b.calls == 1 { "call" } else { "calls" };
     let keys = if b.keys == 1 { "key" } else { "keys" };
-    format!(
+    let mut line = format!(
         "[barca] batch:{node} {} {calls}, {} {keys} | import {:.1}s, load {:.1}s, compute {:.1}s, split {:.1}s, write {:.1}s",
         b.calls,
         b.keys,
@@ -56,7 +56,19 @@ pub(super) fn batch_line(node: &str, b: &barca_store::results::BatchExecution) -
         b.compute_seconds,
         b.split_seconds,
         b.write_seconds
-    )
+    );
+    if b.abandoned_calls > 0 {
+        let calls = if b.abandoned_calls == 1 {
+            "call"
+        } else {
+            "calls"
+        };
+        line.push_str(&format!(
+            " | {} more {calls} wrote no key, {:.1}s",
+            b.abandoned_calls, b.abandoned_seconds
+        ));
+    }
+    line
 }
 
 /// The last progress line of a run that executed steps, with or without `--agent`:

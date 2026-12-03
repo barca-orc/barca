@@ -91,6 +91,13 @@ impl Coordinator {
             .call_of
             .get(&item_id)
             .is_some_and(|&c| self.calls[c].members.iter().flatten().count() > 1);
+        if let Some(&c) = self.call_of.get(&item_id) {
+            let call = &mut self.calls[c];
+            call.attempt_failed += 1;
+            if call.attempt_error.is_none() {
+                call.attempt_error = Some(error.lines().next().unwrap_or("").trim().to_string());
+            }
+        }
         let item = self.items.get_mut(&item_id).unwrap();
 
         if can_split || item.attempts < item.spec.retries + item.fresh_retries {

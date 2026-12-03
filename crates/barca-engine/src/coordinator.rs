@@ -299,6 +299,10 @@ pub struct Coordinator {
     /// Batched calls (RFC-0013): the call each item belongs to, and each call's state.
     call_of: HashMap<ItemId, usize>,
     calls: Vec<Call>,
+    /// The attempts of calls in which a key failed (#1181), in the order they ended, and how
+    /// many of them the I/O loop has printed.
+    call_attempts: Vec<CallAttempt>,
+    call_attempts_told: usize,
     /// The batched nodes (base ids) that declare `extra_keys="drop"` (#668).
     drop_extra: HashSet<String>,
     /// Calls assigned before the phase is loaded: display id -> call index.
@@ -336,6 +340,75 @@ struct Call {
     /// Members that failed an attempt and will be tried again, released together once the
     /// attempt is over and no backoff is pending.
     retry: Vec<ItemId>,
+    /// When the attempt in flight began: the dispatch of its first key.
+    started: Option<std::time::Instant>,
+    /// How many keys the attempt in flight was dispatched with.
+    attempt_keys: usize,
+    /// How many of them failed, and the first line of the first failure.
+    attempt_failed: usize,
+    attempt_error: Option<String>,
+}
+
+/// One attempt of a batched call in which at least one key failed (#1181): what a run says
+/// when it tries a call's keys again in smaller calls, and the time of a call that wrote
+/// nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallAttempt {
+    /// The node's base id.
+    pub node: String,
+    /// The call's id.
+    pub call: String,
+    /// The keys the attempt ran with, and how many of them failed.
+    pub keys: usize,
+    pub failed: usize,
+    /// How many of the failed keys are tried again, in how many calls of at most how many
+    /// keys. All zero for a failure that is final.
+    pub again: usize,
+    pub next_calls: usize,
+    pub next_size: usize,
+    /// From the dispatch of the attempt's first key to the report of its last.
+    pub seconds: f64,
+    /// The first line of the first failure reported.
+    pub error: String,
+}
+
+impl CallAttempt {
+    /// Whether the attempt wrote no key.
+    pub fn abandoned(&self) -> bool {
+        self.failed >= self.keys
+    }
+
+    /// The line a run prints when the failed keys run again. `None` for a final failure:
+    /// the step's own failure line says it.
+    pub fn line(&self) -> Option<String> {
+        if self.again == 0 {
+            return None;
+        }
+        let keys = |n: usize| if n == 1 { "key" } else { "keys" };
+        let what = if self.abandoned() {
+            format!("call of {} {} failed", self.keys, keys(self.keys))
+        } else {
+            format!(
+                "{} of a call's {} {} failed",
+                self.failed,
+                self.keys,
+                keys(self.keys)
+            )
+        };
+        let next = if self.next_calls == 1 {
+            format!("1 call of {}", self.next_size)
+        } else {
+            format!("{} calls of at most {}", self.next_calls, self.next_size)
+        };
+        Some(format!(
+            "[barca] batch:{} {what} after {:.1}s ({}); {} {} run again in {next}",
+            self.node,
+            self.seconds,
+            self.error,
+            self.again,
+            keys(self.again),
+        ))
+    }
 }
 
 impl Default for Coordinator {
@@ -370,6 +443,8 @@ impl Coordinator {
             output_by_display: HashMap::new(),
             call_of: HashMap::new(),
             calls: Vec::new(),
+            call_attempts: Vec::new(),
+            call_attempts_told: 0,
             drop_extra: HashSet::new(),
             call_assign: HashMap::new(),
             batched: HashSet::new(),
@@ -404,7 +479,15 @@ impl Coordinator {
         let id = self.ready.pop_front()?;
         self.executing.insert(id);
         if let Some(&c) = self.call_of.get(&id) {
-            self.calls[c].outstanding += 1;
+            let call = &mut self.calls[c];
+            if call.outstanding == 0 {
+                call.started = Some(std::time::Instant::now());
+                call.attempt_keys = 0;
+                call.attempt_failed = 0;
+                call.attempt_error = None;
+            }
+            call.outstanding += 1;
+            call.attempt_keys += 1;
         }
         if let Some(item) = self.items.get_mut(&id) {
             item.attempts += 1;
@@ -436,6 +519,7 @@ impl Coordinator {
             if let Some(&c) = self.call_of.get(&item_id) {
                 let call = &mut self.calls[c];
                 call.outstanding = call.outstanding.saturating_sub(1);
+                call.attempt_keys = call.attempt_keys.saturating_sub(1);
             }
             self.ready.push_front(item_id);
         }

@@ -8,6 +8,18 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **A batched call that is divided says why (#1181).** A call in which a key fails (it
+  raises, times out, or returns `barca.Failed` or nothing for a key) has its failed keys run
+  again in calls of at most half its size, down to one key. That printed nothing: now each
+  such call prints `[barca] batch:<node> call of 1250 keys failed after 71.3s (<the first
+  failure's first line>); 1250 keys run again in 2 calls of at most 625`, on stderr and in
+  `barca logs`. `batch_execution` gains `retried_calls` and `retried` (the first 50, each with
+  its keys, failures, seconds and error), and `abandoned_calls` and `abandoned_seconds` for
+  the calls that wrote no key, whose time was in none of the phases; the `batch:` line names
+  them. The manual said a failed call was not divided: it is, and now says so.
+
 ## 0.51.0 (2026-12-02)
 
 ### Breaking

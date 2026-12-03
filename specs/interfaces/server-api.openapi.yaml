@@ -8643,6 +8643,45 @@ components:
           description: Keys with no rows; one empty table is encoded per call and copied for them.
         write_seconds:
           type: number
+        abandoned_calls:
+          type: integer
+          minimum: 0
+          description: Calls that wrote no key (raised, timed out, or every key failed); their time is in no phase above.
+        abandoned_seconds:
+          type: number
+        retried_calls:
+          type: integer
+          minimum: 0
+          description: Calls in which a key failed and whose failed keys ran again, in smaller calls when the call had more than one key.
+        retried:
+          type: array
+          description: The first 50 of them, in the order they ended.
+          items:
+            $ref: '#/components/schemas/BatchRetry'
+    BatchRetry:
+      type: object
+      required: [keys, failed, again, next_calls, next_size, seconds, error]
+      properties:
+        keys:
+          type: integer
+          minimum: 0
+        failed:
+          type: integer
+          minimum: 0
+        again:
+          type: integer
+          minimum: 0
+        next_calls:
+          type: integer
+          minimum: 0
+        next_size:
+          type: integer
+          minimum: 0
+        seconds:
+          type: number
+        error:
+          type: string
+          description: The first line of the first failure the call reported.
     BatchPlan:
       type: object
       additionalProperties: false

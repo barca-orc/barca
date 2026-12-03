@@ -44,6 +44,10 @@ impl WorkerPool {
         cost: &CostModel,
         cancel: &CancellationToken,
     ) {
+        // A batched call whose failed keys run again says why, once (#1181).
+        for line in coord.untold_call_attempts().iter().filter_map(|a| a.line()) {
+            barca_model::errln!("{line}");
+        }
         self.retire_surplus(coord);
         // What ended goes back with the next ask (`admit_head`), or as the run leaves the line.
         self.sync_share_keeping(coord);

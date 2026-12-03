@@ -168,8 +168,14 @@ def scored(retailer: list[str], cleaned: dict[str, pd.DataFrame]) -> dict:
   for the call), as does one admission against a server's shared capacity. `retries=`,
   `retry_backoff=` and `timeout_seconds=` apply per call; a retry reruns only the keys that
   failed, together.
-- **A call that raises fails all its keys.** Keys are not split and retried one at a time:
-  `--batch none` is the debugging tool.
+- **A call in which a key fails is divided.** A call that raises or runs past its timeout
+  fails all its keys; `barca.Failed` or no result fails one. The failed keys of a call of more
+  than one key run again in calls of at most half its size, and those again, down to calls of
+  one key, whatever `retries=` says: every key that can be computed is, and a key that cannot
+  fails alone with its own error. A function that raises for every key is therefore called
+  about twice per key before the run fails. `retries=` counts every attempt of a key, the
+  divided ones included, so it adds attempts only to a call of one key that has had fewer.
+  Each call that ends this way prints a line with its reason (below).
 
 ## Seeing calls
 
@@ -194,8 +200,17 @@ def scored(retailer: list[str], cleaned: dict[str, pd.DataFrame]) -> dict:
   it, and a returned DuckDB relation runs during `split`, so read the two together for such a
   step. `write` is writing and hashing each key's artifact and preparing its sinks; publishing
   them happens outside the call (`sink_seconds`).
-- **What is not counted:** a call that wrote no key (it raised, or every key failed) is not in
-  these totals; its time is in its keys' `elapsed_seconds` as before. A key's `elapsed_seconds` is
+- **A call whose keys run again** prints, when it ends: `[barca] batch:<node> call of 1250 keys
+  failed after 71.3s (TimeoutError: ...); 1250 keys run again in 2 calls of at most 625`, or
+  `3 of a call's 1250 keys failed after ...` when the others were written. The reason is the
+  first line of the first failure the call reported. The line is on stderr and in `barca logs
+  RUN_ID`. In JSON, `batch_execution.retried_calls` counts these calls and `retried` lists the
+  first 50: `{keys, failed, again, next_calls, next_size, seconds, error}`.
+- **What is not in the phases:** a call that wrote no key (it raised, timed out, or every key
+  failed) is not in `calls` or the phase totals. `abandoned_calls` and `abandoned_seconds` count
+  those calls and their time, from the dispatch of the call to its last key's report, and the
+  `batch:` line ends with `| 4 more calls wrote no key, 203.0s`. A key's `elapsed_seconds`
+  includes them as before. A key's `elapsed_seconds` is
   its share of the call plus its own write, not the time of a call of its own.
 - **History:** `barca history RUN_ID` lists a call as `scored[N keys]` with its total time and the
   call's peak memory, its keys under it (the first 10; `--json` lists every key, each with the

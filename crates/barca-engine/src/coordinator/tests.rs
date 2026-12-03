@@ -817,6 +817,39 @@ fn failed_calls_split_without_configured_retries_and_stop_at_single_keys() {
         );
     }
     assert_eq!(c.ready_count(), 0);
+    // #1181: each attempt that ended with a failed key is kept, with what happens next.
+    let shape: Vec<_> = c
+        .call_attempts()
+        .iter()
+        .map(|a| (a.keys, a.failed, a.again, a.next_calls, a.next_size))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (4, 4, 4, 2, 2),
+            (2, 2, 2, 2, 1),
+            (2, 2, 2, 2, 1),
+            (1, 1, 0, 0, 0),
+            (1, 1, 0, 0, 0),
+            (1, 1, 0, 0, 0),
+            (1, 1, 0, 0, 0),
+        ]
+    );
+    let first = &c.call_attempts()[0];
+    assert!(first.abandoned() && first.error == "OOM");
+    assert!(
+        first
+            .line()
+            .unwrap()
+            .ends_with("(OOM); 4 keys run again in 2 calls of at most 2"),
+        "{:?}",
+        first.line()
+    );
+    assert_eq!(
+        c.call_attempts()[3].line(),
+        None,
+        "a final failure has its own line"
+    );
 }
 
 /// #345: each key of a step used to wait on every key of the step before it in its stream

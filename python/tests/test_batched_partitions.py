@@ -1464,3 +1464,47 @@ def test_keys_with_no_rows_get_the_bytes_an_encode_of_their_own_gives(tmp_path):
     assert report["calls"] == 1 and report["keys"] == 10, report
     assert report["split_empty_keys"] == 6, report
     assert 0 < report["split_copy_seconds"] <= report["split_seconds"], report
+
+
+def test_a_divided_call_says_why_and_its_time_is_counted(tmp_path):
+    """#1181: a call whose keys run again in smaller calls leaves its reason and its time."""
+    project = tmp_path
+    write(
+        project,
+        """
+from barca import asset, partitions
+
+@asset(partitions={"r": partitions([f"r{i}" for i in range(8)])}, batch="all")
+def scored(r: list[str]) -> dict:
+    if "r5" in r:
+        raise RuntimeError(f"cannot do {len(r)} keys with r5")
+    return {k: 1 for k in r}
+""",
+    )
+    proc = run(project, "get", "scored", "pipeline.py", "--json", "--agent")
+    assert proc.returncode == 1, proc.stderr
+    # One call of all 8, then halves until r5 is alone: the keys that can be computed are.
+    assert (
+        "batch:pipeline.py:scored call of 8 keys failed after " in proc.stderr
+        and "(RuntimeError: cannot do 8 keys with r5); 8 keys run again in 2 calls of at most 4"
+        in proc.stderr
+    ), proc.stderr
+    assert "call of 2 keys failed" in proc.stderr
+    assert "4 more calls wrote no key" in proc.stderr
+    res = json.loads(proc.stdout)
+    assert len(res["final_output"]) == 7
+    report = next(s for s in res["steps"] if s.get("batch_execution"))["batch_execution"]
+    assert report["calls"] == 3 and report["keys"] == 7, report
+    # 8, 4 and 2 keys ran again; the call of r5 alone failed for good.
+    assert report["retried_calls"] == 3 and report["abandoned_calls"] == 4, report
+    assert [
+        (r["keys"], r["failed"], r["next_calls"], r["next_size"]) for r in report["retried"]
+    ] == [
+        (8, 8, 2, 4),
+        (4, 4, 2, 2),
+        (2, 2, 2, 1),
+    ]
+    assert report["retried"][0]["error"] == "RuntimeError: cannot do 8 keys with r5"
+    assert report["abandoned_seconds"] > 0
+    logs = run(project, "logs", res["run_id"]).stdout
+    assert "call of 8 keys failed" in logs, logs
