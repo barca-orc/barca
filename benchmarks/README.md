@@ -243,6 +243,16 @@ runs four files, gives every key five older results and adds 3,000 runs (2.8M re
 as the web UI polls them. `KEYS` shrinks it. Results: [RESULTS.md](RESULTS.md), "Read routes
 during a run over many partitioned nodes".
 
+### `barca sql` start-up on a wide project (#1220)
+
+Not a `hyperfine` run, barca only: `benchmarks/sql_startup/generate.py DEST` writes a project of
+841 nodes, 200 of them partitioned at 1,400 keys each (keys from a cached list asset, one
+parquet or json row per key), plus one 150,000-row parquet table. Fill its cache once with
+`barca get pipeline.py` (280,641 steps, about two minutes), then
+`benchmarks/sql_startup/bench.py DEST --barca <binary>` times eight `barca sql` calls as fresh
+processes: wall, and user and system CPU of the process tree. Results:
+[RESULTS.md](RESULTS.md), "`barca sql` start-up on a wide project".
+
 ### Planning pipeline (#250)
 
 Not a `hyperfine` run, barca only: `benchmarks/planning_pipeline/bench.sh [--scale N] [--pool N]`
