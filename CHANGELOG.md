@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.54.0 (2026-12-03)
+
 ### Features
 
 - **`barca.toml` is read as TOML 1.1.** The `toml` parser moved from 0.8 to 1.x: an inline
