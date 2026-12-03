@@ -28,6 +28,8 @@ impl WorkerPool {
             grant: None,
             waiting: false,
             ask_again: None,
+            waiting_since: None,
+            waited: Default::default(),
         });
         let steps = config.host.shares_steps().then(|| Steps {
             host: config.host.clone(),

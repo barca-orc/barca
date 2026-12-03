@@ -31,6 +31,24 @@ pub(super) struct Share {
     /// While it waits: when the line's order next changes with nothing happening
     /// ([`crate::run_host::Admit::Refused`]). The run asks again then, as it does on a change.
     pub(super) ask_again: Option<tokio::time::Instant>,
+    /// Since when it has waited this time, and for how long in all before that (#951).
+    pub(super) waiting_since: Option<tokio::time::Instant>,
+    pub(super) waited: std::time::Duration,
+}
+
+impl Share {
+    /// The head step waits in the line, or no longer does: its waits are added up.
+    fn set_waiting(&mut self, waiting: bool) {
+        self.waiting = waiting;
+        match (waiting, self.waiting_since) {
+            (true, None) => self.waiting_since = Some(tokio::time::Instant::now()),
+            (false, Some(since)) => {
+                self.waited += since.elapsed();
+                self.waiting_since = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Drop for Share {
@@ -100,6 +118,16 @@ pub(super) fn share_due(share: &Option<Share>) -> impl Future<Output = ()> + use
 impl WorkerPool {
     /// The steps another run of the server finished while this run waited for them
     /// (`barca_service::serve::claims`), by display id, since the last call: cache hits for this run.
+    /// How long this run has had a step at the head of its ready queue waiting for the
+    /// capacity its host shares between runs, up to now (#951). Zero for a run on its own.
+    pub fn capacity_waited(&self) -> std::time::Duration {
+        self.share.as_ref().map_or_else(Default::default, |s| {
+            s.waited
+                + s.waiting_since
+                    .map_or_else(Default::default, |since| since.elapsed())
+        })
+    }
+
     pub fn take_from_other_runs(&mut self) -> Vec<String> {
         self.steps
             .as_mut()
@@ -299,7 +327,7 @@ impl WorkerPool {
             }
             crate::run_host::Admit::Refused { ask_again } => share.ask_again = ask_again,
         }
-        share.waiting = !answer.admitted();
+        share.set_waiting(!answer.admitted());
         answer.admitted()
     }
 
@@ -313,7 +341,7 @@ impl WorkerPool {
         };
         if share.waiting {
             share.host.withdraw(&share.run_id);
-            share.waiting = false;
+            share.set_waiting(false);
             share.ask_again = None;
         }
         share.grant = None;

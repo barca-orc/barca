@@ -6289,6 +6289,15 @@ components:
       - record_seconds
       - backup_seconds
       properties:
+        queued_seconds:
+          type: number
+          description: On a server, from the moment it accepted the run to the moment the run
+            began. Before the run, so not part of elapsed_seconds. Absent for a run no server
+            queued.
+        capacity_wait_seconds:
+          type: number
+          description: On a server, how long the run had a step ready and waiting for the
+            capacity the server's runs share. Inside steps_seconds. Absent for a run on its own.
         plan_seconds:
           type: number
         start_seconds:

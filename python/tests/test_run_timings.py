@@ -93,3 +93,56 @@ def test_a_second_target_after_a_space_says_how_to_pass_it(tmp_path):
     assert envelope["kind"] == "usage", envelope
     assert "'report' is not a .py file" in envelope["error"], envelope
     assert "barca get <target>,report <files>" in json.dumps(envelope), envelope
+
+
+SERVED = """
+import time
+
+from barca import task
+
+
+@task()
+def slow() -> None:
+    time.sleep(2.5)
+
+
+@task()
+def quick() -> None:
+    pass
+"""
+
+
+def _timings_of_the_second_run(tmp_path, *flags: str) -> dict:
+    """`slow` then `quick`, one request each, on a server started with `flags`: the timings
+    of the run of `quick`."""
+    from .served import Serve
+
+    (tmp_path / "pipeline.py").write_text(SERVED)
+    with Serve(tmp_path, "--no-schedule", *flags) as serve:
+        first = serve.post("/runs", {"command": "run", "targets": ["slow"]})["run_id"]
+        serve.wait(
+            "slow to start",
+            lambda: serve.run(first)["run"]["status"] == "running"
+            and serve.get("/queue")["capacity"]["in_use"] == 1,
+        )
+        second = serve.post("/runs", {"command": "run", "targets": ["quick"]})["run_id"]
+        run = serve.finished(second)
+        assert run["run"]["status"] == "success", run
+        return run["run"]["outcome"]["timings"]
+
+
+def test_a_served_run_reports_how_long_it_was_queued(tmp_path):
+    """#951: one run at a time, so the second request waits in the queue for the first."""
+    timings = _timings_of_the_second_run(tmp_path, "--max-runs", "1", "--capacity", "1")
+    assert 1.0 < timings["queued_seconds"] < 30, timings
+    # It began with the capacity free.
+    assert timings["capacity_wait_seconds"] < 1.0, timings
+
+
+def test_a_served_run_reports_how_long_its_step_waited_for_capacity(tmp_path):
+    """#951: two runs at once on a capacity of 1, so the second starts at once and its step
+    waits for the first run's."""
+    timings = _timings_of_the_second_run(tmp_path, "--max-runs", "2", "--capacity", "1")
+    assert timings["queued_seconds"] < 1.0, timings
+    assert 1.0 < timings["capacity_wait_seconds"] < 30, timings
+    assert timings["capacity_wait_seconds"] <= timings["steps_seconds"], timings

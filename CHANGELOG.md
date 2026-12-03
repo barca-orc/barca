@@ -8,6 +8,16 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **A served run reports its time in the queue and waiting for capacity (#951).** `timings`
+  in the run JSON of a `barca serve` run gains `queued_seconds`, from the moment the server
+  accepted the run to the moment it began, and `capacity_wait_seconds`, how long the run had
+  a step ready and waiting for the capacity the server's runs share. Until now the first was
+  visible only in traces and the second nowhere. `queued_seconds` is before the run and in no
+  other span; `capacity_wait_seconds` is inside `steps_seconds`. Both are absent for a run no
+  server hosts.
+
 ### Bug Fixes
 
 - **A tick no longer recomputes a target whose file is gone and that nothing reads (#1129).**

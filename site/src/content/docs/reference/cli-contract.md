@@ -1881,6 +1881,13 @@ nothing and still takes seconds is one of these: `steps_seconds` near `sensor_se
 sensors' own work, a large `backup_seconds` is the whole metadata database being uploaded
 because the run recorded something new ([Metadata Backups](/reference/backup/)).
 
+A run of `barca serve` has two more (0.51.2, #951), absent for a run no server hosts:
+
+| Key | What it covers |
+|---|---|
+| `queued_seconds` | from the moment the server accepted the run to the moment it began: its time in the server's queue (`max_runs`). Before the run, so in none of the spans above and not in `elapsed_seconds` |
+| `capacity_wait_seconds` | how long the run had a step ready and waiting for the capacity the server's runs share (`[server] capacity`). Inside `steps_seconds`; with a capacity above 1, other steps of the run may have been running meanwhile |
+
 ### get and run: sinks that were not published
 
 A run whose steps all succeeded and that could not publish one of their `@sink`s (#1006) is a
