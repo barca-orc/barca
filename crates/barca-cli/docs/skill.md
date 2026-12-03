@@ -50,10 +50,12 @@ corrected command (`barca run report pipeline.py`) and runs nothing.
 
 ## Several targets, refresh, cascade
 
-Lists are comma-separated with no spaces:
+Targets are separated by commas or spaces, before the files; every other list (`--refresh`,
+`--fields`) is comma-separated with no spaces:
 
 ```bash
 barca get src,total pipeline.py                   # one run; shared upstream runs once
+barca get src total pipeline.py                   # the same run
 barca run report pipeline.py --refresh src,clean  # re-run these and everything downstream
 barca run report pipeline.py --refresh clean --no-cascade   # only clean
 barca get total pipeline.py --refresh-all         # recompute an asset's whole cone

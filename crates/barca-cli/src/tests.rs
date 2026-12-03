@@ -296,7 +296,7 @@ fn several_non_py_positionals_after_a_file_do_not_guess() {
     .unwrap();
     assert!(msg.starts_with("error: the target comes before the files"));
     assert!(!msg.contains("barca run report pipeline.py"), "{msg}");
-    assert!(msg.contains("Usage: barca run <TARGET> <FILES>..."));
+    assert!(msg.contains("Usage: barca run <TARGET>... <FILES>..."));
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn correct_order_and_files_only_are_not_wrong_order() {
         &["report", "pipeline.py"][..],
         &["pipeline.py"][..],
         &["a.py", "b.py"][..],
-        &["report", "pipeline.py", "mid"][..], // `--refresh a b`: handled by check_py_files
+        &["report", "pipeline.py", "mid"][..], // a late target: handled by check_py_files
     ] {
         let a = strings(args);
         assert!(wrong_order_error("run", &a, &a).is_none(), "{args:?}");
@@ -511,6 +511,19 @@ fn several_targets_split_from_the_files() {
     let (target, files) = split_target_files(vec!["a,b".into(), "pipeline.py".into()]);
     assert_eq!(target.as_deref(), Some("a,b"));
     assert_eq!(files, vec![PathBuf::from("pipeline.py")]);
+    // `get`/`run`: every word before the files is a target, joined into one list.
+    let (target, files) = split_targets_files(vec![
+        "a,b".into(),
+        "c".into(),
+        "pipeline.py".into(),
+        "x".into(),
+    ]);
+    assert_eq!(target.as_deref(), Some("a,b,c"));
+    assert_eq!(
+        files,
+        vec![PathBuf::from("pipeline.py"), PathBuf::from("x")]
+    );
+    assert_eq!(split_targets_files(vec!["p.py".into()]).0, None);
 }
 
 #[test]

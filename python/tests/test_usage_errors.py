@@ -105,7 +105,7 @@ def test_shorthand_with_target_after_file_is_corrected_to_get(project):
 def test_several_non_py_positionals_after_a_file_state_the_rule_without_guessing(project):
     err = usage_error(barca(project, "run", "pipeline.py", "report", "mid"))
     assert "error: the target comes before the files" in err
-    assert "Usage: barca run <TARGET> <FILES>..." in err
+    assert "Usage: barca run <TARGET>... <FILES>..." in err
     assert "\nbarca run report pipeline.py\n" not in err
     assert "barca list" not in err
 

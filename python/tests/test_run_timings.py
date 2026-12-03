@@ -3,8 +3,7 @@ command.
 
 A `get` that computes nothing can still take seconds on a large project: the sensors' own
 work, a metadata backup. `timings` attributes it, so the cost has a name. Checking several
-outputs is one command with a comma-separated target list; a target after a space is taken
-for a file, and the error says how to pass it.
+outputs is one command with several targets, separated by commas or spaces before the files.
 """
 
 import json
@@ -85,14 +84,42 @@ def test_a_dry_run_has_no_timings(tmp_path):
     assert "timings" not in json.loads(proc.stdout)
 
 
-def test_a_second_target_after_a_space_says_how_to_pass_it(tmp_path):
+def test_targets_separated_by_spaces_are_one_run(tmp_path):
     (tmp_path / "pipeline.py").write_text(PIPELINE)
     proc = barca(tmp_path, "get", "clean", "report", "pipeline.py", "--json", timeout=QUICK)
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout)
+    assert list(result["targets"]) == ["clean", "report"]
+    assert result["timings"]["sensors"] == 1
+
+
+def test_a_target_after_the_files_says_how_to_pass_it(tmp_path):
+    (tmp_path / "pipeline.py").write_text(PIPELINE)
+    proc = barca(tmp_path, "get", "clean", "pipeline.py", "report", "--json", timeout=QUICK)
     assert proc.returncode == 2, proc.stderr
     envelope = json.loads([line for line in proc.stderr.splitlines() if line.startswith("{")][-1])
     assert envelope["kind"] == "usage", envelope
     assert "'report' is not a .py file" in envelope["error"], envelope
-    assert "barca get <target>,report <files>" in json.dumps(envelope), envelope
+    assert "barca get <target> report <files>" in json.dumps(envelope), envelope
+
+
+def test_refresh_with_a_space_is_still_an_error(tmp_path):
+    (tmp_path / "pipeline.py").write_text(PIPELINE)
+    proc = barca(
+        tmp_path,
+        "get",
+        "report",
+        "--refresh",
+        "clean",
+        "report",
+        "pipeline.py",
+        "--json",
+        timeout=QUICK,
+    )
+    assert proc.returncode == 2, proc.stderr
+    envelope = json.loads([line for line in proc.stderr.splitlines() if line.startswith("{")][-1])
+    assert envelope["kind"] == "usage", envelope
+    assert "--refresh clean,report" in json.dumps(envelope), envelope
 
 
 SERVED = """

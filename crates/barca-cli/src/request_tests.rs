@@ -1,4 +1,5 @@
 use super::*;
+use crate::input::refresh_words_error;
 use clap::Parser;
 
 fn request(line: &str, side: Side) -> Result<Request, CliError> {
@@ -32,15 +33,15 @@ fn files_are_checked_for_the_side_they_go_to() {
             assert!(bad.contains("'notes.txt' is not a .py file"), "{bad}");
         }
     }
-    // A second target separated by a space is taken for a file: the error says how to pass it.
+    // A target after the files is taken for a file: the error says to name it first.
     for command in ["get", "run"] {
-        let two = usage(&format!("barca {command} total extra p.py"), Side::Here);
-        assert!(two.contains("'extra' is not a .py file"), "{two}");
+        let late = usage(&format!("barca {command} total p.py extra"), Side::Here);
+        assert!(late.contains("'extra' is not a .py file"), "{late}");
         assert!(
-            two.contains(&format!(
-                "join the targets with commas: barca {command} <target>,extra <files>"
+            late.contains(&format!(
+                "name the targets before the files: barca {command} <target> extra <files>"
             )),
-            "{two}"
+            "{late}"
         );
     }
     let none = usage("barca get", Side::Here);
@@ -178,6 +179,76 @@ fn cached_reads_have_tiers_and_reject_execution_options() {
         assert!(
             Cli::try_parse_from(["barca", "get", "a", "p.py", "--cached-only", flag]).is_err(),
             "{flag}"
+        );
+    }
+}
+
+/// The targets and files of a `get`/`run` request.
+fn targets_files(line: &str) -> (Vec<String>, Vec<PathBuf>) {
+    match request(line, Side::Here).unwrap_or_else(|e| panic!("{line}: {}", e.render(false))) {
+        Request::Get { run, .. } | Request::Run { run, .. } => (run.targets, run.files),
+        _ => panic!("{line} is not a get or run"),
+    }
+}
+
+/// `get` and `run` take several targets separated by spaces or commas (#1160): the words
+/// before the files are targets, the rest are files; both forms give the same request.
+#[test]
+fn several_targets_by_spaces_or_commas() {
+    for command in ["get", "run"] {
+        let commas = targets_files(&format!("barca {command} a,b p.py q.py"));
+        let spaces = targets_files(&format!("barca {command} a b p.py q.py"));
+        assert_eq!(commas, spaces, "{command}");
+        assert_eq!(spaces.0, ["a", "b"]);
+        assert_eq!(spaces.1, [PathBuf::from("p.py"), PathBuf::from("q.py")]);
+        let mixed = targets_files(&format!("barca {command} a,b c a p.py"));
+        assert_eq!(mixed.0, ["a", "b", "c"], "a mix, repeats dropped");
+        assert_eq!(mixed.1, [PathBuf::from("p.py")]);
+        // No file after the targets: nothing to plan here (discovery fills the files in a
+        // project before this check).
+        let none = usage(&format!("barca {command} a b"), Side::Here);
+        assert!(none.contains("no .py files provided"), "{none}");
+        // A server takes the targets without files.
+        assert!(request(&format!("barca {command} a b"), Side::Server).is_ok());
+    }
+    // `status` keeps one target argument.
+    let status = usage("barca status a b p.py", Side::Here);
+    assert!(status.contains("'b' is not a .py file"), "{status}");
+}
+
+/// `--refresh a b` stays a usage error: the second word is not taken as a target.
+#[test]
+fn refresh_words_after_the_value_are_an_error() {
+    let raw = |line: &str| -> Vec<String> { line.split_whitespace().map(String::from).collect() };
+    let args = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+    let err = refresh_words_error(
+        "get",
+        &args(&["total", "b", "p.py"]),
+        &raw("get total --refresh a b p.py"),
+    )
+    .expect("an error");
+    assert!(err.contains("'b' follows --refresh a"), "{err}");
+    assert!(
+        err.contains("join them with commas: --refresh a,b"),
+        "{err}"
+    );
+    assert!(
+        refresh_words_error(
+            "run",
+            &args(&["b", "c", "p.py"]),
+            &raw("run --refresh=a b c p.py")
+        )
+        .is_some()
+    );
+    // The targets before the flag, or one target after it, are what they say.
+    for (args_, line) in [
+        (&["total", "b", "p.py"][..], "get total b p.py --refresh a"),
+        (&["total", "b", "p.py"][..], "get total b --refresh a p.py"),
+        (&["total", "p.py"][..], "get --refresh a total p.py"),
+    ] {
+        assert!(
+            refresh_words_error("get", &args(args_), &raw(line)).is_none(),
+            "{line}"
         );
     }
 }

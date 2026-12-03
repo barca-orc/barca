@@ -122,9 +122,46 @@ pub(crate) fn check_order(sub: &str, args: &[String]) -> Result<(), CliError> {
     }
 }
 
+/// `--refresh a b`: a second word after the `--refresh` value. `get` and `run` take the words
+/// before the files as targets, so that would silently make `b` a target; it is a usage error
+/// instead (`--refresh` takes one comma-separated list). `raw` is the command line after the
+/// program name. A lone target after the value (`--refresh a report p.py`) is the target.
+pub(crate) fn refresh_words_error(sub: &str, args: &[String], raw: &[String]) -> Option<String> {
+    let targets: Vec<&String> = args.iter().take_while(|a| !is_path_arg(a)).collect();
+    if targets.len() < 2 {
+        return None;
+    }
+    let at = raw
+        .iter()
+        .position(|t| t == "--refresh" || t.starts_with("--refresh="))?;
+    let (value, next) = if let Some(v) = raw[at].strip_prefix("--refresh=") {
+        (v.to_string(), raw.get(at + 1)?)
+    } else {
+        (raw.get(at + 1)?.clone(), raw.get(at + 2)?)
+    };
+    if !targets.contains(&next) {
+        return None;
+    }
+    Some(format!(
+        "error: '{next}' follows --refresh {value}; --refresh takes one comma-separated list.\n\n\
+         If you meant to refresh several assets, join them with commas: --refresh {value},{next}\n\
+         If '{next}' is another target, name the targets before the flags: \
+         barca {sub} <target> {next} <files> --refresh {value}"
+    ))
+}
+
+/// A usage error (exit 2) for `--refresh a b` ([`refresh_words_error`]).
+pub(crate) fn check_refresh_words(sub: &str, args: &[String]) -> Result<(), CliError> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    match refresh_words_error(sub, args, &raw) {
+        Some(msg) => Err(CliError::from_prose(ErrorKind::Usage, msg)),
+        None => Ok(()),
+    }
+}
+
 /// Reject file arguments that are not `.py` files, with a hint for the two most common
-/// mistakes: several assets passed to `--refresh`, or several targets, separated by spaces
-/// instead of commas.
+/// mistakes: several assets passed to `--refresh` separated by spaces instead of commas, or a
+/// target named after the files.
 pub(crate) fn check_py_files(
     sub: &str,
     files: &[PathBuf],
@@ -146,11 +183,11 @@ pub(crate) fn check_py_files(
         && !bad.contains(['.', '/', '\\'])
         && files.iter().any(|f| f.to_string_lossy().ends_with(".py"))
     {
-        // A bare name among the files is most often a second target (#1160): one command
-        // plans, polls the sensors and backs the metadata up once for all of them.
+        // A bare name among the files is most often another target (#1160): the targets
+        // come first, and one command plans, polls the sensors and backs up once for all.
         msg.push_str(&format!(
-            "\n\nIf '{bad}' is another target, join the targets with commas: \
-             barca {sub} <target>,{bad} <files>"
+            "\n\nIf '{bad}' is another target, name the targets before the files: \
+             barca {sub} <target> {bad} <files>"
         ));
     } else {
         msg.push_str(&format!("\n\nSee `barca {sub} --help`."));
@@ -159,10 +196,10 @@ pub(crate) fn check_py_files(
 }
 
 pub(crate) const GET_USAGE: &str =
-    "Usage: barca get [TARGET] <FILES>... [--refresh a,b [--no-cascade] | --refresh-all]";
+    "Usage: barca get [TARGET...] <FILES>... [--refresh a,b [--no-cascade] | --refresh-all]";
 pub(crate) const STATUS_USAGE: &str = "Usage: barca status [TARGET] <FILES>...";
 pub(crate) const RUN_USAGE: &str =
-    "Usage: barca run <TARGET> <FILES>... [--refresh a,b | --refresh-all]";
+    "Usage: barca run <TARGET>... <FILES>... [--refresh a,b | --refresh-all]";
 
 /// An error from a `get`/`run`. An unknown or ambiguous target ends with the `barca list`
 /// pointer naming `files`; every other error (task/asset misuse, an unknown `--refresh` name,
@@ -261,7 +298,7 @@ pub(crate) fn context(cli: &Cli) -> Context {
     let paths = |files: &[PathBuf]| files.iter().map(|p| p.display().to_string()).collect();
     let files = match cli {
         Cli::Get { args, .. } | Cli::Run { args, .. } | Cli::Status { args, .. } => {
-            paths(&split_target_files(args.clone()).1)
+            paths(&split_positionals(cli, args.clone()).1)
         }
         Cli::Plan { files, .. }
         | Cli::Doctor { files, .. }
@@ -314,7 +351,7 @@ pub(crate) fn env_of(cli: &Cli) -> Option<&str> {
 pub(crate) fn files_given(cli: &Cli) -> bool {
     match cli {
         Cli::Get { args, .. } | Cli::Run { args, .. } | Cli::Status { args, .. } => {
-            !split_target_files(args.clone()).1.is_empty()
+            !split_positionals(cli, args.clone()).1.is_empty()
         }
         Cli::Stats { files, .. }
         | Cli::Pin { files, .. }
@@ -327,10 +364,11 @@ pub(crate) fn files_given(cli: &Cli) -> bool {
 /// Forget the files discovery found for a command that named none ([`files_given`]): a server
 /// then uses every file it has deployed.
 pub(crate) fn drop_discovered_files(cli: &mut Cli) {
+    let several = several_targets(cli);
     match cli {
         Cli::Get { args, .. } | Cli::Run { args, .. } | Cli::Status { args, .. } => {
-            let (target, _) = split_target_files(std::mem::take(args));
-            args.extend(target);
+            // The target words stay as typed (the usage checks read them).
+            args.truncate(target_words(several, args));
         }
         Cli::Stats { files, .. }
         | Cli::Pin { files, .. }
@@ -594,16 +632,21 @@ pub(crate) fn enter_project_root(cli: &mut Cli) -> Result<(), barca_service::Bar
                 .collect(),
         )
     };
+    let several = several_targets(cli);
     match cli {
         Cli::Get { args, .. } | Cli::Run { args, .. } | Cli::Status { args, .. } => {
-            let (target, files) = split_target_files(std::mem::take(args));
+            // The target words stay as typed (the usage checks read them).
+            let files: Vec<PathBuf> = args
+                .split_off(target_words(several, args))
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
             // A target with stray words after it (wrong order) is left for check_order.
             let files = if files.iter().all(|f| is_path_arg(&f.to_string_lossy())) {
                 expand(files)?
             } else {
                 files
             };
-            args.extend(target);
             args.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
         }
         Cli::Plan { files, .. }
@@ -642,6 +685,44 @@ pub(crate) fn is_path_arg(arg: &str) -> bool {
         || arg == "."
         || arg == ".."
         || (arg.contains('/') && !arg.contains(':') && Path::new(arg).is_dir())
+}
+
+/// Split the positionals of `get`/`run` into (optional target list, files): the leading
+/// arguments that do not name files ([`is_path_arg`]) are targets, joined into one
+/// comma-separated list (`a b` is `a,b`, and `a,b c` is `a,b,c`), and the rest are files.
+pub(crate) fn split_targets_files(args: Vec<String>) -> (Option<String>, Vec<PathBuf>) {
+    let n = target_words(true, &args);
+    let mut args = args.into_iter();
+    let targets: Vec<String> = args.by_ref().take(n).collect();
+    let files = args.map(PathBuf::from).collect();
+    let target = (!targets.is_empty()).then(|| targets.join(","));
+    (target, files)
+}
+
+/// The (optional target, files) of a `get`, `run` or `status`: `status` takes one target
+/// argument ([`split_target_files`]), `get` and `run` several ([`split_targets_files`]).
+pub(crate) fn split_positionals(cli: &Cli, args: Vec<String>) -> (Option<String>, Vec<PathBuf>) {
+    split_for(several_targets(cli), args)
+}
+
+/// Whether a command's positionals may start with several targets (`get`, `run`).
+fn several_targets(cli: &Cli) -> bool {
+    matches!(cli, Cli::Get { .. } | Cli::Run { .. })
+}
+
+/// How many of the leading positionals are target words: all those before the first file
+/// for `get`/`run`, at most one for `status`.
+fn target_words(several: bool, args: &[String]) -> usize {
+    let n = args.iter().take_while(|a| !is_path_arg(a)).count();
+    if several { n } else { n.min(1) }
+}
+
+fn split_for(several: bool, args: Vec<String>) -> (Option<String>, Vec<PathBuf>) {
+    if several {
+        split_targets_files(args)
+    } else {
+        split_target_files(args)
+    }
 }
 
 /// Split the raw positional args into (optional target, files).

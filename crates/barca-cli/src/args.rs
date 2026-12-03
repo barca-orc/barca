@@ -218,6 +218,7 @@ Examples:
   barca get pipeline.py                    # every asset and sensor, never tasks; prints the last asset's path
   barca get total pipeline.py              # one target and only its upstream cone
   barca get total,orders pipeline.py       # several targets in one run; shared upstream runs once
+  barca get total orders pipeline.py       # the same run: targets separated by spaces
   barca get total pipeline.py other.py     # target defined across several files
   barca get orders pipeline.py --refresh orders --json  # check recomputed artifact bytes
   barca get total pipeline.py --refresh-all        # recompute everything in that cone
@@ -278,6 +279,7 @@ Examples:
   barca run deploy pipeline.py --pretty                # summary for humans (the default in a terminal)
   barca run deploy pipeline.py --fields id,status,reason   # JSON with each entry of `steps` trimmed
   barca run check_a,check_b pipeline.py                # several tasks in one run; shared upstream runs once
+  barca run check_a check_b pipeline.py                # the same run: targets separated by spaces
   barca run check_a,check_b pipeline.py --dry-run      # preview the union of both cones
   barca run deploy --server --agent                    # run it on the configured barca server (barca docs server-mode)
   barca run deploy pipeline.py --local                 # run in this process: not on this project's barca serve, nothing posted to a configured server
@@ -651,8 +653,8 @@ pub(crate) enum Cli {
     ///
     /// If the first positional arg ends in .py, all args are treated as files
     /// (no target — gets every asset and sensor; tasks are skipped, use `barca run` for
-    /// them). Otherwise, the first arg is the target
-    /// asset name (or several, comma-separated: `a,b`) and the rest are files.
+    /// them). Otherwise, the args before the first file are targets (one or several,
+    /// separated by spaces or commas: `a b` or `a,b`) and the rest are files.
     ///
     /// Each completed step writes a fully materialized artifact (never a lazy in-memory
     /// handle). If one computation should produce several cacheable outputs, define
@@ -662,7 +664,8 @@ pub(crate) enum Cli {
         /// Read completed results without execution; local excludes every store call
         #[arg(long, num_args = 0..=1, default_missing_value = "store", require_equals = true, value_parser = ["store", "local"], conflicts_with_all = ["refresh", "refresh_all", "no_cascade", "dry_run", "batch", "queue", "allow_paused"])]
         cached_only: Option<String>,
-        /// [TARGET[,TARGET...]] [file.py|dir/ ...] — both optional: no target gets every asset
+        /// [TARGET ...] [file.py|dir/ ...] — both optional; several targets are separated by
+        /// spaces or commas (`a b` or `a,b`); no target gets every asset
         /// and sensor; no files reads the whole project (`barca docs discovery`)
         #[arg(help = "Target(s), then optional files/directories; omit files to discover the project", long_help = None)]
         args: Vec<String>,
@@ -747,8 +750,8 @@ pub(crate) enum Cli {
     /// upstream assets, or `--refresh-all` to refresh the entire upstream cone.
     #[command(after_help = quick_help("run", RUN_HELP), after_long_help = RUN_HELP, long_about = None)]
     Run {
-        /// TARGET[,TARGET...] [file.py|dir/ ...] — one or more target tasks, comma-separated; no
-        /// files reads the whole project (`barca docs discovery`)
+        /// TARGET [TARGET ...] [file.py|dir/ ...] — one or more targets, separated by spaces or
+        /// commas (`a b` or `a,b`); no files reads the whole project (`barca docs discovery`)
         #[arg(required = true)]
         #[arg(help = "Target(s), then optional files/directories; omit files to discover the project", long_help = None)]
         args: Vec<String>,

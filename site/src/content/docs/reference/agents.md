@@ -164,9 +164,11 @@ barca get pipeline.py --partition region=emea --dry-run --json   # what runs for
 `barca run a,b pipeline.py` (or `barca get a,b ...`) runs every named target in one invocation:
 one plan over the union of their cones, so shared upstream steps run once. Use it instead of N
 calls: the fixed cost of a command (planning, polling the sensors, the metadata backup after a
-run that recorded something) is paid once, not once per target. The targets are one
-comma-separated argument; a second target after a space is taken for a file, and the error
-says so. The run's `timings` say where its time went ([CLI Contract: get and run: where the time went](/reference/cli-contract/#get-and-run-where-the-time-went)). The output has the same run fields (`status` is `failed` when any target failed), but
+run that recorded something) is paid once, not once per target. The targets come before the
+files, separated by commas or spaces: `barca run a,b pipeline.py`, `barca run a b pipeline.py`
+and `barca run a,b c pipeline.py` all name targets (the words before the first file are
+targets; a word after a file is an error that says to move it). `--refresh` still takes one
+comma-separated list ([Forcing a Recompute](/reference/refresh/)). The run's `timings` say where its time went ([CLI Contract: get and run: where the time went](/reference/cli-contract/#get-and-run-where-the-time-went)). The output has the same run fields (`status` is `failed` when any target failed), but
 `final_output` is replaced by `targets`, keyed by target name in the order given:
 
 ```json
@@ -539,7 +541,8 @@ step or imports user code. To recompute first, use `--refresh`; never delete fil
   lists the full ids to choose from. Cross-file inputs are ordinary imports (`from pipelines.sources
   import raw`, then `inputs={"r": raw}`); `asset_ref("path.py:fn")` names a node without an
   import. A bare input name defined in several files is an error listing the candidates.
-- `barca get a,b file.py` / `barca run a,b file.py` take several targets in one run (see above);
+- `barca get a,b file.py` / `barca run a b file.py` take several targets in one run, separated
+  by commas or spaces (see above);
   `barca status a,b file.py` shows the union of their cones.
 - `barca file.py` is shorthand for `barca get file.py`.
 - You can run barca from any directory inside a project with a `barca.toml`: barca changes into

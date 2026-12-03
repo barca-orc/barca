@@ -293,3 +293,13 @@ def leaf(rows: list) -> int:
         for node in ("mid", "leaf"):
             warning = f"'{node}' was served from cache but depends on refreshed 'src'"
             assert proc.stderr.count(warning) == 1, proc.stderr
+
+
+def test_space_separated_refresh_before_the_files_is_still_an_error(warm):
+    # `get`/`run` take targets separated by spaces, but a word right after the --refresh
+    # value is not taken for one (#1160).
+    proc = barca(warm, "run", "report", "--refresh", "src", "mid", "pipeline.py")
+    assert proc.returncode == 2
+    assert "'mid' follows --refresh src" in proc.stderr
+    assert "--refresh src,mid" in proc.stderr
+    assert "steps done" not in proc.stderr

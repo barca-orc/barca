@@ -17,9 +17,9 @@ use crate::args::{Cli, LogStreamArg, OutputMode, QueueAction, ServerFlags, State
 use crate::bounded::{self, inspection_limit, steps_limit};
 use crate::error::{CliError, ErrorKind};
 use crate::input::{
-    GET_USAGE, GetMode, RUN_USAGE, STATUS_USAGE, check_order, check_py_files, fields_json,
-    get_mode, get_run_mode, is_json, missing_target_error, split_target_files, targets_arg,
-    usage_error,
+    GET_USAGE, GetMode, RUN_USAGE, STATUS_USAGE, check_order, check_py_files, check_refresh_words,
+    fields_json, get_mode, get_run_mode, is_json, missing_target_error, split_target_files,
+    split_targets_files, targets_arg, usage_error,
 };
 use barca_service::LogStream;
 use barca_service::history_filter::HistoryFilter;
@@ -314,6 +314,7 @@ impl Request {
                 ..
             } => {
                 check_order("get", &args)?;
+                check_refresh_words("get", &args)?;
                 let queue = queue_place("get", queue, side)?;
                 let mut mode = get_mode(output, expires.as_deref(), format, fields.as_deref())?;
                 mode.cached_only = cached_only.as_deref().map(|s| {
@@ -340,7 +341,7 @@ impl Request {
                     ));
                 }
                 let selection = parse_partition(partition.as_deref())?;
-                let (target, files) = split_target_files(args);
+                let (target, files) = split_targets_files(args);
                 match side {
                     Side::Server => server_files("get", &files, refresh.as_deref())?,
                     Side::Here => {
@@ -397,10 +398,11 @@ impl Request {
                 ..
             } => {
                 check_order("run", &args)?;
+                check_refresh_words("run", &args)?;
                 let queue = queue_place("run", queue, side)?;
                 let mode = get_run_mode(output, format, fields.as_deref())?;
                 let selection = parse_partition(partition.as_deref())?;
-                let (target, files) = split_target_files(args);
+                let (target, files) = split_targets_files(args);
                 match side {
                     Side::Server => server_files("run", &files, refresh.as_deref())?,
                     Side::Here => check_py_files("run", &files, refresh.as_deref())?,

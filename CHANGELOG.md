@@ -36,6 +36,13 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   wrote, and the old results whose run hash a live run decided on), and removes the rest. It
   still waits when a `running` row is not one of the server's runs, or one of its runs has
   not planned yet. The file itself is shortened only by `barca gc`, as before.
+- **`get` and `run` take several targets separated by spaces (#1160).** `barca get clean report
+  pipeline.py` is now the same run as `barca get clean,report pipeline.py`: the words before
+  the first file are targets, and the forms mix (`a,b c pipeline.py`). Before, the second word
+  was taken for a file and the command exited 2. `--refresh` still takes one comma-separated
+  list: a word right after its value (`--refresh a b`) is still a usage error that says to
+  write `--refresh a,b`. A target after the files is an error that says to move it before them.
+  `barca status` keeps one target argument.
 
 ### Bug Fixes
 
