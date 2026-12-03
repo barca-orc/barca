@@ -34,7 +34,10 @@ command would run without running it.
 - `--refresh a,b` re-materializes the assets you name **and every asset downstream of them** in
   the target's cone (the cascade), so the refreshed data reaches the target. A step re-run by the
   cascade reports `reason: "refresh_cascade"` and a `detail` naming the asset it cascaded from.
-- It takes one comma-separated list; `--refresh a b` is an error ("'b' is not a .py file"). A
+- It takes one comma-separated list; `--refresh a b` is an error, although `get` and `run` take
+  targets separated by spaces: `barca get total --refresh a b pipeline.py` exits 2 with "'b'
+  follows --refresh a", and `barca get total pipeline.py --refresh a b` with "'b' is not a .py
+  file"; both say to write `--refresh a,b`. A
   name that is not an asset in the target's cone is an error that lists the valid names, so a
   typo never silently does nothing.
 - It does **not** rebuild the upstream of what you name, or assets in the cone that do not depend

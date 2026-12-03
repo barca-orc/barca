@@ -88,6 +88,7 @@ Examples:
   barca run deploy pipeline.py --pretty                # summary for humans (the default in a terminal)
   barca run deploy pipeline.py --fields id,status,reason   # JSON with each entry of `steps` trimmed
   barca run check_a,check_b pipeline.py                # several tasks in one run; shared upstream runs once
+  barca run check_a check_b pipeline.py                # the same run: targets separated by spaces
   barca run check_a,check_b pipeline.py --dry-run      # preview the union of both cones
   barca run deploy --server --agent                    # run it on the configured barca server (barca docs server-mode)
   barca run deploy pipeline.py --local                 # run in this process: not on this project's barca serve, nothing posted to a configured server

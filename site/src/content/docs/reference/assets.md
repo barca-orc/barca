@@ -432,7 +432,8 @@ barca doctor pipeline.py
 
 A node id is `<file>:<function>` (for example `pipeline.py:clean`), or the explicit `name=`.
 Targets on the command line can use the bare function name (`barca get clean pipeline.py`).
-Several targets are one comma-separated list (`barca get clean,report pipeline.py`): their
+Several targets come before the files, separated by commas or spaces (`barca get clean,report
+pipeline.py` and `barca get clean report pipeline.py` are the same run): their
 upstream cones are planned together, so an asset both need materializes once, and the JSON
 output is keyed by target ([Scripts and AI Agents](/reference/agents/)).
 With no target, `barca get pipeline.py` materializes every asset and sensor in the file and skips

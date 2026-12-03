@@ -2194,7 +2194,7 @@ recorded, so the next `get` reports nothing); the exit code does not change. Sta
 
 ### get and run: several targets
 
-With `a,b`, `final_output` is replaced by `targets`, keyed by target name in the order given.
+With several targets (`a,b` or `a b`, before the files), `final_output` is replaced by `targets`, keyed by target name in the order given.
 A successful target has `final_output` (on `get` a pointer, or with `-o value --json` its value);
 a failed partitioned target of `get` also has `final_output` with the keys that succeeded; a
 failed one has `failed_node` (the step that raised:
