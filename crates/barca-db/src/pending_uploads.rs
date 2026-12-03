@@ -157,13 +157,18 @@ pub async fn record(db_path: &str, uploads: &[PendingUpload]) -> Result<(), Barc
         .await
         .map_err(failed("creating the table"))?;
     let host = barca_model::process::local_host();
-    let mut insert = db::uploads::RecordPending::prepare(&conn)
-        .await
-        .map_err(failed("recording"))?;
-    for u in uploads {
-        insert.run(u, &host).await.map_err(failed("recording"))?;
-    }
-    Ok(())
+    // One commit for all of them: a commit each took most of the time of a run of many small
+    // artifacts (#1192).
+    db::with_tx(&conn, "BEGIN IMMEDIATE", "pending uploads", async {
+        let mut insert = db::uploads::RecordPending::prepare(&conn)
+            .await
+            .map_err(failed("recording"))?;
+        for u in uploads {
+            insert.run(u, &host).await.map_err(failed("recording"))?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Whether an upload to `store_path` is pending, from any host: the object is not known to be
@@ -207,31 +212,46 @@ pub async fn settle(db_path: &str, outcomes: &[(String, Settled)]) -> Result<(),
     if !has_table(&conn).await? {
         return Ok(());
     }
-    for (store_path, outcome) in outcomes {
-        match outcome {
-            Settled::Uploaded(sha256) => {
-                db::uploads::delete(&conn, store_path)
-                    .await
-                    .map_err(failed("clearing an upload"))?;
-                if let Some(sha256) = sha256 {
-                    db::materializations::set_upload_digest(&conn, store_path, sha256)
+    // One commit, and each statement prepared once: a run settles one receipt per artifact,
+    // and a commit for each of the two statements of a receipt was 21 s of the end of a run of
+    // 40,000 small artifacts (#1192).
+    db::with_tx(&conn, "BEGIN IMMEDIATE", "upload receipts", async {
+        let mut delete = db::uploads::Forget::prepare(&conn)
+            .await
+            .map_err(failed("clearing an upload"))?;
+        let mut digest = db::materializations::UploadDigest::prepare(&conn)
+            .await
+            .map_err(failed("recording an upload's digest"))?;
+        for (store_path, outcome) in outcomes {
+            match outcome {
+                Settled::Uploaded(sha256) => {
+                    delete
+                        .run(store_path)
                         .await
-                        .map_err(failed("recording an upload's digest"))?;
+                        .map_err(failed("clearing an upload"))?;
+                    if let Some(sha256) = sha256 {
+                        digest
+                            .run(store_path, sha256)
+                            .await
+                            .map_err(failed("recording an upload's digest"))?;
+                    }
+                }
+                Settled::Failed(error) => {
+                    db::uploads::record_failed_retry(&conn, store_path, error)
+                        .await
+                        .map_err(failed("recording a failed retry"))?;
+                }
+                Settled::Dropped => {
+                    delete
+                        .run(store_path)
+                        .await
+                        .map_err(failed("dropping an upload"))?;
                 }
             }
-            Settled::Failed(error) => {
-                db::uploads::record_failed_retry(&conn, store_path, error)
-                    .await
-                    .map_err(failed("recording a failed retry"))?;
-            }
-            Settled::Dropped => {
-                db::uploads::delete(&conn, store_path)
-                    .await
-                    .map_err(failed("dropping an upload"))?;
-            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// The run JSON's `uploads` object (and the dry run's): this host's pending uploads after the

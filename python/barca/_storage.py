@@ -150,6 +150,31 @@ def safe_error(message: str) -> str:
     return message
 
 
+# How many requests this process may have in flight to S3 at once (`want_connections`).
+_connections: "int | None" = None
+
+
+def want_connections(count: int) -> None:
+    """Size the S3 client's connection pool for `count` requests in flight at once, before
+    the filesystem is first used. botocore keeps 10 connections unless told otherwise, and a
+    request beyond that waits for one: the transfer helper's small uploads went 10 at a time
+    however many threads sent them (#1192). A `max_pool_connections` given in
+    BARCA_STORAGE_OPTIONS (`config_kwargs`) is kept. gcsfs and adlfs keep 100 connections
+    (aiohttp's default), which is left as it is.
+    """
+    global _connections
+    _connections = count
+
+
+def _with_connections(protocol: str) -> dict:
+    options = storage_options(protocol)
+    if protocol != "s3" or _connections is None:
+        return options
+    config = dict(options.get("config_kwargs") or {})
+    config.setdefault("max_pool_connections", _connections)
+    return {**options, "config_kwargs": config}
+
+
 def get_fs(path: "str | Path") -> Any:
     """Return the fsspec filesystem for a remote URI (cached per protocol)."""
     scheme = scheme_of(path)
@@ -178,7 +203,7 @@ def get_fs(path: "str | Path") -> Any:
             raise ImportError(f"{scheme}:// paths require fsspec ({hint})") from exc
 
         try:
-            fs = fsspec.filesystem(protocol, **storage_options(protocol))
+            fs = fsspec.filesystem(protocol, **_with_connections(protocol))
         except ImportError as exc:
             hint = f"pip install 'barca[{extra}]'" if extra else f"pip install {package}"
             raise ImportError(
@@ -487,14 +512,25 @@ def put_file(local_path: "str | Path", dest: str) -> None:
     bucket = _bucket_of(dest)
     if "://" not in parent:
         parent = dest  # degenerate URI with no path segment; let put_file fail clearly
-    elif bucket is None or bucket not in _buckets_made:
+    elif bucket is None:
         try:
             fs.makedirs(parent, exist_ok=True)
-            if bucket is not None:
-                _buckets_made.add(bucket)
         except Exception:
             # Object stores have no real directories; makedirs is best-effort.
             pass
+    elif bucket not in _buckets_made:
+        # One thread asks; the uploads that arrive meanwhile wait for its answer instead of
+        # each asking (64 at once did, at the start of a run of many small artifacts).
+        with _buckets_lock:
+            if bucket not in _buckets_made:
+                try:
+                    fs.makedirs(parent, exist_ok=True)
+                except Exception:
+                    # Best-effort here too, and not asked again before an upload fails: a
+                    # store that refuses the question would be asked once per upload, one
+                    # at a time.
+                    pass
+                _buckets_made.add(bucket)
     try:
         fs.put_file(str(local_path), dest, **upload_options(dest, os.path.getsize(local_path)))
     except BaseException:
@@ -510,6 +546,7 @@ def put_file(local_path: "str | Path", dest: str) -> None:
 # and again after an upload to it fails.
 _BUCKET_PROTOCOLS = frozenset({"s3", "gcs", "abfs"})
 _buckets_made: set[str] = set()
+_buckets_lock = threading.Lock()
 
 
 def _bucket_of(uri: str) -> "str | None":
