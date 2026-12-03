@@ -57,7 +57,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   thread was held 92 s and 53 s in two runs (8.6 s at most at once), and the steps took 109 s
   and 61 s; now 3.6 s and 4.5 s (1.5 s at most), and 29 s and 36 s. A thread of the same
   process measuring the same way was never held, so the machine's load (16 cores, load 15-40)
-  was not the cause. Not measured on a database of gigabytes.
+  was not the cause. Not measured on a database of gigabytes. The thread builds its runtime
+  only when its first write is due, so a run shorter than 0.5 s does not pay for it: the
+  coordinator's peak memory on a warm one-key update of `benchmarks/incremental_dag` at 5,000
+  keys is the same as without the thread.
 - **A cold status read of a large partitioned node checks its artifacts on several threads
   (#656).** The first `GET /state`, `GET /nodes` or `barca status` over a validated
   partition chain checks that every key's selected artifact is a file: one `stat` per key, one
