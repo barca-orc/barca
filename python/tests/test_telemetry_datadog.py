@@ -105,7 +105,14 @@ class FakeAgent:
             def log_message(self, *args):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Server(ThreadingHTTPServer):
+            # Every worker's ddtrace and the coordinator connect at once, a connection per
+            # request. The default of 5 waiting connections overflows on a busy machine, and a
+            # connection the kernel then drops costs its sender a second or three: more than
+            # the 3 seconds barca gives a request, which loses that request's traces.
+            request_queue_size = 1024
+
+        self.server = Server(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -363,15 +370,59 @@ def test_every_key_of_a_partitioned_node_has_a_trace(tmp_path, agent):
     )
     proc = cli(tmp_path, "get", "wide", "--json", **datadog(agent))
     assert proc.returncode == 0, proc.stderr
-    assert "dropped" not in proc.stderr, proc.stderr
+    # Nothing was dropped and no request failed: either would say so here.
+    assert "telemetry" not in proc.stderr, proc.stderr
     keys = [s for s in agent.steps() if s["resource"] == "wide"]
-    assert len(keys) == KEYS
+    assert len(keys) == KEYS, proc.stderr
     assert {k["meta"]["barca.partition"] for k in keys} == {f"k={i}" for i in range(KEYS)}
     assert len({k["trace_id"] for k in keys}) == KEYS, "one trace per key"
     assert agent.run()["metrics"]["barca.steps.executed"] == KEYS
     assert "barca.traces.dropped" not in agent.run()["metrics"]
     # Steps that end together share a request: far fewer requests than traces.
     assert len(agent.requests) < KEYS / 2, len(agent.requests)
+
+
+def test_a_slow_agent_loses_step_traces_at_the_end_of_the_run_and_the_run_says_so(tmp_path):
+    """Slow, not down: the Agent answers every request, inside the 3 seconds a request has.
+    The run does not wait for it, so most step traces are still queued when the run ends, and
+    the end waits 2 seconds. What is left then was lost without a word."""
+    (tmp_path / "pipeline.py").write_text(
+        "from barca import asset, partitions\n\n\n"
+        f"@asset(partitions={{'k': partitions([str(i) for i in range({KEYS})])}})\n"
+        "def wide(k: str) -> int:\n"
+        "    return int(k)\n"
+    )
+    # Only the coordinator's sending: the workers import a `ddtrace` that is not there.
+    hidden = tmp_path / "no_ddtrace"
+    (hidden / "ddtrace").mkdir(parents=True)
+    (hidden / "ddtrace" / "__init__.py").write_text("raise ImportError('hidden by the test')\n")
+    # A request carries at most 256 traces: at 2.5 seconds each, 2,100 need over 20 seconds.
+    slow = FakeAgent(delay=2.5)
+    try:
+        proc = cli(tmp_path, "get", "wide", "--json", PYTHONPATH=str(hidden), **datadog(slow))
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout)["status"] == "success"
+        said = [line for line in proc.stderr.splitlines() if "dropped" in line]
+        assert len(said) == 1, proc.stderr
+        run_id = json.loads(proc.stdout)["run_id"]
+        head, _, tail = said[0].partition(" step traces of run ")
+        assert head.startswith("[barca] warning: telemetry 'datadog' dropped "), said
+        assert tail == f"{run_id}: the Agent had not taken them 2s after the run ended", said
+        dropped = int(head.rsplit(" ", 1)[1])
+        assert 0 < dropped <= KEYS, said
+
+        # The run's trace is sent all the same, and counts them. (The Agent answers it after
+        # barca's wait is over, so barca cannot know it arrived.)
+        wait_until(lambda: slow.runs(), timeout=QUICK, what="the run's trace")
+        assert slow.run()["metrics"]["barca.traces.dropped"] == dropped
+        assert slow.run()["metrics"]["barca.steps.executed"] == KEYS
+        # Every trace is with the Agent or counted. The request the Agent had not answered
+        # when the wait ended is counted too, though the Agent may have it.
+        time.sleep(3)
+        received = len({s["meta"]["barca.partition"] for s in slow.steps()})
+        assert KEYS <= received + dropped <= KEYS + 256, (received, dropped)
+    finally:
+        slow.close()
 
 
 def test_a_stalled_agent_neither_fails_nor_holds_up_the_run(tmp_path):

@@ -145,6 +145,56 @@ def test_put_file_passes_the_options_for_its_size(tmp_path, monkeypatch):
     ]
 
 
+def test_the_bucket_is_asked_about_once_by_uploads_that_start_together(tmp_path, monkeypatch):
+    """#1192: 64 small uploads start at once in the transfer helper; each asked the store
+    whether the bucket exists before the first answer came."""
+    import threading
+    import time
+
+    class Fs(_RecordingFs):
+        asked = 0
+
+        def makedirs(self, *a, **k):
+            Fs.asked += 1
+            time.sleep(0.05)
+
+    fs = Fs()
+    monkeypatch.setattr(_storage, "get_fs", lambda uri: fs)
+    monkeypatch.setattr(_storage, "_buckets_made", set())
+    src = tmp_path / "a.json"
+    src.write_text("{}")
+    threads = [
+        threading.Thread(target=_storage.put_file, args=(src, f"s3://bucket/a{i}.json"))
+        for i in range(16)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert (Fs.asked, len(fs.calls)) == (1, 16)
+
+
+def test_the_s3_client_gets_a_connection_for_every_request_in_flight(monkeypatch):
+    """botocore keeps 10 connections unless told otherwise, so the transfer helper's small
+    uploads went 10 at a time (#1192). A value given in BARCA_STORAGE_OPTIONS is kept."""
+    monkeypatch.setattr(_storage, "_connections", None)
+    monkeypatch.setenv("BARCA_STORAGE_OPTIONS", json.dumps({"s3": {"key": "k"}}))
+    assert _storage._with_connections("s3") == {"key": "k"}
+    _storage.want_connections(104)
+    assert _storage._with_connections("s3") == {
+        "key": "k",
+        "config_kwargs": {"max_pool_connections": 104},
+    }
+    assert _storage._with_connections("abfs") == {}
+    monkeypatch.setenv(
+        "BARCA_STORAGE_OPTIONS",
+        json.dumps({"s3": {"config_kwargs": {"max_pool_connections": 7, "retries": {}}}}),
+    )
+    assert _storage._with_connections("s3") == {
+        "config_kwargs": {"max_pool_connections": 7, "retries": {}}
+    }
+
+
 def test_a_sink_passes_the_options_for_its_largest_file(tmp_path, monkeypatch):
     """adlfs uploads each file of a multi-file put one block at a time unless told otherwise."""
     fs = _RecordingFs()

@@ -27,6 +27,35 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   (`identity;q=0`, or `*;q=0`) gets `406 Not Acceptable`, where it used to get the body
   uncompressed. Requests with no `Accept-Encoding`, with `gzip`, or with `identity` are
   answered as before.
+- **After a backup that did not upload, the next one no longer sends the whole database
+  (#1160).** Changed pages were compared with the previous local copy even when the store
+  had never received it, which the upload then noticed and replaced with a whole copy, every
+  time until one whole copy got through. They are now compared with the newest copy the store
+  confirmed, and that copy is kept on this machine (as a sixth, if need be) until a newer one
+  is confirmed.
+- **An upload to S3 asks whether the bucket is there once per run, not once per thread.** The
+  first uploads of a run started together and each asked.
+- **A key whose input failed no longer makes its node run once more without a key.** When one
+  key of a partitioned asset failed and a node in a later phase read it key for key (a
+  `batch=` reader of two inputs, for one), the reader's key was skipped as it should be, but
+  with one key per worker the step left without keys ran as an unpartitioned step: the
+  function was called once with no key (`TypeError: ... missing 1 required positional
+  argument`, or the function's body with its default), the node was reported `failed` and
+  listed twice in `steps[]` of `barca get --json`, and the run recorded a failed step
+  (`<node>`, without a key) that `barca history` and `barca logs` showed beside the real
+  failure. The step is now removed with its last key: the node is `ran` once, its blocked key
+  `skipped` (`upstream_key_failed`), and nothing is called without a key.
+- **Datadog: a step trace that did not reach the Agent is counted and said, whatever the
+  reason.** Two losses were not reported. Step traces still queued 2 seconds after the run
+  ended were dropped without a word, which an Agent that answers slowly (well inside the 3
+  seconds a request has) causes on any run of many short steps: at 1 second a request, a run
+  of 2,100 keys delivered 1,025. stderr now says so once (`telemetry 'datadog' dropped 1075
+  step traces of run <id>: the Agent had not taken them 2s after the run ended`), they are
+  dropped for good (under `barca serve` the sender no longer keeps working through the queue
+  after the run), and the run span counts them in `barca.traces.dropped`. That metric now also
+  counts the traces of every request that failed, where stderr names only the first such
+  request. The bounds are unchanged: a step never waits, a request has 3 seconds, the end of a
+  run 2. Manual: `barca docs telemetry`, Limits.
 
 ### Performance
 
@@ -68,6 +97,37 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   `barca get --json` no longer counts a key that was skipped because its input's key failed
   during the run (it was left out only when the failure was known before the node started).
   Not measured on a pipeline of the reporter's size.
+- **Small artifacts upload several times faster at the end of a run (#1192).** A run that
+  writes many small artifacts to a store finished its steps long before its uploads: the
+  transfer helper sent 16 small uploads at a time, of which an S3 store saw 10 (the client's
+  connection pool), so its rate was 10 divided by the store's response time whatever the
+  machine or the network could do, and one Python process signs and sends no more than
+  several hundred requests a second in any case. Small uploads (up to 8 MiB) now go 64 at a
+  time with at most 128 MiB of them in flight, the S3 connection pool is sized to the
+  uploads, and when 512 uploads of up to 256 KiB are waiting the helper starts more processes
+  of itself and shares them, up to `BARCA_TRANSFER_PROCESSES` (default a quarter of the
+  cores, at most 4; experimental). What a run promises is unchanged: a result is reported as
+  stored only when the store confirmed it, and what was not confirmed (a refused upload, a
+  cancelled or killed run, a helper process that died) stays a pending upload that the next
+  command sends without computing anything again. Numbers, against a stand-in store on one
+  machine, are in `benchmarks/RESULTS.md`; a real object store was not measured.
+  `barca docs remote`, "What happens during a run".
+- **Recording a run's uploads no longer takes one transaction per statement (#1192).** Each
+  confirmed upload was settled in the metadata DB by two statements that each committed on
+  their own, and the end of the run settled every receipt of the run a second time, under the
+  lock a `barca status` waits for. A batch of receipts is now one transaction with prepared
+  statements, and the end settles only the receipts the recorder had not written.
+- **A checkpoint's upload no longer stops the run's recording, and the backup at the end sends
+  what changed since it (#1192, #1160).** A minute checkpoint had 10 s for its copy and its
+  upload together, during which no step was recorded; a database too large to upload in that
+  time failed every checkpoint, and the backup at the end then uploaded the whole database
+  while the run waited. The copy is now taken between two writes (60 s at most) and its upload
+  runs beside the run (10 minutes at most), one at a time. When the last step has finished
+  and 1000 uploads or 256 MiB are still unconfirmed, one more checkpoint starts at once, so
+  its upload shares the wait for the artifacts. A checkpoint still uploading when everything
+  is recorded is stopped, and the final backup replaces it. Not changed: each backup still
+  copies and hashes the whole database on this machine (about 4 s per GB measured here), and
+  `barca serve`'s routine backup keeps its own budget. `barca docs backup`.
 - **`barca sql` decides and opens only the views a query names (#1220).** Every call used to
   decide the cache state of every node and create a DuckDB view for each one, which opens
   every artifact: on a project of 840 nodes, 200 of them partitioned at 1,400 keys each, a

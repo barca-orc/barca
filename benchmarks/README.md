@@ -212,6 +212,18 @@ Not a `hyperfine` run: `python benchmarks/transfer_hash/bench.py [MB] [--max-sec
 times the SHA-256 a remote-backed run takes of each local artifact it reads (about 0.5 s/GB with a
 warm page cache), so a regression in `python/barca/_transfer.py` shows up as a number.
 
+### The end of a run with a store (#1192)
+
+Not a `hyperfine` run, barca only: `python benchmarks/end_of_run/bench.py --binary .venv/bin/barca
+--workdir <new dir>` generates a project whose batched steps write one small artifact per key
+(40,000 by default), runs it from scratch against `benchmarks/end_of_run/s3_stub.py` (an S3
+stand-in on this machine that answers each request after `--latency-ms`, with an optional
+uplink rate `--mbps`) and prints what the run JSON's `timings` say the run spent after its
+last step: waiting for uploads, recording, the metadata backup. `--pad-bytes`,
+`--call-seconds` and `--backup-interval` give it a large metadata database and a run long
+enough for checkpoints. The server is not an object store: it shows what the client can send,
+not what a store accepts. Results: [RESULTS.md](RESULTS.md), "The end of a run with a store".
+
 ### Read routes at 300 assets
 
 Not a `hyperfine` run, barca only: `benchmarks/read_routes/bench.sh` generates a 300-asset
