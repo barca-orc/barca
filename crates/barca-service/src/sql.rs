@@ -268,21 +268,24 @@ pub async fn sql(
     python: &std::path::Path,
     limit: Option<usize>,
 ) -> Result<SqlResult, BarcaError> {
-    let t0 = std::time::Instant::now();
-    let dag = crate::loaded::graph(file_args, python).await?;
-    crate::text::trace_since("sql: load", t0);
-
+    // What the query reads of the metadata DB is read in place, without its lock. Stamping
+    // the results it read (`attempt`, below) is the one write, on the database itself.
+    let dag;
     // The views the query names, when those are all it can read.
-    let t0 = std::time::Instant::now();
     let narrowed = {
         let read = crate::db::read_metadata(cfg, false).await?;
         let cfg = read.cfg();
-        match named_catalog(cfg, query, &dag, python).await {
+        let t0 = std::time::Instant::now();
+        dag = crate::loaded::graph(file_args, python).await?;
+        crate::text::trace_since("sql: load", t0);
+        let t0 = std::time::Instant::now();
+        let narrowed = match named_catalog(cfg, query, &dag, python).await {
             Some(catalog) => Some((catalog, tables::local(cfg, query, &[], &dag).await?)),
             None => None,
-        }
+        };
+        crate::text::trace_since("sql: the views the query names", t0);
+        narrowed
     };
-    crate::text::trace_since("sql: the views the query names", t0);
     let widened = narrowed.is_some();
     if let Some((catalog, tables)) = narrowed {
         let done = attempt(
@@ -302,8 +305,7 @@ pub async fn sql(
         }
     }
 
-    // What the query reads of the metadata DB is read in place, without its lock. Stamping
-    // the results it read (`run`, below) is the one write, on the database itself.
+    // Every view: the query can list them, reads every node's status, or failed.
     let t0 = std::time::Instant::now();
     let (catalog, tables) = {
         let read = crate::db::read_metadata(cfg, false).await?;
