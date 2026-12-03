@@ -307,11 +307,11 @@ tracebacks, SQL and HTTP metadata; the Rust exporter's error truncation does not
   same-name check the other spans get.
 - Calls made through `parallel()` are not in `barca.steps.total` and have no trace of their
   own; the optional Python SDK reports their executions inside the calling step's trace.
-- Step traces wait for the Agent in a queue of 1,024 per run, sent one request at a time, each
+- Step traces wait for the Agent in a queue of 16,384 per run, sent one request at a time, each
   request carrying what is waiting (up to 256 traces). When the Agent does not keep up (it is
   slow, or stops answering, and each request has 3 seconds) and the queue is full, a step's
   trace is dropped, not waited for: stderr says so once
-  (`telemetry 'datadog' dropped 37 step traces of run <id>, the first <node id>: 1024 were
+  (`telemetry 'datadog' dropped 37 step traces of run <id>, the first <node id>: 16384 were
   already waiting for the Agent`) and the run span counts them in `barca.traces.dropped`. A
   dropped trace is not sent again at the end of the run. Datadog's ingestion controls apply per
   `resource`.

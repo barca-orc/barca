@@ -137,7 +137,7 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 - **Datadog: a run's step traces go through one bounded queue, several to a request (#845).**
   Each step that ended opened its own connection to the Agent in a task of its own, with no
   limit, so a 20,000-key run against a slow Agent held thousands of connections and tasks.
-  Step traces now wait in a queue of 1,024 per run, sent one request at a time with every
+  Step traces now wait in a queue of 16,384 per run, sent one request at a time with every
   trace waiting (up to 256), each request with 3 seconds. When the queue is full a step's
   trace is dropped and counted instead of waited for: stderr says so once, and the run span
   carries `barca.traces.dropped`. A run's end waits at most 2 seconds for the queue before

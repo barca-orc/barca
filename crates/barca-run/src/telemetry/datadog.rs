@@ -67,7 +67,7 @@ const MAX_MESSAGE_CHARS: usize = 2000;
 const MAX_STACK_CHARS: usize = 4000;
 /// How many step traces of a run may wait for the Agent. Past it a step's trace is dropped and
 /// counted: a slow or stalled Agent never holds a step up, and memory does not grow with a run.
-pub(crate) const QUEUE_TRACES: usize = 1024;
+pub(crate) const QUEUE_TRACES: usize = 16_384;
 /// The most traces one request carries, and the size past which no more are added.
 const BATCH_TRACES: usize = 256;
 const BATCH_BYTES: usize = 1 << 20;
