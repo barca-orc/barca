@@ -492,7 +492,8 @@ def test_periodic_gc_revisits_released_generations_with_a_busy_queue(tmp_path, s
         newer = server.wait(
             "second payload file",
             lambda: next(
-                (p for p in (tmp_path / ".barca").glob("**/artifacts/*payload/*/*") if p != old), None
+                (p for p in (tmp_path / ".barca").glob("**/artifacts/*payload/*/*") if p != old),
+                None,
             ),
         )
         assert old != newer and old.exists() and newer.exists()
