@@ -55,7 +55,15 @@ const RECORD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50
 /// With a store, the recorder also backs the database up on a minute checkpoint
 /// ([`barca_store::backup::take`]) when it has recorded something since the last one.
 const CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-const CHECKPOINT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a checkpoint's local copy may take. The recorder waits for it (the copy reads the
+/// database, and a write beside it would start the copy again), so no row is written meanwhile.
+const CHECKPOINT_COPY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long the upload of a checkpoint's copy may take. It runs beside the recorder's writes
+/// and the next checkpoint waits for it. One limit of 10 s for the copy and the upload
+/// together stopped every checkpoint of a database too large to upload in that time, each
+/// leaving a copy the store did not have, so the backup at the end of the run sent the whole
+/// database (#1192).
+const CHECKPOINT_UPLOAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// How many checkpoints in a row may fail before the run says so, once (RFC-0009 section 4.5).
 const CHECKPOINT_FAILURES_REPORTED: u32 = 3;
@@ -80,16 +88,50 @@ pub(crate) enum Note {
     Confirmed(String, Option<String>),
 }
 
-/// The store locations the store confirmed in this run, with each receipt's digest.
+/// The store locations the store confirmed in this run, with each receipt's digest, in the
+/// order the store confirmed them: the order the recorder is told of them.
 type Receipts = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+/// The receipts of a run and how many of them, from the first, the recorder has written
+/// ([`StepRecorder::receipt_log`]).
+#[derive(Clone, Default)]
+pub(crate) struct ReceiptLog {
+    receipts: Receipts,
+    /// The recorder wrote the first this many. It stops counting at the first batch it could
+    /// not write, so what it counts is always a prefix.
+    written: Arc<AtomicU64>,
+}
+
+impl ReceiptLog {
+    /// Every upload the store confirmed that the recorder has not written, as the
+    /// pending-upload outcomes to settle when the run ends. Read it after
+    /// [`StepRecorder::finish`]: until then the recorder may still be writing some of them.
+    pub(crate) fn unwritten(&self) -> Vec<(String, barca_db::pending_uploads::Settled)> {
+        let written = self.written.load(Ordering::Relaxed) as usize;
+        self.receipts
+            .lock()
+            .expect("receipts lock")
+            .iter()
+            .skip(written)
+            .map(|(store, hash)| {
+                (
+                    store.clone(),
+                    barca_db::pending_uploads::Settled::Uploaded(hash.clone()),
+                )
+            })
+            .collect()
+    }
+}
 
 pub(crate) struct StepRecorder {
     tx: tokio::sync::mpsc::UnboundedSender<Note>,
-    /// Every receipt of the run, written or not: [`Self::receipts`].
-    receipts: Receipts,
+    /// Every receipt of the run, and how many the recorder wrote: [`Self::receipt_log`].
+    receipts: ReceiptLog,
     /// The run's plan reasons as JSON (#925), written with the next batch.
     plan: tokio::sync::watch::Sender<Option<String>>,
     stop: CancellationToken,
+    /// Asks for a checkpoint now ([`Self::checkpoint_now`]).
+    early: Arc<tokio::sync::Notify>,
     /// Dropped to tell a recorder thread that has not built its runtime yet to end now.
     wake: Option<std::sync::mpsc::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -149,6 +191,22 @@ fn off_the_run_thread(
     }
 }
 
+/// Count a checkpoint that did not reach the store, and say so once after
+/// [`CHECKPOINT_FAILURES_REPORTED`] in a row.
+fn checkpoint_outcome(failed: Option<String>, failures: &mut u32, warned: &mut bool) {
+    match failed {
+        None => *failures = 0,
+        Some(why) => {
+            *failures += 1;
+            if *failures >= CHECKPOINT_FAILURES_REPORTED && !std::mem::replace(warned, true) {
+                barca_model::errln!(
+                    "[barca] warning: the metadata backup failed {failures} checkpoints in a row ({why}); the run goes on, its results are recorded on this machine, and the next checkpoint tries again"
+                );
+            }
+        }
+    }
+}
+
 impl StepRecorder {
     #[cfg(test)]
     pub(crate) fn start(db_path: String, run_id: String) -> Self {
@@ -191,6 +249,11 @@ impl StepRecorder {
         let stopped = stop.clone();
         let busy = Arc::new(AtomicU64::new(0));
         let writes = busy.clone();
+        let receipts = ReceiptLog::default();
+        let receipts_written = receipts.written.clone();
+        let early = Arc::new(tokio::sync::Notify::new());
+        let early_asked = early.clone();
+        let backups = backups.map(Arc::new);
         // Timed from the start, not from when the thread first polls the task.
         let started = tokio::time::Instant::now();
         let (wake, idle) = std::sync::mpsc::channel::<()>();
@@ -204,13 +267,21 @@ impl StepRecorder {
                 let mut plan_pending: Option<String> = None;
                 let mut generation = 0u64;
                 let mut backed_up = 0u64;
+                let mut receipts_in_order = true;
                 // Consecutive checkpoints that did not reach the store, and whether that was said.
                 let mut failures = 0u32;
                 let mut warned = false;
                 let mut checkpoint =
                     tokio::time::interval_at(started + checkpoint_interval, checkpoint_interval);
                 checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // The upload of the last checkpoint's copy, and the generation it holds.
+                let mut uploading: Option<(
+                    u64,
+                    tokio::task::JoinHandle<Result<barca_store::backup::Taken, BarcaError>>,
+                )> = None;
                 loop {
+                    // Which backup is due, when one is.
+                    let request;
                     tokio::select! {
                         biased;
                         _ = stopped.cancelled() => break,
@@ -223,69 +294,137 @@ impl StepRecorder {
                                 barca_model::process::Until::cancelled(&stopped),
                             ).await;
                             add_busy(&writes, writing);
-                            if let Ok(inserted) = recorded {
+                            if let Ok((inserted, receipts)) = recorded {
                                 generation += inserted;
+                                // Counted while every batch before was written, so the count
+                                // is of the first receipts and the end settles the rest.
+                                let confirmed = pending
+                                    .iter()
+                                    .filter(|n| matches!(n, Note::Confirmed(..)))
+                                    .count() as u64;
+                                if receipts && receipts_in_order {
+                                    receipts_written.fetch_add(confirmed, Ordering::Relaxed);
+                                } else if confirmed > 0 {
+                                    receipts_in_order = false;
+                                }
                                 pending.clear();
                                 plan_pending = None;
                             }
                             next_write = tokio::time::Instant::now() + record_interval;
+                            continue;
                         }
-                        _ = checkpoint.tick(), if backups.is_some() => {
-                            // Only when something was recorded since, or the last copy has not
-                            // reached the store yet.
-                            if generation == backed_up && failures == 0 {
-                                continue;
-                            }
-                            let snapshot_generation = generation;
-                            let b = backups.as_ref().expect("backups enabled");
-                            let outcome = barca_store::backup::take_requested(&b.python, &b.cfg, Some(&run_id), barca_store::backup::Request::Routine, barca_model::process::Until {
-                                cancel: Some(&stopped),
-                                deadline: Some(std::time::Instant::now() + CHECKPOINT_BUDGET),
-                            }).await;
-                            let failed = match outcome {
-                                Ok(taken) if taken.skipped => continue,
-                                Ok(taken) => {
+                        done = async { (&mut uploading.as_mut().expect("an upload").1).await }, if uploading.is_some() => {
+                            let (snapshot_generation, _) = uploading.take().expect("an upload");
+                            let failed = match done {
+                                Ok(Ok(taken)) => {
                                     backed_up = snapshot_generation;
                                     match taken.upload {
                                         Some(Err(why)) => Some(why),
                                         _ => None,
                                     }
                                 }
-                                Err(_) if stopped.is_cancelled() => None,
-                                Err(error) => Some(error.to_string()),
+                                Ok(Err(_)) if stopped.is_cancelled() => None,
+                                Ok(Err(error)) => Some(error.to_string()),
+                                Err(join) => Some(format!("the upload task stopped: {join}")),
                             };
-                            match failed {
-                                None => failures = 0,
-                                Some(why) => {
-                                    failures += 1;
-                                    if failures >= CHECKPOINT_FAILURES_REPORTED && !std::mem::replace(&mut warned, true) {
-                                        barca_model::errln!(
-                                            "[barca] warning: the metadata backup failed {failures} checkpoints in a row ({why}); the run goes on, its results are recorded on this machine, and the next checkpoint tries again"
-                                        );
-                                    }
-                                }
-                            }
+                            checkpoint_outcome(failed, &mut failures, &mut warned);
+                            continue;
                         }
-                        row = rx.recv() => match row {
-                            Some(row) => pending.push(row),
-                            None => break,
-                        },
+                        _ = checkpoint.tick(), if backups.is_some() && uploading.is_none() => {
+                            request = barca_store::backup::Request::Routine;
+                        }
+                        _ = early_asked.notified(), if backups.is_some() && uploading.is_none() => {
+                            request = barca_store::backup::Request::Early;
+                        }
+                        row = rx.recv() => {
+                            match row {
+                                Some(row) => pending.push(row),
+                                None => break,
+                            }
+                            continue;
+                        }
                         Ok(()) = plan_rx.changed() => {
                             plan_pending = plan_rx.borrow_and_update().clone();
+                            continue;
                         }
                     }
+                    // Only when something was recorded since, or the last copy has not reached
+                    // the store yet.
+                    if generation == backed_up && failures == 0 {
+                        continue;
+                    }
+                    let snapshot_generation = generation;
+                    let b = backups.clone().expect("backups enabled");
+                    let copied = barca_store::backup::copy_requested(
+                        &b.cfg,
+                        Some(&run_id),
+                        request,
+                        barca_model::process::Until {
+                            cancel: Some(&stopped),
+                            deadline: Some(std::time::Instant::now() + CHECKPOINT_COPY_BUDGET),
+                        },
+                    )
+                    .await;
+                    let failed = match copied {
+                        Ok(barca_store::backup::Copy::Done(taken)) if taken.skipped => continue,
+                        Ok(barca_store::backup::Copy::Done(_)) => {
+                            backed_up = snapshot_generation;
+                            None
+                        }
+                        // The upload goes on beside the writes: its outcome is read above.
+                        Ok(barca_store::backup::Copy::Unsent(copy)) => {
+                            let stopped = stopped.clone();
+                            uploading = Some((
+                                snapshot_generation,
+                                tokio::spawn(async move {
+                                    copy.upload(
+                                        &b.python,
+                                        &b.cfg,
+                                        barca_model::process::Until {
+                                            cancel: Some(&stopped),
+                                            deadline: Some(
+                                                std::time::Instant::now()
+                                                    + CHECKPOINT_UPLOAD_BUDGET,
+                                            ),
+                                        },
+                                    )
+                                    .await
+                                }),
+                            ));
+                            continue;
+                        }
+                        Err(_) if stopped.is_cancelled() => None,
+                        Err(error) => Some(error.to_string()),
+                    };
+                    checkpoint_outcome(failed, &mut failures, &mut warned);
+                }
+                // The run is ending: the upload is told to stop (its `Until`), and is waited
+                // for, so its helper is gone and its staged pages are removed before the
+                // final backup takes the database's admission.
+                if let Some((_, upload)) = uploading {
+                    stopped.cancel();
+                    let _ = upload.await;
                 }
             },
         );
         Self {
             tx,
             wake: Some(wake),
-            receipts: Receipts::default(),
+            receipts,
             plan,
             stop,
+            early,
             task: Some(task),
             busy,
         }
+    }
+
+    /// Ask for a checkpoint now, without waiting for the next minute's
+    /// ([`barca_store::backup::Request::Early`]): the steps are done and the run waits for
+    /// its uploads. Nothing happens without a store, when nothing was recorded since the
+    /// last checkpoint, or while one is uploading.
+    pub(crate) fn checkpoint_now(&self) {
+        self.early.notify_one();
     }
 
     /// Record the run's plan reasons (#925) with the next batch, within [`RECORD_INTERVAL`].
@@ -323,7 +462,7 @@ impl StepRecorder {
         row.path = store.clone();
         self.tx.send(Note::Owed(row, pending)).ok();
         let tx = self.tx.clone();
-        let receipts = self.receipts.clone();
+        let receipts = self.receipts.receipts.clone();
         move |hash| {
             receipts
                 .lock()
@@ -333,20 +472,11 @@ impl StepRecorder {
         }
     }
 
-    /// Every upload the store confirmed so far, as the pending-upload outcomes to settle when
-    /// the run ends: the recorder may not have written the last of them.
-    pub(crate) fn receipts(&self) -> Vec<(String, barca_db::pending_uploads::Settled)> {
-        self.receipts
-            .lock()
-            .expect("receipts lock")
-            .iter()
-            .map(|(store, hash)| {
-                (
-                    store.clone(),
-                    barca_db::pending_uploads::Settled::Uploaded(hash.clone()),
-                )
-            })
-            .collect()
+    /// The run's receipts, to settle the ones the recorder did not write when the run ends
+    /// ([`ReceiptLog::unwritten`]). Every receipt was written again then, one commit each:
+    /// 21 s at the end of a run of 40,000 small artifacts (#1192).
+    pub(crate) fn receipt_log(&self) -> ReceiptLog {
+        self.receipts.clone()
     }
 
     /// Record a step at its store location with nothing to upload: the store already holds
@@ -408,14 +538,15 @@ async fn record_steps(
 
 /// Write what the recorder was told, in the order that keeps a row at a store location
 /// behind its pending upload: the pending uploads, the rows, then the receipts. A receipt
-/// that cannot be written is left to the end of the run ([`StepRecorder::receipts`]).
+/// that cannot be written is left to the end of the run ([`ReceiptLog::unwritten`]): the
+/// second value says whether they were written.
 async fn record_notes(
     db_path: &str,
     run_id: &str,
     notes: &[Note],
     plan: Option<&str>,
     until: barca_model::process::Until<'_>,
-) -> Result<u64, BarcaError> {
+) -> Result<(u64, bool), BarcaError> {
     let mut owed = Vec::new();
     let mut rows = Vec::new();
     let mut confirmed = Vec::new();
@@ -434,10 +565,10 @@ async fn record_notes(
     }
     barca_db::pending_uploads::record(db_path, &owed).await?;
     let written = record_steps_with_until(db_path, run_id, &rows, plan, until).await?;
-    barca_db::pending_uploads::settle(db_path, &confirmed)
+    let settled = barca_db::pending_uploads::settle(db_path, &confirmed)
         .await
-        .ok();
-    Ok(written)
+        .is_ok();
+    Ok((written, settled))
 }
 
 async fn record_steps_with_until(
@@ -1186,9 +1317,10 @@ mod persist_tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let recorder = StepRecorder {
             tx,
-            receipts: Receipts::default(),
+            receipts: ReceiptLog::default(),
             plan: tokio::sync::watch::channel(None).0,
             stop: CancellationToken::new(),
+            early: Arc::default(),
             wake: None,
             task: Some(tokio::spawn(async {})),
             busy: Arc::new(AtomicU64::new(0)),
@@ -1268,7 +1400,8 @@ mod persist_tests {
     }
 
     /// A configuration whose store is a directory in `dir`, and the real `barca._state`
-    /// helper from this checkout. `outage` makes every backup upload fail while it exists.
+    /// helper from this checkout. `outage` makes every backup upload fail while it exists, and
+    /// `slow` makes it wait.
     fn backup_test_config(
         dir: &tempfile::TempDir,
     ) -> (barca_model::config::ResolvedConfig, std::path::PathBuf) {
@@ -1294,6 +1427,8 @@ def backup(*args):
         f.write(str(time.monotonic()) + '\n')
     if (root / 'outage').exists():
         raise OSError('test store unavailable')
+    while (root / 'slow').exists():
+        time.sleep(0.01)
     return original(*args)
 _state.backup = backup
 sys.argv = sys.argv[2:]
@@ -1494,6 +1629,192 @@ sys.exit(_state.main())
         );
         assert_eq!(backups_in(&local), backups_in(&dir.path().join("store")));
         assert_eq!(run_record(&cfg.db_path, "r1").await.steps_executed, 1);
+    }
+
+    /// #1192: the upload of a checkpoint's copy goes on beside the recorder's writes. The
+    /// recorder used to wait for it, 10 s at most, with every finished step unwritten
+    /// meanwhile and the upload of a large database stopped at each checkpoint. The end of
+    /// the run stops an upload still under way, and its copy stays for the next backup.
+    #[tokio::test]
+    async fn rows_are_written_while_a_checkpoint_uploads_and_the_end_stops_the_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, python) = backup_test_config(&dir);
+        db::init_db(&cfg.db_path).await.unwrap();
+        db::create_run(&cfg.db_path, "r1", "get", "[]", None, Some(2))
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("slow"), b"").unwrap();
+        let recorder = StepRecorder::start_with_intervals(
+            cfg.db_path.clone(),
+            "r1".into(),
+            Some(BackupCheckpoints {
+                python,
+                cfg: cfg.clone(),
+                cancel: CancellationToken::new(),
+            }),
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(100),
+        );
+        recorder.record(Fixture::new().row("f.py:a"));
+        let wait = |what: &'static str| {
+            let dir = dir.path().to_path_buf();
+            let db_path = cfg.db_path.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    loop {
+                        let done = match what {
+                            "upload" => dir.join("attempts").exists(),
+                            _ => run_record(&db_path, "r1").await.steps_executed == 2,
+                        };
+                        if done {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for the {what}"));
+            }
+        };
+        wait("upload").await;
+        // The upload is under way and stays so: the next step is written beside it.
+        recorder.record(Fixture::new().row("f.py:part[k=1]"));
+        wait("second row").await;
+        assert!(dir.path().join("slow").exists());
+        assert!(backups_in(&dir.path().join("store")).is_empty());
+        let stopping = std::time::Instant::now();
+        recorder.finish().await.unwrap();
+        assert!(
+            stopping.elapsed() < std::time::Duration::from_secs(10),
+            "the end of the run waited {:?} for a checkpoint's upload",
+            stopping.elapsed()
+        );
+        // Stopped, not finished: the copy is here, and the next backup sends it.
+        let local = cfg.local_backup_dir();
+        assert_eq!(backups_in(&local).len(), 1);
+        assert!(backups_in(&dir.path().join("store")).is_empty());
+        std::fs::remove_file(dir.path().join("slow")).unwrap();
+        let taken = barca_store::backup::take(
+            &dir.path().join("python"),
+            &cfg,
+            Some("r1"),
+            barca_model::process::Until::done(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(taken.upload, Some(Ok(_))), "{taken:?}");
+        assert!(!backups_in(&dir.path().join("store")).is_empty());
+    }
+
+    /// #1192: when a run's steps are done and it waits for its uploads, it asks for a
+    /// checkpoint at once, which does not wait for the minute's tick; with nothing recorded
+    /// since, asking again takes nothing.
+    #[tokio::test]
+    async fn a_checkpoint_asked_for_at_the_end_of_the_steps_does_not_wait_for_the_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, python) = backup_test_config(&dir);
+        db::init_db(&cfg.db_path).await.unwrap();
+        db::create_run(&cfg.db_path, "r1", "get", "[]", None, Some(1))
+            .await
+            .unwrap();
+        let recorder = StepRecorder::start_with_intervals(
+            cfg.db_path.clone(),
+            "r1".into(),
+            Some(BackupCheckpoints {
+                python,
+                cfg: cfg.clone(),
+                cancel: CancellationToken::new(),
+            }),
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(3600),
+        );
+        recorder.record(Fixture::new().row("f.py:a"));
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while run_record(&cfg.db_path, "r1").await.steps_executed != 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the row was not written");
+        recorder.checkpoint_now();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while backups_in(&dir.path().join("store")).is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the checkpoint asked for was not taken");
+        let attempts = std::fs::read_to_string(dir.path().join("attempts")).unwrap();
+        recorder.checkpoint_now();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        recorder.finish().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("attempts")).unwrap(),
+            attempts
+        );
+        assert_eq!(backups_in(&cfg.local_backup_dir()).len(), 1);
+    }
+
+    /// #1192: the end of a run settles only the receipts the recorder did not write. It
+    /// wrote every receipt of the run again, one commit each.
+    #[tokio::test]
+    async fn the_end_of_a_run_settles_only_the_receipts_the_recorder_did_not_write() {
+        let fx = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = fresh_db(&dir, "m.db").await;
+        db::create_run(&db_path, "r1", "get", "[]", None, Some(5))
+            .await
+            .unwrap();
+        let owed = |store: &str| barca_db::pending_uploads::PendingUpload {
+            store_path: store.to_string(),
+            node_id: "f.py:a".to_string(),
+            run_hash: Some(fx.run_hashes["f.py:a"].clone()),
+            run_id: Some("r1".to_string()),
+            local_path: "/local/a.json".to_string(),
+            error: Some(barca_db::pending_uploads::IN_FLIGHT.to_string()),
+        };
+        let recorder = StepRecorder::start_with_intervals(
+            db_path.clone(),
+            "r1".into(),
+            None,
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(3600),
+        );
+        let log = recorder.receipt_log();
+        let first = recorder.computed(fx.row("f.py:a"), owed("s3://store/1.json"));
+        let second = recorder.computed(fx.row("f.py:part[k=1]"), owed("s3://store/2.json"));
+        first(Some("one".to_string()));
+        // Written by the recorder: the pending upload is gone, and the end has nothing of it.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let pending = barca_db::pending_uploads::list(&db_path).await.unwrap();
+                if pending.len() == 1 && pending[0].store_path == "s3://store/2.json" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the recorder did not write the first receipt");
+        // Give the recorder's count the moment after its commit.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(log.unwritten().is_empty());
+        // Confirmed as the run ends: the recorder is stopped before it writes this one.
+        recorder.stop.cancel();
+        second(None);
+        recorder.finish().await.unwrap();
+        let left = log.unwritten();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0, "s3://store/2.json");
+        barca_db::pending_uploads::settle(&db_path, &left)
+            .await
+            .unwrap();
+        assert!(
+            barca_db::pending_uploads::list(&db_path)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     async fn count(db_path: &str, sql: &str) -> i64 {
