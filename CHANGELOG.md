@@ -8,6 +8,26 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **`barca.toml` is read as TOML 1.1.** The `toml` parser moved from 0.8 to 1.x: an inline
+  table may span lines and end with a comma (`storage_options = {` ... `}` over several
+  lines), and strings take the `\e` and `\xHH` escapes; a file that parsed before parses to
+  the same values. A malformed file is still a usage error (exit 2) with the line, the column
+  and the offending line, but the parser words it differently (`key with no value, expected
+  `=`` for `expected `.`, `=``; a repeated key is `duplicate key` under the underlined key,
+  without the table's name), and with several unknown keys in one table the message names the
+  first alphabetically, not the first in the file. Site: Configuration.
+
+### Bug Fixes
+
+- **`barca serve` answers 406 to a request that refuses every encoding.** The response
+  compression layer (`tower-http` 0.6 to 0.7) follows RFC 9110: a request whose
+  `Accept-Encoding` rules out the uncompressed body and names nothing the server has
+  (`identity;q=0`, or `*;q=0`) gets `406 Not Acceptable`, where it used to get the body
+  uncompressed. Requests with no `Accept-Encoding`, with `gzip`, or with `identity` are
+  answered as before.
+
 ### Performance
 
 - **A run no longer finishes one phase before it starts the next (#1192).** A
@@ -57,24 +77,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   (`{calls, failed_calls, largest_failed, smallest_failed, failed_seconds, same_error_calls,
   keys_succeeded, keys_failed, first_error}`). How calls are divided does not change, nor does
   the exit code (`barca docs batched-partitions`, "Seeing calls").
-
-- **`barca.toml` is read as TOML 1.1.** The `toml` parser moved from 0.8 to 1.x: an inline
-  table may span lines and end with a comma (`storage_options = {` ... `}` over several
-  lines), and strings take the `\e` and `\xHH` escapes; a file that parsed before parses to
-  the same values. A malformed file is still a usage error (exit 2) with the line, the column
-  and the offending line, but the parser words it differently (`key with no value, expected
-  `=`` for `expected `.`, `=``; a repeated key is `duplicate key` under the underlined key,
-  without the table's name), and with several unknown keys in one table the message names the
-  first alphabetically, not the first in the file. Site: Configuration.
-
-### Bug Fixes
-
-- **`barca serve` answers 406 to a request that refuses every encoding.** The response
-  compression layer (`tower-http` 0.6 to 0.7) follows RFC 9110: a request whose
-  `Accept-Encoding` rules out the uncompressed body and names nothing the server has
-  (`identity;q=0`, or `*;q=0`) gets `406 Not Acceptable`, where it used to get the body
-  uncompressed. Requests with no `Accept-Encoding`, with `gzip`, or with `identity` are
-  answered as before.
 
 ### Performance
 
