@@ -8,10 +8,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
 ### Features
 
 - **The end of a run says what it is waiting for (#1192).** After the last step a run with a
@@ -27,50 +23,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   interval prints no `still` line. Not changed: `barca history --status running` and the web
   UI still show a run in its last phases as `N waiting`. `barca docs agents`, "Long-running
   steps".
-
-### Performance
-
-- **A small upload to S3, GCS or Azure is one request, not two (#1192).** Before every upload
-  the transfer helper asked the store whether the bucket or container exists (`makedirs`),
-  which doubled the requests of the many small artifacts of a partitioned run. It now asks once
-  per bucket in a run, and again after an upload to it fails. Against a stand-in S3 server
-  that answers each request after 20 ms, 1,000 one-line artifacts 16 at a time took 10.5-10.8 s
-  instead of 13.2-13.4 s, with no `HEAD` request instead of 1,000. The helper is still one
-  Python process, whose requests share one event loop: about 260 small uploads a second against
-  that server, so a run that produces small artifacts faster than that still waits for some
-  after its last step. Not measured against a real object store.
-=======
-### Performance
-
-- **Recording a run's results no longer stops steps from starting (#1192).** `get` and `run`
-  drive a run on one thread, and the recorder that writes finished steps to the metadata DB
-  every 0.5 s ran on it. Its SQLite writes are synchronous, so while one lasted no finished
-  step was read and no new one leased; the workers waited and then all started together. That
-  is the reported rhythm of calls starting in bursts the size of the pool about every 2.2 s
-  (0.5 s plus a write on a 2.4 GB database), and the minute backup, which ran in the same
-  recorder, stalled the run for longer. The recorder now runs on a thread of its own. On a
-  generated project of 12,000 one-key calls of 5 ms with 8 workers and a local store, the run's
-  thread was held 92 s and 53 s in two runs (8.6 s at most at once), and the steps took 109 s
-  and 61 s; now 3.6 s and 4.5 s (1.5 s at most), and 29 s and 36 s. A thread of the same
-  process measuring the same way was never held, so the machine's load (16 cores, load 15-40)
-  was not the cause. Not measured on a database of gigabytes.
->>>>>>> 0566eff6 (perf(run): record finished steps on a thread of their own)
-=======
-### Performance
-
-- **A cold status read of a large partitioned node checks its artifacts on several threads
-  (#656).** The first `GET /state`, `GET /nodes` or `barca status` over a validated
-  partition chain checks that every key's selected artifact is a file: one `stat` per key, one
-  at a time, which on a three-node chain over 200,000 keys was most of the read. Each page of
-  1,024 keys is now checked on up to 16 threads, and a missing file still sends the read to
-  the full prediction. A node's recorded value changes are kept once per second they were
-  recorded in instead of once per key, the precision their readers compare at, so the server
-  no longer retains a time per key of a partitioned node. Measurements in
-  `benchmarks/RESULTS.md`.
->>>>>>> c110d684 (perf(status): check a cold read's artifacts on several threads (#656))
-=======
-### Features
-
 - **A batched step whose calls were divided says so at the end of the run (#1192).** When a
   call fails and its keys pass in smaller calls, the step ends successfully, and a failure
   that depends on the size of the call (a query that grows with the keys, a memory limit)
@@ -85,6 +37,36 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- **A small upload to S3, GCS or Azure is one request, not two (#1192).** Before every upload
+  the transfer helper asked the store whether the bucket or container exists (`makedirs`),
+  which doubled the requests of the many small artifacts of a partitioned run. It now asks once
+  per bucket in a run, and again after an upload to it fails. Against a stand-in S3 server
+  that answers each request after 20 ms, 1,000 one-line artifacts 16 at a time took 10.5-10.8 s
+  instead of 13.2-13.4 s, with no `HEAD` request instead of 1,000. The helper is still one
+  Python process, whose requests share one event loop: about 260 small uploads a second against
+  that server, so a run that produces small artifacts faster than that still waits for some
+  after its last step. Not measured against a real object store.
+- **Recording a run's results no longer stops steps from starting (#1192).** `get` and `run`
+  drive a run on one thread, and the recorder that writes finished steps to the metadata DB
+  every 0.5 s ran on it. Its SQLite writes are synchronous, so while one lasted no finished
+  step was read and no new one leased; the workers waited and then all started together. That
+  is the reported rhythm of calls starting in bursts the size of the pool about every 2.2 s
+  (0.5 s plus a write on a 2.4 GB database), and the minute backup, which ran in the same
+  recorder, stalled the run for longer. The recorder now runs on a thread of its own. On a
+  generated project of 12,000 one-key calls of 5 ms with 8 workers and a local store, the run's
+  thread was held 92 s and 53 s in two runs (8.6 s at most at once), and the steps took 109 s
+  and 61 s; now 3.6 s and 4.5 s (1.5 s at most), and 29 s and 36 s. A thread of the same
+  process measuring the same way was never held, so the machine's load (16 cores, load 15-40)
+  was not the cause. Not measured on a database of gigabytes.
+- **A cold status read of a large partitioned node checks its artifacts on several threads
+  (#656).** The first `GET /state`, `GET /nodes` or `barca status` over a validated
+  partition chain checks that every key's selected artifact is a file: one `stat` per key, one
+  at a time, which on a three-node chain over 200,000 keys was most of the read. Each page of
+  1,024 keys is now checked on up to 16 threads, and a missing file still sends the read to
+  the full prediction. A node's recorded value changes are kept once per second they were
+  recorded in instead of once per key, the precision their readers compare at, so the server
+  no longer retains a time per key of a partitioned node. Measurements in
+  `benchmarks/RESULTS.md`.
 - **A batched step installs each key with one rename, and its empty keys without reading them
   back (#1192).** A key a DuckDB split wrote was moved into a temp file beside its artifact
   and renamed again: three filesystem operations where one rename of the split's file does.
@@ -94,10 +76,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   a 1,000-key call of a 16-column relation, 20% of keys empty, the worker's write fell from
   1.21 to 0.63 ms per key (`benchmarks/batched_bookkeeping`). The split's DuckDB write of a
   file per key is unchanged and is now most of the remaining cost.
->>>>>>> 040d2264 (perf(batch): install each key with one rename, encode empty keys once, report divided calls (#1192))
-=======
-### Performance
-
 - **A step starts when its own inputs are done, not at the next phase (#1192).** The planner
   put every fan-in in a phase of its own, and a phase starts only when every step of the one
   before it has ended: a step whose inputs were done waited for any slow step that merely
@@ -112,7 +90,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   (`batch=`) still wait for the whole phase before them. Run hashes, cache verdicts and keys are unchanged; `barca plan` shows
   fewer phases. A step that fails whole still stops a single-target run at the end of its phase,
   which now holds more of the graph, so more unrelated steps may finish before it stops.
->>>>>>> a5025769 (perf(planner): a step starts when its own inputs are done, not at the next phase (#1192))
 
 ## 0.52.0 (2026-12-03)
 

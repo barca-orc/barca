@@ -1,16 +1,11 @@
 # Benchmark Results
 
-<<<<<<< HEAD
-Latest passes: 2026-12-03, cold status read over a large partition domain (#656) and coordinator memory on a cold full-domain run (#655); 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
-=======
-Latest passes: 2026-12-03, batched-step bookkeeping per key (#1192) and coordinator memory on a cold full-domain run (#655); 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
->>>>>>> 040d2264 (perf(batch): install each key with one rename, encode empty keys once, report divided calls (#1192))
+Latest passes: 2026-12-03, cold status read over a large partition domain (#656), batched-step bookkeeping per key (#1192) and coordinator memory on a cold full-domain run (#655); 2026-11-04, 0.39.4 fixed cost per run, incremental budgets and partition sort; 2026-10-25, framework cold/warm updates and bounded coordinator overhead; 2026-10-24, incremental DAG planning and batched partitions; 2026-10-23,
 early cutoff and bounded server run records; 2026-10-22, keyed sources and server read routes.
 The latest framework comparison is 2026-10-21 (barca 0.28.0, Dagster 1.13.26, Prefect 3.9.0
 and Airflow 3.3.2, #65); barca's side of it was measured again with 0.39.4 on 2026-11-04. Older passes on other hardware are kept below. Absolute times from
 different machines are not comparable; within one pass, the ratios between frameworks are.
 
-<<<<<<< HEAD
 ## Cold status read over a large partition domain (2026-12-03, #656)
 
 The first `GET /state`, `GET /nodes` and `barca status` on the three-node chain of
@@ -59,7 +54,6 @@ reaches; on main the first read outlasted those five seconds.
 Not met: a cold read at 200,000 keys still makes 400,000 `stat` calls and, on this machine
 under this load, takes tens of seconds, not one. Not measured: a quiet machine, Linux, a
 release (fat LTO) build.
-=======
 ## Batched-step bookkeeping per key (#1192, 2026-12-03)
 
 Apple silicon, 16 cores, macOS (APFS), duckdb 2.0.1, Python 3.14; the machine was shared and
@@ -103,7 +97,6 @@ The target was half the non-compute time per key; the write is halved, the split
 about 30% lower. End-to-end `bench.py` medians taken the same afternoon varied 4-12x between
 samples of the same code and are not reported. On Linux a rename is far cheaper than on APFS,
 so the saving there is smaller in milliseconds; the count of operations is what changed.
->>>>>>> 040d2264 (perf(batch): install each key with one rename, encode empty keys once, report divided calls (#1192))
 
 ## Coordinator memory on a cold full-domain run (2026-12-03, #655)
 
