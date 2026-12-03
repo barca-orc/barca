@@ -484,7 +484,7 @@ def test_periodic_gc_revisits_released_generations_with_a_busy_queue(tmp_path, s
         server.wait("first reader", lambda: (tmp_path / "started-1").exists())
         old = server.wait(
             "first payload file",
-            lambda: next((tmp_path / ".barca").glob("**/artifacts/*payload/*"), None),
+            lambda: next((tmp_path / ".barca").glob("**/artifacts/*payload/*/*"), None),
         )
         (tmp_path / "generation").write_text("2")
         second = server.request("POST", "/run/consume")[1]["run_id"]
@@ -492,7 +492,7 @@ def test_periodic_gc_revisits_released_generations_with_a_busy_queue(tmp_path, s
         newer = server.wait(
             "second payload file",
             lambda: next(
-                (p for p in (tmp_path / ".barca").glob("**/artifacts/*payload/*") if p != old), None
+                (p for p in (tmp_path / ".barca").glob("**/artifacts/*payload/*/*") if p != old), None
             ),
         )
         assert old != newer and old.exists() and newer.exists()

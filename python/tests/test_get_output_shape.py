@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from barca.api import _find_binary
 
-from .helpers import RUN, barca
+from .helpers import RUN, barca, key_artifacts
 
 PIPELINE = """
 from barca import asset, partitions
@@ -123,7 +123,9 @@ def test_partition_selects_the_keys_that_run_and_are_returned(project):
     out = doc(cli(project, "get", "sales", "pipeline.py", "--partition", "region=emea,amer"))
     assert out["steps_executed"] == 2
     assert list(out["final_output"]) == ["region=amer", "region=emea"]
-    assert not list((project / ".barca/artifacts").glob("*sales_region_apac*/*"))
+    # apac was not computed: two files in the asset's directory, one per selected key.
+    assert list(key_artifacts(project, "sales")) == ["region=amer", "region=emea"]
+    assert len(list((project / ".barca/artifacts").glob("*--sales/*/*"))) == 2
     # The same keys again are cached; --refresh of the target recomputes only the selection.
     again = doc(cli(project, "get", "sales", "pipeline.py", "--partition", "region=emea"))
     assert again["steps_executed"] == 0 and list(again["final_output"]) == ["region=emea"]

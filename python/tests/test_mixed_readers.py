@@ -92,12 +92,12 @@ def machine(tmp_path):
 
     produced = cli(make("producer", restore=False), store, "get", "parts", "--json")
     assert produced.returncode == 0, produced.stderr
-    assert len(list(store.glob("default/artifacts/*parts*/*.parquet"))) == 2
+    assert len(list(store.glob("default/artifacts/*parts*/*/*.parquet"))) == 2
     return store, make
 
 
 def local_copies(root: Path) -> list[Path]:
-    return sorted((root / ".barca" / "artifacts").glob("*parts*/*.parquet"))
+    return sorted((root / ".barca" / "artifacts").glob("*parts*/*/*.parquet"))
 
 
 def targets(proc: subprocess.CompletedProcess) -> dict:

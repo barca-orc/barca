@@ -132,7 +132,7 @@ def test_a_changed_sensor_is_uploaded_with_what_it_changed_and_backed_up(project
     assert not any("pipeline.py--other" in uri for uri in uploaded), uploaded
     assert not any("pipeline.py--feed" in uri for uri in requests(err, "get")), err
     assert "[barca] backed up the metadata DB" in err, err
-    store_copy = next((project / "store").rglob("pipeline.py--feed/*.json"))
+    store_copy = next((project / "store").rglob("pipeline.py--feed/*/*.json"))
     assert json.loads(store_copy.read_text()) == "b"
 
 
@@ -140,7 +140,7 @@ def test_a_store_object_whose_upload_is_pending_is_uploaded_again(project):
     _, cold = get(project)
     # The sensor's object is gone and its upload is recorded as pending: the next unchanged
     # poll does not trust the record, and uploads it.
-    [feed] = (project / "store").rglob("pipeline.py--feed/*.json")
+    [feed] = (project / "store").rglob("pipeline.py--feed/*/*.json")
     feed.unlink()
     with closing(sqlite3.connect(project / ".barca" / "metadata.db")) as db:
         (local,) = db.execute(
@@ -167,7 +167,7 @@ def test_unchanged_sensor_can_fetch_its_previous_data_for_a_changed_consumer(pro
     )
     pipeline.write_text(source)
     get(project)
-    [mirror] = (project / ".barca" / "artifacts").rglob("pipeline.py--feed/*.json")
+    [mirror] = (project / ".barca" / "artifacts").rglob("pipeline.py--feed/*/*.json")
     mirror.unlink()
     (project / "unchanged").touch()
     pipeline.write_text(source.replace("return feed * 2", "return feed * 3"))

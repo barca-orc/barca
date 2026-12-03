@@ -69,7 +69,7 @@ def test_top_level_entries_are_in_the_spec(tmp_path):
     barca(project, env, "get", "frame", "p.py")
     barca(project, env, "get", "keyed", "p.py")
     # Evict the local copy so `barca sql` reads through the store.
-    for f in (project / ".barca" / "artifacts").glob("p.py--frame/*"):
+    for f in (project / ".barca" / "artifacts").glob("p.py--frame/*/*"):
         f.unlink()
     barca(project, env, "sql", "select * from frame", "p.py")
     barca(project, env, "status", "frame", "p.py", "--sample", "1")

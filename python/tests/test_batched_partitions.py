@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from .helpers import barca, clean_env, free_port
+from .helpers import barca, clean_env, free_port, key_artifacts
 
 HEADER = """
 import json
@@ -1402,7 +1402,7 @@ def test_recovered_keys_of_a_batched_node_run_in_calls_of_the_declared_size(tmp_
 
     def rerun(version: int, delete: int | None) -> list[int]:
         files = sorted(p for p in (tmp_path / ".barca/artifacts").rglob("*") if p.is_file())
-        gone = [p for p in files if "src" in p.parent.name][:delete]
+        gone = [p for p in files if "src" in p.parent.parent.name][:delete]
         for path in gone:
             path.unlink()
         source = (tmp_path / "pipeline.py").read_text()
@@ -1450,9 +1450,8 @@ def test_keys_with_no_rows_get_the_bytes_an_encode_of_their_own_gives(tmp_path):
         root.mkdir()
         (root / "pipeline.py").write_text(source)
         res = get(root, "rows", *flags)
-        files = {
-            p.parent.name: p.read_bytes() for p in (root / ".barca/artifacts").rglob("*.parquet")
-        }
+        files = {key: p.read_bytes() for key, p in key_artifacts(root, "rows").items()}
+        assert len(list((root / ".barca/artifacts").rglob("*.parquet"))) == len(files)
         return files, res
 
     together, res = artifacts(tmp_path / "together")
@@ -1680,7 +1679,9 @@ def test_sort_by_orders_each_key_by_the_declared_columns(tmp_path):
         write(root, RELATION.replace("SORT", sort))
         proc = run(root, "get", "rows", "pipeline.py", *flags)
         assert proc.returncode == 0, proc.stderr
-        return {p.parent.name: p for p in (root / ".barca/artifacts").rglob("*.parquet")}
+        files = key_artifacts(root, "rows")
+        assert len(list((root / ".barca/artifacts").rglob("*.parquet"))) == len(files)
+        return files
 
     by_n = artifacts(tmp_path / "n", ', sort_by=["n"]')
     assert len(by_n) == 4

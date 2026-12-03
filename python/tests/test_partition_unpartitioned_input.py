@@ -13,6 +13,7 @@ import pytest
 
 from .get_values import value_args
 from .helpers import barca as run_barca
+from .helpers import key_artifact, key_artifact_history
 
 # `multiplier`'s return value is spliced in so a test can change its code (and so its run hash)
 # without touching any other function's source.
@@ -161,7 +162,7 @@ def test_issue_shape_materializes_both_keys(tmp_path):
     assert res["status"] == "success", res
     assert res["steps_executed"] == 3  # multiplier + both keys
     for key in ("a", "b"):
-        (art,) = (tmp_path / ".barca" / "artifacts" / f"issue.py--leaf_k_{key}").glob("*.json")
+        art = key_artifact(tmp_path, "leaf", f"k={key}")
         assert json.loads(art.read_text()) == {"k": key, "v": 3}
 
     assert barca(tmp_path, "get", "leaf", "issue.py")["steps_executed"] == 0
@@ -171,7 +172,8 @@ def test_issue_shape_materializes_both_keys(tmp_path):
     changed = barca(tmp_path, "get", "leaf", "issue.py")
     assert changed["steps_executed"] == 3
     for key in ("a", "b"):
-        arts = (tmp_path / ".barca" / "artifacts" / f"issue.py--leaf_k_{key}").glob("*.json")
+        arts = key_artifact_history(tmp_path, "leaf", f"k={key}")
+        assert len(arts) == 2 and all(a.is_file() for a in arts)
         assert sorted(json.loads(a.read_text())["v"] for a in arts) == [3, 5]
 
 

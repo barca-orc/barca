@@ -442,15 +442,21 @@ pub fn build_provided_inputs(
                     continue;
                 }
                 let prefix = format!("{upstream_id}[");
-                let mut collected: Vec<OutputRef> = all_outputs
+                // In the order of the keys' directory names, which is the order the paths had
+                // when each key had a directory of its own (`{node}_{key}/{run_hash}`). A path
+                // is now `{asset}/{hh}/{run_hash}`: sorting by it would hand a `collect()`
+                // reader its keys in the order of their run hashes, which changes with the code.
+                let mut keyed: Vec<(String, &String, &OutputRef)> = all_outputs
                     .iter()
                     .filter(|(k, _)| k.starts_with(&prefix))
-                    .map(|(_, v)| v.clone())
+                    .map(|(k, v)| (barca_model::safe_node_id(k), k, v))
                     .collect();
+                keyed.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+                let collected: Vec<OutputRef> =
+                    keyed.into_iter().map(|(_, _, v)| v.clone()).collect();
                 // An unpartitioned reader of a node with no key at all (its `partitions_from`
                 // source returned none) gets an empty list.
                 if !collected.is_empty() || step.partition_keys.is_empty() && suffix.is_empty() {
-                    collected.sort_by(|a, b| a.path.cmp(&b.path));
                     provided
                         .entry(upstream_id.clone())
                         .or_insert(ProvidedInput::Collected(collected));
@@ -630,6 +636,38 @@ mod tests {
         match &provided["f:a"] {
             ProvidedInput::Single(oref) => assert_eq!(oref.path, "f--a.json"),
             other => panic!("expected Single, got {other:?}"),
+        }
+    }
+
+    /// A `collect()` reader gets its keys in the order of the keys, not of their paths: a path
+    /// is `{asset}/{hh}/{run_hash}`, so path order is the order of the run hashes.
+    #[test]
+    fn build_provided_inputs_collects_in_key_order_whatever_the_paths() {
+        let fan_in = Phase {
+            reason: PhaseReason::Initial,
+            streams: vec![WorkerStream {
+                stream_id: "w0".to_string(),
+                steps: vec![reader_step("f:all", "xs", "f:up", None)],
+            }],
+        };
+        let mut all_outputs = HashMap::new();
+        for (key, path) in [
+            ("a", "f--up/ff/ff01.json"),
+            ("b", "f--up/00/0002.json"),
+            ("c", "f--up/7a/7a03.json"),
+        ] {
+            all_outputs.insert(format!("f:up[k={key}]"), test_output_ref(path, "json"));
+        }
+        match &build_provided_inputs(&fan_in, &all_outputs)["f:up"] {
+            ProvidedInput::Collected(orefs) => assert_eq!(
+                orefs.iter().map(|o| o.path.as_str()).collect::<Vec<_>>(),
+                [
+                    "f--up/ff/ff01.json",
+                    "f--up/00/0002.json",
+                    "f--up/7a/7a03.json"
+                ]
+            ),
+            other => panic!("expected Collected, got {other:?}"),
         }
     }
 
