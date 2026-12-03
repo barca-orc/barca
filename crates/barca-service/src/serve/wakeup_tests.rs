@@ -281,3 +281,44 @@ async fn under_first_come_a_scheduled_step_stays_behind_however_long_it_waits() 
     s.stop().await;
     r.stop().await;
 }
+
+/// #1152 after #1105: with a share for scheduled runs, the order also changes when scheduled
+/// work falls behind its share, which happens with time alone. Capacity 2. A request holds 1
+/// for the whole test and a request of weight 2 waits at the front. A scheduled step of weight
+/// 1 joins when no time has been used, so it is not owed yet and is refused; a moment later it
+/// is owed and at the front, and takes the unit that is free without any other event.
+#[tokio::test(start_paused = true)]
+async fn a_scheduled_step_behind_its_share_takes_what_fits_with_no_other_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let python = idle_python(dir.path());
+    let capacity = Arc::new(
+        SharedCapacity::with_admission(
+            2,
+            "[server] capacity",
+            Admission::RequestedFirst { max_wait: MAX_WAIT },
+        )
+        .with_scheduled_share(250),
+    );
+
+    assert!(capacity.try_acquire_as("A", "a", 1, Requested));
+    let r = Run::start(&capacity, "R", Requested, 2, &python);
+    settle().await;
+    let s = Run::start(&capacity, "S", Scheduled, 1, &python);
+    settle().await;
+    let started = tokio::time::Instant::now();
+
+    assert!(
+        holds_within(&capacity, &s.id, 1, Duration::from_secs(600)).await,
+        "1 of 2 is free and scheduled work is behind its share, but S still waits: {:?}",
+        capacity.snapshot()
+    );
+    // When it became owed, not at its wait limit.
+    assert!(
+        started.elapsed() <= Duration::from_secs(1),
+        "S waited {:?}",
+        started.elapsed()
+    );
+    assert_eq!(waiting(&capacity), [r.id.as_str()]);
+    s.stop().await;
+    r.stop().await;
+}
