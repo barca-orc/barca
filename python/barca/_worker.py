@@ -22,7 +22,6 @@ import os
 import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -626,15 +625,27 @@ def _worker_survives(exc: BaseException, imported: bool) -> bool:
 # ─── Running a step ───────────────────────────────────────────────────────────
 
 
-@dataclass
 class _Begun:
-    """A step's function, found and ready to run: what `_begin` hands the runners."""
+    """A step's function, found and ready to run: what `_begin` hands the runners.
 
-    source: str
-    fn: Callable[..., Any]
-    out: _LineEmitter
-    err: _StderrTee
-    import_seconds: float | None
+    A plain class, as are `_batch.Keys` and `_sinks._Staged`: `dataclasses` imports `inspect`
+    (and `ast`, `dis`, `tokenize`), which every worker would pay for at start-up (#1253)."""
+
+    __slots__ = ("source", "fn", "out", "err", "import_seconds")
+
+    def __init__(
+        self,
+        source: str,
+        fn: Callable[..., Any],
+        out: _LineEmitter,
+        err: _StderrTee,
+        import_seconds: float | None,
+    ) -> None:
+        self.source = source
+        self.fn = fn
+        self.out = out
+        self.err = err
+        self.import_seconds = import_seconds
 
 
 def _tracing(step: Step, call_id: str | None = None, keys: int = 0) -> _telemetry.Execution:

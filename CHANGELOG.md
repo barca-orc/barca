@@ -10,6 +10,24 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- **A run starts as fast as it did in 0.39.4 again, and a wide phase no longer ends on one
+  worker (#1253).** The time barca adds to a run had grown since 0.39.4 without a check
+  seeing it: a one-asset run from 47 to 57 ms, and 500 independent steps of 50 ms on 16
+  workers from 1.75 to 2.18 s. Three releases added it. From 0.39.6 and 0.48.0 every worker
+  imported `dataclasses` (with `inspect`, `ast`, `dis` and `tokenize`) and
+  `concurrent.futures` (with `logging` and `traceback`) before its first step, 60% more work
+  to start; it no longer does. From 0.46.3 the steps of a wide phase are ready together, and
+  the last of them, under a second of work, were leased as a small workload of their own: one
+  worker got ten 50 ms steps and ran them in turn while the others had nothing to do; a lease
+  now counts the steps already dispatched as part of the workload. Measured: 49.8 ms for one
+  asset and 1.755 s for the 500 steps (release builds, one machine, `benchmarks/RESULTS.md`).
+  Plans, run hashes, output and what is recorded when are unchanged. Not changed: 0.46.4's
+  record of which version last wrote the metadata costs about 2 ms a run, and a phase that is
+  under a second in all is still packed into two pulls. The merge gate now fails on a worker
+  start a quarter more expensive, on a module a worker newly imports to start, and on a
+  fan-out whose busiest worker runs 15% more steps than the mean
+  (`specs/behavior/performance.md`).
+
 - **A run of many unpartitioned steps is no longer slower the more of them there are (0.54.0
   and 0.55.0).** Since 0.54.0 a step starts when the steps it reads are done, so the run reads
   each step's result as it ends; doing that walked every step still loaded, twice over, for

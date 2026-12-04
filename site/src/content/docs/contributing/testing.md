@@ -314,7 +314,11 @@ listed; it also fails when a listed test or path no longer exists.
 **perf** runs `scripts/perf-gate.py` on a 4-CPU sandbox against the wheel. It checks the
 budgets in `specs/behavior/performance.md` ("Gates"): the one-asset pipeline of
 `benchmarks/trivial` (`barca get --refresh-all`, 15 runs after three warm-ups) for median wall
-time, median coordinator CPU and peak coordinator memory;
+time, median coordinator CPU and peak coordinator memory; what a worker does before its first
+step, as the CPU time of its Python importing `barca._worker` over that of the same Python
+doing nothing; 160 assets that each sleep 50 ms on 8 workers, where the busiest worker must
+not run more than 15% above the mean and a worker's time per step must stay within a quarter
+of the sleep;
 `benchmarks/incremental_dag/bench.py` at 5,000 keys for the coordinator's memory and CPU on
 warm one-key and unchanged runs, with that harness's own work-count assertions; and a
 generated DAG of unpartitioned assets run from scratch at 2,000 and at 20,000 nodes
@@ -323,7 +327,9 @@ is counted and must stay under 10 per node, and the coordinator's CPU per node e
 large run must stay under four times that of the small one. A check over
 budget is measured once more from scratch and fails the job only if it fails again. Run it
 locally with `BARCA_BIN=.venv/bin/barca python3 scripts/perf-gate.py`; on a loaded machine
-the wall-time check can fail without a regression.
+the wall-time check can fail without a regression. The modules a worker imports to start are
+a list in `python/tests/test_worker_startup.py` (in the quick subset): a new one fails the
+test, and is imported where it is used instead or added to the list with its measured cost.
 
 **python** installs the wheel with the `test` extra (with uv) and runs the suite split by file
 into shards (`PYTHON_SHARDS` in the workflow), each on an 8-CPU sandbox with one pytest worker

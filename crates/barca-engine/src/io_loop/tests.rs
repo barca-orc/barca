@@ -1461,6 +1461,59 @@ async fn a_step_larger_than_the_budget_runs_alone() {
     pool.shutdown().await;
 }
 
+/// The last ready steps of a large phase go one to a worker (#1253). Sized on what is left
+/// alone, 19 steps of 50 ms were a trivial workload packed into two pulls: one worker ran ten
+/// of them in turn, half a second, while the rest of the pool had nothing to do.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_last_steps_of_a_large_phase_are_not_packed_onto_one_worker() {
+    let workers = 4;
+    let mut pool = pool_with_memory("lease-tail", workers, u64::MAX).await;
+    let mut coord = Coordinator::new();
+    let mut cost = CostModel::new();
+    let names: Vec<String> = (0..100).map(|i| format!("s{i:03}")).collect();
+    for name in &names {
+        cost.observe(&format!("p.py:{name}"), 0.05, 0.05, None);
+        add_plain(&mut coord, name);
+    }
+    let cancel = CancellationToken::new();
+    let mut largest_at_the_end = 0;
+    let mut largest = 0;
+    while coord.ready_count() > 0 {
+        let ready = coord.ready_count();
+        let held: HashMap<usize, usize> =
+            pool.workers.iter().map(|(&w, h)| (w, h.leases.len())).collect();
+        pool.assign_ready(&mut coord, &cost, &cancel).await;
+        for (wid, handle) in &pool.workers {
+            if held[wid] == 0 {
+                largest = largest.max(handle.leases.len());
+                // Too few are ready to keep four workers fed three pulls each with more
+                // than one step (`CHUNKS_PER_WORKER`), and under a second of work is left.
+                if ready < 24 {
+                    largest_at_the_end = largest_at_the_end.max(handle.leases.len());
+                }
+            }
+        }
+        // Every worker finishes the step it is running.
+        for node in pool
+            .workers
+            .values()
+            .filter_map(|w| w.leases.front())
+            .map(|&id| coord.item(id).step_id.display())
+            .collect::<Vec<_>>()
+        {
+            finish(&mut pool, &mut coord, &node);
+        }
+        // A worker that has run the last step of its lease says so, and is idle again.
+        for handle in pool.workers.values_mut() {
+            handle.batch_open &= !handle.leases.is_empty();
+        }
+    }
+    assert!(largest > 1, "50 ms steps are leased several at a time while many are ready");
+    assert_eq!(largest_at_the_end, 1, "the last steps of 100 are not a trivial workload");
+    pool.shutdown().await;
+}
+
 /// A batched call is one call with one peak: its keys count once, the largest of them, not
 /// once per key. Budget 10 with a step of 3 running: a call of three keys estimated at 6
 /// each fits (3 + 6), where counting each key would not.

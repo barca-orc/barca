@@ -27,3 +27,4 @@ test_ui_schema.py
 test_usage_errors.py
 test_warning_dedupe.py
 test_worker_artifacts.py
+test_worker_startup.py
