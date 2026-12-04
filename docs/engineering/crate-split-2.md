@@ -40,11 +40,11 @@ dev-dependencies included.
 | `barca-compile` | model | python |
 | `barca-db` | model | |
 | `barca-proc` | model | |
-| `barca-engine` | model, compile, proc, python | |
+| `barca-engine` | model, compile, proc | |
 | `barca-store` | model, compile, db, proc | python |
 | `barca-decide` | model, compile, db, store | python |
 | `barca-analysis` | model, compile, db, store, decide | python |
-| `barca-run` | model, compile, db, proc, engine, store, decide, python | |
+| `barca-run` | model, compile, db, proc, engine, store, decide | python |
 | `barca-service` | all of the above | |
 | `barca-server` | service | |
 | `barca-cli` | service, server | |
@@ -52,14 +52,14 @@ dev-dependencies included.
 ```text
 barca-model
 ├── barca-python          barca-compile          barca-db          barca-proc
-│        └──────────┐          │    └──────────┐     │    ┌──────────┘ │
-│              barca-engine ◀──┘               barca-store ◀───────────┘
-│                    │                              │
-│                    │                         barca-decide
-│                    │                          │         │
-│                    └──────────▶ barca-run ◀───┘    barca-analysis
-│                                     └──────┐    ┌───────┘
-└───────────────────────────────────────▶ barca-service ◀── barca-server, barca-cli
+│        │                     │    └──────────┐     │    ┌──────────┘ │
+│        │     barca-engine ◀──┘               barca-store ◀───────────┘
+│        │           │                              │
+│        │           │                         barca-decide
+│        │           │                          │         │
+│        │           └──────────▶ barca-run ◀───┘    barca-analysis
+│        │                            └──────┐    ┌───────┘
+└────────┴──────────────────────────────▶ barca-service ◀── barca-server, barca-cli
 ```
 
 What the graph says:
@@ -137,14 +137,25 @@ changed inside them is `crate::` paths and visibility.
 
 ## What still loads the graph from a lower crate
 
-`barca-store`, `barca-decide`, `barca-analysis` and `barca-compile` use the frontend in tests
-only (a test writes a graph as Python source). Two crates below the service layer still depend
-on it:
+`barca-store`, `barca-decide`, `barca-analysis`, `barca-compile` and `barca-run` use the
+frontend in tests only (a test writes a graph as Python source); `barca-engine` does not use it
+at all. No crate below the service layer depends on it outside its tests (#1239). Two did:
 
-| Crate | Where | What it does | To cut it |
+| Crate | Where | What it did | How it was cut |
 |---|---|---|---|
-| `barca-run` | `execution/prepare.rs` (`build_dag`, when the request carries no graph) | a run started from files loads them | every caller passes a graph (`ExecuteRequest.dag` is an `Option` today; the CLI's run path would load in `barca-service`) |
-| `barca-engine` | `batch.rs` (`barca_python::batch_spec::evaluate_labels`, called by `annotate`, the dry run's account of batching, and re-exported for the run) | a batched step's `batches_by` labels are evaluated in a Python subprocess by the frontend's evaluator | pass the evaluator to `annotate` as a function, or move `annotate` to `barca-decide` beside `predict`, its one caller; the run names `barca_python::batch_spec::evaluate_labels` itself. Tried and reverted here: it is one call, not only a re-export |
+| `barca-run` | `execution/prepare.rs` (`build_dag_until`, when the request carries no graph); `execution.rs` (`barca_python::manual::manual_nodes`, handed to gc after the run) | a run started from files loads them; the cache limit after a run reads the `Manual` nodes | a run is handed the frontend as three functions (`execution::Frontend`: `load`, `manual_nodes`, `labels`), which `barca_service::commands` fills in for each entry point (`get`, `run`, their streaming and multi-target forms, `serve_run`) |
+| `barca-engine` | `batch.rs` (`barca_python::batch_spec::evaluate_labels`, called by `annotate`, the dry run's account of batching, and re-exported for the run) | a batched step's `batches_by` labels are evaluated in a Python subprocess by the frontend's evaluator | `annotate` and `evaluate_labels_until` take the evaluator as a function (`batch::Labels`): `barca-service` passes it to `annotate`, and a run passes its `Frontend::labels` |
+
+Functions and not values, for the same reason as gc's reader below: each is called only when
+it is needed, where the crate called the frontend itself before. A run started from files
+loads them after it has started the transfer helper, inside the run's scope for log lines and
+under its cancellation, so the two overlap and a file that does not parse fails the run where
+it did; loading in `barca-service` first and passing a graph would change all three. Labels
+are evaluated for the keys that need to run (RFC-0013), which only the run knows, when their
+phase is prepared. The functions are the blocking ones
+(`barca_python::load::build_dag_blocking_until`, `barca_python::batch_spec::evaluate_labels_blocking`):
+the `spawn_blocking` around each is in the crate that calls it, so no future is boxed.
+`barca serve` passes its loaded graph as before, and `load` is not called.
 
 `barca-store` was the third (#1239). The cache limit keeps the current result of a
 `freshness=Manual` node, and read those nodes itself, statically, from the files a walk of the
@@ -255,8 +266,9 @@ tests and the added per-crate ones cancel): `barca` 107, `barca-analysis` 132, `
 
 ## Follow-ups
 
-- **Cut the two frontend dependencies** in the table above (`barca-store`'s, which put the
-  parser under `barca-decide` and `barca-analysis` in Cargo's graph, is cut: #1239).
+- **Cut the frontend dependencies** in the table above: done in 0.56.0 (#1239), `barca-store`'s
+  first (it put the parser under `barca-decide` and `barca-analysis` in Cargo's graph), then
+  `barca-engine`'s and `barca-run`'s.
 - **The six doc comments** that name `barca_core::` or a `crate::` path of another crate:
   done in 0.56.0 (#1239), with `ui/src/lib/generated/` regenerated (comment lines only).
 - **Order `barca-decide`'s and `barca-run`'s modules** (their cycles of 4 and 2) and turn the

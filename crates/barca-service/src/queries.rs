@@ -584,7 +584,13 @@ pub async fn explain_with_rules(
     )
     .await?;
     let mut result = result;
-    crate::batch::annotate(&dag, &mut result.steps, batch, python)?;
+    crate::batch::annotate(
+        &dag,
+        &mut result.steps,
+        batch,
+        python,
+        crate::commands::FRONTEND.labels,
+    )?;
     if let Some(note) = crate::selection::explain_note(&result) {
         crate::errln!("{note}");
     }

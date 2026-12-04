@@ -34,11 +34,11 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("barca-compile", &["barca-model", "barca-python"]),
     ("barca-db", &["barca-model"]),
     ("barca-proc", &["barca-model"]),
-    // The frontend for `batch_spec` alone: a batched step's `batches_by` labels are evaluated
-    // by the frontend's evaluator (docs/engineering/crate-split-2.md, "What still loads").
+    // Not the frontend, in tests either: a batched step's `batches_by` labels are evaluated by
+    // a function the engine is handed (`batch::Labels`).
     (
         "barca-engine",
-        &["barca-model", "barca-python", "barca-compile", "barca-proc"],
+        &["barca-model", "barca-compile", "barca-proc"],
     ),
     // The frontend in tests only: gc is handed the reader of `Manual` nodes (`gc::ManualNodes`).
     (
@@ -72,6 +72,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "barca-decide",
         ],
     ),
+    // The frontend in tests only: a run is handed its loader, its reader of `Manual` nodes and
+    // its label evaluator (`execution::Frontend`).
     (
         "barca-run",
         &[
@@ -183,12 +185,15 @@ fn crates_depend_only_on_crates_below_them() {
 }
 
 /// The crates that are allowed the frontend ([`ALLOWED`]) for their tests alone: they take a
-/// graph, or a value read from one, and a command that starts from files loads it above them.
+/// graph, a value read from one or a function of the frontend, and a command that starts from
+/// files loads it above them. With `barca-engine`, which [`ALLOWED`] keeps off the frontend
+/// altogether, that is every crate below the service layer but the frontend itself.
 const FRONTEND_IN_TESTS_ONLY: &[&str] = &[
     "barca-compile",
     "barca-store",
     "barca-decide",
     "barca-analysis",
+    "barca-run",
 ];
 
 #[test]

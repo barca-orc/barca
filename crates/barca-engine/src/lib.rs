@@ -1,9 +1,9 @@
 //! The engine layer of barca (#905): plan in, results out. The coordinator's ready queue, the
 //! worker pool and its I/O loop, the wire tables, batched calls, measured cost, dataset sinks
 //! and the trace context each step carries. It depends on `barca-model`, `barca-compile` (the
-//! plan), `barca-proc` (processes and the socket protocol) and, for `batch` alone,
-//! `barca-python` (a batched step's labels are evaluated by the frontend); never on the
-//! metadata database. `barca-run` drives it.
+//! plan) and `barca-proc` (processes and the socket protocol); never on the Python frontend (a
+//! batched step's labels are evaluated by a function its caller hands it, `batch::Labels`) or
+//! the metadata database. `barca-run` drives it.
 //!
 //! The coordinator schedules work it does not read (#1205): it asks an item's work for its
 //! weight, retry budget and backoff through [`coordinator::Schedulable`] and carries the rest
