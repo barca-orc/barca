@@ -176,8 +176,8 @@ impl Dag {
                 let existing: &DagNode = &graph[*existing];
                 return Err(DagError::DuplicateKey {
                     key: node.id.clone(),
-                    first: existing.source_file().to_string(),
-                    second: node.source_file().to_string(),
+                    first: existing.location_file().to_string(),
+                    second: node.location_file().to_string(),
                 });
             }
             if node.decl.kind == NodeKind::Sensor

@@ -509,7 +509,7 @@ fn cannot_run(
     dag.graph
         .node_weights()
         .filter_map(|node| {
-            let (id, file) = (&node.id, node.source_file());
+            let (id, file) = (&node.id, node.location_file());
             let broken = broken_imports.get(file)?;
             let via = if broken.imported_by == *file {
                 String::new()

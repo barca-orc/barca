@@ -262,8 +262,7 @@ impl CachedSteps {
                 StreamStep {
                     step_id: found.step_id.clone(),
                     kind: found.kind,
-                    function_name: found.function_name.clone(),
-                    source_file: found.source_file.clone(),
+                    invoke: found.invoke.clone(),
                     inputs: found.inputs.clone(),
                     pending_partitions: found.pending_partitions.clone(),
                     serializer: found.serializer.clone(),
@@ -274,8 +273,7 @@ impl CachedSteps {
                     weight: found.weight,
                     retry_backoff_seconds: found.retry_backoff_seconds,
                     partition_keys: Vec::new(),
-                    param_types: found.param_types.clone(),
-                    return_type: found.return_type,
+                    ranged_inputs: found.ranged_inputs.clone(),
                     keyed: found.keyed.clone(),
                 }
             });

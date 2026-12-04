@@ -203,6 +203,18 @@ pub fn grouping_line(plan: &barca_model::reports::BatchPlan) -> String {
     }
 }
 
+/// The module a node's `by(...)` expression is evaluated in. The expression is Python text
+/// evaluated beside the step's function, so this reads the step's content, through the Python
+/// payload's reader: a step of another runtime has no such module, and says so.
+pub fn labels_module(node: &barca_model::ir::DagNode) -> Result<&str, String> {
+    barca_model::python_content::source_file(&node.invoke).ok_or_else(|| {
+        format!(
+            "batch=by(...) is evaluated by the python runtime, and this step's runtime is '{}'",
+            node.invoke.runtime
+        )
+    })
+}
+
 /// Add the grouping of each batched node's keys that will run to its dry-run report: `batch`,
 /// and the line at the end of `detail`.
 pub fn annotate(
@@ -228,14 +240,12 @@ pub fn annotate(
         let mut calls = calls_for(n, &grouping);
         if calls.is_none() && parts.will_run_keys.len() == n {
             let labels = match &grouping {
-                Grouping::By { source_text, .. } => evaluate_labels(
-                    python,
-                    &node.invoke.python().source_file,
-                    source_text,
-                    &parts.will_run_keys,
-                )
-                .map(Some)
-                .map_err(|e| barca_model::BarcaError::Usage(format!("{}: {e}", step.id)))?,
+                Grouping::By { source_text, .. } => labels_module(node)
+                    .and_then(|module| {
+                        evaluate_labels(python, module, source_text, &parts.will_run_keys)
+                    })
+                    .map(Some)
+                    .map_err(|e| barca_model::BarcaError::Usage(format!("{}: {e}", step.id)))?,
                 _ => None,
             };
             calls = Some(

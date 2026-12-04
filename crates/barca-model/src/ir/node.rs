@@ -1,12 +1,10 @@
-//! One node of the graph: declaration, fingerprint, invocation, findings.
+//! One node of the graph: declaration, fingerprint, invocation, location, findings.
 
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::HashMap;
 
-use crate::model::{
-    BatchSpec, Freshness, NodeKind, PartitionSpec, SerializerKind, SinkDecl, ValueType,
-};
+use crate::model::{BatchSpec, Freshness, NodeKind, PartitionSpec, SerializerKind, SinkDecl};
 
 // ─── Declaration ─────────────────────────────────────────────────────────────
 
@@ -101,38 +99,51 @@ pub struct Fingerprint {
 
 // ─── Invocation ──────────────────────────────────────────────────────────────
 
-/// How a worker runs the step. This is the frontend's: the graph and the planner carry it to
-/// the worker and read nothing else from it. One variant today.
+/// What the step does, as content: the name of the runtime that understands it and a payload
+/// only that runtime's frontend and its worker read. The graph, the planner and the scheduler
+/// carry it from the frontend to the runtime and read nothing in it (#1205).
+///
+/// For the Python runtime the payload's shape is [`crate::python_content`]'s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "language", rename_all = "snake_case")]
-pub enum Invocation {
-    /// A Python function, imported by file path and called by name.
-    Python(PythonFunction),
+pub struct Invocation {
+    /// The runtime that executes the step (`python`).
+    pub runtime: String,
+    /// The runtime's payload. Opaque here: compared for equality and passed on.
+    pub content: serde_json::Value,
 }
 
 impl Invocation {
-    /// The Python function to call. Every caller of this assumes a Python step: when a second
-    /// variant exists, this returns an `Option` and each caller decides what it does without one.
-    pub fn python(&self) -> &PythonFunction {
-        match self {
-            Invocation::Python(function) => function,
+    pub fn new(runtime: impl Into<String>, content: serde_json::Value) -> Self {
+        Self {
+            runtime: runtime.into(),
+            content,
         }
     }
 }
 
-/// A step that is a Python function: where it is, and how its tabular values are handed over.
+// ─── Location and input readers: for people and for the store ────────────────
+
+/// Where a node is defined, for people: messages and `barca status` name it. A frontend with
+/// no source to point at supplies none. Part of no hash and no decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PythonFunction {
-    /// Source file (repo-relative path), imported by the worker.
-    pub source_file: String,
-    /// The Python function name.
-    pub function_name: String,
-    /// 1-based line of the definition's first decorator.
+pub struct SourceLocation {
+    /// The file (project-relative path).
+    pub file: String,
+    /// 1-based line where the definition starts.
     pub line: usize,
-    /// Parameter types from function annotations (param → frame loader).
-    pub param_types: HashMap<String, ValueType>,
-    /// Return type from the function's return annotation (frame writer/loader).
-    pub return_type: Option<ValueType>,
+    /// The name the definition has there (for Python, the function's), which people may write
+    /// for the node beside its id and its declared name.
+    pub symbol: String,
+}
+
+/// An input the step does not load whole: its reader fetches only what the step uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LazyInput {
+    /// The reader's name, for messages (`polars_lazy`, `duckdb`).
+    pub reader: String,
+    /// The reader reads an artifact in a remote store by range, so the artifact need not be
+    /// fetched whole before the step runs.
+    pub ranged: bool,
 }
 
 // ─── Findings ────────────────────────────────────────────────────────────────
@@ -164,8 +175,16 @@ pub struct DagNode {
     pub resolved_collected: HashMap<String, String>,
     /// The definition's hash and components, as the frontend computed them.
     pub fingerprint: Fingerprint,
-    /// How a worker runs the step.
+    /// What the step does: a runtime name and that runtime's payload, read by neither the
+    /// graph nor the planner.
     pub invoke: Invocation,
+    /// Where the node is defined, for people. `None` when the frontend has no source to name.
+    #[serde(default)]
+    pub location: Option<SourceLocation>,
+    /// The inputs the step reads lazily, by parameter. Empty when the frontend says nothing:
+    /// every input is then loaded whole. Part of no hash.
+    #[serde(default)]
+    pub lazy_inputs: HashMap<String, LazyInput>,
     /// What the frontend's analysis noticed.
     pub findings: NodeFindings,
 }
@@ -190,11 +209,20 @@ impl DagNode {
     pub fn kind(&self) -> NodeKind {
         self.decl.kind
     }
-    pub fn function_name(&self) -> &str {
-        &self.invoke.python().function_name
+
+    /// The name people see for the node: the one it declares, else the one its definition has
+    /// in its source, else the short name of its id.
+    pub fn display_name(&self) -> &str {
+        match (&self.decl.explicit_name, &self.location) {
+            (Some(name), _) => name,
+            (None, Some(location)) => &location.symbol,
+            (None, None) => crate::names::short_name(&self.id),
+        }
     }
-    pub fn source_file(&self) -> &str {
-        &self.invoke.python().source_file
+
+    /// The file the node is defined in, for messages; empty when its frontend names none.
+    pub fn location_file(&self) -> &str {
+        self.location.as_ref().map_or("", |l| l.file.as_str())
     }
 }
 

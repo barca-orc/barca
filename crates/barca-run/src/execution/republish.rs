@@ -128,8 +128,10 @@ pub(super) async fn republish_sinks<'p>(
                 "node_id": id,
                 "path": output.path,
                 "format": output.format,
-                "frame_type": node.invoke.python().return_type.map(|t| t.as_str()),
-                "source_file": node.source_file(),
+                // The sinks helper is Python and rewrites a Python step's output: the frame
+                // library and the file are read from the step's content.
+                "frame_type": barca_model::python_content::return_type(&node.invoke),
+                "source_file": barca_model::python_content::source_file(&node.invoke),
                 "partition": partition,
                 "sinks": sinks,
             }))

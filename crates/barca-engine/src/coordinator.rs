@@ -51,14 +51,14 @@ pub struct Dep {
 
 // ─── Item specification ───────────────────────────────────────────────────────
 
-/// What every item of one plan step shares: its function, limits and types. Built once per
+/// What every item of one plan step shares: its content (unread here) and its limits. Built once per
 /// step and held by each of its items behind an `Arc` ([`ItemSpec::node`]), so a step of
 /// 50,000 partition keys keeps one copy of it rather than 50,000 (#655).
 #[derive(Debug, Clone)]
 pub struct NodeSpec {
-    pub fn_ref: String,
-    pub function_name: String,
-    pub source_file: String,
+    /// What the step does, as the plan carries it: a runtime name and its payload. The
+    /// scheduler reads nothing in it; the worker's frame is written from it (`step_json`).
+    pub invoke: std::sync::Arc<barca_model::ir::Invocation>,
     pub timeout_seconds: u32,
     pub retries: u32,
     /// How much of the pool's capacity this item takes while it runs (`weight=`, #436).
@@ -68,10 +68,6 @@ pub struct NodeSpec {
     pub serializer: Option<String>,
     /// Sink outputs from stacked `@sink(...)` decorators.
     pub sinks: Vec<barca_model::model::SinkDecl>,
-    /// Parameter frame types from function annotations.
-    pub param_types: HashMap<String, barca_model::model::ValueType>,
-    /// Return frame type from the function's return annotation.
-    pub return_type: Option<barca_model::model::ValueType>,
     pub kind: String,
     /// The step's output is read by a `partitions_from(...)` for keys: the worker checks it is
     /// a list or a dict it can write as JSON (`barca_model::keyed`).
@@ -85,17 +81,13 @@ pub struct NodeSpec {
 impl NodeSpec {
     pub(crate) fn from_step(step: &barca_compile::planner::StreamStep) -> Self {
         Self {
-            fn_ref: format!("{}:{}", step.source_file, step.function_name),
-            function_name: step.function_name.to_string(),
-            source_file: step.source_file.to_string(),
+            invoke: step.invoke.clone(),
             timeout_seconds: step.timeout_seconds,
             retries: step.retries,
             weight: uncounted_sensor(step).map_or(step.weight, |()| 0),
             retry_backoff_seconds: step.retry_backoff_seconds,
             serializer: step.serializer.as_ref().map(|s| s.to_string()),
             sinks: step.sinks.clone(),
-            param_types: step.param_types.clone(),
-            return_type: step.return_type,
             kind: format!("{:?}", step.kind).to_lowercase(),
             partition_source: step.keyed.is_source,
             keyed_sources: step

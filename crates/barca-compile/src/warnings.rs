@@ -94,11 +94,11 @@ pub(crate) fn unused_input_warnings(dag: &Dag, node: &DagNode) -> Vec<PlanWarnin
         .filter(|param| !from_sensor(param))
         .map(|param| {
             // What the unused input costs depends on how it would have been read.
-            let cost = match node.invoke.python().param_types.get(param) {
-                Some(t) if t.is_lazy() => format!(
+            let cost = match node.lazy_inputs.get(param) {
+                Some(lazy) => format!(
                     "It is annotated as a lazy input ({}), so a parquet artifact is opened but \
                      not read; it still counts toward the step's cache key",
-                    t.as_str()
+                    lazy.reader
                 ),
                 _ => "It is still loaded in full each time the step runs, and it counts toward \
                       the step's cache key"

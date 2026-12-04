@@ -2,7 +2,6 @@
 //! parallel-group context, built from the coordinator's item.
 
 use crate::coordinator::{Coordinator, Item};
-use std::collections::HashMap;
 
 pub(crate) fn build_step_json(item: &Item, coord: &Coordinator) -> serde_json::Value {
     // Start with dag_inputs from spec (cross-phase provided inputs), as plain
@@ -99,8 +98,6 @@ pub(crate) fn build_step_json(item: &Item, coord: &Coordinator) -> serde_json::V
     };
     let mut step = serde_json::json!({
         "node_id": item.step_id.display(),
-        "function_name": item.spec.function_name,
-        "source_file": item.spec.source_file,
         "kind": &item.spec.kind,
         "inputs": inputs,
         "timeout_seconds": item.spec.timeout_seconds,
@@ -109,13 +106,6 @@ pub(crate) fn build_step_json(item: &Item, coord: &Coordinator) -> serde_json::V
         "serializer": item.spec.serializer.as_deref(),
         "sinks": item.spec.sinks,
         "run_hash": item.spec.run_hash,
-        "param_types": item
-            .spec
-            .param_types
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str()))
-            .collect::<HashMap<String, &str>>(),
-        "return_type": item.spec.return_type.map(|t| t.as_str()),
         // A `parallel()` branch: its result goes back to the step that called it.
         "branch": item.group.is_some(),
         // Read by a `partitions_from(...)` for keys: the worker checks what it returns.
@@ -131,6 +121,13 @@ pub(crate) fn build_step_json(item: &Item, coord: &Coordinator) -> serde_json::V
             .and_then(|g| coord.group(g).result_dir.as_ref())
             .map(|dir| dir.join(item.id.0.to_string())),
     });
+    // The step's content, beside what the scheduler wrote above: a Python worker's frame names
+    // the function and its frame types at the top level, and nothing here reads them.
+    if let Some(frame) = step.as_object_mut() {
+        for (key, value) in barca_model::python_content::frame_fields(&item.spec.invoke) {
+            frame.entry(key.as_str()).or_insert_with(|| value.clone());
+        }
+    }
     if batched {
         step["aligned_inputs"] = serde_json::json!(aligned);
         // Sent with the call that has it. The worker reads this when the step arrives

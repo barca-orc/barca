@@ -197,10 +197,7 @@ pub fn lists_views(query: &str) -> bool {
 
 /// A node's view name before duplicates are told apart: its declared name, or its function.
 fn declared_name(node: &barca_model::ir::DagNode) -> &str {
-    node.decl
-        .explicit_name
-        .as_deref()
-        .unwrap_or(node.function_name())
+    node.display_name()
 }
 
 /// The catalog of the views `query` names and nothing else, or `None` when the query needs

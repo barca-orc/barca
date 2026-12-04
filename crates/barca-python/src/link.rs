@@ -17,8 +17,10 @@ use std::collections::HashMap;
 
 use barca_model::hash;
 use barca_model::ir::{
-    DagNode, EdgeKind, Fingerprint, Invocation, NodeDecl, NodeFindings, NodeKind, PythonFunction,
+    DagNode, EdgeKind, Fingerprint, LazyInput, NodeDecl, NodeFindings, NodeKind, SourceLocation,
 };
+use barca_model::model::ValueType;
+use barca_model::python_content::PythonFunction;
 
 use crate::extracted::ExtractedNode;
 use crate::node_refs::{Resolver, file_dir, norm_path};
@@ -246,13 +248,34 @@ fn to_ir(
         resolved_inputs,
         resolved_collected,
         fingerprint,
-        invoke: Invocation::Python(PythonFunction {
+        // What barca reads of the annotations, as structure: which inputs are not loaded
+        // whole. The frame types themselves are content.
+        lazy_inputs: node
+            .param_types
+            .iter()
+            .filter(|(_, t)| t.is_lazy())
+            .map(|(param, t)| {
+                let lazy = LazyInput {
+                    reader: t.as_str().to_string(),
+                    // `pyarrow.dataset.Dataset` is lazy on a local file and has no remote
+                    // reader, so its artifact is fetched first.
+                    ranged: matches!(t, ValueType::DuckDB | ValueType::PolarsLazy),
+                };
+                (param.clone(), lazy)
+            })
+            .collect(),
+        location: Some(SourceLocation {
+            file: node.source_file.clone(),
+            line: node.line,
+            symbol: node.function_name.clone(),
+        }),
+        invoke: PythonFunction {
             source_file: node.source_file,
             function_name: node.function_name,
-            line: node.line,
             param_types: node.param_types,
             return_type: node.return_type,
-        }),
+        }
+        .into_invocation(),
         findings: NodeFindings {
             unused_inputs: node.unused_inputs,
             env_reads: node.env_reads,

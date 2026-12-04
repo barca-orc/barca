@@ -274,8 +274,8 @@ pub fn list_assets_from_dag(dag: &barca_model::dag::Dag) -> Vec<AssetSummary> {
                 freshness: node.decl.freshness.clone(),
                 inputs,
                 env: node.decl.env.clone(),
-                file: node.invoke.python().source_file.clone(),
-                line: node.invoke.python().line,
+                file: node.location_file().to_string(),
+                line: node.location.as_ref().map_or(0, |l| l.line),
             }
         })
         .collect()

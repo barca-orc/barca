@@ -20,10 +20,12 @@ Python source ──parse, cone, definition──▶ ExtractedNode ──link─
 
 | Type | Where | Holds |
 |---|---|---|
-| `DagNode` | `barca_model::ir` | one node: `id`, `decl`, `resolved_inputs`, `resolved_collected`, `fingerprint`, `invoke`, `findings` |
+| `DagNode` | `barca_model::ir` | one node: `id`, `decl`, `resolved_inputs`, `resolved_collected`, `fingerprint`, `invoke`, `location`, `lazy_inputs`, `findings` |
 | `NodeDecl` | `barca_model::ir` | the declaration |
 | `Fingerprint` | `barca_model::ir` | the definition hash and its components, opaque |
-| `Invocation`, `PythonFunction` | `barca_model::ir` | how a worker runs the step; one variant, `Python` |
+| `Invocation` | `barca_model::ir` | what the step does: a `runtime` name and an opaque `content` payload |
+| `SourceLocation`, `LazyInput` | `barca_model::ir` | where a node is defined, for people; an input that is not loaded whole |
+| `PythonFunction` | `barca_model::python_content` | the Python runtime's payload: the one module that knows its shape |
 | `NodeFindings` | `barca_model::ir` | what the frontend's analysis noticed |
 | `NodeGroup`, `EdgeKind` | `barca_model::ir` | groups; `direct`, `collect`, `partition_source` |
 | `Dag` | `barca_model::dag` | the validated graph (petgraph) and its traversals |
@@ -83,12 +85,36 @@ materialization and shows the names of those that changed. It never recomputes t
 no meaning into a name. For Python they are computed in `link::to_ir` from the canonical
 definition text, the dependency cone and the kind (`definition`, `cone`, `hash`).
 
-### (c) Invocation: the frontend's
+### (c) Invocation: content, which barca carries and does not read
 
-`invoke`, an enum with one variant: `Python(PythonFunction { source_file, function_name,
-line, param_types, return_type })`. The planner copies it into the steps a worker receives;
-`param_types` and `return_type` name Python frame libraries. Readers write
-`node.invoke.python()`, so each place that assumes a Python step says so.
+`invoke` is a runtime name and a payload (#1205, stage 2): `Invocation { runtime, content }`,
+where `content` is JSON that only that runtime's frontend and its worker read. The graph
+compares it for equality, the planner copies it into each step (`StreamStep.invoke`) and the
+engine hands it to the worker; none of them looks inside. It is in no hash: the fingerprint is
+what identifies a definition.
+
+For Python the runtime is `python` and the content is `{source_file, function_name,
+param_types, return_type}`, the fields a worker's step frame names at its top level.
+`barca_model::python_content` is the one module that knows this shape: `barca-python` writes
+it (`PythonFunction::into_invocation`) and the engine spreads it into the frame
+(`frame_fields`). It is in `barca-model` because both crates are above it; it belongs to the
+Python runtime's crate when there is one.
+
+What barca itself needs from a definition is structure, beside the invocation and typed:
+
+| Field | Meaning |
+|---|---|
+| `location` | optional `SourceLocation { file, line, symbol }`: where the node is defined, for messages and `barca status`, and the name it has there (the function's), which `--batch` and status accept beside the id. In no hash |
+| `lazy_inputs` | parameter to `LazyInput { reader, ranged }`: the inputs the step does not load whole. `ranged` means its reader reads a remote artifact by range, so the planner does not fetch it first; `reader` words the unused-input warning. Empty for a frontend that says nothing |
+
+Generic crates that still read Python content, each through `python_content` and each given
+`None` for another runtime: the module a `batch=by(...)` expression is evaluated in
+(`barca_engine::batch::labels_module`, used by the dry run and by `barca-run`), the file and
+frame library the dataset-sinks helper is sent (`barca-run`, `execution/republish.rs`), the
+step frame (`barca-engine`, `step_json.rs`) and a `parallel()` branch, which a worker names as
+`<file>:<function>` (`barca-engine`, `io_loop/events.rs`). The first two go when the runtime
+has a resolve operation and the helpers are behind it; the last two are the Python worker
+pool's own and move with it.
 
 ### (d) By-products of analysing Python: not the graph
 
@@ -104,13 +130,16 @@ line, param_types, return_type })`. The planner copies it into the steps a worke
 
 A `DagParts`: for each node an id, a `NodeDecl`, its inputs as node ids, a `Fingerprint` it
 computes however its language allows (the only requirement is that the hash changes when the
-step's result could), an `Invocation`, and the edges. `Dag::from_parts` validates it; planning,
+step's result could), an `Invocation` (its runtime's name and whatever payload that runtime
+reads), optionally a location and its lazy inputs, and the edges. `Dag::from_parts` validates it; planning,
 hashing, the dry run and status then work unchanged, which is what
 `crates/barca-service/src/ir_roundtrip_tests.rs` shows for a graph that went through JSON.
 
 What it could not supply today, because the field's meaning is Python:
 
-- **`Invocation` has only `Python`**, and every reader of `invoke.python()` assumes it.
+- **No runtime but `python` exists.** A graph that names another one plans (a test in
+  `barca-compile` plans one with no frontend), and nothing can run its steps: the engine
+  starts Python workers.
 - **`PartitionSpec::Dynamic { source_text }`, `BatchSpec::GroupsExpr { source_text }` and
   `BatchSpec::By { source_text }`** hold Python expressions that barca evaluates in a Python
   subprocess (while loading, or when the keys that run are known). They round-trip as text;
@@ -120,7 +149,6 @@ What it could not supply today, because the field's meaning is Python:
   writes it. The graph does not resolve it (the `PartitionSource` edge is the resolution), but
   the planner prints its name; another frontend would write `NodeRef::Canonical(<node id>)`.
 - **`decl.schedule_batch`** is the text of a `--batch` value, parsed when a tick runs.
-- **`PythonFunction.param_types` / `return_type`** are Python frame libraries.
 
 ## What does not round-trip
 

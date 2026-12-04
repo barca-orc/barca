@@ -391,24 +391,18 @@ impl WorkerPool {
 }
 
 /// The branches of a `parallel()` call as items: tasks, each with the base of its step id,
-/// which is its `fn_ref`.
+/// which is its `fn_ref`. A worker names a branch as `<file>:<function>`, which is Python
+/// content the worker protocol carries as text.
 fn branch_specs(items: Vec<SubmitItem>) -> Vec<(std::sync::Arc<str>, ItemSpec)> {
     items
         .into_iter()
         .map(|si| {
-            let (source_file, function_name) = si
-                .fn_ref
-                .rsplit_once(':')
-                .map(|(f, n)| (f.to_string(), n.to_string()))
-                .unwrap_or_else(|| (String::new(), si.fn_ref.clone()));
             let base = std::sync::Arc::from(si.fn_ref.as_str());
             let spec = ItemSpec {
                 direct_args: si.args,
                 direct_kwargs: si.kwargs,
                 ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
-                    fn_ref: si.fn_ref,
-                    function_name,
-                    source_file,
+                    invoke: std::sync::Arc::new(barca_model::python_content::branch(&si.fn_ref)),
                     timeout_seconds: 300,
                     retries: 1,
                     // Set to the caller's by `on_parallel_requested`.
@@ -416,8 +410,6 @@ fn branch_specs(items: Vec<SubmitItem>) -> Vec<(std::sync::Arc<str>, ItemSpec)> 
                     retry_backoff_seconds: 0.0,
                     serializer: None,
                     sinks: Vec::new(),
-                    param_types: HashMap::new(),
-                    return_type: None,
                     kind: "task".to_string(),
                     partition_source: false,
                     keyed_sources: Vec::new(),

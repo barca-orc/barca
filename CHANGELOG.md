@@ -48,6 +48,13 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   frame types, sinks and a sensor's last output are carried to the code that builds a worker's
   message and read nowhere else, and a test schedules work that is no barca step; no behavior
   change.
+- Internal: what a step does is content the graph, the plan and the scheduler carry without
+  reading (#1205, stage 2). A node's invocation is a runtime name (`python`) and a payload
+  only that runtime's frontend and worker interpret; the file, function and frame types of a
+  Python step are no longer fields of the graph or of a planned step. What barca reads stays
+  typed beside it: where a node is defined, for messages, and which inputs it does not load
+  whole. A test plans a graph of another runtime with no Python frontend. Plans, run hashes,
+  output and the worker protocol are unchanged.
 
 ## 0.55.0 (2026-12-04)
 

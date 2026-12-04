@@ -2,17 +2,15 @@ use super::*;
 
 fn spec(name: &str) -> ItemSpec {
     ItemSpec::of(std::sync::Arc::new(NodeSpec {
-        fn_ref: format!("test.py:{name}"),
-        function_name: name.to_string(),
-        source_file: "test.py".to_string(),
+        invoke: std::sync::Arc::new(barca_model::python_content::branch(&format!(
+            "test.py:{name}"
+        ))),
         timeout_seconds: 300,
         retries: 1,
         weight: 1,
         retry_backoff_seconds: 0.0,
         serializer: None,
         sinks: Vec::new(),
-        param_types: HashMap::new(),
-        return_type: None,
         kind: "asset".to_string(),
         partition_source: false,
         keyed_sources: Vec::new(),
@@ -528,8 +526,10 @@ fn partition_stream(
         .map(|&(name, upstream)| StreamStep {
             step_id: StepId::unpartitioned(name),
             kind: barca_model::NodeKind::Asset,
-            function_name: std::sync::Arc::from(name.rsplit(':').next().unwrap()),
-            source_file: std::sync::Arc::from("f"),
+            invoke: std::sync::Arc::new(barca_model::python_content::function(
+                "f",
+                name.rsplit(':').next().unwrap(),
+            )),
             inputs: upstream
                 .map(|u| HashMap::from([("data".to_string(), u.to_string())]))
                 .unwrap_or_default(),
@@ -542,8 +542,7 @@ fn partition_stream(
             weight: 1,
             retry_backoff_seconds: 0.0,
             partition_keys: pks.clone(),
-            param_types: HashMap::new(),
-            return_type: None,
+            ranged_inputs: Default::default(),
             keyed: Default::default(),
         })
         .collect();
@@ -1018,8 +1017,10 @@ fn load_phase_assigns_run_hashes_per_item_and_partition() {
     let mk = |name: &str, hashes: HashMap<String, String>, pks: Vec<PartitionKey>| StreamStep {
         step_id: StepId::unpartitioned(name),
         kind: barca_model::NodeKind::Asset,
-        function_name: std::sync::Arc::from(name.rsplit(':').next().unwrap()),
-        source_file: std::sync::Arc::from("f"),
+        invoke: std::sync::Arc::new(barca_model::python_content::function(
+            "f",
+            name.rsplit(':').next().unwrap(),
+        )),
         inputs: HashMap::new(),
         pending_partitions: HashMap::new(),
         serializer: None,
@@ -1030,8 +1031,7 @@ fn load_phase_assigns_run_hashes_per_item_and_partition() {
         weight: 1,
         retry_backoff_seconds: 0.0,
         partition_keys: pks,
-        param_types: HashMap::new(),
-        return_type: None,
+        ranged_inputs: Default::default(),
         keyed: Default::default(),
     };
 
@@ -1087,8 +1087,7 @@ fn a_partition_key_is_dispatched_with_its_values_and_its_keyed_input() {
     let step = StreamStep {
         step_id: StepId::unpartitioned("f:cleaned"),
         kind: barca_model::NodeKind::Asset,
-        function_name: std::sync::Arc::from("cleaned"),
-        source_file: std::sync::Arc::from("f"),
+        invoke: std::sync::Arc::new(barca_model::python_content::function("f", "cleaned")),
         inputs: HashMap::new(),
         pending_partitions: HashMap::new(),
         serializer: None,
@@ -1099,8 +1098,7 @@ fn a_partition_key_is_dispatched_with_its_values_and_its_keyed_input() {
         weight: 1,
         retry_backoff_seconds: 0.0,
         partition_keys: vec![pk("r1"), pk("r2")],
-        param_types: HashMap::new(),
-        return_type: None,
+        ranged_inputs: Default::default(),
         keyed: StepKeyed {
             // A source without a parameter gives the step its keys and no value.
             sources: Some(std::sync::Arc::new(vec![
@@ -1161,8 +1159,10 @@ fn load_phase_wires_partition_aligned_deps_regardless_of_stream_order() {
     let mk = |name: &str, inputs: HashMap<String, String>, pks: Vec<PartitionKey>| StreamStep {
         step_id: StepId::unpartitioned(name),
         kind: barca_model::NodeKind::Asset,
-        function_name: std::sync::Arc::from(name.rsplit(':').next().unwrap()),
-        source_file: std::sync::Arc::from("f"),
+        invoke: std::sync::Arc::new(barca_model::python_content::function(
+            "f",
+            name.rsplit(':').next().unwrap(),
+        )),
         inputs,
         pending_partitions: HashMap::new(),
         serializer: None,
@@ -1173,8 +1173,7 @@ fn load_phase_wires_partition_aligned_deps_regardless_of_stream_order() {
         weight: 1,
         retry_backoff_seconds: 0.0,
         partition_keys: pks,
-        param_types: HashMap::new(),
-        return_type: None,
+        ranged_inputs: Default::default(),
         keyed: Default::default(),
     };
 
@@ -1254,8 +1253,10 @@ fn load_phase_resolves_unpartitioned_upstream_of_partitioned_step() {
     let mk = |name: &str, inputs: HashMap<String, String>, pks: Vec<PartitionKey>| StreamStep {
         step_id: StepId::unpartitioned(name),
         kind: barca_model::NodeKind::Asset,
-        function_name: std::sync::Arc::from(name.rsplit(':').next().unwrap()),
-        source_file: std::sync::Arc::from("f"),
+        invoke: std::sync::Arc::new(barca_model::python_content::function(
+            "f",
+            name.rsplit(':').next().unwrap(),
+        )),
         inputs,
         pending_partitions: HashMap::new(),
         serializer: None,
@@ -1266,8 +1267,7 @@ fn load_phase_resolves_unpartitioned_upstream_of_partitioned_step() {
         weight: 1,
         retry_backoff_seconds: 0.0,
         partition_keys: pks,
-        param_types: HashMap::new(),
-        return_type: None,
+        ranged_inputs: Default::default(),
         keyed: Default::default(),
     };
 
@@ -1336,8 +1336,7 @@ fn load_phase_delivers_full_collected_list_cross_phase() {
     let step = StreamStep {
         step_id: StepId::unpartitioned("f:sink"),
         kind: barca_model::NodeKind::Asset,
-        function_name: std::sync::Arc::from("sink"),
-        source_file: std::sync::Arc::from("f"),
+        invoke: std::sync::Arc::new(barca_model::python_content::function("f", "sink")),
         inputs: HashMap::from([("data".to_string(), "f:source".to_string())]),
         pending_partitions: HashMap::new(),
         serializer: None,
@@ -1348,8 +1347,7 @@ fn load_phase_delivers_full_collected_list_cross_phase() {
         weight: 1,
         retry_backoff_seconds: 0.0,
         partition_keys: vec![],
-        param_types: HashMap::new(),
-        return_type: None,
+        ranged_inputs: Default::default(),
         keyed: Default::default(),
     };
     let phase = Phase {
@@ -1497,8 +1495,7 @@ fn every_partition_key_takes_its_nodes_weight() {
     let step = StreamStep {
         step_id: StepId::unpartitioned("f:heavy"),
         kind: barca_model::NodeKind::Asset,
-        function_name: std::sync::Arc::from("heavy"),
-        source_file: std::sync::Arc::from("f"),
+        invoke: std::sync::Arc::new(barca_model::python_content::function("f", "heavy")),
         inputs: HashMap::new(),
         pending_partitions: HashMap::new(),
         serializer: None,
@@ -1509,8 +1506,7 @@ fn every_partition_key_takes_its_nodes_weight() {
         weight: 2,
         retry_backoff_seconds: 0.0,
         partition_keys: vec![pk("a"), pk("b"), pk("c")],
-        param_types: HashMap::new(),
-        return_type: None,
+        ranged_inputs: Default::default(),
         keyed: Default::default(),
     };
     let phase = Phase {
@@ -1577,8 +1573,7 @@ fn a_sensor_without_a_weight_is_not_counted_against_the_capacity() {
     let step = |name: &str, kind: NodeKind, weight: u32| StreamStep {
         step_id: StepId::unpartitioned(format!("f:{name}")),
         kind,
-        function_name: std::sync::Arc::from(name),
-        source_file: std::sync::Arc::from("f"),
+        invoke: std::sync::Arc::new(barca_model::python_content::function("f", name)),
         inputs: HashMap::new(),
         pending_partitions: HashMap::new(),
         serializer: None,
@@ -1589,8 +1584,7 @@ fn a_sensor_without_a_weight_is_not_counted_against_the_capacity() {
         weight,
         retry_backoff_seconds: 0.0,
         partition_keys: vec![],
-        param_types: HashMap::new(),
-        return_type: None,
+        ranged_inputs: Default::default(),
         keyed: Default::default(),
     };
     let phase = Phase {
@@ -1632,8 +1626,10 @@ fn a_node_closes_when_its_keys_are_terminal_and_a_load_is_released_alone() {
     let mk = |name: &str, inputs: HashMap<String, String>, pks: Vec<PartitionKey>| StreamStep {
         step_id: StepId::unpartitioned(name),
         kind: barca_model::NodeKind::Asset,
-        function_name: std::sync::Arc::from(name.rsplit(':').next().unwrap()),
-        source_file: std::sync::Arc::from("f"),
+        invoke: std::sync::Arc::new(barca_model::python_content::function(
+            "f",
+            name.rsplit(':').next().unwrap(),
+        )),
         inputs,
         pending_partitions: HashMap::new(),
         serializer: None,
@@ -1644,8 +1640,7 @@ fn a_node_closes_when_its_keys_are_terminal_and_a_load_is_released_alone() {
         weight: 1,
         retry_backoff_seconds: 0.0,
         partition_keys: pks,
-        param_types: HashMap::new(),
-        return_type: None,
+        ranged_inputs: Default::default(),
         keyed: Default::default(),
     };
     let phase_of = |steps: Vec<StreamStep>| Phase {

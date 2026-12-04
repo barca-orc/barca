@@ -71,8 +71,9 @@ pub struct StreamStep {
     pub step_id: StepId,
     /// The kind of node (asset, sensor, task).
     pub kind: barca_model::model::NodeKind,
-    pub function_name: Arc<str>,
-    pub source_file: Arc<str>,
+    /// What the step does: the runtime that executes it and that runtime's payload, carried
+    /// from the graph to the runtime. Planning reads nothing in it.
+    pub invoke: Arc<barca_model::ir::Invocation>,
     pub inputs: HashMap<String, String>,
     /// Pending partition resolution: dimension → source_node_id.
     /// The dispatch loop reads the source output and expands into N steps.
@@ -96,10 +97,9 @@ pub struct StreamStep {
     /// Late-expanded partition keys: workers loop over these internally.
     /// Empty for unpartitioned nodes. Enables 1M+ partitions without 1M structs.
     pub partition_keys: Vec<PartitionKey>,
-    /// Parameter frame types from function annotations (param → loader).
-    pub param_types: HashMap<String, barca_model::model::ValueType>,
-    /// Return frame type from the function's return annotation.
-    pub return_type: Option<barca_model::model::ValueType>,
+    /// The inputs (by parameter) the step's reader reads from a remote store by range, so
+    /// their artifacts need not be fetched whole first (`barca_model::ir::LazyInput::ranged`).
+    pub ranged_inputs: Arc<[String]>,
     /// Keyed `partitions_from` sources (`barca_model::keyed`): the dict sources the keys were
     /// expanded from, and whether this step is itself a source a `partitions_from` reads.
     pub keyed: barca_model::keyed::StepKeyed,
@@ -112,8 +112,7 @@ impl StreamStep {
         StreamStep {
             step_id: self.step_id.clone(),
             kind: self.kind,
-            function_name: self.function_name.clone(),
-            source_file: self.source_file.clone(),
+            invoke: self.invoke.clone(),
             inputs: self.inputs.clone(),
             pending_partitions: self.pending_partitions.clone(),
             serializer: self.serializer.clone(),
@@ -124,8 +123,7 @@ impl StreamStep {
             weight: self.weight,
             retry_backoff_seconds: self.retry_backoff_seconds,
             partition_keys: keys,
-            param_types: self.param_types.clone(),
-            return_type: self.return_type,
+            ranged_inputs: self.ranged_inputs.clone(),
             keyed: self.keyed.clone(),
         }
     }
@@ -547,8 +545,7 @@ fn build_phases(
                                 work_units.push(vec![StreamStep {
                                     step_id: step.step_id.clone(),
                                     kind: step.kind,
-                                    function_name: Arc::clone(&step.function_name),
-                                    source_file: Arc::clone(&step.source_file),
+                                    invoke: step.invoke.clone(),
                                     inputs: step.inputs.clone(),
                                     pending_partitions: step.pending_partitions.clone(),
                                     serializer: step.serializer.clone(),
@@ -559,8 +556,7 @@ fn build_phases(
                                     weight: step.weight,
                                     retry_backoff_seconds: step.retry_backoff_seconds,
                                     partition_keys: chunk.to_vec(),
-                                    param_types: step.param_types.clone(),
-                                    return_type: step.return_type,
+                                    ranged_inputs: step.ranged_inputs.clone(),
                                     keyed: step.keyed.clone(),
                                 }]);
                             }
@@ -590,8 +586,7 @@ fn build_phases(
                                 chain_chunk.push(StreamStep {
                                     step_id: step.step_id.clone(),
                                     kind: step.kind,
-                                    function_name: Arc::clone(&step.function_name),
-                                    source_file: Arc::clone(&step.source_file),
+                                    invoke: step.invoke.clone(),
                                     inputs: step.inputs.clone(),
                                     pending_partitions: step.pending_partitions.clone(),
                                     serializer: step.serializer.clone(),
@@ -602,8 +597,7 @@ fn build_phases(
                                     weight: step.weight,
                                     retry_backoff_seconds: step.retry_backoff_seconds,
                                     partition_keys: pks,
-                                    param_types: step.param_types.clone(),
-                                    return_type: step.return_type,
+                                    ranged_inputs: step.ranged_inputs.clone(),
                                     keyed: step.keyed.clone(),
                                 });
                             }
@@ -659,10 +653,13 @@ fn chain_to_steps(
         let retries = node.decl.retries;
         let weight = node.decl.weight;
         let retry_backoff_seconds = node.decl.retry_backoff_seconds;
-        let function_name: Arc<str> = Arc::from(node.function_name());
-        let source_file: Arc<str> = Arc::from(node.source_file());
-        let param_types = node.invoke.python().param_types.clone();
-        let return_type = node.invoke.python().return_type;
+        let invoke = Arc::new(node.invoke.clone());
+        let ranged_inputs: Arc<[String]> = node
+            .lazy_inputs
+            .iter()
+            .filter(|(_, lazy)| lazy.ranged)
+            .map(|(param, _)| param.clone())
+            .collect();
         // An unpartitioned node a `partitions_from(...)` reads: the worker checks what it
         // returns can be read for keys (a list, or a dict with JSON values).
         let mut keyed = barca_model::keyed::StepKeyed {
@@ -681,8 +678,7 @@ fn chain_to_steps(
             steps.push(StreamStep {
                 step_id: StepId::unpartitioned(node_id.as_str()),
                 kind: node.kind(),
-                function_name,
-                source_file,
+                invoke,
                 inputs,
                 pending_partitions: HashMap::new(),
                 serializer,
@@ -693,16 +689,14 @@ fn chain_to_steps(
                 weight,
                 retry_backoff_seconds,
                 partition_keys: pks,
-                param_types: param_types.clone(),
-                return_type,
+                ranged_inputs,
                 keyed: keyed.clone(),
             });
         } else if !derived_partitions.is_empty() {
             steps.push(StreamStep {
                 step_id: StepId::unpartitioned(node_id.as_str()),
                 kind: node.kind(),
-                function_name,
-                source_file,
+                invoke,
                 inputs,
                 pending_partitions: derived_partitions,
                 serializer: serializer.clone(),
@@ -713,16 +707,14 @@ fn chain_to_steps(
                 weight,
                 retry_backoff_seconds,
                 partition_keys: Vec::new(),
-                param_types: param_types.clone(),
-                return_type,
+                ranged_inputs,
                 keyed: keyed.clone(),
             });
         } else {
             steps.push(StreamStep {
                 step_id: StepId::unpartitioned(node_id.as_str()),
                 kind: node.kind(),
-                function_name,
-                source_file,
+                invoke,
                 inputs,
                 pending_partitions: HashMap::new(),
                 serializer,
@@ -733,8 +725,7 @@ fn chain_to_steps(
                 weight,
                 retry_backoff_seconds,
                 partition_keys: Vec::new(),
-                param_types,
-                return_type,
+                ranged_inputs,
                 keyed: keyed.clone(),
             });
         }
@@ -931,5 +922,7 @@ pub fn returned_step(plan: &ExecutionPlan) -> Option<&StreamStep> {
 // Tests
 // ═══════════════════════════════════════════════════════════════════════════════
 
+#[cfg(test)]
+mod opaque_tests;
 #[cfg(test)]
 mod tests;

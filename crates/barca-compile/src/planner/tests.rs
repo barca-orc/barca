@@ -932,7 +932,7 @@ fn a_sensor_runs_before_its_partitioned_consumer() {
     ]);
     // build_partitioned_dag makes assets; make `etag` a sensor.
     for n in dag_specs.graph.node_weights_mut() {
-        if n.function_name() == "etag" {
+        if n.display_name() == "etag" {
             n.decl.kind = NodeKind::Sensor;
             n.decl.freshness = Freshness::Manual;
         }

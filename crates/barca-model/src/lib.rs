@@ -38,6 +38,9 @@ pub mod names;
 pub mod node_estimate;
 #[doc(hidden)]
 pub mod process;
+// The Python runtime's payload: its shape, for the Python frontend and the Python worker pool.
+#[doc(hidden)]
+pub mod python_content;
 pub mod reports;
 pub mod run_explain;
 pub mod run_scope;
