@@ -15,6 +15,22 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   frame types, sinks and a sensor's last output are carried to the code that builds a worker's
   message and read nowhere else, and a test schedules work that is no barca step; no behavior
   change.
+- Internal: what a step does is content the graph, the plan and the scheduler carry without
+  reading (#1205, stage 2). A node's invocation is a runtime name (`python`) and a payload
+  only that runtime's frontend and worker interpret; the file, function and frame types of a
+  Python step are no longer fields of the graph or of a planned step. What barca reads stays
+  typed beside it: where a node is defined, for messages, and which inputs it does not load
+  whole. A test plans a graph of another runtime with no Python frontend. Plans, run hashes,
+  output and the worker protocol are unchanged.
+- Internal: the engine's loop drives a runtime through a contract and the Python worker pool
+  is its first implementation (#1205, stage 3). A step goes to the runtime its invocation
+  names (`barca_engine::runtime::Runtime`); starting `python -m barca._worker`, the worker
+  socket and its frames, and the signals that freeze a worker in `parallel()` are behind the
+  Python one, and the loop keeps leases, capacity, the memory budget, retries and groups. A
+  plan with a step of a runtime the run does not have is refused before the run starts
+  (exit 2); no graph barca loads today names one. The loop's tests drive a second runtime
+  with no process through dependencies, a retry, a batched call and a `parallel()`-style
+  request. Output, run hashes, the metadata database and the worker protocol are unchanged.
 
 ## 0.55.1 (2026-12-04)
 
@@ -59,18 +75,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 - Internal: `barca-store` no longer uses the Python frontend, the artifact transfer client and
   the large inline test modules are split into smaller files, and unit tests no longer fail on
   a loaded machine or leave a `.barca` in the source tree (#1239); no behavior change.
-- Internal: the engine's coordinator schedules work it does not read (#1205, stage 1). What it
-  asks of an item is a trait (`Schedulable`: weight, retries, backoff); a step's function, file,
-  frame types, sinks and a sensor's last output are carried to the code that builds a worker's
-  message and read nowhere else, and a test schedules work that is no barca step; no behavior
-  change.
-- Internal: what a step does is content the graph, the plan and the scheduler carry without
-  reading (#1205, stage 2). A node's invocation is a runtime name (`python`) and a payload
-  only that runtime's frontend and worker interpret; the file, function and frame types of a
-  Python step are no longer fields of the graph or of a planned step. What barca reads stays
-  typed beside it: where a node is defined, for messages, and which inputs it does not load
-  whole. A test plans a graph of another runtime with no Python frontend. Plans, run hashes,
-  output and the worker protocol are unchanged.
 
 ## 0.55.0 (2026-12-04)
 

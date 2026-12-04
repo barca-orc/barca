@@ -20,7 +20,7 @@ Lines are of `src/`, tests included.
 | `barca-compile` | 5,473 | planning: `targets`, `partition_selection`, `selection`, `planner`, `dispatch` (partition expansion, a phase's provided inputs), `warnings` |
 | `barca-db` | 18,857 | the metadata database, unchanged but for `open::open_metadata` |
 | `barca-proc` | 2,313 | `helper_proc` (start and stop a child process) and `protocol` (framed JSON over a Unix socket, the hello, worker and transfer messages, the socket path) |
-| `barca-engine` | 8,488 | the per-step scheduler and worker loop: `coordinator`, `io_loop`, `wire`, `batch`, `cost`, `dataset_sinks`, `step_json`. No database |
+| `barca-engine` | 8,488 | the per-step scheduler and worker loop: `coordinator`, `io_loop`, `wire`, `batch`, `cost`, `dataset_sinks`, `runtime` (the contract the loop drives and the Python worker pool behind it). No database |
 | `barca-store` | 13,331 | storage: `transfer`, `store_sync`, `verified_copies`, `store_inspect`, `gc`, `backup`, `ledger`, `pins`, `pauses`, `run_queue`; the leaf types `results`, `envelope`, `text`, `http` |
 | `barca-decide` | 7,385 | decisions: `cache`, `freshness`, `changes`, `plan_reasons`, `predict`, `recover`, `sizing`, `schedule` |
 | `barca-run` | 12,802 | the run orchestrator: `execution`, `persist`, `incremental`, `mismatch`, `commands`, `telemetry` |
@@ -97,8 +97,8 @@ changed inside them is `crate::` paths and visibility.
   used by the engine (workers) and by the storage layer (the transfer and state helpers), and
   neither may name the other. They name only `barca-model` and tokio. A crate of their own
   keeps tokio's `process` and `io-util` out of `barca-model` and a protocol edit from
-  rebuilding the database crate. `step_json` (the frame a worker is handed, built from the
-  coordinator's item) stays in the engine, as its own module.
+  rebuilding the database crate. The frame a worker is handed stays in the engine, since #1205 stage 3
+  inside its Python runtime (`runtime/python/frame.rs`).
 - **`dispatch` is `barca-compile`'s, whole.** `predict` and `recover` use four of its
   functions; the module names only the plan and the model, so it moved as one file beside
   the planner.
@@ -144,7 +144,7 @@ at all. No crate below the service layer depends on it outside its tests (#1239)
 | Crate | Where | What it did | How it was cut |
 |---|---|---|---|
 | `barca-run` | `execution/prepare.rs` (`build_dag_until`, when the request carries no graph); `execution.rs` (`barca_python::manual::manual_nodes`, handed to gc after the run) | a run started from files loads them; the cache limit after a run reads the `Manual` nodes | a run is handed the frontend as three functions (`execution::Frontend`: `load`, `manual_nodes`, `labels`), which `barca_service::commands` fills in for each entry point (`get`, `run`, their streaming and multi-target forms, `serve_run`) |
-| `barca-engine` | `batch.rs` (`barca_python::batch_spec::evaluate_labels`, called by `annotate`, the dry run's account of batching, and re-exported for the run) | a batched step's `batches_by` labels are evaluated in a Python subprocess by the frontend's evaluator | `annotate` and `evaluate_labels_until` take the evaluator as a function (`batch::Labels`): `barca-service` passes it to `annotate`, and a run passes its `Frontend::labels` |
+| `barca-engine` | `batch.rs` (`barca_python::batch_spec::evaluate_labels`, called by `annotate`, the dry run's account of batching, and re-exported for the run) | a batched step's `batches_by` labels are evaluated in a Python subprocess by the frontend's evaluator | `annotate` and `evaluate_labels_until` take the evaluator as a function (`batch::Labels`): `barca-service` passes it to `annotate`, and a run passes its `Frontend::labels`. Since #1205 stage 3 the evaluator is handed the step's invocation and not a module path: the frontend reads the file from it (`evaluate_labels_of`) |
 
 Functions and not values, for the same reason as gc's reader below: each is called only when
 it is needed, where the crate called the frontend itself before. A run started from files

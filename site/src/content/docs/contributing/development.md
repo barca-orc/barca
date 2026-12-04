@@ -66,7 +66,7 @@ barca/
 │   ├── barca-compile/        # planning: targets, selection, the planner
 │   ├── barca-db/             # the metadata database
 │   ├── barca-proc/           # child processes and the socket protocol
-│   ├── barca-engine/         # coordinator, worker pool and wire tables
+│   ├── barca-engine/         # coordinator, loop, runtime contract, Python worker pool, wire tables
 │   ├── barca-store/          # transfer, gc, backups, the ledger, pins, pauses
 │   ├── barca-decide/         # cache and freshness decisions, the dry run, schedules
 │   ├── barca-run/            # the run orchestrator: executes a plan and records it

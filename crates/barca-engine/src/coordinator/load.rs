@@ -337,7 +337,7 @@ impl Coordinator<ItemSpec> {
                     spec.upstream_inputs = step.inputs.clone();
                     // The partition values are passed as keyword arguments, and a dict
                     // `partitions_from` source's value for this key is read by the worker: both
-                    // made from the key at dispatch (`build_step_json`).
+                    // made from the key at dispatch (`io_loop::work_of`).
                     spec.by_partition = true;
                     // Fill dag_inputs from provided (cross-phase) or
                     // rely on in-phase resolution at dispatch time via upstream_inputs.
