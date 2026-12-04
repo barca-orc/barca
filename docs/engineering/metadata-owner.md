@@ -106,7 +106,12 @@ hold. `VACUUM` is one statement and cannot be split: see "Not done".
   to 5 s; SQLite's own wait slept on the calling thread, where a reader on the same thread
   could never finish.
 - **Measuring `.barca/`.** `gc` closes this process's kept connections before it walks the
-  directory, so the size it plans from holds no log of its own that comes and goes.
+  directory, so the size it plans from holds no log of its own that comes and goes. The close
+  tries each lock once and skips a database whose lock is held, so the end of a hold releases
+  the lock (`flock` `LOCK_UN`) and does not only close its descriptor: a child process another
+  thread is starting has a copy of the descriptor from `fork` to `exec`, and a hold ended by
+  closing alone lasted until then, which made the walk count the log (#1249;
+  `db::owner_tests::a_copy_of_the_lock_descriptor_does_not_keep_an_ended_hold`).
 - **Process exit.** The CLI closes the owner's connections as a command ends
   (`db::close_connections`), each under its lock if that is free, so the last close still
   folds the log into the main file as it did after every operation. Every exit of a command

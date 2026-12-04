@@ -26,6 +26,10 @@ fn receipt_digest(message: &WorkerMessage) -> Result<[u8; 32], String> {
 
 impl ResultJournal {
     pub(crate) fn new(command: &mut Value) -> Result<Self, String> {
+        // The journal is made under the working directory: a test that gets here by any path
+        // has left the source tree first (`leave_source_tree`).
+        #[cfg(test)]
+        crate::leave_source_tree();
         let steps = crate::wire::decode_table(&command["items"])?;
         let expected = steps
             .iter()
