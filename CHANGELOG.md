@@ -23,11 +23,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   counts what it looks at to follow its steps (`BARCA_TRACE_TIMING` prints it as
   `run_loop_work`), and the merge gate fails when that is more than a few per step (#1237).
 
-- Internal: the modules of barca-decide and barca-run have a checked dependency order and no longer form a cycle (#1239); no behavior change.
-- Internal: the three functions over 500 lines (the CLI's `Request::of`, the cached read in
-  barca-service and the engine's event loop) are split into named steps (#1239); no behavior
-  change.
-
 ### Bug Fixes
 
 - **A size check beside a starting worker no longer counts the metadata log and evicts a result
@@ -38,6 +33,16 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   had started, so the log (about 150 KB in the tests) was counted and the eviction planned
   from that size could remove a current result. A hold of the lock now ends when its
   operation does. Nothing waits for this (#1249).
+
+### Documentation
+
+- Internal: the modules of barca-decide and barca-run have a checked dependency order and no longer form a cycle (#1239); no behavior change.
+- Internal: the three functions over 500 lines (the CLI's `Request::of`, the cached read in
+  barca-service and the engine's event loop) are split into named steps (#1239); no behavior
+  change.
+- Internal: `barca-store` no longer uses the Python frontend, the artifact transfer client and
+  the large inline test modules are split into smaller files, and unit tests no longer fail on
+  a loaded machine or leave a `.barca` in the source tree (#1239); no behavior change.
 
 ## 0.55.0 (2026-12-04)
 
