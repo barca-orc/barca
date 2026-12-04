@@ -9,6 +9,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 ## Pending
 
 - Internal: the modules of barca-decide and barca-run have a checked dependency order and no longer form a cycle (#1239); no behavior change.
+- Internal: the three functions over 500 lines (the CLI's `Request::of`, the cached read in
+  barca-service and the engine's event loop) are split into named steps (#1239); no behavior
+  change.
 
 ## 0.55.0 (2026-12-04)
 
