@@ -296,10 +296,8 @@ fn plain_data_that_is_not_a_graph_is_refused() {
             },
             "resolved_inputs": {}, "resolved_collected": {},
             "fingerprint": {"definition_hash": "h", "components": []},
-            "invoke": {
-                "language": "python", "source_file": "p.py", "function_name": id, "line": 1,
-                "param_types": {}, "return_type": null,
-            },
+            // A runtime barca does not have and content it does not read; no location.
+            "invoke": {"runtime": "written-by-hand", "content": {"anything": [id, 1]}},
             "findings": {"unused_inputs": [], "env_reads": []},
         })
     };
