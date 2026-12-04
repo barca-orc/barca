@@ -165,6 +165,10 @@ pub async fn fresh(
     read(cfg, python, req, true, batch, rules).await
 }
 
+/// One read, in order: check the request, load the files, predict what a run would do, pick
+/// the keys and their recorded artifacts ([`select`]), read each from this machine or the
+/// store ([`Reader::read_key`]) and shape the answer. `fresh_only` is the ordinary get's
+/// shortcut: it answers `None` wherever the prediction cannot prove every key cached.
 async fn read(
     cfg: &ResolvedConfig,
     python: &Path,
@@ -173,16 +177,7 @@ async fn read(
     batch: &[String],
     rules: &crate::freshness::RunRules,
 ) -> Result<Option<(Answer, crate::results::ExplainResult)>, BarcaError> {
-    if req.tier == Tier::Local && req.url_expires.is_some() {
-        return Err(BarcaError::Usage(
-            "--cached-only=local cannot sign URLs (signing contacts the store)".into(),
-        ));
-    }
-    if req.url_expires.is_some_and(|s| s == 0 || s > 604800) {
-        return Err(BarcaError::Usage(
-            "URL lifetime must be between 1 and 604800 seconds".into(),
-        ));
-    }
+    check_signing(req)?;
     let protection = barca_store::gc::pin_at("cached-read", &cfg.project_root);
     let mut cfg = cfg.clone();
     cfg.ledger = None;
@@ -193,15 +188,7 @@ async fn read(
             .check(&dag)
             .map_err(BarcaError::Usage)?;
     }
-    let mut targets = crate::targets::resolve_targets(&dag, &req.targets, "get")?;
-    if targets.is_empty() {
-        targets = dag
-            .topo_order()
-            .into_iter()
-            .filter(|id| !crate::targets::is_task(&dag, id))
-            .map(|id| (id.to_string(), id.to_string()))
-            .collect();
-    }
+    let mut targets = named_targets(&dag, req)?;
     let selection = req
         .partition
         .as_deref()
@@ -213,67 +200,22 @@ async fn read(
     // not allocate one predicted step per key merely to return None.
     if fresh_only
         && targets.iter().any(|(_, id)| {
-            dag.get_node(id).is_some_and(|node| {
-                node.decl
-                    .partitions
-                    .values()
-                    .any(|spec| !matches!(spec, PartitionSpec::Static { .. }))
-            })
+            dag.get_node(id)
+                .is_some_and(|node| has_unknown_domain(&node.decl.partitions))
         })
     {
         return Ok(None);
     }
     let read = crate::db::read_metadata(&cfg, false).await?;
-    // Prediction is static and has no ledger attached. Sensors' live values are unknown.
-    let mut expected_hashes = HashMap::new();
-    let mut phases = 0;
-    let (mut predicted, members, will_run, _) = barca_decide::predict::explain_dag_with_hashes(
-        &dag,
-        read.cfg(),
-        &req.targets,
-        crate::cache::CachePolicy::CacheAware,
-        if fresh_only { "get" } else { "status" },
-        if fresh_only { selection.as_ref() } else { None },
-        rules,
-        &req.files,
-        Some(&mut expected_hashes),
-        Some(&mut phases),
-    )
-    .await?;
-    // A memory estimate is the dry run's (#1152): an answer served from cache reports none.
-    for step in &mut predicted.steps {
-        step.memory = None;
-    }
-    if fresh_only
-        && (predicted.steps.is_empty()
-            || predicted.steps.iter().any(|step| {
-                step.action.as_deref() != Some(crate::step_status::StepStatus::Cached.as_str())
-                    || dag.get_node(&step.id).is_none_or(|node| {
-                        node.decl
-                            .partitions
-                            .values()
-                            .any(|spec| !matches!(spec, PartitionSpec::Static { .. }))
-                    })
-            }))
-    {
+    let prediction = predict(&dag, read.cfg(), req, fresh_only, selection.as_ref(), rules).await?;
+    if fresh_only && !prediction.proves_all_cached(&dag) {
         return Ok(None);
     }
     if fresh_only && req.targets.is_empty() {
-        let plan = crate::targets::plan_for_targets(
-            &dag,
-            &[],
-            &crate::planner::ResourceConfig {
-                pool_size: crate::sizing::sizing_for(&cfg, None).pool_size,
-                concurrency_groups: HashMap::new(),
-            },
-            "get",
-            selection.as_ref(),
-        );
-        let Some(last) = crate::planner::returned_step(&plan) else {
+        let Some(target) = returned_target(&dag, &cfg, selection.as_ref()) else {
             return Ok(None);
         };
-        let id = last.step_id.base_id().to_string();
-        targets = vec![(id.clone(), id)];
+        targets = vec![target];
     }
     let pending = barca_db::pending_uploads::list(&read.cfg().db_path).await?;
     let cache = if Path::new(&read.cfg().db_path).exists() {
@@ -281,66 +223,28 @@ async fn read(
     } else {
         None
     };
-    let mut selected = Vec::new();
-    for (name, id) in targets {
-        let rows = match &cache {
-            Some(c) if !fresh_only => db::materializations::cached_successes(c, &id).await?,
-            Some(_) => BTreeMap::new(),
-            None => BTreeMap::new(),
-        };
-        let node = dag.get_node(&id).expect("resolved node");
-        for key in keys(
-            &node.decl.partitions,
-            selection.as_ref(),
-            rows.keys().map(|id| crate::StepId::parse(id).partition),
-        )? {
-            let display = key.display_id(&id);
-            let hash_matches = rows
-                .get(&display)
-                .is_some_and(|row| expected_hashes.get(&display) == Some(&row.run_hash));
-            let fresh = hash_matches
-                && if key.is_empty() {
-                    predicted
-                        .steps
-                        .iter()
-                        .find(|s| s.id == id)
-                        .is_some_and(|s| {
-                            s.action.as_deref()
-                                == Some(crate::step_status::StepStatus::Cached.as_str())
-                        })
-                } else {
-                    members.get(&id).is_some_and(|m| m.contains(&display))
-                        && !will_run.get(&id).is_some_and(|m| m.contains(&display))
-                };
-            selected.push((
-                name.clone(),
-                id.clone(),
-                key,
-                fresh,
-                rows.get(&display).map(|r| SelectedArtifact {
-                    run_hash: r.run_hash.clone(),
-                    output: r.output.clone(),
-                }),
-            ));
-        }
-    }
+    let selected = select(
+        &dag,
+        targets,
+        selection.as_ref(),
+        cache.as_ref(),
+        fresh_only,
+        &prediction,
+    )
+    .await?;
     if fresh_only && selected.is_empty() {
         return Ok(None);
     }
-    let mut summaries = BTreeMap::new();
-    if fresh_only && req.partition.is_none() {
-        for (name, _, key, _, _) in &selected {
-            if !key.is_empty() {
-                *summaries.entry(name.clone()).or_insert(0) += 1;
-            }
-        }
-        summaries.retain(|_, count| *count > crate::results::LISTED_KEYS);
-    }
-    protection.nodes(selected.iter().map(|(_, node, _, _, _)| node.clone()));
+    let summaries = if fresh_only && req.partition.is_none() {
+        summarized_targets(&selected)
+    } else {
+        BTreeMap::new()
+    };
+    protection.nodes(selected.iter().map(|key| key.node.clone()));
     protection.run_hashes(
         selected
             .iter()
-            .filter_map(|(_, _, _, _, row)| row.as_ref().map(|r| &r.run_hash)),
+            .filter_map(|key| key.row.as_ref().map(|r| &r.run_hash)),
     );
     drop(read);
     let local_root = std::fs::canonicalize(&cfg.local_artifact_dir)
@@ -349,34 +253,20 @@ async fn read(
     let mut answer = Answer {
         outcomes: vec![],
         summaries,
-        phases,
-        lines: {
-            use crate::lines::LineWhen::{Agent, Always};
-            let skipped = req
-                .targets
-                .is_empty()
-                .then(|| crate::targets::skipped_tasks_note(&dag, &req.files))
-                .flatten();
-            skipped
-                .into_iter()
-                .map(|line| (Always, line))
-                .chain(
-                    barca_compile::warnings::messages(&predicted.warnings)
-                        .into_iter()
-                        .map(|line| (Always, format!("[barca] warning: {line}"))),
-                )
-                .chain(
-                    predicted
-                        .steps
-                        .iter()
-                        .map(|s| (Agent, crate::execution::cached_step_line(&dag, &s.id))),
-                )
-                .collect()
-        },
+        phases: prediction.phases,
+        lines: lines(req, &dag, &prediction.explained),
         cache: None,
         final_output: None,
         path_scope: "local".into(),
         error: None,
+    };
+    let reader = Reader {
+        cfg: &cfg,
+        python,
+        req,
+        local_root: &local_root,
+        layout: &layout,
+        pending: &pending,
     };
     let mut values: BTreeMap<String, Vec<(Option<String>, Value)>> = BTreeMap::new();
     let mut reads = Vec::new();
@@ -388,269 +278,379 @@ async fn read(
         if page.is_empty() {
             break;
         }
-        let ids: Vec<_> = page
-            .iter()
-            .map(|(_, node, key, _, _)| key.display_id(node))
-            .collect();
         let mut rows = if fresh_only {
-            let Some(cache) = &cache else {
+            let Some(rows) = proven_rows(cache.as_ref(), &page, &prediction.expected_hashes).await
+            else {
                 return Ok(None);
             };
-            let pairs: Vec<_> = ids
-                .iter()
-                .filter_map(|id| {
-                    expected_hashes
-                        .get(id)
-                        .map(|hash| (id.as_str(), hash.as_str()))
-                })
-                .collect();
-            if pairs.len() != ids.len() {
-                return Ok(None);
-            }
-            let Some(outputs) = cache.lookup_many(&pairs).await else {
-                return Ok(None);
-            };
-            pairs
-                .into_iter()
-                .zip(outputs)
-                .filter_map(|((id, hash), output)| {
-                    output.map(|output| {
-                        (
-                            id.to_owned(),
-                            SelectedArtifact {
-                                run_hash: hash.to_owned(),
-                                output,
-                            },
-                        )
-                    })
-                })
-                .collect::<BTreeMap<_, _>>()
+            rows
         } else {
             BTreeMap::new()
         };
         protection.run_hashes(rows.values().map(|r| &r.run_hash));
-        for (name, node, key, mut fresh, mut row) in page {
+        for mut key in page {
             if fresh_only {
-                let display = key.display_id(&node);
-                row = rows.remove(&display);
-                fresh = row
+                let display = key.key.display_id(&key.node);
+                key.row = rows.remove(&display);
+                key.fresh = key
+                    .row
                     .as_ref()
-                    .is_some_and(|r| expected_hashes.get(&display) == Some(&r.run_hash));
-                if !fresh {
+                    .is_some_and(|r| prediction.expected_hashes.get(&display) == Some(&r.run_hash));
+                if !key.fresh {
                     return Ok(None);
                 }
             }
-            let summarized = answer.summaries.contains_key(&name);
-            let partition = (!key.is_empty()).then(|| key.suffix());
-            let mut outcome =
-                json!({"node":node,"partition":partition,"status":"miss","reason":"never_run"});
-            let Some(row) = row else {
-                answer.outcomes.push(outcome);
-                continue;
-            };
-            let stored = row.output.path.clone();
-            if crate::artifact_format::format_of(&stored) != row.output.format {
-                return Err(BarcaError::Other(format!(
-                    "cached artifact corruption: invalid format for {node}"
-                )));
-            }
-            let local = if cfg.remote_artifacts() {
-                layout.local_for(&stored).or_else(|| {
-                    Path::new(&stored)
-                        .starts_with(&local_root)
-                        .then(|| PathBuf::from(&stored))
-                })
-            } else {
-                Some(PathBuf::from(&stored))
-            }
-            .ok_or_else(|| {
-                BarcaError::Other(format!(
-                    "cached artifact is outside this environment: {stored}"
-                ))
-            })?;
-            let absolute = if local.is_absolute() {
-                local
-            } else {
-                std::env::current_dir()?.join(local)
-            };
-            if !barca_model::config::local_artifact(
-                &absolute.to_string_lossy(),
-                &cfg.local_artifact_dir,
-            ) {
-                return Err(BarcaError::Other(format!(
-                    "cached artifact is outside this environment: {}",
-                    absolute.display()
-                )));
-            }
-            let mut source = "disk";
-            let exists = match std::fs::metadata(&absolute) {
-                Ok(m) if m.is_file() => true,
-                Ok(_) => {
-                    return Err(BarcaError::Other(
-                        "cached artifact is not a regular file".into(),
-                    ));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e.into()),
-            };
-            if !exists {
-                outcome["reason"] = json!("evicted");
-                if cfg.remote_artifacts()
-                    && layout.local_for(&stored).is_some()
-                    && !pending.iter().any(|p| p.store_path == stored)
-                {
-                    if req.tier == Tier::Local {
-                        outcome["reason"] = json!("not_fetched");
-                    } else {
-                        let mut transfer = TransferClient::deferred(
-                            python,
-                            &cfg,
-                            &format!(
-                                "cached-{}-{}",
-                                std::process::id(),
-                                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-                            ),
-                        )?;
-                        let path =
-                            transfer.fetch(&node, &stored, row.output.content_hash.as_deref());
-                        let report = transfer
-                            .await_fetches(&path.into_iter().collect::<Vec<_>>())
-                            .await;
-                        transfer.shutdown().await;
-                        if !report.mismatched.is_empty() {
-                            return Err(BarcaError::Other(format!(
-                                "cached artifact corruption: hash mismatch for {node}"
-                            )));
-                        }
-                        if let Some(f) = report.failures.first() {
-                            if !f.missing {
-                                return Err(BarcaError::Other(format!(
-                                    "cached artifact store read failed: {}",
-                                    f.message
-                                )));
-                            }
-                        } else {
-                            source = "store";
-                            db::materializations::touch_read(
-                                &cfg.db_path,
-                                std::slice::from_ref(&stored),
-                            )
-                            .await;
-                        }
-                    }
-                }
-                if source != "store" {
+            let summarized = answer.summaries.contains_key(&key.name);
+            // A summarized target shows one of its keys; the others are read and counted.
+            let shown = summarized && values.contains_key(&key.name);
+            match reader.read_key(&key, summarized, shown).await? {
+                KeyRead::Miss(outcome) => answer.outcomes.push(outcome),
+                KeyRead::Counted { stored } => reads.push(stored),
+                KeyRead::Hit {
+                    stored,
+                    partition,
+                    value,
+                    outcome,
+                } => {
+                    reads.push(stored);
+                    values.entry(key.name).or_default().push((partition, value));
                     answer.outcomes.push(outcome);
-                    continue;
                 }
             }
-            // Hard-link the completed inode before checking or reading. Atomic replacement and
-            // GC can now remove the original name without changing the bytes this call reads.
-            let staging = cfg
-                .project_root
-                .join(".barca/staging")
-                .join(std::process::id().to_string());
-            std::fs::create_dir_all(&staging)?;
-            let snapshot = tempfile::Builder::new()
-                .prefix("cached-")
-                .tempdir_in(&staging)?;
-            let path = snapshot.path().join(
-                absolute
-                    .file_name()
-                    .ok_or_else(|| BarcaError::Other("invalid artifact path".into()))?,
-            );
-            if let Ok(real) = absolute.canonicalize()
-                && !real.starts_with(&local_root)
-            {
-                return Err(BarcaError::Other(
-                    "cached artifact resolves outside this environment".into(),
-                ));
-            }
-            match retain_inode(&absolute, &path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    outcome["reason"] = json!("evicted");
-                    answer.outcomes.push(outcome);
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            }
-            let meta = std::fs::symlink_metadata(&path)?;
-            if !meta.is_file() || meta.len() != row.output.size_bytes {
-                return Err(BarcaError::Other(format!(
-                    "cached artifact corruption: invalid type or size for {node}"
-                )));
-            }
-            if let Some(hash) = &row.output.content_hash
-                && crate::hash::file_sha256(&path)? != *hash
-            {
-                return Err(BarcaError::Other(format!(
-                    "cached artifact corruption: hash mismatch for {node}"
-                )));
-            }
-            let mut output = row.output.clone();
-            output.path = path.to_string_lossy().into_owned();
-            let read_value = if req.values && !summarized {
-                Some(crate::values::read_cached_value(python, &cfg, &output).await?)
-            } else {
-                None
-            };
-            // Active reads stay in process-owned staging, protected regardless of duration.
-            // Only the finished reference enters the ordinary cache's finite grace period.
-            if summarized && values.contains_key(&name) {
-                reads.push(stored);
-                continue;
-            }
-            let references = cfg.project_root.join(".barca/sql-cache");
-            std::fs::create_dir_all(&references)?;
-            let reference = tempfile::Builder::new()
-                .prefix("cached-")
-                .tempdir_in(&references)?;
-            let reference_path = reference
-                .path()
-                .join(path.file_name().expect("artifact file name"));
-            std::fs::write(
-                format!("{}.version", reference_path.display()),
-                b"cached-read",
-            )?;
-            retain_inode(&path, &reference_path)?;
-            output.path = reference_path.to_string_lossy().into_owned();
-            let value = read_value.unwrap_or_else(|| crate::report::artifact_metadata(&output));
-            let mut value = value;
-            if let Some(expires) = req.url_expires {
-                let signed = crate::values::sign_urls(
-                    python,
-                    &cfg,
-                    &[crate::values::SignRequest {
-                        uri: stored.clone(),
-                        filename: absolute.file_name().unwrap().to_string_lossy().into_owned(),
-                    }],
-                    expires,
-                )
-                .await
-                .remove(0)
-                .map_err(|e| {
-                    BarcaError::Other(format!("cached artifact signing failed: {}", e.message))
-                })?;
-                value = json!({"_barca_artifact":{"path":output.path,"format":output.format,"size_bytes":output.size_bytes,"url":signed.url,"url_expires_at":signed.expires_at}});
-            }
-            let _ = reference.keep();
-            reads.push(stored);
-            outcome = json!({"node":node,"partition":partition,"status":"hit","run_hash":row.run_hash,
-            "format":output.format,"size_bytes":output.size_bytes,"path":output.path,"fresh":fresh,"source":source});
-            if let Some(url) = value.get("_barca_artifact").and_then(|v| v.get("url")) {
-                outcome["url"] = url.clone();
-            }
-            values.entry(name).or_default().push((partition, value));
-            answer.outcomes.push(outcome);
         }
         db::materializations::touch_read(&cfg.db_path, &reads).await;
         reads.clear();
     }
+    answer.final_output = final_output(values, &answer.summaries);
+    if let Err(error) = answer.check() {
+        answer.error = Some(crate::envelope::ErrorEnvelope::from_barca(
+            error,
+            &crate::envelope::Context {
+                command: "get",
+                files: req.files.clone(),
+            },
+        ));
+    }
+    if fresh_only && answer.error.is_some() {
+        return Ok(None);
+    }
+    if fresh_only {
+        let own = barca_store::gc::Own {
+            nodes: prediction
+                .explained
+                .steps
+                .iter()
+                .map(|s| s.id.clone())
+                .collect(),
+            run_hashes: prediction.expected_hashes.into_values().collect(),
+            recorded: answer
+                .outcomes
+                .iter()
+                .filter_map(|o| o["path"].as_str().map(str::to_owned))
+                .collect(),
+            wrote_nothing: false,
+            ..Default::default()
+        };
+        answer.cache = barca_store::gc::after_command(&cfg, &own, Some(&protection)).await;
+    }
+    Ok(Some((answer, prediction.explained)))
+}
+
+// ─── the request and its targets ────────────────────────────────────────────
+
+/// What a request may ask of signed URLs.
+fn check_signing(req: &Request) -> Result<(), BarcaError> {
+    if req.tier == Tier::Local && req.url_expires.is_some() {
+        return Err(BarcaError::Usage(
+            "--cached-only=local cannot sign URLs (signing contacts the store)".into(),
+        ));
+    }
+    if req.url_expires.is_some_and(|s| s == 0 || s > 604800) {
+        return Err(BarcaError::Usage(
+            "URL lifetime must be between 1 and 604800 seconds".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The targets the request names as `(name, node id)`, or every node that is not a task.
+fn named_targets(
+    dag: &crate::dag::Dag,
+    req: &Request,
+) -> Result<Vec<(String, String)>, BarcaError> {
+    let mut targets = crate::targets::resolve_targets(dag, &req.targets, "get")?;
+    if targets.is_empty() {
+        targets = dag
+            .topo_order()
+            .into_iter()
+            .filter(|id| !crate::targets::is_task(dag, id))
+            .map(|id| (id.to_string(), id.to_string()))
+            .collect();
+    }
+    Ok(targets)
+}
+
+/// A dimension whose keys only running code can list.
+fn has_unknown_domain(dims: &HashMap<String, PartitionSpec>) -> bool {
+    dims.values()
+        .any(|spec| !matches!(spec, PartitionSpec::Static { .. }))
+}
+
+/// What an ordinary get with no target returns: the plan's last step.
+fn returned_target(
+    dag: &crate::dag::Dag,
+    cfg: &ResolvedConfig,
+    selection: Option<&crate::selection::PartitionSelection>,
+) -> Option<(String, String)> {
+    let plan = crate::targets::plan_for_targets(
+        dag,
+        &[],
+        &crate::planner::ResourceConfig {
+            pool_size: crate::sizing::sizing_for(cfg, None).pool_size,
+            concurrency_groups: HashMap::new(),
+        },
+        "get",
+        selection,
+    );
+    let last = crate::planner::returned_step(&plan)?;
+    let id = last.step_id.base_id().to_string();
+    Some((id.clone(), id))
+}
+
+// ─── the prediction ─────────────────────────────────────────────────────────
+
+/// What a run of the request would do, predicted without running anything.
+struct Prediction {
+    explained: crate::results::ExplainResult,
+    /// The keys of each expanded node, and those of them a run would compute.
+    members: BTreeMap<String, BTreeSet<String>>,
+    will_run: BTreeMap<String, BTreeSet<String>>,
+    /// The run hash each step would have.
+    expected_hashes: HashMap<String, String>,
+    phases: usize,
+}
+
+impl Prediction {
+    /// Every predicted step is cached and has a literal domain: the fresh shortcut may answer.
+    fn proves_all_cached(&self, dag: &crate::dag::Dag) -> bool {
+        !(self.explained.steps.is_empty()
+            || self.explained.steps.iter().any(|step| {
+                step.action.as_deref() != Some(crate::step_status::StepStatus::Cached.as_str())
+                    || dag
+                        .get_node(&step.id)
+                        .is_none_or(|node| has_unknown_domain(&node.decl.partitions))
+            }))
+    }
+
+    /// Whether the recorded result of `display` (the key `key` of node `id`) is what a run
+    /// would reuse.
+    fn is_fresh(&self, id: &str, key: &PartitionKey, display: &str) -> bool {
+        if key.is_empty() {
+            self.explained
+                .steps
+                .iter()
+                .find(|s| s.id == id)
+                .is_some_and(|s| {
+                    s.action.as_deref() == Some(crate::step_status::StepStatus::Cached.as_str())
+                })
+        } else {
+            self.members.get(id).is_some_and(|m| m.contains(display))
+                && !self.will_run.get(id).is_some_and(|m| m.contains(display))
+        }
+    }
+}
+
+/// Predict the request. Prediction is static and has no ledger attached. Sensors' live values
+/// are unknown.
+async fn predict(
+    dag: &crate::dag::Dag,
+    cfg: &ResolvedConfig,
+    req: &Request,
+    fresh_only: bool,
+    selection: Option<&crate::selection::PartitionSelection>,
+    rules: &crate::freshness::RunRules,
+) -> Result<Prediction, BarcaError> {
+    let mut expected_hashes = HashMap::new();
+    let mut phases = 0;
+    let (mut explained, members, will_run, _) = barca_decide::predict::explain_dag_with_hashes(
+        dag,
+        cfg,
+        &req.targets,
+        crate::cache::CachePolicy::CacheAware,
+        if fresh_only { "get" } else { "status" },
+        if fresh_only { selection } else { None },
+        rules,
+        &req.files,
+        Some(&mut expected_hashes),
+        Some(&mut phases),
+    )
+    .await?;
+    // A memory estimate is the dry run's (#1152): an answer served from cache reports none.
+    for step in &mut explained.steps {
+        step.memory = None;
+    }
+    Ok(Prediction {
+        explained,
+        members,
+        will_run,
+        expected_hashes,
+        phases,
+    })
+}
+
+// ─── the keys and their recorded artifacts ──────────────────────────────────
+
+/// One key of one target, and the artifact recorded for it, if any.
+struct Selected {
+    /// The target as the request named it, and its node.
+    name: String,
+    node: String,
+    key: PartitionKey,
+    /// The recorded result is what a run would reuse.
+    fresh: bool,
+    row: Option<SelectedArtifact>,
+}
+
+/// Every key the request selects of each target, with its latest success. The fresh shortcut
+/// reads no latest success here: [`proven_rows`] looks its artifacts up by expected run hash.
+async fn select(
+    dag: &crate::dag::Dag,
+    targets: Vec<(String, String)>,
+    selection: Option<&crate::selection::PartitionSelection>,
+    cache: Option<&db::CacheReader>,
+    fresh_only: bool,
+    prediction: &Prediction,
+) -> Result<Vec<Selected>, BarcaError> {
+    let mut selected = Vec::new();
+    for (name, id) in targets {
+        let rows = match cache {
+            Some(c) if !fresh_only => db::materializations::cached_successes(c, &id).await?,
+            Some(_) => BTreeMap::new(),
+            None => BTreeMap::new(),
+        };
+        let node = dag.get_node(&id).expect("resolved node");
+        for key in keys(
+            &node.decl.partitions,
+            selection,
+            rows.keys().map(|id| crate::StepId::parse(id).partition),
+        )? {
+            let display = key.display_id(&id);
+            let hash_matches = rows
+                .get(&display)
+                .is_some_and(|row| prediction.expected_hashes.get(&display) == Some(&row.run_hash));
+            let fresh = hash_matches && prediction.is_fresh(&id, &key, &display);
+            selected.push(Selected {
+                name: name.clone(),
+                node: id.clone(),
+                key,
+                fresh,
+                row: rows.get(&display).map(|r| SelectedArtifact {
+                    run_hash: r.run_hash.clone(),
+                    output: r.output.clone(),
+                }),
+            });
+        }
+    }
+    Ok(selected)
+}
+
+/// The targets an ordinary get summarizes instead of listing: more keys than it lists.
+fn summarized_targets(selected: &[Selected]) -> BTreeMap<String, usize> {
+    let mut summaries = BTreeMap::new();
+    for key in selected {
+        if !key.key.is_empty() {
+            *summaries.entry(key.name.clone()).or_insert(0) += 1;
+        }
+    }
+    summaries.retain(|_, count| *count > crate::results::LISTED_KEYS);
+    summaries
+}
+
+/// The fresh shortcut's artifacts for one page of keys, by the run hash each is expected to
+/// have. `None` when a key has no expected hash or the cache cannot answer.
+async fn proven_rows(
+    cache: Option<&db::CacheReader>,
+    page: &[Selected],
+    expected_hashes: &HashMap<String, String>,
+) -> Option<BTreeMap<String, SelectedArtifact>> {
+    let ids: Vec<_> = page
+        .iter()
+        .map(|key| key.key.display_id(&key.node))
+        .collect();
+    let cache = cache?;
+    let pairs: Vec<_> = ids
+        .iter()
+        .filter_map(|id| {
+            expected_hashes
+                .get(id)
+                .map(|hash| (id.as_str(), hash.as_str()))
+        })
+        .collect();
+    if pairs.len() != ids.len() {
+        return None;
+    }
+    let outputs = cache.lookup_many(&pairs).await?;
+    Some(
+        pairs
+            .into_iter()
+            .zip(outputs)
+            .filter_map(|((id, hash), output)| {
+                output.map(|output| {
+                    (
+                        id.to_owned(),
+                        SelectedArtifact {
+                            run_hash: hash.to_owned(),
+                            output,
+                        },
+                    )
+                })
+            })
+            .collect::<BTreeMap<_, _>>(),
+    )
+}
+
+// ─── the answer ─────────────────────────────────────────────────────────────
+
+/// The lines an ordinary get prints with the answer: the tasks it skipped, the warnings and,
+/// for `--agent`, a line per cached step.
+fn lines(
+    req: &Request,
+    dag: &crate::dag::Dag,
+    explained: &crate::results::ExplainResult,
+) -> Vec<(crate::lines::LineWhen, String)> {
+    use crate::lines::LineWhen::{Agent, Always};
+    let skipped = req
+        .targets
+        .is_empty()
+        .then(|| crate::targets::skipped_tasks_note(dag, &req.files))
+        .flatten();
+    skipped
+        .into_iter()
+        .map(|line| (Always, line))
+        .chain(
+            barca_compile::warnings::messages(&explained.warnings)
+                .into_iter()
+                .map(|line| (Always, format!("[barca] warning: {line}"))),
+        )
+        .chain(
+            explained
+                .steps
+                .iter()
+                .map(|s| (Agent, crate::execution::cached_step_line(dag, &s.id))),
+        )
+        .collect()
+}
+
+/// The value the command returns: one target's value, or a map of them by name. A partitioned
+/// target is a map by key, or a count when it is summarized.
+fn final_output(
+    values: BTreeMap<String, Vec<(Option<String>, Value)>>,
+    summaries: &BTreeMap<String, usize>,
+) -> Option<Value> {
     let outputs: BTreeMap<String, Value> = values
         .into_iter()
         .map(|(name, items)| {
-            let v = if let Some(count) = answer.summaries.get(&name) {
+            let v = if let Some(count) = summaries.get(&name) {
                 crate::report::pointer_output(
                     None,
                     None,
@@ -677,38 +677,311 @@ async fn read(
             (name, v)
         })
         .collect();
-    answer.final_output = if outputs.len() == 1 {
+    if outputs.len() == 1 {
         outputs.into_values().next()
     } else {
         Some(json!(outputs))
-    };
-    if let Err(error) = answer.check() {
-        answer.error = Some(crate::envelope::ErrorEnvelope::from_barca(
-            error,
-            &crate::envelope::Context {
-                command: "get",
-                files: req.files.clone(),
-            },
-        ));
     }
-    if fresh_only && answer.error.is_some() {
-        return Ok(None);
-    }
-    if fresh_only {
-        let own = barca_store::gc::Own {
-            nodes: predicted.steps.iter().map(|s| s.id.clone()).collect(),
-            run_hashes: expected_hashes.into_values().collect(),
-            recorded: answer
-                .outcomes
-                .iter()
-                .filter_map(|o| o["path"].as_str().map(str::to_owned))
-                .collect(),
-            wrote_nothing: false,
-            ..Default::default()
+}
+
+// ─── reading one key's artifact ─────────────────────────────────────────────
+
+/// What reading the keys shares: the environment the artifacts are in.
+struct Reader<'a> {
+    cfg: &'a ResolvedConfig,
+    python: &'a Path,
+    req: &'a Request,
+    /// This machine's artifact directory, resolved.
+    local_root: &'a Path,
+    layout: &'a ArtifactLayout,
+    /// Uploads not finished yet: the store does not have these.
+    pending: &'a [barca_db::pending_uploads::PendingUpload],
+}
+
+/// How one key was answered.
+enum KeyRead {
+    /// Its outcome, `"status": "miss"`.
+    Miss(Value),
+    /// Read and verified, but its summarized target already shows a key.
+    Counted { stored: String },
+    Hit {
+        stored: String,
+        partition: Option<String>,
+        value: Value,
+        outcome: Value,
+    },
+}
+
+/// What became of an artifact that is recorded but not on this machine.
+enum Recovered {
+    /// The store had it; it is on this machine now.
+    Fetched,
+    /// A miss, with its reason.
+    Miss(&'static str),
+}
+
+impl Reader<'_> {
+    /// Answer one key: find its artifact on this machine (fetching it from the store when it
+    /// was evicted here), retain and verify the bytes, read the value or its metadata, and
+    /// leave a reference the caller can open after this command ends.
+    async fn read_key(
+        &self,
+        key: &Selected,
+        summarized: bool,
+        shown: bool,
+    ) -> Result<KeyRead, BarcaError> {
+        let node = &key.node;
+        let partition = (!key.key.is_empty()).then(|| key.key.suffix());
+        let miss = |reason: &str| {
+            KeyRead::Miss(
+                json!({"node":node,"partition":partition,"status":"miss","reason":reason}),
+            )
         };
-        answer.cache = barca_store::gc::after_command(&cfg, &own, Some(&protection)).await;
+        let Some(row) = &key.row else {
+            return Ok(miss("never_run"));
+        };
+        let stored = row.output.path.clone();
+        if crate::artifact_format::format_of(&stored) != row.output.format {
+            return Err(BarcaError::Other(format!(
+                "cached artifact corruption: invalid format for {node}"
+            )));
+        }
+        let absolute = self.local_file(&stored)?;
+        let mut source = "disk";
+        if !is_present(&absolute)? {
+            match self.recover(node, &stored, row).await? {
+                Recovered::Fetched => source = "store",
+                Recovered::Miss(reason) => return Ok(miss(reason)),
+            }
+        }
+        let Some((_snapshot, path)) = self.snapshot(&absolute)? else {
+            return Ok(miss("evicted"));
+        };
+        verify(&path, row, node)?;
+        let mut output = row.output.clone();
+        output.path = path.to_string_lossy().into_owned();
+        let read_value = if self.req.values && !summarized {
+            Some(crate::values::read_cached_value(self.python, self.cfg, &output).await?)
+        } else {
+            None
+        };
+        // Active reads stay in process-owned staging, protected regardless of duration.
+        // Only the finished reference enters the ordinary cache's finite grace period.
+        if shown {
+            return Ok(KeyRead::Counted { stored });
+        }
+        let (reference, reference_path) = self.reference(&path)?;
+        output.path = reference_path.to_string_lossy().into_owned();
+        let mut value = read_value.unwrap_or_else(|| crate::report::artifact_metadata(&output));
+        if let Some(expires) = self.req.url_expires {
+            value = self.signed(&stored, &absolute, &output, expires).await?;
+        }
+        let _ = reference.keep();
+        let mut outcome = json!({"node":node,"partition":partition,"status":"hit","run_hash":row.run_hash,
+            "format":output.format,"size_bytes":output.size_bytes,"path":output.path,"fresh":key.fresh,"source":source});
+        if let Some(url) = value.get("_barca_artifact").and_then(|v| v.get("url")) {
+            outcome["url"] = url.clone();
+        }
+        Ok(KeyRead::Hit {
+            stored,
+            partition,
+            value,
+            outcome,
+        })
     }
-    Ok(Some((answer, predicted)))
+
+    /// Where the recorded artifact is on this machine. A path outside this environment's
+    /// artifact directory is an error.
+    fn local_file(&self, stored: &str) -> Result<PathBuf, BarcaError> {
+        let local = if self.cfg.remote_artifacts() {
+            self.layout.local_for(stored).or_else(|| {
+                Path::new(stored)
+                    .starts_with(self.local_root)
+                    .then(|| PathBuf::from(stored))
+            })
+        } else {
+            Some(PathBuf::from(stored))
+        }
+        .ok_or_else(|| {
+            BarcaError::Other(format!(
+                "cached artifact is outside this environment: {stored}"
+            ))
+        })?;
+        let absolute = if local.is_absolute() {
+            local
+        } else {
+            std::env::current_dir()?.join(local)
+        };
+        if !barca_model::config::local_artifact(
+            &absolute.to_string_lossy(),
+            &self.cfg.local_artifact_dir,
+        ) {
+            return Err(BarcaError::Other(format!(
+                "cached artifact is outside this environment: {}",
+                absolute.display()
+            )));
+        }
+        Ok(absolute)
+    }
+
+    /// An artifact that is not on this machine: fetch it from the store when the store has
+    /// it and the request allows it (`Tier::Store`).
+    async fn recover(
+        &self,
+        node: &str,
+        stored: &String,
+        row: &SelectedArtifact,
+    ) -> Result<Recovered, BarcaError> {
+        if !(self.cfg.remote_artifacts()
+            && self.layout.local_for(stored).is_some()
+            && !self.pending.iter().any(|p| p.store_path == *stored))
+        {
+            return Ok(Recovered::Miss("evicted"));
+        }
+        if self.req.tier == Tier::Local {
+            return Ok(Recovered::Miss("not_fetched"));
+        }
+        let mut transfer = TransferClient::deferred(
+            self.python,
+            self.cfg,
+            &format!(
+                "cached-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ),
+        )?;
+        let path = transfer.fetch(node, stored, row.output.content_hash.as_deref());
+        let report = transfer
+            .await_fetches(&path.into_iter().collect::<Vec<_>>())
+            .await;
+        transfer.shutdown().await;
+        if !report.mismatched.is_empty() {
+            return Err(BarcaError::Other(format!(
+                "cached artifact corruption: hash mismatch for {node}"
+            )));
+        }
+        if let Some(f) = report.failures.first() {
+            if !f.missing {
+                return Err(BarcaError::Other(format!(
+                    "cached artifact store read failed: {}",
+                    f.message
+                )));
+            }
+            return Ok(Recovered::Miss("evicted"));
+        }
+        db::materializations::touch_read(&self.cfg.db_path, std::slice::from_ref(stored)).await;
+        Ok(Recovered::Fetched)
+    }
+
+    /// Hard-link the completed inode before checking or reading. Atomic replacement and
+    /// GC can now remove the original name without changing the bytes this call reads.
+    /// `None`: the file went away first. The directory is removed when the guard drops.
+    fn snapshot(
+        &self,
+        absolute: &Path,
+    ) -> Result<Option<(tempfile::TempDir, PathBuf)>, BarcaError> {
+        let staging = self
+            .cfg
+            .project_root
+            .join(".barca/staging")
+            .join(std::process::id().to_string());
+        std::fs::create_dir_all(&staging)?;
+        let snapshot = tempfile::Builder::new()
+            .prefix("cached-")
+            .tempdir_in(&staging)?;
+        let path = snapshot.path().join(
+            absolute
+                .file_name()
+                .ok_or_else(|| BarcaError::Other("invalid artifact path".into()))?,
+        );
+        if let Ok(real) = absolute.canonicalize()
+            && !real.starts_with(self.local_root)
+        {
+            return Err(BarcaError::Other(
+                "cached artifact resolves outside this environment".into(),
+            ));
+        }
+        match retain_inode(absolute, &path) {
+            Ok(()) => Ok(Some((snapshot, path))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The reference the answer names: the retained inode under `.barca/sql-cache`, where it
+    /// outlives this command for the cache's grace period. Removed unless the caller keeps it.
+    fn reference(&self, path: &Path) -> Result<(tempfile::TempDir, PathBuf), BarcaError> {
+        let references = self.cfg.project_root.join(".barca/sql-cache");
+        std::fs::create_dir_all(&references)?;
+        let reference = tempfile::Builder::new()
+            .prefix("cached-")
+            .tempdir_in(&references)?;
+        let reference_path = reference
+            .path()
+            .join(path.file_name().expect("artifact file name"));
+        std::fs::write(
+            format!("{}.version", reference_path.display()),
+            b"cached-read",
+        )?;
+        retain_inode(path, &reference_path)?;
+        Ok((reference, reference_path))
+    }
+
+    /// The artifact's pointer with a signed URL to its object in the store.
+    async fn signed(
+        &self,
+        stored: &str,
+        absolute: &Path,
+        output: &OutputRef,
+        expires: u64,
+    ) -> Result<Value, BarcaError> {
+        let signed = crate::values::sign_urls(
+            self.python,
+            self.cfg,
+            &[crate::values::SignRequest {
+                uri: stored.to_owned(),
+                filename: absolute.file_name().unwrap().to_string_lossy().into_owned(),
+            }],
+            expires,
+        )
+        .await
+        .remove(0)
+        .map_err(|e| BarcaError::Other(format!("cached artifact signing failed: {}", e.message)))?;
+        Ok(
+            json!({"_barca_artifact":{"path":output.path,"format":output.format,"size_bytes":output.size_bytes,"url":signed.url,"url_expires_at":signed.expires_at}}),
+        )
+    }
+}
+
+/// Whether the artifact's file is on this machine. Anything there that is not a regular file
+/// is an error.
+fn is_present(absolute: &Path) -> Result<bool, BarcaError> {
+    match std::fs::metadata(absolute) {
+        Ok(m) if m.is_file() => Ok(true),
+        Ok(_) => Err(BarcaError::Other(
+            "cached artifact is not a regular file".into(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The retained bytes are the recorded ones: a regular file of the recorded size and hash.
+fn verify(path: &Path, row: &SelectedArtifact, node: &str) -> Result<(), BarcaError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() != row.output.size_bytes {
+        return Err(BarcaError::Other(format!(
+            "cached artifact corruption: invalid type or size for {node}"
+        )));
+    }
+    if let Some(hash) = &row.output.content_hash
+        && crate::hash::file_sha256(path)? != *hash
+    {
+        return Err(BarcaError::Other(format!(
+            "cached artifact corruption: hash mismatch for {node}"
+        )));
+    }
+    Ok(())
 }
 
 /// Retain the completed inode cheaply where possible. Across mounts, copy from one open
