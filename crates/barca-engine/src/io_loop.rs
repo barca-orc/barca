@@ -45,6 +45,7 @@ use barca_proc::protocol::{
     CoordinatorMessage, FrameReader, ParallelResult, WorkerMessage, write_frame,
 };
 
+mod events;
 mod leases;
 mod lifecycle;
 mod parallel;
