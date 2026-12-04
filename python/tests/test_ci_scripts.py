@@ -76,7 +76,7 @@ def test_store_and_duckdb_paths_turn_their_part_on(monkeypatch):
         "base",
         [
             "python/barca/_storage.py",
-            "crates/barca-store/src/transfer.rs",
+            "crates/barca-store/src/transfer/client.rs",
             "python/barca/_duckdb.py",
             "crates/barca-service/src/sql/tables.rs",
             "python/tests/test_state_backends.py",  # uses the emulators
@@ -85,7 +85,7 @@ def test_store_and_duckdb_paths_turn_their_part_on(monkeypatch):
     )
     assert why["emulators"] == [
         "python/barca/_storage.py",
-        "crates/barca-store/src/transfer.rs",
+        "crates/barca-store/src/transfer/client.rs",
         "python/tests/test_state_backends.py",
     ]
     assert why["duckdb1"] == [

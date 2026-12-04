@@ -12,13 +12,13 @@ then finalized with an atomic os.replace (local) or a chunked upload
 crash mid-write never leaves a partial artifact at the destination.
 """
 
+import errno
 import hashlib
 import json
 import os
 import pickle
 import re
 import shutil
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -195,7 +195,7 @@ _duckdb_register_lock = threading.Lock()
 
 
 def _make_temp(directory: Path, prefix: str = "stage-") -> Path:
-    fd, name = tempfile.mkstemp(dir=directory, prefix=prefix, suffix=".tmp")
+    fd, name = _storage.mkstemp_in(directory, prefix)
     os.close(fd)
     return Path(name)
 
@@ -218,7 +218,6 @@ def _staged_write(dest: "Path | str"):
             tmp.unlink(missing_ok=True)
     else:
         dest = Path(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = _make_temp(dest.parent, prefix=f".{dest.name}.")
         try:
             yield tmp
@@ -330,32 +329,55 @@ def publish_file(
     *,
     want_hash: bool,
     snapshot_prefix: "str | None" = None,
+    known: "tuple[int, str] | None" = None,
 ) -> tuple[int, str | None, str | None]:
     """Install a file already written (a batched call's per-key parquet, RFC-0013) as the
     artifact at ``path``, as :func:`serialize_hashed` / :func:`serialize_for_upload` would have
-    written it: atomically, with its size, its SHA-256 and a pinned upload snapshot."""
+    written it: atomically, with its size, its SHA-256 and a pinned upload snapshot.
+
+    ``source`` is the producer's own file, not read by anyone else. On a local store it is
+    hashed and pinned where it is and renamed over ``path``: one rename, a reader sees the old
+    artifact or the new one (#1192; a temp file beside ``path`` and a second rename cost two
+    more filesystem operations per key). ``known`` is the file's (size, SHA-256) when the
+    caller already has them (the copies of a call's one empty table): not read again."""
     snapshot = None
     if snapshot_prefix:
         prefix_path = Path(snapshot_prefix)
         snapshot = _make_temp(prefix_path.parent, prefix=prefix_path.name)
-    digest = None
     try:
+        if known is not None:
+            size, digest = known[0], (known[1] if want_hash else None)
+        else:
+            size = os.stat(source).st_size
+            digest = _file_sha256(source) if want_hash else None
+        if snapshot is not None:
+            _pin_file(source, snapshot)
+        if not _storage.is_remote(path):
+            dest = Path(path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.replace(source, dest)
+                return size, digest, (str(snapshot) if snapshot is not None else None)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # Staging and the artifact are on different filesystems: copied beside the
+                # artifact and renamed, as before.
         with _staged_write(path) as tmp:
             shutil.move(str(source), str(tmp))
-            size = tmp.stat().st_size
-            if want_hash:
-                h = hashlib.sha256()
-                with open(tmp, "rb") as f:
-                    for chunk in iter(lambda: f.read(1 << 20), b""):
-                        h.update(chunk)
-                digest = h.hexdigest()
-            if snapshot is not None:
-                _pin_file(tmp, snapshot)
     except BaseException:
         if snapshot is not None:
             snapshot.unlink(missing_ok=True)
         raise
     return size, digest, (str(snapshot) if snapshot is not None else None)
+
+
+def _file_sha256(path: "str | Path") -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def row_count(value: Any, path: "Path | str | None", fmt: str) -> int | None:
@@ -647,17 +669,24 @@ def artifact_path(
 ) -> "Path | str":
     """Compute the deterministic artifact path for a node + format.
 
-    With a run_hash the path is ``{dir}/{safe_node_id}/{run_hash}{ext}``: it names the
-    computation (code and inputs), so it is the same on every machine and cache hits
-    transfer across machines. It does not name the bytes: computing the result again
-    (a refresh, a missing artifact) overwrites the file. Without a run_hash (a step the
-    coordinator sent none for) the path is ``{dir}/{safe_node_id}{ext}``, one file per node.
+    With a run_hash the path is ``{dir}/{safe_node_id(asset)}/{run_hash[:2]}/{run_hash}{ext}``
+    (``barca_model::artifact_rel_path`` in Rust is the same function). ``asset`` is the node id
+    without its partition key: every partition of an asset shares one directory, split in 256
+    by the first two characters of the run hash, because the key is part of the run hash. A
+    directory per partition cost one more inode per result, which made deleting a cache of
+    many partitions twice as slow, and was left behind empty when its result was evicted.
+
+    The run hash names the computation (code and inputs), so the path is the same on every
+    machine and cache hits transfer across machines. It does not name the bytes: computing the
+    result again (a refresh, a missing artifact) overwrites the file. Without a run_hash (a step
+    the coordinator sent none for) the path is ``{dir}/{safe_node_id}{ext}``, one file per node.
 
     Returns a Path for a local artifact_dir, or a URI string when
     artifact_dir is a remote prefix (e.g. BARCA_ARTIFACT_URI).
     """
     ext = _FORMAT_EXTENSIONS.get(fmt, f".{fmt}")
     if run_hash:
-        subdir = _storage.join(artifact_dir, safe_node_id(node_id))
+        asset = node_id.split("[", 1)[0]
+        subdir = _storage.join(_storage.join(artifact_dir, safe_node_id(asset)), run_hash[:2])
         return _storage.join(subdir, f"{run_hash}{ext}")
     return _storage.join(artifact_dir, f"{safe_node_id(node_id)}{ext}")

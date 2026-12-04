@@ -43,7 +43,8 @@ impl ExecutionPlan {
     }
 }
 
-/// A phase — all streams execute concurrently; all must complete before next phase.
+/// A phase — all streams execute concurrently; all must complete before next phase. Within a
+/// phase a step waits only for its own upstreams in the phase (the coordinator's ready queue).
 #[derive(Debug, Clone)]
 pub struct Phase {
     pub reason: PhaseReason,
@@ -285,7 +286,7 @@ pub fn plan_narrowed(
     config: &ResourceConfig,
     selection: Option<&crate::partition_selection::PartitionSelection>,
 ) -> ExecutionPlan {
-    let phase_assignment = assign_phases(topology);
+    let phase_assignment = assign_phases(dag, topology);
     let phases = build_phases(dag, topology, &phase_assignment, config, selection);
     let phases = merge_single_stream_phases(dag, phases);
 
@@ -395,24 +396,92 @@ fn merge_single_stream_phases(dag: &Dag, phases: Vec<Phase>) -> Vec<Phase> {
 
 /// Assign each chain to a phase number based on inter-chain dependencies.
 /// chain_idx → phase_number
-fn assign_phases(topology: &Topology) -> HashMap<usize, usize> {
+///
+/// A chain goes in the earliest phase its inputs allow. An input that the run can hand over
+/// while both steps are in one phase ([`needs_barrier`] is false) puts the consumer in its
+/// upstream's phase: the coordinator starts it, key for key, as soon as that upstream is done,
+/// instead of after every step of the upstream's phase (#1192). Any other input puts it in a
+/// later phase than its upstream.
+fn assign_phases(dag: &Dag, topology: &Topology) -> HashMap<usize, usize> {
     let chain_order = topo_sort_indices(topology.chains.len(), &topology.chain_deps);
+    let node_to_chain: HashMap<&str, usize> = topology
+        .chains
+        .iter()
+        .enumerate()
+        .flat_map(|(idx, chain)| chain.nodes.iter().map(move |n| (n.as_str(), idx)))
+        .collect();
     let mut chain_phase: HashMap<usize, usize> = HashMap::new();
 
     for &chain_idx in &chain_order {
-        let deps = &topology.chain_deps[&chain_idx];
-        let phase = if deps.is_empty() {
-            0
-        } else {
-            deps.iter()
-                .map(|d| chain_phase.get(d).copied().unwrap_or(0) + 1)
-                .max()
-                .unwrap_or(0)
-        };
+        let mut phase = 0;
+        for node_id in &topology.chains[chain_idx].nodes {
+            for upstream_id in dag.upstream(node_id) {
+                let Some(&upstream_chain) = node_to_chain.get(upstream_id) else {
+                    continue;
+                };
+                if upstream_chain == chain_idx {
+                    continue;
+                }
+                let upstream_phase = chain_phase.get(&upstream_chain).copied().unwrap_or(0);
+                let barrier = usize::from(needs_barrier(dag, upstream_id, node_id));
+                phase = phase.max(upstream_phase + barrier);
+            }
+        }
         chain_phase.insert(chain_idx, phase);
     }
 
     chain_phase
+}
+
+/// True when `down` must be planned in a later phase than `up`, its upstream in another chain,
+/// rather than in the same one. Within a phase the coordinator orders a step after its
+/// upstream (an unpartitioned input, or the same key of an input partitioned like it), and the
+/// cache decides the steps of a phase in dependency order. A phase boundary is needed only
+/// where something is read from the upstream's *result* before the consumer is decided or
+/// loaded:
+///
+/// - a `partitions_from` source: its keys are read when the consumer's phase is expanded;
+/// - a `collect()` fan-in: it is handed every key of its upstream when its phase starts (#97);
+/// - a sensor, a `Manual` or a `cutoff=True` asset: its output is part of its consumers' run
+///   hashes (#183, #548, #628);
+/// - an input whose partitions differ from the consumer's (an unpartitioned producer of a
+///   partitioned consumer included, #170), or whose `partitions_from` sources are other nodes:
+///   no key for key ordering exists between them;
+/// - a partitioned consumer's `_`-prefixed parameter, which the coordinator does not resolve key
+///   for key;
+/// - a batched consumer (`batch=`, RFC-0013): its keys are grouped into calls from the keys that
+///   run when its phase starts, after the failures before it are known, and a call waits for
+///   every key's inputs anyway.
+fn needs_barrier(dag: &Dag, up: &str, down: &str) -> bool {
+    !reads_in_step(dag, up, down) || dag.get_node(down).is_some_and(|n| n.decl.batch.is_some())
+}
+
+/// True when the coordinator alone can order `down` after `up`: both unpartitioned, or both
+/// partitioned alike and read key for key, with nothing of `up`'s result needed to prepare
+/// `down` (every case of [`needs_barrier`] but the batched consumer). The run starts such a
+/// reader while `up` is still running, each key after its own key of `up` (#1192); whether a
+/// batched reader can be started that way depends on how its calls are grouped, which the run
+/// knows (`--batch`).
+pub fn reads_in_step(dag: &Dag, up: &str, down: &str) -> bool {
+    let (Some(upstream), Some(node)) = (dag.get_node(up), dag.get_node(down)) else {
+        return false;
+    };
+    !(barca_model::dag::folds_output(dag, up)
+        || dag.partition_sources(down).contains(&up)
+        || node.resolved_collected.values().any(|id| id == up)
+        || !node.resolved_inputs.values().any(|id| id == up)
+        || upstream.decl.partitions != node.decl.partitions
+        || sorted(dag.partition_sources(up)) != sorted(dag.partition_sources(down))
+        || (!node.decl.partitions.is_empty()
+            && node
+                .resolved_inputs
+                .iter()
+                .any(|(param, id)| id == up && param.starts_with('_'))))
+}
+
+fn sorted(mut ids: Vec<&str>) -> Vec<&str> {
+    ids.sort_unstable();
+    ids
 }
 
 /// Build Phase structs with stream assignments.

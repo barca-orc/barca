@@ -45,6 +45,7 @@ use barca_proc::protocol::{
     CoordinatorMessage, FrameReader, ParallelResult, WorkerMessage, write_frame,
 };
 
+mod events;
 mod leases;
 mod lifecycle;
 mod parallel;
@@ -104,6 +105,9 @@ pub type StepCallback<'a> = Box<dyn FnMut(&str, &serde_json::Value, u32) + Send 
 
 /// Callback invoked with each live [`RunEvent`] as a run progresses.
 pub type EventCallback<'a> = Box<dyn FnMut(RunEvent) + Send + 'a>;
+
+/// What a run does while its steps go on ([`WorkerPool::run_beside`]).
+pub type Beside<'a> = std::pin::Pin<&'a mut (dyn std::future::Future<Output = ()> + Send + 'a)>;
 
 /// Called periodically while steps are running, with `(node_id, seconds running)` for each
 /// step that has been in flight longer than the progress interval.
@@ -365,6 +369,8 @@ pub struct WorkerPool {
     /// `BARCA_PROGRESS_SECS`, default 15.
     progress_interval: Duration,
     running_hook: Option<RunningHook>,
+    /// The beat of the "still running" report, kept between calls of `run_until_closed`.
+    ticker: Option<tokio::time::Interval>,
     /// Library warnings the workers suppressed as repeats: (first line, times suppressed).
     repeated_warnings: Vec<(String, u64)>,
     /// Where this run's `parallel()` branches write their results: see [`branch_results_root`].

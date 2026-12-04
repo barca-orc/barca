@@ -85,7 +85,9 @@ def summary(all_sales: list[dict]) -> dict:
   and its consumer failed with `TypeError: ... missing 2 required positional arguments`.
 - A source that returns an empty list or dict has no keys: its `partitions_from` consumers
   run nothing, and a `collect` over them receives an empty list.
-- `collect(upstream)` inside `inputs=` aggregates all partitions of `upstream` into one list.
+- `collect(upstream)` inside `inputs=` aggregates all partitions of `upstream` into one list,
+  sorted by key as text (`a`, `b`, `c`; `10` before `9`), whatever order the keys were declared
+  or computed in.
 - A partitioned asset in an *unpartitioned* asset's `inputs=` without `collect()`, for example
   `@asset(inputs={"all_sales": sales})`, is a usage error (exit 2) naming both fixes:
   `collect(sales)` for one list of every partition, or `partitions_from(sales)` to run once per
@@ -95,11 +97,19 @@ def summary(all_sales: list[dict]) -> dict:
   function with `k` and `m`. It runs once, before any key, and its run hash is part of every
   key's run hash: changing it, or `--refresh multiplier`, re-runs every key (and, with the
   default cascade, everything downstream of them).
-- Artifacts are stored per key, for example
-  `.barca/artifacts/pipeline.py--sales_region_emea/<run_hash>.json`. `barca plan` lists one step
+- Each key has an artifact file of its own, under the asset's directory:
+  `.barca/artifacts/pipeline.py--sales/<hh>/<run_hash>.json`, where the run hash covers the key
+  (`barca docs layout`). `barca plan` lists one step
   per key, all under the same node id (`pipeline.py:sales`).
-- A fan-in (`collect`) runs in its own phase after every partition has finished, also when the
-  asset has one key or barca has one worker.
+- A fan-in (`collect`) starts after every partition of what it collects has finished, also
+  when the asset has one key or barca has one worker. It does not wait for steps it does not
+  read (#1192).
+- A key of a step that reads a step partitioned like it starts when its own key of that step
+  is done, whatever the other keys are doing and whichever phase of `barca plan` the two steps
+  are in. A batched step does too when its calls do not depend on which keys run (`batch=1`,
+  `batch="all"`, `batches(...)` that is not `strict`, `batches_by(...)` without `max_size`): a
+  call starts when its own keys are done in the input. With `batch=N` above 1, `max_size` or
+  `strict` groups, the calls are formed once every key of the input is over (#1192).
 - Which keys run, and each key's run hash, do not depend on the number of workers
   (`BARCA_POOL_SIZE`, else `[execution] pool_size`, else the machine's core count, capped at
   the capacity; `barca docs assets`, "Heavy steps"). Up to 0.18.1 they could: with a
@@ -204,7 +214,7 @@ partial   9999 of 10000 keys cached; will run: retailer=r000010 (input pipeline.
   data itself: the whole dict is written once per poll and read by every worker that runs a
   key.
 - The cost of a tick grows with the number of keys even when one changed: each key is hashed
-  and looked up. Measured on one loaded machine (`benchmarks/RESULTS.md`, "Keyed
+  and looked up. Measured on one loaded machine (`benchmarks/HISTORY.md`, "Keyed
   partitions"), `barca get` of the chain with one key changed: 0.32 s at 10k keys, 1.7 s at 50k,
   7 s at 200k (it also checks each returned artifact is there); a `barca serve`
   tick at 200k: 4.3 to 4.6 s. A sensor that runs once per key
@@ -213,7 +223,7 @@ partial   9999 of 10000 keys cached; will run: retailer=r000010 (input pipeline.
 - Under `barca serve`, what a tick keeps does not grow with the keys it served from cache:
   its outcome lists the keys it computed and counts the others ("Many keys" below). At 200k
   keys with one key changing per tick, the metadata DB grows by about 50 KB per tick and
-  the server's memory stays flat (`benchmarks/RESULTS.md`, "Bounded run records").
+  the server's memory stays flat (`benchmarks/HISTORY.md`, "Bounded run records").
 
 ### A global step every key reads
 
@@ -303,8 +313,8 @@ barca status planning.py                    # promo_plan: blocked, 39 of 39 miss
 - **In JSON**, each blocked key is a step with `status` `skipped`, `reason` `upstream_key_failed`
   and a `detail` naming the step it reads: `depends on 'demand_forecast[account=ra-00693]', which
   failed`, or `..., which was skipped` further down the chain. The node's own step line counts
-  the keys the planner handed it: the blocked keys are left out when the failure came from an
-  earlier phase, counted when it happened in the same one. A node skipped as a whole keeps
+  the keys that run (`will_run`): the blocked keys are left out, whether the failure was known
+  before the node was started or happened while it ran. A node skipped as a whole keeps
   `reason` `upstream_failed` and `depends on 'demand_forecast', which failed`. The stderr summary
   counts both: `80 downstream steps skipped`.
 - **`barca status` and `GET /state`** report such a node `blocked` (reason `upstream_failed`,
@@ -315,8 +325,8 @@ barca status planning.py                    # promo_plan: blocked, 39 of 39 miss
   of its own is reported by those first.
 - **The fix** is upstream: once the failed keys succeed, the next `get` computes exactly the
   blocked keys below them, from cache for the rest.
-- **Within one phase** (a chain the planner fused into one stream, such as nodes with static
-  keys), the coordinator already ran the other keys; what is new is that their node is no longer
+- **Within one phase** (nodes partitioned alike that read each other key for key are planned in
+  one phase, #1192), the coordinator already ran the other keys; what is new is that their node is no longer
   reported `skipped` as a whole: its skipped keys are steps of their own, as above.
 
 ### Many keys

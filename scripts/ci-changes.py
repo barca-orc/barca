@@ -47,6 +47,8 @@ EMULATORS = ALWAYS + [
     # remote artifact shapes.
     "python/barca/_storage.py",
     "python/barca/_transfer.py",
+    "python/barca/_transfer_lanes.py",
+    "python/barca/_transfer_requests.py",
     "python/barca/_artifacts.py",
     "python/barca/_state.py",
     "python/barca/_identity.py",
@@ -55,7 +57,7 @@ EMULATORS = ALWAYS + [
     "python/barca/_helper.py",
     # Rust side: the transfer client and run sync, backups and restore, the server ledger,
     # unsynced uploads, dataset sinks, store garbage collection.
-    "crates/barca-store/src/transfer.rs",
+    "crates/barca-store/src/transfer/*",
     "crates/barca-store/src/store_sync.rs",
     "crates/barca-store/src/backup.rs",
     "crates/barca-store/src/backup/*",
@@ -79,6 +81,7 @@ DUCKDB1 = ALWAYS + [
     "python/barca/_sql_server.py",
     "python/barca/_sql_tables.py",
     "crates/barca-server/src/sql_query.rs",
+    "crates/barca-server/src/sql_query/tests.rs",
     "python/barca/_sinks.py",
     "python/barca/_batch.py",
     "python/barca/_artifacts.py",

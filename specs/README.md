@@ -41,7 +41,7 @@ from approved decisions.
 | Owner | Scope | Status / evidence |
 | --- | --- | --- |
 | [Freshness](behavior/freshness.md) | Sensor meanings, partition membership, current selection and freshness policy | Implemented rules; the sequential historical-selection fix shipped in 0.34.0 with bounded historical-selection evidence; the concurrent-version ordering gap stays open (its "Open questions and gaps"); named invariants and real integration checks |
-| [Execution](behavior/execution.md) | Runs, logical keys vs calls/processes, batches, partial failure, cancellation and recovery; which process runs a command beside a server (the project socket, #1056) | Implemented rules; shared in-flight asset steps between a server's runs implemented as experimental in 0.39.4, with three gaps: cancellation survival, a durable handoff and a decide-to-lease race (#654); bounded full execution remains a gap (#655) |
+| [Execution](behavior/execution.md) | Runs, logical keys vs calls/processes, batches, partial failure, cancellation and recovery; which process runs a command beside a server (the project socket, #1056); a step starts when the steps it reads are done, across the plan's phases, key for key where it reads key for key, while other steps are prepared or recovered (#1192) | Implemented rules; shared in-flight asset steps between a server's runs implemented as experimental in 0.39.4, with three gaps: cancellation survival, a durable handoff and a decide-to-lease race (#654); bounded full execution remains a gap (#655) |
 | [Inspection](behavior/inspection.md) | Validity, execution, availability and current counts | Implemented behavior; explicit checking and independent status tracking are approved design only |
 | [Performance](behavior/performance.md) | Workload-specific resource budgets and measurement scope | Measured warm budgets; cold/inspection bounds remain targets |
 | [Python runtime](behavior/python-runtime.md) | Cached modules, process-local DuckDB state and temporary input views | Implemented; real worker connection controls |
@@ -123,7 +123,7 @@ the OpenAPI and CLI contract owners and their rules checked in
 `crates/barca-analysis/src/health.rs`. Also
 implemented: the server query route (#972: `POST /sql/query`, one `SELECT` over `barca.*`
 tables in a helper that can read no file, result or network resource, checked in
-`crates/barca-server/src/sql_query.rs` and `python/tests/test_sql_query_route.py`), the tick
+`crates/barca-server/src/sql_query/tests.rs` and `python/tests/test_sql_query_route.py`), the tick
 record (#960: the `schedule_ticks` table and its reads), from it
 `last_check` on every status node and the `checked_up_to_date` reason (#964: a node the read
 path cannot decide reads `ok` while the last tick's verdict stands), and the rollup (#955:

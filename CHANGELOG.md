@@ -8,6 +8,218 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **A run of many unpartitioned steps is no longer slower the more of them there are (0.54.0
+  and 0.55.0).** Since 0.54.0 a step starts when the steps it reads are done, so the run reads
+  each step's result as it ends; doing that walked every step still loaded, twice over, for
+  each one that ended. A project of 50,000 unpartitioned assets run from scratch spent 38 s in
+  its steps where 0.52.0 spent 5.6 s, and one of 100,000 spent 158 s where it had spent 16 s;
+  at 20,000 it was 6.5 s against 2.3 s, and below a few thousand assets it did not show. The
+  run now keeps the set of loaded steps as it changes: 2.5 s at 20,000 assets, 6.5 s at 50,000
+  and 13 s at 100,000 (release builds, one machine, `benchmarks/RESULTS.md`). Partitioned and
+  batched steps were not affected, since a step with 100,000 keys is one step here; which
+  step starts when is unchanged, and so are plans, run hashes and output. The run now
+  counts what it looks at to follow its steps (`BARCA_TRACE_TIMING` prints it as
+  `run_loop_work`), and the merge gate fails when that is more than a few per step (#1237).
+
+- Internal: the modules of barca-decide and barca-run have a checked dependency order and no longer form a cycle (#1239); no behavior change.
+- Internal: the three functions over 500 lines (the CLI's `Request::of`, the cached read in
+  barca-service and the engine's event loop) are split into named steps (#1239); no behavior
+  change.
+
+### Bug Fixes
+
+- **A size check beside a starting worker no longer counts the metadata log and evicts a result
+  that fit.** Before it measures `.barca/`, `gc` closes this process's connection to the
+  metadata database so the log is folded into the main file, and it skipped that when the
+  database's lock looked held. A child process that another thread was starting (a worker of
+  `barca serve`) kept the lock of an operation that had already ended held until the child
+  had started, so the log (about 150 KB in the tests) was counted and the eviction planned
+  from that size could remove a current result. A hold of the lock now ends when its
+  operation does. Nothing waits for this (#1249).
+
+## 0.55.0 (2026-12-04)
+
+### Bug Fixes
+
+- **`barca serve --timezone <name>` follows the 2026 rules of the zones that changed.** Named
+  zones were read from a copy of the IANA database from early 2025 (2025b); they are now read
+  from release 2026f. Schedules in British Columbia, Alberta and Manitoba
+  (`America/Vancouver`, `America/Edmonton`, `America/Winnipeg` and their aliases), whose rules
+  changed in 2026, fired an hour off from November 2026 (in Vancouver, an hour late); Morocco
+  (`Africa/Casablanca`), Cuba (`America/Havana`) and the hour of Moldova's changes
+  (`Europe/Chisinau`) are corrected the same way. Every zone name accepted before is still
+  accepted, with the same spelling, and every other zone has the offsets it had. `local` is
+  unchanged: it asks the machine.
+
+### Performance
+
+- **Every `barca` process uses about 1.7 MB less memory.** The time zone tables for
+  `--timezone <name>` were 28,000 pointers the dynamic loader relocated at the start of every
+  command, 1.0 MB written and 0.7 MB of records read, used or not; named zones are now read
+  from one table of bytes when a server asks for one. The coordinator's peak on a trivial
+  run is 16.5-16.9 MiB where it was 18.0-18.9 (a `fast` profile build, same machine), and the
+  CI gate is back at the 19,531 KiB of the <20 MB target, from the 20,480 KiB of 0.54.0 (#1231).
+
+### Documentation
+
+- **Benchmarks re-measured, and a scale suite (#1192).** `benchmarks/RESULTS.md` is now one
+  pass on one machine (2026-12-03, release profile: main after #1217, and 0.54.0 for the scale
+  suite) with the load beside each number; the earlier passes moved to `benchmarks/HISTORY.md`
+  unchanged. `benchmarks/scale` generates projects of a chosen size (unpartitioned DAGs to
+  100,000 nodes, partitioned assets to 1,000,000 keys, batched steps with empty keys,
+  `partitions_from` and `collect()` fan-ins, the shape of the run in #1192) and records, per
+  command, wall time, the coordinator's peak memory, the time outside the steps, file count
+  and disk use. Fixed harnesses that no longer ran or measured something else: every
+  `bench.sh` exited 1 on success; `transfer_hash` called a removed function; `tree_discovery`
+  passed a shell redirect to hyperfine 2; the `asset_cutoff` and partitioned
+  `keyed_partitions` sensors returned `(True, value)`, which now means changed on every run;
+  `backup_cadence`, `read_routes`, `wide_partitions` and `serve_ticks.py` read run fields
+  that moved. The results list what the numbers show and what was not re-run.
+
+## 0.54.0 (2026-12-03)
+
+### Features
+
+- **`barca.toml` is read as TOML 1.1.** The `toml` parser moved from 0.8 to 1.x: an inline
+  table may span lines and end with a comma (`storage_options = {` ... `}` over several
+  lines), and strings take the `\e` and `\xHH` escapes; a file that parsed before parses to
+  the same values. A malformed file is still a usage error (exit 2) with the line, the column
+  and the offending line, but the parser words it differently (`key with no value, expected
+  `=`` for `expected `.`, `=``; a repeated key is `duplicate key` under the underlined key,
+  without the table's name), and with several unknown keys in one table the message names the
+  first alphabetically, not the first in the file. Site: Configuration.
+
+### Bug Fixes
+
+- **`barca serve` answers 406 to a request that refuses every encoding.** The response
+  compression layer (`tower-http` 0.6 to 0.7) follows RFC 9110: a request whose
+  `Accept-Encoding` rules out the uncompressed body and names nothing the server has
+  (`identity;q=0`, or `*;q=0`) gets `406 Not Acceptable`, where it used to get the body
+  uncompressed. Requests with no `Accept-Encoding`, with `gzip`, or with `identity` are
+  answered as before.
+- **After a backup that did not upload, the next one no longer sends the whole database
+  (#1160).** Changed pages were compared with the previous local copy even when the store
+  had never received it, which the upload then noticed and replaced with a whole copy, every
+  time until one whole copy got through. They are now compared with the newest copy the store
+  confirmed, and that copy is kept on this machine (as a sixth, if need be) until a newer one
+  is confirmed.
+- **An upload to S3 asks whether the bucket is there once per run, not once per thread.** The
+  first uploads of a run started together and each asked.
+- **A key whose input failed no longer makes its node run once more without a key.** When one
+  key of a partitioned asset failed and a node in a later phase read it key for key (a
+  `batch=` reader of two inputs, for one), the reader's key was skipped as it should be, but
+  with one key per worker the step left without keys ran as an unpartitioned step: the
+  function was called once with no key (`TypeError: ... missing 1 required positional
+  argument`, or the function's body with its default), the node was reported `failed` and
+  listed twice in `steps[]` of `barca get --json`, and the run recorded a failed step
+  (`<node>`, without a key) that `barca history` and `barca logs` showed beside the real
+  failure. The step is now removed with its last key: the node is `ran` once, its blocked key
+  `skipped` (`upstream_key_failed`), and nothing is called without a key.
+- **Datadog: a step trace that did not reach the Agent is counted and said, whatever the
+  reason.** Two losses were not reported. Step traces still queued 2 seconds after the run
+  ended were dropped without a word, which an Agent that answers slowly (well inside the 3
+  seconds a request has) causes on any run of many short steps: at 1 second a request, a run
+  of 2,100 keys delivered 1,025. stderr now says so once (`telemetry 'datadog' dropped 1075
+  step traces of run <id>: the Agent had not taken them 2s after the run ended`), they are
+  dropped for good (under `barca serve` the sender no longer keeps working through the queue
+  after the run), and the run span counts them in `barca.traces.dropped`. That metric now also
+  counts the traces of every request that failed, where stderr names only the first such
+  request. The bounds are unchanged: a step never waits, a request has 3 seconds, the end of a
+  run 2. Manual: `barca docs telemetry`, Limits.
+
+### Performance
+
+- **A run no longer finishes one phase before it starts the next (#1192).** A
+  `partitions_from` reader, a `collect()` fan-in, the reader of a sensor, `Manual` or
+  `cutoff=True` asset, a reader of an input partitioned differently and a batched step
+  (`batch=`) stay in a later phase than what they read, and waited for every step of the
+  phases before them. Each now starts when the steps it reads are over, beside whatever else
+  is still running; workers, weights, `concurrency` groups and the memory budget are shared
+  by everything running. On `benchmarks/phase_barriers` with 4 workers, a sensor, a
+  `partitions_from` stage, a batched step and a `collect()` beside an unrelated 4 s step take
+  4.3 s instead of 5.7 s, the time of the longest chain by declared inputs. The plan, run
+  hashes, cache verdicts and keys are unchanged. What still waited is the next entry. After a step fails whole, a run with one
+  target starts no step of a later phase of `barca plan` than the failed step's, lets the
+  steps of that phase and the earlier ones start and finish, and reports the failure of the
+  earliest phase. Before, the steps of the failed step's phase finished and no later phase
+  started; a step of a later phase that was already running when the step failed now also
+  finishes. Not measured on a
+  pipeline of the reporter's size (420 steps, 57 phases).
+- **Key for key across phases, and preparation and recovery beside running steps (#1192).**
+  Four waits were left. (1) A key of a partitioned step in a chain waited for every key of the
+  step before it that shared its worker stream; it now starts when its own key is done. (2) A
+  batched step waited for every key of its input before any call started; with `batch="all"`,
+  `batches([...])` (not `strict`) and `batches_by(f)` (no `max_size`) each call now starts
+  when its own keys are done. With `batch=N` above 1, `max_size=` or `strict=True` the calls
+  are still formed once every key of the input is over, because which keys share a call
+  depends on which keys run. (3) A step that became ready after a step it reads key for key
+  had started waited for all of that step; it now starts key for key. (4) While a step was
+  prepared (cache lookups, a `batches_by` or key resolver subprocess, a store fetch) finished
+  workers were not read and got nothing new, and while a missing cached input was computed
+  again no other step was prepared; both now happen beside the running steps (a step that
+  reads the input being computed again still waits for it, as do the steps prepared together
+  with the one that found it missing). On `benchmarks/phase_barriers`, a wide stage of 12
+  steps over 8 keys with batched steps in it takes 5.2 s instead of 10.9 s with 8 workers
+  (5.1 s by declared inputs) and 8.8 s instead of 18.7 s with 4 (8.1 s is the least 4 workers
+  can take), and a chain beside a step whose `batches_by` labels take 2 s ends after 1.2 s
+  instead of 3.4 s. A `collect()`, a `partitions_from` reader and the reader of a sensor still
+  wait for the whole of what they read. One visible change: a node's `will_run` in
+  `barca get --json` no longer counts a key that was skipped because its input's key failed
+  during the run (it was left out only when the failure was known before the node started).
+  Not measured on a pipeline of the reporter's size.
+- **Small artifacts upload several times faster at the end of a run (#1192).** A run that
+  writes many small artifacts to a store finished its steps long before its uploads: the
+  transfer helper sent 16 small uploads at a time, of which an S3 store saw 10 (the client's
+  connection pool), so its rate was 10 divided by the store's response time whatever the
+  machine or the network could do, and one Python process signs and sends no more than
+  several hundred requests a second in any case. Small uploads (up to 8 MiB) now go 64 at a
+  time with at most 128 MiB of them in flight, the S3 connection pool is sized to the
+  uploads, and when 512 uploads of up to 256 KiB are waiting the helper starts more processes
+  of itself and shares them, up to `BARCA_TRANSFER_PROCESSES` (default a quarter of the
+  cores, at most 4; experimental). What a run promises is unchanged: a result is reported as
+  stored only when the store confirmed it, and what was not confirmed (a refused upload, a
+  cancelled or killed run, a helper process that died) stays a pending upload that the next
+  command sends without computing anything again. Numbers, against a stand-in store on one
+  machine, are in `benchmarks/RESULTS.md`; a real object store was not measured.
+  `barca docs remote`, "What happens during a run".
+- **Recording a run's uploads no longer takes one transaction per statement (#1192).** Each
+  confirmed upload was settled in the metadata DB by two statements that each committed on
+  their own, and the end of the run settled every receipt of the run a second time, under the
+  lock a `barca status` waits for. A batch of receipts is now one transaction with prepared
+  statements, and the end settles only the receipts the recorder had not written.
+- **A checkpoint's upload no longer stops the run's recording, and the backup at the end sends
+  what changed since it (#1192, #1160).** A minute checkpoint had 10 s for its copy and its
+  upload together, during which no step was recorded; a database too large to upload in that
+  time failed every checkpoint, and the backup at the end then uploaded the whole database
+  while the run waited. The copy is now taken between two writes (60 s at most) and its upload
+  runs beside the run (10 minutes at most), one at a time. When the last step has finished
+  and 1000 uploads or 256 MiB are still unconfirmed, one more checkpoint starts at once, so
+  its upload shares the wait for the artifacts. A checkpoint still uploading when everything
+  is recorded is stopped, and the final backup replaces it. Not changed: each backup still
+  copies and hashes the whole database on this machine (about 4 s per GB measured here), and
+  `barca serve`'s routine backup keeps its own budget. `barca docs backup`.
+- **`barca sql` decides and opens only the views a query names (#1220).** Every call used to
+  decide the cache state of every node and create a DuckDB view for each one, which opens
+  every artifact: on a project of 840 nodes, 200 of them partitioned at 1,400 keys each, a
+  `count(*)` over one table took 18 s for the reporter and 50 s on the benchmark machine,
+  nearly all of it creating 200 views over 280,000 files the query never read. A query is now
+  answered from the nodes it names and what is upstream of them (as `barca status NODE`), and
+  DuckDB is given those views alone: 0.24 s for that query, 1.1 s over a partitioned view of
+  1,400 keys, 1.6 s for an asset below all 200 partitioned ones (`benchmarks/RESULTS.md`,
+  `benchmarks/sql_startup/`). Which views exist, their names, the stale note, the refusal for
+  a partitioned asset whose key source must run and every error message are unchanged, and
+  nothing is kept between calls: each one reads the files, the metadata DB and the artifacts
+  as they are. Not faster: a query that can list the views (`show tables`, a bare `describe`,
+  `information_schema`, `duckdb_views()`, `query(...)`) is still given every view, and a query
+  that fails is run again over every view so that its error lists the views that can be read,
+  so a typo costs what every call did. With a server the views are still all resolved by
+  `GET /sql/views`; only the DuckDB on this machine is given the named ones. `barca docs sql`,
+  "What a query opens".
+
+## 0.53.0 (2026-12-03)
+
 ### Features
 
 - **The end of a run says what it is waiting for (#1192).** After the last step a run with a
@@ -23,8 +235,33 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   interval prints no `still` line. Not changed: `barca history --status running` and the web
   UI still show a run in its last phases as `N waiting`. `barca docs agents`, "Long-running
   steps".
+- **A batched step whose calls were divided says so at the end of the run (#1192).** When a
+  call fails and its keys pass in smaller calls, the step ends successfully, and a failure
+  that depends on the size of the call (a query that grows with the keys, a memory limit)
+  went unseen. Each such node now gets a line before the end-of-run line, on stderr in every
+  output mode and in `barca logs`: `[barca] batch:<node> 3 calls divided after a failure
+  (failed with 8 down to 4 keys in 3 calls, 0.4s); 8 keys succeeded, 0 failed; first error:
+  ... (the same in all 3 calls) | succeeded only in smaller calls: this may be a size-dependent
+  failure`. `steps[].batch_execution.divided` in `get`/`run` JSON holds the same facts
+  (`{calls, failed_calls, largest_failed, smallest_failed, failed_seconds, same_error_calls,
+  keys_succeeded, keys_failed, first_error}`). How calls are divided does not change, nor does
+  the exit code (`barca docs batched-partitions`, "Seeing calls").
 
 ### Performance
+
+- **Partitioned results take half the inodes, and `barca gc` removes the directories it empties.**
+  A result is now written to `.barca/artifacts/<asset>/<hh>/<run_hash><ext>`: every partition
+  of an asset shares one directory, split in 256 by the run hash's first two characters, since
+  the partition key is part of the run hash. Before, each partition key had a directory of its
+  own holding one file, so 200,000 results were 400,000 inodes, 200,001 of them directories in
+  one flat directory; now they are 200,515, and deleting them takes 2.7 s where it took 4.2 s
+  (`rm -rf` on btrfs). Those
+  directories were also never removed: `barca gc` evicted their files and left every one
+  behind, empty. gc now removes a directory of the artifact tree that has been empty for 5
+  minutes, which also clears the ones earlier versions left. Results recorded before are read
+  where their row says they are; nothing is recomputed. A remote store gets the same layout for
+  new results. Pinned uploads keep `<node>/<run_hash><ext>`. A `collect()` reader still gets
+  its keys sorted by key, as before (now stated in `barca docs partitions`).
 
 - **A small upload to S3, GCS or Azure is one request, not two (#1192).** Before every upload
   the transfer helper asked the store whether the bucket or container exists (`makedirs`),
@@ -35,6 +272,53 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   Python process, whose requests share one event loop: about 260 small uploads a second against
   that server, so a run that produces small artifacts faster than that still waits for some
   after its last step. Not measured against a real object store.
+- **Recording a run's results no longer stops steps from starting (#1192).** `get` and `run`
+  drive a run on one thread, and the recorder that writes finished steps to the metadata DB
+  every 0.5 s ran on it. Its SQLite writes are synchronous, so while one lasted no finished
+  step was read and no new one leased; the workers waited and then all started together. That
+  is the reported rhythm of calls starting in bursts the size of the pool about every 2.2 s
+  (0.5 s plus a write on a 2.4 GB database), and the minute backup, which ran in the same
+  recorder, stalled the run for longer. The recorder now runs on a thread of its own. On a
+  generated project of 12,000 one-key calls of 5 ms with 8 workers and a local store, the run's
+  thread was held 92 s and 53 s in two runs (8.6 s at most at once), and the steps took 109 s
+  and 61 s; now 3.6 s and 4.5 s (1.5 s at most), and 29 s and 36 s. A thread of the same
+  process measuring the same way was never held, so the machine's load (16 cores, load 15-40)
+  was not the cause. Not measured on a database of gigabytes. The thread builds its runtime
+  only when its first write is due, so a run shorter than 0.5 s does not pay for it: the
+  coordinator's peak memory on a warm one-key update of `benchmarks/incremental_dag` at 5,000
+  keys is the same as without the thread.
+- **A cold status read of a large partitioned node checks its artifacts on several threads
+  (#656).** The first `GET /state`, `GET /nodes` or `barca status` over a validated
+  partition chain checks that every key's selected artifact is a file: one `stat` per key, one
+  at a time, which on a three-node chain over 200,000 keys was most of the read. Each page of
+  1,024 keys is now checked on up to 16 threads, and a missing file still sends the read to
+  the full prediction. A node's recorded value changes are kept once per second they were
+  recorded in instead of once per key, the precision their readers compare at, so the server
+  no longer retains a time per key of a partitioned node. Measurements in
+  `benchmarks/RESULTS.md`.
+- **A batched step installs each key with one rename, and its empty keys without reading them
+  back (#1192).** A key a DuckDB split wrote was moved into a temp file beside its artifact
+  and renamed again: three filesystem operations where one rename of the split's file does.
+  A key with no rows was copied, hashed and its footer read; the call's empty table is now
+  encoded once and each such key gets a copy with that size, hash and row count. Paths and
+  bytes are unchanged (the same rows give the same bytes, one key per call or all in one). In
+  a 1,000-key call of a 16-column relation, 20% of keys empty, the worker's write fell from
+  1.21 to 0.63 ms per key (`benchmarks/batched_bookkeeping`). The split's DuckDB write of a
+  file per key is unchanged and is now most of the remaining cost.
+- **A step starts when its own inputs are done, not at the next phase (#1192).** The planner
+  put every fan-in in a phase of its own, and a phase starts only when every step of the one
+  before it has ended: a step whose inputs were done waited for any slow step that merely
+  shared its upstream's phase, and a key waited for every key of the steps it reads. Now a step
+  goes in its upstream's phase whenever the coordinator can order it there (both unpartitioned,
+  or partitioned alike, read key for key) and starts the moment its inputs are done. On
+  `benchmarks/phase_barriers` with 4 workers, a chain of diamonds beside an unrelated 4 s step
+  takes 4.3 s instead of 7.4–9.2 s, and 6 layers of key for key fan-ins take 14.6 s instead of
+  25–28.5 s (9.1 s instead of 24.2 s with 8 workers, from 2.4 to 6.3 steps running on
+  average). A `partitions_from` reader, a `collect()` fan-in, the reader of a sensor, `Manual`
+  or `cutoff=True` asset, a reader of an input partitioned differently and a batched step
+  (`batch=`) still wait for the whole phase before them. Run hashes, cache verdicts and keys are unchanged; `barca plan` shows
+  fewer phases. A step that fails whole still stops a single-target run at the end of its phase,
+  which now holds more of the graph, so more unrelated steps may finish before it stops.
 
 ### Documentation
 

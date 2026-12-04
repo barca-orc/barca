@@ -294,240 +294,11 @@ impl Request {
     /// The request `cli` makes, checked for `side`. `Err` is a usage error (exit 2).
     pub(crate) fn of(cli: Cli, side: Side) -> Result<Request, CliError> {
         Ok(match cli {
-            Cli::Get {
-                cached_only,
-                args,
-                output,
-                expires,
-                format,
-                partition,
-                batch,
-                refresh,
-                no_cascade,
-                refresh_all,
-                dry_run,
-                agent,
-                fields,
-                env,
-                allow_paused,
-                queue,
-                ..
-            } => {
-                check_order("get", &args)?;
-                check_refresh_words("get", &args)?;
-                let queue = queue_place("get", queue, side)?;
-                let mut mode = get_mode(output, expires.as_deref(), format, fields.as_deref())?;
-                mode.cached_only = cached_only.as_deref().map(|s| {
-                    if s == "local" {
-                        barca_service::cached::Tier::Local
-                    } else {
-                        barca_service::cached::Tier::Store
-                    }
-                });
-                if mode.cached_only == Some(barca_service::cached::Tier::Local)
-                    && mode.url_expires.is_some()
-                {
-                    return Err(usage_error("--cached-only=local cannot sign URLs"));
-                }
-                // A served `get` returns the server's artifact pointers (its paths), or with
-                // `-o value` the values the server read. Signed links are not in the run
-                // contract yet.
-                if side == Side::Server && mode.url_expires.is_some() && mode.cached_only.is_none()
-                {
-                    return Err(CliError::from_prose(
-                        ErrorKind::Usage,
-                        "error: -o url cannot be used on a server yet\nRun the command on this \
-                         machine with --local, or leave out -o url.",
-                    ));
-                }
-                let selection = parse_partition(partition.as_deref())?;
-                let (target, files) = split_targets_files(args);
-                match side {
-                    Side::Server => server_files("get", &files, refresh.as_deref())?,
-                    Side::Here => {
-                        check_py_files("get", &files, refresh.as_deref())?;
-                        if files.is_empty() {
-                            let what = if target.is_none() {
-                                "files"
-                            } else {
-                                ".py files"
-                            };
-                            return Err(usage_error(&format!(
-                                "error: no {what} provided\n\n{GET_USAGE}"
-                            )));
-                        }
-                    }
-                }
-                let targets = targets_arg(target.as_deref())?;
-                let batch = parse_batch(&batch)?;
-                Request::Get {
-                    run: RunSpec {
-                        targets,
-                        files,
-                        refresh,
-                        no_cascade,
-                        refresh_all,
-                        partition,
-                        selection,
-                        batch,
-                        dry_run,
-                        agent,
-                        fields,
-                        env,
-                        allow_paused,
-                        queue,
-                    },
-                    mode,
-                }
-            }
-            Cli::Run {
-                args,
-                refresh,
-                no_cascade,
-                refresh_all,
-                partition,
-                batch,
-                dry_run,
-                output,
-                format,
-                agent,
-                fields,
-                env,
-                allow_paused,
-                queue,
-                ..
-            } => {
-                check_order("run", &args)?;
-                check_refresh_words("run", &args)?;
-                let queue = queue_place("run", queue, side)?;
-                let mode = get_run_mode(output, format, fields.as_deref())?;
-                let selection = parse_partition(partition.as_deref())?;
-                let (target, files) = split_targets_files(args);
-                match side {
-                    Side::Server => server_files("run", &files, refresh.as_deref())?,
-                    Side::Here => check_py_files("run", &files, refresh.as_deref())?,
-                }
-                let Some(target) = target else {
-                    return Err(missing_target_error(
-                        &format!("error: a target task is required\n\n{RUN_USAGE}"),
-                        &files,
-                    ));
-                };
-                if side == Side::Here && files.is_empty() {
-                    return Err(usage_error(&format!(
-                        "error: no .py files provided\n\n{RUN_USAGE}"
-                    )));
-                }
-                let targets = targets_arg(Some(&target))?;
-                let batch = parse_batch(&batch)?;
-                Request::Run {
-                    run: RunSpec {
-                        targets,
-                        files,
-                        refresh,
-                        no_cascade,
-                        refresh_all,
-                        partition,
-                        selection,
-                        batch,
-                        dry_run,
-                        agent,
-                        fields,
-                        env,
-                        allow_paused,
-                        queue,
-                    },
-                    mode,
-                }
-            }
-            Cli::Status {
-                args,
-                format,
-                limit,
-                all,
-                fields,
-                sample,
-                state,
-                cause,
-                health,
-                root,
-                problems,
-                rollup,
-                now,
-                keys,
-                needs_run,
-                value,
-                range,
-                error,
-                text,
-                sort,
-                offset,
-                overview,
-                grid,
-                key,
-                env,
-                ..
-            } => {
-                let json = fields_json(format, fields.as_deref())?;
-                check_order("status", &args)?;
-                let view = KeysView::of(KeysFlags {
-                    keys,
-                    overview,
-                    grid,
-                    key,
-                    states: state.clone(),
-                    needs_run,
-                    values: value,
-                    range,
-                    error,
-                    text,
-                    sort,
-                    offset,
-                    sample,
-                })
-                .map_err(|e| usage_error(&e))?;
-                let (target, files) = split_target_files(args);
-                match side {
-                    Side::Server => server_files("status", &files, None)?,
-                    Side::Here => {
-                        check_py_files("status", &files, None)?;
-                        if files.is_empty() {
-                            return Err(usage_error(&format!(
-                                "error: no .py files provided\n\n{STATUS_USAGE}"
-                            )));
-                        }
-                    }
-                }
-                let targets = targets_arg(target.as_deref())?;
-                let view = if let Some(view) = view {
-                    let target = view.target(&targets).map_err(|e| usage_error(&e))?;
-                    let limit = inspection_limit(limit, all, json, bounded::LIST_DEFAULT_LIMIT);
-                    StatusView::Keys {
-                        target,
-                        view,
-                        limit,
-                    }
-                } else {
-                    let filter = status_filter(&state, problems, cause, health, root)?;
-                    if rollup {
-                        StatusView::Rollup { now }
-                    } else {
-                        StatusView::Nodes {
-                            limit: inspection_limit(limit, all, json, bounded::LIST_DEFAULT_LIMIT),
-                            fields,
-                            sample: sample.unwrap_or(0),
-                            filter,
-                        }
-                    }
-                };
-                Request::Status(StatusRequest {
-                    targets,
-                    files,
-                    json,
-                    env,
-                    view,
-                })
-            }
+            // The commands with checks of their own, each in a function below.
+            cli @ Cli::Get { .. } => get(cli, side)?,
+            cli @ Cli::Run { .. } => run(cli, side)?,
+            cli @ Cli::Status { .. } => status(cli, side)?,
+            cli @ Cli::History { .. } => history(cli, side)?,
             Cli::List {
                 groups,
                 files,
@@ -567,71 +338,6 @@ impl Request {
                 json: is_json(format),
                 env,
             }),
-            Cli::History {
-                run_id,
-                reconcile,
-                status,
-                target,
-                triggered_by,
-                not_triggered_by,
-                search,
-                activity,
-                since,
-                until,
-                limit,
-                all,
-                format,
-                fields,
-                env,
-                server,
-            } => {
-                if side == Side::Server && reconcile.is_some() {
-                    return Err(CliError::from_prose(
-                        ErrorKind::Usage,
-                        "error: --reconcile records a run on this machine's history; it does not \
-                         take --server\nRun it on the server's machine, without --server.",
-                    ));
-                }
-                if let Some(run_id) = run_id {
-                    let select = same_history(&server, env.as_deref());
-                    return Ok(Request::History(HistoryRequest {
-                        json: is_json(format),
-                        env,
-                        view: HistoryView::Run {
-                            run_id,
-                            limit: steps_limit(limit, all),
-                            select,
-                        },
-                    }));
-                }
-                let filter = history_filter(barca_service::history_filter::HistoryFlags {
-                    status: status.as_deref(),
-                    target: target.as_deref(),
-                    triggered_by: triggered_by.as_deref(),
-                    not_triggered_by: not_triggered_by.as_deref(),
-                    since: since.as_deref(),
-                    until: until.as_deref(),
-                    search: search.as_deref(),
-                })?;
-                if activity {
-                    return Ok(Request::History(HistoryRequest {
-                        json: is_json(format),
-                        env,
-                        view: HistoryView::Activity { filter },
-                    }));
-                }
-                let json = fields_json(format, fields.as_deref())?;
-                Request::History(HistoryRequest {
-                    json,
-                    env,
-                    view: HistoryView::Runs {
-                        limit: inspection_limit(limit, all, json, 10),
-                        filter,
-                        fields,
-                        reconcile,
-                    },
-                })
-            }
             Cli::Stats {
                 target,
                 files,
@@ -850,6 +556,346 @@ impl Request {
             Cli::Docs { .. } => unreachable!("docs is answered before dispatch"),
         })
     }
+}
+
+// ─── the commands with checks of their own ──────────────────────────────────
+
+/// `barca get`: what to compute and how its values are returned.
+fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
+    let Cli::Get {
+        cached_only,
+        args,
+        output,
+        expires,
+        format,
+        partition,
+        batch,
+        refresh,
+        no_cascade,
+        refresh_all,
+        dry_run,
+        agent,
+        fields,
+        env,
+        allow_paused,
+        queue,
+        ..
+    } = cli
+    else {
+        unreachable!("called for `barca get`")
+    };
+    check_order("get", &args)?;
+    check_refresh_words("get", &args)?;
+    let queue = queue_place("get", queue, side)?;
+    let mut mode = get_mode(output, expires.as_deref(), format, fields.as_deref())?;
+    mode.cached_only = cached_tier(cached_only.as_deref());
+    check_signing(&mode, side)?;
+    let selection = parse_partition(partition.as_deref())?;
+    let (target, files) = split_targets_files(args);
+    get_files(side, &files, refresh.as_deref(), target.is_some())?;
+    let targets = targets_arg(target.as_deref())?;
+    let batch = parse_batch(&batch)?;
+    Ok(Request::Get {
+        run: RunSpec {
+            targets,
+            files,
+            refresh,
+            no_cascade,
+            refresh_all,
+            partition,
+            selection,
+            batch,
+            dry_run,
+            agent,
+            fields,
+            env,
+            allow_paused,
+            queue,
+        },
+        mode,
+    })
+}
+
+/// `--cached-only[=local]`: which tier of cached results a `get` reads.
+fn cached_tier(cached_only: Option<&str>) -> Option<barca_service::cached::Tier> {
+    cached_only.map(|s| {
+        if s == "local" {
+            barca_service::cached::Tier::Local
+        } else {
+            barca_service::cached::Tier::Store
+        }
+    })
+}
+
+/// Where `get -o url` cannot sign: a local-only read, and a server.
+fn check_signing(mode: &GetMode, side: Side) -> Result<(), CliError> {
+    if mode.cached_only == Some(barca_service::cached::Tier::Local) && mode.url_expires.is_some() {
+        return Err(usage_error("--cached-only=local cannot sign URLs"));
+    }
+    // A served `get` returns the server's artifact pointers (its paths), or with
+    // `-o value` the values the server read. Signed links are not in the run
+    // contract yet.
+    if side == Side::Server && mode.url_expires.is_some() && mode.cached_only.is_none() {
+        return Err(CliError::from_prose(
+            ErrorKind::Usage,
+            "error: -o url cannot be used on a server yet\nRun the command on this \
+             machine with --local, or leave out -o url.",
+        ));
+    }
+    Ok(())
+}
+
+/// The files of a `get`: checked for `side`, and on this machine at least one.
+fn get_files(
+    side: Side,
+    files: &[PathBuf],
+    refresh: Option<&[String]>,
+    has_target: bool,
+) -> Result<(), CliError> {
+    match side {
+        Side::Server => server_files("get", files, refresh)?,
+        Side::Here => {
+            check_py_files("get", files, refresh)?;
+            if files.is_empty() {
+                let what = if has_target { ".py files" } else { "files" };
+                return Err(usage_error(&format!(
+                    "error: no {what} provided\n\n{GET_USAGE}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `barca run`: a `get` that requires a target task.
+fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
+    let Cli::Run {
+        args,
+        refresh,
+        no_cascade,
+        refresh_all,
+        partition,
+        batch,
+        dry_run,
+        output,
+        format,
+        agent,
+        fields,
+        env,
+        allow_paused,
+        queue,
+        ..
+    } = cli
+    else {
+        unreachable!("called for `barca run`")
+    };
+    check_order("run", &args)?;
+    check_refresh_words("run", &args)?;
+    let queue = queue_place("run", queue, side)?;
+    let mode = get_run_mode(output, format, fields.as_deref())?;
+    let selection = parse_partition(partition.as_deref())?;
+    let (target, files) = split_targets_files(args);
+    match side {
+        Side::Server => server_files("run", &files, refresh.as_deref())?,
+        Side::Here => check_py_files("run", &files, refresh.as_deref())?,
+    }
+    let Some(target) = target else {
+        return Err(missing_target_error(
+            &format!("error: a target task is required\n\n{RUN_USAGE}"),
+            &files,
+        ));
+    };
+    if side == Side::Here && files.is_empty() {
+        return Err(usage_error(&format!(
+            "error: no .py files provided\n\n{RUN_USAGE}"
+        )));
+    }
+    let targets = targets_arg(Some(&target))?;
+    let batch = parse_batch(&batch)?;
+    Ok(Request::Run {
+        run: RunSpec {
+            targets,
+            files,
+            refresh,
+            no_cascade,
+            refresh_all,
+            partition,
+            selection,
+            batch,
+            dry_run,
+            agent,
+            fields,
+            env,
+            allow_paused,
+            queue,
+        },
+        mode,
+    })
+}
+
+/// `barca status`: the files and targets, then which of its views is asked for.
+fn status(cli: Cli, side: Side) -> Result<Request, CliError> {
+    let Cli::Status {
+        args,
+        format,
+        limit,
+        all,
+        fields,
+        sample,
+        state,
+        cause,
+        health,
+        root,
+        problems,
+        rollup,
+        now,
+        keys,
+        needs_run,
+        value,
+        range,
+        error,
+        text,
+        sort,
+        offset,
+        overview,
+        grid,
+        key,
+        env,
+        ..
+    } = cli
+    else {
+        unreachable!("called for `barca status`")
+    };
+    let json = fields_json(format, fields.as_deref())?;
+    check_order("status", &args)?;
+    let view = KeysView::of(KeysFlags {
+        keys,
+        overview,
+        grid,
+        key,
+        states: state.clone(),
+        needs_run,
+        values: value,
+        range,
+        error,
+        text,
+        sort,
+        offset,
+        sample,
+    })
+    .map_err(|e| usage_error(&e))?;
+    let (target, files) = split_target_files(args);
+    match side {
+        Side::Server => server_files("status", &files, None)?,
+        Side::Here => {
+            check_py_files("status", &files, None)?;
+            if files.is_empty() {
+                return Err(usage_error(&format!(
+                    "error: no .py files provided\n\n{STATUS_USAGE}"
+                )));
+            }
+        }
+    }
+    let targets = targets_arg(target.as_deref())?;
+    let view = if let Some(view) = view {
+        let target = view.target(&targets).map_err(|e| usage_error(&e))?;
+        let limit = inspection_limit(limit, all, json, bounded::LIST_DEFAULT_LIMIT);
+        StatusView::Keys {
+            target,
+            view,
+            limit,
+        }
+    } else {
+        let filter = status_filter(&state, problems, cause, health, root)?;
+        if rollup {
+            StatusView::Rollup { now }
+        } else {
+            StatusView::Nodes {
+                limit: inspection_limit(limit, all, json, bounded::LIST_DEFAULT_LIMIT),
+                fields,
+                sample: sample.unwrap_or(0),
+                filter,
+            }
+        }
+    };
+    Ok(Request::Status(StatusRequest {
+        targets,
+        files,
+        json,
+        env,
+        view,
+    }))
+}
+
+/// `barca history`: one run, the activity, or the table of runs.
+fn history(cli: Cli, side: Side) -> Result<Request, CliError> {
+    let Cli::History {
+        run_id,
+        reconcile,
+        status,
+        target,
+        triggered_by,
+        not_triggered_by,
+        search,
+        activity,
+        since,
+        until,
+        limit,
+        all,
+        format,
+        fields,
+        env,
+        server,
+    } = cli
+    else {
+        unreachable!("called for `barca history`")
+    };
+    if side == Side::Server && reconcile.is_some() {
+        return Err(CliError::from_prose(
+            ErrorKind::Usage,
+            "error: --reconcile records a run on this machine's history; it does not \
+             take --server\nRun it on the server's machine, without --server.",
+        ));
+    }
+    if let Some(run_id) = run_id {
+        let select = same_history(&server, env.as_deref());
+        return Ok(Request::History(HistoryRequest {
+            json: is_json(format),
+            env,
+            view: HistoryView::Run {
+                run_id,
+                limit: steps_limit(limit, all),
+                select,
+            },
+        }));
+    }
+    let filter = history_filter(barca_service::history_filter::HistoryFlags {
+        status: status.as_deref(),
+        target: target.as_deref(),
+        triggered_by: triggered_by.as_deref(),
+        not_triggered_by: not_triggered_by.as_deref(),
+        since: since.as_deref(),
+        until: until.as_deref(),
+        search: search.as_deref(),
+    })?;
+    if activity {
+        return Ok(Request::History(HistoryRequest {
+            json: is_json(format),
+            env,
+            view: HistoryView::Activity { filter },
+        }));
+    }
+    let json = fields_json(format, fields.as_deref())?;
+    Ok(Request::History(HistoryRequest {
+        json,
+        env,
+        view: HistoryView::Runs {
+            limit: inspection_limit(limit, all, json, 10),
+            filter,
+            fields,
+            reconcile,
+        },
+    }))
 }
 
 // ─── the checks ─────────────────────────────────────────────────────────────

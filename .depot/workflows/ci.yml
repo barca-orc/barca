@@ -107,7 +107,7 @@ jobs:
     runs-on: depot-ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Full history and tags: the CHANGELOG check reads each release's tag.
           fetch-depth: 0
@@ -139,7 +139,7 @@ jobs:
         uses: astral-sh/setup-uv@v6
 
       - name: Restore the hook environments
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/prek
           key: prek-v1-${{ runner.os }}-${{ hashFiles('prek.toml') }}
@@ -148,7 +148,7 @@ jobs:
         run: uvx prek run --all-files --show-diff-on-failure
 
       - name: Install Java for specification models
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
@@ -157,7 +157,7 @@ jobs:
       # executing it, cached or downloaded.
       - name: Restore tla2tools.jar
         id: tla2tools
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .spec-check/tla2tools.jar
           key: tla2tools-v1.7.4
@@ -171,7 +171,7 @@ jobs:
       - name: Check specification models and negative controls
         run: python3 specs/models/check.py --jar .spec-check/tla2tools.jar
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -195,7 +195,7 @@ jobs:
       # target dir (checkout makes every file look modified, but rustc compares content).
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         id: toolchain
@@ -234,7 +234,7 @@ jobs:
       # target dir (checkout makes every file look modified, but rustc compares content).
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         id: toolchain
@@ -296,7 +296,7 @@ jobs:
     runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Python, uv and the wheel
         uses: ./.depot/actions/setup-wheel
@@ -328,14 +328,15 @@ jobs:
 
   perf:
     # The performance budgets of specs/behavior/performance.md ("Gates"): the trivial
-    # pipeline's wall time, coordinator CPU and memory, the incremental_dag native budgets and
-    # a long-lived database's plan-reasons lookup, against the wheel `build` makes. Under a minute. Tier merge and up.
+    # pipeline's wall time, coordinator CPU and memory, the incremental_dag native budgets,
+    # a long-lived database's plan-reasons lookup and the per-node cost of an unpartitioned
+    # DAG, against the wheel `build` makes. About a minute. Tier merge and up.
     needs: [build, changes]
     if: ${{ needs.changes.outputs.tier == 'merge' || needs.changes.outputs.tier == 'full' }}
     runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Python, uv and the wheel
         uses: ./.depot/actions/setup-wheel
@@ -385,7 +386,7 @@ jobs:
       checkpoint: ${{ steps.decide.outputs.checkpoint }}
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -463,13 +464,13 @@ jobs:
     runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           package_json_file: ui/package.json
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -496,7 +497,7 @@ jobs:
         run: BARCA_BIN="$(command -v barca)" pnpm --dir ui test:e2e
 
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-results
           path: |
@@ -521,24 +522,24 @@ jobs:
       # target dir (checkout makes every file look modified, but rustc compares content).
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The binary embeds ui/dist (rust-embed), so it must exist before Cargo runs. It depends
       # only on ui/, so it is cached on a hash of that directory.
       - name: Restore the web UI build
         id: ui-dist
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ui/dist
           key: ui-dist-v1-${{ hashFiles('ui/**') }}
 
       - if: steps.ui-dist.outputs.cache-hit != 'true'
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           package_json_file: ui/package.json
 
       - if: steps.ui-dist.outputs.cache-hit != 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -551,7 +552,7 @@ jobs:
           pnpm --dir ui build
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.14"
 
@@ -574,7 +575,7 @@ jobs:
           uvx maturin build --profile fast --out dist-wheel
 
       - name: Upload the wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: barca-wheel
           path: dist-wheel/*.whl
@@ -597,7 +598,7 @@ jobs:
     runs-on: depot-ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Python, uv and the wheel
         uses: ./.depot/actions/setup-wheel
@@ -625,7 +626,7 @@ jobs:
       - name: Mark the start
         run: echo "start $(date +%s.%N)" > /tmp/phases
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The full suite includes the state-backend conformance tests, which run against local
       # object-store emulators (no cloud credentials). MinIO covers the S3 API — and so
@@ -762,7 +763,7 @@ jobs:
       # The full tier's shards keep their JUnit reports for the `durations` job below.
       - name: Upload the JUnit report
         if: always() && matrix.duckdb == '2' && matrix.shard != 'fast'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: junit-${{ matrix.shard }}
           path: junit.xml
@@ -782,9 +783,9 @@ jobs:
     runs-on: depot-ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: junit-*
           path: junit
@@ -797,7 +798,7 @@ jobs:
           python3 scripts/ci-shards.py --shards "$PYTHON_SHARDS" --check
           { echo '```'; git diff --stat -- scripts/ci-test-durations.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ci-test-durations
           path: scripts/ci-test-durations.json

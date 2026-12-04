@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path, sync::OnceLock, time::Duration};
 use tower::ServiceExt;
 
+mod common;
+
 fn contract() -> &'static Value {
     static DOC: OnceLock<Value> = OnceLock::new();
     DOC.get_or_init(|| {
@@ -35,6 +37,7 @@ fn validate(schema: &Value, body: &Value) {
     );
 }
 fn config(dir: &Path, read_only: bool) -> ServeConfig {
+    common::leave_source_tree();
     let source = dir.join("pipeline.py");
     std::fs::write(
         &source,
@@ -1864,7 +1867,7 @@ async fn ledger_lookup_and_post_match_contract() {
                 "elapsed_seconds": 1.0, "host": "laptop"},
         "steps": [{"node_id": "pipeline.py:first", "run_hash": "h1", "status": "success",
                    "path": object.display().to_string(), "format": "json",
-                   "size_bytes": bytes.len(), "digest": format!("{:x}", sha2::Sha256::digest(bytes)),
+                   "size_bytes": bytes.len(), "digest": barca_service::hash::hex(&sha2::Sha256::digest(bytes)),
                    "elapsed_seconds": 0.1, "attempts": 1, "error": null}]
     });
     validate(

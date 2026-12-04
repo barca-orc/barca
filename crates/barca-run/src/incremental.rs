@@ -48,6 +48,9 @@ pub(crate) struct Incremental {
     templates: HashMap<String, StreamStep>,
     /// Fresh logical steps represented by counts, rather than per-key objects.
     pub(crate) cached: HashMap<String, usize>,
+    /// The sum of `cached`, kept as it changes: the run asks for it for every node that ends
+    /// (`unseeded_cached`), and summing 50,000 counts each time is the walk #1237 removed.
+    cached_total: usize,
     pub(crate) filters: HashMap<String, (String, Arc<HashSet<String>>)>,
     seeded: HashSet<String>,
     /// Nodes this run reads as they are because of a pin (`barca pin`) or, under a tick, a
@@ -150,6 +153,7 @@ impl Incremental {
             changes: HashMap::new(),
             templates,
             cached: HashMap::new(),
+            cached_total: 0,
             filters: HashMap::new(),
             seeded: HashSet::new(),
             held,
@@ -260,7 +264,9 @@ impl Incremental {
         let mut reports = Vec::new();
         let mut omitted = 0;
         for id in dag.order_for(planned.iter().copied()) {
-            self.cached.remove(id);
+            if let Some(was) = self.cached.remove(id) {
+                self.cached_total -= was;
+            }
             self.filters.remove(id);
             let change = self.change(dag, id);
 
@@ -296,7 +302,10 @@ impl Incremental {
             };
             let cached = count.saturating_sub(kept);
             if cached > 0 || (count == 0 && matches!(change, Change::Fresh)) {
-                self.cached.insert(id.to_owned(), cached);
+                self.cached_total += cached;
+                if let Some(was) = self.cached.insert(id.to_owned(), cached) {
+                    self.cached_total -= was;
+                }
                 omitted += cached;
                 let node = dag.get_node(id);
                 let partitioned = node.is_some_and(|n| !n.decl.partitions.is_empty());
@@ -358,6 +367,27 @@ impl Incremental {
             .flat_map(|s| &s.steps)
             .map(|s| s.step_id.base_id())
             .collect();
+        self.observe_nodes(
+            dag,
+            bases,
+            outputs,
+            hashes,
+            observations,
+            source_observations,
+        );
+    }
+
+    /// [`Self::observe`] for the nodes `bases`: a node is observed when it is over, whatever
+    /// else of its phase still runs (#1192).
+    pub(crate) fn observe_nodes<'b>(
+        &mut self,
+        dag: &Dag,
+        bases: impl IntoIterator<Item = &'b str>,
+        outputs: &HashMap<String, OutputRef>,
+        hashes: &HashMap<String, String>,
+        observations: &HashMap<String, String>,
+        source_observations: &HashMap<String, serde_json::Value>,
+    ) {
         for id in bases {
             let Some(proof) = self.next.nodes.get_mut(id) else {
                 continue;
@@ -439,10 +469,8 @@ impl Incremental {
         self.next.nodes.get(id).map_or(0, |p| p.count)
     }
     pub(crate) fn unseeded_cached(&self) -> usize {
-        self.cached
-            .values()
-            .sum::<usize>()
-            .saturating_sub(self.seeded.len())
+        debug_assert_eq!(self.cached_total, self.cached.values().sum::<usize>());
+        self.cached_total.saturating_sub(self.seeded.len())
     }
 
     pub(crate) fn target_keys(&self, dag: &Dag, id: &str) -> Option<Vec<PartitionKey>> {

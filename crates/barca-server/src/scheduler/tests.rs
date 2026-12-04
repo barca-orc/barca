@@ -357,7 +357,7 @@ fn zone_parse_accepts_local_utc_and_iana_names() {
     assert!(matches!(Zone::parse(" utc "), Ok(Zone::Utc)));
     assert!(matches!(
         Zone::parse("America/New_York"),
-        Ok(Zone::Named(chrono_tz::America::New_York))
+        Ok(Zone::Named(zone)) if zone.name() == "America/New_York"
     ));
     assert!(matches!(Zone::parse("Etc/UTC"), Ok(Zone::Named(_))));
 }
@@ -1452,6 +1452,7 @@ async fn describe_schedule_reports_next_fire() {
 /// [`app_state`] over an initialized metadata database of its own, which the scheduler and the
 /// runs it starts share, as in a server.
 async fn recording_state() -> (tempfile::TempDir, AppState, String) {
+    db::isolate_thread();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("metadata.db").display().to_string();
     db::init_db(&path).await.unwrap();

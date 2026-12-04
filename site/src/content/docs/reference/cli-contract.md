@@ -175,7 +175,7 @@ stability; the row adds the keys and routes that go with it.
 | `partitions.failed` and `partitions.failed_keys` in `status --json`, `steps_page.nodes` in `history RUN_ID --json`, `recent_runs[].keys` and `recent_runs[].failed_keys` in `stats --json` | new in 0.38.0: what counts as a failed key (its latest attempt failed, with no later success) may change after field use |
 | `timings` in `get`/`run` JSON | new in 0.48.0 (#1160): which spans are reported and what each one covers may change after field use |
 | `sinks` in `get`/`run` JSON and the `sink_owed` reason in `status --json` | new in 0.48.0 (#1006): the keys may change after field use |
-| `steps[].batch_execution` and `metadata_seconds` in `get`/`run` JSON, the `[barca] batch:<node> ...` and `[barca] metadata ...` lines | new in 0.38.0 (RFC-0013): which phases are reported and what each one covers may change after field use |
+| `steps[].batch_execution` (its `divided` included) and `metadata_seconds` in `get`/`run` JSON, the `[barca] batch:<node> ...` and `[barca] metadata ...` lines | new in 0.38.0 (RFC-0013): which phases are reported and what each one covers may change after field use |
 | `steps_page.nodes[].status` (`ran`, `cached`, `skipped`) and `steps_page.nodes[].blocked_by` in `history RUN_ID --json` with a server | the server lists every planned node of a finished run whose plan it can rebuild; the local `history RUN_ID` lists only nodes with recorded steps and never has these keys ([Server Mode: a Shared Ledger and --server](/reference/server-mode/)) |
 | `barca pin`, `barca unpin`, their JSON, the step reason `pinned`, `GET /pins`, `GET /assets/{name}/versions`, `POST` and `DELETE /assets/{name}/pin`, `barca pin --from-file` and `POST /assets/{name}/pin/upload` (a version's `upload`) | new in 0.41 ([barca pin and unpin](/reference/cli/pin/)): the version list, the JSON shapes and what a pin covers (only unpartitioned assets) may change after field use |
 | `GET /assets/{name}/partitions/grid` and `GET /assets/{name}/partitions/key`, and the JSON of `barca status NODE --grid` and `--key KEY`, which print them | new in 0.42 (the commands in 0.44, #990): every key of a partitioned node in one body, and one key across its chain; the encoding of the per-key columns and which states are told apart may change after field use |
@@ -769,6 +769,7 @@ value of its first key only.
 | `BARCA_BACKUP_INTERVAL` | overrides `[remote].backup_interval`: positive whole duration in seconds or with s/m/h/d suffix, or off; default 1m; routine requests share the interval before copy/hash/upload, final backups remain; invalid values exit 2 | experimental |
 | `BARCA_TRANSFER_CONCURRENCY` | positive integer: concurrent artifact transfers (`[remote].transfer_concurrency`, default 4); invalid values exit 3 | stable |
 | `BARCA_TRANSFER_TIMEOUT` | positive integer seconds per transfer attempt (`[remote].transfer_timeout`, default 600); invalid values exit 3 | stable |
+| `BARCA_TRANSFER_PROCESSES` | whole number: the most processes the transfer helper uses for a backlog of small uploads (default a quarter of the cores, at most 4; `1` never starts another). Read by the Python helper as written, not checked by barca | experimental |
 | `BARCA_TRANSFER_RETRIES` | whole number: how many times the transfer helper retries a failed artifact upload or download after its first attempt (default 3), waiting 0.5 s, then 1 s, 2 s, ... between attempts; a missing object or an authentication or configuration error is not retried. Read by the Python helper as written, not checked by barca | experimental |
 | `BARCA_STORAGE_OPTIONS` | JSON object keyed by protocol, merged over `[remote.storage_options.*]` | stable |
 | `BARCA_ARTIFACT_URI` | literal artifact root, bypassing the environment prefix (warns with a non-default env) | experimental |
@@ -4418,7 +4419,9 @@ and metadata database schema. Consumers of persisted plans must reject unsupport
 versions; a missing field identifies a legacy, unversioned plan.
 
 `phases[].reason` is `{"type": "initial"}` for the first phase or `{"type": "fan_in", "node_id":
-"<id>"}` for a phase that waits on a node gathering several upstream results. `plan` reads no
+"<id>"}` for a later one, which holds a step that needs an earlier step's whole result (a
+`partitions_from` source, a `collect()`, a sensor). A run does not finish a phase before it
+starts the next: each step starts when the steps it reads are done (#1192). `plan` reads no
 state and takes no `--env`.
 
 The phase/stream layout uses the same pool as execution: available cores, or a positive
@@ -4481,7 +4484,6 @@ stderr. These keys are experimental (0.29, #436).
 | `phases` | array | always |
 | `phases[]` | object | always |
 | `phases[].reason` | object | always |
-| `phases[].reason.node_id` | string | sometimes |
 | `phases[].reason.type` | string | always |
 | `phases[].streams` | array | always |
 | `phases[].streams[]` | object | always |
@@ -4655,6 +4657,7 @@ placeholders:
 | `[barca] run failed: step '<id>' failed: <first error line>; <n> downstream steps skipped (exit <code>)` | last stderr line of a failed run, after the error envelope (every mode) | stable |
 | `[barca] <n>/<total> steps \| done in <secs>s` | end of a run that executed steps, with or without `--agent`; `failed in` when a step failed, `cancelled after` on a Ctrl-C that arrives while steps are running (never `done` then). The line is about the steps: with an artifact store, a Ctrl-C after the last step finished (while artifacts upload or the history is backed up) follows a `done` line, and the exit code (130) and the error envelope still say `cancelled` ([Remote Storage: Ctrl-C](/reference/remote-storage/#ctrl-c)) | stable |
 | `[barca] batch:<node> <n> call(s), <n> key(s) \| import <secs>s, load <secs>s, compute <secs>s, split <secs>s, write <secs>s` | before the end-of-run line, one per node whose keys ran in batched calls, with `--agent` or a progress bar; also recorded in the run's logs ([Batched Partitions: Seeing calls](/reference/batched-partitions/#seeing-calls)) | experimental |
+| `[barca] batch:<node> <n> call(s) divided after a failure (failed with <n>[ down to <n>] key(s) in <n> call(s), <secs>s); <n> key(s) succeeded, <n> failed; first error: <first line>[ (the same in all <n> calls)][ \| succeeded only in smaller calls: this may be a size-dependent failure]` | before the end-of-run line, one per node with a call that failed and whose keys ran again in smaller calls, in every mode (with or without `--agent`, a progress bar or `--json`); also recorded in the run's logs. Same facts as `steps[].batch_execution.divided` ([Batched Partitions: Seeing calls](/reference/batched-partitions/#seeing-calls)) | experimental |
 | `[barca] metadata <secs>s recording this run's results` | after the end-of-run line of a run with such a node, with `--agent` or a progress bar; also recorded in the run's logs | experimental |
 | `[barca] env <env> (<source>); artifact store <store>` | once at startup of `get` and `run` (every mode) when the environment comes from `default_env` in `barca.toml` or a separate artifact store is configured. `<source>` is `--env`, `BARCA_ENV`, `default_env in barca.toml` or `built-in default`; `<store>` is the store URI with credentials redacted, or `local (<dir>)` | experimental |
 | `[barca] env <env> (<source>); artifact store <store>; metadata <path> (db format <n>)` | once at startup of `serve`, always, after its metadata DB is set up: the line above plus the database and its format (`PRAGMA user_version`). `(unusable)` in place of `(db format <n>)` when it cannot be used (a writer then exits 3), `(not created yet)` when there is no database yet (the first run creates it) | experimental |

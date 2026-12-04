@@ -186,17 +186,23 @@ fn short_key(id: &str) -> String {
     }
 }
 
-/// Drop the blocked keys of `base` from the static keys of its steps in `phase`.
+/// Drop the blocked keys of `base` from the static keys of its steps in `phase`. A step left
+/// without a key is removed, and so is a stream left without a step: a step that has no keys is
+/// an unpartitioned one to everything after this, which would call the function once without a
+/// key. A step whose keys are not known yet (`partitions_from`, read when the phase is expanded)
+/// has none to begin with and stays.
 pub(super) fn drop_keys(phase: &mut Phase, base: &str, keys: &HashSet<String>) {
-    for step in phase
-        .streams
-        .iter_mut()
-        .flat_map(|s| &mut s.steps)
-        .filter(|st| st.step_id.base_id() == base)
-    {
-        step.partition_keys
-            .retain(|key| !keys.contains(&key.suffix()));
+    for stream in &mut phase.streams {
+        stream.steps.retain_mut(|step| {
+            if step.step_id.base_id() != base || step.partition_keys.is_empty() {
+                return true;
+            }
+            step.partition_keys
+                .retain(|key| !keys.contains(&key.suffix()));
+            !step.partition_keys.is_empty()
+        });
     }
+    phase.streams.retain(|s| !s.steps.is_empty());
 }
 
 /// `expand_pending_partitions_filtered`'s key filter: leave the blocked keys of `base` out of
@@ -345,6 +351,110 @@ def other_dim(region: str, forecast: dict) -> dict:
         };
         let dropped: HashSet<String> = ["p.py:promo".to_string()].into();
         assert_eq!(how(&f, "p.py:orders", &dropped), Blocked::Whole);
+    }
+
+    #[test]
+    fn a_step_that_loses_every_key_is_removed_and_one_without_static_keys_stays() {
+        let src = r#"
+from barca import asset, partitions, partitions_from
+
+KEYS = ["k0", "k1", "k2", "k3"]
+
+@asset(partitions={"key": partitions(KEYS)})
+def base(key: str) -> int:
+    return 1
+
+@asset(partitions={"key": partitions(KEYS)})
+def other(key: str) -> int:
+    return 1
+
+@asset(inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=2)
+def pairs(key: list[str], v: dict, o: dict) -> dict:
+    return {}
+
+@asset()
+def names() -> list:
+    return ["a"]
+
+@asset(partitions={"key": partitions_from(names)})
+def late(key: str) -> int:
+    return 1
+"#;
+        let dag =
+            barca_python::link::build(&barca_python::parse::extract_nodes(src, "p.py").unwrap())
+                .unwrap();
+        let plan = barca_compile::planner::plan_from_dag(
+            &dag,
+            &barca_compile::planner::ResourceConfig {
+                pool_size: 4,
+                concurrency_groups: HashMap::new(),
+            },
+        );
+        let steps_of = |phase: &Phase, base: &str| -> Vec<Vec<String>> {
+            phase
+                .streams
+                .iter()
+                .flat_map(|s| &s.steps)
+                .filter(|st| st.step_id.base_id() == base)
+                .map(|st| st.partition_keys.iter().map(|k| k.suffix()).collect())
+                .collect()
+        };
+        let mut phase = plan
+            .phases
+            .iter()
+            .find(|p| !steps_of(p, "p.py:pairs").is_empty())
+            .expect("a phase with pairs")
+            .clone();
+        // The plan has one step for the node; expanding the phase cuts its keys into a step
+        // per worker, here one key each: the shape in which dropping a key empties a step.
+        let planned = phase
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .find(|st| st.step_id.base_id() == "p.py:pairs")
+            .expect("the step of pairs")
+            .clone();
+        phase.streams = ["k0", "k1", "k2", "k3"]
+            .iter()
+            .map(|k| {
+                let mut step = planned.clone();
+                step.partition_keys = vec![barca_model::PartitionKey(
+                    [("key".to_string(), k.to_string())].into_iter().collect(),
+                )];
+                barca_compile::planner::WorkerStream {
+                    stream_id: format!("s-{k}"),
+                    steps: vec![step],
+                }
+            })
+            .collect();
+        assert_eq!(
+            steps_of(&phase, "p.py:pairs"),
+            [["key=k0"], ["key=k1"], ["key=k2"], ["key=k3"]]
+        );
+        let streams = phase.streams.len();
+        drop_keys(&mut phase, "p.py:pairs", &["key=k2".to_string()].into());
+        assert_eq!(
+            steps_of(&phase, "p.py:pairs"),
+            [["key=k0"], ["key=k1"], ["key=k3"]],
+            "no step is left without a key: it would run as an unpartitioned step"
+        );
+        assert_eq!(
+            phase.streams.len(),
+            streams - 1,
+            "nor a stream without a step"
+        );
+        assert!(phase.streams.iter().all(|s| !s.steps.is_empty()));
+
+        // Keys read from a source when the phase is expanded: none yet, and the step stays.
+        let mut pending = plan
+            .phases
+            .iter()
+            .find(|p| !steps_of(p, "p.py:late").is_empty())
+            .expect("a phase with late")
+            .clone();
+        assert_eq!(steps_of(&pending, "p.py:late"), [Vec::<String>::new()]);
+        drop_keys(&mut pending, "p.py:late", &["key=a".to_string()].into());
+        assert_eq!(steps_of(&pending, "p.py:late"), [Vec::<String>::new()]);
     }
 
     #[test]

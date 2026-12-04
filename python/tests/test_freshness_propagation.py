@@ -766,7 +766,7 @@ def test_a_tick_leaves_a_target_whose_file_is_gone_until_a_step_reads_it(tmp_pat
     log = tmp_path / "mid.log"
 
     def mid_files() -> list[Path]:
-        return list((tmp_path / ".barca" / "artifacts").glob("*--mid/*"))
+        return list((tmp_path / ".barca" / "artifacts").glob("*--mid/*/*"))
 
     with Serve(tmp_path) as serve:
         serve.wait("the first tick", lambda: _rows(tmp_path).get("late") == 1)

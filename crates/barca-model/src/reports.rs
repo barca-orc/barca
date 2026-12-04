@@ -83,7 +83,7 @@ impl KeySummary {
 }
 
 /// `partition_selection` in the JSON results of a run, a dry run and `barca plan` under
-/// `--partition` (see [`crate::selection`]).
+/// `--partition` (see `barca_compile::selection`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct PartitionSelectionReport {
@@ -420,6 +420,35 @@ pub struct BatchExecution {
     /// The first 50 of them, in the order they ended.
     #[serde(default)]
     pub retried: Vec<BatchRetry>,
+    /// When a call failed and its keys were run again in smaller calls (#1192): what that
+    /// division came to by the end of the run. Absent when no call was divided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub divided: Option<BatchDivided>,
+}
+
+/// A node's divided calls over one run (#1192): a call that fails with many keys and whose
+/// keys pass in smaller calls can be a failure that depends on the size of the call.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct BatchDivided {
+    /// Calls of more than one key that had a key fail and whose failed keys ran again in
+    /// smaller calls.
+    pub calls: usize,
+    /// Every call in which a key failed (the divided ones, and those of one key), the
+    /// largest and the smallest of them in keys, and their time, which wrote no key or not
+    /// every key.
+    pub failed_calls: usize,
+    pub largest_failed: usize,
+    pub smallest_failed: usize,
+    pub failed_seconds: f64,
+    /// How many of those calls failed with `first_error`.
+    pub same_error_calls: usize,
+    /// The node's keys written in this run, and those whose last attempt failed.
+    pub keys_succeeded: usize,
+    pub keys_failed: usize,
+    /// The first line of the first failure, at most 300 characters.
+    pub first_error: String,
 }
 
 /// A batched call whose failed keys ran again (#1181).

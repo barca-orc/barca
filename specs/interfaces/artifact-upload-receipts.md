@@ -11,7 +11,7 @@ Conformance: [a killed run keeps its computed steps](../../python/tests/test_dra
 [controlled CLI overlap, primitive storage and cleanup tests](../../python/tests/test_upload_snapshot_receipts.py),
 [transfer lifecycle tests](../../python/tests/test_remote_cancel.py),
 [drain/requeue with an upload in flight](../../python/tests/test_drain_keeps_computed_steps.py),
-[transfer confirmation tests](../../crates/barca-store/src/transfer.rs), and
+[transfer confirmation tests](../../crates/barca-store/src/transfer/tests.rs), and
 [checkpoint/terminal persistence](../../crates/barca-run/src/persist.rs).
 
 ## Successful uploads
@@ -56,8 +56,9 @@ its upload is queued, the coordinator's recorder writes, in this order, a `pendi
 row for the store location (`error`: `the upload has not been confirmed yet`, the run's id,
 the reusable local artifact path) and the step's checkpoint materialization row at the store
 location with the producer's digest. The successful receipt deletes the pending row and fills
-a missing `output_hash`. The receipts of a run are settled again when it ends, so one the
-recorder had not written is not lost. An unconfirmed or abandoned upload supplies no receipt:
+a missing `output_hash`. Each receipt is settled once: the recorder counts the ones it
+wrote, and the end of the run settles those after them, so one the recorder had not written
+is not lost and the others are not written twice (#1192). An unconfirmed or abandoned upload supplies no receipt:
 its pending row stays, replaced at the end of the run by the failure's or the cancellation's
 error as described next (#390, #1002). A sensor poll whose bytes the store already holds
 (#554) uploads nothing and is recorded with no pending row.

@@ -39,3 +39,20 @@ fn safe_node_id_matches_the_python_artifact_layout() {
         "src__p.py--f_region_eu_day_1"
     );
 }
+
+#[test]
+fn artifact_paths_match_the_python_layout() {
+    // python/tests/test_artifacts.py::TestContentAddressedPaths pins the same paths.
+    assert_eq!(
+        crate::artifact_rel_path("f.py:node", "3fa9c2e1", ".parquet"),
+        "f.py--node/3f/3fa9c2e1.parquet"
+    );
+    assert_eq!(
+        crate::artifact_rel_path("f.py:node[t=A]", "beef", ".json"),
+        "f.py--node/be/beef.json"
+    );
+    assert_eq!(
+        crate::artifact_asset_dir("src/p.py:f[region=eu]"),
+        "src__p.py--f"
+    );
+}

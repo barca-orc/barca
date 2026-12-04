@@ -7,10 +7,13 @@ use crate::persist::RunLedger;
 use barca_compile::dispatch::{OutputRef, StepFailure};
 use barca_decide::cache::DecideState;
 use barca_model::dag::Dag;
+use barca_model::reports::BatchDivided;
 use barca_store::results::{BatchExecution, StepReport};
 
 /// How many of a node's retried calls a run's JSON lists; `retried_calls` counts them all.
 const RETRIED_KEPT: usize = 50;
+/// How much of the first error a node's `divided` keeps.
+const FIRST_ERROR_CHARS: usize = 300;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Default)]
@@ -171,6 +174,26 @@ impl RunResults {
             total.abandoned_calls += 1;
             total.abandoned_seconds += attempt.seconds;
         }
+        let divided = total.divided.get_or_insert_with(|| BatchDivided {
+            smallest_failed: usize::MAX,
+            first_error: attempt.error.chars().take(FIRST_ERROR_CHARS).collect(),
+            ..Default::default()
+        });
+        divided.failed_calls += 1;
+        divided.largest_failed = divided.largest_failed.max(attempt.keys);
+        divided.smallest_failed = divided.smallest_failed.min(attempt.keys);
+        divided.failed_seconds += attempt.seconds;
+        if attempt
+            .error
+            .chars()
+            .take(FIRST_ERROR_CHARS)
+            .eq(divided.first_error.chars())
+        {
+            divided.same_error_calls += 1;
+        }
+        if attempt.again > 0 && attempt.keys > 1 {
+            divided.calls += 1;
+        }
         if attempt.again == 0 {
             return;
         }
@@ -185,6 +208,27 @@ impl RunResults {
                 seconds: attempt.seconds,
                 error: attempt.error.clone(),
             });
+        }
+    }
+
+    /// Settle each batched node's `divided` at the end of the run (#1192): how many of its
+    /// keys succeeded and how many failed in the end, or nothing when no call was divided.
+    pub(super) fn settle_divided(&mut self) {
+        let mut failed: HashMap<String, usize> = HashMap::new();
+        for failure in &self.failures {
+            let base = barca_model::StepId::parse(&failure.node_id);
+            *failed.entry(base.base_id().to_string()).or_default() += 1;
+        }
+        for (node, total) in &mut self.batch_execution {
+            if total.divided.as_ref().is_none_or(|d| d.calls == 0) {
+                total.divided = None;
+                continue;
+            }
+            let keys = total.keys;
+            if let Some(divided) = total.divided.as_mut() {
+                divided.keys_succeeded = keys;
+                divided.keys_failed = failed.get(node).copied().unwrap_or(0);
+            }
         }
     }
 

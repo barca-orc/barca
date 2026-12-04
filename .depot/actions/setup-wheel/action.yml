@@ -22,7 +22,7 @@ runs:
   using: composite
   steps:
     - name: Install Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ inputs.python-version }}
 
@@ -33,7 +33,7 @@ runs:
         cache-dependency-glob: pyproject.toml
 
     - name: Download the wheel
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: barca-wheel
         path: dist-wheel

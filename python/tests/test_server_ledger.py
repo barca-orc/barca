@@ -187,7 +187,7 @@ def posts(root: Path) -> list[dict]:
 
 def local_copies(root: Path, name: str) -> list[Path]:
     """This machine's copies of `name`'s artifacts."""
-    return [p for p in (root / ".barca").rglob(f"*{name}*/*") if p.is_file()]
+    return [p for p in (root / ".barca").rglob(f"*{name}*/*/*") if p.is_file()]
 
 
 # ─── the ledger suite ────────────────────────────────────────────────────────
@@ -327,7 +327,7 @@ def test_a_post_with_a_missing_object_is_409_and_retried_by_the_next_command(tea
     result = json.loads(out.stdout)
     run_id = result["run_id"]
     # The uploaded object disappears from the store before the post reaches the server.
-    [stored] = list((team.store / "default" / "artifacts").glob("*slow*/*"))
+    [stored] = list((team.store / "default" / "artifacts").glob("*slow*/*/*"))
     stored.unlink()
 
     team.start()
@@ -404,7 +404,7 @@ def test_a_held_manual_refresh_is_posted_without_the_nondeterminism_warning(team
     # Both are refreshed while the store refuses uploads: new bytes under the same run hashes,
     # and each run's post is held for its uploads (#507).
     artifacts = team.store / "default" / "artifacts"
-    folders = [artifacts, *(p for p in artifacts.iterdir() if p.is_dir())]
+    folders = [artifacts, *(p for p in artifacts.rglob("*") if p.is_dir())]
     for folder in folders:
         folder.chmod(stat.S_IRUSR | stat.S_IXUSR)
     try:

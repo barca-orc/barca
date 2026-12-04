@@ -59,6 +59,7 @@ impl WorkerPool {
                     .unwrap_or(15),
             ),
             running_hook: None,
+            ticker: None,
             repeated_warnings: Vec::new(),
             branch_root,
             next_branch_group: 0,

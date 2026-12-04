@@ -424,7 +424,7 @@ impl Cone<'_> {
             hasher.update(text.as_bytes());
             hasher.update(b"\n");
         }
-        format!("{:x}", hasher.finalize())
+        barca_model::hash::hex(&hasher.finalize())
     }
 
     /// Add everything `uses` reaches from `site`, transitively.

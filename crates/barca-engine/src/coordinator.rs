@@ -19,6 +19,12 @@ pub struct ItemId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GroupId(pub u64);
 
+/// One node (base id) of one [`Coordinator::load_phase`]: the unit a run waits for. A run
+/// loads work while earlier work is still going (#1192) and is told, tag by tag, when every
+/// item of a node is terminal ([`Coordinator::take_closed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Tag(pub u32);
+
 // ─── Dependency ───────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +112,7 @@ pub struct ItemSpec {
     /// Used at dispatch time to resolve in-phase upstream artifacts.
     pub upstream_inputs: HashMap<String, String>,
     /// Fan-in (`collect()`) params resolved cross-phase: param_name → every
-    /// partition artifact of the upstream base id, sorted by path for
+    /// partition artifact of the upstream base id, sorted by key for
     /// determinism (mirrors `dispatch::build_provided_inputs`). Kept separate
     /// from `dag_inputs` (which is one artifact path per param) because a
     /// collected param resolves to a *list* of artifacts.
@@ -230,6 +236,9 @@ pub struct Item {
     pub fresh_retries: u32,
     pub group: Option<GroupId>,
     pub deps: Vec<Dep>,
+    /// The node of one load this item belongs to ([`Coordinator::take_closed`]): every key of
+    /// a step loaded together, and the `parallel()` branches they start.
+    pub tag: Tag,
 }
 
 // ─── Parallel group ───────────────────────────────────────────────────────────
@@ -391,9 +400,33 @@ pub struct Coordinator {
     unassigned: Vec<(String, String)>,
     /// The number the next such call's id is made from.
     next_unassigned: u64,
+    /// How many calls [`Self::settle_calls`] has settled: the calls of earlier loads.
+    calls_settled: usize,
+    /// The items of each tag, and how many of them are not terminal yet.
+    tag_items: HashMap<Tag, Vec<ItemId>>,
+    tag_open: HashMap<Tag, usize>,
+    /// Tags whose items are all terminal, not yet taken by [`Self::take_closed`].
+    closed: Vec<Tag>,
+    /// The tags made since [`Self::take_closed`] last looked: one of them may have been given
+    /// no item, and only these are looked at, never every open tag (#1237).
+    unchecked: Vec<Tag>,
+    /// Tags looked at by the calls a run makes for every node that ends
+    /// ([`Self::take_closed`], [`Self::open_tags`]): [`Self::tag_work`].
+    tag_work: u64,
+    /// The tags made since [`Self::take_loaded`] was last called, with their node.
+    loaded: Vec<(Tag, String)>,
+    /// The item of each display id that is loaded and not released: a later load resolves
+    /// its inputs against the items of earlier ones, so a key waits for the same key of an
+    /// input that is still running, not for the whole of it (#1192).
+    by_display: HashMap<String, ItemId>,
+    /// Items that depend on an item of an earlier load. Such an input's artifact is written
+    /// into the item when the input ends: the earlier load may be released before the item
+    /// is dispatched.
+    foreign: HashSet<ItemId>,
     /// ID generators.
     next_item_id: u64,
     next_group_id: u64,
+    next_tag: u32,
 }
 
 /// One call of a batched node's function (RFC-0013): keys that are leased to one worker
@@ -527,8 +560,18 @@ impl Coordinator {
             batched: HashSet::new(),
             unassigned: Vec::new(),
             next_unassigned: 0,
+            calls_settled: 0,
+            tag_items: HashMap::new(),
+            tag_open: HashMap::new(),
+            closed: Vec::new(),
+            unchecked: Vec::new(),
+            tag_work: 0,
+            loaded: Vec::new(),
+            by_display: HashMap::new(),
+            foreign: HashSet::new(),
             next_item_id: 0,
             next_group_id: 0,
+            next_tag: 0,
         }
     }
 
@@ -635,7 +678,7 @@ impl Coordinator {
     /// The batched nodes of this phase that leave out what a call returns for keys outside it
     /// (`extra_keys="drop"`, #668), by base id.
     pub fn drop_extra_keys(&mut self, nodes: HashSet<String>) {
-        self.drop_extra = nodes;
+        self.drop_extra.extend(nodes);
     }
 
     /// Whether `id`'s node declares `extra_keys="drop"`.
@@ -646,7 +689,7 @@ impl Coordinator {
     /// The batched nodes of this phase that declare the columns each key's rows are sorted
     /// by (`sort_by=`, #1184), by base id.
     pub fn sort_by(&mut self, nodes: HashMap<String, Vec<String>>) {
-        self.sort_by = nodes;
+        self.sort_by.extend(nodes);
     }
 
     /// The `sort_by=` columns of `id`'s node, if it declares any.
@@ -698,6 +741,159 @@ impl Coordinator {
         self.items.keys().all(|id| {
             self.done.contains(id) || self.failed.contains_key(id) || self.skipped.contains(id)
         })
+    }
+
+    // ─── Tags: what a run waits for ───────────────────────────────────────
+
+    /// A new tag for the items of `node` in the load being made.
+    pub(super) fn open_tag(&mut self, node: &str) -> Tag {
+        let tag = Tag(self.next_tag);
+        self.next_tag += 1;
+        self.tag_open.insert(tag, 0);
+        self.tag_items.insert(tag, Vec::new());
+        self.unchecked.push(tag);
+        self.loaded.push((tag, node.to_string()));
+        tag
+    }
+
+    /// Count a new item under its tag.
+    pub(super) fn tag_item(&mut self, tag: Tag, id: ItemId) {
+        self.tag_items.entry(tag).or_default().push(id);
+        *self.tag_open.entry(tag).or_default() += 1;
+    }
+
+    /// `id` has just become terminal (done, failed for good, or skipped): its tag closes when
+    /// it was the last of its items.
+    pub(super) fn terminal(&mut self, id: ItemId) {
+        let Some(tag) = self.items.get(&id).map(|item| item.tag) else {
+            return;
+        };
+        if let Some(open) = self.tag_open.get_mut(&tag) {
+            *open = open.saturating_sub(1);
+            if *open == 0 {
+                self.tag_open.remove(&tag);
+                self.closed.push(tag);
+            }
+        }
+    }
+
+    /// The tags made by the loads since this was last called, each with its node's base id.
+    pub fn take_loaded(&mut self) -> Vec<(Tag, String)> {
+        std::mem::take(&mut self.loaded)
+    }
+
+    /// Whether a tag closed that [`Self::take_closed`] has not handed out.
+    pub fn has_closed(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
+    /// The tags whose items all became terminal since this was last called, in the order
+    /// they closed. A tag with no item (every key of its node was left out) closes at once.
+    pub fn take_closed(&mut self) -> Vec<Tag> {
+        // A tag gets its items in the load that made it, and one that has items closes in
+        // `terminal`. So the only tags to find here are those made since the last call, which
+        // keeps this off the open tags: it is called once for every node that ends.
+        for tag in std::mem::take(&mut self.unchecked) {
+            self.tag_work += 1;
+            if self.tag_open.get(&tag) == Some(&0) {
+                self.tag_open.remove(&tag);
+                self.closed.push(tag);
+            }
+        }
+        std::mem::take(&mut self.closed)
+    }
+
+    /// How many tags [`Self::take_closed`] and [`Self::open_tags`] have looked at. A run
+    /// reads its nodes as they end, so this stays near the number of nodes loaded; it grew
+    /// with their square while each call walked the open tags (#1237). The run reports it
+    /// (`BARCA_TRACE_TIMING`, `run_loop_work`) and `scripts/perf-gate.py` holds it.
+    pub fn tag_work(&self) -> u64 {
+        self.tag_work
+    }
+
+    /// Whether a tag is open: something loaded is not over.
+    pub fn has_open(&self) -> bool {
+        !self.tag_open.is_empty()
+    }
+
+    /// The tags that have not closed: what a run that ends early (cancelled, a pool that
+    /// failed) still reads the finished items of.
+    ///
+    /// It walks every open tag: for the end of a run, not for each node that ends (#1237).
+    pub fn open_tags(&mut self) -> Vec<Tag> {
+        self.tag_work += self.tag_open.len() as u64;
+        let mut tags: Vec<Tag> = self.tag_open.keys().copied().collect();
+        tags.sort();
+        tags
+    }
+
+    /// The items of `tag`, in the order they were loaded (`parallel()` branches after).
+    pub fn items_of(&self, tag: Tag) -> &[ItemId] {
+        self.tag_items.get(&tag).map_or(&[], Vec::as_slice)
+    }
+
+    /// Forget the items of `tags`, all terminal and read: a run keeps one coordinator, and
+    /// what it holds of a load goes when the load is over, as a phase's coordinator used to
+    /// (#655). An item of a later load that reads one of these was given its artifact when
+    /// that one ended ([`Self::hand_over`]), so nothing left refers to them.
+    pub fn release(&mut self, tags: &[Tag]) {
+        for tag in tags {
+            self.tag_open.remove(tag);
+            for id in self.tag_items.remove(tag).unwrap_or_default() {
+                if !self.is_terminal(id) {
+                    continue;
+                }
+                let Some(item) = self.items.remove(&id) else {
+                    continue;
+                };
+                let display = item.step_id.display();
+                if self.output_by_display.get(&display) == Some(&id) {
+                    self.output_by_display.remove(&display);
+                }
+                if self.by_display.get(&display) == Some(&id) {
+                    self.by_display.remove(&display);
+                }
+                self.foreign.remove(&id);
+                for dep in &item.deps {
+                    self.gates.remove(&dep.upstream);
+                    self.dependents.remove(&dep.upstream);
+                }
+                if let Some(group) = item.group {
+                    self.groups.remove(&group);
+                }
+                self.dependents.remove(&id);
+                self.done.remove(&id);
+                self.failed.remove(&id);
+                self.skipped.remove(&id);
+                self.outputs.remove(&id);
+                self.first_attempt_at.remove(&id);
+                self.failure_clocks.remove(&id);
+                self.failure_phases.remove(&id);
+                self.explicit_skips.remove(&id);
+                self.worker_failures.remove(&id);
+                self.member_gates.remove(&id);
+                if let Some(call) = self.call_of.remove(&id) {
+                    let call = &mut self.calls[call];
+                    call.members = Vec::new();
+                    call.counted = HashSet::new();
+                }
+            }
+        }
+    }
+
+    /// The recorded output of `id`, if it finished.
+    pub fn output(&self, id: ItemId) -> Option<&barca_proc::protocol::ArtifactRef> {
+        self.outputs.get(&id).map(|artifact| &**artifact)
+    }
+
+    /// Why `id` failed for good, if it did.
+    pub fn failure(&self, id: ItemId) -> Option<&str> {
+        self.failed.get(&id).map(String::as_str)
+    }
+
+    /// Whether `id` was skipped: an input of it failed, or its task said to skip it.
+    pub fn was_skipped(&self, id: ItemId) -> bool {
+        self.skipped.contains(&id)
     }
 
     /// Return a reference to an item.

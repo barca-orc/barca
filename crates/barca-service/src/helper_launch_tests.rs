@@ -25,7 +25,7 @@ fn every_helper_launch_forwards_resolved_storage_options() {
         (include_str!("values.rs"), "barca._value"),
         (include_str!("sql.rs"), "barca._sql"),
         (
-            include_str!("../../barca-store/src/transfer.rs"),
+            include_str!("../../barca-store/src/transfer/client.rs"),
             "barca._transfer",
         ),
     ] {

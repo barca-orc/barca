@@ -46,7 +46,7 @@ crates/
     io_loop.rs, wire.rs       worker pool, leased batches; compact wire tables
     cost.rs                   measured step cost and batch sizing
   barca-store/src/            what is kept on disk, in the store and in one feature's tables
-    transfer.rs, backup.rs    remote store: artifact transfer, and backups of the metadata DB
+    transfer/, backup.rs      remote store: artifact transfer, and backups of the metadata DB
     store_sync.rs             a run's link to the store: upload results, fetch remote inputs, wait at the end
     gc/, ledger.rs, pins.rs   the cache limit; a server's ledger; pinned inputs
     results.rs                what a command returns (serde types shared by the CLI and the server)
@@ -113,8 +113,14 @@ manifests keep this shape and which crates link libsql.
 2. **Graph.** `link.rs` resolves each input to the node it means and `dag.rs` builds a petgraph
    graph from the result; together they reject cycles, unknown inputs, a sensor with inputs, a
    task used as an input to an asset or sensor, and two nodes with the same id.
-3. **Plan.** `planner.rs` splits the part of the graph the target needs into phases. A phase is
-   a set of steps whose inputs are available when it starts.
+3. **Plan.** `planner.rs` splits the part of the graph the target needs into phases. A phase
+   ends where a step needs the whole result of an earlier one before it can be planned: the keys
+   of a `partitions_from` source, every key a `collect()` gathers, a sensor's output. Inside a
+   phase each step, and each key of a partitioned step, starts as soon as its own inputs are
+   done. A run does not finish one phase before it starts the next: a step of a later phase is
+   prepared and started when the steps it reads are over, while the rest of the earlier phases
+   still runs. A step that reads another key for key does not wait for all of it either: each
+   key starts when its own key is done, also in a batched step whose calls are known in advance.
 4. **Cache check.** Each asset's run hash is looked up in the metadata database. A hit is
    served from its artifact file. Sensors and tasks always run.
 5. **Execute.** Steps that need to run go on a ready queue. A pool of Python workers, one per
@@ -182,7 +188,7 @@ materialization by `barca pin`), and for `barca serve`
 that queue is paused) and `schedule_ticks` (what each due tick of a schedule decided and what
 its run did with each target; the newest 1,000 per schedule, none older than 14 days).
 
-Artifacts are files at `.barca/artifacts/{node}/{run_hash}{ext}`, in json, pickle, parquet or CSV.
+Artifacts are files at `.barca/artifacts/{asset}/{hh}/{run_hash}{ext}`, in json, pickle, parquet or CSV.
 They are cached by run hash: the hash covers the function's code, the helper code it reaches
 and its inputs, not the bytes of the result. A step's result is always written to a file, and
 the next step reads that file.
@@ -194,7 +200,8 @@ puts one back. See [Remote storage](/reference/remote-storage/).
 ## Dependencies
 
 - **Rust**: `ruff_python_parser`, `petgraph`, `libsql`, `serde`, `sha2`, `tokio`, `croner`,
-  `clap`, `toml`; the server adds `axum`, `notify`, `chrono-tz` and `rust-embed`.
+  `clap`, `toml`, `jiff` (the bundled time zone database); the server adds `axum`, `notify`
+  and `rust-embed`.
 - **Python**: 3.12 or later, standard library only. Extras: `parquet`, `fast` (orjson), and
   `s3`, `r2`, `gcs`, `azure`, `remote` (fsspec and the store's client).
 - **Build**: maturin packages the binary and the Python package into one wheel. Since 0.22.0

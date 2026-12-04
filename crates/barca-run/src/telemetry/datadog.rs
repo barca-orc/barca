@@ -26,7 +26,10 @@
 //! ([`QUEUE_TRACES`]): when the Agent cannot keep up a step's trace is dropped and counted,
 //! never waited for, and a run's memory does not grow with its steps' spans. The run's trace
 //! goes at the end of the run ([`Integration::export`]), after the queue has drained (bounded
-//! by [`FLUSH_TIMEOUT`]), with any step the live path did not send. Each request goes to the
+//! by [`FLUSH_TIMEOUT`]), with any step the live path did not send. A step's trace that did
+//! not reach the Agent, for whichever reason (the queue was full, its request failed, or it was
+//! still waiting when the run's wait ended), is counted on the run's span and said on stderr
+//! ([`Lost`]). Each request goes to the
 //! Agent's trace intake as JSON over plain HTTP, the same place `ddtrace` sends to, so nothing
 //! but the Agent is needed.
 //!
@@ -237,6 +240,29 @@ struct Live {
     /// Traces dropped because [`QUEUE_TRACES`] were already waiting, and the first of them.
     dropped: AtomicUsize,
     first_dropped: Mutex<Option<String>>,
+    /// Traces in a request that failed: the Agent refused it, could not be reached or did not
+    /// answer in time. They are not sent again.
+    failed: AtomicUsize,
+    /// The end of the run stopped waiting: what is still queued is discarded, not sent.
+    abandoned: AtomicBool,
+}
+
+/// The step traces of a run that did not reach the Agent, by why.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Lost {
+    /// Dropped when they were queued: [`QUEUE_TRACES`] were already waiting.
+    pub queue_full: usize,
+    /// In a request that failed.
+    pub failed: usize,
+    /// Still queued, or in a request the Agent had not answered, when the end of the run
+    /// stopped waiting ([`FLUSH_TIMEOUT`]).
+    pub unsent: usize,
+}
+
+impl Lost {
+    pub(crate) fn total(self) -> usize {
+        self.queue_full + self.failed + self.unsent
+    }
 }
 
 impl Live {
@@ -263,6 +289,25 @@ impl Live {
                 return;
             }
             idle.await;
+        }
+    }
+
+    /// The end of the run: wait up to `wait` for the queue to drain, then give up on what is
+    /// left. Says what did not reach the Agent.
+    async fn settle(&self, wait: Duration) -> Lost {
+        let drained = tokio::time::timeout(wait, self.flush()).await.is_ok();
+        let unsent = if drained {
+            0
+        } else {
+            // The sender discards what is queued from here on: a `barca serve` run must not
+            // leave a sender behind it that is still working through a slow Agent's queue.
+            self.abandoned.store(true, Ordering::SeqCst);
+            self.pending.load(Ordering::SeqCst)
+        };
+        Lost {
+            queue_full: self.dropped.load(Ordering::SeqCst),
+            failed: self.failed.load(Ordering::SeqCst),
+            unsent,
         }
     }
 }
@@ -341,6 +386,11 @@ async fn deliver(
     mut rx: tokio::sync::mpsc::Receiver<Queued>,
 ) {
     while let Some(first) = rx.recv().await {
+        if live.abandoned.load(Ordering::SeqCst) {
+            // The run is over and stopped waiting; these were counted as not sent.
+            live.done(1);
+            continue;
+        }
         let mut bytes = first.trace.len();
         let mut batch = vec![first];
         while batch.len() < BATCH_TRACES && bytes < BATCH_BYTES {
@@ -366,6 +416,9 @@ async fn deliver(
             1 => format!("step {}", batch[0].node_id),
             n => format!("step {} and {} more", batch[0].node_id, n - 1),
         };
+        if result.is_err() {
+            live.failed.fetch_add(batch.len(), Ordering::SeqCst);
+        }
         super::delivered("datadog", &what, result);
         live.done(batch.len());
     }
@@ -422,6 +475,25 @@ fn report_dropped(run_id: &str, dropped: usize, first: Option<&str>) {
         barca_model::errln!(
             "[barca] warning: telemetry 'datadog' dropped {dropped} step traces of run \
              {run_id}{first}: {QUEUE_TRACES} were already waiting for the Agent"
+        );
+    }
+}
+
+/// Whether the last run ended with step traces the Agent had not taken, like [`DROPPING`].
+static UNSENT: AtomicBool = AtomicBool::new(false);
+
+/// Say once, when it starts, that runs end with step traces still waiting for the Agent. A
+/// request that failed has its own line ([`super::delivered`]), and a full queue
+/// [`report_dropped`]'s.
+fn report_undelivered(run_id: &str, lost: Lost) {
+    if lost.unsent == 0 {
+        UNSENT.store(false, Ordering::SeqCst);
+    } else if !UNSENT.swap(true, Ordering::SeqCst) {
+        barca_model::errln!(
+            "[barca] warning: telemetry 'datadog' dropped {} step traces of run {run_id}: \
+             the Agent had not taken them {}s after the run ended",
+            lost.unsent,
+            FLUSH_TIMEOUT.as_secs()
         );
     }
 }
@@ -576,8 +648,7 @@ impl Dispatch {
 
     /// The report of a step that failed for good.
     fn failed_report(&self, failure: &barca_compile::dispatch::StepFailure) -> StepReport {
-        let (error_type, error_message, error_traceback) =
-            crate::persist::exception_of(&failure.error);
+        let (error_type, error_message, error_traceback) = super::exception_of(&failure.error);
         let now = barca_model::time::unix_nanos(std::time::SystemTime::now()) as u64;
         // From the first attempt's start to the failure, retries and backoff inside.
         let (start, duration) = match (failure.error.started_unix_ns, failure.error.elapsed_seconds)
@@ -886,7 +957,7 @@ impl Datadog {
     }
 
     /// The run's own trace: its `barca.run` span, always kept (these are jobs, not sampled
-    /// requests). `dropped` counts the step traces the live path could not queue.
+    /// requests). `dropped` counts the step traces that did not reach the Agent ([`Lost`]).
     pub(crate) fn run_trace(&self, run: &RunReport, dropped: usize) -> Vec<u8> {
         self.trace_spans(
             vec![self.root_span(run, dropped)],
@@ -1065,12 +1136,12 @@ impl Integration for Datadog {
         Box::pin(async move {
             let (sent, dropped) = match take_live(&run.run_id) {
                 Some(live) => {
-                    let _ = tokio::time::timeout(FLUSH_TIMEOUT, live.flush()).await;
-                    let dropped = live.dropped.load(Ordering::SeqCst);
+                    let lost = live.settle(FLUSH_TIMEOUT).await;
                     let first = live.first_dropped.lock().ok().and_then(|f| f.clone());
-                    report_dropped(&run.run_id, dropped, first.as_deref());
+                    report_dropped(&run.run_id, lost.queue_full, first.as_deref());
+                    report_undelivered(&run.run_id, lost);
                     let sent = live.steps.lock().map(|s| s.clone()).unwrap_or_default();
-                    (sent, dropped)
+                    (sent, lost.total())
                 }
                 None => (HashSet::new(), 0),
             };

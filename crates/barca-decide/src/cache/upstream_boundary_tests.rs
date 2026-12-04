@@ -1,0 +1,477 @@
+use super::*;
+use barca_compile::planner::{ResourceConfig, StreamStep};
+
+const STATIC: &str = r#"
+from barca import asset, collect, partitions
+@asset(partitions={"k": partitions(["a", "b", "c"])})
+def part(k: str) -> str:
+    return k
+@asset(inputs={"values": collect(part)})
+def report(values: list) -> int:
+    return len(values)
+"#;
+
+fn planned(pool: usize) -> (Dag, Vec<Phase>) {
+    let nodes = barca_python::parse::extract_nodes(STATIC, "t.py").unwrap();
+    let dag = barca_python::link::build(&nodes).unwrap();
+    let plan = barca_compile::planner::plan_from_dag(
+        &dag,
+        &ResourceConfig {
+            pool_size: pool,
+            concurrency_groups: HashMap::new(),
+        },
+    );
+    (dag, plan.phases)
+}
+fn step(phases: &[Phase], base: &str) -> StreamStep {
+    phases
+        .iter()
+        .flat_map(|p| &p.streams)
+        .flat_map(|s| &s.steps)
+        .find(|s| s.step_id.base_id() == base)
+        .unwrap()
+        .clone()
+}
+fn partial_hashes() -> HashMap<String, String> {
+    HashMap::from([
+        ("t.py:part[k=a]".into(), "hash-a".into()),
+        ("t.py:part[k=c]".into(), "hash-c".into()),
+    ])
+}
+
+#[tokio::test]
+async fn partial_upstream_cannot_hit_a_persisted_partial_cache_row() {
+    let (dag, phases) = planned(2);
+    let consumer = step(&phases, "t.py:report");
+    let mut state = DecideState {
+        run_hashes: partial_hashes(),
+        ..Default::default()
+    };
+    for phase in &phases {
+        state.register_phase(phase);
+    }
+    let missing = "t.py:part[k=b]";
+    assert!(!state.run_hashes.contains_key(missing));
+    let definition = &dag
+        .get_node("t.py:report")
+        .unwrap()
+        .fingerprint
+        .definition_hash;
+    let partial = compute_run_hash(
+        definition,
+        None,
+        consumer.inputs.values(),
+        &state.run_hashes,
+        &HashMap::new(),
+        None,
+    );
+    let mut complete = state.run_hashes.clone();
+    complete.insert(missing.into(), "hash-b".into());
+    let full = compute_run_hash(
+        definition,
+        None,
+        consumer.inputs.values(),
+        &complete,
+        &HashMap::new(),
+        None,
+    );
+    assert_ne!(partial, full);
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = dir.path().join("incomplete.json");
+    std::fs::write(&artifact, "2").unwrap();
+    let output = OutputRef {
+        path: artifact.display().to_string(),
+        format: "json".into(),
+        size_bytes: 1,
+        elapsed_seconds: None,
+        content_hash: None,
+    };
+    let db_path = dir.path().join("metadata.db").display().to_string();
+    db::init_db(&db_path).await.unwrap();
+    db::persist_outputs(
+        &db_path,
+        &HashMap::from([("t.py:report".into(), output.clone())]),
+        &HashMap::from([("t.py:report".into(), partial.clone())]),
+    )
+    .await
+    .unwrap();
+    let cache = CacheReader::open(&db_path).await.unwrap();
+    let result = decide_step(
+        &dag,
+        &CachePolicy::CacheAware,
+        Some(&cache),
+        &mut state,
+        &consumer,
+    )
+    .await;
+    let error = match result {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("partial upstream hashes must not reach the cache"),
+    };
+    assert!(
+        error.contains("missing upstream run hash 't.py:part[k=b]'"),
+        "{error}"
+    );
+    assert!(!state.run_hashes.contains_key("t.py:report"));
+    assert!(!state.run_hashes.contains_key(missing));
+    // The tempting row exists; refusal happens before a consumer hash/cache decision.
+    assert_eq!(
+        lookup_in(Some(&cache), "t.py:report", &partial)
+            .await
+            .unwrap()
+            .path,
+        output.path
+    );
+}
+fn registered(phases: &[Phase]) -> DecideState {
+    let mut state = DecideState::default();
+    for phase in phases {
+        state.register_phase(phase);
+    }
+    state
+}
+
+#[test]
+fn missing_registration_and_wholly_absent_hashes_are_distinct() {
+    let (_, phases) = planned(2);
+    let consumer = step(&phases, "t.py:report");
+    let error = DecideState::default()
+        .require_upstream_hashes(&consumer)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no registered expanded steps"), "{error}");
+    let mut state = registered(&phases);
+    let error = state
+        .require_upstream_hashes(&consumer)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no upstream run hashes are available; first missing 't.py:part[k=a]'"),
+        "{error}"
+    );
+    state.run_hashes.insert("t.py:part[k=c]".into(), "c".into());
+    let error = state
+        .require_upstream_hashes(&consumer)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("missing upstream run hash 't.py:part[k=a]'"),
+        "{error}"
+    );
+}
+
+#[test]
+fn recovery_subsets_cannot_shrink_manifest_and_new_keys_invalidate_completeness() {
+    let (_, phases) = planned(1);
+    let consumer = step(&phases, "t.py:report");
+    let mut subset = phases.clone();
+    for st in subset
+        .iter_mut()
+        .flat_map(|p| &mut p.streams)
+        .flat_map(|s| &mut s.steps)
+    {
+        st.partition_keys.retain(|key| key.suffix() != "k=b");
+    }
+    // A legitimately selected subset defines its own complete manifest.
+    let mut selected = registered(&subset);
+    selected.run_hashes = partial_hashes();
+    selected.require_upstream_hashes(&consumer).unwrap();
+    assert!(selected.complete_upstreams.contains("t.py:part"));
+    // Additional expanded identities invalidate that memo; subset registration cannot undo it.
+    for phase in &phases {
+        selected.register_phase(phase);
+    }
+    for phase in &subset {
+        selected.register_phase(phase);
+    }
+    let error = selected
+        .require_upstream_hashes(&consumer)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("t.py:part[k=b]"), "{error}");
+    selected
+        .run_hashes
+        .insert("t.py:part[k=b]".into(), "b".into());
+    selected.require_upstream_hashes(&consumer).unwrap();
+}
+
+#[tokio::test]
+async fn complete_decisions_retain_hashes_across_worker_chunks() {
+    let mut reference = None;
+    for pool in [1, 2, 64] {
+        let (dag, phases) = planned(pool);
+        let mut state = DecideState::default();
+        for phase in &phases {
+            state.register_phase(phase);
+            for (_, st) in in_dependency_order(&dag, phase) {
+                decide_step(&dag, &CachePolicy::CacheAware, None, &mut state, st)
+                    .await
+                    .unwrap();
+            }
+        }
+        let consumer = step(&phases, "t.py:report");
+        let expected = compute_run_hash(
+            &dag.get_node("t.py:report")
+                .unwrap()
+                .fingerprint
+                .definition_hash,
+            None,
+            consumer.inputs.values(),
+            state.run_hashes(),
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(state.run_hashes["t.py:report"], expected);
+        let mut hashes: Vec<_> = state.run_hashes.into_iter().collect();
+        hashes.sort();
+        if let Some(previous) = &reference {
+            assert_eq!(&hashes, previous);
+        } else {
+            reference = Some(hashes);
+        }
+    }
+}
+
+const DERIVED: &str = r#"
+from barca import asset, collect, partitions_from
+@asset()
+def keys() -> list:
+    return ["a", "b", "c"]
+@asset(partitions={"k": partitions_from(keys)})
+def part(k: str) -> str:
+    return k
+@asset(partitions={"k": partitions_from(keys)}, inputs={"part": part})
+def aligned(k: str, part: str) -> str:
+    return part
+@asset(inputs={"values": collect(aligned)})
+def report(values: list) -> int:
+    return len(values)
+"#;
+
+fn derived(keys: &[&str], pool: usize) -> (Dag, Vec<Phase>) {
+    let dag =
+        barca_python::link::build(&barca_python::parse::extract_nodes(DERIVED, "t.py").unwrap())
+            .unwrap();
+    let plan = barca_compile::planner::plan_from_dag(
+        &dag,
+        &ResourceConfig {
+            pool_size: pool,
+            concurrency_groups: HashMap::new(),
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = dir.path().join("keys.json");
+    std::fs::write(&artifact, serde_json::to_string(keys).unwrap()).unwrap();
+    let outputs = HashMap::from([(
+        "t.py:keys".into(),
+        OutputRef {
+            path: artifact.display().to_string(),
+            format: "json".into(),
+            size_bytes: 0,
+            elapsed_seconds: None,
+            content_hash: None,
+        },
+    )]);
+    let phases = plan
+        .phases
+        .iter()
+        .map(|phase| {
+            barca_compile::dispatch::expand_pending_partitions(&dag, phase, &outputs, pool)
+                .phase
+                .unwrap_or_else(|| phase.clone())
+        })
+        .collect();
+    (dag, phases)
+}
+
+#[tokio::test]
+async fn aligned_key_present_does_not_allow_another_expanded_chunk_to_be_missing() {
+    for pool in [1, 2, 64] {
+        let (dag, phases) = derived(&["a", "b", "c"], pool);
+        let mut state = registered(&phases);
+        state.run_hashes = partial_hashes();
+        state.run_hashes.insert("t.py:keys".into(), "keys".into());
+        let consumer = step(&phases, "t.py:aligned");
+        let error = match decide_step(
+            &dag,
+            &CachePolicy::RefreshAll {
+                since: barca_model::time::now_secs_f64(),
+            },
+            None,
+            &mut state,
+            &consumer,
+        )
+        .await
+        {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("partial chunk accepted"),
+        };
+        assert!(error.contains("t.py:part[k=b]"), "{error}");
+        assert!(
+            !state
+                .run_hashes
+                .keys()
+                .any(|id| id.starts_with("t.py:aligned"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn expanded_previous_phases_and_zero_keys_preserve_actual_identities() {
+    for keys in [vec!["a", "b", "c"], vec![]] {
+        let mut reference = None;
+        for pool in [1, 2, 64] {
+            let (dag, phases) = derived(&keys, pool);
+            let mut state = DecideState::default();
+            for phase in &phases {
+                state.register_phase(phase);
+                for (_, st) in in_dependency_order(&dag, phase) {
+                    decide_step(&dag, &CachePolicy::CacheAware, None, &mut state, st)
+                        .await
+                        .unwrap();
+                }
+            }
+            if keys.is_empty() {
+                assert_eq!(
+                    state.expected_steps["t.py:part"],
+                    BTreeSet::from(["t.py:part".into()])
+                );
+                assert!(state.run_hashes.contains_key("t.py:part"));
+            }
+            let mut hashes: Vec<_> = state.run_hashes.into_iter().collect();
+            hashes.sort();
+            if let Some(previous) = &reference {
+                assert_eq!(&hashes, previous);
+            } else {
+                reference = Some(hashes);
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn bracketed_canonical_paths_register_complete_partition_identities() {
+    for file in [
+        "pipeline[old].py",
+        "folder[old]/pipeline.py",
+        "folder[old]/pipeline[old].py",
+    ] {
+        let nodes = barca_python::parse::extract_nodes(STATIC, file).unwrap();
+        let dag = barca_python::link::build(&nodes).unwrap();
+        let plan = barca_compile::planner::plan_from_dag(
+            &dag,
+            &ResourceConfig {
+                pool_size: 2,
+                concurrency_groups: HashMap::new(),
+            },
+        );
+        let upstream = format!("{file}:part");
+        let consumer_id = format!("{file}:report");
+        let consumer = step(&plan.phases, &consumer_id);
+        assert_eq!(consumer.inputs["values"], upstream);
+        let mut state = registered(&plan.phases);
+        for key in ["a", "c"] {
+            state
+                .run_hashes
+                .insert(format!("{upstream}[k={key}]"), format!("hash-{key}"));
+        }
+        let error = state
+            .require_upstream_hashes(&consumer)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("missing upstream run hash '{upstream}[k=b]'")),
+            "{error}"
+        );
+        state
+            .run_hashes
+            .insert(format!("{upstream}[k=b]"), "hash-b".into());
+        let expected = compute_run_hash(
+            &dag.get_node(&consumer_id)
+                .unwrap()
+                .fingerprint
+                .definition_hash,
+            None,
+            consumer.inputs.values(),
+            state.run_hashes(),
+            &HashMap::new(),
+            None,
+        );
+        let (decided, _) = decide_step(&dag, &CachePolicy::CacheAware, None, &mut state, &consumer)
+            .await
+            .unwrap();
+        assert_eq!(decided.run_hashes[&consumer_id], expected);
+        assert!(state.complete_upstreams.contains(&upstream));
+    }
+}
+
+const LEDGER: &str = r#"
+from barca import asset, sensor
+@asset()
+def a() -> int:
+    return 1
+@asset(inputs={"a": a})
+def b(a: int) -> int:
+    return a + 1
+@sensor()
+def s() -> int:
+    return 1
+@asset(inputs={"s": s})
+def c(s: int) -> int:
+    return s
+@asset(inputs={"c": c})
+def d(c: int) -> int:
+    return c
+"#;
+
+#[test]
+fn cone_keys_are_the_run_hashes_a_run_computes_except_below_a_sensor() {
+    let nodes = barca_python::parse::extract_nodes(LEDGER, "t.py").unwrap();
+    let dag = barca_python::link::build(&nodes).unwrap();
+    let phases = barca_compile::planner::plan_from_dag(
+        &dag,
+        &ResourceConfig {
+            pool_size: 2,
+            concurrency_groups: HashMap::new(),
+        },
+    )
+    .phases;
+    let keys: HashMap<String, String> = cone_keys(&dag, &phases).into_iter().collect();
+    let mut ids: Vec<&str> = keys.keys().map(String::as_str).collect();
+    ids.sort();
+    // `s` is a sensor (never a cache hit) and its output is part of `c`'s and `d`'s hashes.
+    assert_eq!(ids, ["t.py:a", "t.py:b"]);
+
+    // The decisions of a run compute the same hashes.
+    let mut state = DecideState::default();
+    for phase in &phases {
+        state.register_phase(phase);
+        for (_, step) in in_dependency_order(&dag, phase) {
+            if step.step_id.base_id() == "t.py:s" {
+                state.sensor_outputs.insert("t.py:s".into(), "out".into());
+            }
+            hash_step(&dag, &mut state, step).unwrap();
+        }
+    }
+    assert_eq!(keys["t.py:a"], state.run_hashes()["t.py:a"]);
+    assert_eq!(keys["t.py:b"], state.run_hashes()["t.py:b"]);
+
+    // Once the sensor has run, the phase that decides `c` asks for it.
+    let mut state = DecideState::default();
+    state.sensor_outputs.insert("t.py:s".into(), "out".into());
+    let mut asked = Vec::new();
+    for phase in &phases {
+        state.register_phase(phase);
+        asked.extend(phase_keys(&dag, phase, &state));
+        for (_, step) in in_dependency_order(&dag, phase) {
+            hash_step(&dag, &mut state, step).unwrap();
+        }
+    }
+    let asked: HashMap<String, String> = asked.into_iter().collect();
+    assert!(
+        !asked.contains_key("t.py:s"),
+        "sensors are never asked about"
+    );
+    for id in ["t.py:a", "t.py:b", "t.py:c", "t.py:d"] {
+        assert_eq!(asked[id], state.run_hashes()[id], "{id}");
+    }
+}

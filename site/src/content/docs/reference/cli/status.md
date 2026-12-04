@@ -532,8 +532,9 @@ run timing, what started a run), the rollup's keys, the JSON document, output li
 ### Partition inspection cost
 
 Local aligned partition chains can reuse validated execution evidence for current counts.
-The first availability check visits every selected artifact in bounded pages; unchanged
-observations can reuse that check for five seconds. Server status refreshes within the
+The first availability check visits every selected artifact in bounded pages of 1,024,
+each page's files checked on up to 16 threads (one `stat` per key: on a slow filesystem
+this is most of a cold read); unchanged observations can reuse that check for five seconds. Server status refreshes within the
 existing 30-second polling window, plus recomputation time, even without a database write.
 Remote stores, explicit key listings and invalid or unsupported evidence keep the full
 prediction path. Code, membership and failure changes still require matching current evidence.

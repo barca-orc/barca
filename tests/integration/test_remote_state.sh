@@ -72,11 +72,11 @@ print(conn.execute(\"SELECT COUNT(*) FROM materializations WHERE status='success
 [ "$ROWS" = "2" ] || { echo "FAIL: expected 2 materialization rows in the backup, got $ROWS"; exit 1; }
 
 echo "── artifacts are content-addressed under the shared root"
-ls "$SHARED"/default/artifacts/*numbers*/*.json > /dev/null 2>&1 \
+ls "$SHARED"/default/artifacts/*numbers*/*/*.json > /dev/null 2>&1 \
     || { echo "FAIL: no content-addressed artifact for numbers"; ls -R "$SHARED"; exit 1; }
 
 echo "── workers wrote locally; the store copy was uploaded and recorded"
-ls "$TMP"/machine-a/.barca/artifacts/*numbers*/*.json > /dev/null 2>&1 \
+ls "$TMP"/machine-a/.barca/artifacts/*numbers*/*/*.json > /dev/null 2>&1 \
     || { echo "FAIL: no local artifact on machine A"; ls -R "$TMP/machine-a/.barca"; exit 1; }
 grep -q "uploaded 2 artifacts" "$TMP/machine-a/stderr-a.log" \
     || { echo "FAIL: no upload summary on A"; cat "$TMP/machine-a/stderr-a.log"; exit 1; }
@@ -103,7 +103,7 @@ grep -q '"sum":6' "$TMP/machine-b/result-b.json" \
     || { echo "FAIL: machine B did not resolve the cached value"; cat "$TMP/machine-b/result-b.json"; exit 1; }
 
 echo "── it fetched only what it read (the final output), uploaded nothing"
-ls "$TMP"/machine-a/.barca/artifacts/*total*/*.json > /dev/null 2>&1 \
+ls "$TMP"/machine-a/.barca/artifacts/*total*/*/*.json > /dev/null 2>&1 \
     || { echo "FAIL: final output not fetched"; ls -R "$TMP/machine-a/.barca"; exit 1; }
 if ls "$TMP"/machine-a/.barca/artifacts/*numbers* > /dev/null 2>&1; then
     echo "FAIL: an intermediate it never read was fetched"; exit 1
@@ -178,7 +178,7 @@ rm -rf "$TMP/machine-e/.barca/artifacts"
     || { cat "$TMP/machine-e/shard-f.log"; exit 1; }
 grep -q '"steps_executed":0' "$TMP/machine-e/shard-f.json" \
     || { echo "FAIL: should be a full cache hit"; cat "$TMP/machine-e/shard-f.json" "$TMP/machine-e/shard-f.log"; exit 1; }
-ls "$TMP"/machine-e/.barca/artifacts/*universe*/*.json > /dev/null 2>&1 \
+ls "$TMP"/machine-e/.barca/artifacts/*universe*/*/*.json > /dev/null 2>&1 \
     || { echo "FAIL: partition source not fetched"; ls -R "$TMP/machine-e/.barca"; exit 1; }
 (cd "$TMP/machine-e" && $BARCA run fan fanout.py --agent > fan-e.json 2> fan-e.log) \
     || { cat "$TMP/machine-e/fan-e.log"; exit 1; }
@@ -226,7 +226,7 @@ PYEOF
         || { echo "FAIL: rerun after fixing the store failed"; cat "$TMP/machine-g/rerun-g.log"; exit 1; }
     grep -q "uploaded 1 pending result" "$TMP/machine-g/rerun-g.log" \
         || { echo "FAIL: rerun did not retry the pending upload"; cat "$TMP/machine-g/rerun-g.log"; exit 1; }
-    ls "$SHARED"/default/artifacts/*unshippable*/*.json > /dev/null 2>&1 \
+    ls "$SHARED"/default/artifacts/*unshippable*/*/*.json > /dev/null 2>&1 \
         || { echo "FAIL: rerun did not upload the artifact"; exit 1; }
     python3 -c "
 import json, sqlite3

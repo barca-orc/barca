@@ -560,6 +560,8 @@ mod duration_tests {
     /// A sparse partitioned node must not walk other nodes' entire histories.
     #[tokio::test]
     async fn recent_durations_skip_unrelated_history_for_sparse_nodes() {
+        // The time measured below is the lookup's, not a wait for another test's operation.
+        super::isolate_thread();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("metadata.db").display().to_string();
         super::init_db(&path).await.unwrap();

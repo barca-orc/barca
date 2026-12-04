@@ -56,8 +56,8 @@ def main() -> int:
             "sha256": expected,
         }
 
-        _timed(lambda: _transfer._sha256(path))  # warm the page cache
-        hash_s = min(_timed(lambda: _transfer._sha256(path)) for _ in range(3))
+        _timed(lambda: _transfer._local_sha256(path))  # warm the page cache
+        hash_s = min(_timed(lambda: _transfer._local_sha256(path)) for _ in range(3))
         # A matching copy is kept: no download, so this is the hash plus one stat.
         keep_s = min(_timed(lambda: _transfer._transfer(msg)) for _ in range(3))
 

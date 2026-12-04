@@ -16,17 +16,21 @@ thiserror = "2"
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 dashmap = "6"
-notify = "8"
+notify = "9"
 tower = { version = "0.5", features = ["util"] }
-toml = "0.8"
+toml = "1"
 # Outgoing HTTPS (Slack webhooks; the `--server` client). rustls with the ring provider, never
 # native-tls; no default features, so no HTTP/2, proxy discovery, cookies or decompression.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3"
-sha2 = "0.10"
+sha2 = "0.11"
 chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = "0.10.4"
+# The IANA time zone database for `--timezone <name>`, bundled always (never the machine's
+# zoneinfo): one table of bytes read when a named zone is asked for. chrono-tz above is a test
+# dependency only: its tables are 32,000 relocated entries, a megabyte of every process (#1231).
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 croner = "3.0.1"
 futures = "0.3"
 libc = "0.2"

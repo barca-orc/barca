@@ -64,6 +64,13 @@ pipeline.py:scored[3 keys]          success  1         0.2s  189 MB    -        
 - **Only keys that need to run are grouped.** With a keyed sensor where 3 of 200k retailers
   changed, `batch="all"` makes one call with 3 keys; a call whose keys are all cached makes no
   step, and a partly cached group runs its stale keys together.
+- **When a call starts.** A batched step that reads a step partitioned like it does not wait
+  for every key of that step when its calls are known without them: with `batch=1`,
+  `batch="all"`, `batches([...])` (not `strict`) and `batches_by(f)` (no `max_size`), each call
+  starts when its own keys are done in the input, and a key whose input failed is left out of
+  its call (the call runs with the others; no call runs when none is left). With `batch=20`,
+  `max_size=` or `strict=True`, which keys share a call depends on which keys run, so the calls
+  are formed once every key of the input is over (#1192).
 - **`batches(<expression>)`**: a literal list is read without importing anything; any other
   expression is evaluated when barca loads the pipeline, with the project importable, as for
   `partitions(<expression>)`; one that raises is a load error naming the node (exit 2; under
@@ -112,7 +119,7 @@ The function returns either:
   rewritten sorted, one extra pass over that key. Either way the sort about doubles the write:
   one key of a million rows and four columns took 102-112 ms against 53 ms unsorted with 32
   DuckDB threads, and 154-166 ms against 73 ms with 4; the extra pass took 101-103 ms and
-  136-149 ms (barca 0.39.4, DuckDB 2.0.0, `benchmarks/RESULTS.md`).
+  136-149 ms (barca 0.39.4, DuckDB 2.0.0, `benchmarks/HISTORY.md`).
 - **`sort_by=["col", ...]`** beside `batch=` (on `@asset` and `@task`, 0.51.1) sorts each key's
   rows by those columns only, in that order, instead of by every column. It applies to the
   tables DuckDB splits (a DuckDB relation, a polars or Arrow table); a dict and a pandas frame
@@ -207,8 +214,10 @@ def scored(retailer: list[str], cleaned: dict[str, pd.DataFrame]) -> dict:
   second pass that rewrites, sorted, a key the write could not leave in one sorted file) and
   `split_empty_keys` (keys with no rows); they are 0 for a dict or a pandas frame. The keys of
   a call with no rows hold the same empty table: it is encoded once per call and its bytes
-  copied for the others, the same bytes an encode of each gives. Hashing each file and
-  reading its footer for the row count are part of `write_seconds` and not split out. `compute` is the function call. A lazy table input is read during
+  copied for each of them, the same bytes an encode of each gives; their size, hash and row
+  count are the encoded table's and are not read again (0.52.0). Each key's file is renamed
+  from the split's staging directory onto its artifact path, one rename per key. Hashing each
+  file and reading its footer for the row count are part of `write_seconds` and not split out. `compute` is the function call. A lazy table input is read during
   it, and a returned DuckDB relation runs during `split`, so read the two together for such a
   step. `write` is writing and hashing each key's artifact and preparing its sinks; publishing
   them happens outside the call (`sink_seconds`).
@@ -243,6 +252,21 @@ def scored(retailer: list[str], cleaned: dict[str, pd.DataFrame]) -> dict:
   first line of the first failure the call reported. The line is on stderr and in `barca logs
   RUN_ID`. In JSON, `batch_execution.retried_calls` counts these calls and `retried` lists the
   first 50: `{keys, failed, again, next_calls, next_size, seconds, error}`.
+- **A node whose calls were divided** (0.52.0) says what that came to at the end of the run,
+  after the `batch:` lines, on stderr in every output mode (with or without `--agent`, a
+  progress bar or `--json`) and in `barca logs RUN_ID`: `[barca] batch:<node> 3 calls divided
+  after a failure (failed with 8 down to 4 keys in 3 calls, 0.4s); 8 keys succeeded, 0 failed;
+  first error: RuntimeError: expression depth exceeded (the same in all 3 calls) | succeeded
+  only in smaller calls: this may be a size-dependent failure`. The sizes are the largest and
+  smallest calls in which a key failed (a call of one key that failed for good included), the
+  seconds those calls took, and the keys written and failed in the end. When no key failed in
+  the end, the step succeeded only because its calls were made smaller: a failure that depends
+  on the size of the call (a query that grows with the keys, a memory limit) passes unseen
+  otherwise. The run's exit code does not change. In JSON, `batch_execution.divided` holds the
+  same: `{calls, failed_calls, largest_failed, smallest_failed, failed_seconds,
+  same_error_calls, keys_succeeded, keys_failed, first_error}` (`first_error` at most 300
+  characters); it is absent when no call was divided. The division itself is unchanged: a
+  call whose every half fails with the same error is still divided down to one key.
 - **What is not in the phases:** a call that wrote no key (it raised, timed out, or every key
   failed) is not in `calls` or the phase totals. `abandoned_calls` and `abandoned_seconds` count
   those calls and their time, from the dispatch of the call to its last key's report, and the

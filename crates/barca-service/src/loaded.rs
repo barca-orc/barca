@@ -40,36 +40,40 @@ pub async fn status(
     Ok(result)
 }
 
-/// SQL reuses this prediction instead of loading the DAG or interpreting keys again.
-pub(crate) async fn status_with_membership(
-    cfg: &crate::config::ResolvedConfig,
-    target_names: &[String],
+/// The project's graph, for a command that asks more than one question of it (`barca sql`).
+pub(crate) async fn graph(
     file_args: &[String],
     python: &std::path::Path,
-    sample: usize,
-    shape: bool,
-) -> Result<
-    (
-        StatusResult,
-        crate::cache::ExpandedMembership,
-        crate::dag::Dag,
-    ),
-    BarcaError,
-> {
+) -> Result<crate::dag::Dag, BarcaError> {
+    crate::load::build_dag(file_args, python).await
+}
+
+/// The status of `target_ids`' upstream cones (the whole graph without targets) over a graph
+/// already loaded, with the partition membership the prediction expanded: SQL reuses it
+/// instead of interpreting keys again. `health` attaches each node's health, which
+/// `barca.nodes` prints and no view reads.
+pub(crate) async fn status_of(
+    cfg: &crate::config::ResolvedConfig,
+    target_ids: &[String],
+    dag: &crate::dag::Dag,
+    python: &std::path::Path,
+    health: bool,
+) -> Result<(StatusResult, crate::cache::ExpandedMembership), BarcaError> {
     let t0 = std::time::Instant::now();
-    let dag = crate::load::build_dag(file_args, python).await?;
-    trace_since("status: load", t0);
     let (mut result, membership) =
-        status_from_dag_with_membership(cfg, target_names, &dag, python, sample, shape).await?;
-    crate::health::attach_from_db(
-        &mut result,
-        &dag,
-        cfg,
-        &crate::schedule::Zone::Local,
-        chrono::Utc::now(),
-    )
-    .await?;
-    Ok((result, membership, dag))
+        status_from_dag_with_membership(cfg, target_ids, dag, python, 0, false).await?;
+    trace_since("status: decided", t0);
+    if health {
+        crate::health::attach_from_db(
+            &mut result,
+            dag,
+            cfg,
+            &crate::schedule::Zone::Local,
+            chrono::Utc::now(),
+        )
+        .await?;
+    }
+    Ok((result, membership))
 }
 
 /// `barca status --rollup` on this machine: the status of the targets' upstream cones (the

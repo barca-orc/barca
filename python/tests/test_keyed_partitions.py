@@ -356,15 +356,18 @@ def test_a_scheduled_tick_runs_only_the_changed_keys(tmp_path):
         serve.settle(2)
         assert calls(tmp_path) == ["cleaned r2", "scored r2"]
         # The run history of that tick: three steps ran (the sensor and one key of each
-        # asset), the other eight keys were served from cache.
-        runs = serve.get("/runs?limit=1000")["runs"]
+        # asset), the other eight keys were served from cache. Finished runs only: the
+        # schedule keeps ticking, and a tick in flight is listed as `running` with its ten
+        # cached keys counted before the sensor's own row is (`steps_executed` 0).
+        runs = [r for r in serve.get("/runs?limit=1000")["runs"] if r["status"] not in served.LIVE]
         tick = next(r for r in runs if r.get("steps_executed") == 3)
         assert tick["steps_cached"] == 8, tick
-        assert all(
-            r.get("steps_executed") == 1
+        odd = [
+            r
             for r in runs
-            if r is not tick and r.get("steps_cached") == 10
-        )
+            if r is not tick and r.get("steps_cached") == 10 and r.get("steps_executed") != 1
+        ]
+        assert not odd, odd
 
 
 def test_datadog_reports_a_trace_per_key_that_ran_and_none_for_the_cached_ones(project):

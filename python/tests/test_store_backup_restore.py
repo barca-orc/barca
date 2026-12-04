@@ -69,7 +69,7 @@ def artifact(base: Path, node: str) -> Path:
     (path,) = [
         p
         for p in base.rglob("*.json")
-        if f"--{node}" in p.parent.name or p.parent.name.endswith(node)
+        if f"--{node}" in p.parent.parent.name or p.parent.parent.name.endswith(node)
     ]
     return path
 

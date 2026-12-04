@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 3. Status: measured regression budgets and approved targets, separated below.
+Specification version: 6. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -55,27 +55,79 @@ warm-up/seed treatment, sample count and concurrent load. Preserve failed sample
 
 `scripts/perf-gate.py` runs in the `perf` job of CI's merge tier, so a merge group over these
 limits does not reach `main`. It runs against the wheel CI builds (the `fast` Cargo profile, no
-whole-program LTO) on a shared 4-CPU runner and takes a few seconds:
+whole-program LTO) on a shared runner and takes a few seconds a check, the last one about half
+a minute:
 
-| Check | Limit | Reference measurement (2026-11-04, `fast` wheel, Ryzen AI MAX+ 395, load 3.1-3.2) |
+| Check | Limit | Reference measurement (2026-12-03, `fast` wheel, Ryzen AI MAX+ 395, load 22-25, three runs of the gate) |
 | --- | --- | --- |
-| Trivial pipeline (`benchmarks/trivial`, `get --refresh-all`), median wall of 15 runs | <150 ms | 38.8-41.0 ms |
-| Same, median coordinator CPU | <50 ms ([resources](resources.md) ordinary-overhead target) | 9.2-9.8 ms |
-| Same, coordinator peak in every run | <19,531 KiB ([resources](resources.md) simple coordination) | 16.7 MiB |
-| `incremental_dag/bench.py`, 5,000 keys, every warm one-key and unchanged run: coordinator peak | <19,531 KiB | 16.9 MiB |
-| Same, coordinator CPU | <40 ms | 13.7-18.0 ms |
-| Long-lived database: 300 partition keys, each with 200 times its history (60k rows, a seventh of the copies failed), every key missed: median plan-reasons lookup of 3 runs (`BARCA_TRACE_TIMING`'s `plan reasons so far`) | <25 ms | 1.6-2.3 ms (2026-11-17, load ~30; 76-87 ms before #1009) |
+| Trivial pipeline (`benchmarks/trivial`, `get --refresh-all`), median wall of 15 runs | <150 ms | 65.4-66.9 ms (38.8-41.0 ms on 2026-11-04 at load 3) |
+| Same, median coordinator CPU | <50 ms ([resources](resources.md) ordinary-overhead target) | 10.9-11.7 ms |
+| Same, coordinator peak in every run | <19,531 KiB ([resources](resources.md) simple coordination) | 16,884-17,352 KiB (16.5-16.9 MiB) over 90 runs |
+| `incremental_dag/bench.py`, 5,000 keys, every warm one-key and unchanged run: coordinator peak | <19,531 KiB | 17,424-18,324 KiB (17.0-17.9 MiB) over 24 runs |
+| Same, coordinator CPU | <40 ms | 15.4-17.4 ms |
+| Long-lived database: 300 partition keys, each with 200 times its history (60k rows, a seventh of the copies failed), every key missed: median plan-reasons lookup of 3 runs (`BARCA_TRACE_TIMING`'s `plan reasons so far`) | <25 ms | 1.8-2.7 ms (76-87 ms before #1009) |
+| Unpartitioned DAG from scratch (`benchmarks/scale/generate.py dag`, layers of 50 assets that do no work), 4 workers, 2,000 and 20,000 nodes: what the run loop looked at to follow its nodes, per node read (`BARCA_TRACE_TIMING`'s `run_loop_work`) | <10 in both runs | 4.98 and 5.00 in every run (2026-12-04; the count does not depend on the machine); 155 at 300 nodes and 2,505 at 5,000 with one of the walks of #1237 put back |
+| Same runs, the backstop: coordinator CPU per node that ends over the first quarter of the 20,000-node run, against the CPU per node of the 2,000-node run (`run_until_closed_done` marks) | ratio <4 | 1.09-1.79 over eight runs pinned to 4, 8 and 32 CPUs (load 3-9); 0.55.0, the last build with the walks: 5.1 and 6.8 pinned to 4 CPUs |
+
+The memory limit is the [resources](resources.md) target itself. It was 20,480 KiB for 0.54.0
+alone, when the peak of the warm one-key run on the CI runner had grown from 18,872 KiB at
+0.53.0 to 19,168-19,804 KiB and the check failed at random; with the time zone tables gone
+(#1231) the same build measures 1.7 MB less, and the worst of the runs above is 1,207 KiB
+under the limit, against a spread of 900 KiB between runs of one binary.
+
+The peak is not the coordinator's heap, which is 640 KiB on the trivial pipeline. It is the
+binary's own pages (`/proc/<pid>/smaps` at exit, medians, [results](../../benchmarks/RESULTS.md)):
+10.5 MB of its 20.4 MB of code, which the kernel maps around each page a run touches and so
+moves by hundreds of KiB with the order the linker put the functions in; 1.4 MB of relocation
+records the dynamic loader reads at startup and 0.8 MB of relocated tables it writes; 1.3 MB of
+constants; and 2.7 MB of libc. A dependency update that changes no size can therefore move the
+peak, as #1224 did by about 450 KiB on the CI runner, and code added to any command raises it
+for all of them: the 5.7 MB of code added between 0.39.4 and 0.53.0 raised it 2.1 MB. The margin above is what
+absorbs both. A static table of pointers costs twice, as records and as written pages, in every
+process, whether or not the command reads it: prefer bytes that are parsed when asked for.
 
 The wall-time limit is about 3.7 times the reference median: it fails a fixed cost of about
 100 ms more per run (a survey of `.barca/`, a sleep, a second interpreter), not a few
 milliseconds, which shared runners cannot resolve. The CI CPU limit is twice the 20 ms budget
 above, which this machine still meets with the release binary and the `fast` wheel nearly
-reaches (18.0 ms); slower runner cores would fail it without a regression. The 5,000-key
+reaches (17.4 ms); slower runner cores would fail it without a regression. The 5,000-key
 domain keeps the cold seed (excluded from the budget) near two seconds; the 50k and 200k
 budgets above are measured, not gated. The long-lived database check stands for a server that
 has run for weeks: its history is seeded with sqlite3 after one run, and a lookup that reads a
 node's history again (#1009) takes three to six times the limit. A check over its limit is
 measured again from scratch, and fails the job only if it fails twice.
+
+The unpartitioned check holds what the run loop does for each node that ends to a cost that
+does not depend on how many nodes are loaded and not over. From 0.54.0 a step starts when the
+steps it reads are done, so the run reads every node as it ends, with the rest of its phase
+still open; 0.54.0 and 0.55.0 walked the open nodes each time (#1237), which made a
+from-scratch run of 50,000 unpartitioned assets spend 38 s in its steps where it had spent 6 s.
+
+The limit that decides is a count, not a time. The run loop counts what it looks at to follow
+its nodes (`OpenNodes::work` in `barca-run`: the batches in flight each time it goes round and
+for each node that ended, and each upstream of such a node) and the coordinator counts the tags
+`take_closed` and `open_tags` look at (`Coordinator::tag_work`); the sum is printed with the
+number of nodes read. It is about 5 per node for this DAG at any size and on any machine, and
+the number of nodes loaded when something walks them, so the limit of 10 has no noise to
+allow for. `python/tests/test_run_loop_work.py` holds the same count at 51 and 301 nodes in
+the quick Python subset of every merge. What the count can detect: a walk through one of the
+counted places, which are the ones that existed, and any new use of `open_tags` or
+`take_closed` per node. What it cannot: a walk written somewhere that is not counted (a new
+scan of `batch.open`, of the coordinator's items, of the results so far).
+
+The timed limit is the backstop for that. It is a ratio of two runs of one binary on one
+machine, so the runner's speed and the build profile cancel, and it is set far from both
+sides: the fixed build measures 1.1 to 1.8 and a build with the walks 5 to 7. It detects a
+per-node cost that grows with the nodes about as fast as that of 0.54.0 did, or half as fast;
+one that grows a quarter as fast passes it and is found only by `benchmarks/scale`, which is
+measured, not gated. The first form of this check timed 5,000 nodes against 1,000 with a limit
+of 1.5: the fixed build measured 0.90 to 1.48 on the reference machine and 1.77 on the CI
+runner, inside the 1.89 to 2.68 of the unfixed one, so it could not be gated on. At that size
+the walk is one to two times everything else the coordinator does for a node, and a
+1,000-node run is too short to be a base. Neither limit covers the wall time, the planning or
+the start of the run (about a millisecond per node on a disk, most of it one database commit
+per new definition). The check takes 25 to 40 s on the reference machine's disk, most of it
+that start.
 
 ### Compact local inspection probe
 

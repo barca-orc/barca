@@ -1,6 +1,6 @@
 """Artifact transfer helper — moves artifact files between local disk and the store.
 
-Spawned once per run by the Rust coordinator (crates/barca-store/src/transfer.rs)
+Spawned once per run by the Rust coordinator (crates/barca-store/src/transfer/)
 when the artifact store is not the local artifact directory. Workers only ever
 read and write local files; this process uploads finished artifacts in the
 background and fetches cached artifacts from other machines, so object-store
@@ -25,7 +25,7 @@ reply carries the request id.
        "sha256" identifies the exact uploaded snapshot for a put and the local copy for a get;
        "fetched" is false when a get left the local file as it
        was; "mismatch" is true when the store's copy does not have the recorded hash. That
-       is not an error: an artifact path is `{node}/{run_hash}`, so a refresh or a second
+       is not an error: an artifact path is `{asset}/{hh}/{run_hash}`, so a refresh or a second
        machine computing the same step overwrites it, and the store's copy is still used.
   ← {"type": "error", "id", "message", "attempts", "missing"}
                                                 final — transient errors are retried here;
@@ -48,18 +48,29 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 from barca import _lifeline, _runtime, _storage
 from barca._artifacts import _pin_file
 
+# Patch `_LANE_BACKLOG` and `_send` in the module that reads them, not here.
+from barca._transfer_lanes import _LANE_BACKLOG, _LANE_BYTES, _Lane, _Lanes  # noqa: F401
+from barca._transfer_requests import _Requests, _send, _watchdog  # noqa: F401
+
 _DEFAULT_CONCURRENCY = 4
-# Uploads of up to `_SMALL_BYTES` go `_SMALL_CONCURRENCY` at once beside the larger transfers
-# (#1158): a small upload is one request that mostly waits for the store, so thousands of
-# small artifacts are bound by the store, not by `concurrency` large files at a time. The
-# bytes in flight stay under `_SMALL_CONCURRENCY * _SMALL_BYTES` plus the large transfers.
-_SMALL_CONCURRENCY = 16
+# Uploads of up to `_SMALL_BYTES` go beside the larger transfers (#1158): a small upload is
+# one request that mostly waits for the store, so thousands of small artifacts are bound by
+# the store, not by `concurrency` large files at a time. Up to `_SMALL_CONCURRENCY` of them
+# are in flight at once, and no more than `_SMALL_BUDGET` bytes of them (a file is read whole
+# for its one request): 64 files of up to 2 MiB, or 16 of 8 MiB. It was 16 at once whatever
+# their size, and the S3 client's 10 connections made that 10 (#1192): 100 uploads a second
+# against a store that answers in 100 ms.
+_SMALL_CONCURRENCY = 64
 _SMALL_BYTES = 8 * 1024 * 1024
+_SMALL_BUDGET = 16 * _SMALL_BYTES
+# How many processes may share the small uploads (`_Lanes`), this one included.
+_MAX_PROCESSES = 4
 _DEFAULT_RETRIES = 3
 _DEFAULT_BACKOFF = 0.5
 # Per-attempt limit, from when the attempt starts. Generous: it exists to
@@ -175,101 +186,6 @@ def _transfer(msg: dict, observer=None) -> dict:
     return {"size_bytes": os.stat(local).st_size, **result}
 
 
-class _Requests:
-    """Tracks every accepted request until exactly one reply has been sent.
-
-    A request is resolved either by its worker thread (done/error) or by the
-    watchdog when an attempt exceeds the timeout. Python threads cannot be
-    killed, so a timed-out attempt is abandoned: it may keep running, but its
-    result is discarded and it is never retried. Whoever resolves first
-    replies; the other side finds the request gone and stays silent.
-    """
-
-    def __init__(self, timeout: float | None):
-        self.timeout = timeout
-        self._lock = threading.Lock()
-        self._idle = threading.Condition(self._lock)
-        # id -> (attempt number, attempt start time); absent until it starts.
-        self._running: dict[int, tuple[int, float]] = {}
-        self._open: set[int] = set()
-        # Replies being sent: resolved, and not idle until the bytes are written.
-        self._sending = 0
-
-    def accept(self, req_id: int) -> None:
-        with self._lock:
-            self._open.add(req_id)
-
-    def start_attempt(self, req_id: int, attempt: int) -> bool:
-        """Mark an attempt as started; False if the request was already resolved."""
-        with self._lock:
-            if req_id not in self._open:
-                return False
-            self._running[req_id] = (attempt, time.monotonic())
-            return True
-
-    def resolve(self, reply: dict) -> None:
-        """Send `reply` unless the request was already resolved.
-
-        The send happens outside the lock: it can block until the coordinator reads, and
-        the request reader takes this lock in `accept`, so holding it would stop requests
-        being read while a reply waits (#1001).
-        """
-        with self._lock:
-            req_id = reply["id"]
-            if req_id not in self._open:
-                return
-            self._open.discard(req_id)
-            self._running.pop(req_id, None)
-            self._sending += 1
-        try:
-            _send(reply)
-        finally:
-            with self._lock:
-                self._sending -= 1
-                self._idle.notify_all()
-
-    def expire(self) -> None:
-        """Fail every attempt that has run past the timeout."""
-        if self.timeout is None:
-            return
-        now = time.monotonic()
-        with self._lock:
-            stalled = [
-                (rid, attempt)
-                for rid, (attempt, started) in self._running.items()
-                if now - started > self.timeout
-            ]
-        for rid, attempt in stalled:
-            self.resolve(
-                {
-                    "type": "error",
-                    "id": rid,
-                    "message": f"TimeoutError: transfer attempt made no progress "
-                    f"within {self.timeout:g}s",
-                    "attempts": attempt,
-                }
-            )
-
-    def wait_idle(self) -> None:
-        """Block until every accepted request has been replied to."""
-        with self._lock:
-            while self._open or self._sending:
-                self._idle.wait(0.1)
-
-    def abandon_all(self) -> None:
-        with self._lock:
-            self._open.clear()
-            self._running.clear()
-            self._idle.notify_all()
-
-
-def _send(reply: dict) -> None:
-    try:
-        _runtime.send_message(reply)
-    except OSError:
-        pass  # coordinator is gone; nothing to report to
-
-
 def _handle(msg: dict, requests: _Requests, retries: int, backoff: float, observer=None) -> None:
     req_id = msg["id"]
     attempt = 0
@@ -314,11 +230,46 @@ def _error(msg: dict, exc: BaseException, attempts: int) -> dict:
     }
 
 
-def _watchdog(requests: _Requests, stop: threading.Event) -> None:
-    assert requests.timeout is not None
-    tick = min(1.0, max(requests.timeout / 4, 0.02))
-    while not stop.wait(tick):
-        requests.expire()
+class _Budget:
+    """The bytes of small uploads in flight at once (`_SMALL_BUDGET`).
+
+    An upload waits while it would take them past the limit, unless nothing else is in flight.
+    """
+
+    def __init__(self, limit: int):
+        self._limit = limit
+        self._held = 0
+        self._free = threading.Condition()
+
+    @contextmanager
+    def hold(self, size: int):
+        with self._free:
+            while self._held and self._held + size > self._limit:
+                self._free.wait()
+            self._held += size
+        try:
+            yield
+        finally:
+            with self._free:
+                self._held -= size
+                self._free.notify_all()
+
+
+def _handle_small(budget: _Budget, size: int, *args) -> None:
+    with budget.hold(size):
+        _handle(*args)
+
+
+def _served_here(lanes: _Lanes, *args) -> None:
+    try:
+        _handle_small(*args)
+    finally:
+        lanes.done_here()
+
+
+def _default_processes() -> int:
+    """Up to `_MAX_PROCESSES`, and no more than a quarter of the machine's cores."""
+    return max(1, min(_MAX_PROCESSES, (os.cpu_count() or 1) // 4))
 
 
 def serve(
@@ -329,16 +280,21 @@ def serve(
     backoff: float = _DEFAULT_BACKOFF,
     timeout: float | None = _DEFAULT_TIMEOUT,
     inspection_cache: str | None = None,
+    processes: int = 1,
 ) -> None:
     """Serve transfer requests on `sock` until shutdown or disconnect.
 
     `timeout` bounds each attempt, measured from when it starts (not from
-    when the request was queued behind others).
+    when the request was queued behind others). `processes` is how many processes may
+    share the small uploads, this one included (`_Lanes`).
     """
     from barca._inspection_cache import TransferObserver
 
     observer = TransferObserver(inspection_cache) if inspection_cache else None
     _runtime.adopt(sock)
+    # A connection for every request that may be in flight: the small uploads, and the parts
+    # of the large ones.
+    _storage.want_connections(_SMALL_CONCURRENCY + max(1, concurrency) * _storage.S3_CONCURRENCY)
     requests = _Requests(timeout)
     stop = threading.Event()
     if timeout is not None:
@@ -349,6 +305,8 @@ def serve(
     small = ThreadPoolExecutor(
         max_workers=_SMALL_CONCURRENCY, thread_name_prefix="barca-xfer-small"
     )
+    budget = _Budget(_SMALL_BUDGET)
+    lanes = _Lanes(processes, requests, inspection_cache)
     try:
         while True:
             try:
@@ -365,21 +323,28 @@ def serve(
                 return
             if kind in ("put", "get", "probe", "stat"):
                 requests.accept(msg["id"])
-                lane = small if kind == "put" and _is_small(msg.get("local")) else pool
-                lane.submit(_handle, msg, requests, retries, backoff, observer)
+                size = _small_size(msg.get("local")) if kind == "put" else None
+                if size is None:
+                    pool.submit(_handle, msg, requests, retries, backoff, observer)
+                elif not lanes.take(msg, size):
+                    small.submit(
+                        _served_here, lanes, budget, size, msg, requests, retries, backoff, observer
+                    )
     finally:
         stop.set()
+        lanes.close()
         pool.shutdown(wait=False, cancel_futures=True)
         small.shutdown(wait=False, cancel_futures=True)
 
 
-def _is_small(local: "str | None") -> bool:
-    """Whether an upload is small enough to go beside the others (a file that cannot be
-    measured is not: it fails in its turn, with the error that says why)."""
+def _small_size(local: "str | None") -> "int | None":
+    """The size of an upload small enough to go beside the others, else None (a file that
+    cannot be measured is not small: it fails in its turn, with the error that says why)."""
     try:
-        return local is not None and os.path.getsize(local) <= _SMALL_BYTES
+        size = os.path.getsize(local) if local is not None else None
     except OSError:
-        return False
+        return None
+    return size if size is not None and size <= _SMALL_BYTES else None
 
 
 def _env_int(name: str, default: int) -> int:
@@ -420,13 +385,17 @@ def _stop(signum, frame) -> None:
 
 
 def main() -> int:
-    if _runtime.socket_path() is None:
+    # A lane talks to the helper that started it over an inherited socket, not to the
+    # coordinator's.
+    if _runtime.socket_path() is None and "--lane" not in sys.argv[1:]:
         print("BARCA_SOCKET not set", file=sys.stderr)
         return 1
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--inspection-cache")
+    # A lane (`_Lane`): the number of the socket it inherits from the helper that started it.
+    parser.add_argument("--lane", type=int)
     args = parser.parse_args()
     # What Ctrl-C means for the run is the coordinator's decision alone: it cancels the run
     # and stops this helper (SIGTERM). Acting on an interrupt here as well would end the
@@ -441,26 +410,21 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _stop)
     # Deaf to Ctrl-C, so this process must notice by itself when the coordinator is gone.
     _lifeline.watch(on_gone=_leave)
-    try:
-        sock = _runtime.connect(role="transfer")
-    except OSError as exc:
-        # No socket to connect to. If the coordinator has gone (it failed, or was cancelled,
-        # before it ever used this helper) there is nobody to tell: exit without a word.
-        if _lifeline.coordinator_gone(wait=1.0):
-            return 0
-        print(
-            f"[barca] transfer helper: cannot reach the coordinator at "
-            f"{_runtime.socket_path()}: {type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-        return 1
-    assert sock is not None
+    if args.lane is not None:
+        sock = socket.socket(fileno=args.lane)
+        processes = 1
+    else:
+        sock = _connect()
+        if sock is None:
+            return 0 if _lifeline.coordinator_gone() else 1
+        processes = _env_int("BARCA_TRANSFER_PROCESSES", _default_processes())
     serve(
         sock,
         concurrency=_env_int("BARCA_TRANSFER_CONCURRENCY", _DEFAULT_CONCURRENCY),
         retries=_env_int("BARCA_TRANSFER_RETRIES", _DEFAULT_RETRIES),
         timeout=_env_float("BARCA_TRANSFER_TIMEOUT", _DEFAULT_TIMEOUT),
         inspection_cache=args.inspection_cache,
+        processes=processes,
     )
     _runtime.disconnect()
     # Whatever was still in flight is abandoned (the coordinator disconnected, or an attempt
@@ -472,6 +436,26 @@ def main() -> int:
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(0)
+
+
+def _connect() -> "socket.socket | None":
+    """The connection to the coordinator, or None when it cannot be made (said on stderr,
+    unless the coordinator is gone)."""
+    try:
+        sock = _runtime.connect(role="transfer")
+    except OSError as exc:
+        # No socket to connect to. If the coordinator has gone (it failed, or was cancelled,
+        # before it ever used this helper) there is nobody to tell: exit without a word.
+        if _lifeline.coordinator_gone(wait=1.0):
+            return None
+        print(
+            f"[barca] transfer helper: cannot reach the coordinator at "
+            f"{_runtime.socket_path()}: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+    assert sock is not None
+    return sock
 
 
 if __name__ == "__main__":

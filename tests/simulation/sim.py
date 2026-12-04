@@ -365,7 +365,9 @@ class Sim:
 
     def sabotage_size(self) -> None:
         self.size_sabotaged = True
-        self.limit = 1
+        # A limit no size meets, slack included: with 1, a run that wrote under a megabyte
+        # (few operations in its seconds, on a busy machine) settled within the slack.
+        self.limit = -SLACK - 1
 
     def poll_reader(self) -> None:
         """Reads through the reader all the time, not only between operations: the reads a
@@ -635,7 +637,10 @@ class Sim:
         names, weights = zip(*(op for op in self.OPS.items() if op[0] not in left_out), strict=True)
         end = self.started + self.args.seconds
         count = 0
-        while time.monotonic() < end:
+        # A sabotaged run goes on until the sabotage was done, however few operations fit in
+        # its seconds: on a busy machine a short run ended before operation 20, with nothing
+        # broken and every invariant holding.
+        while time.monotonic() < end or (self.args.sabotage and count <= 20):
             name = self.rng.choices(names, weights)[0]
             if self.args.sabotage and count == 20:
                 getattr(self, f"sabotage_{self.args.sabotage}")()

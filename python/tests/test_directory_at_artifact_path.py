@@ -56,7 +56,7 @@ def artifact(root: Path, node: str) -> Path:
     """The path of `node`'s one artifact (a file, or whatever sits there)."""
     (path,) = [
         p
-        for p in (root / ".barca" / "artifacts").glob(f"*--{node}/*.json")
+        for p in (root / ".barca" / "artifacts").glob(f"*--{node}/*/*.json")
         if not p.name.startswith(".")
     ]
     return path
@@ -382,7 +382,7 @@ def test_a_directory_at_the_local_copy_and_no_store_copy_recomputes(shared):
     store, reader = shared
     path = artifact(reader, "numbers")
     put_directory(path)
-    (stored,) = store.glob("default/artifacts/*--numbers/*.json")
+    (stored,) = store.glob("default/artifacts/*--numbers/*/*.json")
     stored.unlink()
 
     doc = ok(cli(reader, "get", "numbers", "-o", "value", "--json", store=store))
@@ -395,7 +395,7 @@ def test_a_directory_at_the_local_copy_and_no_store_copy_recomputes(shared):
 
 def test_a_directory_in_the_store_is_an_infra_error_and_is_left_alone(shared):
     store, reader = shared
-    (stored,) = store.glob("default/artifacts/*--numbers/*.json")
+    (stored,) = store.glob("default/artifacts/*--numbers/*/*.json")
     stored.unlink()
     (stored / "theirs").mkdir(parents=True)
     artifact(reader, "numbers").unlink()  # the reader has to ask the store
@@ -423,7 +423,7 @@ def test_a_directory_in_the_store_fails_the_upload_the_same_way(shared, tmp_path
     and the result stays pending until the directory is gone.
     """
     store, reader = shared
-    (stored,) = store.glob("default/artifacts/*--numbers/*.json")
+    (stored,) = store.glob("default/artifacts/*--numbers/*/*.json")
     stored.unlink()
     (stored / "theirs").mkdir(parents=True)
 

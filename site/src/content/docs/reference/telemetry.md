@@ -118,7 +118,7 @@ What the spans carry:
 | run | `barca.trigger` | what started the run: `manual` (a command typed on a machine), `api` (an HTTP request to `barca serve`), `schedule` (a cron tick) or `client` |
 | run | `barca.scheduled_at`, `barca.schedule_id` | on a scheduled run or skipped tick only: the tick it was for (RFC 3339, UTC) and the scheduled node's id. `barca.run` start minus `barca.scheduled_at` is how late the run started |
 | run | `barca.steps.total`, `.executed`, `.cached`, `.failed`, `.skipped` | step counts; a partition key counts as a step |
-| run | `barca.traces.dropped` | when the Agent did not keep up: how many step traces of the run were dropped, not sent (see Limits); absent otherwise |
+| run | `barca.traces.dropped` | how many step traces of the run did not reach the Agent: dropped because the queue was full, in a request that failed, or still waiting when the run ended (see Limits); absent when every one arrived |
 | step | `barca.asset`, `barca.node_id` | the node's short name; the step's full id, with its partition key (`pipeline.py:regional[region=apac]`) |
 | step | `barca.file`, `barca.kind` | the file that defines the node; `asset`, `task` or `sensor` |
 | step | `barca.group` | the `group()`s the node is in, outermost first, joined by `/` (`Company/Sales`); absent outside every group |
@@ -321,6 +321,12 @@ tracebacks, SQL and HTTP metadata; the Rust exporter's error truncation does not
   already waiting for the Agent`) and the run span counts them in `barca.traces.dropped`. A
   dropped trace is not sent again at the end of the run. Datadog's ingestion controls apply per
   `resource`.
+- A request that fails (the Agent refuses it, cannot be reached, or has not answered within the
+  3 seconds) loses the step traces it carried: they are not sent again. stderr names the first
+  such request and how many traces it had (`did not receive step <node id> and 124 more: no
+  reply within 3s`), and the run span counts the traces of every failed request in
+  `barca.traces.dropped`. One slow answer is enough, so an Agent on a machine too busy to
+  accept a connection for 3 seconds loses a request's traces.
 - The traceback of a chained exception (`raise ... from e`) does not include its cause.
 - A failed upload to a remote store is not in the trace: the step shows as succeeded, and
   the upload is retried by the next command ([Remote Storage](/reference/remote-storage/)).
@@ -329,9 +335,16 @@ tracebacks, SQL and HTTP metadata; the Rust exporter's error truncation does not
 - Uploads to a remote store, and the time spent waiting for them, are not spans.
 - A step's trace is sent in the background and never delays the run. At the end the run waits
   up to 2 seconds for the step traces still queued, then sends its own trace; together they can
-  add up to 3 seconds to the run when the Agent does not answer. Under `barca serve`
-  that run counts as still going, so a schedule faster than that skips ticks. Resolving an Agent
-  host name that does not resolve can keep the process alive a little longer than the 3 seconds.
+  add up to 3 seconds to the run when the Agent does not answer. Step traces the Agent has not
+  taken by then are dropped, not sent later: stderr says so once
+  (`telemetry 'datadog' dropped 1844 step traces of run <id>: the Agent had not taken them 2s
+  after the run ended`) and the run span counts them in `barca.traces.dropped`. The count
+  includes the request that was with the Agent when the wait ended (up to 256 traces), which
+  the Agent may still keep. A run of many short steps ends with most of its traces queued, so
+  an Agent that answers slowly, though within the 3 seconds, loses them this way. Under
+  `barca serve` that run counts as still going, so a schedule faster than that skips ticks.
+  Resolving an Agent host name that does not resolve can keep the process alive a little longer
+  than the 3 seconds.
 - `https://` Agent URLs and URLs with credentials are not supported. An IPv6 address goes in
   brackets: `http://[::1]:8126`.
 

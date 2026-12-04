@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 15. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 17. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -76,6 +76,64 @@ terminal and historical states are not interchangeable. See the [run
 queue](../../crates/barca-server/src/queue.rs)
 and [durability rules](cache-decisions.md#recording-progress).
 
+### Phases and readiness
+
+A step starts when the steps it reads are done (and the pool's workers, capacity and memory
+budget admit it), whatever else is still running: a run does not finish one phase of its plan
+before it starts the next (#1192). One coordinator holds the steps of a run that are loaded and
+not over, from any phase.
+
+The plan's phases say how a step is handed to that coordinator. The planner puts a node in its
+upstream's phase when that upstream is unpartitioned and so is the node, or both are
+partitioned alike (the same dimensions and keys, read key for key). Steps of one phase that
+read each other are prepared and loaded together, and the coordinator starts each step, and
+each key of a partitioned step, as soon as its own inputs are done. The planner puts the node
+in a later phase than its upstream when preparing the node reads that upstream's result:
+
+- it takes its keys from that upstream (`partitions_from`): the keys are read from its output;
+- it collects it (`collect()`): the fan-in is handed every key of the upstream;
+- it reads a sensor, a `Manual` asset or a `cutoff=True` asset: that output is part of the
+  reader's run hash;
+- it reads an upstream partitioned differently from itself (other dimensions or keys, or other
+  `partitions_from` sources), an unpartitioned producer of a partitioned node included, or reads
+  an upstream through a `_`-prefixed parameter while partitioned;
+- it is batched (`batch=`): its keys are grouped into calls from the keys that run.
+
+Such a node is prepared (expanded, decided against the cache, its missing inputs recovered, its
+batched calls grouped) and loaded once every node it reads through such an edge is over: ran,
+failed, served from cache or not going to run. It does not wait for any other step, of its
+upstream's phase or of its own.
+
+**Key for key.** A node that reads an upstream unpartitioned like itself, or partitioned like
+itself key for key, does not wait for that upstream to be over, whatever phases the two are in
+and whenever each was loaded: it is loaded once the upstream is, and each of its keys starts
+when its own key of the upstream is done. So a node of an upstream's phase that became ready
+after that upstream was loaded (it also reads something else) starts key for key, and so does
+each key of a chain of partitioned steps, without waiting for the other keys of the step
+before it. A key whose own key of the upstream failed is skipped, as it is when both are
+loaded together, and is not among the keys the node reports it runs (`will_run`), whether the
+failure was known before the node was prepared or happened after.
+
+A batched node is loaded that way, beside the input it reads key for key, when its calls do not
+depend on which of its other keys run: a call per key (`batch=1`), one call for every key
+(`batch="all"`), calls by name (`batches(...)`, not `strict`) or by label (`batches_by(...)`
+without `max_size`). A call starts when the keys it holds are done in the input. A key whose
+input failed is left out of its call: the call runs with the keys that remain, and no call runs
+when none remains. A node whose calls are cut by count (`batch=N` above 1, `max_size`), or whose
+groups are `strict`, is grouped once every key of its input is over, from the keys that run.
+
+A step's run hash, cache verdict, keys and calls do not depend on which phase it is in, nor on
+what else was running when it was prepared.
+
+**Preparation.** While a node is prepared (cache lookups, a `batches_by` or key resolver
+subprocess, a fetch from the store), the steps already loaded go on: workers that finish are
+read and given the next step that is ready. One node or group of nodes is prepared at a time.
+
+**Recovery.** While a missing cached input is computed again (`artifact_missing`), a step that
+reads the node being computed again, or that would compute it again itself, is not prepared
+until it is back; any other step is prepared and started meanwhile. The steps handed to the
+coordinator together with the step that found its input missing wait with it.
+
 ### Batches and partial failure
 
 Batch selection groups stale keys without changing their individual result identities.
@@ -115,7 +173,7 @@ retained, and replay of that success does not append another row (#929). Conform
 `test_requeued_failed_key_records_success_under_the_same_hash` in
 [server queue tests](../../python/tests/test_serve_queue.py) and
 `terminal_retry_records_success_after_failure_and_remains_idempotent` in
-[terminal persistence tests](../../crates/barca-run/src/persist.rs). This is not an exactly-once promise for
+[terminal persistence tests](../../crates/barca-run/src/persist/persist_tests.rs). This is not an exactly-once promise for
 user side effects or external sinks.
 
 Workers retain private process groups from spawn to shutdown. Cancellation, drain timeout,
@@ -305,6 +363,12 @@ controls, independent I/O admission and concurrent GC.
 - **INV-POOL-01:** Ordinary partition execution reuses the configured worker pool across the
   run's phases. Processes are started on demand, not per partition.
 
+- **INV-READY-01:** A step that reads an upstream key for key (or both unpartitioned) starts
+  when that upstream (the same key, for steps partitioned alike) is done, never before,
+  whichever was loaded first. A step that reads an upstream's whole result (the edges listed
+  under "Phases and readiness") is prepared and starts after that upstream is over, every key
+  of it, never before. Neither waits for a step it does not read.
+
 - **INV-PROGRESS-01:** Completed work, failures, cache reuse and skipped dependents must be
   accounted for in the run; cached references do not create fictitious computations.
 
@@ -338,7 +402,11 @@ A failed key preserves successful peers and blocks applicable data dependents: t
 dependent on exactly the same dimensions that reads it as a plain input, down the chain, and the
 whole of a dependent that reads every key (a `collect()` fan-in, an unpartitioned node, other
 dimensions). `barca status` reports a node with keys blocked this way `blocked`. A step that
-fails whole stops a single-target run at its phase, as before. Cancellation
+fails whole stops a single-target run at its planned phase: steps of that phase and of the
+phases before it still start, each when its own inputs are done, and the steps that were
+already running finish, those of later phases started early included; no other step of a later
+phase starts. Of whole or key failures in several phases the run reports the one in the
+earliest phase (`failed_node`), whichever happened first. Cancellation
 stops run-owned work and persists completed progress. Restart follows durable queue and
 owner-diagnosis rules; it does not establish exactly-once external side effects. The completion
 and lifecycle rules below define the precise existing behavior.
@@ -386,10 +454,22 @@ refuses writes; named environments; a subdirectory; a socket that accepts and ne
 and [the lock's holder and wait count](../../crates/barca-db/src/db/mod.rs). Not exercised: the
 path-length warning end to end (unit-tested only), a second local user, and macOS.
 
+Conformance (phases and readiness): [step spans](../../python/tests/test_phase_barriers.py)
+(a chain of fan-ins beside an unrelated slow step, key for key readiness, the sources, fan-ins and
+sensors that still end before their readers, failures, several targets, a recomputed input, a
+server's shared capacity), [the planner](../../crates/barca-compile/src/planner/tests.rs).
+
 Conformance: [process storage overrides](../../python/tests/test_process_storage_overrides.py).
 Configuration details: [remote manual](../../crates/barca-cli/docs/remote.md).
 
 ## Open questions and gaps
+
+Readiness (#1192, "Phases and readiness"). A batched node whose calls are cut by count
+(`batch=N` above 1, `max_size`) or whose groups are `strict` waits for every key of its input
+before any call is grouped: which keys share a call depends on which keys run. One node or
+group of nodes is prepared at a time, so a second slow preparation waits for the first. The
+steps loaded together with a step whose cached input is missing wait while it is computed
+again, also those that do not read it.
 
 Runs of one `barca serve` share the asset steps they have in flight
 ([#654](https://github.com/barca-orc/barca/issues/654), [`claims.rs`](../../crates/barca-service/src/serve/claims.rs)):

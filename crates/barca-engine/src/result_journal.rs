@@ -26,6 +26,10 @@ fn receipt_digest(message: &WorkerMessage) -> Result<[u8; 32], String> {
 
 impl ResultJournal {
     pub(crate) fn new(command: &mut Value) -> Result<Self, String> {
+        // The journal is made under the working directory: a test that gets here by any path
+        // has left the source tree first (`leave_source_tree`).
+        #[cfg(test)]
+        crate::leave_source_tree();
         let steps = crate::wire::decode_table(&command["items"])?;
         let expected = steps
             .iter()
@@ -142,6 +146,7 @@ mod tests {
 
     #[test]
     fn complete_receipts_survive_partial_crash_and_duplicate_final_frame_then_are_removed() {
+        crate::leave_source_tree();
         let mut command =
             crate::wire::encode_steps(&[json!({"node_id":"a"}), json!({"node_id":"b"})]);
         let mut journal = ResultJournal::new(&mut command).unwrap();
@@ -174,6 +179,7 @@ mod tests {
 
     #[test]
     fn malformed_metadata_and_unleased_receipts_are_errors() {
+        crate::leave_source_tree();
         for record in [
             b"[\"a\",\"step_completed\",0.1,123]\n".as_slice(),
             b"[\"other\",\"blocked\",null,{\"reason\":\"sensor\"}]\n".as_slice(),
