@@ -189,7 +189,7 @@ def _text(s: str, roots: list[str]) -> str:
     # Concurrent cache reads retain an inode under sql-cache; ordinary execution returns
     # the original artifact. Compare the same hash/format, independent of its host locator.
     s = re.sub(
-        r"(?:<root>/)?\.barca/(?:sql-cache/cached-[^/]+|artifacts/[^/]+)/([0-9a-f]{64}\.[a-z0-9]+)",
+        r"(?:<root>/)?\.barca/(?:sql-cache/cached-[^/]+|artifacts/[^/]+/[0-9a-f]{2})/([0-9a-f]{64}\.[a-z0-9]+)",
         r"<artifact>/\1",
         s,
     )

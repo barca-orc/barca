@@ -165,6 +165,108 @@ pub fn names(query: &str, name: &str) -> bool {
     })
 }
 
+/// Whether `query` can read which views exist without naming them: `show tables`, a bare
+/// `describe`, DuckDB's catalog (`information_schema`, `duckdb_views()`, `pg_catalog`), a
+/// table named at run time (`query(...)`, `query_table(...)`), an export of the database.
+/// Such a query is given every view; any other only the views it names ([`names`]).
+///
+/// The rule errs towards every view: a word of this list anywhere in the query, a string or
+/// a column name included, is enough. A reference it misses is not a wrong answer: DuckDB
+/// then finds no such table, and the query is run again over every view.
+pub fn lists_views(query: &str) -> bool {
+    let lower = query.to_lowercase();
+    const PARTS: &[&str] = &["information_schema", "duckdb_", "pg_", "sqlite_"];
+    const WORDS: &[&str] = &[
+        "show",
+        "pragma",
+        "call",
+        "export",
+        "attach",
+        "database",
+        "databases",
+        "query",
+        "query_table",
+    ];
+    PARTS.iter().any(|part| lower.contains(part))
+        || WORDS.iter().any(|word| names(&lower, word))
+        // A bare `describe` is `show tables`.
+        || lower
+            .split(';')
+            .any(|statement| matches!(statement.trim(), "describe" | "desc"))
+}
+
+/// A node's view name before duplicates are told apart: its declared name, or its function.
+fn declared_name(node: &barca_model::ir::DagNode) -> &str {
+    node.decl
+        .explicit_name
+        .as_deref()
+        .unwrap_or(node.function_name())
+}
+
+/// The catalog of the views `query` names and nothing else, or `None` when the query needs
+/// every node: it can list the views ([`lists_views`]) or reads `barca.nodes` or
+/// `barca.schedules`, which are the status of all of them.
+///
+/// A node's cache verdict and its partition membership depend on its upstream cone alone, so
+/// the status of the named nodes' cones (`barca status NODE`) decides them as the status of
+/// the whole graph does. A project of 840 nodes spent 3 s deciding all of them to answer a
+/// query over one (#1220).
+async fn named_catalog(
+    cfg: &ResolvedConfig,
+    query: &str,
+    dag: &crate::dag::Dag,
+    python: &Path,
+) -> Option<Catalog> {
+    if lists_views(query) || tables::named(query, tables::NODES) {
+        return None;
+    }
+    if tables::named(query, tables::SCHEDULES) {
+        return None;
+    }
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for id in dag.topo_order() {
+        if let Some(node) = dag.get_node(id) {
+            by_name.entry(declared_name(node)).or_default().push(id);
+        }
+    }
+    let named: Vec<String> = by_name
+        .iter()
+        .flat_map(|(name, ids)| {
+            ids.iter()
+                .filter(move |id| names(query, if ids.len() > 1 { id } else { name }))
+        })
+        .map(|id| id.to_string())
+        .collect();
+    let mut catalog = Catalog::default();
+    if !named.is_empty() {
+        // A node id that also ends another's (`a.py:x`, `sub/a.py:x`) is an ambiguous target:
+        // any failure here leaves the answer to the status of the whole graph.
+        let (st, membership) = crate::loaded::status_of(cfg, &named, dag, python, false)
+            .await
+            .ok()?;
+        let wanted: std::collections::HashSet<&str> = named.iter().map(String::as_str).collect();
+        let nodes = st
+            .nodes
+            .iter()
+            .filter(|n| wanted.contains(n.id.as_str()))
+            .collect();
+        let shared = |name: &str| by_name.get(name).is_some_and(|ids| ids.len() > 1);
+        resolve_nodes(cfg, nodes, &membership, shared, &mut catalog)
+            .await
+            .ok()?;
+    } else if Path::new(&cfg.db_path).exists() {
+        // What a status does before it reads. A file that is no database is refused, which
+        // is the whole graph's status to say; a database an earlier release wrote is
+        // completed (a complete one is left untouched), so barca's tables read as they did.
+        if crate::db::unusable_file(&cfg.db_path).is_some() {
+            return None;
+        }
+        crate::db::init_db(&cfg.db_path).await.ok()?;
+    }
+    catalog.duplicates = duplicates(&by_name);
+    Some(catalog)
+}
+
 /// Run `query` on this machine over the views of every node in the project (or in
 /// `file_args`) and barca's tables, from this machine's metadata DB.
 pub async fn sql(
@@ -175,17 +277,54 @@ pub async fn sql(
     limit: Option<usize>,
 ) -> Result<SqlResult, BarcaError> {
     // What the query reads of the metadata DB is read in place, without its lock. Stamping
-    // the results it read (`run`, below) is the one write, on the database itself.
+    // the results it read (`attempt`, below) is the one write, on the database itself.
+    let dag;
+    // The views the query names, when those are all it can read.
+    let narrowed = {
+        let read = crate::db::read_metadata(cfg, false).await?;
+        let cfg = read.cfg();
+        let t0 = std::time::Instant::now();
+        dag = crate::loaded::graph(file_args, python).await?;
+        crate::text::trace_since("sql: load", t0);
+        let t0 = std::time::Instant::now();
+        let narrowed = match named_catalog(cfg, query, &dag, python).await {
+            Some(catalog) => Some((catalog, tables::local(cfg, query, &[], &dag).await?)),
+            None => None,
+        };
+        crate::text::trace_since("sql: the views the query names", t0);
+        narrowed
+    };
+    let widened = narrowed.is_some();
+    if let Some((catalog, tables)) = narrowed {
+        let done = attempt(
+            cfg,
+            query,
+            limit,
+            catalog,
+            tables,
+            Vec::new(),
+            python,
+            &Origin::Local,
+            Views::Named,
+        )
+        .await?;
+        if let Attempt::Done(result) = done {
+            return result;
+        }
+    }
+
+    // Every view: the query can list them, reads every node's status, or failed.
+    let t0 = std::time::Instant::now();
     let (catalog, tables) = {
         let read = crate::db::read_metadata(cfg, false).await?;
         let cfg = read.cfg();
-        let (st, membership, dag) =
-            crate::loaded::status_with_membership(cfg, &[], file_args, python, 0, false).await?;
+        let (st, membership) = crate::loaded::status_of(cfg, &[], &dag, python, true).await?;
         let catalog = resolve(cfg, &st, &membership, |_| true).await?;
         let tables = tables::local(cfg, query, &st.nodes, &dag).await?;
         (catalog, tables)
     };
-    run(
+    crate::text::trace_since("sql: every view", t0);
+    let done = attempt(
         cfg,
         query,
         limit,
@@ -194,8 +333,13 @@ pub async fn sql(
         Vec::new(),
         python,
         &Origin::Local,
+        if widened { Views::Every } else { Views::All },
     )
-    .await
+    .await?;
+    match done {
+        Attempt::Done(result) => result,
+        Attempt::Widen => unreachable!("every view was given"),
+    }
 }
 
 /// The views of a loaded DAG (`barca serve`'s), for the nodes `keep` accepts (by node id).
@@ -208,6 +352,22 @@ pub async fn catalog_from_dag(
     let (st, membership) =
         status::status_from_dag_with_membership(cfg, &[], dag, python, 0, false).await?;
     resolve(cfg, &st, &membership, keep).await
+}
+
+/// Several nodes with one name, by name.
+fn duplicates(by_name: &HashMap<&str, Vec<&str>>) -> Vec<Duplicate> {
+    let mut dup: Vec<(&str, &Vec<&str>)> = by_name
+        .iter()
+        .filter(|(_, ids)| ids.len() > 1)
+        .map(|(name, ids)| (*name, ids))
+        .collect();
+    dup.sort();
+    dup.into_iter()
+        .map(|(name, ids)| Duplicate {
+            name: name.to_string(),
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+        })
+        .collect()
 }
 
 /// Which result each node's view reads.
@@ -225,10 +385,24 @@ async fn resolve(
             .or_default()
             .push(n.id.as_str());
     }
-
     let mut catalog = Catalog::default();
+    let shared = |name: &str| by_name[name].len() > 1;
+    resolve_nodes(cfg, nodes, membership, shared, &mut catalog).await?;
+    catalog.duplicates = duplicates(&by_name);
+    Ok(catalog)
+}
+
+/// The view or the missing entry of each of `nodes`, added to `catalog`. `shared` says
+/// whether several nodes have a name: their views are named by id.
+async fn resolve_nodes(
+    cfg: &ResolvedConfig,
+    nodes: Vec<&status::NodeStatus>,
+    membership: &crate::cache::ExpandedMembership,
+    shared: impl Fn(&str) -> bool,
+    catalog: &mut Catalog,
+) -> Result<(), BarcaError> {
     for n in nodes {
-        let view_name = if by_name[n.name.as_str()].len() > 1 {
+        let view_name = if shared(n.name.as_str()) {
             n.id.clone()
         } else {
             n.name.clone()
@@ -325,26 +499,71 @@ async fn resolve(
         ));
     }
 
-    let mut dup: Vec<(&str, &Vec<&str>)> = by_name
-        .iter()
-        .filter(|(_, ids)| ids.len() > 1)
-        .map(|(name, ids)| (*name, ids))
-        .collect();
-    dup.sort();
-    catalog.duplicates = dup
-        .into_iter()
-        .map(|(name, ids)| Duplicate {
-            name: name.to_string(),
-            ids: ids.iter().map(|id| id.to_string()).collect(),
-        })
-        .collect();
-    Ok(catalog)
+    Ok(())
+}
+
+/// Which views an [`attempt`] was given.
+#[derive(Clone, Copy, PartialEq)]
+enum Views {
+    /// A complete catalog: the helper is given the views the query names, then every view
+    /// if the query fails.
+    All,
+    /// Only the ones the query names: the catalog holds nothing else.
+    Named,
+    /// A complete catalog after [`Attempt::Widen`]: the query already failed over the views
+    /// it names, so the helper is given every view at once.
+    Every,
+}
+
+/// How an [`attempt`] ended.
+enum Attempt {
+    /// The query's answer, or its error.
+    Done(Result<SqlResult, BarcaError>),
+    /// The query failed over the views it names, and what the error says (which views there
+    /// are, a view the rule did not see named) needs every view: resolve them all and ask
+    /// again.
+    Widen,
 }
 
 /// Run `query` here over `catalog`'s views and barca's `tables`. `notes` are printed before
 /// the query's own.
+///
+/// The helper is given the views the query names, not every view (unless the query can list
+/// them, [`lists_views`]): creating a view opens its files, and a project of 200 partitioned
+/// assets at 1,400 keys each spent 10 to 100 s opening 280,000 files to answer a query over
+/// one (#1220). When that query fails for any reason but a named node without a result, it
+/// is run once more over every view, so an error and the views it lists are what they were.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
+    cfg: &ResolvedConfig,
+    query: &str,
+    limit: Option<usize>,
+    catalog: Catalog,
+    tables: Vec<tables::Table>,
+    notes: Vec<String>,
+    python: &std::path::Path,
+    origin: &Origin,
+) -> Result<SqlResult, BarcaError> {
+    let done = attempt(
+        cfg,
+        query,
+        limit,
+        catalog,
+        tables,
+        notes,
+        python,
+        origin,
+        Views::All,
+    )
+    .await?;
+    match done {
+        Attempt::Done(result) => result,
+        Attempt::Widen => unreachable!("every view was given"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt(
     cfg: &ResolvedConfig,
     query: &str,
     limit: Option<usize>,
@@ -353,7 +572,8 @@ pub async fn run(
     mut notes: Vec<String>,
     python: &std::path::Path,
     origin: &Origin,
-) -> Result<SqlResult, BarcaError> {
+    given: Views,
+) -> Result<Attempt, BarcaError> {
     let Catalog {
         views,
         missing,
@@ -393,20 +613,49 @@ pub async fn run(
         }
     }
 
-    let request = serde_json::json!({
-        "query": query,
-        "limit": limit,
-        "cache_dir": CACHE_DIR,
-        "views": views,
-        "tables": tables,
-    });
-    let out = run_helper(python, cfg, &request).await?;
-    if out.fetched.files > 0 {
-        let n = out.fetched.files;
+    let request = |views: &[&View]| {
+        serde_json::json!({
+            "query": query,
+            "limit": limit,
+            "cache_dir": CACHE_DIR,
+            "views": views,
+            "tables": tables,
+        })
+    };
+    let every: Vec<&View> = views.iter().collect();
+    let named: Vec<&View> = views.iter().filter(|v| names(query, &v.name)).collect();
+    let all = given == Views::Every || lists_views(query);
+    let t0 = std::time::Instant::now();
+    let mut out = run_helper(python, cfg, &request(if all { &every } else { &named })).await?;
+    crate::text::trace_since("sql: helper (python, duckdb, views, query)", t0);
+    let mut fetched = (out.fetched.files, out.fetched.bytes);
+    // A named node without a result is the one error that reads no other view.
+    let no_result = |out: &HelperOutput| {
+        out.error.as_ref().is_some_and(|e| {
+            e.kind == "missing_table"
+                && e.table
+                    .as_deref()
+                    .is_some_and(|table| missing.iter().any(|m| m.name.eq_ignore_ascii_case(table)))
+        })
+    };
+    if !all && out.error.is_some() && !no_result(&out) {
+        if given == Views::Named {
+            return Ok(Attempt::Widen);
+        }
+        if named.len() < every.len() {
+            let t0 = std::time::Instant::now();
+            out = run_helper(python, cfg, &request(&every)).await?;
+            crate::text::trace_since("sql: helper, every view (the query failed)", t0);
+            fetched.0 += out.fetched.files;
+            fetched.1 += out.fetched.bytes;
+        }
+    }
+    if fetched.0 > 0 {
+        let n = fetched.0;
         notes.push(format!(
             "fetched {n} remote artifact{} ({}) into {CACHE_DIR}/",
             if n == 1 { "" } else { "s" },
-            crate::text::human(out.fetched.bytes)
+            crate::text::human(fetched.1)
         ));
     }
     for t in &tables {
@@ -425,13 +674,13 @@ pub async fn run(
             .flat_map(|v| v.files.iter().map(|f| f.path.clone()))
             .collect();
         crate::db::touch_read(&cfg.db_path, &read).await;
-        return Ok(SqlResult {
+        return Ok(Attempt::Done(Ok(SqlResult {
             columns: out.columns,
             rows: out.rows,
             total: out.total,
             truncated: out.truncated,
             notes,
-        });
+        })));
     };
     let available = || {
         let mut names: Vec<&str> = views
@@ -465,7 +714,7 @@ pub async fn run(
             format!("Views: {}{tables}", names.join(", "))
         }
     };
-    Err(match err.kind.as_str() {
+    Ok(Attempt::Done(Err(match err.kind.as_str() {
         "missing_table" => {
             let table = err.table.unwrap_or_default();
             let unavailable: HashMap<String, String> =
@@ -473,10 +722,10 @@ pub async fn run(
             if let Some(m) = missing.iter().find(|m| m.name.eq_ignore_ascii_case(&table)) {
                 let (name, cmd) = (&m.name, &m.command);
                 if let Some(why) = &m.keys_unknown {
-                    return Err(BarcaError::Usage(format!(
+                    return Ok(Attempt::Done(Err(BarcaError::Usage(format!(
                         "'{name}' has no current partition view: {why}\n\
                          Partition keys require source materialization. Run `{cmd}` first, then re-run this query."
-                    )));
+                    )))));
                 }
                 match origin {
                     Origin::Local => BarcaError::Usage(format!(
@@ -547,7 +796,7 @@ pub async fn run(
             err.message.lines().next().unwrap_or("SQL error"),
             available()
         )),
-    })
+    })))
 }
 
 async fn run_helper(
@@ -629,5 +878,54 @@ mod names_tests {
         assert!(!super::names("select * from totals", "total"));
         assert!(!super::names("select subtotal from x", "total"));
         assert!(super::names("select * from \"p.py:total\"", "p.py:total"));
+    }
+}
+
+#[cfg(test)]
+mod lists_views_tests {
+    use super::lists_views;
+
+    #[test]
+    fn a_query_that_names_its_views_is_given_those() {
+        for query in [
+            "select * from revenue",
+            "SELECT o.region FROM orders o JOIN revenue r USING (region) ORDER BY 1 DESC",
+            "describe revenue",
+            "summarize revenue",
+            "select count(*) from barca.runs",
+            "select name, state from barca.nodes",
+            "copy (select * from revenue) to 'out.csv'",
+            "select showing, calls, queries from revenue",
+            "select 1; select * from revenue",
+        ] {
+            assert!(!lists_views(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_query_that_can_list_the_views_is_given_every_one() {
+        for query in [
+            "show tables",
+            "SHOW ALL TABLES",
+            "select * from (show tables)",
+            "describe",
+            "select 1; DESCRIBE ;",
+            "desc",
+            "select table_name from information_schema.tables",
+            "select * from INFORMATION_SCHEMA.columns where table_name = 'revenue'",
+            "select view_name from duckdb_views()",
+            "select * from duckdb_tables",
+            "select * from pg_catalog.pg_tables",
+            "select * from sqlite_master",
+            "pragma show_tables",
+            "call pragma_show_tables()",
+            "select * from query('select * from ' || 'rev' || 'enue')",
+            "select * from query_table('rev' || 'enue')",
+            "export database 'dump'",
+            "attach 'x.db' as x; copy from database memory to x",
+            "/* show */ select * from revenue",
+        ] {
+            assert!(lists_views(query), "{query}");
+        }
     }
 }

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from .helpers import barca, clean_env, free_port
+from .helpers import barca, clean_env, free_port, key_artifacts
 
 HEADER = """
 import json
@@ -1402,7 +1402,7 @@ def test_recovered_keys_of_a_batched_node_run_in_calls_of_the_declared_size(tmp_
 
     def rerun(version: int, delete: int | None) -> list[int]:
         files = sorted(p for p in (tmp_path / ".barca/artifacts").rglob("*") if p.is_file())
-        gone = [p for p in files if "src" in p.parent.name][:delete]
+        gone = [p for p in files if "src" in p.parent.parent.name][:delete]
         for path in gone:
             path.unlink()
         source = (tmp_path / "pipeline.py").read_text()
@@ -1450,9 +1450,8 @@ def test_keys_with_no_rows_get_the_bytes_an_encode_of_their_own_gives(tmp_path):
         root.mkdir()
         (root / "pipeline.py").write_text(source)
         res = get(root, "rows", *flags)
-        files = {
-            p.parent.name: p.read_bytes() for p in (root / ".barca/artifacts").rglob("*.parquet")
-        }
+        files = {key: p.read_bytes() for key, p in key_artifacts(root, "rows").items()}
+        assert len(list((root / ".barca/artifacts").rglob("*.parquet"))) == len(files)
         return files, res
 
     together, res = artifacts(tmp_path / "together")
@@ -1680,7 +1679,9 @@ def test_sort_by_orders_each_key_by_the_declared_columns(tmp_path):
         write(root, RELATION.replace("SORT", sort))
         proc = run(root, "get", "rows", "pipeline.py", *flags)
         assert proc.returncode == 0, proc.stderr
-        return {p.parent.name: p for p in (root / ".barca/artifacts").rglob("*.parquet")}
+        files = key_artifacts(root, "rows")
+        assert len(list((root / ".barca/artifacts").rglob("*.parquet"))) == len(files)
+        return files
 
     by_n = artifacts(tmp_path / "n", ', sort_by=["n"]')
     assert len(by_n) == 4
@@ -1718,3 +1719,88 @@ def test_sort_by_orders_each_key_by_the_declared_columns(tmp_path):
     proc = run(unread, "get", "rows", "pipeline.py")
     assert proc.returncode == 2, proc.stderr
     assert "sort_by= must be a list of column names" in proc.stderr, proc.stderr
+
+
+# A batched reader with two inputs is a later phase of the plan than either: by the time it is
+# prepared the failed key of `base` is known, and its key is taken out of the reader's steps.
+BLOCKED_KEY = """
+import json
+import os
+import pathlib
+
+from barca import asset, partitions
+
+HERE = pathlib.Path(__file__).parent
+KEYS = ["k0", "k1", "k2", "k3"]
+
+
+@asset(partitions={"key": partitions(KEYS)})
+def base(key: str) -> int:
+    if (HERE / f"fail-{key}").exists():
+        raise RuntimeError(f"no {key}")
+    return 1
+
+
+@asset(partitions={"key": partitions(KEYS)})
+def other(key: str) -> int:
+    return 1
+
+
+@asset(inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=2)
+def reader(key: list[str] = (), v: dict = None, o: dict = None) -> dict:
+    with (HERE / "calls.txt").open("a") as f:
+        f.write(json.dumps(sorted(key)) + "\\n")
+    return {k: v[k] + o[k] for k in key}
+"""
+
+
+@pytest.mark.parametrize("batch", ["1", "2", '"all"'])
+@pytest.mark.parametrize("pool", ["2", "4"])
+def test_a_key_whose_input_failed_is_skipped_and_the_rest_of_the_batched_node_ran(
+    tmp_path, batch, pool
+):
+    """With a worker per key, taking the blocked key out left a step of the node without keys,
+    which ran as an unpartitioned step: the function was called once more with no key, and the
+    node was reported `failed`, twice."""
+    (tmp_path / "pipeline.py").write_text(BLOCKED_KEY.replace("batch=2", f"batch={batch}"))
+    (tmp_path / "fail-k2").write_text("")
+    environment = clean_env(BARCA_POOL_SIZE=pool)
+    proc = barca(tmp_path, "get", "reader", "pipeline.py", "--json", env=environment)
+    assert proc.returncode == 1, proc.stderr
+    doc = json.loads(proc.stdout)
+    assert doc["failed_node"] == "pipeline.py:base[key=k2]"
+    assert sorted(doc["final_output"]) == ["key=k0", "key=k1", "key=k3"]
+
+    # One line a node, and one for the key that could not run.
+    ids = [step["id"] for step in doc["steps"]]
+    assert sorted(ids) == sorted(set(ids)), ids
+    by_id = {step["id"]: step for step in doc["steps"]}
+    assert by_id["pipeline.py:base"]["status"] == "failed"
+    assert by_id["pipeline.py:reader"]["status"] == "ran", by_id["pipeline.py:reader"]
+    skipped = by_id["pipeline.py:reader[key=k2]"]
+    assert (skipped["status"], skipped["reason"], skipped["detail"]) == (
+        "skipped",
+        "upstream_key_failed",
+        "depends on 'base[key=k2]', which failed",
+    )
+
+    # The function was called with the keys that could run, and never without a key.
+    calls = [json.loads(line) for line in (tmp_path / "calls.txt").read_text().splitlines()]
+    assert sorted(k for call in calls for k in call) == ["k0", "k1", "k3"], calls
+    assert all(calls), calls
+
+    # The record has the one failure: no step of `reader` failed, and none without a key ran.
+    history = barca(tmp_path, "history", doc["run_id"], "--json", env=environment)
+    recorded = {s["node_id"]: s["status"] for s in json.loads(history.stdout)["steps"]}
+    assert {n: s for n, s in recorded.items() if "reader" in n} == {
+        f"pipeline.py:reader[key={k}]": "success" for k in ("k0", "k1", "k3")
+    }, recorded
+    assert [n for n, s in recorded.items() if s == "failed"] == ["pipeline.py:base[key=k2]"]
+
+    # Once the input can be computed, the key that was skipped runs, and nothing else of it.
+    (tmp_path / "fail-k2").unlink()
+    (tmp_path / "calls.txt").unlink()
+    fixed = barca(tmp_path, "get", "reader", "pipeline.py", "--json", env=environment)
+    assert fixed.returncode == 0, fixed.stderr
+    assert sorted(json.loads(fixed.stdout)["final_output"]) == [f"key=k{i}" for i in range(4)]
+    assert (tmp_path / "calls.txt").read_text().splitlines() == ['["k2"]']

@@ -232,7 +232,7 @@ impl<'de> Visitor<'de> for Scan<'_> {
                 map.next_value::<IgnoredAny>()?;
             }
         }
-        result.membership_hash = format!("{:x}", digest.finalize());
+        result.membership_hash = crate::hash::hex(&digest.finalize());
         Ok(result)
     }
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Read, S::Error> {
@@ -249,7 +249,7 @@ impl<'de> Visitor<'de> for Scan<'_> {
                 _ => {}
             }
         }
-        result.membership_hash = format!("{:x}", digest.finalize());
+        result.membership_hash = crate::hash::hex(&digest.finalize());
         Ok(result)
     }
 }
@@ -281,7 +281,7 @@ mod tests {
     fn artifact(text: &str) -> (tempfile::NamedTempFile, String) {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), text).unwrap();
-        (file, format!("{:x}", Sha256::digest(text.as_bytes())))
+        (file, crate::hash::hex(&Sha256::digest(text.as_bytes())))
     }
     #[test]
     fn compact_proofs_do_not_contain_members_or_value_fingerprints() {

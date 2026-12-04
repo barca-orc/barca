@@ -204,7 +204,7 @@ worker count is read once, at server startup, from the environment.
 | `partitioned_10k` | 10k | 10 assets × 1000 partitions, barca, Dagster, Prefect and Airflow (`scripts/run_all.py`) | Parallel partitions |
 | `partition_scaling` | 3 × N keys (2k, 20k) | 3 assets × N partitions, cold and warm, barca only (#345); `FAIL_HALF=1` fails every odd key (#461) | Parallel partitions |
 | `keyed_partitions` | 1 sensor + 2 × N keys (10k, 50k, 200k) | one tick with one key changed: a dict sensor feeding `partitions_from` (`MODES=keyed`) against a sensor partitioned by key (`MODES=partitioned`); also the tick with nothing changed, `--dry-run` and `status`, barca only; `serve_ticks.py N TICKS`: scheduled `barca serve` ticks, what each keeps in the DB and in memory | Change detection across many partitions; bounded run records under serve |
-| `phase_barriers` | 21 / 48 / 11 steps | `generate.py DIR`: a chain of diamonds beside an unrelated slow step (`chains`), key for key fan-ins over 6 layers (`keys`), a sensor, `partitions_from` and `collect()` (`hard`); `measure.py BINARY DIR SCENARIO [REPEATS] [POOL]` prints wall time against the longest chain by declared inputs, and the average busy workers, from spans the steps write; barca only (#1192) | Steps waiting at a phase barrier for steps they do not read |
+| `phase_barriers` | 21 / 48 / 14 / 98 / 17 steps | `generate.py DIR`: a chain of diamonds beside an unrelated slow step (`chains`), key for key fan-ins over 6 layers (`keys`), a sensor, `partitions_from`, a batched step and `collect()` (`hard`), a wide stage of 12 steps × 8 keys read key for key with batched steps in it (`wide`), a chain beside a step whose `batches_by` labels take 2 s (`prep`, which also prints when the chain ended); `measure.py BINARY DIR SCENARIO [REPEATS] [POOL]` prints wall time against the longest chain by declared inputs, and the average busy workers, from spans the steps write; barca only (#1192) | Steps waiting at a phase barrier for steps they do not read |
 
 ### Dynamic dispatch & resilience (v0.2.0)
 
@@ -218,6 +218,18 @@ worker count is read once, at server startup, from the environment.
 Not a `hyperfine` run: `.venv/bin/python benchmarks/transfer_hash/bench.py [MB] [--max-seconds-per-gb N]`
 times the SHA-256 a remote-backed run takes of each local artifact it reads (about 0.5 s/GB with a
 warm page cache), so a regression in `python/barca/_transfer.py` shows up as a number.
+
+### The end of a run with a store (#1192)
+
+Not a `hyperfine` run, barca only: `python benchmarks/end_of_run/bench.py --binary .venv/bin/barca
+--workdir <new dir>` generates a project whose batched steps write one small artifact per key
+(40,000 by default), runs it from scratch against `benchmarks/end_of_run/s3_stub.py` (an S3
+stand-in on this machine that answers each request after `--latency-ms`, with an optional
+uplink rate `--mbps`) and prints what the run JSON's `timings` say the run spent after its
+last step: waiting for uploads, recording, the metadata backup. `--pad-bytes`,
+`--call-seconds` and `--backup-interval` give it a large metadata database and a run long
+enough for checkpoints. The server is not an object store: it shows what the client can send,
+not what a store accepts. Results: [HISTORY.md](HISTORY.md), "The end of a run with a store".
 
 ### Read routes at 300 assets
 
@@ -237,6 +249,16 @@ runs four files, gives every key five older results and adds 3,000 runs (2.8M re
 (115k steps), the slowest answer of `GET /state`, `GET /runs` and `GET /runs/{run_id}` polled
 as the web UI polls them. `KEYS` shrinks it. Results: [RESULTS.md](RESULTS.md), "Read routes
 during a run over many partitioned nodes".
+
+### `barca sql` start-up on a wide project (#1220)
+
+Not a `hyperfine` run, barca only: `benchmarks/sql_startup/generate.py DEST` writes a project of
+841 nodes, 200 of them partitioned at 1,400 keys each (keys from a cached list asset, one
+parquet or json row per key), plus one 150,000-row parquet table. Fill its cache once with
+`barca get pipeline.py` (280,641 steps, about two minutes), then
+`benchmarks/sql_startup/bench.py DEST --barca <binary>` times eight `barca sql` calls as fresh
+processes: wall, and user and system CPU of the process tree. Results:
+[HISTORY.md](HISTORY.md), "`barca sql` start-up on a wide project".
 
 ### Planning pipeline (#250)
 
@@ -397,6 +419,8 @@ machine. A `.barca/` is written in the directory a command runs from.
 | `backup_cadence` `backup_delta` | what a routine and an end-of-run metadata backup cost | `bench.py --binary … --workdir NEW_DIR` | seconds |
 | `server_auth_resume` | `/health` and cursor reconnect with token auth | `bench.py --binary … --workdir NEW_DIR` | seconds |
 | `store_inspection` | `status` with a 1 GiB artifact in a store, an old binary against a new one | `bench.py --before OLD --after NEW --workdir NEW_DIR` | needs two binaries |
+| `end_of_run` | what a run with a store spends after its last step (uploads, recording, backup), against a local S3 stand-in (#1192) | `bench.py --binary … --workdir NEW_DIR` | not run in the 2026-12-03 pass |
+| `sql_startup` | `barca sql` start-up on 841 nodes, 200 of them partitioned (#1220) | `generate.py DEST`, `barca get`, then `bench.py DEST --barca …` | 2 min of seeding; not run in the 2026-12-03 pass |
 | `metadata_lock` | a fixture only (a 4 GB metadata DB), for timing how long `barca gc` holds the lock | `fixture.py DIR`, then `BARCA_TRACE_TIMING=1 barca gc --local` in it | |
 | `lib` | `env.sh` (pinning, worker counts, peak memory) and `interleave.py` (a runner for machines without hyperfine, and for comparing versions in alternating rounds) | sourced by every `bench.sh` | |
 

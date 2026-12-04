@@ -41,7 +41,7 @@ backups of the metadata database. The entries you may care about:
 | Path | What it is | Safe to delete |
 |---|---|---|
 | `.barca/metadata.db` | Run history and the record of every cached result (a local libSQL database; `-wal` and `-shm` belong to it). | Only to discard local history: every asset then recomputes on the next run (with a store, `barca state restore` puts a backup back instead). Delete `metadata.db-wal` and `metadata.db-shm` with it, with no barca command running. |
-| `.barca/artifacts/<node>/<run_hash>.<ext>` | One file per cached result: `.json`, `.pkl`, `.parquet` or `.csv`. A partitioned asset has one directory per key (`pipeline.py--sales_region_emea/`). | Yes. A result whose file is gone is computed again when a run needs to read it, or downloaded again if it is in a remote store. Prefer `--refresh <asset>` to force a recompute. |
+| `.barca/artifacts/<asset>/<hh>/<run_hash>.<ext>` | One file per cached result: `.json`, `.pkl`, `.parquet` or `.csv`. Every partition of an asset shares its directory (`pipeline.py--sales/`), split in 256 by the first two characters of the run hash (`<hh>`). | Yes. A result whose file is gone is computed again when a run needs to read it, or downloaded again if it is in a remote store. Prefer `--refresh <asset>` to force a recompute. |
 | `.barca/envs/<name>/` | The same `metadata.db`, `artifacts/`, `backups/` and `live-logs/` for a named environment (`--env <name>`). | As above, per environment. |
 | `.barca/backups/` | With a store (`[remote] uri`): the five newest backups of `metadata.db`, each with its sidecar, and a marker on one the store has not confirmed yet. | Yes; then only the store's copies are left to restore from. |
 
@@ -207,6 +207,11 @@ invalid ./barca.toml: TOML parse error at line 1, column 1
 unknown field `defualt_env`, expected one of `default_env`, `require_env`, `remote`, `discovery`, `cache`, `server`, `execution`, `telemetry`
 ```
 
+The file is read as TOML 1.1, so an inline table may span lines and end with a comma, and
+strings take the `\e` and `\xHH` escapes. The text of a syntax error (after the line and column)
+is the TOML parser's and can change between releases; with several unknown keys in one table,
+the one named is the first alphabetically.
+
 Keep credentials out of `barca.toml`; they come from the environment.
 
 ## Cache size
@@ -284,6 +289,7 @@ Variables that override `barca.toml`:
 | `BARCA_REMOTE_URI` | `[remote].uri` | Enough on its own to turn remote storage and history backups on. |
 | `BARCA_TRANSFER_CONCURRENCY` | `[remote].transfer_concurrency` | A positive integer. In 0.18.0 an invalid value exits 3, not 2. |
 | `BARCA_TRANSFER_TIMEOUT` | `[remote].transfer_timeout` | Positive integer seconds, per attempt. In 0.18.0 an invalid value exits 3, not 2. |
+| `BARCA_TRANSFER_PROCESSES` | none | Experimental. The most processes the transfer helper uses when many small uploads are waiting (default a quarter of the cores, at most 4; `1` never starts another). Read by the Python transfer helper as written, not checked by barca. |
 | `BARCA_TRANSFER_RETRIES` | none | Experimental. How many times a failed artifact upload or download is retried after its first attempt (default 3), with waits of 0.5 s, 1 s, 2 s, ...; a missing object or an authentication error is not retried. Read by the Python transfer helper as written, not checked by barca. |
 | `BARCA_BACKUP_INTERVAL` | `[remote].backup_interval` | Overrides routine backup cadence, including served-run completion; `off` retains final CLI/server shutdown backups. |
 | `BARCA_STORAGE_OPTIONS` | `[remote.storage_options.*]` | JSON keyed by protocol, merged over the toml tables key by key. |

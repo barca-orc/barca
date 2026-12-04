@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from barca.api import _find_binary
 
-from .helpers import RUN, barca
+from .helpers import RUN, barca, key_artifacts
 
 PIPELINE = """
 from barca import asset, partitions
@@ -79,7 +79,7 @@ def test_o_path_prints_only_the_path_and_o_value_only_the_value(project):
     value = cli(project, "get", "total", "pipeline.py", "-o", "value")
     assert json.loads(value.stdout) == {"total": 6}
     both = cli(project, "get", "total,big", "pipeline.py", "-o", "path")
-    assert [Path(p).parent.name for p in both.stdout.splitlines()] == [
+    assert [Path(p).parent.parent.name for p in both.stdout.splitlines()] == [
         "pipeline.py--total",
         "pipeline.py--big",
     ]
@@ -111,11 +111,10 @@ def test_a_partitioned_target_returns_every_key_sorted(project):
     assert list(out["final_output"]) == ["region=amer", "region=apac", "region=emea"]
     assert read(project, out["final_output"]["region=emea"]) == {"region": "emea", "revenue": 400}
     paths = cli(project, "get", "sales", "pipeline.py", "-o", "path").stdout.splitlines()
-    assert [Path(p).parent.name for p in paths] == [
-        "pipeline.py--sales_region_amer",
-        "pipeline.py--sales_region_apac",
-        "pipeline.py--sales_region_emea",
-    ]
+    # One path per key in key order; every key's file is in the asset's directory.
+    assert {Path(p).parent.parent.name for p in paths} == {"pipeline.py--sales"}
+    regions = [json.loads((project / p).read_text())["region"] for p in paths]
+    assert regions == ["amer", "apac", "emea"]
     values = json.loads(cli(project, "get", "sales", "pipeline.py", "-o", "value").stdout)
     assert values["region=amer"] == {"region": "amer", "revenue": 400}
 
@@ -124,7 +123,9 @@ def test_partition_selects_the_keys_that_run_and_are_returned(project):
     out = doc(cli(project, "get", "sales", "pipeline.py", "--partition", "region=emea,amer"))
     assert out["steps_executed"] == 2
     assert list(out["final_output"]) == ["region=amer", "region=emea"]
-    assert not list((project / ".barca/artifacts").glob("*sales_region_apac*/*"))
+    # apac was not computed: two files in the asset's directory, one per selected key.
+    assert list(key_artifacts(project, "sales")) == ["region=amer", "region=emea"]
+    assert len(list((project / ".barca/artifacts").glob("*--sales/*/*"))) == 2
     # The same keys again are cached; --refresh of the target recomputes only the selection.
     again = doc(cli(project, "get", "sales", "pipeline.py", "--partition", "region=emea"))
     assert again["steps_executed"] == 0 and list(again["final_output"]) == ["region=emea"]

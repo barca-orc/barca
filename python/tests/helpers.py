@@ -119,3 +119,43 @@ def barca(
         timeout=timeout,
         **popen,
     )
+
+
+def _key_rows(root: Path, node: str, db: str) -> list[tuple[str, Path]]:
+    import sqlite3
+
+    con = sqlite3.connect(f"file:{root / db}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT node_id, artifact_path FROM materializations "
+            "WHERE node_id LIKE ? AND status = 'success' AND artifact_path IS NOT NULL "
+            "ORDER BY id",
+            (f"%:{node}[%",),
+        ).fetchall()
+    finally:
+        con.close()
+    return [(node_id.split("[", 1)[1].removesuffix("]"), root / path) for node_id, path in rows]
+
+
+def key_artifacts(root: Path, node: str, db: str = ".barca/metadata.db") -> dict[str, Path]:
+    """The artifact of each partition key of `node`, from its newest successful row:
+    `{"k=a": Path, ...}`, in key order.
+
+    An artifact's path does not name its key (`artifacts/<asset>/<hh>/<run_hash><ext>`: every
+    key of an asset shares the asset's directory), so the key comes from the metadata database.
+    `node` is the function's name; the paths are absolute.
+    """
+    return dict(sorted(dict(_key_rows(root, node, db)).items()))
+
+
+def key_artifact(root: Path, node: str, key: str, db: str = ".barca/metadata.db") -> Path:
+    """The artifact of partition `key` (`"k=a"`) of `node` (`key_artifacts`)."""
+    return key_artifacts(root, node, db)[key]
+
+
+def key_artifact_history(
+    root: Path, node: str, key: str, db: str = ".barca/metadata.db"
+) -> list[Path]:
+    """Every artifact recorded for partition `key` of `node`, oldest first, each path once: one
+    per run hash the key has had."""
+    return list(dict.fromkeys(path for k, path in _key_rows(root, node, db) if k == key))

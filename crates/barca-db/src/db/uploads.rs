@@ -40,13 +40,19 @@ impl RecordPending {
     }
 }
 
-/// Forget the pending upload of `store_path`.
-pub(crate) async fn delete(conn: &Connection, store_path: &str) -> Result<u64, libsql::Error> {
-    conn.execute(
-        "DELETE FROM pending_uploads WHERE store_path = ?1",
-        [Value::Text(store_path.to_string())],
-    )
-    .await
+/// Forgets the pending upload of a store location. Prepared once and rebound for each.
+pub(crate) struct Forget(db::Prepared);
+
+impl Forget {
+    pub(crate) async fn prepare(conn: &Connection) -> Result<Self, libsql::Error> {
+        db::prepare(conn, "DELETE FROM pending_uploads WHERE store_path = ?1")
+            .await
+            .map(Self)
+    }
+
+    pub(crate) async fn run(&mut self, store_path: &str) -> Result<u64, libsql::Error> {
+        self.0.execute([Value::Text(store_path.to_string())]).await
+    }
 }
 
 /// A retry of `store_path` failed with `error`.

@@ -341,6 +341,19 @@ pub(super) async fn finalize_run(
         )
         .await;
     }
+    // The steps are done. When many uploads are still unconfirmed the run is about to wait
+    // for the store, and the recorder is still running: a checkpoint taken now, beside that
+    // wait, leaves the backup at the end only the pages that change after it (#1192).
+    if !cancel.is_cancelled()
+        && let Some(s) = store.as_ref()
+    {
+        let at = s.client.upload_progress_reader().read();
+        if at.queued.saturating_sub(at.answered) >= EARLY_CHECKPOINT_UPLOADS
+            || at.queued_bytes.saturating_sub(at.bytes) >= EARLY_CHECKPOINT_BYTES
+        {
+            recorder.checkpoint_now();
+        }
+    }
     let mut pending = Vec::new();
     let mut upload_error = None;
     let store_location = store
@@ -372,12 +385,13 @@ pub(super) async fn finalize_run(
         )
     });
     let recording = recorder.busy_seconds();
-    let receipts = recorder.receipts();
+    let receipts = recorder.receipt_log();
     let recorder_error = recorder.finish().await.err();
     trace_point!("recorder_stopped");
     // Every upload the store confirmed is settled, whether or not the recorder got to it
     // (#1006): what stays pending is what failed, was abandoned, or was never confirmed.
-    barca_db::pending_uploads::settle(db_path, &receipts).await?;
+    // The recorder has written most of them as they came.
+    barca_db::pending_uploads::settle(db_path, &receipts.unwritten()).await?;
     // Before the rows: a result recorded with a store location whose upload failed is always
     // known to be pending. (A crash in between leaves a pending upload with no row, which the
     // next command uploads harmlessly.)
@@ -633,6 +647,12 @@ pub(super) async fn finalize_run(
 
     Ok(elapsed)
 }
+
+/// Unconfirmed uploads at the end of the steps from which the wait for them is long enough
+/// to take a metadata checkpoint beside it: a second or more at the rates measured (#1192).
+const EARLY_CHECKPOINT_UPLOADS: u64 = 1000;
+/// The same, by their bytes.
+const EARLY_CHECKPOINT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// What to do when the artifact store cannot be reached before a run: the second line of the
 /// error, so it is the envelope's `remediation` instead of the generic infra one.

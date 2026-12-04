@@ -11,7 +11,7 @@ import json
 import os
 from pathlib import Path
 
-from .helpers import barca
+from .helpers import barca, key_artifact_history
 
 # Keys come from an env var here, so these tests change the key set without changing any
 # source. That is one way to write keys; it hid #283, where editing a list written inside the
@@ -86,7 +86,9 @@ def test_refresh_all_reruns_every_partition(project):
 def test_cached_partitions_keep_their_artifacts(project):
     get(project)
     get(project)
-    arts = project / ".barca" / "artifacts"
     for key in ("a", "b", "c"):
-        files = list((arts / f"pipeline.py--part_k_{key}").glob("*.json"))
-        assert len(files) == 1, f"{key}: expected one artifact, got {files}"
+        files = key_artifact_history(project, "part", f"k={key}")
+        assert len(files) == 1 and files[0].is_file(), f"{key}: expected one artifact, got {files}"
+    # Every key's file is in the asset's directory, and the second run wrote no other.
+    on_disk = list((project / ".barca" / "artifacts" / "pipeline.py--part").glob("*/*.json"))
+    assert len(on_disk) == 3, on_disk

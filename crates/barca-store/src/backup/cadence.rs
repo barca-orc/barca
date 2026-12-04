@@ -26,7 +26,19 @@ pub const SLACK: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Routine,
+    /// A run's steps are done and it is waiting for its uploads (#1192): a checkpoint taken
+    /// now, beside that wait, leaves the final backup little to send. Like a routine one it
+    /// is not taken when routine backups are off or another backup of the database is under
+    /// way, but it does not wait for the interval: the run is about to end.
+    Early,
     Final,
+}
+
+impl Request {
+    /// Not the backup a command ends with: skipped rather than waited for.
+    fn optional(self) -> bool {
+        self != Request::Final
+    }
 }
 
 /// Held through copy, hashing and upload. Dropping it also handles cancellation/crashes.
@@ -87,7 +99,7 @@ pub async fn admit(
     until: Until<'_>,
 ) -> Result<Option<Admission>, BarcaError> {
     until.check()?;
-    if request == Request::Routine && interval(cfg).is_none() {
+    if request.optional() && interval(cfg).is_none() {
         return Ok(None);
     }
     let dir = cfg.local_backup_dir();
@@ -109,7 +121,7 @@ pub async fn admit(
         until.check()?;
         match file.try_lock() {
             Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) if request == Request::Routine => {
+            Err(std::fs::TryLockError::WouldBlock) if request.optional() => {
                 return Ok(None);
             }
             Err(std::fs::TryLockError::WouldBlock) => {

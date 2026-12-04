@@ -26,6 +26,17 @@ variable overrides TOML. Values are positive whole seconds, optionally suffixed 
 compound, overflowing or unknown durations, and non-string TOML values, are usage errors
 (exit 2). Restart the server after changing the setting.
 
+A checkpoint of a run is two parts. The copy (and its hash) is taken between two writes of
+the run's rows and may take 60 s. Its upload then runs beside the run, which goes on recording
+steps, and may take 10 minutes; no other checkpoint starts while one uploads. Up to 0.53 both
+parts shared 10 s during which nothing was recorded, so a database whose copy did not upload
+in that time never had a checkpoint in the store, and the backup at the end sent all of it.
+When the last step has finished and the run still waits for the store to confirm 1000 uploads
+or 256 MiB, one more checkpoint is taken at once, whatever the interval (not with `off`): its
+upload runs beside the artifact uploads, so the backup at the end has little left to send. A
+checkpoint still uploading when the run has recorded everything is stopped, and the backup at
+the end replaces it.
+
 Server timer ticks, recorder checkpoints and the end of server-owned runs share one limit
 before copying, hashing or uploading. Attempts consume the interval even on failure; skipped
 requests retain dirty progress for a later checkpoint. Missed ticks are skipped. A server
@@ -39,11 +50,12 @@ A completed served run can be recorded locally without yet being in the remote m
 backup. Standalone final backups retain the behavior described above.
 
 Each backup still copies and hashes the whole database on this machine, but from 0.52 it
-uploads only the pages that changed since the previous backup when the store holds that one
+uploads only the pages that changed since the newest backup the store holds
 ("Changed pages" below): a run that changed a few rows uploads kilobytes, not the database. A
 whole copy is still uploaded for the first backup, after many changes, and every 21st backup.
 Five local copies, each the whole database, occupy five times its size in addition to the live
-database, WAL and temporary copy. A longer interval increases the recovery window.
+database, WAL and temporary copy (a sixth is kept while none of the five newest has been
+uploaded: the newest one the store holds). A longer interval increases the recovery window.
 
 A machine with a server configured (`[server] url` or `BARCA_SERVER`) takes no backups, with or
 without `--local`: the server is the ledger and backs up its own database ("With a server" below).
@@ -89,8 +101,9 @@ for changed pages, `[barca] backed up the metadata DB (604 MB; sent 41 KB of cha
 ### Changed pages
 
 The local copies in `.barca/backups/` are always whole. The store gets the whole copy when it
-does not hold the previous backup, and otherwise the pages that differ between the previous
-local copy and the new one (SQLite pages, compared byte for byte), in `<name>.pages`, with a
+holds no earlier backup of this machine's, and otherwise the pages that differ between the
+newest local copy whose upload the store confirmed and the new one (SQLite pages, compared
+byte for byte), in `<name>.pages`, with a
 sidecar whose `delta` object says how to rebuild the database:
 
 ```json
@@ -105,14 +118,18 @@ many the file holds (the file lists each page's number, then its bytes), `size_b
 of the database they produce, `depth` how many changed-page backups lead back to a whole copy,
 and `chain_bytes` their total size. A whole copy is uploaded instead when:
 
-- the store does not hold the previous backup with the digest it was taken from (the first
-  backup, a failed upload, a store that was pruned or wiped, another page size);
+- the store does not hold that backup with the digest it was taken from (the first backup, a
+  store that was pruned or wiped, another page size). A backup whose upload failed or was
+  stopped is passed over: the pages are compared with the newest one that was uploaded, whose
+  local copy is kept until a newer one is confirmed. Up to 0.53 the comparison was with the
+  previous copy, uploaded or not, so after one failed upload the next backup sent the whole
+  database again;
 - more than a quarter of the database's pages changed;
 - the previous backup is already 20 changed-page backups from a whole copy, so restore applies
   at most 20;
 - the changed pages since the last whole copy would add up to more than the database.
 
-Comparing pages reads the new and the previous local copy once more, on top of the whole copy
+Comparing pages reads the new local copy and the one it is compared with once more, on top of the whole copy
 and its hash.
 
 An older barca (0.51 and earlier) sees only the whole copies in the store: it does not list,

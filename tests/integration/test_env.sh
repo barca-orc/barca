@@ -25,7 +25,7 @@ $BARCA get pipeline.py --env dev --agent > out-dev.json 2> /dev/null
 [ -f .barca/envs/dev/metadata.db ] || { echo "FAIL: no dev-env DB"; exit 1; }
 grep -q '"steps_executed":1' out-dev.json \
     || { echo "FAIL: dev env should not share default's cache"; cat out-dev.json; exit 1; }
-ls .barca/envs/dev/artifacts/*value*/*.json > /dev/null 2>&1 \
+ls .barca/envs/dev/artifacts/*value*/*/*.json > /dev/null 2>&1 \
     || { echo "FAIL: dev artifacts not under env dir"; ls -R .barca; exit 1; }
 
 echo "── env cache is warm on second run"

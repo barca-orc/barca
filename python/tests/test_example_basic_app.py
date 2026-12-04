@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from .helpers import barca as run_barca
+from .helpers import key_artifact
 
 EXAMPLE = Path(__file__).resolve().parents[2] / "examples" / "basic_app"
 PIPELINE = "example_project/assets.py"
@@ -72,11 +73,8 @@ def test_partitioned_workflow_outputs(project):
     summary = result(barca(project, "get", "price_summary", PIPELINE, "-o", "value", "--json"))
     assert summary["final_output"] == {"tickers": ["AAPL", "GOOG", "MSFT"], "total": 1200}
     result(barca(project, "get", "normalised_price", PIPELINE, "-o", "value", "--json"))
-    arts = project / ".barca" / "artifacts"
     for ticker in ("AAPL", "MSFT", "GOOG"):
-        (art,) = (arts / f"example_project__assets.py--normalised_price_ticker_{ticker}").glob(
-            "*.json"
-        )
+        art = key_artifact(project, "normalised_price", f"ticker={ticker}")
         assert json.loads(art.read_text()) == {"ticker": ticker, "normalized": 4.0}
 
     result(

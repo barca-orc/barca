@@ -507,7 +507,9 @@ def test_get_o_url_on_a_partitioned_target_links_the_selected_keys(project, stor
     )
     assert proc.returncode == 0, proc.stderr
     (url,) = proc.stdout.splitlines()
-    assert "pipeline.py--sales_region_emea/" in url
+    # The path names the asset, not the key (every key's file is in the asset's directory):
+    # what the link serves says which key it is.
+    assert "/proj/default/artifacts/pipeline.py--sales/" in url
     assert json.loads(_fetch(url)[1]) == {"region": "emea"}
 
     proc = _cli(project, store, "get", "sales", "pipeline.py", "-o", "url")
@@ -558,7 +560,10 @@ def test_a_result_missing_from_the_store_is_repaired_then_signed(project, store)
 
     out = json.loads(_cli(project, store, "get", "total", "pipeline.py", "--json").stdout)
     local = Path(out["final_output"]["_barca_artifact"]["path"])
-    stored = f"{store['BARCA_REMOTE_URI']}/default/artifacts/{local.parent.name}/{local.name}"
+    stored = (
+        f"{store['BARCA_REMOTE_URI']}/default/artifacts/"
+        f"{local.parent.parent.name}/{local.parent.name}/{local.name}"
+    )
     fsspec.filesystem("s3", skip_instance_cache=True, **_s3_options()["s3"]).rm(stored)
 
     proc = _cli(project, store, "get", "total", "pipeline.py", "-o", "url")

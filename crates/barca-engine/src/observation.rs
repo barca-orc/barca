@@ -13,7 +13,7 @@ pub(crate) fn revision(
         Some(false) => previous.unwrap_or(content_hash).to_owned(),
         Some(true) => {
             let bytes = serde_json::to_vec(&("sensor-observation-v1", run_id, node_id)).unwrap();
-            format!("{:x}", Sha256::digest(bytes))
+            barca_model::hash::hex(&Sha256::digest(bytes))
         }
         None => content_hash.to_owned(),
     }

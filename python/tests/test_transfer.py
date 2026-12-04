@@ -104,8 +104,9 @@ def helper():
 
 
 class TestSmallUploads:
-    """Uploads of up to 8 MiB go 16 at once beside the larger transfers (#1158): one request
-    each, mostly waiting for the store. `concurrency` still bounds the larger ones."""
+    """Uploads of up to 8 MiB go beside the larger transfers (#1158): one request each, mostly
+    waiting for the store. Up to 64 are in flight at once, within 128 MiB of them (#1192).
+    `concurrency` still bounds the larger ones."""
 
     @pytest.fixture
     def slow_puts(self, monkeypatch):
@@ -162,6 +163,179 @@ class TestSmallUploads:
             helper.close()
         assert all(r["type"] == "done" for r in replies.values()), replies
         assert slow_puts == {"small": 0, "large": 2}, slow_puts
+
+    def test_many_small_uploads_are_in_flight_at_once(self, tmp_path, slow_puts):
+        """#1192: 16 at once (10, with the S3 client's connections) made a store that answers
+        in 100 ms take 100 uploads a second."""
+        helper = Helper(concurrency=1)
+        try:
+            for i in range(128):
+                local = tmp_path / f"a{i}.json"
+                local.write_text("{}")
+                remote = str(tmp_path / "store" / f"a{i}.json")
+                helper.request({"type": "put", "id": i, "local": str(local), "remote": remote})
+            replies = helper.replies(128)
+        finally:
+            helper.close()
+        assert all(r["type"] == "done" for r in replies.values()), replies
+        assert 48 <= slow_puts["small"] <= _transfer._SMALL_CONCURRENCY, slow_puts
+
+    def test_small_uploads_in_flight_stay_within_the_byte_budget(
+        self, tmp_path, slow_puts, monkeypatch
+    ):
+        """A small upload is read whole for its one request: the bytes in flight are bounded
+        whatever the number of files (four files of 100 bytes fit in 400)."""
+        monkeypatch.setattr(_transfer, "_SMALL_BUDGET", 400)
+        helper = Helper(concurrency=1)
+        try:
+            for i in range(16):
+                local = tmp_path / f"a{i}.bin"
+                local.write_bytes(b"x" * 100)
+                remote = str(tmp_path / "store" / f"a{i}.bin")
+                helper.request({"type": "put", "id": i, "local": str(local), "remote": remote})
+            replies = helper.replies(16)
+        finally:
+            helper.close()
+        assert all(r["type"] == "done" for r in replies.values()), replies
+        assert slow_puts["small"] == 4, slow_puts
+
+    def test_an_upload_larger_than_the_budget_goes_alone(self):
+        budget = _transfer._Budget(10)
+        order = []
+
+        def hold(name, size, seconds):
+            with budget.hold(size):
+                order.append(f"+{name}")
+                time.sleep(seconds)
+                order.append(f"-{name}")
+
+        big = threading.Thread(target=hold, args=("big", 25, 0.2))
+        big.start()
+        wait_until(lambda: order == ["+big"], "the large upload to start")
+        small = threading.Thread(target=hold, args=("small", 1, 0.0))
+        small.start()
+        big.join(10)
+        small.join(10)
+        assert order == ["+big", "-big", "+small", "-small"]
+
+
+class TestLanes:
+    """#1192: one Python process sends about a thousand requests a second however many are in
+    flight. When more uploads of up to 256 KiB than `_LANE_BACKLOG` wait in every process, the
+    helper starts another process of itself and shares them out."""
+
+    @pytest.fixture
+    def slow_here(self, monkeypatch):
+        """Uploads made by this process take 0.3 s, so a backlog builds; a lane's do not."""
+        real = _storage.put_file
+
+        def put(local, dest):
+            time.sleep(0.3)
+            real(local, dest)
+
+        monkeypatch.setattr(_storage, "put_file", put)
+
+    @pytest.fixture
+    def lanes(self, monkeypatch):
+        started = []
+        real = _transfer._Lane.__init__
+
+        def init(self, *args, **kwargs):
+            real(self, *args, **kwargs)
+            started.append(self)
+
+        monkeypatch.setattr(_transfer._Lane, "__init__", init)
+        yield started
+        for lane in started:
+            lane.proc.kill()
+            lane.proc.wait(timeout=QUICK)
+            lane.proc.stdin.close()
+
+    def _puts(self, helper, tmp_path, count: int, size: int = 2) -> dict[int, Path]:
+        stored = {}
+        for i in range(count):
+            local = tmp_path / f"a{i}.json"
+            local.write_bytes(b"7" * size)
+            stored[i] = tmp_path / "store" / f"a{i}.json"
+            helper.request({"type": "put", "id": i, "local": str(local), "remote": str(stored[i])})
+        return stored
+
+    def test_a_backlog_of_tiny_uploads_is_shared_with_other_processes(
+        self, tmp_path, slow_here, lanes, monkeypatch
+    ):
+        monkeypatch.setattr(_transfer, "_LANE_BACKLOG", 4)
+        helper = Helper(concurrency=1, processes=3)
+        try:
+            stored = self._puts(helper, tmp_path, 60)
+            replies = helper.replies(60)
+        finally:
+            helper.close()
+        assert 1 <= len(lanes) <= 2, len(lanes)
+        digest = hashlib.sha256(b"77").hexdigest()
+        for i, at in stored.items():
+            assert replies[i]["type"] == "done", replies[i]
+            assert (replies[i]["size_bytes"], replies[i]["sha256"]) == (2, digest)
+            assert at.read_bytes() == b"77"
+        # Closing the helper ends its lanes: their socket closes and they leave.
+        for lane in lanes:
+            assert lane.proc.wait(timeout=RUN) == 0
+
+    def test_one_process_and_larger_files_start_no_lane(
+        self, tmp_path, slow_here, lanes, monkeypatch
+    ):
+        monkeypatch.setattr(_transfer, "_LANE_BACKLOG", 2)
+        for processes, size in ((1, 2), (3, _transfer._LANE_BYTES + 1)):
+            helper = Helper(concurrency=1, processes=processes)
+            try:
+                self._puts(helper, tmp_path, 12, size)
+                replies = helper.replies(12)
+            finally:
+                helper.close()
+            assert all(r["type"] == "done" for r in replies.values()), replies
+            assert lanes == []
+
+    def test_a_lane_that_dies_fails_only_what_it_had_not_answered(
+        self, tmp_path, slow_here, lanes, monkeypatch
+    ):
+        """The coordinator keeps such an upload pending, as when the helper itself exits."""
+        hold_dir = tmp_path / "hold"
+        hold_dir.mkdir()
+        monkeypatch.setenv("PYTHONPATH", HOLD_SHIM + os.pathsep + os.environ.get("PYTHONPATH", ""))
+        monkeypatch.setenv("BARCA_TEST_HOLD", f"put:{hold_dir}")
+        monkeypatch.setattr(_transfer, "_LANE_BACKLOG", 1)
+        helper = Helper(concurrency=1, processes=2)
+        try:
+            stored = self._puts(helper, tmp_path, 4)
+            # The lane is at its first upload and stays there.
+            wait_until(
+                (hold_dir / "put.started").exists, "the lane to reach its upload", timeout=30
+            )
+            (lane,) = lanes
+            assert int((hold_dir / "put.started").read_text()) == lane.proc.pid
+            lane.proc.kill()
+            replies = helper.replies(4)
+            failed = {i for i, r in replies.items() if r["type"] == "error"}
+            assert failed, replies
+            for i, r in replies.items():
+                if i in failed:
+                    assert "transfer helper process exited" in r["message"], r
+                    assert not r["missing"] and not stored[i].exists()
+                else:
+                    assert stored[i].read_bytes() == b"77"
+            # What comes next is served here: the lane is gone.
+            late = tmp_path / "late.json"
+            late.write_text("{}")
+            helper.request(
+                {
+                    "type": "put",
+                    "id": 99,
+                    "local": str(late),
+                    "remote": str(tmp_path / "store" / "l"),
+                }
+            )
+            assert helper.reply()["type"] == "done"
+        finally:
+            helper.close()
 
 
 _SHA_V1 = "9ab2253fc38981f5be9c25cf0a34b62cdf334652344bdef16b3d5dbc0b74f2f1"
@@ -250,7 +424,7 @@ class TestChecksums:
         assert local.read_bytes() == self.BODY
 
     def test_store_copy_with_other_bytes_is_used_and_flagged(self, helper, tmp_path):
-        # The path is {node}/{run_hash}: a refresh or another machine overwrites it.
+        # The path is {asset}/{hh}/{run_hash}: a refresh or another machine overwrites it.
         local = tmp_path / "h.json"
         reply = self._get(helper, self._store(b'{"x": 2}'), local)
         assert (reply["type"], reply["fetched"], reply["mismatch"]) == ("done", True, True)

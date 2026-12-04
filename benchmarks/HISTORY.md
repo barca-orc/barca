@@ -6,7 +6,8 @@ benchmark is in [RESULTS.md](RESULTS.md), which also says which of the sections 
 re-measured and which it did not. Absolute times from different machines are not comparable;
 within one pass, the ratios between frameworks are.
 
-Passes: 2026-12-03 (before #1217: cold status read over a large partition domain (#656),
+Passes: 2026-12-03 (0.54.0: `barca sql` start-up on a wide project (#1220), the end of a run
+with a store (#1192, #1160); before #1217: cold status read over a large partition domain (#656),
 batched-step bookkeeping per key (#1192), coordinator memory on a cold full-domain run (#655));
 2026-11-04 (0.39.4 fixed cost per run, incremental budgets, partition sort); 2026-10-28;
 2026-10-25 (framework cold and warm updates, bounded coordinator overhead); 2026-10-24
@@ -14,6 +15,128 @@ batched-step bookkeeping per key (#1192), coordinator memory on a cold full-doma
 records); 2026-10-22 (keyed sources, server read routes); 2026-10-21 (framework comparison:
 barca 0.28.0, Dagster 1.13.26, Prefect 3.9.0, Airflow 3.3.2, #65); 2026-07-20, 2026-07-17 and
 2026-07-16 (Docker harness and standardized re-runs); June 2026 (Apple Silicon).
+
+## `barca sql` start-up on a wide project (2026-12-03, #1220)
+
+`benchmarks/sql_startup/`: 841 nodes in one file, 200 of them partitioned at 1,400 keys each
+(ten chains of 20 under a list asset that returns the keys, one row per key), ten `collect`
+fan-ins, 620 unpartitioned json assets in layers over them and one 150,000-row parquet table,
+every result cached (280,641 steps, a 313 MB metadata DB with parquet keys). AMD Ryzen AI Max+ 395 (32 threads),
+62 GiB, Linux 7.2, btrfs on NVMe, Python 3.14, duckdb 2.0.1. Other agents were building on the
+machine throughout (1-minute load average 12 to 87), so times of the same call vary by a
+factor of two; the change is two orders of magnitude. "0.53.0" is the released wheel (fat
+LTO), "after" this change in the `fast` profile (no LTO). Each call is a fresh process; wall
+seconds, with the user and system CPU of the whole process tree in brackets; "after" is the
+median of 5, "0.53.0" one call.
+
+**Where a call went on 0.53.0** (`BARCA_TRACE_TIMING=1`, and the helper's request replayed
+under a timer; `select count(*) from big`, the json fixture, 81 to 120 s a call):
+
+| part | time |
+|---|---:|
+| reading and parsing the project, building the graph | 0.02 to 0.06 s |
+| cache verdicts and partition membership of all 841 nodes (280,000 keys) | 2.8 to 4.5 s |
+| each node's history, store check | 0.1 s |
+| which result each view reads (one metadata query per partitioned node) | 0.9 s |
+| starting Python, importing DuckDB | 0.2 s |
+| parsing the request (65 MB: 280,000 file paths) | 0.4 s |
+| creating the 200 partitioned views (280,000 files opened, twice each) | 95 s |
+| creating the 641 unpartitioned views | 1.3 s |
+| the query | 0.3 s |
+
+No time went to resolving partition domains in a subprocess (the keys come from cached
+results here), and opening the metadata DB did not show in the trace. With parquet keys the views take about
+half as long to create, which is the 50 to 60 s of the first column below; the reporter's
+18 s is the same shape on a quieter machine.
+
+| parquet keys | 0.53.0 | after |
+|---|---:|---:|
+| `select count(*) from big` (the issue's query) | 50.8 (41.8 + 6.8) | 0.24 (0.16 + 0.06) |
+| `count(*)` over one partitioned view, 1,400 keys, 20 deep in its chain | 46.5 (40.3 + 6.0) | 1.09 (0.93 + 0.25) |
+| one json asset below all 200 partitioned assets | 52.0 (41.3 + 6.8) | 1.56 (1.18 + 0.42) |
+| join of the table and a partitioned view | 61.9 (45.4 + 8.0) | 1.35 (1.02 + 0.45) |
+| `select count(*) from barca.runs` | 92.9 (55.8 + 10.2) | 0.43 (0.25 + 0.18) |
+| `select 1` | 62.7 (44.7 + 8.0) | 0.18 (0.15 + 0.04) |
+| `show tables` | 117.0 (71.8 + 12.0) | 62.1 (45.8 + 9.9) |
+| an unknown view (exit 2) | 175.0 (76.9 + 16.6) | 41.3 (35.6 + 5.7) |
+
+With json keys, after: 0.29, 1.27, 1.47, 1.00, 0.43 and 0.25 s for the first six, 426 s for
+`show tables` and 129 s for the unknown view (load average 50 to 88 during those two).
+
+A query is now answered from the views it names: their nodes' upstream cones are decided
+(as `barca status NODE`), and DuckDB is given those views alone. What is left of a call over
+a partitioned view is DuckDB opening its 1,400 files (0.6 s) and the verdicts of the 20
+partitioned assets of its chain (0.4 to 1.0 s); for a view below all 200 partitioned assets,
+their verdicts (1.1 s). Nothing is kept between calls.
+
+Not changed, and as slow as every call was: a query that can list the views (`show tables`,
+the catalog), and a query that fails, which is run again over every view so that the error
+lists the views that can be read. The last two rows differ between the columns by the
+machine's load, not by the code. A query over `barca.nodes` or `barca.schedules` still
+decides every node (`select count(*) from barca.nodes`: 4.8 s, 3.0 s of it the verdicts) but
+no longer opens the views. Not measured: a quiet machine, a release build of this change, a remote
+store, a server (`GET /sql/views` still resolves every view; the helper on the client is
+given the named ones).
+
+## The end of a run with a store (2026-12-03, #1192, #1160)
+
+What a run spends after its last step: waiting for the store to confirm uploads
+(`publish_seconds` of the run JSON's `timings`), recording (`record_seconds`) and the metadata
+backup (`backup_seconds`). `benchmarks/end_of_run/bench.py` against `s3_stub.py`, an S3
+stand-in on the same machine that answers each request after a fixed delay. AMD Ryzen AI Max+
+395 (32 threads), 62 GiB, Linux 7.2, btrfs. Other agents were building and testing on the
+machine throughout (1-minute load average 10 to 110), so absolute times are not comparable with
+other passes and vary between rounds; each round ran main and then this change, one run each,
+from scratch. Both binaries are the `fast` profile; "main" is bdfa0db1 (0.53.0) with its own
+`python/barca`, "after" is this change. Pool of 4 workers.
+
+**Not measured:** a real object store (the stand-in answers after the same delay whatever the
+load: no throttling, no TLS, no network), a metadata database of several GB, and Azure or GCS
+(the connection pool applies to S3; the 64 at once and the extra processes to all three).
+
+Many small artifacts (2 batched steps, one JSON artifact of about 40 bytes per key):
+
+| after the last step, seconds | main | after |
+|---|---:|---:|
+| 40,000 artifacts, 20 ms per request, 3 rounds: waiting for uploads | 85 / 80 / 170 | 15 / 11 / 16 |
+| recording | 45 / 41 / 395 | 0.7 / 0.6 / 0.6 |
+| backup (17 MB database) | 1.3 / 1.5 / 7.3 | 1.3 / 1.5 / 1.3 |
+| total | 131 / 123 / 573 | 17 / 13 / 18 |
+| 10,000 artifacts, 100 ms per request, 2 rounds: waiting for uploads | 106 / 102 | 3.7 / 5.5 |
+| recording | 0.5 / 0.4 | 0.1 / 0.1 |
+| total | 109 / 105 | 5.2 / 7.2 |
+| most requests in flight at the server (20 ms / 100 ms) | 16 to 18 / 14 | 170 to 248 / 251 to 257 |
+
+What limited it on main:
+
+- Uploads: 10 PutObject requests in flight (16 threads behind the S3 client's pool of 10
+  connections; the server's count above includes the backup's requests), so the rate was 10
+  divided by the response time: about 95 a second at 100 ms, 450 at 20 ms. With no delay at
+  all one helper process sends 600 to 950 a second, most of its time spent signing requests.
+  After: 64 in flight per process and up to 4 processes when a backlog builds.
+- Recording: every statement that settles a confirmed upload committed on its own, during
+  the run and again for every receipt at its end (the third round's 395 s is that many
+  commits while another build was writing to the same disk). After: one transaction per
+  batch, and the end settles only what the recorder had not written.
+
+A large metadata database in a run long enough for checkpoints (1 GB of unrelated rows added to
+the metadata DB before the run, 4,000 artifacts, each call of a step sleeps 6 s so the steps
+take 61 s, `BARCA_BACKUP_INTERVAL=15s`, the server's uplink limited to 50 MB/s, 20 ms per
+request), 3 rounds:
+
+| seconds | main | after |
+|---|---:|---:|
+| backup at the end | 28.8 / 26.7 / 32.2 | 4.5 / 10.2 / 6.6 |
+| total after the last step | 29.9 / 27.5 / 35.4 | 8.5 / 11.0 / 7.2 |
+| wall | 92 / 89 / 97 | 69 / 72 / 68 |
+| sent by the backup at the end | 1,006 MB (the whole database) | 2.3 to 2.8 MB of changed pages |
+| backups in the store | 1 | 3 (a whole copy sent during the run, two of changed pages) |
+
+On main no checkpoint reached the store: a whole copy of 1 GB takes 20 s to send at this rate,
+each checkpoint had 10 s for its copy and its upload, and the next one started again from a
+whole copy. After, the checkpoint's upload runs beside the run for as long as it takes and
+later backups send the pages changed since it. What remains at the end is local: the copy of
+the database, its hash and the comparison of its pages, 4 to 10 s for 1 GB here.
 
 ## Cold status read over a large partition domain (2026-12-03, #656)
 
