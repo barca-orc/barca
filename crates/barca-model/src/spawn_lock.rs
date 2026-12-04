@@ -3,7 +3,7 @@
 //!
 //! A process primitive below every layer, so that loading a pipeline (the partition-key
 //! resolver, `batches(...)`) starts its subprocesses under the same lock as the engine's
-//! workers and helpers. See `crate::helper_proc` for why the lock exists.
+//! workers and helpers. See `barca_proc::helper_proc` for why the lock exists.
 
 /// Held while a child process is being started.
 pub static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());

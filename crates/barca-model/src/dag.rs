@@ -3,7 +3,7 @@
 //!
 //! This is the intermediate representation's container. It is built from nodes whose inputs
 //! are already resolved to node ids ([`Dag::from_parts`]) and knows nothing about where they
-//! came from: the Python frontend's last step ([`crate::link`]) is its only producer today.
+//! came from: the Python frontend's last step (`barca_python::link`) is its only producer today.
 //! [`DagParts`] is the same graph as plain data.
 
 use petgraph::Direction;

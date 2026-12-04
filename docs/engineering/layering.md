@@ -341,9 +341,14 @@ clock (the explanation belongs in `queries::RunDetail`), and `ListNode`, `Histor
 The module scan reads `crate::<module>` paths of this crate. `crate::dispatch`,
 `crate::helper_proc` and the other modules re-exported from `barca-engine` are below it for
 Cargo, but a crate made of the leaf, storage, decisions or analysis layer must not depend on
-the engine. `the_layers_below_the_engine_name_barca_engine_only_where_listed` reads those paths
-too, and `crates/barca-service/src/engine_uses_allowlist.txt` is what is left (it only shrinks).
-15 module pairs before, 7 now; the analysis layer names none.
+the engine. While the layers were modules of one crate, a test
+(`the_layers_below_the_engine_name_barca_engine_only_where_listed`) read those paths too, and an
+allowlist beside it (`engine_uses_allowlist.txt`) held what was left: 15 module pairs before
+this step, 7 after it, none in the analysis layer. Neither exists now. The pairs in the table
+below were cut when `helper_proc` and `protocol` became `barca-proc` and `dispatch` moved to
+`barca-compile`, and the rule is a manifest check: `barca-store`, `barca-decide` and
+`barca-analysis` do not depend on `barca-engine`
+(`crates_depend_only_on_crates_below_them` in `crates/barca-service/src/layering_tests.rs`).
 
 Cut, because the item was a value:
 

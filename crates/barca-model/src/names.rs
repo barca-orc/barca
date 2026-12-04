@@ -1,6 +1,6 @@
 //! Node names as people write them: a node id is `<file>:<name>`, and a command line names a
 //! node by the short name or the full id. A leaf: the graph ([`crate::dag`]) and everything that
-//! names a node in a message share these, and [`crate::targets`] re-exports them at their old
+//! names a node in a message share these, and `barca_compile::targets` re-exports them at their old
 //! paths.
 
 /// The function name of a node id (`pipeline.py:src` -> `src`, `pipeline.py:p[k=v]` -> `p`).

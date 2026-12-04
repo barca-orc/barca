@@ -43,6 +43,7 @@ python/barca/           ← `ls python/barca` is the truth; one line each:
   _lru.py               ← The in-process artifact LRU a worker reads inputs through
   _signals.py           ← Signal policy in a worker: what Ctrl-C and SIGTERM interrupt
   _failure.py           ← How a failed step is reported: its phase, traceback and message
+  _skip.py              ← `barca.Skip(reason)`: a task's recorded no-work outcome
   _runtime.py           ← Socket communication with the coordinator; `PROTOCOL_VERSION` lives here
   _wire.py              ← Compact wire tables: only metadata and artifact references cross the socket
   _batch.py             ← Batched partitions (RFC-0013): one call computes several keys, each written and reported on its own
@@ -59,6 +60,7 @@ python/barca/           ← `ls python/barca` is the truth; one line each:
   _sql_server.py        ← `POST /sql/query`: the server's one DuckDB helper, `barca.*` tables only, no file access
   _sql_tables.py        ← barca's own tables in DuckDB, shared by `_sql` and `_sql_server` (reads no file)
   _value.py             ← `barca get -o value`: invoked by Rust as `python -m barca._value`
+  _cached_value.py      ← Cached-only value reads (`barca.get(cached_only=True)`, `_value`): data pickle opcodes only, no project imports
   _inspect.py           ← Artifact shape for `barca status`: `python -m barca._inspect`
   _inspection_cache.py  ← Disposable, bounded inspection evidence (never used by execution)
   _doctor.py            ← `barca doctor`'s finite prerequisite probe (no pipeline imports)
@@ -69,6 +71,7 @@ python/barca/           ← `ls python/barca` is the truth; one line each:
   _telemetry.py         ← Python spans for a step inside the step's own Datadog trace
   _lifeline.py          ← A helper process must not outlive the coordinator that started it
   _helper.py            ← The envelope of the `python -m barca._x` helpers: request, stdout guard, lifeline, exit
+  _vendor/              ← Pinned upstream code (PyPA `packaging`, unmodified; `_vendor/README.md`), imported lazily by `_doctor` only
   py.typed              ← PEP 561 marker
 pyproject.toml          ← Maturin build config (binary + Python stubs in one wheel)
 ```
