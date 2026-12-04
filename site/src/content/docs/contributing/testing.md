@@ -341,7 +341,7 @@ script's `--base` mode, which picks parts from the changed paths, is kept for lo
   on the real one-minute metadata backup timer. Outside the full tier the shards set
   `BARCA_TEST_MINUTE_CHECKPOINT=0` and it skips. Locally, with the variable unset, it runs. The
   checkpoint's logic is also covered in seconds by a Rust unit test in
-  `crates/barca-run/src/persist.rs` on a short interval.
+  `crates/barca-run/src/persist/persist_tests.rs` on a short interval.
 
 `scripts/ci-test-durations.json` holds each test file's duration, with and without the
 emulators, and the shard split balances on the map that matches the run (counting the minute

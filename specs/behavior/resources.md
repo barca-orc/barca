@@ -101,7 +101,7 @@ the tally starts again when one kind of work is gone. The default is a starting 
 validate with workload measurements. Conformance:
 `scheduled_runs_get_their_share_of_the_time_while_requests_compete` and
 `the_share_counts_only_the_time_both_kinds_compete` in
-[the shared capacity's tests](../../crates/barca-service/src/serve/capacity.rs). The server's run queue already started
+[the shared capacity's tests](../../crates/barca-service/src/serve/capacity/tests.rs). The server's run queue already started
 requested runs ahead of waiting scheduled runs; the bound does not apply there. A run without
 a shared capacity is admitted against its own capacity only and has no line.
 
@@ -164,7 +164,7 @@ enforced quota.
 ## Acceptance and evidence
 
 Requested runs first (#1003) is checked by the
-[shared capacity's unit tests and simulation](../../crates/barca-service/src/serve/capacity.rs)
+[shared capacity's unit tests and simulation](../../crates/barca-service/src/serve/capacity/tests.rs)
 (order, aging bound, first-come opt-out, weights above 1, the handoff race), the
 [engine's handoff test](../../crates/barca-engine/src/io_loop/tests.rs)
 (`a_step_that_ends_gives_its_weight_back_with_the_next_ask`) and
