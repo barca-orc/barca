@@ -36,7 +36,7 @@ pub struct QueueEntry {
     pub command: String,
     /// The targets as given, comma-separated; `null` for every asset.
     pub target: Option<String>,
-    /// `target` in a few words, as a row shows it (`barca_core::run_list::target_line`):
+    /// `target` in a few words, as a row shows it (`barca_analysis::run_list::target_line`):
     /// `all assets`, `billing.py:orders +21 more`.
     #[serde(default)]
     pub target_line: String,
@@ -117,7 +117,7 @@ pub struct QueueView {
     pub running: Vec<QueueEntry>,
     /// The runs waiting to start, next first.
     pub queued: Vec<QueueEntry>,
-    /// The run slots in use, in words (`barca_core::run_list::queue_slots_line`): `1 of 4
+    /// The run slots in use, in words (`barca_analysis::run_list::queue_slots_line`): `1 of 4
     /// running`, or `1 of 1 running, plus 1 requested run` while a run someone asked for
     /// executes in the extra slot past `max_runs`.
     #[serde(default)]

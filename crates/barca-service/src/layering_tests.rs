@@ -19,7 +19,9 @@
 //! `barca-run` sit side by side and never name each other; `barca-cli` and `barca-server` see
 //! only `barca-service`. libsql is linked by the crates in [`LIBSQL`] alone. A new crate under
 //! `crates/` gets a line in [`ALLOWED`]. Moving an item down a crate, or passing it in as a
-//! value, is the fix for a failure here; widening the table is not.
+//! value, is the fix for a failure here; widening the table is not. [`ALLOWED`] counts
+//! dev-dependencies, so it cannot say that a crate uses the frontend in its tests alone:
+//! [`FRONTEND_IN_TESTS_ONLY`] does.
 
 use std::path::Path;
 
@@ -38,6 +40,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "barca-engine",
         &["barca-model", "barca-python", "barca-compile", "barca-proc"],
     ),
+    // The frontend in tests only: gc is handed the reader of `Manual` nodes (`gc::ManualNodes`).
     (
         "barca-store",
         &[
@@ -175,6 +178,40 @@ fn crates_depend_only_on_crates_below_them() {
         problems.is_empty(),
         "crate graph (#905, #1056): move the item into a crate the user may depend on, or pass it in \
          as a value.\n{}",
+        problems.join("\n")
+    );
+}
+
+/// The crates that are allowed the frontend ([`ALLOWED`]) for their tests alone: they take a
+/// graph, or a value read from one, and a command that starts from files loads it above them.
+const FRONTEND_IN_TESTS_ONLY: &[&str] = &[
+    "barca-compile",
+    "barca-store",
+    "barca-decide",
+    "barca-analysis",
+];
+
+#[test]
+fn the_frontend_is_a_dev_dependency_of_the_crates_that_take_a_graph() {
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut problems = Vec::new();
+    for dir in FRONTEND_IN_TESTS_ONLY {
+        let text = std::fs::read_to_string(crates_dir.join(dir).join("Cargo.toml")).unwrap();
+        let manifest: toml::Table = text.parse().unwrap();
+        let named = |table: &str| {
+            manifest
+                .get(table)
+                .and_then(toml::Value::as_table)
+                .is_some_and(|deps| deps.contains_key("barca-python"))
+        };
+        if named("dependencies") || named("build-dependencies") {
+            problems.push(format!("  {dir} depends on barca-python outside its tests"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "the Python frontend below the service layer (#1239): take the graph, or what is read \
+         from it, from the caller.\n{}",
         problems.join("\n")
     );
 }

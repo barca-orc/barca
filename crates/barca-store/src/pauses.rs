@@ -343,6 +343,7 @@ mod tests {
     }
 
     fn db_cfg(dir: &std::path::Path) -> barca_model::config::ResolvedConfig {
+        crate::leave_source_tree();
         let mut cfg =
             barca_model::config::resolve_with(None, dir, barca_model::config::Vars::NONE).unwrap();
         std::fs::create_dir_all(dir.join(".barca")).unwrap();

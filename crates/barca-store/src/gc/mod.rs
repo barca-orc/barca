@@ -1513,37 +1513,25 @@ pub struct Own {
     pub wrote_nothing: bool,
 }
 
-/// The `freshness=Manual` nodes of the project, read statically (no import) from the files a
-/// walk of the project finds and the files the recorded node ids name. `None` when one of
-/// those files cannot be read or parsed: then no node is known not to be `Manual`.
-fn manual_nodes(project: &Project, rows: &[plan::Row]) -> Option<HashSet<String>> {
-    let toml = barca_model::config::load_toml(&project.root)
-        .ok()?
-        .unwrap_or_default();
-    let mut files: HashSet<String> =
-        barca_python::discover::discover(&project.root, &[], &toml.discovery.unwrap_or_default())
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+/// How gc reads the `freshness=Manual` nodes of a project: from the project root and the
+/// root-relative `.py` files the recorded node ids name, the nodes' continuity keys, or `None`
+/// when a file could not be read or parsed (then no node is known not to be `Manual`). The
+/// caller supplies it (`barca_python::manual::manual_nodes`): this crate does not use the
+/// Python frontend, and the files to read are known only once the recorded rows are, in a
+/// check that found `.barca/` over its limit.
+pub type ManualNodes = fn(&Path, &HashSet<String>) -> Option<HashSet<String>>;
+
+/// The `.py` files the recorded node ids of `rows` name, root-relative.
+fn named_files(rows: &[plan::Row]) -> HashSet<String> {
+    let mut files = HashSet::new();
     for row in rows {
         if let Some((file, _)) = base_of(&row.node_id).rsplit_once(':')
             && file.ends_with(".py")
-            && !files.contains(file)
-            && project.root.join(file).is_file()
         {
             files.insert(file.to_string());
         }
     }
-    let mut out = HashSet::new();
-    for file in files {
-        let source = std::fs::read_to_string(project.root.join(&file)).ok()?;
-        for node in barca_python::parse::extract_nodes(&source, &file).ok()? {
-            if node.freshness == barca_model::model::Freshness::Manual {
-                out.insert(node.continuity_key());
-            }
-        }
-    }
-    Some(out)
+    files
 }
 
 /// The paused nodes of every environment. Nothing recomputes a paused node, and a run reads
@@ -1624,6 +1612,7 @@ async fn pending_uploads(envs: &[EnvDb]) -> (HashSet<String>, Option<String>) {
 
 async fn protections(
     project: &Project,
+    manual: ManualNodes,
     envs: &[EnvDb],
     rows: &[plan::Row],
     own: &Own,
@@ -1646,7 +1635,7 @@ async fn protections(
     } else {
         None
     };
-    let manual = manual_nodes(project, rows);
+    let manual = manual(&project.root, &named_files(rows));
     let paused = paused_nodes(envs).await;
     let recorded: HashSet<String> = own.recorded.iter().cloned().chain(pending).collect();
     // The same, as files: a file this command read may be one no row of this machine names (a
@@ -1866,19 +1855,25 @@ pub async fn after_command(
     cfg: &ResolvedConfig,
     own: &Own,
     pin: Option<&Pin>,
+    manual: ManualNodes,
 ) -> Option<CacheReport> {
     if !own.wrote_nothing {
         RUNS_FINISHED.fetch_add(1, Ordering::Relaxed);
     }
-    check_after(cfg, own, pin).await
+    check_after(cfg, own, pin, manual).await
 }
 
-async fn check_after(cfg: &ResolvedConfig, own: &Own, pin: Option<&Pin>) -> Option<CacheReport> {
+async fn check_after(
+    cfg: &ResolvedConfig,
+    own: &Own,
+    pin: Option<&Pin>,
+    manual: ManualNodes,
+) -> Option<CacheReport> {
     if cfg.cache_max_size == MaxSize::Off {
         return None;
     }
     let started = Instant::now();
-    let checked = off_the_event_loop(check(Limits::of(cfg), own, pin)).await;
+    let checked = off_the_event_loop(check(manual, Limits::of(cfg), own, pin)).await;
     if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
         barca_model::errln!(
             "[trace] cache size check {:.1}ms",
@@ -2158,16 +2153,17 @@ fn metadata_excess(envs: &[EnvDb], allowance: u64) -> u64 {
 }
 
 /// `serve`'s minute checkpoint: [`after_command`] with nothing of its own to protect.
-pub async fn checkpoint(cfg: &ResolvedConfig) -> Option<CacheReport> {
-    check_after(cfg, &Own::default(), None).await
+pub async fn checkpoint(cfg: &ResolvedConfig, manual: ManualNodes) -> Option<CacheReport> {
+    check_after(cfg, &Own::default(), None, manual).await
 }
 
 async fn check(
+    manual: ManualNodes,
     limits: Limits,
     own: &Own,
     pin: Option<&Pin>,
 ) -> Result<Option<CacheReport>, BarcaError> {
-    check_in(&Project::here()?, limits, own, pin).await
+    check_in(&Project::here()?, manual, limits, own, pin).await
 }
 
 /// The `.barca/` directories this process is surveying now ([`check_in`]).
@@ -2197,6 +2193,7 @@ impl Drop for Surveying {
 
 async fn check_in(
     project: &Project,
+    manual: ManualNodes,
     limits: impl Into<Limits>,
     own: &Own,
     pin: Option<&Pin>,
@@ -2292,7 +2289,8 @@ async fn check_in(
         return Ok(None);
     }
     let pinned = pinned_except(&project.root, pin.map(|p| p.id));
-    let (protect, restricted) = protections(project, &envs, &survey.rows, own, &pinned).await;
+    let (protect, restricted) =
+        protections(project, manual, &envs, &survey.rows, own, &pinned).await;
     let plan = plan::plan(
         budget_bytes,
         &survey.rows,
@@ -2568,12 +2566,17 @@ pub struct GcResult {
 
 /// `barca gc`: evict now, to [`LOW_WATERMARK_PERCENT`] of the limit, or with the limit off
 /// every leftover and superseded result. A metadata DB that cannot be read is an error.
-pub async fn gc(cfg: &ResolvedConfig, opts: &GcOptions) -> Result<GcResult, BarcaError> {
-    gc_in(&Project::here()?, Limits::of(cfg), opts).await
+pub async fn gc(
+    cfg: &ResolvedConfig,
+    opts: &GcOptions,
+    manual: ManualNodes,
+) -> Result<GcResult, BarcaError> {
+    gc_in(&Project::here()?, manual, Limits::of(cfg), opts).await
 }
 
 async fn gc_in(
     project: &Project,
+    manual: ManualNodes,
     configured: impl Into<Limits>,
     opts: &GcOptions,
 ) -> Result<GcResult, BarcaError> {
@@ -2627,8 +2630,15 @@ async fn gc_in(
     let pinned = pinned_except(&project.root, None);
     let backup_bytes = survey.held.get(&Held::Backups).copied().unwrap_or(0);
     let budget_before_bytes = survey.total.saturating_sub(backup_bytes);
-    let (mut protect, restricted) =
-        protections(project, &envs, &survey.rows, &Own::default(), &pinned).await;
+    let (mut protect, restricted) = protections(
+        project,
+        manual,
+        &envs,
+        &survey.rows,
+        &Own::default(),
+        &pinned,
+    )
+    .await;
     let goal = match limit {
         Some(limit) => Goal::DownTo {
             target: target_of(limit),

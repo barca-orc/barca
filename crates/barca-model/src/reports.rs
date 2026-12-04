@@ -83,7 +83,7 @@ impl KeySummary {
 }
 
 /// `partition_selection` in the JSON results of a run, a dry run and `barca plan` under
-/// `--partition` (see [`crate::selection`]).
+/// `--partition` (see `barca_compile::selection`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct PartitionSelectionReport {

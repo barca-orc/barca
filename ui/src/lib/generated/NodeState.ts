@@ -40,7 +40,7 @@ prev_run: string | null,
  * schedule's newest fired tick, when that slot is at or before now. `null` while on time,
  * while paused, and when no tick is recorded. The same value as `late_since` of
  * `GET /schedule` and of its `schedule` block, which also says whether it is `late`
- * (`barca_core::schedule_standing::standing`).
+ * (`barca_analysis::schedule_standing::standing`).
  */
 late_since: string | null,
 /**

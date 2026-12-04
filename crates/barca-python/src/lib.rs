@@ -3,7 +3,8 @@
 //! import (`parse`, `decorators`, `decorator_args`, `arg_values`, `sink_args`, `batch_spec`,
 //! `input_params`, `groups`), compute each definition's fingerprint (`definition`, `cone`,
 //! `project_modules`), resolve references and hand the result to `Dag::from_parts` (`link`,
-//! `node_refs`), and drive all of it, with dynamic partition keys evaluated (`load`).
+//! `node_refs`), and drive all of it, with dynamic partition keys evaluated (`load`). `manual` reads the
+//! `freshness=Manual` nodes of a project for garbage collection, with no graph built.
 //!
 //! It names `barca-model` and no other barca crate: the graph (`barca_model::dag`) and its node
 //! types (`barca_model::ir`) are there, and planning (`barca-compile`) is beside this crate and
@@ -38,6 +39,7 @@ pub mod input_params;
 #[doc(hidden)]
 pub mod link;
 pub mod load;
+pub mod manual;
 #[doc(hidden)]
 pub mod node_refs;
 pub mod parse;

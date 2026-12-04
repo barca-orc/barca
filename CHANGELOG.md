@@ -8,6 +8,13 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+- Internal: the modules of barca-decide and barca-run have a checked dependency order and no longer form a cycle (#1239); no behavior change.
+- Internal: the three functions over 500 lines (the CLI's `Request::of`, the cached read in
+  barca-service and the engine's event loop) are split into named steps (#1239); no behavior
+  change.
+
+## 0.55.0 (2026-12-04)
+
 ### Bug Fixes
 
 - **`barca serve --timezone <name>` follows the 2026 rules of the zones that changed.** Named
@@ -44,9 +51,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   `keyed_partitions` sensors returned `(True, value)`, which now means changed on every run;
   `backup_cadence`, `read_routes`, `wide_partitions` and `serve_ticks.py` read run fields
   that moved. The results list what the numbers show and what was not re-run.
-- Internal: the three functions over 500 lines (the CLI's `Request::of`, the cached read in
-  barca-service and the engine's event loop) are split into named steps (#1239); no behavior
-  change.
 
 ## 0.54.0 (2026-12-03)
 

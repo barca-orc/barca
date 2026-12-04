@@ -43,6 +43,7 @@ python/barca/           ← `ls python/barca` is the truth; one line each:
   _lru.py               ← The in-process artifact LRU a worker reads inputs through
   _signals.py           ← Signal policy in a worker: what Ctrl-C and SIGTERM interrupt
   _failure.py           ← How a failed step is reported: its phase, traceback and message
+  _skip.py              ← `barca.Skip(reason)`: a task's recorded no-work outcome
   _runtime.py           ← Socket communication with the coordinator; `PROTOCOL_VERSION` lives here
   _wire.py              ← Compact wire tables: only metadata and artifact references cross the socket
   _batch.py             ← Batched partitions (RFC-0013): one call computes several keys, each written and reported on its own
@@ -59,6 +60,7 @@ python/barca/           ← `ls python/barca` is the truth; one line each:
   _sql_server.py        ← `POST /sql/query`: the server's one DuckDB helper, `barca.*` tables only, no file access
   _sql_tables.py        ← barca's own tables in DuckDB, shared by `_sql` and `_sql_server` (reads no file)
   _value.py             ← `barca get -o value`: invoked by Rust as `python -m barca._value`
+  _cached_value.py      ← Cached-only value reads (`barca.get(cached_only=True)`, `_value`): data pickle opcodes only, no project imports
   _inspect.py           ← Artifact shape for `barca status`: `python -m barca._inspect`
   _inspection_cache.py  ← Disposable, bounded inspection evidence (never used by execution)
   _doctor.py            ← `barca doctor`'s finite prerequisite probe (no pipeline imports)
@@ -69,6 +71,7 @@ python/barca/           ← `ls python/barca` is the truth; one line each:
   _telemetry.py         ← Python spans for a step inside the step's own Datadog trace
   _lifeline.py          ← A helper process must not outlive the coordinator that started it
   _helper.py            ← The envelope of the `python -m barca._x` helpers: request, stdout guard, lifeline, exit
+  _vendor/              ← Pinned upstream code (PyPA `packaging`, unmodified; `_vendor/README.md`), imported lazily by `_doctor` only
   py.typed              ← PEP 561 marker
 pyproject.toml          ← Maturin build config (binary + Python stubs in one wheel)
 ```
@@ -82,15 +85,16 @@ barca-analysis (reads) are above barca-decide and never use each other; barca-se
 of them; barca-cli and barca-server use only barca-service, which re-exports what they name
 under its own paths (`barca_service::config`). The lower crates do not re-export each other: a
 module of barca-run names `barca_decide::cache`. barca-db, barca-store and barca-run link
-libsql; barca-decide and barca-service only in tests. barca-decide, barca-analysis and
-barca-compile take a `Dag` and use the Python frontend in tests only; a command that starts from
-files loads it in barca-service (`loaded`).
+libsql; barca-decide and barca-service only in tests. barca-store, barca-decide, barca-analysis
+and barca-compile use the Python frontend in tests only: the last three take a `Dag`, and
+barca-store's gc is handed the reader of `Manual` nodes (`gc::ManualNodes`); a command that
+starts from files loads it in barca-service (`loaded`).
 
 Cargo checks nothing between the modules of one crate, so each crate with an order keeps it in
-a test built on `barca_model::source_scan::module_graph`: rows in barca-store, barca-analysis,
-barca-compile and barca-python (`src/layering_tests.rs`: a module names only the rows before
-its own; a new module gets a row), and the size of the largest module cycle, which may only
-shrink, in barca-decide, barca-run and barca-service.
+a test built on `barca_model::source_scan::module_graph`: rows in barca-store, barca-decide,
+barca-run, barca-analysis, barca-compile and barca-python (`src/layering_tests.rs`: a module
+names only the rows before its own; a new module gets a row), and the size of the largest
+module cycle, which is 1 (no cycle) and may not grow, in barca-service.
 
 Inside barca-server the modules are in rows too (leaf, the stateful parts, `state`, views,
 `runs`, `scheduler`, route families, `routes`: `docs/engineering/server-layering.md`);

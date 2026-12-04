@@ -11,7 +11,10 @@ use barca_service::serve::AuthMode;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+mod common;
+
 fn fixture(root: &std::path::Path, mode: AuthMode, read_only: bool) -> Router {
+    common::leave_source_tree();
     let mut resolved = resolve_in(None, root).unwrap();
     resolved.server_auth = mode;
     resolved.db_path = root.join("metadata.db").display().to_string();
@@ -316,6 +319,7 @@ async fn cookies_and_query_tokens_do_not_authenticate() {
 /// (#925).
 #[tokio::test]
 async fn a_run_records_its_requesting_token_and_reason_and_who_cancelled_it() {
+    common::leave_source_tree();
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("pipeline.py");
     std::fs::write(

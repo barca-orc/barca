@@ -23,7 +23,7 @@ pub struct NodeState {
     /// schedule's newest fired tick, when that slot is at or before now. `null` while on time,
     /// while paused, and when no tick is recorded. The same value as `late_since` of
     /// `GET /schedule` and of its `schedule` block, which also says whether it is `late`
-    /// (`barca_core::schedule_standing::standing`).
+    /// (`barca_analysis::schedule_standing::standing`).
     pub late_since: Option<String>,
     /// The run working on this node now, whoever started it (`null` when none is).
     pub running: Option<NodeRunning>,

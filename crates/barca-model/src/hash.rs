@@ -2,7 +2,7 @@
 //!
 //! Hash protocol:
 //! - definition_hash: identity of the code (what determines the result: the function from `def`
-//!   on, the decorator parts that count, the dependency cone; see `crate::definition`)
+//!   on, the decorator parts that count, the dependency cone; see `barca_python::definition`)
 //! - run_hash: identity of a specific execution (definition + inputs + partition)
 
 use sha2::{Digest, Sha256};
