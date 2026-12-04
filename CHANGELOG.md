@@ -27,6 +27,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 - Internal: the three functions over 500 lines (the CLI's `Request::of`, the cached read in
   barca-service and the engine's event loop) are split into named steps (#1239); no behavior
   change.
+- Internal: the run orchestrator's `execution.rs` (2,660 lines) is split into submodules by
+  what each part does, and the end of a run (`finalize_run`) into named steps (#1239); no
+  behavior change.
 
 ## 0.55.0 (2026-12-04)
 

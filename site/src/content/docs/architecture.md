@@ -58,7 +58,7 @@ crates/
     schedule.rs               schedule discovery and next-fire descriptions
   barca-run/src/              the run orchestrator: drives the engine and records the run
     commands.rs               get and run entry points
-    execution.rs              prepare, decide, dispatch and finalize a run
+    execution.rs, execution/  prepare, decide, dispatch and finalize a run
     persist.rs                recording a run: drives the final write and the minute backup
     telemetry/                run reports; Datadog traces, one per step and one per run
   barca-analysis/src/         read models over what was recorded (never the engine)
