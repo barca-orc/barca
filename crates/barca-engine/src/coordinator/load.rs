@@ -2,14 +2,14 @@
 
 use super::*;
 
-impl Coordinator {
+impl<W: Schedulable> Coordinator<W> {
     #[cfg(test)]
     /// Add an item. If all deps satisfied, push to ready queue.
     /// If has unsatisfied deps, add to pending.
     pub(crate) fn add_item(
         &mut self,
         step_id: barca_model::StepId,
-        spec: ItemSpec,
+        spec: W,
         deps: Vec<Dep>,
     ) -> ItemId {
         let id = self.reserve_item_id();
@@ -37,7 +37,7 @@ impl Coordinator {
         &mut self,
         id: ItemId,
         step_id: barca_model::StepId,
-        spec: ItemSpec,
+        spec: W,
         deps: Vec<Dep>,
         tag: Tag,
     ) {
@@ -99,9 +99,10 @@ impl Coordinator {
             self.pending.insert(id, unsatisfied);
         }
     }
+}
 
-    // ─── Batched calls (RFC-0013) ──────────────────────────────────────────
-
+/// Loading barca's plan: the one place a phase's steps become items.
+impl Coordinator<ItemSpec> {
     /// Load all steps from a phase into the coordinator.
     /// Resolves in-phase dependencies and fills dag_inputs from provided inputs.
     /// Partitioned steps are expanded: one item per partition key.
@@ -400,10 +401,12 @@ impl Coordinator {
 
         count
     }
+}
 
+impl<W: Schedulable> Coordinator<W> {
     /// `id` was loaded reading `earlier`, items of earlier loads (each with its display id):
     /// it takes the artifact of each that is done now, and of the others when they end.
-    fn read_earlier(&mut self, id: ItemId, earlier: Vec<(ItemId, String)>) {
+    pub(super) fn read_earlier(&mut self, id: ItemId, earlier: Vec<(ItemId, String)>) {
         if earlier.is_empty() {
             return;
         }

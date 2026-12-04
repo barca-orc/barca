@@ -8,6 +8,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Documentation
+
+- Internal: the engine's coordinator schedules work it does not read (#1205, stage 1). What it
+  asks of an item is a trait (`Schedulable`: weight, retries, backoff); a step's function, file,
+  frame types, sinks and a sensor's last output are carried to the code that builds a worker's
+  message and read nowhere else, and a test schedules work that is no barca step; no behavior
+  change.
+
 ## 0.55.1 (2026-12-04)
 
 ### Performance

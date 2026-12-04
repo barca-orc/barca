@@ -3,7 +3,7 @@
 
 use super::*;
 
-impl Coordinator {
+impl<W: Schedulable> Coordinator<W> {
     pub(crate) fn on_item_skipped(&mut self, id: ItemId, reason: String, elapsed: f64) {
         self.executing.remove(&id);
         self.skipped.insert(id);
@@ -74,29 +74,11 @@ impl Coordinator {
         }
     }
 
-    /// Write `path`, the artifact of the item `display`, into `reader` for each parameter that
-    /// reads it and has no artifact yet.
+    /// Tell `reader`'s work that `path` is the artifact of the item `display`, which it
+    /// depends on ([`Schedulable::input_done`]).
     pub(super) fn take_input(&mut self, reader: ItemId, display: &str, path: &str) {
-        let Some(item) = self.items.get_mut(&reader) else {
-            return;
-        };
-        let params: Vec<String> = item
-            .spec
-            .upstream_inputs
-            .iter()
-            .filter(|(param, up)| {
-                up.as_str() == display
-                    && !item.spec.collected_inputs.contains_key(*param)
-                    && item
-                        .spec
-                        .dag_inputs
-                        .get(*param)
-                        .is_none_or(String::is_empty)
-            })
-            .map(|(param, _)| param.clone())
-            .collect();
-        for param in params {
-            item.spec.dag_inputs.insert(param, path.to_string());
+        if let Some(item) = self.items.get_mut(&reader) {
+            item.spec.input_done(display, path);
         }
     }
 
@@ -155,8 +137,8 @@ impl Coordinator {
         }
         let item = self.items.get_mut(&item_id).unwrap();
 
-        if can_split || item.attempts < item.spec.retries + item.fresh_retries {
-            let backoff = item.spec.retry_backoff_seconds * item.attempts as f64;
+        if can_split || item.attempts < item.spec.retries() + item.fresh_retries {
+            let backoff = item.spec.retry_backoff_seconds() * item.attempts as f64;
             if let Some(&c) = self.call_of.get(&item_id) {
                 // A key of a call: tried again with the call's other failed keys, once every
                 // key of this attempt is reported.

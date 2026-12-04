@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use tokio::task::JoinHandle;
 
 use super::{EventCallback, IoEvent, WorkerPool};
-use crate::coordinator::{Coordinator, ItemId};
+use crate::coordinator::{Coordinator, ItemId, Schedulable};
 use crate::cost::CostModel;
 use crate::run_host::Load;
 use barca_model::events::RunEvent;
@@ -288,7 +288,7 @@ impl WorkerPool {
         };
         Some((
             Load {
-                weight: share.host.weight_of(item.spec.weight),
+                weight: share.host.weight_of(item.spec.weight()),
                 memory,
                 parked: 0,
             },
