@@ -6,6 +6,72 @@ The latest framework comparison is 2026-10-21 (barca 0.28.0, Dagster 1.13.26, Pr
 and Airflow 3.3.2, #65); barca's side of it was measured again with 0.39.4 on 2026-11-04. Older passes on other hardware are kept below. Absolute times from
 different machines are not comparable; within one pass, the ratios between frameworks are.
 
+## Coordinator peak on a trivial run: where 19 MiB was (2026-12-03, #1231)
+
+The CI gate's coordinator peak (`scripts/perf-gate.py`: the trivial pipeline, and
+`incremental_dag/bench.py` at 5,000 keys) had grown to 19,200-19,800 KiB against a limit of
+19,531. Measured here with the gate's own commands on `fast` profile wheels
+(`maturin develop --uv --profile fast --extras test`) of four commits and of the change.
+Machine: Ryzen AI MAX+ 395, Linux 7.2, 32 CPUs; other agents were building throughout, the
+1-minute load average was 22-35 for every row. The peak is `VmHWM` as `BARCA_TRACE_TIMING`
+prints it; ranges are minimum to maximum, with the median between.
+
+| Build | Trivial pipeline, 30-45 runs (KiB) | Warm one-key run, 6-9 runs (KiB) | Relocations | `.text` |
+|---|---|---|---:|---:|
+| 0.39.4 (`9b6d76d3`, the 2026-11-04 reference) | 15,972 / 16,196 / 16,332 | 16,256 / 16,422 / 16,784 | 70,105 | 14.7 MB |
+| 0.53.0 (`e6127ded`) | 18,036 / 18,324 / 18,676 | 18,684 / 18,824 / 19,528 | 88,601 | 20.3 MB |
+| dependency update (`bdfa0db1`, #1224) | 18,352 / 18,552 / 18,800 | 19,152 / 19,266 / 19,332 | 88,341 | 20.3 MB |
+| main before the change (`7c26a83f`) | 18,460 / 18,728 / 19,004 | 19,124 / 19,370 / 19,924 | 88,852 | 20.4 MB |
+| the change | 16,884 / 17,036 / 17,224 | 17,424 / 17,676 / 18,196 | 60,560 | 20.4 MB |
+
+Three more runs of the whole gate on the change gave 17,216-17,352 KiB (trivial) and
+17,644-18,324 KiB (incremental). The published 0.53.0 wheel (release profile, whole-program
+LTO) measures 15,724 / 16,128 / 16,476 and 16,672 / 16,718 / 17,072: the `fast` wheel the gate
+runs is about 2 MB above what ships. 0.9 MB of that is a table of 29,000 relocated addresses
+that calls between crates go through without LTO, and 0.8 MB is more of its larger code
+being resident.
+
+What the peak is made of, from `/proc/self/smaps` of the coordinator as it exits (a preloaded
+library copies it; medians of 15 trivial runs, KiB):
+
+| Resident | 0.39.4 | 0.53.0 | #1224 | main | the change |
+|---|---:|---:|---:|---:|---:|
+| the binary's code (`r-xp`) | 8,464 | 10,076 | 10,520 | 10,576 | 10,552 |
+| the binary's read-only data: relocation records, relocated tables, constants (`r--p`) | 4,204 | 5,020 | 5,088 | 5,036 | 3,592 |
+| heap (`[heap]` and anonymous) | 564 | 812 | 812 | 800 | 800 |
+| libc, libm, libgcc and the loader | 2,836 | 2,832 | 2,832 | 2,820 | 2,732 |
+
+- **The heap is 640 KiB** and did not move with #1224. Nothing a trivial run allocates is
+  the problem.
+- **#1224 added no size.** Every section of the binary is within 12 KiB of 0.53.0's (`.text`
+  +7 KiB, the total 36 KiB smaller). What moved is which pages of the code are resident:
+  the kernel maps the pages around each one a run touches (whole runs of the page cache: the
+  10 MB resident is 26-28 contiguous ranges), so a build that lays the same functions out in
+  another order has another peak. By crate, from the resident pages: `toml_edit` and `winnow`
+  (231 KiB resident) became `toml` and `toml_parser` (161 KiB); `tokio` +68, `core` and
+  `alloc` +114, `notify`, `ring`, `axum` and `hyper` +129 between them, none of which a
+  `barca get` calls. That is +130 to +440 KiB between samples of the same two binaries; no
+  crate or feature accounts for it, and nothing was there to remove.
+- **0.39.4 to 0.53.0 is the binary growing**: 5.7 MB more code, of which 1.6 MB more is
+  resident, 18,500 more relocations (0.44 MB of records, 0.25 MB of tables), 0.25 MB of heap.
+- **What could be removed: chrono-tz.** A linker map of main gives `.data.rel.ro` by crate:
+  1,030,776 of its 1,588,656 bytes are chrono-tz's tables, one 32-byte entry holding a pointer
+  for each transition of each zone. The dynamic loader relocates every one of them at startup
+  in every `barca` process (pages written, so private memory) and reads a 24-byte record to do
+  each: the change has 28,292 fewer of the binary's 88,852 relocations, 1.0 MB less written and
+  0.68 MB less read, for a table only `barca serve --timezone <name>` looks at. The change reads named zones from jiff's
+  bundled database instead (compiled zone files as one byte string, 19 KiB of relocated
+  names). In the published LTO wheel (43,665 relocations) the same tables are about two
+  thirds of them.
+
+Left as it is: 1.4 MB of relocation records stay resident after the loader has read them
+(giving them back with `madvise` at the start of `main` measured 2.0 MB less on main; it is a
+startup hack this change does not take); a non-PIE binary would have neither records nor
+relocated tables (2.2 MB of the sections after this change; not built or measured), at the
+cost of address-space randomisation of the executable, which is not a trade to make for a
+gate; and RELR packing of the records needs glibc 2.36, which the manylinux wheels (glibc
+2.17) cannot assume.
+
 ## `barca sql` start-up on a wide project (2026-12-03, #1220)
 
 `benchmarks/sql_startup/`: 841 nodes in one file, 200 of them partitioned at 1,400 keys each

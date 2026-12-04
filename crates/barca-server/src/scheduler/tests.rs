@@ -357,7 +357,7 @@ fn zone_parse_accepts_local_utc_and_iana_names() {
     assert!(matches!(Zone::parse(" utc "), Ok(Zone::Utc)));
     assert!(matches!(
         Zone::parse("America/New_York"),
-        Ok(Zone::Named(chrono_tz::America::New_York))
+        Ok(Zone::Named(zone)) if zone.name() == "America/New_York"
     ));
     assert!(matches!(Zone::parse("Etc/UTC"), Ok(Zone::Named(_))));
 }
