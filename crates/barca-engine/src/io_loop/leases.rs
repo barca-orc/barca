@@ -370,9 +370,13 @@ impl WorkerPool {
             return 1;
         }
         let head_node = coord.item(first).step_id.display();
-        // The phase's other steps (waiting on upstreams or on their stream) count toward
-        // whether the work is trivial, not toward the ceiling.
-        let backlog = coord.remaining_count().saturating_sub(coord.ready_count());
+        // The run's other steps count toward whether the work is trivial, not toward the
+        // ceiling: those waiting on upstreams or on their stream, those a caller counting
+        // batches has already put in earlier ones (`remaining` is what it has left), and
+        // those already dispatched. The last ready steps of a large phase are not a trivial
+        // workload to pack into two pulls: one worker ran ten 50 ms steps in turn while the
+        // rest of the pool had nothing to do (#1253).
+        let backlog = coord.remaining_count().saturating_sub(remaining) + self.steps_dispatched;
         let k = cost
             .batch_size_with_backlog(&head_node, remaining, backlog, self.config.pool_size.max(1))
             .max(1);

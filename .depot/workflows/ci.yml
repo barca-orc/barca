@@ -328,9 +328,10 @@ jobs:
 
   perf:
     # The performance budgets of specs/behavior/performance.md ("Gates"): the trivial
-    # pipeline's wall time, coordinator CPU and memory, the incremental_dag native budgets,
-    # a long-lived database's plan-reasons lookup and the per-node cost of an unpartitioned
-    # DAG, against the wheel `build` makes. About a minute. Tier merge and up.
+    # pipeline's wall time, coordinator CPU and memory, a worker's start, the balance of a
+    # fan-out, the incremental_dag native budgets, a long-lived database's plan-reasons
+    # lookup and the per-node cost of an unpartitioned DAG, against the wheel `build` makes.
+    # About a minute. Tier merge and up.
     needs: [build, changes]
     if: ${{ needs.changes.outputs.tier == 'merge' || needs.changes.outputs.tier == 'full' }}
     runs-on: depot-ubuntu-24.04-4

@@ -28,6 +28,7 @@ Earlier passes, on other machines and versions, are in [HISTORY.md](HISTORY.md),
 latest measurement. [Findings](#findings) lists what these numbers show that is not filed
 anywhere yet, and which of them 0.54.0 already answers.
 [Unpartitioned DAGs after #1237](#unpartitioned-dags-after-1237) was added on 2026-12-04.
+[Fixed cost after #1253](#fixed-cost-after-1253) was added on 2026-12-04.
 
 ## 0.54.0 against `815e79b5`
 
@@ -262,6 +263,97 @@ each, cores 16-31, pool 16, so load falls on all of them alike. Median (min to m
 
 Between 0.39.4 and 0.51.1 the one-asset run gained about 14 ms and `fan_out_500_50ms` 0.44 s
 (25%); 0.51.1, 0.52.0 and `815e79b5` are within noise of each other. See [Findings](#findings).
+
+### Fixed cost after #1253
+
+Measured on 2026-12-04, same machine. "main" is `fc0c0689` (0.55.0 plus #1237) and "fixed" is
+main with the change of #1253, both `maturin develop --uv --release`; every other column is
+that version's PyPI wheel. Each build has its own virtualenv (Python 3.12, pyarrow, no
+`orjson`) and its own copy of the project, so no build reads another's metadata.
+`benchmarks/lib/interleave.py`: the builds run in alternating rounds, 2 warmups, cores 16-31,
+pool 16. Median (min to max); the load is the 1-minute average when each table started.
+
+Before and after, with 0.39.4 beside them:
+
+| Pipeline | 0.39.4 | main | fixed | Runs | Load |
+|---|---:|---:|---:|---:|---:|
+| trivial (1 asset) | 47.1 ms (43.4-59.7) | 57.1 ms (51.3-68.7) | 49.8 ms (43.3-57.6) | 20 | 5 |
+| chain_100 | 128.0 ms (110-147) | 135.0 ms (124-152) | 124.8 ms (114-136) | 12 | 5 |
+| fan_out_500_50ms | 1.752 s (1.734-1.938) | 2.175 s (2.157-2.235) | 1.755 s (1.746-2.372) | 10 | 3 |
+| fan_out_500 (no sleep) | 192.4 ms (163-209) | 256.1 ms (234-284) | 247.9 ms (223-267) | 15 | 18 |
+| partitioned_10k (`run_all.py barca`) | 2.06 s (1.86-2.39) | 1.94 s (1.74-2.39) | 1.97 s (1.69-2.03) | 7 | 16 |
+
+Where it came from. No version between 0.39.4 and 0.51.1 had been measured; these are all of
+them, by a measure that does not move with load: the instructions the whole process tree
+executes in user space (`perf_event_open` with `inherit`, median of three runs, repeatable to
+0.1%), in millions.
+
+| Release | Worker imports (`import barca._worker`) | trivial | chain_100 | fan_out_500_50ms |
+|---|---:|---:|---:|---:|
+| 0.39.4, 0.39.5 | 146 | 173 | 680 | 4,495 |
+| 0.39.6 to 0.46.3 | 207 | 209-213 | 700-719 | 5,128 |
+| 0.46.4 to 0.47.1 | 208 | 225-227 | 717-729 | 5,279 |
+| 0.48.0 to 0.55.0 | 234 | 251 | 751-768 | 5,682-5,780 |
+| main (`fc0c0689`) | 235 | 255 | 778 | 5,830 |
+| fixed | 165 | 197 | 722 | 4,880 |
+
+The last column was measured at 0.39.4, 0.39.6, 0.47.1, 0.48.0, 0.55.0, main and fixed only.
+A project's counts rise a little as its history grows, which is the range within a row.
+
+Four causes, three of them in what one worker does before its first step:
+
+- **0.39.6** (`dc7c5080`, #822): the worker's modules were split up and three of them declare
+  a class with `@dataclass`. `dataclasses` imports `inspect`, which imports `ast`, `dis` and
+  `tokenize`: 61 M instructions more in every worker, and 3.7 ms on the one-asset run
+  (0.39.5 47.2 ms, 0.39.6 50.8 ms, 20 runs each, load 5).
+- **0.46.4** (`759dc47b`, #1113): each connection to the metadata database installs the
+  triggers that record which version last wrote it. 8 M instructions on a run where every
+  step is cached (12.6 M to 20.6 M for the whole `barca get`) and 16 M on a run of one step;
+  2.0 ms on the one-asset run (0.46.3 46.9 ms, 0.46.4 48.9 ms). Not changed: it is what makes
+  the warning of #672 exact, and [its own investigation](../docs/engineering/writer-version-perf.md)
+  already reduced it.
+- **0.48.0** (`002a8a48`, #1159): the sinks module imports `concurrent.futures`, which imports
+  `logging` and `traceback`, for a thread pool only the publish helper uses: 26 M instructions
+  more in every worker, 2.5 ms (0.47.1 51.5 ms, 0.48.0 54.0 ms).
+- **0.46.3** (`228dad1e`, #1108), the 0.44 s of `fan_out_500_50ms`: since that fix, steps that
+  do not read each other are ready together instead of one behind another in their stream.
+  The size of a lease counts a workload under one second as trivial and packs it into two
+  pulls, and the last 19 ready steps of the 500 are under one second: one worker was leased
+  10 of them and ran them in turn, 0.45 s, while the other 15 had nothing to do
+  (`BARCA_TRACE_TIMING`: the busiest worker ran 39 or 40 steps where the mean is 31).
+  Bisected over every release (5 runs each, load 10-13): 0.39.6 to 0.46.2 1.75-1.82 s,
+  0.46.3 to 0.47.1 2.17-2.20 s.
+
+The fix (#1253): the three classes are plain classes, the thread pool is imported where it
+is used, and a lease counts the steps already dispatched as part of the workload. A worker
+connects 23 to 29 ms after it is started where it took 31 to 34 (0.39.4: 23 to 24 ms;
+`BARCA_TRACE_TIMING`, medians of 15 runs, three alternating rounds, load 11), and the
+coordinator's CPU is what it was (11.3-12.0 ms against 11.6-11.7 ms). What is left above
+0.39.4 on the one-asset run, 2.7 ms, is the triggers of 0.46.4 and the worker's own modules,
+which are larger than they were.
+
+Not fixed, and not in the issue: **`fan_out_500` without the sleep is still at 0.25 s against
+0.19 s** (0.46.2 0.179 s, 0.46.3 0.232 s, 10 runs each, load 14). It is the same rule seen from
+the other side: 500 steps of about a millisecond are under one second in all, so half of them
+are leased to the first worker that connects, where until 0.46.2 only the 16 heads of the
+streams were ready at a time. A workload under a second packed into two pulls is what the
+rule is for (`barca-engine`'s `cost`), and changing it trades workers started against time.
+The benchmark sits on that threshold (its estimate crosses one second in all during the run,
+at a different step each time), so its leases and its time vary from run to run: main against
+fixed measured 256 against 248 ms, 319 against 340 and 318 against 341 in three rounds at
+load 18 to 20, while the instructions executed fell from 5,734-5,782 M to 4,830-4,865 M.
+
+The merge gate (`scripts/perf-gate.py`, [performance](../specs/behavior/performance.md#gates)),
+`fast` wheels on Python 3.14, pinned to 8 CPUs, load 15 to 30:
+
+| Check | fixed (3 runs) | main's Python sources (2 runs, each measured twice) | Limit |
+|---|---:|---:|---:|
+| trivial wall, median of 15 | 34.9-42.2 ms | 46.0-47.9 ms | 100 ms (was 150) |
+| trivial coordinator CPU | 8.4-10.8 ms | 7.8-8.3 ms | 25 ms (was 50) |
+| worker start CPU over `python -c pass` | 3.89-4.00 | 5.47-5.91 | 4.7 (new) |
+| fan-out of 160 steps on 8 workers: busiest worker over the mean | 1.00 | 1.35 (main's binary) | 1.15 (new) |
+| same: a worker's time per step over the 50 ms sleep | 1.03-1.04 | 1.39-1.41 (main's binary) | 1.25 (new) |
+| same: coordinator CPU per step | 283-321 us | 264-324 us (main's binary) | 800 us (new) |
 
 ### The gate and the profile
 
@@ -693,7 +785,9 @@ it; `S` is a scratch directory on a real disk, `B` the barca binary, and `G`/`M`
    it is larger than before (436 to 471 MB at 100,000 keys): the metadata database grows by
    more than the artifacts free. gc of 300,000 keys took 73 s and 109 s in its one 0.54.0 run
    against 44 s and 63 s before. `$M $S/p --phases cold,gc`
-10. **The fixed cost of a run rose between 0.39.4 and 0.51.1 and has not come back.**
+10. **Fixed in #1253** ([Fixed cost after #1253](#fixed-cost-after-1253)), except the
+    no-sleep fan-out noted there. As found:
+    **The fixed cost of a run rose between 0.39.4 and 0.51.1 and has not come back.**
     Interleaved, twice: one asset 47 to 63 ms (61 to 78 ms at a higher load); `fan_out_500_50ms`
     on 16 workers 1.73 to 2.17 s (0.44 s over 500 steps, 0.9 ms per step). 0.51.1, 0.52.0,
     `815e79b5` and 0.54.0 are level. The merge gate did not see it: its trivial budget is 150 ms.

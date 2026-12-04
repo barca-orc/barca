@@ -3,12 +3,33 @@
 
     BARCA_BIN=.venv/bin/barca python3 scripts/perf-gate.py     # default: barca on PATH
 
-Four checks, each a few seconds:
+Six checks, each a few seconds:
 
 trivial   benchmarks/trivial/barca/assets.py (one asset, no work), `barca get --refresh-all`,
           TRIVIAL_RUNS runs after three warm-ups. The median wall time must be under
           TRIVIAL_MAX_MS, the median coordinator CPU under TRIVIAL_MAX_CPU_MS and every run's
           coordinator peak memory under COORDINATOR_MAX_KIB.
+worker_start
+          what a worker does before its first step, which is most of the fixed cost of a run
+          (#1253): the CPU time (user and system) of the worker's Python importing
+          `barca._worker`, over that of the same Python starting and doing nothing
+          (`python -c pass`), medians of WORKER_START_RUNS each taken in turn, must be under
+          WORKER_START_MAX_RATIO. Both are CPU time on one machine in the same seconds, so the
+          runner's speed cancels and most of its load does. A backstop: the limit that decides
+          is a count, the modules a worker imports (python/tests/test_worker_startup.py, in
+          the quick Python subset of every merge).
+fan_out   FAN_OUT_STEPS unpartitioned assets that each sleep FAN_OUT_SLEEP_MS, on FAN_OUT_POOL
+          workers: one run to record what a step costs, then FAN_OUT_RUNS runs with
+          `--refresh-all`, read from BARCA_TRACE_TIMING's `dispatch` and `StepCompleted`
+          lines. Three limits on the worst of the runs (#1253):
+          - counted, the one that decides: the steps the busiest worker ran must be under
+            FAN_OUT_MAX_BUSIEST times the mean (steps / workers). Every step takes the same
+            time, so a worker that ran more ran on while others had nothing to do;
+          - timed, a backstop for a delay per step that is not an imbalance: the time from
+            the first dispatch to the last completion, times the workers, over the steps
+            (the time a worker spends per step) must be under FAN_OUT_MAX_STEP_RATIO times
+            the sleep;
+          - the coordinator's CPU per step under FAN_OUT_MAX_CPU_US.
 incremental
           benchmarks/incremental_dag/bench.py at INCREMENTAL_KEYS keys: warm one-key updates
           and an unchanged run, with its own work-count assertions and the native budgets
@@ -41,6 +62,7 @@ Exit 0 when every check passes, 1 otherwise.
 import json
 import os
 import re
+import resource
 import shutil
 import sqlite3
 import statistics
@@ -56,14 +78,23 @@ ROOT = Path(__file__).resolve().parents[1]
 # - memory: resources.md's <20 MB for really simple coordination, as performance.md's
 #   conservative 19,531 KiB. It was 20,480 KiB for 0.54.0, while the peak was 19,200-19,800
 #   KiB on the CI runner; the time zone tables that were 1.8 MB of it are gone (#1231);
-# - trivial CPU: resources.md's <50 ms target for Barca's own overhead on ordinary work;
-# - trivial wall: about 3.7x the `fast` profile wheel's 39-41 ms median on the reference
-#   machine, for slower and shared CI runners; it catches a regression of ~100 ms, not ~10;
+# - trivial CPU: 2.7 times the 9.1 ms the CI runner measures and 1.5 times the 16.8 ms the
+#   reference machine measured with its CPUs shared (load 13-21); resources.md's target for
+#   Barca's own overhead on ordinary work is <50 ms, which was the limit until #1253;
+# - trivial wall: twice the CI runner's 53-55 ms median (0.55.0; 150 ms until #1253). It
+#   catches a regression of ~50 ms, not ~10, which a shared runner's wall time cannot
+#   resolve: the reference machine's own median went from 40 to 129 ms with its load;
+# - worker start: on the reference machine pinned to 8 CPUs the ratio is 3.75-4.00 on Python
+#   3.14 (which CI runs) over seven runs and 3.97-4.06 on 3.12 over four, at load 9-30, and
+#   5.38-5.91 and 5.32-5.58 with the imports of 0.39.6 and 0.48.0 put back (#1253): the limit
+#   is 18% above the first and 12% below the second;
 # - incremental CPU: twice performance.md's 20 ms reference-machine budget, which the `fast`
 #   wheel already reaches 14-18 ms of there; a CI runner's slower cores would flake at 20.
 TRIVIAL_RUNS = int(os.environ.get("TRIVIAL_RUNS", "15"))
-TRIVIAL_MAX_MS = float(os.environ.get("TRIVIAL_MAX_MS", "150"))
-TRIVIAL_MAX_CPU_MS = float(os.environ.get("TRIVIAL_MAX_CPU_MS", "50"))
+TRIVIAL_MAX_MS = float(os.environ.get("TRIVIAL_MAX_MS", "100"))
+TRIVIAL_MAX_CPU_MS = float(os.environ.get("TRIVIAL_MAX_CPU_MS", "25"))
+WORKER_START_RUNS = int(os.environ.get("WORKER_START_RUNS", "25"))
+WORKER_START_MAX_RATIO = float(os.environ.get("WORKER_START_MAX_RATIO", "4.7"))
 COORDINATOR_MAX_KIB = int(os.environ.get("COORDINATOR_MAX_KIB", "19531"))
 INCREMENTAL_KEYS = os.environ.get("INCREMENTAL_KEYS", "5000")
 INCREMENTAL_MAX_CPU_MS = os.environ.get("INCREMENTAL_MAX_CPU_MS", "40")
@@ -82,6 +113,21 @@ HISTORY_MAX_MS = float(os.environ.get("HISTORY_MAX_MS", "25"))
 #   1,000 nodes, the first form of this check, the same builds measured 0.90-1.48 and
 #   1.89-2.68 there and the fixed one 1.77 on the CI runner: too close to gate on, which is
 #   why the count decides and the timed size is four times larger.
+# - fan-out, counted: the busiest of 8 workers ran 20 or 21 of 160 steps (1.0-1.05 times the
+#   mean) in every run, and 27 (1.35) while the last ready steps of a phase were leased as a
+#   trivial workload (#1253, 0.46.3 to 0.55.0);
+# - fan-out, timed: a worker took 51.4-54.1 ms a step of 50 ms (1.04-1.08) over six runs
+#   pinned to 8 CPUs at load 9, and 69.3-70.4 ms (1.39-1.41) with that imbalance;
+# - fan-out, CPU: 297-337 us a step with the `fast` wheel there, the run's fixed cost
+#   included; the limit is 2.4 times that, for slower runner cores, and fails a coordinator
+#   that spends half a millisecond more on each step, not a tenth.
+FAN_OUT_STEPS = int(os.environ.get("FAN_OUT_STEPS", "160"))
+FAN_OUT_POOL = int(os.environ.get("FAN_OUT_POOL", "8"))
+FAN_OUT_SLEEP_MS = int(os.environ.get("FAN_OUT_SLEEP_MS", "50"))
+FAN_OUT_RUNS = int(os.environ.get("FAN_OUT_RUNS", "2"))
+FAN_OUT_MAX_BUSIEST = float(os.environ.get("FAN_OUT_MAX_BUSIEST", "1.15"))
+FAN_OUT_MAX_STEP_RATIO = float(os.environ.get("FAN_OUT_MAX_STEP_RATIO", "1.25"))
+FAN_OUT_MAX_CPU_US = float(os.environ.get("FAN_OUT_MAX_CPU_US", "800"))
 UNPARTITIONED_NODES = int(os.environ.get("UNPARTITIONED_NODES", "20000"))
 UNPARTITIONED_BASE_NODES = int(os.environ.get("UNPARTITIONED_BASE_NODES", "2000"))
 UNPARTITIONED_MAX_WORK = float(os.environ.get("UNPARTITIONED_MAX_WORK", "10"))
@@ -110,6 +156,12 @@ def resources(stderr: str) -> tuple[int, float]:
             fields = dict(part.split("=") for part in line.split()[3:])
             return int(fields["peak_kib"]), float(fields["cpu_ms"])
     raise AssertionError(f"no coordinator resources line in:\n{stderr[-2000:]}")
+
+
+def children_cpu_ms() -> float:
+    """CPU time, user and system, of every child this process has waited for, and of theirs."""
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return (used.ru_utime + used.ru_stime) * 1000
 
 
 def trivial(binary: str) -> tuple[bool, dict]:
@@ -154,6 +206,110 @@ def trivial(binary: str) -> tuple[bool, dict]:
         row["wall_ms_median"] < TRIVIAL_MAX_MS
         and row["coordinator_cpu_ms_median"] < TRIVIAL_MAX_CPU_MS
         and row["coordinator_peak_kib_max"] < COORDINATOR_MAX_KIB
+    )
+    return ok, row
+
+
+def worker_start(binary: str) -> tuple[bool, dict]:
+    # The interpreter a worker of `binary` runs: the one installed beside it.
+    beside = Path(binary).parent / "python"
+    python = str(beside) if beside.exists() else sys.executable
+    env = clean_env()
+    # orjson is optional (the `fast` extra) and imports `dataclasses` and `json` itself: left
+    # out, the measure is the same whether the environment has it or not.
+    worker = "import sys; sys.modules['orjson'] = None; import barca._worker"
+
+    def cpu_of(code: str) -> float:
+        before = children_cpu_ms()
+        subprocess.run([python, "-c", code], env=env, check=True, capture_output=True)
+        return children_cpu_ms() - before
+
+    starts, bare = [], []
+    # In turn, so that load falls on both alike.
+    for i in range(3 + WORKER_START_RUNS):
+        started, idle = cpu_of(worker), cpu_of("pass")
+        if i >= 3:
+            starts.append(started)
+            bare.append(idle)
+    row = {
+        "check": "worker_start",
+        "runs": WORKER_START_RUNS,
+        "worker_cpu_ms_median": round(statistics.median(starts), 1),
+        "python_cpu_ms_median": round(statistics.median(bare), 1),
+        "limits": {"cpu_ratio": WORKER_START_MAX_RATIO},
+    }
+    if row["python_cpu_ms_median"] <= 0:
+        row["error"] = "no CPU time accounted to `python -c pass`"
+        return False, row
+    row["cpu_ratio"] = round(statistics.median(starts) / statistics.median(bare), 2)
+    return row["cpu_ratio"] < WORKER_START_MAX_RATIO, row
+
+
+def fan_out(binary: str) -> tuple[bool, dict]:
+    env = clean_env()
+    env["BARCA_POOL_SIZE"] = str(FAN_OUT_POOL)
+    source = "import time\n\nfrom barca import asset\n" + "".join(
+        f"\n\n@asset()\ndef a{i:03d}() -> dict:\n"
+        f"    time.sleep({FAN_OUT_SLEEP_MS / 1000})\n    return {{'i': {i}}}\n"
+        for i in range(FAN_OUT_STEPS)
+    )
+    runs = []
+    with tempfile.TemporaryDirectory(prefix="barca-perf-fan-out-") as directory:
+        project = Path(directory)
+        (project / "assets.py").write_text(source)
+        (project / "barca.toml").write_text("")
+        # The first run records what a step costs, which is what sizes a lease in the others.
+        for i in range(1 + FAN_OUT_RUNS):
+            done = subprocess.run(
+                [binary, "get", "assets.py", "--refresh-all", "--json"],
+                cwd=project,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+            assert json.loads(done.stdout)["steps_executed"] == FAN_OUT_STEPS, done.stdout[-2000:]
+            if i:
+                runs.append(done.stderr)
+    row = {
+        "check": "fan_out",
+        "steps": FAN_OUT_STEPS,
+        "workers": FAN_OUT_POOL,
+        "sleep_ms": FAN_OUT_SLEEP_MS,
+        "limits": {
+            "busiest_worker": FAN_OUT_MAX_BUSIEST,
+            "worker_ms_per_step_ratio": FAN_OUT_MAX_STEP_RATIO,
+            "coordinator_cpu_us_per_step": FAN_OUT_MAX_CPU_US,
+        },
+    }
+    busiest, per_step, cpu = [], [], []
+    for stderr in runs:
+        dispatched = [
+            float(at) for at in re.findall(r"\[trace\]\s+([0-9.]+)ms\s+dispatch -> worker", stderr)
+        ]
+        completed = re.findall(r"\[trace\]\s+([0-9.]+)ms\s+StepCompleted <- worker (\d+):", stderr)
+        if not dispatched or len(completed) != FAN_OUT_STEPS:
+            row["error"] = (
+                f"{len(dispatched)} `dispatch` and {len(completed)} `StepCompleted` lines in "
+                "BARCA_TRACE_TIMING's output"
+            )
+            return False, row
+        by_worker: dict[str, int] = {}
+        for _, worker in completed:
+            by_worker[worker] = by_worker.get(worker, 0) + 1
+        busiest.append(max(by_worker.values()))
+        window = max(float(at) for at, _ in completed) - min(dispatched)
+        per_step.append(window * FAN_OUT_POOL / FAN_OUT_STEPS)
+        cpu.append(resources(stderr)[1] * 1000 / FAN_OUT_STEPS)
+    row["busiest_worker_steps"] = busiest
+    row["busiest_worker"] = round(max(busiest) * FAN_OUT_POOL / FAN_OUT_STEPS, 2)
+    row["worker_ms_per_step"] = [round(ms, 1) for ms in per_step]
+    row["worker_ms_per_step_ratio"] = round(max(per_step) / FAN_OUT_SLEEP_MS, 2)
+    row["coordinator_cpu_us_per_step"] = round(max(cpu), 1)
+    ok = (
+        row["busiest_worker"] < FAN_OUT_MAX_BUSIEST
+        and row["worker_ms_per_step_ratio"] < FAN_OUT_MAX_STEP_RATIO
+        and row["coordinator_cpu_us_per_step"] < FAN_OUT_MAX_CPU_US
     )
     return ok, row
 
@@ -378,7 +534,7 @@ def main() -> int:
     print(f"perf-gate: {version.strip()} at {binary}", file=sys.stderr)
     failed = False
     lines = []
-    for check in (trivial, incremental, history, unpartitioned):
+    for check in (trivial, worker_start, fan_out, incremental, history, unpartitioned):
         ok, row = check(binary)
         print(json.dumps(row), flush=True)
         if not ok:
