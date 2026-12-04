@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from barca import _runtime, _storage, _transfer
+from barca import _runtime, _storage, _transfer, _transfer_lanes, _transfer_requests
 
 from .helpers import QUICK, RUN, wait_until
 
@@ -263,7 +263,7 @@ class TestLanes:
     def test_a_backlog_of_tiny_uploads_is_shared_with_other_processes(
         self, tmp_path, slow_here, lanes, monkeypatch
     ):
-        monkeypatch.setattr(_transfer, "_LANE_BACKLOG", 4)
+        monkeypatch.setattr(_transfer_lanes, "_LANE_BACKLOG", 4)
         helper = Helper(concurrency=1, processes=3)
         try:
             stored = self._puts(helper, tmp_path, 60)
@@ -283,7 +283,7 @@ class TestLanes:
     def test_one_process_and_larger_files_start_no_lane(
         self, tmp_path, slow_here, lanes, monkeypatch
     ):
-        monkeypatch.setattr(_transfer, "_LANE_BACKLOG", 2)
+        monkeypatch.setattr(_transfer_lanes, "_LANE_BACKLOG", 2)
         for processes, size in ((1, 2), (3, _transfer._LANE_BYTES + 1)):
             helper = Helper(concurrency=1, processes=processes)
             try:
@@ -302,7 +302,7 @@ class TestLanes:
         hold_dir.mkdir()
         monkeypatch.setenv("PYTHONPATH", HOLD_SHIM + os.pathsep + os.environ.get("PYTHONPATH", ""))
         monkeypatch.setenv("BARCA_TEST_HOLD", f"put:{hold_dir}")
-        monkeypatch.setattr(_transfer, "_LANE_BACKLOG", 1)
+        monkeypatch.setattr(_transfer_lanes, "_LANE_BACKLOG", 1)
         helper = Helper(concurrency=1, processes=2)
         try:
             stored = self._puts(helper, tmp_path, 4)
@@ -1639,7 +1639,7 @@ class TestRepliesDoNotBlockRequests:
             release.wait(5)
             sent.append(reply["id"])
 
-        monkeypatch.setattr(_transfer, "_send", blocking_send)
+        monkeypatch.setattr(_transfer_requests, "_send", blocking_send)
         requests = _transfer._Requests(timeout=None)
         requests.accept(1)
         sender = threading.Thread(target=requests.resolve, args=({"type": "done", "id": 1},))
