@@ -27,6 +27,11 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 - Internal: the three functions over 500 lines (the CLI's `Request::of`, the cached read in
   barca-service and the engine's event loop) are split into named steps (#1239); no behavior
   change.
+- Internal: the engine's coordinator schedules work it does not read (#1205, stage 1). What it
+  asks of an item is a trait (`Schedulable`: weight, retries, backoff); a step's function, file,
+  frame types, sinks and a sensor's last output are carried to the code that builds a worker's
+  message and read nowhere else, and a test schedules work that is no barca step; no behavior
+  change.
 
 ### Bug Fixes
 

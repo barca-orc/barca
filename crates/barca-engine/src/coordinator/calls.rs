@@ -3,7 +3,7 @@
 
 use super::*;
 
-impl Coordinator {
+impl<W: Schedulable> Coordinator<W> {
     /// Group the items this phase will load into calls, before [`Self::load_phase`]: each call
     /// is `(its id, the display ids of its keys in key order)`. An item of a call is leased
     /// with the rest of its call, once every one of them is ready.

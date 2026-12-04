@@ -3,31 +3,31 @@
 
 use super::*;
 
-impl Coordinator {
-    /// Handle parallel() request. Creates a group of child items and adds them
-    /// to the ready queue. Returns (group_id, child_ids).
+impl<W: Schedulable> Coordinator<W> {
+    /// Handle parallel() request. Creates a group of child items, each named by the base of
+    /// its step id, and adds them to the ready queue. Returns (group_id, child_ids).
     pub(crate) fn on_parallel_requested(
         &mut self,
         parent_id: ItemId,
-        specs: Vec<ItemSpec>,
+        specs: Vec<(std::sync::Arc<str>, W)>,
     ) -> (GroupId, Vec<ItemId>) {
         self.executing.remove(&parent_id);
 
         let group_id = GroupId(self.next_group_id);
         self.next_group_id += 1;
         // A branch runs the caller's kind of work: it takes the caller's weight (#436).
-        let weight = self.items[&parent_id].spec.weight;
+        let weight = self.items[&parent_id].spec.weight();
         // A branch is part of its caller's node: the node is over when its branches are too.
         let tag = self.items[&parent_id].tag;
 
         let mut child_ids = Vec::with_capacity(specs.len());
-        for mut spec in specs {
-            spec.node_mut().weight = weight;
+        for (base, mut spec) in specs {
+            spec.set_weight(weight);
             let child_id = ItemId(self.next_item_id);
             self.next_item_id += 1;
 
             let step_id = barca_model::StepId {
-                base: std::sync::Arc::from(spec.fn_ref.as_str()),
+                base,
                 partition: barca_model::model::PartitionKey(BTreeMap::from([(
                     "_branch".to_string(),
                     child_id.0.to_string(),

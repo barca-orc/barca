@@ -3,6 +3,16 @@
 //! Pure logic layer — no I/O, no processes, no sockets. Tracks items, dependencies,
 //! and parallel groups. Workers are stateless — the I/O layer asks for the next
 //! ready item and reports completions.
+//!
+//! The coordinator schedules work it does not read (#1205). What it asks of an item's work is
+//! the [`Schedulable`] trait: its weight, its retry budget and its backoff. The queue, the
+//! dependency edges and gates, retries, the failure cascade, `parallel()` groups, batched
+//! calls and tags are written against that alone (`impl<W: Schedulable> Coordinator<W>`), so
+//! the compiler refuses a scheduling decision that reads a function, a file, a frame type, a
+//! sink or a sensor's output. Those are barca's own work, [`ItemSpec`], which the coordinator
+//! carries: `step_json` and the worker pool read it to build what a worker is sent, and the
+//! only code here that names it is what makes items of a plan ([`Coordinator::load_phase`],
+//! [`Coordinator::sensor_previous`], in `impl Coordinator<ItemSpec>`).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -168,6 +178,64 @@ impl ItemSpec {
     }
 }
 
+// ─── What the scheduler reads ─────────────────────────────────────────────────
+
+/// What the coordinator reads of an item's work, and all it reads: how much capacity the item
+/// takes and how often it is tried. Everything that schedules is written against this alone
+/// (`impl<W: Schedulable> Coordinator<W>`), so it schedules any work that can answer it. What
+/// a worker is sent to run the item is the work's own: for barca's steps, [`ItemSpec`].
+pub trait Schedulable {
+    /// How much of the capacity the item takes while it runs. 0 is not counted.
+    fn weight(&self) -> u32;
+    /// The item runs with `weight` instead (a `parallel()` branch takes its caller's).
+    fn set_weight(&mut self, weight: u32);
+    /// Total attempts on failure (1: no retry).
+    fn retries(&self) -> u32;
+    /// Base backoff in seconds between attempts; the delay is this times the attempt number.
+    fn retry_backoff_seconds(&self) -> f64;
+    /// An item this one depends on, loaded before it and named `upstream` (its display id),
+    /// is done and left `artifact`. The coordinator only says so, and only to an item that
+    /// depends on an item of an earlier load, which may be forgotten before this one is
+    /// dispatched (#1192); what the work keeps of it is its own. Nothing by default.
+    fn input_done(&mut self, upstream: &str, artifact: &str) {
+        let _ = (upstream, artifact);
+    }
+}
+
+impl Schedulable for ItemSpec {
+    #[inline]
+    fn weight(&self) -> u32 {
+        self.node.weight
+    }
+    fn set_weight(&mut self, weight: u32) {
+        self.node_mut().weight = weight;
+    }
+    #[inline]
+    fn retries(&self) -> u32 {
+        self.node.retries
+    }
+    #[inline]
+    fn retry_backoff_seconds(&self) -> f64 {
+        self.node.retry_backoff_seconds
+    }
+    /// Each parameter that reads `upstream` and has no artifact yet takes this one.
+    fn input_done(&mut self, upstream: &str, artifact: &str) {
+        let params: Vec<String> = self
+            .upstream_inputs
+            .iter()
+            .filter(|(param, up)| {
+                up.as_str() == upstream
+                    && !self.collected_inputs.contains_key(*param)
+                    && self.dag_inputs.get(*param).is_none_or(String::is_empty)
+            })
+            .map(|(param, _)| param.clone())
+            .collect();
+        for param in params {
+            self.dag_inputs.insert(param, artifact.to_string());
+        }
+    }
+}
+
 // ─── Capacity ─────────────────────────────────────────────────────────────────
 
 /// A sensor that declares no `weight=` above 1 is a poll, not a load: it does not count against
@@ -226,10 +294,11 @@ pub(crate) enum FailureAction {
 // ─── Item ─────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
-pub struct Item {
+pub struct Item<W = ItemSpec> {
     pub id: ItemId,
     pub step_id: barca_model::StepId,
-    pub spec: ItemSpec,
+    /// The item's work: [`Schedulable`] to the coordinator, opaque otherwise.
+    pub spec: W,
     pub attempts: u32,
     /// Attempts allowed beyond `spec.retries`: one, once, for an attempt that failed because
     /// its worker's process was unusable ([`Coordinator::grant_fresh_retry`]).
@@ -333,10 +402,12 @@ impl ReadyQueue {
 
 // ─── Coordinator ──────────────────────────────────────────────────────────────
 
-pub struct Coordinator {
+/// The scheduler, over any work `W` it can ask a weight and a retry budget of
+/// ([`Schedulable`]). barca's own, [`ItemSpec`], is the default.
+pub struct Coordinator<W = ItemSpec> {
     /// All items. Boxed: the table's buckets, of which a grown table has up to twice as many
     /// as items, then hold a pointer each rather than a whole item (#655).
-    items: HashMap<ItemId, Box<Item>>,
+    items: HashMap<ItemId, Box<Item<W>>>,
     /// Reverse dep graph: item → items that depend on it.
     dependents: HashMap<ItemId, Vec<ItemId>>,
     /// Items waiting for deps: item → set of unsatisfied upstream ids.
@@ -520,13 +591,29 @@ impl CallAttempt {
     }
 }
 
-impl Default for Coordinator {
+impl<W: Schedulable> Default for Coordinator<W> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Coordinator {
+/// barca's steps: what the coordinator does that reads the step itself.
+impl Coordinator<ItemSpec> {
+    /// Give each sensor item its last output, by display id.
+    pub fn sensor_previous(
+        &mut self,
+        previous: &HashMap<String, barca_compile::dispatch::OutputRef>,
+    ) {
+        for item in self.items.values_mut() {
+            if item.spec.kind == "sensor" {
+                item.spec.previous_sensor =
+                    previous.get(&item.step_id.display()).cloned().map(Box::new);
+            }
+        }
+    }
+}
+
+impl<W: Schedulable> Coordinator<W> {
     // ─── Construction ──────────────────────────────────────────────────────
 
     pub fn new() -> Self {
@@ -656,7 +743,7 @@ impl Coordinator {
         self.ready
             .iter()
             .next()
-            .is_some_and(|id| fits(running, self.items[&id].spec.weight, capacity))
+            .is_some_and(|id| fits(running, self.items[&id].spec.weight(), capacity))
     }
 
     /// The items a lease starting at the head of the ready queue may take together when it is
@@ -700,18 +787,6 @@ impl Coordinator {
     }
 
     /// The ready items in the order `next_ready` hands them out, left in the queue.
-    pub fn sensor_previous(
-        &mut self,
-        previous: &HashMap<String, barca_compile::dispatch::OutputRef>,
-    ) {
-        for item in self.items.values_mut() {
-            if item.spec.kind == "sensor" {
-                item.spec.previous_sensor =
-                    previous.get(&item.step_id.display()).cloned().map(Box::new);
-            }
-        }
-    }
-
     pub(crate) fn ready_items(&self) -> impl Iterator<Item = ItemId> + '_ {
         self.ready.iter()
     }
@@ -897,7 +972,7 @@ impl Coordinator {
     }
 
     /// Return a reference to an item.
-    pub fn item(&self, id: ItemId) -> &Item {
+    pub fn item(&self, id: ItemId) -> &Item<W> {
         &self.items[&id]
     }
 
@@ -921,6 +996,9 @@ impl Coordinator {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod schedulable_tests;
 
 /// A recorded output at `path`, for tests.
 #[cfg(test)]

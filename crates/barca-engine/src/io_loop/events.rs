@@ -390,8 +390,9 @@ impl WorkerPool {
     }
 }
 
-/// The branches of a `parallel()` call as items: tasks named by their `fn_ref`.
-fn branch_specs(items: Vec<SubmitItem>) -> Vec<ItemSpec> {
+/// The branches of a `parallel()` call as items: tasks, each with the base of its step id,
+/// which is its `fn_ref`.
+fn branch_specs(items: Vec<SubmitItem>) -> Vec<(std::sync::Arc<str>, ItemSpec)> {
     items
         .into_iter()
         .map(|si| {
@@ -400,7 +401,8 @@ fn branch_specs(items: Vec<SubmitItem>) -> Vec<ItemSpec> {
                 .rsplit_once(':')
                 .map(|(f, n)| (f.to_string(), n.to_string()))
                 .unwrap_or_else(|| (String::new(), si.fn_ref.clone()));
-            ItemSpec {
+            let base = std::sync::Arc::from(si.fn_ref.as_str());
+            let spec = ItemSpec {
                 direct_args: si.args,
                 direct_kwargs: si.kwargs,
                 ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
@@ -420,7 +422,8 @@ fn branch_specs(items: Vec<SubmitItem>) -> Vec<ItemSpec> {
                     partition_source: false,
                     keyed_sources: Vec::new(),
                 }))
-            }
+            };
+            (base, spec)
         })
         .collect()
 }

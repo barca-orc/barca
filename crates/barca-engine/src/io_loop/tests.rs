@@ -406,7 +406,7 @@ fn build_step_json_marks_parallel_branches() {
         Vec::new(),
     );
     assert_eq!(build_step_json(coord.item(parent), &coord)["branch"], false);
-    let (_, children) = coord.on_parallel_requested(parent, vec![spec]);
+    let (_, children) = coord.on_parallel_requested(parent, vec![("f.py:a".into(), spec)]);
     assert_eq!(
         build_step_json(coord.item(children[0]), &coord)["branch"],
         true
@@ -442,7 +442,10 @@ fn build_step_json_gives_a_branch_its_own_result_path() {
         Vec::new(),
     );
     // The same call twice in one group: two branches, two paths.
-    let (group, children) = coord.on_parallel_requested(parent, vec![spec.clone(), spec]);
+    let (group, children) = coord.on_parallel_requested(
+        parent,
+        vec![("f.py:a".into(), spec.clone()), ("f.py:a".into(), spec)],
+    );
     assert_eq!(
         build_step_json(coord.item(children[0]), &coord)["branch_path"],
         serde_json::Value::Null,
