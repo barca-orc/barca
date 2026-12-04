@@ -142,7 +142,7 @@ READERS = [
     },
     # barca-proc: every child process in every crate goes through helper_proc.
     {
-        "source": "crates/barca-proc/src/helper_proc.rs",
+        "source": "crates/barca-proc/src/helper_proc/tests.rs",
         "tests": ["every_child_process_is_started_through_this_module"],
         "paths": ["crates/*/src/*", "crates/*/tests/*"],
     },
@@ -153,7 +153,7 @@ READERS = [
         "paths": ["ui/demo/modeling.py"],
     },
     {
-        "source": "crates/barca-python/src/definition.rs",
+        "source": "crates/barca-python/src/definition/tests.rs",
         "tests": ["the_manual_lists_exactly_these_rules"],
         "paths": ["crates/barca-cli/docs/hashing.md"],
     },
@@ -205,9 +205,9 @@ READERS = [
 WORKSPACE_READERS = {
     "crates/barca-model/src/artifact_format.rs": "python/barca/_artifacts.py",
     "crates/barca-python/src/load.rs": "python/ on PYTHONPATH",
-    "crates/barca-store/src/backup.rs": "python/ on PYTHONPATH",
+    "crates/barca-store/src/backup/tests.rs": "python/ on PYTHONPATH",
     "crates/barca-service/src/ir_roundtrip_tests.rs": "python/ on PYTHONPATH",
-    "crates/barca-run/src/persist.rs": "python/ on PYTHONPATH",
+    "crates/barca-run/src/persist/persist_tests.rs": "python/ on PYTHONPATH",
     "crates/barca-store/src/transfer/tests.rs": ".venv/bin/python (untracked)",
     "crates/barca-engine/src/wire.rs": "python/barca/_wire.py",
     "crates/barca-server/src/sql_query.rs": "python/ and .venv/bin/python",

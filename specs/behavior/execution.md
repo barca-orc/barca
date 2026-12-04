@@ -173,7 +173,7 @@ retained, and replay of that success does not append another row (#929). Conform
 `test_requeued_failed_key_records_success_under_the_same_hash` in
 [server queue tests](../../python/tests/test_serve_queue.py) and
 `terminal_retry_records_success_after_failure_and_remains_idempotent` in
-[terminal persistence tests](../../crates/barca-run/src/persist.rs). This is not an exactly-once promise for
+[terminal persistence tests](../../crates/barca-run/src/persist/persist_tests.rs). This is not an exactly-once promise for
 user side effects or external sinks.
 
 Workers retain private process groups from spawn to shutdown. Cancellation, drain timeout,
