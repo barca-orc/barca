@@ -91,10 +91,10 @@ barca-store's gc is handed the reader of `Manual` nodes (`gc::ManualNodes`); a c
 starts from files loads it in barca-service (`loaded`).
 
 Cargo checks nothing between the modules of one crate, so each crate with an order keeps it in
-a test built on `barca_model::source_scan::module_graph`: rows in barca-store, barca-analysis,
-barca-compile and barca-python (`src/layering_tests.rs`: a module names only the rows before
-its own; a new module gets a row), and the size of the largest module cycle, which may only
-shrink, in barca-decide, barca-run and barca-service.
+a test built on `barca_model::source_scan::module_graph`: rows in barca-store, barca-decide,
+barca-run, barca-analysis, barca-compile and barca-python (`src/layering_tests.rs`: a module
+names only the rows before its own; a new module gets a row), and the size of the largest
+module cycle, which is 1 (no cycle) and may not grow, in barca-service.
 
 Inside barca-server the modules are in rows too (leaf, the stateful parts, `state`, views,
 `runs`, `scheduler`, route families, `routes`: `docs/engineering/server-layering.md`);

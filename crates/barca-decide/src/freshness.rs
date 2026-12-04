@@ -16,10 +16,11 @@ use barca_db::db;
 use barca_model::Freshness;
 use barca_model::NodeKind;
 use barca_model::dag::Dag;
-use barca_model::step_result::OutputRef;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 mod planned;
+pub(crate) use crate::pin::pins_itself;
+pub use crate::pin::{Pin, pin_lost};
 pub use planned::{Planned, pin_manual};
 
 /// `Schedule(cron)` without `max_failures=`: consecutive failed ticks before the schedule is
@@ -257,16 +258,6 @@ pub fn tick_reach<'a>(
     reach
 }
 
-/// Whether `id` pins itself: a `Manual` asset or task. Sensors are polled whenever a run needs
-/// them, whatever their freshness. A partitioned node is not pinned (it is computed as before).
-pub(crate) fn pins_itself(dag: &Dag, id: &str) -> bool {
-    dag.get_node(id).is_some_and(|n| {
-        n.decl.freshness == Freshness::Manual
-            && matches!(n.kind(), NodeKind::Asset | NodeKind::Task)
-            && n.decl.partitions.is_empty()
-    })
-}
-
 /// Whether `policy` recomputes `id` whatever its cache (`--refresh-all`, or named in
 /// `--refresh`).
 fn refreshed(policy: &CachePolicy, id: &str) -> bool {
@@ -350,21 +341,6 @@ pub(crate) fn walk_with<'a>(
             .map(|id| id.to_string())
             .collect(),
     }
-}
-
-/// A `Manual` node read as it is: its latest successful result.
-#[derive(Debug, Clone)]
-pub struct Pin {
-    /// The run hash of that result. Nodes below hash it and the result's content hash
-    /// (`output`), so a refresh of the `Manual` node that gives new bytes changes their run
-    /// hashes and they are recomputed (#548).
-    pub run_hash: String,
-    pub(crate) output: OutputRef,
-    /// Its inputs' latest results or its code differ from the ones it was computed with.
-    pub(crate) stale: bool,
-    pub(crate) paused: bool,
-    /// Set for an asset pinned with `barca pin` (not a `Manual` node): the pin it is read by.
-    pub user: Option<db::AssetPin>,
 }
 
 /// The `Manual` nodes of a [`Walk`], with what each is read as.
@@ -515,16 +491,6 @@ pub(crate) fn blocked_on(
         .stops
         .into_iter()
         .find(|stop| never.contains(stop))
-}
-
-/// The error for a pinned asset whose pinned materialization is gone.
-pub fn pin_lost(id: &str) -> String {
-    let name = short_name(id);
-    format!(
-        "'{name}' is pinned, but its pinned materialization is no longer recorded with a \
-         readable artifact\nRun `barca unpin {name}`, or pin another version \
-         (`barca pin {name} --versions`)."
-    )
 }
 
 /// The command that recomputes the `Manual` node `id`.

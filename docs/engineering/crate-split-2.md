@@ -182,7 +182,12 @@ would parse the project after every command. So an edit to the parser no longer 
   `source_scan::module_graph`: rows with no exception in `barca-store`, `barca-analysis`,
   `barca-compile` and `barca-python`; the size of the largest module cycle, which may only
   shrink, in `barca-decide` (4: `cache`, `changes`, `freshness`, `plan_reasons`), `barca-run`
-  (2: `persist`, `telemetry`) and `barca-service` (1, which is none). Its allowlist of
+  (2: `persist`, `telemetry`) and `barca-service` (1, which is none). Since #1239 the first
+  two have rows too: in `barca-decide`, `PlanTally` moved to a leaf `plan_tally` and `Pin`,
+  `pins_itself` and `pin_lost` to a leaf `pin` (`plan_reasons` and `freshness` re-export
+  them), so `cache` names neither `plan_reasons` nor `freshness`; in `barca-run`,
+  `exception_of` moved from `persist` to `telemetry`, which now names no module of the crate.
+  Only `barca-service` still keeps the cycle number. Its allowlist of
   wrong-way edges and the list of engine uses were empty and are gone: Cargo checks both now.
   Dropped with them: the two unit tests of the layer table's `allowed` function and the unit
   tests of `barca-compile`'s own scanner, which the shared one replaced.
