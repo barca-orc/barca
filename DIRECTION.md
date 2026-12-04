@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-12-04, after v0.55.1; release milestones reconciled through 0.57.0. The pinned
+Last updated: 2026-12-04, after v0.56.0; release milestones reconciled through 0.57.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -131,12 +131,17 @@ spent 6; fixed) and a size check that counted the metadata log beside a starting
 (#1249; fixed).
 
 **0.56.0, opaque content ([#1205](https://github.com/barca-orc/barca/issues/1205), stages 1 to
-3).** barca's own model stops naming Python: the coordinator reads a trait and nothing else of
-what it schedules, a step's invocation is a runtime name and a payload in the graph and the
-plan, and the engine loop drives a runtime trait whose first implementation is the Python
-worker pool. No surface change. The design note is in #1219; the DuckDB prototype (stage 4)
-and the recomposition of the crates (stages 5 to 7) have no release yet. Also the fixed cost
-of a run, which rose between 0.39.4 and 0.51.1 (#1253: one asset 47 to 60 ms).
+3; shipped 2026-12-04).** barca's own model stops naming Python: the coordinator reads a trait
+and nothing else of what it schedules, a step's invocation is a runtime name and a payload in
+the graph and the plan, and the engine loop drives a runtime trait whose first implementation
+is the Python worker pool; a fake runtime in the engine's tests runs graphs with no Python.
+No surface change. The design note is in #1219; the DuckDB prototype (stage 4) and the
+recomposition of the crates (stages 5 to 7) have no release yet. Also the fixed cost of a
+run, which had risen between 0.39.4 and 0.51.1 (#1253): a worker starts without
+`dataclasses` and `concurrent.futures` and the last steps of a wide phase are no longer
+leased to one worker, so one asset is 50 ms where it was 57 (47 on 0.39.4) and 500 steps of
+50 ms are 1.76 s where they were 2.18; the merge gate now checks a worker's start and a
+fan-out's balance.
 
 **0.57.0, partition scale on disk and in memory.** Pack files for small results (#1218) and
 cold work in bounded windows in the coordinator (#655), with the rest of #656 and the waits
@@ -219,7 +224,7 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.54.0 | 2026-12-03 | The from-scratch run, second part: steps that start across phases and key for key, faster small uploads and batched receipts at the end of a run, checkpoint uploads beside the run, `barca sql` opens only the views a query names. `barca.toml` is TOML 1.1 | part of #1192, part of #1160, #1220 item 2, #1224 |
 | 0.55.0 | 2026-12-04 | `barca serve --timezone` on the 2026f zone database, about 1.7 MB less memory in every process and the memory gate back at 19,531 KiB; every benchmark re-measured, with a scale suite | #1231, #1234, #1236 |
 | 0.55.1 | 2026-12-04 | Cleanup inside the crates, no features; the from-scratch regression of 0.54.0 on a large unpartitioned DAG; a size check beside a starting worker | #1239, #1237, #1249 |
-| 0.56.0 | planned | Opaque content: the coordinator, the graph, the plan and the engine loop stop naming Python (structure and content, stages 1 to 3). No surface change. The fixed cost of a run | #1205, #1253 |
+| 0.56.0 | 2026-12-04 | Opaque content: the coordinator, the graph, the plan and the engine loop stop naming Python (structure and content, stages 1 to 3). No surface change. The fixed cost of a run back near 0.39.4's | #1205 (stages 1 to 3), #1253 |
 | 0.57.0 | planned | Partition scale on disk and in memory: pack files, bounded windows in the coordinator, the waits left between steps | #1218, #655, #656 (the rest), #1192 (the rest) |
 | 0.58.0 | planned, no milestone yet | Working against a cache: a last-known SQL view, `barca try`, `barca status --disk` | #1220 (items 1 and 3) |
 
