@@ -96,9 +96,9 @@ what identifies a definition.
 For Python the runtime is `python` and the content is `{source_file, function_name,
 param_types, return_type}`, the fields a worker's step frame names at its top level.
 `barca_model::python_content` is the one module that knows this shape: `barca-python` writes
-it (`PythonFunction::into_invocation`) and the engine spreads it into the frame
-(`frame_fields`). It is in `barca-model` because both crates are above it; it belongs to the
-Python runtime's crate when there is one.
+it (`PythonFunction::into_invocation`) and the engine's Python runtime spreads it into the
+frame (`frame_fields`). It is in `barca-model` because both crates are above it; it belongs to
+the Python runtime's crate when there is one.
 
 What barca itself needs from a definition is structure, beside the invocation and typed:
 
@@ -107,14 +107,53 @@ What barca itself needs from a definition is structure, beside the invocation an
 | `location` | optional `SourceLocation { file, line, symbol }`: where the node is defined, for messages and `barca status`, and the name it has there (the function's), which `--batch` and status accept beside the id. In no hash |
 | `lazy_inputs` | parameter to `LazyInput { reader, ranged }`: the inputs the step does not load whole. `ranged` means its reader reads a remote artifact by range, so the planner does not fetch it first; `reader` words the unused-input warning. Empty for a frontend that says nothing |
 
-Generic crates that still read Python content, each through `python_content` and each given
-`None` for another runtime: the module a `batch=by(...)` expression is evaluated in
-(`barca_engine::batch::labels_module`, used by the dry run and by `barca-run`), the file and
-frame library the dataset-sinks helper is sent (`barca-run`, `execution/republish.rs`), the
-step frame (`barca-engine`, `step_json.rs`) and a `parallel()` branch, which a worker names as
-`<file>:<function>` (`barca-engine`, `io_loop/events.rs`). The first two go when the runtime
-has a resolve operation and the helpers are behind it; the last two are the Python worker
-pool's own and move with it.
+One generic place still reads Python content, through `python_content` and given `None` for
+another runtime: the file and frame library the dataset-sinks helper is sent (`barca-run`,
+`execution/republish.rs`). It goes when that helper is behind the runtime.
+
+The rest is the Python runtime's own (stage 3). The step frame
+(`barca-engine`, `runtime/python/frame.rs`) and a `parallel()` branch, which a worker names as
+`<file>:<function>` (`runtime/python.rs`, `event_of`), are read only inside
+`barca_engine::runtime::python`. The module a `batch=by(...)` expression is evaluated in is
+read by the frontend: the engine's `batch::Labels` evaluator is handed the step's invocation
+and `barca_python::batch_spec::evaluate_labels_of` takes the file from it.
+
+## The runtime contract
+
+`barca_engine::runtime` is what the engine's loop asks of whatever executes steps, derived
+from what it asked of the Python worker pool and nothing more:
+
+| Operation | Meaning |
+|---|---|
+| `start_workers(n)`, `starting()`, `poll()` | ask for `n` more workers, none waited for; how many have not joined; the ones that joined since the last call |
+| `dispatch(worker, Batch)` | hand a worker units of work (`Work`): several steps, or the keys of one batched call (`Call`) |
+| `suspend(worker)`, `resume(worker, children)` | a unit asked for children (`Event::Children`) and waits for them; then how each ended |
+| `retire(worker)`, `lost(worker, running)`, `shutdown()` | a surplus worker goes; a worker that is gone is reaped and how it ended is said in words; the run is over |
+
+A runtime reports through `Events`, each event with the worker it is about: `Completed`,
+`Failed`, `Skipped`, `Blocked`, `Children`, `BatchDone`, `Gone`, `Log`, `Repeated`, and `Poll`
+(a worker joined). A worker is a `WorkerId` the runtime chose; the loop keeps a lease table
+per worker and knows nothing else of it. `Work` is an item's structure with its inputs
+resolved to artifacts (`io_loop/work.rs`, `work_of`): the step id, the invocation (not read),
+kind, inputs, direct arguments, timeout, serializer, sinks, run hash, and where a child
+writes its result.
+
+The loop holds a registry (`Runtimes`, by name) and sends each item to the runtime its
+invocation names. Capacity, the memory budget, the shared capacity, retries, leases, groups
+and the result journal are the loop's and count across runtimes; `pool_size` is the strength
+of each. The loop looks at the head of the ready queue only, and a batch is of one runtime.
+
+`barca_engine::runtime::python::PythonPool` is the first implementation: it starts
+`python -m barca._worker --daemon`, owns the socket and its frames (`PROTOCOL_VERSION`),
+freezes a worker in `parallel()` with SIGSTOP and thaws it with SIGCONT, and words a worker's
+exit. A run registers it in `barca-run` (`execution/workers.rs`). The loop's tests
+(`io_loop/fake_runtime.rs`) drive a second implementation with no process through
+dependencies, a failure that is retried, a batched call and a request for children.
+
+A plan with a step of a runtime the run has not registered is refused before anything
+starts (`execution/prepare.rs`, `refuse_other_runtimes`): a usage error, exit 2, naming the
+step and the runtimes there are. A child whose runtime is not registered cannot be known
+then; the loop fails it and tells its caller.
 
 ### (d) By-products of analysing Python: not the graph
 
@@ -137,9 +176,10 @@ hashing, the dry run and status then work unchanged, which is what
 
 What it could not supply today, because the field's meaning is Python:
 
-- **No runtime but `python` exists.** A graph that names another one plans (a test in
-  `barca-compile` plans one with no frontend), and nothing can run its steps: the engine
-  starts Python workers.
+- **No runtime but `python` is registered.** A graph that names another one plans (a test in
+  `barca-compile` plans one with no frontend) and its run is refused as a usage error: the
+  engine's loop would run it on a runtime of that name ("The runtime contract"), and a run
+  registers only the Python worker pool.
 - **`PartitionSpec::Dynamic { source_text }`, `BatchSpec::GroupsExpr { source_text }` and
   `BatchSpec::By { source_text }`** hold Python expressions that barca evaluates in a Python
   subprocess (while loading, or when the keys that run are known). They round-trip as text;

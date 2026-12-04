@@ -1,46 +1,38 @@
-//! What the loop does with each event: a step that ended on its worker, a `parallel()` call,
-//! a worker that died. Each handler changes the pool and the coordinator and answers what the
-//! loop does next ([`Then`]); none of them waits for a worker.
+//! What the loop does with each event of a runtime: a step that ended on its worker, a unit
+//! that asked for children (`parallel()`), a worker that is gone. Each handler changes the
+//! leases and the coordinator and answers what the loop does next ([`Then`]); none of them
+//! waits for a worker.
 
+use super::lifecycle::disconnect_message;
 use super::phase::{PhaseRun, Then};
 use super::*;
-use barca_proc::protocol::{ArtifactRef, SubmitItem};
+use crate::runtime::{ArtifactRef, Child, Failure, WorkerAfter};
 
-/// A `StepError` message without the step it names.
-pub(super) struct StepFailure {
-    pub(super) error_type: String,
-    pub(super) message: String,
-    pub(super) traceback: String,
-    pub(super) elapsed: f64,
-    pub(super) import_seconds: Option<f64>,
-    pub(super) worker_continues: bool,
-    pub(super) retry_fresh: bool,
-    pub(super) phase: Option<String>,
-}
-
-impl WorkerPool {
+impl EngineLoop {
     /// A step ended with its artifact: close its lease, feed the estimator, record the output
     /// and tell the callbacks, then mark the item completed.
     #[inline]
     pub(super) fn step_completed(
         &mut self,
         run: &mut PhaseRun<'_, '_>,
-        worker_id: usize,
+        worker: WorkerKey,
         node_id: &str,
         artifact: Box<ArtifactRef>,
     ) -> Then {
         if self.trace_on {
             barca_model::errln!(
-                "[trace]  {:>8.1}ms  StepCompleted <- worker {worker_id}: {node_id} (self-reported elapsed={:.1}ms cpu={:.1}ms)",
+                "[trace]  {:>8.1}ms  StepCompleted <- worker {}: {node_id} (self-reported elapsed={:.1}ms cpu={:.1}ms)",
                 self.trace_start.elapsed().as_secs_f64() * 1000.0,
+                worker.id,
                 artifact.elapsed_seconds.unwrap_or(0.0) * 1000.0,
                 artifact.cpu_seconds.unwrap_or(0.0) * 1000.0,
             );
         }
-        let Some(item_id) = self.take_lease(worker_id, node_id, run.coord) else {
+        let Some(item_id) = self.take_lease(worker, node_id, run.coord) else {
             barca_model::errln!(
-                "[barca] StepCompleted for '{node_id}' from worker {worker_id} \
-                 with no matching lease — ignoring"
+                "[barca] StepCompleted for '{node_id}' from worker {} \
+                 with no matching lease — ignoring",
+                worker.id
             );
             return Then::Wait;
         };
@@ -87,44 +79,37 @@ impl WorkerPool {
     pub(super) fn step_failed(
         &mut self,
         run: &mut PhaseRun<'_, '_>,
-        worker_id: usize,
+        worker: WorkerKey,
         node_id: &str,
-        failure: StepFailure,
+        failure: Failure,
     ) -> Then {
-        let StepFailure {
-            error_type,
-            message,
-            traceback,
+        let Failure {
+            error,
+            log,
             elapsed,
             import_seconds,
-            worker_continues,
-            retry_fresh,
             phase,
+            worker: worker_after,
         } = failure;
-        let Some(item_id) = self.take_lease(worker_id, node_id, run.coord) else {
+        let Some(item_id) = self.take_lease(worker, node_id, run.coord) else {
             barca_model::errln!(
-                "[barca] StepError for '{node_id}' from worker {worker_id} \
-                 with no matching lease — ignoring"
+                "[barca] StepError for '{node_id}' from worker {} \
+                 with no matching lease — ignoring",
+                worker.id
             );
             return Then::Wait;
         };
 
-        // Surface the full picture: exception type, message, and
-        // the (barca-frame-filtered) traceback from the worker.
-        let mut error = format!("{error_type}: {message}");
-        if !traceback.trim().is_empty() {
-            error.push('\n');
-            error.push_str(&traceback);
-        }
         if let Some(ref mut ev) = run.on_event {
-            // The attempt's traceback is part of the step's stderr, as Python
-            // would have printed it. Recorded, not echoed: the failure line
-            // says it already.
-            ev(RunEvent::log(
-                node_id.to_owned(),
-                traceback_lines(&error_type, &message, &traceback).join("\n"),
-                barca_model::LogStream::Stderr,
-            ));
+            // What the attempt adds to the step's stderr. Recorded, not echoed: the failure
+            // line says it already.
+            if let Some(log) = log {
+                ev(RunEvent::log(
+                    node_id.to_owned(),
+                    log,
+                    barca_model::LogStream::Stderr,
+                ));
+            }
             ev(RunEvent::StepFinished {
                 node_id: node_id.to_owned(),
                 ok: false,
@@ -134,40 +119,34 @@ impl WorkerPool {
                 import_seconds,
             });
         }
-        if retry_fresh {
+        if let WorkerAfter::Spoiled(why) = &worker_after {
             run.coord.record_worker_failure(item_id, &error);
-        }
-        if retry_fresh && run.coord.grant_fresh_retry(item_id) {
-            barca_model::errln!(
-                "[barca] {node_id}: duckdb invalidated its worker's database \
-                 ({error_type}); the worker is replaced and the step tried once \
-                 more in a fresh one"
-            );
+            if run.coord.grant_fresh_retry(item_id) {
+                barca_model::errln!(
+                    "[barca] {node_id}: {why}; the worker is replaced and the step tried once \
+                     more in a fresh one"
+                );
+            }
         }
         if let FailureAction::RetryAfter(delay) = run.coord.on_item_failed_in(
             item_id,
             error,
             Duration::from_secs_f64(elapsed.max(0.0)),
-            phase
-                .as_deref()
-                .and_then(barca_compile::dispatch::ErrorPhase::parse),
+            phase,
         ) {
-            schedule_retry(&self.event_tx, item_id, delay);
+            schedule_retry(&self.timers_tx, item_id, delay);
         }
         self.drop_branch_results(item_id);
 
-        // A step that raised leaves its worker sound, and the worker goes on
-        // with its batch (#523). One that may not be sound (a failed import,
-        // `sys.exit()`, still running past its timeout, an invalidated duckdb
-        // database) is stopped so retries
-        // and remaining work get a fresh interpreter: unstarted leases go back
-        // to the queue front, and the 200ms SIGTERM grace runs off the event
-        // loop.
-        if worker_continues && !retry_fresh {
+        // A failed attempt that leaves its worker sound lets it go on with its batch
+        // (#523). A worker that may not be sound is retired, so retries and remaining work
+        // get a fresh one: unstarted leases go back to the queue front, and stopping it
+        // runs off the event loop.
+        if worker_after == WorkerAfter::Sound {
             self.failures_survived += 1;
-        } else if let Some(mut handle) = self.workers.remove(&worker_id) {
+        } else if let Some(mut handle) = self.workers.remove(&worker) {
             Self::return_leases(&mut handle, run.coord);
-            self.reap(handle.child, Some(handle.cmd_tx));
+            self.runtimes.get(worker.runtime).retire(worker.id);
         }
         Then::ResumeAndAssign
     }
@@ -176,12 +155,12 @@ impl WorkerPool {
     pub(super) fn step_skipped(
         &mut self,
         run: &mut PhaseRun<'_, '_>,
-        worker_id: usize,
+        worker: WorkerKey,
         node_id: &str,
         reason: String,
         elapsed: f64,
     ) -> Then {
-        let Some(item_id) = self.take_lease(worker_id, node_id, run.coord) else {
+        let Some(item_id) = self.take_lease(worker, node_id, run.coord) else {
             return Then::Wait;
         };
         run.coord.on_item_skipped(item_id, reason.clone(), elapsed);
@@ -199,18 +178,19 @@ impl WorkerPool {
     pub(super) fn step_blocked(
         &mut self,
         run: &mut PhaseRun<'_, '_>,
-        worker_id: usize,
+        worker: WorkerKey,
         node_id: &str,
         reason: String,
     ) -> Then {
         let ran_for = self
             .workers
-            .get(&worker_id)
+            .get(&worker)
             .map_or(Duration::ZERO, |h| h.front_since.elapsed());
-        let Some(item_id) = self.take_lease(worker_id, node_id, run.coord) else {
+        let Some(item_id) = self.take_lease(worker, node_id, run.coord) else {
             barca_model::errln!(
-                "[barca] Blocked for '{node_id}' from worker {worker_id} \
-                 with no matching lease — ignoring"
+                "[barca] Blocked for '{node_id}' from worker {} \
+                 with no matching lease — ignoring",
+                worker.id
             );
             return Then::Wait;
         };
@@ -219,7 +199,7 @@ impl WorkerPool {
             run.coord
                 .on_item_failed(item_id, format!("blocked: {reason}"), ran_for)
         {
-            schedule_retry(&self.event_tx, item_id, delay);
+            schedule_retry(&self.timers_tx, item_id, delay);
         }
         Then::ResumeAndAssign
     }
@@ -229,20 +209,22 @@ impl WorkerPool {
     pub(super) fn parallel_requested(
         &mut self,
         run: &mut PhaseRun<'_, '_>,
-        worker_id: usize,
-        items: Vec<SubmitItem>,
-        artifact_results: bool,
+        worker: WorkerKey,
+        children: Vec<Child>,
     ) -> Then {
-        let Some(handle) = self.workers.get(&worker_id) else {
-            barca_model::errln!("[barca] Submit from unknown worker {worker_id}, ignoring");
+        let Some(handle) = self.workers.get(&worker) else {
+            barca_model::errln!("[barca] Submit from unknown worker {}, ignoring", worker.id);
             return Then::Wait;
         };
         let Some(&item_id) = handle.leases.front() else {
-            barca_model::errln!("[barca] Submit from worker {worker_id} with no lease, ignoring");
+            barca_model::errln!(
+                "[barca] Submit from worker {} with no lease, ignoring",
+                worker.id
+            );
             return Then::Wait;
         };
 
-        let specs = branch_specs(items);
+        let specs = child_specs(children);
 
         let (group_id, _child_ids) = run.coord.on_parallel_requested(item_id, specs);
         // The group's own directory for what its branches return, removed
@@ -262,30 +244,23 @@ impl WorkerPool {
         // worker had leased stays leased to it (see `FrozenWorker::rest`).
         let mut handle = self
             .workers
-            .remove(&worker_id)
+            .remove(&worker)
             .expect("worker existence checked above");
         handle.leases.pop_front();
         let rest = std::mem::take(&mut handle.leases);
 
-        // SIGSTOP the requesting worker, move it to frozen list
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(handle.child.id() as i32, libc::SIGSTOP);
-        }
+        // The requesting worker does nothing until its children are over.
+        self.runtimes.get(worker.runtime).suspend(worker.id);
 
-        // The frozen worker no longer counts towards the pool: the
+        // The suspended worker no longer counts towards the pool: the
         // `assign_ready` below starts its replacement when the branches
-        // need one (no idle worker), without waiting for it to connect.
+        // need one (no idle worker), without waiting for it to join.
         self.frozen.push(FrozenWorker {
-            child: handle.child,
-            cmd_tx: handle.cmd_tx,
-            _task: handle._task,
+            key: worker,
             parent_item: item_id,
             front_since: handle.front_since,
             group_id,
-            original_worker_id: worker_id,
             rest,
-            artifact_results,
             batch_open: handle.batch_open,
         });
 
@@ -298,39 +273,42 @@ impl WorkerPool {
     pub(super) async fn worker_disconnected(
         &mut self,
         run: &mut PhaseRun<'_, '_>,
-        worker_id: usize,
+        worker: WorkerKey,
     ) {
         // Worker crashed — its in-flight item failed; unstarted
         // leases return to the queue for another worker.
-        if let Some(handle) = self.workers.remove(&worker_id) {
-            self.running_worker_died(run, handle).await;
-        } else if let Some(at) = self
-            .frozen
-            .iter()
-            .position(|fw| fw.original_worker_id == worker_id)
-        {
+        if let Some(handle) = self.workers.remove(&worker) {
+            self.running_worker_died(run, worker, handle).await;
+        } else if let Some(at) = self.frozen.iter().position(|fw| fw.key == worker) {
             let fw = self.frozen.swap_remove(at);
             self.frozen_worker_died(run, fw).await;
         }
     }
 
     /// A worker died with steps leased to it.
-    async fn running_worker_died(&mut self, run: &mut PhaseRun<'_, '_>, mut handle: WorkerHandle) {
+    async fn running_worker_died(
+        &mut self,
+        run: &mut PhaseRun<'_, '_>,
+        worker: WorkerKey,
+        mut handle: WorkerHandle,
+    ) {
         // A batched call runs all its keys at once: a dead worker fails each.
         let in_flight_items: Vec<ItemId> = if handle.call {
             handle.leases.drain(..).collect()
         } else {
             handle.leases.pop_front().into_iter().collect()
         };
-        let status = if in_flight_items.is_empty() {
-            None
-        } else {
-            Some(reap_briefly(&mut handle.child).await)
-        };
+        // The runtime stops what is left of the worker, and says how it ended when a step
+        // was in its hands.
+        let how = self
+            .runtimes
+            .get(worker.runtime)
+            .lost(worker.id, !in_flight_items.is_empty())
+            .await;
         for in_flight in in_flight_items {
             let ran_for = handle.front_since.elapsed();
             let node_id = run.coord.item(in_flight).step_id.display();
-            let error = disconnect_message(&node_id, status.flatten(), false);
+            let error = disconnect_message(&node_id, how.as_deref(), false);
             if let Some(ref mut ev) = run.on_event {
                 ev(RunEvent::StepFinished {
                     node_id,
@@ -344,12 +322,11 @@ impl WorkerPool {
             if let FailureAction::RetryAfter(delay) =
                 run.coord.on_item_failed(in_flight, error, ran_for)
             {
-                schedule_retry(&self.event_tx, in_flight, delay);
+                schedule_retry(&self.timers_tx, in_flight, delay);
             }
             self.drop_branch_results(in_flight);
         }
         Self::return_leases(&mut handle, run.coord);
-        self.reap(handle.child, Some(handle.cmd_tx));
     }
 
     /// A worker died while frozen in `parallel()`.
@@ -361,10 +338,12 @@ impl WorkerPool {
         // never ended (#333).
         let ran_for = fw.front_since.elapsed();
         let node_id = run.coord.item(fw.parent_item).step_id.display();
-        // A stopped process is not reported by `try_wait` (no WUNTRACED), so
-        // a frozen worker is only named here once it has really exited.
-        let status = reap_briefly(&mut fw.child).await;
-        let error = disconnect_message(&node_id, status, true);
+        let how = self
+            .runtimes
+            .get(fw.key.runtime)
+            .lost(fw.key.id, true)
+            .await;
+        let error = disconnect_message(&node_id, how.as_deref(), true);
         if let Some(ref mut ev) = run.on_event {
             ev(RunEvent::StepFinished {
                 node_id,
@@ -379,30 +358,28 @@ impl WorkerPool {
         if let FailureAction::RetryAfter(delay) =
             run.coord.on_item_failed(fw.parent_item, error, ran_for)
         {
-            schedule_retry(&self.event_tx, fw.parent_item, delay);
+            schedule_retry(&self.timers_tx, fw.parent_item, delay);
         }
         self.drop_branch_results(fw.parent_item);
         // The rest of its batch never started and nobody has it in hand now.
         while let Some(item_id) = fw.rest.pop_back() {
             run.coord.return_leased(item_id);
         }
-        self.reap(fw.child, Some(fw.cmd_tx));
     }
 }
 
-/// The branches of a `parallel()` call as items: tasks, each with the base of its step id,
-/// which is its `fn_ref`. A worker names a branch as `<file>:<function>`, which is Python
-/// content the worker protocol carries as text.
-fn branch_specs(items: Vec<SubmitItem>) -> Vec<(std::sync::Arc<str>, ItemSpec)> {
-    items
+/// The children a unit asked for as items: tasks, each with the base of its step id and what
+/// it does, as the runtime that reported them said. Nothing of that content is read here.
+fn child_specs(children: Vec<Child>) -> Vec<(std::sync::Arc<str>, ItemSpec)> {
+    children
         .into_iter()
-        .map(|si| {
-            let base = std::sync::Arc::from(si.fn_ref.as_str());
+        .map(|child| {
+            let base = std::sync::Arc::from(child.base.as_str());
             let spec = ItemSpec {
-                direct_args: si.args,
-                direct_kwargs: si.kwargs,
+                direct_args: child.args,
+                direct_kwargs: child.kwargs,
                 ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
-                    invoke: std::sync::Arc::new(barca_model::python_content::branch(&si.fn_ref)),
+                    invoke: std::sync::Arc::new(child.invoke),
                     timeout_seconds: 300,
                     retries: 1,
                     // Set to the caller's by `on_parallel_requested`.

@@ -42,6 +42,15 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   typed beside it: where a node is defined, for messages, and which inputs it does not load
   whole. A test plans a graph of another runtime with no Python frontend. Plans, run hashes,
   output and the worker protocol are unchanged.
+- Internal: the engine's loop drives a runtime through a contract and the Python worker pool
+  is its first implementation (#1205, stage 3). A step goes to the runtime its invocation
+  names (`barca_engine::runtime::Runtime`); starting `python -m barca._worker`, the worker
+  socket and its frames, and the signals that freeze a worker in `parallel()` are behind the
+  Python one, and the loop keeps leases, capacity, the memory budget, retries and groups. A
+  plan with a step of a runtime the run does not have is refused before the run starts
+  (exit 2); no graph barca loads today names one. The loop's tests drive a second runtime
+  with no process through dependencies, a retry, a batched call and a `parallel()`-style
+  request. Output, run hashes, the metadata database and the worker protocol are unchanged.
 
 ## 0.55.1 (2026-12-04)
 

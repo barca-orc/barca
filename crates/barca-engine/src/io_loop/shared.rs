@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use tokio::task::JoinHandle;
 
-use super::{EventCallback, IoEvent, WorkerPool};
+use super::{EngineLoop, EventCallback, LoopEvent};
 use crate::coordinator::{Coordinator, ItemId, Schedulable};
 use crate::cost::CostModel;
 use crate::run_host::Load;
@@ -16,11 +16,11 @@ use barca_model::events::RunEvent;
 /// This run's part of a capacity the server's runs share (`barca_service::serve::capacity`).
 ///
 /// `held` is what the run has taken from it: the weight of the steps its workers have leased
-/// (as [`WorkerPool::running_weight`] counts them, against the shared capacity) and, under a
+/// (as [`EngineLoop::running_weight`] counts them, against the shared capacity) and, under a
 /// shared memory budget, their memory estimates, plus `grant`, what was admitted for the head
 /// of the ready queue while a worker starts to take it. It is
 /// brought back in line with what the run is running after every event
-/// ([`WorkerPool::sync_share`]); everything is given back when the run's pool goes.
+/// ([`EngineLoop::sync_share`]); everything is given back when the run's pool goes.
 pub(super) struct Share {
     pub(super) host: std::sync::Arc<dyn crate::run_host::RunHost>,
     /// The shared capacity's total weight.
@@ -83,14 +83,18 @@ impl Drop for Steps {
     }
 }
 
-/// What identifies `item` as work runs may share: an asset step with a run hash, not a
-/// `parallel()` branch. `None` for a task, a sensor or a branch.
-fn share_key(item: &crate::coordinator::Item) -> Option<crate::run_host::StepKey> {
-    if item.spec.kind != "asset" || item.group.is_some() {
+/// What identifies `item` as work runs may share: the identity its work says it may be
+/// shared under ([`Schedulable::shared_as`]), with its step id. `None` for work that names
+/// none, and for a child a running unit asked for (a `parallel()` branch), which is part of
+/// its caller's attempt.
+fn share_key<W: Schedulable>(
+    item: &crate::coordinator::Item<W>,
+) -> Option<crate::run_host::StepKey> {
+    if item.group.is_some() {
         return None;
     }
-    let hash = item.spec.run_hash.clone()?;
-    Some((item.step_id.display(), hash))
+    let identity = item.spec.shared_as()?;
+    Some((item.step_id.display(), identity.to_string()))
 }
 
 /// Wait until the shared capacity changes, when the run waits in its line; never otherwise.
@@ -120,7 +124,7 @@ pub(super) fn share_due(share: &Option<Share>) -> impl Future<Output = ()> + use
     }
 }
 
-impl WorkerPool {
+impl EngineLoop {
     /// The steps another run of the server finished while this run waited for them
     /// (`barca_service::serve::claims`), by display id, since the last call: cache hits for this run.
     /// How long this run has had a step at the head of its ready queue waiting for the
@@ -141,7 +145,7 @@ impl WorkerPool {
     }
 
     /// Another run's claim on `item_id`, which this run waited for, ended
-    /// ([`IoEvent::Settled`]). With the owner's artifact the step is a cache hit here, as if it
+    /// ([`LoopEvent::Settled`]). With the owner's artifact the step is a cache hit here, as if it
     /// had been found cached when this run planned it; without one this run executes it (the
     /// wait cost it no attempt). False when the run no longer waits for it (nothing changed).
     pub(super) fn settle(
@@ -160,7 +164,7 @@ impl WorkerPool {
         // The owner's artifact is one this build serialized (`finish_claim`), so it reads back;
         // one that did not would be treated as no artifact: this run executes the step.
         let artifact = artifact
-            .and_then(|a| serde_json::from_value::<Box<barca_proc::protocol::ArtifactRef>>(a).ok());
+            .and_then(|a| serde_json::from_value::<Box<crate::runtime::ArtifactRef>>(a).ok());
         match artifact {
             Some(artifact) => {
                 let node_id = coord.item(item_id).step_id.display();
@@ -185,7 +189,7 @@ impl WorkerPool {
 
     /// Claim the asset steps of `batch` for this run (`barca_service::serve::claims`) and return the ones
     /// to lease. A step another run is executing is kept out: it waits for that run's claim
-    /// to end ([`IoEvent::Settled`]), leased to no worker.
+    /// to end ([`LoopEvent::Settled`]), leased to no worker.
     pub(super) fn claim_batch(&mut self, coord: &Coordinator, batch: Vec<ItemId>) -> Vec<ItemId> {
         let Some(steps) = self.steps.as_mut() else {
             return batch;
@@ -209,10 +213,10 @@ impl WorkerPool {
                             key.0
                         );
                     }
-                    let tx = self.event_tx.clone();
+                    let tx = self.timers_tx.clone();
                     let task = tokio::spawn(async move {
                         let artifact = settled.await;
-                        let _ = tx.send(IoEvent::Settled { item_id, artifact }).await;
+                        let _ = tx.send(LoopEvent::Settled { item_id, artifact }).await;
                     });
                     steps.awaiting.insert(item_id, task);
                 }

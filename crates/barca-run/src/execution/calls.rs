@@ -70,20 +70,15 @@ pub(super) async fn plan_calls(
         };
         let labels = match &grouping {
             barca_engine::batch::Grouping::By { source_text, .. } => {
-                let evaluated = match barca_engine::batch::labels_module(node) {
-                    Ok(module) => {
-                        barca_engine::batch::evaluate_labels_until(
-                            labels,
-                            python,
-                            module,
-                            source_text,
-                            &keys,
-                            barca_model::process::Until::cancelled(cancel),
-                        )
-                        .await
-                    }
-                    Err(e) => Err(e),
-                };
+                let evaluated = barca_engine::batch::evaluate_labels_until(
+                    labels,
+                    python,
+                    &node.invoke,
+                    source_text,
+                    &keys,
+                    barca_model::process::Until::cancelled(cancel),
+                )
+                .await;
                 match evaluated {
                     Ok(labels) => Some(labels),
                     Err(e) => {

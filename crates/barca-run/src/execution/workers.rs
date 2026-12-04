@@ -1,7 +1,27 @@
-//! Starting the worker pool, the transfer helper and the step recorder for a run, and the
-//! uploads an earlier run left pending.
+//! Starting the engine loop and its runtimes, the transfer helper and the step recorder for
+//! a run, and the uploads an earlier run left pending.
 
 use super::*;
+
+/// The runtimes a run has, by the name a step's `invoke.runtime` gives: what
+/// [`start_workers`] registers under the loop. A plan that names any other is refused when
+/// the run is prepared ([`refuse_other_runtimes`]), before anything of the run exists.
+pub(super) const RUNTIMES: [&str; 1] = [barca_engine::runtime::python::RUNTIME];
+
+/// Refuse a plan with a step of a runtime the run will not have: a usage error (exit 2),
+/// since running the same graph again cannot succeed with this barca.
+pub(super) fn refuse_other_runtimes(exec_plan: &ExecutionPlan) -> Result<(), BarcaError> {
+    barca_engine::runtime::refuse_unregistered(
+        &RUNTIMES,
+        exec_plan
+            .phases
+            .iter()
+            .flat_map(|p| &p.streams)
+            .flat_map(|s| &s.steps)
+            .map(|step| (step.step_id.display(), &*step.invoke)),
+    )
+    .map_err(BarcaError::Usage)
+}
 
 pub(super) async fn start_workers(
     request: &ExecuteRequest<'_>,
@@ -11,7 +31,7 @@ pub(super) async fn start_workers(
 ) -> Result<
     (
         Option<StoreSync>,
-        barca_engine::io_loop::WorkerPool,
+        barca_engine::io_loop::EngineLoop,
         Option<std::sync::Arc<crate::telemetry::datadog::Dispatch>>,
         StepRecorder,
     ),
@@ -125,10 +145,24 @@ pub(super) async fn start_workers(
                 run_id,
             ))
         });
-    // Persistent worker pool: one pool for the whole run, shared across
-    // phases so workers keep their interpreter (and imported user modules)
-    // warm between phases.
+    // One loop for the whole run, and under it the run's runtimes ([`RUNTIMES`]). The Python
+    // pool is persistent too: shared across phases so workers keep their interpreter (and
+    // imported user modules) warm between phases.
     let io_config = barca_engine::io_loop::IoConfig {
+        pool_size,
+        sensor_pool: prepared.sensor_pool,
+        capacity: prepared.capacity,
+        memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
+        host: request.options.host.clone(),
+        run_id: run_id.clone(),
+        datadog: datadog.as_ref().map(|d| d.trace()),
+    };
+    let python_config = barca_engine::runtime::python::PythonConfig {
+        python: python.to_path_buf(),
+        run_id: run_id.clone(),
+        artifact_root: worker_artifact_root,
+        storage_options_json: cfg.storage_options_json.clone(),
+        agent_mode: request.agent_mode,
         upload_snapshot_prefix: started
             .upload_snapshots
             .as_ref()
@@ -137,20 +171,16 @@ pub(super) async fn start_workers(
         sink_staging_budget: cfg
             .sink_staging_max_size
             .resolve(&cfg.project_root.join(".barca")),
-        python: python.to_path_buf(),
-        pool_size,
-        sensor_pool: prepared.sensor_pool,
-        capacity: prepared.capacity,
-        memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
-        host: request.options.host.clone(),
-        run_id: run_id.clone(),
-        datadog: datadog.as_ref().map(|d| d.trace()),
-        artifact_root: worker_artifact_root,
-        storage_options_json: cfg.storage_options_json.clone(),
-        agent_mode: request.agent_mode,
     };
+    let mut runtimes = barca_engine::runtime::Runtimes::new(pool_size);
+    runtimes
+        .add(barca_engine::runtime::python::RUNTIME, |events| {
+            barca_engine::runtime::python::PythonPool::start(python_config, events)
+        })
+        .map_err(BarcaError::Other)?;
+    debug_assert!(runtimes.names().eq(RUNTIMES));
     let mut pool =
-        barca_engine::io_loop::WorkerPool::start(io_config).map_err(BarcaError::Other)?;
+        barca_engine::io_loop::EngineLoop::start(io_config, runtimes).map_err(BarcaError::Other)?;
     // Finished steps are written to the local metadata DB while the run goes on (#214), and,
     // with a store, backed up on the minute checkpoint (RFC-0009).
     let backups = cfg.backup_uri.is_some().then(|| BackupCheckpoints {
@@ -338,5 +368,78 @@ pub(crate) async fn upload_pending(
             client.abort().await;
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use barca_model::dag::DagParts;
+
+    /// `a -> b`, written by hand with no frontend: each node does `invoke`.
+    fn plan_of(invoke: [serde_json::Value; 2]) -> ExecutionPlan {
+        let node = |id: &str, input: Option<&str>, invoke: &serde_json::Value| {
+            let inputs: HashMap<&str, &str> = input.map(|up| ("x", up)).into_iter().collect();
+            serde_json::json!({
+                "id": id,
+                "decl": {
+                    "kind": "asset", "explicit_name": null, "description": null, "tags": {},
+                    "freshness": {"type": "Always"}, "max_failures": null,
+                    "schedule_timeout": null, "schedule_batch": null, "partitions": {},
+                    "inherited_partitions": [], "batch": null, "sinks": [],
+                    "artifact_serializer": null, "env": [], "timeout_seconds": 300,
+                    "retries": 1, "retry_backoff_seconds": 0.0, "weight": 1,
+                    "deterministic": true, "cutoff": false,
+                },
+                "resolved_inputs": inputs, "resolved_collected": {},
+                "fingerprint": {"definition_hash": id, "components": []},
+                "invoke": invoke,
+                "findings": {"unused_inputs": [], "env_reads": []},
+            })
+        };
+        let parts: DagParts = serde_json::from_value(serde_json::json!({
+            "nodes": [node("a", None, &invoke[0]), node("b", Some("a"), &invoke[1])],
+            "edges": [{"from": 0, "to": 1, "kind": "direct"}],
+            "groups": [], "cannot_run": {},
+        }))
+        .expect("a graph as plain data");
+        let dag = Dag::from_parts(parts).expect("a graph");
+        barca_compile::planner::plan_for_nodes(
+            &dag,
+            &["a", "b"],
+            &ResourceConfig {
+                pool_size: 2,
+                concurrency_groups: HashMap::new(),
+            },
+            None,
+        )
+    }
+
+    /// #1205, stage 3: a plan is checked against the runtimes the run will register before
+    /// anything of the run exists. A step of another runtime is a usage error (exit 2) that
+    /// names the step and the runtime; a plan of Python steps passes.
+    #[test]
+    fn a_plan_with_a_step_of_a_runtime_the_run_does_not_have_is_a_usage_error() {
+        let python = |name: &str| {
+            serde_json::to_value(barca_model::python_content::function("p.py", name)).unwrap()
+        };
+        let sql = serde_json::json!({"runtime": "duckdb", "content": {"sql": "select 1"}});
+
+        assert_eq!(RUNTIMES, ["python"]);
+        refuse_other_runtimes(&plan_of([python("a"), python("b")])).expect("python runs");
+
+        let refused = refuse_other_runtimes(&plan_of([python("a"), sql.clone()])).unwrap_err();
+        assert!(matches!(refused, BarcaError::Usage(_)), "{refused:?}");
+        assert_eq!(
+            refused.to_string(),
+            "b is a step of the runtime 'duckdb', which this barca does not have \
+             (runtimes: python)"
+        );
+        let both = refuse_other_runtimes(&plan_of([sql.clone(), sql])).unwrap_err();
+        assert_eq!(
+            both.to_string(),
+            "a is a step of the runtime 'duckdb', which this barca does not have \
+             (runtimes: python) (1 more step too)"
+        );
     }
 }

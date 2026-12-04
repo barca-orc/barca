@@ -422,9 +422,28 @@ pub(crate) fn check_label_function(
     .map_err(|e| format!("batches_by({expr}) raised {e}"))
 }
 
+/// [`evaluate_labels_blocking`] for a step given as what it does: the label function is
+/// evaluated in the module of the step's function, which is Python content this frontend
+/// wrote. The engine is handed this function (`barca_engine::batch::Labels`) and keeps it off
+/// the async executor; a step of another runtime has no such module, and is told so.
+pub fn evaluate_labels_of(
+    python: &std::path::Path,
+    invoke: &barca_model::ir::Invocation,
+    expr: &str,
+    keys: &[String],
+    until: Until<'_>,
+) -> Result<Vec<String>, String> {
+    let source_file = barca_model::python_content::source_file(invoke).ok_or_else(|| {
+        format!(
+            "batch=by(...) is evaluated by the python runtime, and this step's runtime is '{}'",
+            invoke.runtime
+        )
+    })?;
+    evaluate_labels_blocking(python, source_file, expr, keys, until)
+}
+
 /// The `batches_by` label of each key (inner display forms, `retailer=r1`), from a Python
-/// subprocess that `until` stops. Blocking: the engine is handed this function
-/// (`barca_engine::batch::Labels`) and keeps it off the async executor.
+/// subprocess that `until` stops. Blocking.
 pub fn evaluate_labels_blocking(
     python: &std::path::Path,
     source_file: &str,

@@ -63,7 +63,7 @@ what changed is that the run no longer finishes one before it looks at the next.
 
 **Engine.** One `Coordinator` for the run. `load_phase` gives every node (base id) of a load a
 `Tag`; an item counts toward its node's tag, a `parallel()` branch toward its caller's. When
-every item of a tag is terminal the tag closes (`take_closed`). `WorkerPool::run_until_closed`
+every item of a tag is terminal the tag closes (`take_closed`). `EngineLoop::run_until_closed`
 is `run_phase` that also returns when a tag has closed, with the other leases in flight: the
 workers' messages wait in the pool's queue until the next call. Items of one load depend only
 on each other, so a load's items are dropped (`release`) when its last node is read, as a
@@ -171,7 +171,7 @@ corrected when the node is read. Counted groupings (`batch=N`, `max_size`) are n
 left out every later key moves to another call, so the calls a phase-by-phase run made would
 change. `strict` groups are not either: their usage error is raised from the keys that run.
 
-**Preparation beside the pool.** `WorkerPool::run_beside` drives the coordinator as
+**Preparation beside the pool.** `EngineLoop::run_beside` drives the coordinator as
 `run_until_closed` does and polls one more future at its top-level `select!`: the preparation
 of the next batch (`execution/advance.rs` `prepare_beside`). The preparation has the session; the pool's
 step and event callbacks cannot, so while a preparation runs they are buffered (`Reported`)

@@ -1,15 +1,22 @@
 //! The engine layer of barca (#905): plan in, results out. The coordinator's ready queue, the
-//! worker pool and its I/O loop, the wire tables, batched calls, measured cost, dataset sinks
-//! and the trace context each step carries. It depends on `barca-model`, `barca-compile` (the
-//! plan) and `barca-proc` (processes and the socket protocol); never on the Python frontend (a
-//! batched step's labels are evaluated by a function its caller hands it, `batch::Labels`) or
-//! the metadata database. `barca-run` drives it.
+//! loop that leases it to workers, the runtime contract those workers are behind and its
+//! Python implementation, batched calls, measured cost, dataset sinks and the trace context
+//! each step carries. It depends on `barca-model`, `barca-compile` (the plan) and `barca-proc`
+//! (processes and the socket protocol); never on the Python frontend (a batched step's labels
+//! are evaluated by a function its caller hands it, `batch::Labels`) or the metadata
+//! database. `barca-run` drives it.
 //!
-//! The coordinator schedules work it does not read (#1205): it asks an item's work for its
-//! weight, retry budget and backoff through [`coordinator::Schedulable`] and carries the rest
-//! (`coordinator::ItemSpec`: the step's invocation, which is a runtime name and content no
-//! code here reads, its sinks, a sensor's last output) to `step_json` and the worker pool,
-//! which build what a Python worker is sent.
+//! Three layers, each reading less of a step than the one below it (#1205):
+//!
+//! - The coordinator schedules work it does not read: it asks an item's work for its weight,
+//!   retry budget and backoff through [`coordinator::Schedulable`] and carries the rest
+//!   (`coordinator::ItemSpec`).
+//! - The loop ([`io_loop::EngineLoop`]) leases items to workers and applies what they report.
+//!   It reads an item's structure (inputs, partition key, limits) and the name of its
+//!   runtime, and hands the step's content over unread.
+//! - A runtime ([`runtime::Runtime`]) executes. [`runtime::python`] is the one place that
+//!   knows a worker is a Python process: the step frame, the wire tables, the result journal
+//!   and the signals that freeze a worker in `parallel()`.
 
 // Everything barca prints goes through `term` (`outln!` / `errln!`), which cannot panic.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
@@ -30,7 +37,7 @@ pub mod observation;
 pub mod result_journal;
 #[doc(hidden)]
 pub mod run_host;
-mod step_json;
+pub mod runtime;
 #[doc(hidden)]
 pub mod step_trace;
 #[doc(hidden)]

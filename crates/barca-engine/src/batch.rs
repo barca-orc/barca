@@ -20,16 +20,23 @@ use barca_model::process::Until;
 pub use barca_model::batch_override::{BatchOverride, OverrideValue};
 
 /// The `batches_by` label of each key (inner display forms, `retailer=r1`): the path of the
-/// Python interpreter, the node's source file, the text of the label function and the keys.
+/// Python interpreter, what the node's step does, the text of the label function and the keys.
 /// It runs a Python subprocess and blocks until that ends or `until` stops it. The frontend's
-/// `barca_python::batch_spec::evaluate_labels_blocking`, handed down by `barca-service`.
+/// `barca_python::batch_spec::evaluate_labels_of`, handed down by `barca-service`.
+///
+/// The step's invocation is handed over unread (#1205): the expression is evaluated beside
+/// the step's function, and which module that is, is content only the frontend reads. A step
+/// of a runtime it does not know is its error to make.
 ///
 /// A function and not the labels themselves: they are evaluated only for the keys that need
 /// to run (RFC-0013), which a run knows when it prepares the node's phase and a dry run when
 /// it has predicted the node, and a graph without a `batches_by` node starts no subprocess.
+/// And a function its caller hands in, not an operation of the runtime contract
+/// (`crate::runtime`): a dry run evaluates labels with no run and no worker, and a run does
+/// so while it prepares a phase, before the phase's steps are leased to anything.
 pub type Labels = fn(
     python: &std::path::Path,
-    source_file: &str,
+    invoke: &barca_model::ir::Invocation,
     expr: &str,
     keys: &[String],
     until: Until<'_>,
@@ -39,14 +46,14 @@ pub type Labels = fn(
 pub async fn evaluate_labels_until(
     labels: Labels,
     python: &std::path::Path,
-    source_file: &str,
+    invoke: &barca_model::ir::Invocation,
     expr: &str,
     keys: &[String],
     until: Until<'_>,
 ) -> Result<Vec<String>, String> {
-    let (python, source_file, expr, keys) = (
+    let (python, invoke, expr, keys) = (
         python.to_path_buf(),
-        source_file.to_owned(),
+        invoke.clone(),
         expr.to_owned(),
         keys.to_vec(),
     );
@@ -55,7 +62,7 @@ pub async fn evaluate_labels_until(
     tokio::task::spawn_blocking(move || {
         labels(
             &python,
-            &source_file,
+            &invoke,
             &expr,
             &keys,
             Until {
@@ -251,18 +258,6 @@ pub fn grouping_line(plan: &barca_model::reports::BatchPlan) -> String {
     }
 }
 
-/// The module a node's `by(...)` expression is evaluated in. The expression is Python text
-/// evaluated beside the step's function, so this reads the step's content, through the Python
-/// payload's reader: a step of another runtime has no such module, and says so.
-pub fn labels_module(node: &barca_model::ir::DagNode) -> Result<&str, String> {
-    barca_model::python_content::source_file(&node.invoke).ok_or_else(|| {
-        format!(
-            "batch=by(...) is evaluated by the python runtime, and this step's runtime is '{}'",
-            node.invoke.runtime
-        )
-    })
-}
-
 /// Add the grouping of each batched node's keys that will run to its dry-run report: `batch`,
 /// and the line at the end of `detail`.
 pub fn annotate(
@@ -289,18 +284,15 @@ pub fn annotate(
         let mut calls = calls_for(n, &grouping);
         if calls.is_none() && parts.will_run_keys.len() == n {
             let labels = match &grouping {
-                Grouping::By { source_text, .. } => labels_module(node)
-                    .and_then(|module| {
-                        labels(
-                            python,
-                            module,
-                            source_text,
-                            &parts.will_run_keys,
-                            Until::done(),
-                        )
-                    })
-                    .map(Some)
-                    .map_err(|e| barca_model::BarcaError::Usage(format!("{}: {e}", step.id)))?,
+                Grouping::By { source_text, .. } => labels(
+                    python,
+                    &node.invoke,
+                    source_text,
+                    &parts.will_run_keys,
+                    Until::done(),
+                )
+                .map(Some)
+                .map_err(|e| barca_model::BarcaError::Usage(format!("{}: {e}", step.id)))?,
                 _ => None,
             };
             calls = Some(

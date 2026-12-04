@@ -1,9 +1,9 @@
-//! `parallel()`: resuming a frozen caller once its branches end, and the directory its
-//! branches' results are handed back through.
+//! A unit that asked for children (`parallel()`): resuming its suspended worker once they
+//! end, and the directory their results are handed back through.
 
 use super::*;
 
-impl WorkerPool {
+impl EngineLoop {
     /// Remove what the branches of `item_id`'s parallel groups returned. Called when the step
     /// has ended (finished, failed, or its worker died): it has read every result it was
     /// going to read, lazily loaded frames included, since its own result is written by then.
@@ -18,7 +18,7 @@ impl WorkerPool {
     }
 
     /// Resume frozen workers whose parallel groups completed.
-    pub(super) async fn resume_frozen(&mut self, coord: &mut Coordinator) {
+    pub(super) fn resume_frozen(&mut self, coord: &mut Coordinator) {
         // Partition: completed groups get drained out
         let mut i = 0;
         while i < self.frozen.len() {
@@ -31,46 +31,28 @@ impl WorkerPool {
                 // ended). The pool is over strength by one until a worker has nothing leased
                 // (`retire_surplus`).
 
-                // SIGCONT the original worker
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(fw.child.id() as i32, libc::SIGCONT);
-                }
-
-                // Tell the parent how each branch ended (`branch_result`).
+                // Tell the parent how each branch ended, in the order it asked for them.
                 let group = coord.group(fw.group_id);
                 let failed: HashMap<ItemId, &str> = coord.failed_items().into_iter().collect();
-                let results: Vec<ParallelResult> = group
+                let outcomes: Vec<crate::runtime::ChildOutcome<'_>> = group
                     .items
                     .iter()
                     .map(|iid| {
-                        let done = coord.is_done(*iid);
-                        let artifact = coord
-                            .outputs()
-                            .get(iid)
-                            .filter(|_| done)
-                            .and_then(|a| serde_json::to_value(a).ok());
-                        let outcome = if done {
-                            Ok(artifact.as_ref())
+                        if coord.is_done(*iid) {
+                            Ok(coord.outputs().get(iid).map(|artifact| &**artifact))
                         } else {
                             Err(failed.get(iid).copied().unwrap_or("failed"))
-                        };
-                        branch_result(outcome, fw.artifact_results)
+                        }
                     })
                     .collect();
-                let response = CoordinatorMessage::ParallelResponse { results };
-                let msg = serde_json::to_value(&response).unwrap_or_default();
-                let _ = fw.cmd_tx.send(msg).await;
+                self.runtimes
+                    .get(fw.key.runtime)
+                    .resume(fw.key.id, outcomes);
 
-                // Re-insert using the original worker_id — the worker_io_task
-                // was spawned with this ID, so StepCompleted events arrive keyed
-                // by it.
+                // Back under the key it had: its events arrive under it.
                 self.workers.insert(
-                    fw.original_worker_id,
+                    fw.key,
                     WorkerHandle {
-                        child: fw.child,
-                        cmd_tx: fw.cmd_tx,
-                        _task: fw._task,
                         // Still executing the parent task, with the rest of its batch
                         // behind it.
                         leases: std::iter::once(fw.parent_item).chain(fw.rest).collect(),
@@ -131,61 +113,6 @@ pub(super) fn sweep_branch_results(parent: &Path) {
         }
     }
     // The directory itself stays, empty: another run may be creating its own inside it now.
-}
-
-/// What the step that called `parallel()` is told about one branch.
-///
-/// `outcome` is the branch's recorded artifact when it finished, or its error when it failed.
-///
-/// A branch that finished is answered with where its artifact is, and the calling worker
-/// reads it with the code that reads any step's input: whatever a step can return, a branch
-/// can return. (A small JSON result has no file: the branch's worker sent its text, which is
-/// passed on as it is.) Nothing of a result is read or interpreted here. The coordinator used to read the file itself and pass the value inline, which
-/// it could do for JSON only: any other value (a set, a date, a DataFrame: written as pickle
-/// or parquet) reached the caller as `None`, with no error (#285), and a JSON value went
-/// through this process's JSON types on the way (an integer beyond 64 bits arrived as a
-/// float, a dict with its keys sorted, a NaN as `None`).
-///
-/// A worker that did not ask for artifact results (a barca Python package from before this
-/// change, run by this binary) still gets JSON values inline. A value that cannot be passed
-/// that way is an error for that worker, not `None`.
-pub(super) fn branch_result(
-    outcome: Result<Option<&serde_json::Value>, &str>,
-    artifact_results: bool,
-) -> ParallelResult {
-    let artifact = match outcome {
-        Ok(artifact) => artifact,
-        Err(error) => {
-            return ParallelResult::Error {
-                error: error.to_string(),
-            };
-        }
-    };
-    let field = |name: &str| {
-        artifact
-            .and_then(|a| a.get(name))
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-    };
-    if !artifact_results || artifact.is_some_and(|a| a.get("json").is_some()) {
-        return ParallelResult::Error {
-            error:
-                "branch results require artifact file references in the worker protocol; reinstall barca"
-                    .into(),
-        };
-    }
-    let (Some(format), Some(path)) = (field("format"), field("path")) else {
-        return ParallelResult::Error {
-            error: "the branch finished but did not report its result file".into(),
-        };
-    };
-    ParallelResult::Ok {
-        artifact: barca_proc::protocol::BranchArtifact {
-            path: path.to_string(),
-            format: format.to_string(),
-            frame_type: field("frame_type").map(str::to_string),
-        },
-    }
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────

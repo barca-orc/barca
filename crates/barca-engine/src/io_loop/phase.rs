@@ -1,9 +1,9 @@
-//! Running one phase: the event loop over worker messages, progress and tracing hooks.
+//! Running one phase: the event loop over what the runtimes report, progress and tracing
+//! hooks.
 
-use super::events::StepFailure;
 use super::*;
 
-impl WorkerPool {
+impl EngineLoop {
     /// Library warnings the workers printed once and then suppressed, with how many times
     /// each was suppressed, most repeated first. Drains the tally.
     pub fn take_repeated_warnings(&mut self) -> Vec<(String, u64)> {
@@ -18,23 +18,23 @@ impl WorkerPool {
         self.running_hook = Some(hook);
     }
 
-    /// Add the step's trace context without requiring a Python SDK.
-    pub(super) fn traced_step(
+    /// What a runtime is handed for `item`, with the step's trace context when the run is
+    /// traced.
+    pub(super) fn traced_work<'a>(
         &self,
-        item: &crate::coordinator::Item,
-        coord: &Coordinator,
-    ) -> serde_json::Value {
-        let mut step = build_step_json(item, coord);
-        if let Some(dispatch) = &self.config.datadog {
-            // Dynamic parallel items have no trace of their own. Attach their Python
+        item: &'a crate::coordinator::Item,
+        coord: &'a Coordinator,
+    ) -> crate::runtime::Work<'a> {
+        let trace = self.config.datadog.as_ref().map(|dispatch| {
+            // Dynamic parallel items have no trace of their own. Attach their
             // execution to the nearest reported ancestor's.
             let mut parent = item;
             while let Some(group) = parent.group {
                 parent = coord.item(coord.group(group).parent);
             }
-            step["datadog"] = dispatch.context(&parent.step_id, item.attempts);
-        }
-        step
+            dispatch.context(&parent.step_id, item.attempts)
+        });
+        work_of(item, coord, trace)
     }
 
     /// `(node_id, seconds)` for every worker's in-flight step older than the interval.
@@ -82,7 +82,7 @@ impl WorkerPool {
     /// pool. `cost` supplies batch sizes and absorbs the timings coming back.
     ///
     /// Cancelling `cancel` returns `Err("run cancelled")` promptly; workers
-    /// stay alive until [`WorkerPool::shutdown`], which the caller runs on
+    /// stay alive until [`EngineLoop::shutdown`], which the caller runs on
     /// every exit path.
     pub async fn run_phase(
         &mut self,
@@ -181,9 +181,9 @@ impl WorkerPool {
         if run.cancel.is_cancelled() {
             return Err("run cancelled".to_string());
         }
-        self.assign_ready(run.coord, run.cost, run.cancel).await;
+        self.assign_ready(run.coord, run.cost, run.cancel);
 
-        // Polls the workers still starting (`fail_dead_starts`).
+        // Asks the runtimes about the workers still starting (`Runtime::poll`).
         let mut start_watch = tokio::time::interval(Duration::from_millis(10));
         start_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -238,10 +238,10 @@ impl WorkerPool {
             let then = self.handle(run, event).await;
             if then == Then::ResumeAndAssign {
                 // Check if any frozen worker's group is now complete
-                self.resume_frozen(run.coord).await;
+                self.resume_frozen(run.coord);
             }
             if then != Then::Wait {
-                self.assign_ready(run.coord, run.cost, run.cancel).await;
+                self.assign_ready(run.coord, run.cost, run.cancel);
             }
         }
 
@@ -253,7 +253,7 @@ impl WorkerPool {
     #[inline]
     fn cannot_start(&self, coord: &Coordinator, waiting_for_share: bool) -> bool {
         self.workers.is_empty()
-            && self.pending.is_empty()
+            && self.runtimes.starting() == 0
             && self.frozen.is_empty()
             && coord.ready_count() > 0
             && !waiting_for_share
@@ -262,7 +262,7 @@ impl WorkerPool {
             && self.config.host.starts_steps()
     }
 
-    /// Wait for the next thing the loop acts on. An event from a worker is handed back; what
+    /// Wait for the next thing the loop acts on. An event from a runtime is handed back; what
     /// only needs the loop to look again (the shared capacity moved, a starting worker is
     /// checked, the "still running" beat) is done here.
     async fn wake(
@@ -283,28 +283,41 @@ impl WorkerPool {
                     None => std::future::pending::<()>().await,
                 }
             } => Wake::BesideDone,
-            ev = self.event_rx.recv() => match ev {
-                Some(e) => Wake::Event(e),
+            ev = self.runtimes.rx.recv() => match ev {
+                Some((runtime, event)) => Wake::Event(IoEvent::Runtime { runtime, event }),
                 None => Wake::Closed,
             },
-            // A worker that is starting fails when its process exits or its deadline
-            // passes, whichever comes first.
+            ev = self.timers_rx.recv() => match ev {
+                Some(event) => Wake::Event(IoEvent::Loop(event)),
+                None => Wake::Closed,
+            },
             // The capacity the server's runs share moved: the step this run waits with may
             // be admitted now.
             _ = share_changed(&mut self.share), if waiting_for_share => {
-                self.assign_ready(run.coord, run.cost, cancel).await;
+                self.assign_ready(run.coord, run.cost, cancel);
                 Wake::Again
             }
             // The order of that line changed with nothing happening (a scheduled step
             // reached its limit, #1152): no run is told, so this one asks at that moment.
             _ = share_due, if waiting_for_share => {
-                self.assign_ready(run.coord, run.cost, cancel).await;
+                self.assign_ready(run.coord, run.cost, cancel);
                 Wake::Again
             }
-            _ = start_watch.tick(), if !self.pending.is_empty() => {
-                // Not started again here: a worker that cannot start would be started
+            // A worker that is starting fails when its runtime says so (its process
+            // exited, its deadline passed): asked here, while any is starting.
+            _ = start_watch.tick(), if self.runtimes.starting() > 0 => {
+                // Nothing is started again here: a worker that cannot start would be started
                 // over and over. With no worker left, the check in `drive` ends the phase.
-                self.fail_dead_starts();
+                let mut joined = false;
+                for runtime in 0..self.runtimes.list.len() {
+                    if self.runtimes.list[runtime].1.starting() > 0 {
+                        joined |= self.take_joined(runtime);
+                    }
+                }
+                // One that joined between its runtime's `Poll` and this is taken here.
+                if joined {
+                    self.assign_ready(run.coord, run.cost, cancel);
+                }
                 Wake::Again
             }
             _ = async {
@@ -327,36 +340,13 @@ impl WorkerPool {
     #[inline]
     async fn handle(&mut self, run: &mut PhaseRun<'_, '_>, event: IoEvent) -> Then {
         match event {
-            IoEvent::Message { worker_id, msg } => self.on_message(run, worker_id, *msg),
-            IoEvent::BatchFinished { worker_id } => {
-                if let Some(handle) = self.workers.get_mut(&worker_id) {
-                    handle.batch_open = false;
-                }
-                Then::ResumeAndAssign
-            }
-            IoEvent::Disconnected { worker_id } => {
-                self.worker_disconnected(run, worker_id).await;
-                Then::ResumeAndAssign
-            }
-            IoEvent::RetryReady { item_id } => {
+            IoEvent::Runtime { runtime, event } => self.on_event(run, runtime, event).await,
+            IoEvent::Loop(LoopEvent::RetryReady { item_id }) => {
                 run.coord.requeue(item_id);
                 Then::Assign
             }
-            IoEvent::Settled { item_id, artifact } => {
+            IoEvent::Loop(LoopEvent::Settled { item_id, artifact }) => {
                 if self.settle(run.coord, item_id, artifact, &mut run.on_event) {
-                    Then::Assign
-                } else {
-                    Then::Wait
-                }
-            }
-            IoEvent::Connected {
-                worker_id,
-                pid,
-                stream,
-            } => {
-                // A connection that fails its handshake starts nobody new here: a worker
-                // that cannot start would be started over and over.
-                if self.on_connected(worker_id, pid, stream) {
                     Then::Assign
                 } else {
                     Then::Wait
@@ -365,60 +355,56 @@ impl WorkerPool {
         }
     }
 
-    /// Act on one message from a worker.
+    /// Act on one event of a runtime.
     #[inline]
-    fn on_message(
-        &mut self,
-        run: &mut PhaseRun<'_, '_>,
-        worker_id: usize,
-        msg: WorkerMessage,
-    ) -> Then {
-        match msg {
-            WorkerMessage::StepCompleted {
-                ref node_id,
+    async fn on_event(&mut self, run: &mut PhaseRun<'_, '_>, runtime: usize, event: Event) -> Then {
+        let key = |id: WorkerId| WorkerKey { runtime, id };
+        match event {
+            Event::Completed {
+                worker,
+                ref step,
                 artifact,
-            } => self.step_completed(run, worker_id, node_id, artifact),
-            WorkerMessage::StepError {
-                ref node_id,
-                error_type,
-                message,
-                traceback,
-                elapsed,
-                import_seconds,
-                worker_continues,
-                retry_fresh,
-                phase,
-            } => self.step_failed(
-                run,
-                worker_id,
-                node_id,
-                StepFailure {
-                    error_type,
-                    message,
-                    traceback,
-                    elapsed,
-                    import_seconds,
-                    worker_continues,
-                    retry_fresh,
-                    phase,
-                },
-            ),
-            WorkerMessage::StepSkipped {
-                ref node_id,
+            } => self.step_completed(run, key(worker), step, artifact),
+            Event::Failed {
+                worker,
+                ref step,
+                failure,
+            } => self.step_failed(run, key(worker), step, *failure),
+            Event::Skipped {
+                worker,
+                ref step,
                 reason,
                 elapsed,
-            } => self.step_skipped(run, worker_id, node_id, reason, elapsed),
-            WorkerMessage::Blocked {
-                ref node_id,
+            } => self.step_skipped(run, key(worker), step, reason, elapsed),
+            Event::Blocked {
+                worker,
+                ref step,
                 reason,
-            } => self.step_blocked(run, worker_id, node_id, reason),
-            WorkerMessage::Submit {
-                items,
-                artifact_results,
-            } => self.parallel_requested(run, worker_id, items, artifact_results),
-            WorkerMessage::Heartbeat => Then::Wait,
-            WorkerMessage::Log {
-                node_id,
+            } => self.step_blocked(run, key(worker), step, reason),
+            Event::Children { worker, children } => {
+                self.parallel_requested(run, key(worker), children)
+            }
+            Event::BatchDone { worker } => {
+                if let Some(handle) = self.workers.get_mut(&key(worker)) {
+                    handle.batch_open = false;
+                }
+                Then::ResumeAndAssign
+            }
+            Event::Gone { worker } => {
+                self.worker_disconnected(run, key(worker)).await;
+                Then::ResumeAndAssign
+            }
+            // Workers that were starting joined, or failed to: one that fails starts nobody
+            // new here, or a worker that cannot start would be started over and over.
+            Event::Poll => {
+                if self.take_joined(runtime) {
+                    Then::Assign
+                } else {
+                    Then::Wait
+                }
+            }
+            Event::Log {
+                step,
                 line,
                 stream,
                 t,
@@ -428,7 +414,7 @@ impl WorkerPool {
                 // worker/coordinator state.
                 if let Some(ref mut ev) = run.on_event {
                     ev(RunEvent::Log {
-                        node_id,
+                        node_id: step,
                         line,
                         stream,
                         ts: Some(t.map_or_else(
@@ -439,7 +425,7 @@ impl WorkerPool {
                 }
                 Then::Wait
             }
-            WorkerMessage::RepeatedWarnings { counts } => {
+            Event::Repeated { counts } => {
                 for (text, n) in counts {
                     match self.repeated_warnings.iter_mut().find(|(t, _)| *t == text) {
                         Some((_, total)) => *total += n,
@@ -474,15 +460,15 @@ pub(super) enum Then {
     ResumeAndAssign,
 }
 
-/// Why [`WorkerPool::wake`] returned.
+/// Why [`EngineLoop::wake`] returned.
 enum Wake {
-    /// A worker or a timer of the pool has something for the loop.
+    /// A runtime or a timer of the loop has something for it.
     Event(IoEvent),
     /// It was dealt with where it was noticed: the loop looks at the phase again.
     Again,
     /// The caller cancelled the run.
     Cancelled,
-    /// What the run did beside its steps is done ([`WorkerPool::run_beside`]).
+    /// What the run did beside its steps is done ([`EngineLoop::run_beside`]).
     BesideDone,
     /// Nothing can send an event any more.
     Closed,

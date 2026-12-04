@@ -3,14 +3,16 @@
 //! The graph, the planner and the scheduler carry an invocation and read nothing in it
 //! (#1205, stage 2). This module is the one place that knows the Python payload's shape. It is
 //! written by the Python frontend (`barca-python`, [`PythonFunction::into_invocation`]) and
-//! spread into the step frame a Python worker receives (`barca-engine`'s `step_json`), whose
+//! spread into the step frame a Python worker receives (`barca-engine`'s `runtime::python::frame`), whose
 //! field names it shares so that the frame needs no translation.
 //!
 //! It is in `barca-model` only because both of those crates are above it and neither names
 //! the other. It belongs to the Python runtime's crate when there is one (stage 6). Until then
-//! every caller outside `barca-python` is a place a generic crate still reads Python content:
-//! the readers below ([`source_file`], [`return_type`]) and [`branch`]. A caller is handed
-//! `None` for a step of any other runtime, so each decides what it does without one.
+//! its callers outside `barca-python` are the engine's Python runtime
+//! (`barca_engine::runtime::python`: [`frame_fields`], [`branch`]) and one place a generic
+//! crate still reads Python content, the readers below ([`source_file`], [`return_type`]).
+//! A caller is handed `None` for a step of any other runtime, so each decides what it does
+//! without one.
 
 use std::collections::HashMap;
 

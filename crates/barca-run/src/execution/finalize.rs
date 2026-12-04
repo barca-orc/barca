@@ -185,7 +185,7 @@ pub(super) struct FinalizeRun<'a> {
     pub(super) proven_cached: usize,
     /// What the run read ([`crate::persist::RunLedger::touched`]).
     pub(super) touched: &'a [String],
-    pub(super) pool: barca_engine::io_loop::WorkerPool,
+    pub(super) pool: barca_engine::io_loop::EngineLoop,
     pub(super) recorder: StepRecorder,
     pub(super) pb: &'a Option<indicatif::ProgressBar>,
     pub(super) agent_mode: bool,
@@ -870,7 +870,7 @@ pub(super) struct StopProgress<'a> {
     pub(super) batch_lines: &'a [String],
     /// The divided calls of each node (#1192), printed in every mode.
     pub(super) divided_lines: &'a [String],
-    pub(super) pool: barca_engine::io_loop::WorkerPool,
+    pub(super) pool: barca_engine::io_loop::EngineLoop,
     pub(super) pb: &'a Option<indicatif::ProgressBar>,
     pub(super) agent_mode: bool,
     pub(super) steps_executed: usize,
