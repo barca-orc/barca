@@ -98,7 +98,7 @@ impl BatchOverride {
 
 pub fn names_node(node: &crate::model::DagNode, name: &str) -> bool {
     node.id == name
-        || node.function_name() == name
+        || node.location.as_ref().is_some_and(|l| l.symbol == name)
         || node.decl.explicit_name.as_deref() == Some(name)
         || crate::names::short_name(&node.id) == name
 }

@@ -1,8 +1,6 @@
 use super::*;
 use crate::planner::PhaseReason;
-use barca_model::model::ValueType;
 use barca_model::{NodeKind, PartitionKey, StepId};
-use std::sync::Arc;
 
 /// A DAG without nodes: sources are found by name among the outputs.
 fn no_dag() -> barca_model::dag::Dag {
@@ -19,12 +17,11 @@ fn test_output_ref(path: &str, format: &str) -> OutputRef {
     }
 }
 
-fn reader_step(id: &str, param: &str, upstream: &str, ty: Option<ValueType>) -> StreamStep {
+fn reader_step(id: &str, param: &str, upstream: &str, ranged: bool) -> StreamStep {
     StreamStep {
         step_id: StepId::unpartitioned(id),
         kind: NodeKind::Asset,
-        function_name: Arc::from(id),
-        source_file: Arc::from("f"),
+        invoke: std::sync::Arc::new(barca_model::python_content::function("f", id)),
         inputs: HashMap::from([(param.to_string(), upstream.to_string())]),
         pending_partitions: HashMap::new(),
         serializer: None,
@@ -35,10 +32,11 @@ fn reader_step(id: &str, param: &str, upstream: &str, ty: Option<ValueType>) -> 
         weight: 1,
         retry_backoff_seconds: 0.0,
         partition_keys: vec![],
-        param_types: ty
-            .map(|t| HashMap::from([(param.to_string(), t)]))
-            .unwrap_or_default(),
-        return_type: None,
+        ranged_inputs: if ranged {
+            [param.to_string()].into()
+        } else {
+            Default::default()
+        },
         keyed: Default::default(),
     }
 }
@@ -50,12 +48,12 @@ fn lazily_read_inputs_needs_every_consumer_lazy() {
         streams: vec![WorkerStream {
             stream_id: "w0".to_string(),
             steps: vec![
-                reader_step("f:b", "x", "f:all_lazy", Some(ValueType::DuckDB)),
-                reader_step("f:c", "x", "f:all_lazy", Some(ValueType::PolarsLazy)),
-                reader_step("f:d", "x", "f:mixed", Some(ValueType::DuckDB)),
-                reader_step("f:e", "x", "f:mixed", Some(ValueType::Pandas)),
-                reader_step("f:g", "x", "f:untyped", None),
-                reader_step("f:h", "x", "f:dataset", Some(ValueType::PyArrowDataset)),
+                reader_step("f:b", "x", "f:all_lazy", true),
+                reader_step("f:c", "x", "f:all_lazy", true),
+                reader_step("f:d", "x", "f:mixed", true),
+                reader_step("f:e", "x", "f:mixed", false),
+                reader_step("f:g", "x", "f:untyped", false),
+                reader_step("f:h", "x", "f:dataset", false),
             ],
         }],
     };
@@ -69,8 +67,8 @@ fn lazily_read_inputs_needs_every_consumer_lazy() {
 fn readers_of_a_partitioned_upstream_name_it_by_base_id_so_one_eager_reader_wins() {
     // What the planner emits for a partitioned `f:up` read per key by a lazy step and an
     // eager step (or by an eager `collect()`): every reader's input is the base id.
-    let per_key = |id: &str, ty: ValueType| {
-        let mut step = reader_step(id, "x", "f:up", Some(ty));
+    let per_key = |id: &str, ranged: bool| {
+        let mut step = reader_step(id, "x", "f:up", ranged);
         step.partition_keys = ["a", "b"]
             .iter()
             .map(|k| PartitionKey([("k".to_string(), k.to_string())].into_iter().collect()))
@@ -84,19 +82,16 @@ fn readers_of_a_partitioned_upstream_name_it_by_base_id_so_one_eager_reader_wins
             steps,
         }],
     };
-    let lazy_only = phase(vec![per_key("f:lazy", ValueType::DuckDB)]);
+    let lazy_only = phase(vec![per_key("f:lazy", true)]);
     assert_eq!(
         lazily_read_inputs(&lazy_only),
         HashSet::from(["f:up".to_string()])
     );
-    let mixed = phase(vec![
-        per_key("f:lazy", ValueType::DuckDB),
-        per_key("f:eager", ValueType::Pandas),
-    ]);
+    let mixed = phase(vec![per_key("f:lazy", true), per_key("f:eager", false)]);
     assert!(lazily_read_inputs(&mixed).is_empty());
     let eager_fan_in = phase(vec![
-        per_key("f:lazy", ValueType::PolarsLazy),
-        reader_step("f:all", "xs", "f:up", Some(ValueType::Pandas)),
+        per_key("f:lazy", true),
+        reader_step("f:all", "xs", "f:up", false),
     ]);
     assert!(lazily_read_inputs(&eager_fan_in).is_empty());
 }
@@ -110,8 +105,7 @@ fn build_provided_inputs_direct_match() {
             steps: vec![StreamStep {
                 step_id: StepId::unpartitioned("f:b"),
                 kind: NodeKind::Asset,
-                function_name: Arc::from("b"),
-                source_file: Arc::from("f"),
+                invoke: std::sync::Arc::new(barca_model::python_content::function("f", "b")),
                 inputs: HashMap::from([("a_val".to_string(), "f:a".to_string())]),
                 pending_partitions: HashMap::new(),
                 serializer: None,
@@ -122,8 +116,7 @@ fn build_provided_inputs_direct_match() {
                 weight: 1,
                 retry_backoff_seconds: 0.0,
                 partition_keys: vec![],
-                param_types: HashMap::new(),
-                return_type: None,
+                ranged_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -146,7 +139,7 @@ fn build_provided_inputs_collects_in_key_order_whatever_the_paths() {
         reason: PhaseReason::Initial,
         streams: vec![WorkerStream {
             stream_id: "w0".to_string(),
-            steps: vec![reader_step("f:all", "xs", "f:up", None)],
+            steps: vec![reader_step("f:all", "xs", "f:up", false)],
         }],
     };
     let mut all_outputs = HashMap::new();
@@ -180,8 +173,7 @@ fn build_provided_inputs_partition_aligned() {
             steps: vec![StreamStep {
                 step_id: StepId::new("f:b", pk),
                 kind: NodeKind::Asset,
-                function_name: Arc::from("b"),
-                source_file: Arc::from("f"),
+                invoke: std::sync::Arc::new(barca_model::python_content::function("f", "b")),
                 inputs: HashMap::from([("a_val".to_string(), "f:a".to_string())]),
                 pending_partitions: HashMap::new(),
                 serializer: None,
@@ -192,8 +184,7 @@ fn build_provided_inputs_partition_aligned() {
                 weight: 1,
                 retry_backoff_seconds: 0.0,
                 partition_keys: vec![],
-                param_types: HashMap::new(),
-                return_type: None,
+                ranged_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -220,8 +211,7 @@ fn expand_pending_partitions_no_pending_returns_none() {
             steps: vec![StreamStep {
                 step_id: StepId::unpartitioned("f:a"),
                 kind: NodeKind::Asset,
-                function_name: Arc::from("a"),
-                source_file: Arc::from("f"),
+                invoke: std::sync::Arc::new(barca_model::python_content::function("f", "a")),
                 inputs: HashMap::new(),
                 pending_partitions: HashMap::new(),
                 serializer: None,
@@ -232,8 +222,7 @@ fn expand_pending_partitions_no_pending_returns_none() {
                 weight: 1,
                 retry_backoff_seconds: 0.0,
                 partition_keys: vec![],
-                param_types: HashMap::new(),
-                return_type: None,
+                ranged_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -259,8 +248,10 @@ fn expand_pending_partitions_expands_derived() {
             steps: vec![StreamStep {
                 step_id: StepId::unpartitioned("f:transform"),
                 kind: NodeKind::Asset,
-                function_name: Arc::from("transform"),
-                source_file: Arc::from("f"),
+                invoke: std::sync::Arc::new(barca_model::python_content::function(
+                    "f",
+                    "transform",
+                )),
                 inputs: HashMap::new(),
                 pending_partitions: HashMap::from([(
                     "region".to_string(),
@@ -274,8 +265,7 @@ fn expand_pending_partitions_expands_derived() {
                 weight: 1,
                 retry_backoff_seconds: 0.0,
                 partition_keys: vec![],
-                param_types: HashMap::new(),
-                return_type: None,
+                ranged_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -329,8 +319,10 @@ fn expand_pending_partitions_carries_sinks() {
             steps: vec![StreamStep {
                 step_id: StepId::unpartitioned("f:transform"),
                 kind: NodeKind::Asset,
-                function_name: Arc::from("transform"),
-                source_file: Arc::from("f"),
+                invoke: std::sync::Arc::new(barca_model::python_content::function(
+                    "f",
+                    "transform",
+                )),
                 inputs: HashMap::new(),
                 pending_partitions: HashMap::from([(
                     "region".to_string(),
@@ -344,8 +336,7 @@ fn expand_pending_partitions_carries_sinks() {
                 weight: 1,
                 retry_backoff_seconds: 0.0,
                 partition_keys: vec![],
-                param_types: HashMap::new(),
-                return_type: None,
+                ranged_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -379,8 +370,10 @@ fn pending_phase(source: &str) -> Phase {
             steps: vec![StreamStep {
                 step_id: StepId::unpartitioned("f:transform"),
                 kind: NodeKind::Asset,
-                function_name: Arc::from("transform"),
-                source_file: Arc::from("f"),
+                invoke: std::sync::Arc::new(barca_model::python_content::function(
+                    "f",
+                    "transform",
+                )),
                 inputs: HashMap::new(),
                 pending_partitions: HashMap::from([("region".to_string(), source.to_string())]),
                 serializer: None,
@@ -391,8 +384,7 @@ fn pending_phase(source: &str) -> Phase {
                 weight: 1,
                 retry_backoff_seconds: 0.0,
                 partition_keys: vec![],
-                param_types: HashMap::new(),
-                return_type: None,
+                ranged_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -427,8 +419,10 @@ fn expand_pending_partitions_unreadable_source_does_not_expand() {
             steps: vec![StreamStep {
                 step_id: StepId::unpartitioned("f:transform"),
                 kind: NodeKind::Asset,
-                function_name: Arc::from("transform"),
-                source_file: Arc::from("f"),
+                invoke: std::sync::Arc::new(barca_model::python_content::function(
+                    "f",
+                    "transform",
+                )),
                 inputs: HashMap::new(),
                 pending_partitions: HashMap::from([(
                     "region".to_string(),
@@ -442,8 +436,7 @@ fn expand_pending_partitions_unreadable_source_does_not_expand() {
                 weight: 1,
                 retry_backoff_seconds: 0.0,
                 partition_keys: vec![],
-                param_types: HashMap::new(),
-                return_type: None,
+                ranged_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -482,8 +475,10 @@ fn expand_pending_partitions_reads_json_artifact() {
             steps: vec![StreamStep {
                 step_id: StepId::unpartitioned("f:transform"),
                 kind: NodeKind::Asset,
-                function_name: Arc::from("transform"),
-                source_file: Arc::from("f"),
+                invoke: std::sync::Arc::new(barca_model::python_content::function(
+                    "f",
+                    "transform",
+                )),
                 inputs: HashMap::new(),
                 pending_partitions: HashMap::from([(
                     "region".to_string(),
@@ -497,8 +492,7 @@ fn expand_pending_partitions_reads_json_artifact() {
                 weight: 1,
                 retry_backoff_seconds: 0.0,
                 partition_keys: vec![],
-                param_types: HashMap::new(),
-                return_type: None,
+                ranged_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -545,8 +539,7 @@ fn build_provided_inputs_with_output_ref_direct() {
             steps: vec![StreamStep {
                 step_id: StepId::unpartitioned("f:b"),
                 kind: NodeKind::Asset,
-                function_name: Arc::from("b"),
-                source_file: Arc::from("f"),
+                invoke: std::sync::Arc::new(barca_model::python_content::function("f", "b")),
                 inputs: HashMap::from([("data".to_string(), "f:a".to_string())]),
                 pending_partitions: HashMap::new(),
                 serializer: None,
@@ -557,8 +550,7 @@ fn build_provided_inputs_with_output_ref_direct() {
                 weight: 1,
                 retry_backoff_seconds: 0.0,
                 partition_keys: vec![],
-                param_types: HashMap::new(),
-                return_type: None,
+                ranged_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -592,8 +584,7 @@ fn build_provided_inputs_with_output_ref_partition_aligned() {
             steps: vec![StreamStep {
                 step_id: StepId::new("f:b", pk),
                 kind: NodeKind::Asset,
-                function_name: Arc::from("b"),
-                source_file: Arc::from("f"),
+                invoke: std::sync::Arc::new(barca_model::python_content::function("f", "b")),
                 inputs: HashMap::from([("data".to_string(), "f:a".to_string())]),
                 pending_partitions: HashMap::new(),
                 serializer: None,
@@ -604,8 +595,7 @@ fn build_provided_inputs_with_output_ref_partition_aligned() {
                 weight: 1,
                 retry_backoff_seconds: 0.0,
                 partition_keys: vec![],
-                param_types: HashMap::new(),
-                return_type: None,
+                ranged_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],

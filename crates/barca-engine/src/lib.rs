@@ -7,8 +7,9 @@
 //!
 //! The coordinator schedules work it does not read (#1205): it asks an item's work for its
 //! weight, retry budget and backoff through [`coordinator::Schedulable`] and carries the rest
-//! (`coordinator::ItemSpec`: the function, file, frame types, sinks, a sensor's last output)
-//! to `step_json` and the worker pool, which build what a Python worker is sent.
+//! (`coordinator::ItemSpec`: the step's invocation, which is a runtime name and content no
+//! code here reads, its sinks, a sensor's last output) to `step_json` and the worker pool,
+//! which build what a Python worker is sent.
 
 // Everything barca prints goes through `term` (`outln!` / `errln!`), which cannot panic.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]

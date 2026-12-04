@@ -193,7 +193,7 @@ def downstream(x: int) -> int:
                 None,
             );
             hashes.insert(id.to_string(), h.clone());
-            by_name.push((node.invoke.python().function_name.clone(), h));
+            by_name.push((node.display_name().to_string(), h));
         }
         by_name.sort();
         by_name

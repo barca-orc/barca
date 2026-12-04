@@ -5,13 +5,16 @@
 //! (`barca_compile`: `parse`, `cone`, `definition`, `link`). `docs/engineering/ir.md` has the
 //! field-by-field account and what a second frontend would have to supply.
 //!
-//! A node ([`DagNode`]) holds four things, and the types keep them apart:
+//! A node ([`DagNode`]) holds these, and the types keep them apart:
 //!
 //! - its **declaration** ([`NodeDecl`]): what a scheduler needs, in no language;
 //! - its **fingerprint** ([`Fingerprint`]): the definition hash and its named components,
 //!   computed by the frontend and never interpreted here;
-//! - its **invocation** ([`Invocation`]): how a worker runs the step, which is the frontend's
-//!   business (for Python: a file, a function name and how its frames are loaded);
+//! - its **invocation** ([`Invocation`]): what the step does, as a runtime name and a payload
+//!   only that runtime reads (for Python: [`crate::python_content`]);
+//! - its **location** ([`SourceLocation`]) and **lazy inputs** ([`LazyInput`]): where it is
+//!   defined, for people, and which inputs it does not load whole, for the planner and the
+//!   store. Both are optional and in no hash;
 //! - the frontend's **findings** ([`NodeFindings`]): what its analysis noticed, reported as
 //!   plan warnings and part of no hash.
 //!
@@ -30,10 +33,10 @@ mod node;
 
 pub use group::NodeGroup;
 pub use node::{
-    DagNode, EdgeKind, Fingerprint, Invocation, NodeDecl, NodeFindings, PythonFunction,
+    DagNode, EdgeKind, Fingerprint, Invocation, LazyInput, NodeDecl, NodeFindings, SourceLocation,
 };
 
 pub use crate::model::{
     BatchSpec, CronExpr, Freshness, NodeKind, NodeRef, PartitionSpec, PartitionValue,
-    SerializerKind, SinkDecl, ValueType,
+    SerializerKind, SinkDecl,
 };

@@ -1,7 +1,6 @@
 use super::*;
 use barca_model::PartitionKey;
 use barca_model::StepId;
-use std::sync::Arc;
 
 fn step(id: &str, inputs: &[(&str, &str)], keys: &[&str]) -> StreamStep {
     let partition_keys: Vec<PartitionKey> = keys
@@ -19,8 +18,10 @@ fn step(id: &str, inputs: &[(&str, &str)], keys: &[&str]) -> StreamStep {
     StreamStep {
         step_id: StepId::unpartitioned(id),
         kind: NodeKind::Asset,
-        function_name: Arc::from(id.rsplit(':').next().unwrap()),
-        source_file: Arc::from("p.py"),
+        invoke: std::sync::Arc::new(barca_model::python_content::function(
+            "p.py",
+            id.rsplit(':').next().unwrap(),
+        )),
         inputs: inputs
             .iter()
             .map(|(p, up)| (p.to_string(), up.to_string()))
@@ -34,8 +35,7 @@ fn step(id: &str, inputs: &[(&str, &str)], keys: &[&str]) -> StreamStep {
         weight: 1,
         retry_backoff_seconds: 0.0,
         partition_keys,
-        param_types: HashMap::new(),
-        return_type: None,
+        ranged_inputs: Default::default(),
         keyed: Default::default(),
     }
 }

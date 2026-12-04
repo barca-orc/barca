@@ -3,7 +3,6 @@
 //! Execution (worker spawning, protocol parsing) lives in `io_loop`.
 
 use crate::planner::{Phase, StreamStep, WorkerStream, expand_partition_combos};
-use barca_model::model::ValueType;
 use std::collections::{HashMap, HashSet};
 
 pub use barca_model::step_result::{ErrorPhase, OutputRef, ProvidedInput};
@@ -265,8 +264,7 @@ pub fn expand_pending_partitions_filtered(
             all_expanded_steps.push(StreamStep {
                 step_id: barca_model::StepId::unpartitioned(step.step_id.base.clone()),
                 kind: step.kind,
-                function_name: step.function_name.clone(),
-                source_file: step.source_file.clone(),
+                invoke: step.invoke.clone(),
                 inputs,
                 pending_partitions: HashMap::new(),
                 serializer: step.serializer.clone(),
@@ -277,8 +275,7 @@ pub fn expand_pending_partitions_filtered(
                 weight: step.weight,
                 retry_backoff_seconds: step.retry_backoff_seconds,
                 partition_keys: pks,
-                param_types: step.param_types.clone(),
-                return_type: step.return_type,
+                ranged_inputs: step.ranged_inputs.clone(),
                 keyed: step_keyed,
             });
         }
@@ -307,8 +304,7 @@ pub fn expand_pending_partitions_filtered(
                 work_units.push(vec![StreamStep {
                     step_id: step.step_id.clone(),
                     kind: step.kind,
-                    function_name: step.function_name.clone(),
-                    source_file: step.source_file.clone(),
+                    invoke: step.invoke.clone(),
                     inputs: step.inputs.clone(),
                     pending_partitions: step.pending_partitions.clone(),
                     serializer: step.serializer.clone(),
@@ -319,8 +315,7 @@ pub fn expand_pending_partitions_filtered(
                     weight: step.weight,
                     retry_backoff_seconds: step.retry_backoff_seconds,
                     partition_keys: chunk,
-                    param_types: step.param_types.clone(),
-                    return_type: step.return_type,
+                    ranged_inputs: step.ranged_inputs.clone(),
                     keyed: step.keyed.clone(),
                 }]);
             }
@@ -479,10 +474,10 @@ pub fn build_provided_inputs_beside(
     provided
 }
 
-/// Upstream ids that every consumer in this phase reads through a lazy type
-/// (`duckdb.DuckDBPyRelation`, `pl.LazyFrame`). One eager consumer needs the
-/// whole artifact, so its upstream is left out. Dataset is lazy on local files,
-/// but has no remote reader: it must also be fetched first.
+/// Upstream ids that every consumer in this phase reads by range
+/// ([`StreamStep::ranged_inputs`]; for Python, `duckdb.DuckDBPyRelation` and `pl.LazyFrame`).
+/// One eager consumer needs the whole artifact, so its upstream is left out, and so does a
+/// lazy reader with no remote reader (a `pyarrow` dataset): it must also be fetched first.
 ///
 /// The ids are node ids, as in [`StreamStep::inputs`]: a reader names a partitioned upstream
 /// by its base id (`f:up`), never by one partition (`f:up[k=a]`), whether it reads one
@@ -493,11 +488,7 @@ pub fn lazily_read_inputs(phase: &Phase) -> HashSet<String> {
     let mut eager = HashSet::new();
     for step in phase.streams.iter().flat_map(|s| &s.steps) {
         for (param, upstream_id) in &step.inputs {
-            if step
-                .param_types
-                .get(param)
-                .is_some_and(|t| matches!(t, ValueType::DuckDB | ValueType::PolarsLazy))
-            {
+            if step.ranged_inputs.contains(param) {
                 lazy.insert(upstream_id.clone());
             } else {
                 eager.insert(upstream_id.clone());

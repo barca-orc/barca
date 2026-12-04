@@ -16,7 +16,7 @@ use std::fmt;
 use std::sync::Arc;
 
 pub use crate::ir::{
-    DagNode, EdgeKind, Fingerprint, Invocation, NodeDecl, NodeFindings, PythonFunction,
+    DagNode, EdgeKind, Fingerprint, Invocation, LazyInput, NodeDecl, NodeFindings, SourceLocation,
 };
 
 // ─── Node kinds ──────────────────────────────────────────────────────────────

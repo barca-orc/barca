@@ -11,7 +11,7 @@
 //! the graph alone.
 
 use crate::dag::{Dag, DagParts};
-use barca_model::ir::{BatchSpec, EdgeKind, Freshness, Invocation, NodeKind, PartitionSpec};
+use barca_model::ir::{BatchSpec, EdgeKind, Freshness, NodeKind, PartitionSpec};
 use std::path::{Path, PathBuf};
 
 /// A `python` that runs the real interpreter with this checkout's `barca` importable: loading
@@ -228,9 +228,16 @@ fn assert_representative(fixture: &Fixture, dag: &Dag) {
             .iter()
             .any(|(k, _)| k == "code")
     );
-    let Invocation::Python(function) = &report.invoke;
-    assert_eq!(function.function_name, "report");
-    assert!(function.source_file.ends_with("pipeline.py") && function.line > 0);
+    // The invocation is a runtime name and a payload nothing here reads; what people see of
+    // where the node is defined is its location.
+    assert_eq!(report.invoke.runtime, "python");
+    assert!(report.invoke.content.is_object());
+    let location = report
+        .location
+        .as_ref()
+        .expect("a Python node has a location");
+    assert_eq!(location.symbol, "report");
+    assert!(location.file.ends_with("pipeline.py") && location.line > 0);
     assert_eq!(report.findings.unused_inputs, ["unused"]);
     assert_eq!(
         node("pipeline.py:tickers").undeclared_env(),
@@ -296,10 +303,8 @@ fn plain_data_that_is_not_a_graph_is_refused() {
             },
             "resolved_inputs": {}, "resolved_collected": {},
             "fingerprint": {"definition_hash": "h", "components": []},
-            "invoke": {
-                "language": "python", "source_file": "p.py", "function_name": id, "line": 1,
-                "param_types": {}, "return_type": null,
-            },
+            // A runtime barca does not have and content it does not read; no location.
+            "invoke": {"runtime": "written-by-hand", "content": {"anything": [id, 1]}},
             "findings": {"unused_inputs": [], "env_reads": []},
         })
     };

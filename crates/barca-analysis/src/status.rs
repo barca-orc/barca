@@ -586,12 +586,7 @@ async fn status_impl(
         });
         nodes.push(NodeStatus {
             id: id.to_string(),
-            name: node
-                .decl
-                .explicit_name
-                .as_deref()
-                .unwrap_or(node.function_name())
-                .to_string(),
+            name: node.display_name().to_string(),
             kind: serde_json::to_value(node.kind())
                 .ok()
                 .and_then(|v| v.as_str().map(String::from))

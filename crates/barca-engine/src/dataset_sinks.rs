@@ -250,8 +250,7 @@ mod tests {
         let step = StreamStep {
             step_id: barca_model::StepId::unpartitioned(base),
             kind: barca_model::model::NodeKind::Asset,
-            function_name: std::sync::Arc::from("f"),
-            source_file: std::sync::Arc::from("p.py"),
+            invoke: std::sync::Arc::new(barca_model::python_content::function("p.py", "f")),
             inputs: HashMap::new(),
             pending_partitions: HashMap::new(),
             serializer: None,
@@ -271,8 +270,7 @@ mod tests {
                     )
                 })
                 .collect(),
-            param_types: HashMap::new(),
-            return_type: None,
+            ranged_inputs: Default::default(),
             keyed: Default::default(),
         };
         Phase {

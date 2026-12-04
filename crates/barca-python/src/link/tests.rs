@@ -485,3 +485,67 @@ fn definition_hash_covers_the_result_and_nothing_else() {
         "the body counts"
     );
 }
+
+/// The node the graph holds for a Python function (#1205, stage 2): the function and its frame
+/// types are content, in the invocation; what barca reads of them is structure, beside it.
+#[test]
+fn a_function_becomes_content_and_what_barca_reads_of_it_is_structure() {
+    let dag = build_files(&[(
+        "sub/p.py",
+        "import duckdb\nimport pandas as pd\nimport polars as pl\nimport pyarrow.dataset as ds\n\
+         from barca import asset\n\n\
+         @asset\ndef a() -> pd.DataFrame: ...\n\n\
+         @asset(name=\"named\", inputs={\"a\": a})\ndef b(a: pl.LazyFrame) -> pl.DataFrame: ...\n\n\
+         @asset(inputs={\"a\": a, \"named\": b, \"x\": a})\n\
+         def c(a: duckdb.DuckDBPyRelation, named: ds.Dataset, x: pd.DataFrame): ...\n",
+    )])
+    .unwrap();
+
+    // Content: exactly what the worker's step frame names, and nothing else.
+    let b = dag.get_node("named").unwrap();
+    assert_eq!(b.invoke.runtime, "python");
+    assert_eq!(
+        b.invoke.content,
+        serde_json::json!({
+            "source_file": "sub/p.py", "function_name": "b",
+            "param_types": {"a": "polars_lazy"}, "return_type": "polars",
+        })
+    );
+
+    // Structure, for people: where it is and the name it has there.
+    let location = b.location.as_ref().unwrap();
+    assert_eq!(
+        (location.file.as_str(), location.symbol.as_str()),
+        ("sub/p.py", "b")
+    );
+    assert_eq!(location.line, 10);
+    assert_eq!(b.display_name(), "named");
+    assert!(barca_model::batch_override::names_node(b, "b"));
+    assert_eq!(dag.get_node("sub/p.py:a").unwrap().display_name(), "a");
+
+    // Structure, for the planner and the store: the inputs not loaded whole. A dataset is lazy
+    // on a local file and has no remote reader; a frame is loaded whole and is not listed.
+    let lazy = |node: &str| {
+        let mut lazy: Vec<(String, String, bool)> = dag
+            .get_node(node)
+            .unwrap()
+            .lazy_inputs
+            .iter()
+            .map(|(param, l)| (param.clone(), l.reader.clone(), l.ranged))
+            .collect();
+        lazy.sort();
+        lazy
+    };
+    assert_eq!(
+        lazy("named"),
+        [("a".to_string(), "polars_lazy".to_string(), true)]
+    );
+    assert_eq!(
+        lazy("sub/p.py:c"),
+        [
+            ("a".to_string(), "duckdb".to_string(), true),
+            ("named".to_string(), "pyarrow_dataset".to_string(), false),
+        ]
+    );
+    assert!(lazy("sub/p.py:a").is_empty());
+}

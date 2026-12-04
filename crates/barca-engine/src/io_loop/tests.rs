@@ -141,9 +141,7 @@ fn build_step_json_includes_sinks() {
     let spec = ItemSpec {
         run_hash: Some("abc123".to_string()),
         ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
-            fn_ref: "f.py:a".to_string(),
-            function_name: "a".to_string(),
-            source_file: "f.py".to_string(),
+            invoke: std::sync::Arc::new(barca_model::python_content::branch("f.py:a")),
             timeout_seconds: 300,
             retries: 1,
             weight: 1,
@@ -161,8 +159,6 @@ fn build_step_json_includes_sinks() {
                     ..Default::default()
                 },
             ],
-            param_types: HashMap::new(),
-            return_type: None,
             kind: "asset".to_string(),
             partition_source: false,
             keyed_sources: Vec::new(),
@@ -193,17 +189,21 @@ fn build_step_json_includes_param_types_from_spec() {
     let spec = ItemSpec {
         upstream_inputs: HashMap::from([("orders".to_string(), "f.py:upstream".to_string())]),
         ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
-            fn_ref: "f.py:downstream".to_string(),
-            function_name: "downstream".to_string(),
-            source_file: "f.py".to_string(),
+            invoke: std::sync::Arc::new(
+                barca_model::python_content::PythonFunction {
+                    source_file: "f.py".to_string(),
+                    function_name: "downstream".to_string(),
+                    param_types: HashMap::from([("orders".to_string(), ValueType::Polars)]),
+                    return_type: Some(ValueType::Polars),
+                }
+                .into_invocation(),
+            ),
             timeout_seconds: 300,
             retries: 1,
             weight: 1,
             retry_backoff_seconds: 0.0,
             serializer: None,
             sinks: Vec::new(),
-            param_types: HashMap::from([("orders".to_string(), ValueType::Polars)]),
-            return_type: Some(ValueType::Polars),
             kind: "asset".to_string(),
             partition_source: false,
             keyed_sources: Vec::new(),
@@ -225,17 +225,13 @@ fn build_step_json_empty_sinks_serializes_as_empty_array() {
     let mut coord = Coordinator::new();
     let spec = ItemSpec {
         ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
-            fn_ref: "f.py:a".to_string(),
-            function_name: "a".to_string(),
-            source_file: "f.py".to_string(),
+            invoke: std::sync::Arc::new(barca_model::python_content::branch("f.py:a")),
             timeout_seconds: 300,
             retries: 1,
             weight: 1,
             retry_backoff_seconds: 0.0,
             serializer: None,
             sinks: Vec::new(),
-            param_types: HashMap::new(),
-            return_type: None,
             kind: "asset".to_string(),
             partition_source: false,
             keyed_sources: Vec::new(),
@@ -260,17 +256,13 @@ fn build_step_json_sends_collected_param_as_artifact_list() {
     let mut spec = ItemSpec {
         upstream_inputs: HashMap::from([("data".to_string(), "f.py:source".to_string())]),
         ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
-            fn_ref: "f.py:sink".to_string(),
-            function_name: "sink".to_string(),
-            source_file: "f.py".to_string(),
+            invoke: std::sync::Arc::new(barca_model::python_content::branch("f.py:sink")),
             timeout_seconds: 300,
             retries: 1,
             weight: 1,
             retry_backoff_seconds: 0.0,
             serializer: None,
             sinks: Vec::new(),
-            param_types: HashMap::new(),
-            return_type: None,
             kind: "asset".to_string(),
             partition_source: false,
             keyed_sources: Vec::new(),
@@ -384,17 +376,13 @@ fn build_step_json_marks_parallel_branches() {
     let mut coord = Coordinator::new();
     let spec = ItemSpec {
         ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
-            fn_ref: "f.py:a".to_string(),
-            function_name: "a".to_string(),
-            source_file: "f.py".to_string(),
+            invoke: std::sync::Arc::new(barca_model::python_content::branch("f.py:a")),
             timeout_seconds: 300,
             retries: 1,
             weight: 1,
             retry_backoff_seconds: 0.0,
             serializer: None,
             sinks: Vec::new(),
-            param_types: HashMap::new(),
-            return_type: None,
             kind: "task".to_string(),
             partition_source: false,
             keyed_sources: Vec::new(),
@@ -420,17 +408,13 @@ fn build_step_json_gives_a_branch_its_own_result_path() {
     let mut coord = Coordinator::new();
     let spec = ItemSpec {
         ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
-            fn_ref: "f.py:a".to_string(),
-            function_name: "a".to_string(),
-            source_file: "f.py".to_string(),
+            invoke: std::sync::Arc::new(barca_model::python_content::branch("f.py:a")),
             timeout_seconds: 300,
             retries: 1,
             weight: 1,
             retry_backoff_seconds: 0.0,
             serializer: None,
             sinks: Vec::new(),
-            param_types: HashMap::new(),
-            return_type: None,
             kind: "task".to_string(),
             partition_source: false,
             keyed_sources: Vec::new(),
@@ -519,17 +503,13 @@ fn sh(script: &str) -> Command {
 
 fn test_spec(name: &str) -> ItemSpec {
     ItemSpec::of(std::sync::Arc::new(NodeSpec {
-        fn_ref: format!("p.py:{name}"),
-        function_name: name.to_string(),
-        source_file: "p.py".to_string(),
+        invoke: std::sync::Arc::new(barca_model::python_content::branch(&format!("p.py:{name}"))),
         timeout_seconds: 300,
         retries: 1,
         weight: 1,
         retry_backoff_seconds: 0.0,
         serializer: None,
         sinks: Vec::new(),
-        param_types: HashMap::new(),
-        return_type: None,
         kind: "asset".to_string(),
         partition_source: false,
         keyed_sources: Vec::new(),
@@ -1535,4 +1515,121 @@ fn memory_fits_counts_parked_memory_and_never_waits_on_it_alone() {
     assert!(!memory_fits(2, 6, 4, 10));
     // ...and holds nothing back alone.
     assert!(memory_fits(0, 6, 8, 10));
+}
+
+/// The frame a Python worker receives is what it was before the step's function became
+/// content (#1205, stage 2): every key, with the function, its file and its frame types at
+/// the top level. The worker protocol did not change.
+#[test]
+fn a_python_steps_frame_names_its_function_at_the_top_level_as_before() {
+    use barca_model::model::ValueType;
+
+    let mut coord = Coordinator::new();
+    let spec = ItemSpec {
+        run_hash: Some("abc123".to_string()),
+        ..ItemSpec::of(std::sync::Arc::new(NodeSpec {
+            invoke: std::sync::Arc::new(
+                barca_model::python_content::PythonFunction {
+                    source_file: "sub/f.py".to_string(),
+                    function_name: "scored".to_string(),
+                    param_types: HashMap::from([("orders".to_string(), ValueType::DuckDB)]),
+                    return_type: Some(ValueType::PyArrow),
+                }
+                .into_invocation(),
+            ),
+            timeout_seconds: 120,
+            retries: 3,
+            weight: 2,
+            retry_backoff_seconds: 1.5,
+            serializer: Some("parquet".to_string()),
+            sinks: Vec::new(),
+            kind: "asset".to_string(),
+            partition_source: true,
+            keyed_sources: Vec::new(),
+        }))
+    };
+    let id = coord.add_item(
+        barca_model::StepId::unpartitioned("sub/f.py:scored"),
+        spec,
+        Vec::new(),
+    );
+    assert_eq!(
+        build_step_json(coord.item(id), &coord),
+        serde_json::json!({
+            "node_id": "sub/f.py:scored",
+            "function_name": "scored",
+            "source_file": "sub/f.py",
+            "kind": "asset",
+            "inputs": {},
+            "timeout_seconds": 120,
+            "direct_args": [],
+            "direct_kwargs": {},
+            "serializer": "parquet",
+            "sinks": [],
+            "run_hash": "abc123",
+            "param_types": {"orders": "duckdb"},
+            "return_type": "pyarrow",
+            "branch": false,
+            "partition_source": true,
+            "previous_sensor": null,
+            "branch_path": null,
+        })
+    );
+}
+
+/// A step of a runtime that is not Python is an item like any other to the scheduler, built
+/// from the plan's step without reading its content, and none of that content is written into
+/// a Python worker's frame, whatever its keys are called. (Nothing runs such a step yet: the
+/// runtime under the loop is stage 3.)
+#[test]
+fn a_step_of_another_runtime_is_an_item_and_its_content_is_not_read() {
+    use barca_compile::planner::StreamStep;
+
+    let content = serde_json::json!({
+        "sql": "select 1", "function_name": "not a function", "node_id": "not an id",
+    });
+    let step = StreamStep {
+        step_id: barca_model::StepId::unpartitioned("daily_revenue"),
+        kind: barca_model::model::NodeKind::Asset,
+        invoke: std::sync::Arc::new(barca_model::ir::Invocation::new("fake", content.clone())),
+        inputs: HashMap::new(),
+        pending_partitions: HashMap::new(),
+        serializer: None,
+        sinks: Vec::new(),
+        run_hashes: HashMap::new(),
+        timeout_seconds: 30,
+        retries: 2,
+        weight: 4,
+        retry_backoff_seconds: 0.0,
+        partition_keys: Vec::new(),
+        ranged_inputs: Default::default(),
+        keyed: Default::default(),
+    };
+    let node = NodeSpec::from_step(&step);
+    assert_eq!(
+        (node.weight, node.retries, node.timeout_seconds),
+        (4, 2, 30)
+    );
+    assert_eq!(node.invoke.content, content);
+
+    let mut coord = Coordinator::new();
+    let id = coord.add_item(
+        step.step_id.clone(),
+        ItemSpec::of(std::sync::Arc::new(node)),
+        Vec::new(),
+    );
+    let frame = build_step_json(coord.item(id), &coord);
+    assert_eq!(frame["node_id"], "daily_revenue");
+    for key in [
+        "sql",
+        "function_name",
+        "source_file",
+        "param_types",
+        "return_type",
+    ] {
+        assert!(
+            frame.get(key).is_none(),
+            "{key} is content and was not read"
+        );
+    }
 }
