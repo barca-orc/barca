@@ -60,6 +60,7 @@ async fn a_live_process_is_not_reaped_and_a_dead_one_is() {
 
 #[tokio::test]
 async fn completed_receipts_do_not_overtake_their_stdout_frames() {
+    crate::leave_source_tree();
     let (stream, mut peer) = UnixStream::pair().unwrap();
     let (commands, rx) = mpsc::channel(2);
     let (events, mut event_rx) = mpsc::channel(16);

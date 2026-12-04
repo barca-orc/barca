@@ -24,6 +24,8 @@
 #               tier does. cargo nextest run --workspace -E <filter> + doc tests when
 #               cargo-nextest is installed, else cargo test -p <crate> ... (every test of a
 #               crate with a selected test)                                   [CI: rust-tests]
+#   leftovers   no crates/*/.barca: a Rust test that creates one ran in the source tree
+#               instead of a temporary directory (with cargo-test)            [local only]
 #   build       maturin develop --profile fast into the venv (the release optimization level
 #               without LTO, incremental; what CI's wheel uses), when Rust or UI sources are
 #               newer than the venv's barca binary (the Python tests run that binary). Without
@@ -57,7 +59,7 @@ while [ $# -gt 0 ]; do
         --python-all) PYTHON_MODE=all; shift ;;
         --no-python) PYTHON_MODE=none; shift ;;
         --rust-all) RUST_MODE=all; shift ;;
-        -h|--help) sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -165,6 +167,16 @@ else
     # shellcheck disable=SC2086
     step cargo-test cargo test $RUST_PACKAGES --no-fail-fast
 fi
+
+# A Rust test runs in its crate's directory, and barca creates `.barca` in the working
+# directory: a test that gets there moves out first (`leave_source_tree`).
+no_leftovers() {
+    ! find crates -name .barca -prune -print | grep . || {
+        echo "a test created .barca in the source tree (or an earlier run did: remove it)"
+        return 1
+    }
+}
+[ "$RUST_TESTS" = none ] || step leftovers no_leftovers
 
 if [ "$PYTHON_MODE" = none ]; then
     skip build "--no-python"

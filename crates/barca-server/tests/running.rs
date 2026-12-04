@@ -12,6 +12,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
+mod common;
+
 const FIXTURE: &str = r#"
 import time
 from barca import asset, partitions, Schedule
@@ -47,6 +49,7 @@ def blocker() -> dict:
 
 /// A served project in `dir` whose workers import this checkout's python/ tree.
 fn config(dir: &Path, schedule: bool) -> ServeConfig {
+    common::leave_source_tree();
     use std::os::unix::fs::PermissionsExt;
     let source = dir.join("pipeline.py");
     std::fs::write(&source, FIXTURE).unwrap();

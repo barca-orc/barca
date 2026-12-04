@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path, sync::OnceLock, time::Duration};
 use tower::ServiceExt;
 
+mod common;
+
 fn contract() -> &'static Value {
     static DOC: OnceLock<Value> = OnceLock::new();
     DOC.get_or_init(|| {
@@ -35,6 +37,7 @@ fn validate(schema: &Value, body: &Value) {
     );
 }
 fn config(dir: &Path, read_only: bool) -> ServeConfig {
+    common::leave_source_tree();
     let source = dir.join("pipeline.py");
     std::fs::write(
         &source,

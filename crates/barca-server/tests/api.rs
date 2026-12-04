@@ -9,6 +9,8 @@ use barca_server::{ServeConfig, app};
 use std::io::Write;
 use tower::ServiceExt; // for `oneshot`
 
+mod common;
+
 const FIXTURE: &str = r#"
 from barca import asset
 
@@ -23,6 +25,7 @@ def second(first: dict) -> dict:
 
 /// Write the fixture module to a temp dir and build a config pointing at it.
 fn fixture_config(dir: &std::path::Path) -> ServeConfig {
+    common::leave_source_tree();
     let path = dir.join("pipeline.py");
     let mut f = std::fs::File::create(&path).unwrap();
     f.write_all(FIXTURE.as_bytes()).unwrap();
@@ -385,11 +388,6 @@ async fn delete_cancels_in_flight_run() {
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // The run derives its local `.barca` scaffolding from the process cwd; note
-    // whether it pre-existed so this test can clean up what it caused.
-    let scaffold = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".barca");
-    let scaffold_preexisting = scaffold.exists();
-
     let mut config = fixture_config(dir.path());
     config.files = vec![slow.display().to_string()];
     config.python = wrapper;
@@ -481,10 +479,6 @@ async fn delete_cancels_in_flight_run() {
     // Cancelling a finished run is a conflict, not a repeat cancel.
     let (status, _) = send(&app, "DELETE", &format!("/run/{handle}")).await;
     assert_eq!(status, StatusCode::CONFLICT);
-
-    if !scaffold_preexisting {
-        std::fs::remove_dir_all(&scaffold).ok();
-    }
 }
 
 /// A scheduled asset that ticks every second and sleeps far longer than the test takes.
@@ -522,8 +516,6 @@ async fn a_due_tick_is_skipped_while_a_run_started_over_http_is_in_flight() {
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let scaffold = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".barca");
-    let scaffold_preexisting = scaffold.exists();
 
     let mut config = isolated_config(dir.path(), false);
     config.files = vec![source.display().to_string()];
@@ -582,10 +574,6 @@ async fn a_due_tick_is_skipped_while_a_run_started_over_http_is_in_flight() {
             "run did not stop: {s}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    if !scaffold_preexisting {
-        std::fs::remove_dir_all(&scaffold).ok();
     }
 }
 
