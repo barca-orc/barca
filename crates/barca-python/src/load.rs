@@ -29,16 +29,14 @@ pub async fn build_dag_until(
     let cancel = until.cancel.cloned();
     let deadline = until.deadline;
     tokio::task::spawn_blocking(move || {
-        load_blocking(
+        build_dag_blocking_until(
             &files,
             &py,
-            false,
             Until {
                 cancel: cancel.as_ref(),
                 deadline,
             },
         )
-        .map(|(dag, _)| dag)
     })
     .await
     .map_err(|e| BarcaError::Other(format!("DAG analysis task failed: {e}")))?
@@ -214,7 +212,18 @@ pub fn build_dag_blocking(
     file_args: &[String],
     python: &std::path::Path,
 ) -> Result<Dag, BarcaError> {
-    load_blocking(file_args, python, false, Until::done()).map(|(dag, _)| dag)
+    build_dag_blocking_until(file_args, python, Until::done())
+}
+
+/// [`build_dag_blocking`] with cancellation reaching its resolver subprocesses. A run is handed
+/// this function (`barca_run::execution::Frontend::load`) and calls it on the blocking pool,
+/// as [`build_dag_until`] does.
+pub fn build_dag_blocking_until(
+    file_args: &[String],
+    python: &std::path::Path,
+    until: Until<'_>,
+) -> Result<Dag, BarcaError> {
+    load_blocking(file_args, python, false, until).map(|(dag, _)| dag)
 }
 
 /// [`build_dag_blocking`], with the Python frontend's nodes the graph was built from: what the

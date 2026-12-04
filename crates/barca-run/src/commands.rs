@@ -5,7 +5,7 @@
 //! runtime is ever constructed in this crate; genuinely blocking work (source
 //! parsing, dynamic-partition subprocesses) runs via `spawn_blocking`.
 
-use crate::execution::{ExecuteRequest, Executed, RunCommand, execute};
+use crate::execution::{ExecuteRequest, Executed, Frontend, RunCommand, execute};
 use barca_decide::cache::CachePolicy;
 use barca_model::BarcaError;
 use barca_store::results::{GetResult, MultiResult};
@@ -38,7 +38,9 @@ pub fn find_python() -> PathBuf {
 /// `barca get` — cache-aware execution of an asset (or all assets).
 /// Cancelling `cancel` stops the run mid-flight: workers are terminated,
 /// partial results are persisted, and the run row is marked `cancelled`.
+#[allow(clippy::too_many_arguments)]
 pub async fn get(
+    frontend: Frontend,
     cfg: &barca_model::config::ResolvedConfig,
     target_name: Option<&str>,
     file_args: &[String],
@@ -49,6 +51,7 @@ pub async fn get(
 ) -> Result<GetResult, BarcaError> {
     let names: Vec<String> = target_name.map(str::to_string).into_iter().collect();
     execute(ExecuteRequest {
+        frontend,
         dag: None,
         cfg,
         target_names: &names,
@@ -69,7 +72,9 @@ pub async fn get(
 
 /// `barca run` — execute a task (and its cone). The task always re-runs;
 /// upstream assets follow `policy` (`CacheAware` by default, like `barca get`).
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
+    frontend: Frontend,
     cfg: &barca_model::config::ResolvedConfig,
     target_name: &str,
     file_args: &[String],
@@ -79,6 +84,7 @@ pub async fn run(
     cancel: impl Into<barca_engine::interrupt::Interrupt>,
 ) -> Result<GetResult, BarcaError> {
     execute(ExecuteRequest {
+        frontend,
         dag: None,
         cfg,
         target_names: &[target_name.to_string()],
@@ -101,6 +107,7 @@ pub async fn run(
 /// progresses (logs, step completion). Logs are persisted to the DB regardless.
 #[allow(clippy::too_many_arguments)]
 pub async fn get_streaming(
+    frontend: Frontend,
     cfg: &barca_model::config::ResolvedConfig,
     target_name: Option<&str>,
     file_args: &[String],
@@ -114,6 +121,7 @@ pub async fn get_streaming(
 ) -> Result<GetResult, BarcaError> {
     let names: Vec<String> = target_name.map(str::to_string).into_iter().collect();
     execute(ExecuteRequest {
+        frontend,
         dag: None,
         cfg,
         target_names: &names,
@@ -138,6 +146,7 @@ pub async fn get_streaming(
 /// Like [`run`] but streams live [`barca_model::RunEvent`]s to `event_tx`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_streaming(
+    frontend: Frontend,
     cfg: &barca_model::config::ResolvedConfig,
     target_name: &str,
     file_args: &[String],
@@ -150,6 +159,7 @@ pub async fn run_streaming(
     batch: barca_engine::batch::BatchOverride,
 ) -> Result<GetResult, BarcaError> {
     execute(ExecuteRequest {
+        frontend,
         dag: None,
         cfg,
         target_names: &[target_name.to_string()],
@@ -174,6 +184,7 @@ pub async fn run_streaming(
 /// Streaming counterpart that preserves the multi-target execution policy.
 #[allow(clippy::too_many_arguments)]
 pub async fn get_many_streaming(
+    frontend: Frontend,
     cfg: &barca_model::config::ResolvedConfig,
     target_names: &[String],
     file_args: &[String],
@@ -186,6 +197,7 @@ pub async fn get_many_streaming(
     batch: barca_engine::batch::BatchOverride,
 ) -> Result<MultiResult, BarcaError> {
     execute(ExecuteRequest {
+        frontend,
         dag: None,
         cfg,
         target_names,
@@ -211,6 +223,7 @@ pub async fn get_many_streaming(
 /// upstream assets follow `policy`, applied to the union of the cones. Events go to `event_tx`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_many_streaming(
+    frontend: Frontend,
     cfg: &barca_model::config::ResolvedConfig,
     target_names: &[String],
     file_args: &[String],
@@ -223,6 +236,7 @@ pub async fn run_many_streaming(
     batch: barca_engine::batch::BatchOverride,
 ) -> Result<MultiResult, BarcaError> {
     execute(ExecuteRequest {
+        frontend,
         dag: None,
         cfg,
         target_names,
@@ -277,8 +291,9 @@ pub struct ServedRun<'a> {
 
 /// Execute a [`ServedRun`]. A single-target run that stops at a failed step is an `Err`, as
 /// for [`get`]; a multi-target run reports failures per target.
-pub async fn serve_run(run: ServedRun<'_>) -> Result<RunResult, BarcaError> {
+pub async fn serve_run(frontend: Frontend, run: ServedRun<'_>) -> Result<RunResult, BarcaError> {
     let executed = execute(ExecuteRequest {
+        frontend,
         dag: Some(run.dag),
         cfg: run.cfg,
         target_names: run.targets,

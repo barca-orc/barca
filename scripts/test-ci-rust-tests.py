@@ -42,7 +42,7 @@ CRATES = mod["parse_metadata"](
             package("barca-compile", ["barca-model"], dev=["barca-python"]),
             package("barca-db", ["barca-model"], ts=True),
             package("barca-proc", ["barca-model"]),
-            package("barca-engine", ["barca-model", "barca-python", "barca-compile", "barca-proc"]),
+            package("barca-engine", ["barca-model", "barca-compile", "barca-proc"]),
             package(
                 "barca-store",
                 ["barca-model", "barca-python", "barca-compile", "barca-db", "barca-proc"],
@@ -52,7 +52,8 @@ CRATES = mod["parse_metadata"](
             package("barca-analysis", [*LOWER, "barca-decide"], dev=["barca-python"], ts=True),
             package(
                 "barca-run",
-                [*LOWER, "barca-python", "barca-proc", "barca-engine", "barca-decide"],
+                [*LOWER, "barca-proc", "barca-engine", "barca-decide"],
+                dev=["barca-python"],
                 ts=True,
             ),
             package(

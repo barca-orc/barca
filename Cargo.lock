@@ -314,7 +314,6 @@ dependencies = [
  "barca-compile",
  "barca-model",
  "barca-proc",
- "barca-python",
  "libc",
  "serde",
  "serde_json",
