@@ -8,8 +8,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
-## 0.55.1 (2026-12-04)
-
 ### Performance
 
 - **A run starts as fast as it did in 0.39.4 again, and a wide phase no longer ends on one
@@ -29,6 +27,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   start a quarter more expensive, on a module a worker newly imports to start, and on a
   fan-out whose busiest worker runs 15% more steps than the mean
   (`specs/behavior/performance.md`).
+
+## 0.55.1 (2026-12-04)
+
+### Performance
 
 - **A run of many unpartitioned steps is no longer slower the more of them there are (0.54.0
   and 0.55.0).** Since 0.54.0 a step starts when the steps it reads are done, so the run reads
