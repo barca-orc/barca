@@ -45,6 +45,7 @@ fn incremental_for(phase: &Phase) -> Incremental {
         changes: HashMap::new(),
         templates,
         cached: HashMap::new(),
+        cached_total: 0,
         filters: HashMap::new(),
         seeded: HashSet::new(),
         held: HashSet::new(),

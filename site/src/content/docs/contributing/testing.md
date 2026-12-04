@@ -314,9 +314,13 @@ listed; it also fails when a listed test or path no longer exists.
 **perf** runs `scripts/perf-gate.py` on a 4-CPU sandbox against the wheel. It checks the
 budgets in `specs/behavior/performance.md` ("Gates"): the one-asset pipeline of
 `benchmarks/trivial` (`barca get --refresh-all`, 15 runs after three warm-ups) for median wall
-time, median coordinator CPU and peak coordinator memory, and
+time, median coordinator CPU and peak coordinator memory;
 `benchmarks/incremental_dag/bench.py` at 5,000 keys for the coordinator's memory and CPU on
-warm one-key and unchanged runs, with that harness's own work-count assertions. A check over
+warm one-key and unchanged runs, with that harness's own work-count assertions; and a
+generated DAG of unpartitioned assets run from scratch at 2,000 and at 20,000 nodes
+(`benchmarks/scale/generate.py dag`), where what the run loop looks at for each node that ends
+is counted and must stay under 10 per node, and the coordinator's CPU per node early in the
+large run must stay under four times that of the small one. A check over
 budget is measured once more from scratch and fails the job only if it fails again. Run it
 locally with `BARCA_BIN=.venv/bin/barca python3 scripts/perf-gate.py`; on a loaded machine
 the wall-time check can fail without a regression.
