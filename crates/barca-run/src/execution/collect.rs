@@ -1,0 +1,419 @@
+//! Reading the nodes that are over: their outputs, the attempts of their batched calls, their
+//! failures and skips (`collect_items`), as each one ends (`collect_closed`).
+
+use super::*;
+
+/// Steps another run of the server finished while this run waited for them (#654): cache
+/// hits here. The owner recorded them; this run records no row and uploads nothing. A step
+/// is told when its node is read (`phase_outputs` has it); until then it waits in
+/// `from_others`.
+fn computed_by_other_runs(
+    session: &mut RunSession<'_, '_>,
+    phase_outputs: &HashMap<String, OutputRef>,
+) {
+    let Some(pool) = session.pool.as_mut() else {
+        return;
+    };
+    session
+        .state
+        .from_others
+        .extend(pool.take_from_other_runs());
+    let (read, waiting): (Vec<String>, Vec<String>) =
+        std::mem::take(&mut session.state.from_others)
+            .into_iter()
+            .partition(|id| phase_outputs.contains_key(id));
+    session.state.from_others = waiting;
+    for node_id in read {
+        session.state.steps_executed = session.state.steps_executed.saturating_sub(1);
+        // Not executed here: no attempts of this run's.
+        session.state.results.attempts.remove(&node_id);
+        barca_decide::cache::computed_by_another_run(
+            &mut session.state.results.reports,
+            &node_id,
+            phase_outputs.get(&node_id).map(|o| o.path.as_str()),
+        );
+        if session.request.agent_mode {
+            barca_model::run_line!(
+                Agent,
+                "{}",
+                cached_step_line(&session.prepared.dag, &node_id)
+            );
+        }
+        session.state.cached_node_ids.insert(node_id);
+    }
+}
+/// Read the outputs of `items`: the items of the nodes that are over.
+fn collect_outputs(
+    session: &mut RunSession<'_, '_>,
+    coord: &barca_engine::coordinator::Coordinator,
+    items: &[barca_engine::coordinator::ItemId],
+) -> HashMap<String, OutputRef> {
+    let mut phase_outputs: HashMap<String, dispatch::OutputRef> = HashMap::new();
+    for &item_id in items {
+        let Some(artifact) = coord.output(item_id) else {
+            continue;
+        };
+        let item = coord.item(item_id);
+        let node_id = item.step_id.display();
+        let artifact_val = &serde_json::to_value(artifact).unwrap_or_default();
+        let oref = session
+            .state
+            .results
+            .record_output(&node_id, artifact_val, item.attempts);
+        // A sensor's or `Manual` asset's output hash: its consumers, decided once it is over,
+        // fold it into their run hashes (#183, #548).
+        if barca_decide::cache::folds_output(&session.prepared.dag, item.step_id.base_id())
+            && session
+                .state
+                .decide_state
+                .run_hashes()
+                .contains_key(&node_id)
+            && let Some(h) = artifact_val.get("content_hash").and_then(|v| v.as_str())
+        {
+            let revision = barca_engine::observation::from_artifact(
+                artifact_val,
+                session.state.decide_state.sensor_outputs.get(&node_id),
+                &session.started.run_id,
+                &node_id,
+            )
+            .unwrap_or_else(|| h.to_owned());
+            session
+                .state
+                .decide_state
+                .sensor_outputs
+                .insert(node_id.clone(), revision);
+        }
+        phase_outputs.insert(node_id, oref);
+    }
+
+    phase_outputs
+}
+/// Read the failures and skips of `items`. True when a step among them failed whole.
+async fn collect_failures(
+    session: &mut RunSession<'_, '_>,
+    coord: &barca_engine::coordinator::Coordinator,
+    items: &[barca_engine::coordinator::ItemId],
+) -> bool {
+    // Collect failures — parallel branch failures (group members) are
+    // contained within the group and surfaced as ParallelError to the parent,
+    // so they should NOT abort the entire phase.
+    //
+    // A Ctrl-C in a terminal reaches the workers as well as this process, and a worker
+    // may report its step's KeyboardInterrupt before the cancellation is seen here. That
+    // step was interrupted, not failed: it gets no `failed` line and no failed row. When
+    // such a report came first, give this process's own signal a moment to arrive.
+    let interrupted = |message: &str| message.starts_with("KeyboardInterrupt");
+    let failed_items: Vec<(barca_engine::coordinator::ItemId, &str)> = items
+        .iter()
+        .filter_map(|&id| coord.failure(id).map(|message| (id, message)))
+        .collect();
+    if !session.started.cancel.is_cancelled() && failed_items.iter().any(|(_, m)| interrupted(m)) {
+        let grace = std::time::Duration::from_millis(250);
+        let _ = tokio::time::timeout(grace, session.started.cancel.cancelled()).await;
+    }
+    let remaining = barca_model::run_explain::WORKER_FAILURE_LIMIT
+        .saturating_sub(session.state.results.worker_failures.len());
+    for (id, first_error) in items
+        .iter()
+        .filter_map(|id| Some((id, coord.worker_failures().get(id)?)))
+        .take(remaining)
+    {
+        let retry_error = coord
+            .failure(*id)
+            .map(barca_model::run_explain::bounded_worker_error);
+        session
+            .state
+            .results
+            .worker_failures
+            .push(barca_model::run_explain::WorkerFailure {
+                node_id: coord.item(*id).step_id.display(),
+                first_error: first_error.clone(),
+                retry_error,
+                recovered: coord.output(*id).is_some(),
+            });
+    }
+    session
+        .state
+        .results
+        .worker_failures
+        .sort_by(|a, b| a.node_id.cmp(&b.node_id));
+    let cancelled = session.started.cancel.is_cancelled();
+    let mut first_non_group_failure: Option<(String, String)> = None;
+    let mut first_failure_phase = None;
+    let mut whole = false;
+    for (item_id, error_msg) in failed_items {
+        let item = coord.item(item_id);
+        if item.group.is_some() {
+            // Parallel branch failure — handled by the group/parent, not a phase error.
+            continue;
+        }
+        if cancelled && interrupted(error_msg) {
+            continue;
+        }
+        let node_id = item.step_id.display();
+        session
+            .state
+            .results
+            .attempts
+            .insert(node_id.clone(), item.attempts);
+        if error_msg.starts_with(BLOCKED_ARTIFACT_PATH) {
+            // The step ran; its result could not be written because barca's artifact
+            // directory is in a state barca cannot repair. Infrastructure (exit 3), not a
+            // failed step: there is nothing in the step to fix.
+            let why = error_msg
+                .strip_prefix(BLOCKED_ARTIFACT_PATH)
+                .map_or(error_msg, |m| m.trim_start_matches([':', ' ']));
+            session.state.transfer_error.get_or_insert(format!(
+                "the result of {node_id} could not be written: {why}"
+            ));
+            session
+                .state
+                .failed_bases
+                .insert(item.step_id.base_id().to_string());
+            session.state.whole_failure = true;
+            whole = true;
+            continue;
+        }
+        if session.request.agent_mode {
+            barca_model::run_line!(
+                Agent,
+                "{}{}",
+                failed_step_line(&node_id, error_msg),
+                if item.attempts > 1 {
+                    format!(" attempts={}", item.attempts)
+                } else {
+                    String::new()
+                }
+            );
+        }
+        let phase = coord.failure_phase(item_id);
+        if first_non_group_failure.is_none() {
+            first_non_group_failure = Some((node_id.clone(), error_msg.to_string()));
+            first_failure_phase = phase;
+        }
+        session
+            .state
+            .failed_bases
+            .insert(item.step_id.base_id().to_string());
+        if item.step_id.partition.is_empty() {
+            session.state.whole_failure = true;
+            whole = true;
+        } else {
+            session
+                .state
+                .failed_keys
+                .entry(item.step_id.base_id().to_string())
+                .or_default()
+                .insert(item.step_id.partition.suffix());
+        }
+        let failure = session.state.results.record_failure(
+            node_id,
+            "WorkerError",
+            error_msg.to_string(),
+            item.attempts,
+            coord.failure_clock(item_id),
+            phase,
+        );
+        // The failed step's trace goes out now, not at the end of the run.
+        if let Some(datadog) = &session.datadog {
+            datadog.step_failed(failure);
+        }
+    }
+
+    // Steps the coordinator skipped because an input loaded with them failed.
+    // They never executed, so they do not count in `steps_executed`. A skipped key is
+    // reported on its own (#764); its node is skipped only when none of its keys ran.
+    let ran: std::collections::HashSet<&str> = items
+        .iter()
+        .filter(|id| coord.output(**id).is_some())
+        .map(|id| coord.item(*id).step_id.base_id())
+        .collect();
+    let mut keyed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for &item_id in items.iter().filter(|id| coord.was_skipped(**id)) {
+        let item = coord.item(item_id);
+        if item.group.is_some() {
+            continue;
+        }
+        if let Some((reason, elapsed)) = coord.explicit_skips().get(&item_id) {
+            session
+                .state
+                .results
+                .task_skips
+                .push(barca_model::step_result::TaskSkip {
+                    node_id: item.step_id.display(),
+                    reason: reason.clone(),
+                    elapsed_seconds: *elapsed,
+                    attempts: item.attempts,
+                });
+        } else {
+            session.state.steps_executed = session.state.steps_executed.saturating_sub(1);
+        }
+        let base = item.step_id.base_id().to_string();
+        if item.step_id.partition.is_empty() {
+            session.state.skipped_bases.insert(base);
+            continue;
+        }
+        let key = item.step_id.partition.suffix();
+        let cause = blocked::cause(&failures(session), &base, &key);
+        let report = blocked::report(&session.prepared.dag, &base, &cause);
+        // Its node's report counted the key among those that run: it was decided before
+        // the input's key failed (they were loaded together, or the node beside its input).
+        if let Some(counted) = session
+            .state
+            .results
+            .reports
+            .iter_mut()
+            .filter(|r| r.id == base)
+            .filter_map(|r| r.partitions.as_mut())
+            .filter(|p| p.will_run > 0)
+            .max_by_key(|p| p.will_run_keys.contains(&key))
+        {
+            counted.will_run -= 1;
+            counted.will_run_keys.retain(|k| *k != key);
+        }
+        session.state.results.reports.push(report);
+        session
+            .state
+            .blocked_keys
+            .entry(base.clone())
+            .or_default()
+            .insert(key);
+        keyed.insert(base);
+    }
+    for base in keyed {
+        if !ran.contains(base.as_str()) && !session.state.failed_bases.contains(&base) {
+            session.state.skipped_bases.insert(base);
+        }
+    }
+
+    // Remember the step failure the run reports (it does not overwrite an infrastructure
+    // error).
+    if let Some((node, message)) = first_non_group_failure {
+        session
+            .state
+            .note_step_failure(node, message, first_failure_phase);
+    }
+    whole
+}
+/// Everything the run keeps of `items`, which are over: their outputs, the attempts of their
+/// batched calls, their failures and skips. True when a step among them failed whole.
+pub(super) async fn collect_items(
+    session: &mut RunSession<'_, '_>,
+    coord: &barca_engine::coordinator::Coordinator,
+    items: &[barca_engine::coordinator::ItemId],
+    bases: &[&str],
+) -> Result<bool, BarcaError> {
+    let phase_outputs = collect_outputs(session, coord, items);
+    for attempt in &coord.call_attempts()[session.state.call_attempts_read..] {
+        session.state.results.record_call_attempt(attempt);
+        if let Some(line) = attempt.line() {
+            session.state.logs_buffer.push_note(line);
+        }
+    }
+    session.state.call_attempts_read = coord.call_attempts().len();
+    computed_by_other_runs(session, &phase_outputs);
+    record_cached_progress(session).await?;
+    let whole = collect_failures(session, coord, items).await;
+    // Everything the run keeps of these items is recorded now: their outputs go before the
+    // items are released, not after (#655).
+    session
+        .state
+        .results
+        .merge_plan_outputs(phase_outputs, session.state.decide_state.run_hashes());
+    if let Some(incremental) = &mut session.state.incremental {
+        incremental.observe_nodes(
+            &session.prepared.dag,
+            bases.iter().copied(),
+            &session.state.results.outputs,
+            session.state.decide_state.run_hashes(),
+            &session.state.decide_state.sensor_outputs,
+            &session.state.results.observations,
+        );
+    }
+    Ok(whole)
+}
+
+/// Read the nodes that are over, in dependency order, and tell the frontier. Returns the
+/// planned phase of the earliest batch in which a step failed whole. `open` has the nodes
+/// loaded and not read yet (`drive_phases` keeps it): a node read here leaves it.
+///
+/// This runs once for every node that ends, so nothing in it may walk the nodes still open:
+/// a run of 50,000 unpartitioned steps has that many open at once (#1237). What it does look
+/// at is counted in `open.work`.
+pub(super) async fn collect_closed(
+    session: &mut RunSession<'_, '_>,
+    coord: &mut barca_engine::coordinator::Coordinator,
+    batches: &mut [Batch<'_>],
+    frontier: &mut frontier::Frontier<'_>,
+    held: &mut Vec<barca_engine::coordinator::Tag>,
+    open: &mut OpenNodes,
+) -> Result<Option<usize>, BarcaError> {
+    // A worker's KeyboardInterrupt can be reported before this process sees its own signal
+    // (`collect_failures`). Such a node is read when the run is cancelled or nothing else is
+    // running, as it was at the end of its phase: reading it now would record a failure.
+    let wait_for_cancel = !session.started.cancel.is_cancelled() && coord.has_open();
+    let mut closed: Vec<(usize, barca_engine::coordinator::Tag, usize, String)> =
+        std::mem::take(held)
+            .into_iter()
+            .chain(coord.take_closed())
+            .filter(|&tag| {
+                let hold = wait_for_cancel
+                    && coord.items_of(tag).iter().any(|&id| {
+                        coord
+                            .failure(id)
+                            .is_some_and(|m| m.starts_with("KeyboardInterrupt"))
+                    });
+                if hold {
+                    held.push(tag);
+                }
+                !hold
+            })
+            .filter_map(|tag| {
+                let at = batches.iter().position(|b| b.open.contains_key(&tag))?;
+                open.work += at as u64 + 1;
+                let base = batches[at].open[&tag].clone();
+                Some((frontier.order_of(&base), tag, at, base))
+            })
+            .collect();
+    closed.sort();
+    if closed.is_empty()
+        && held.is_empty()
+        && !coord.has_open()
+        && session.state.phase_error.is_none()
+    {
+        // Nothing is running and nothing was read: waiting again would wait for ever.
+        session.state.phase_error =
+            Some("the coordinator has no step left, but the run still waits for some".into());
+    }
+    let mut failed_in = None;
+    let dag = &session.prepared.dag;
+    for (_, tag, at, base) in closed {
+        // A node is read after the nodes it reads: a key skipped because its input's key
+        // failed names that failure, which is recorded when the input is read. A reader
+        // loaded beside its input can be over before it (its keys are a part of the input's).
+        let upstream = dag.upstream(&base);
+        open.work += upstream.len() as u64;
+        let unread = upstream.into_iter().any(|up| open.nodes.contains(up));
+        if unread {
+            held.push(tag);
+            continue;
+        }
+        let items = coord.items_of(tag).to_vec();
+        session.state.failure_rank = batches[at].planned;
+        if collect_items(session, coord, &items, &[base.as_str()]).await? {
+            failed_in =
+                Some(failed_in.map_or(batches[at].planned, |p: usize| p.min(batches[at].planned)));
+        }
+        open.read += 1;
+        let batch = &mut batches[at];
+        batch.open.remove(&tag);
+        if !batch.recompute {
+            open.nodes.remove(&base);
+            frontier.finish(&base);
+        }
+        if batch.open.is_empty() {
+            coord.release(&std::mem::take(&mut batch.load));
+        }
+    }
+    Ok(failed_in)
+}
