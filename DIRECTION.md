@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-12-04, after v0.55.0, with 0.55.1 releasing; release milestones reconciled through 0.57.0. The pinned
+Last updated: 2026-12-04, after v0.55.1; release milestones reconciled through 0.57.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -121,7 +121,7 @@ also takes about 1.7 MB off every barca process and puts the CI memory gate back
 19,531 KiB (#1231, #1234). Every benchmark re-measured in one pass, with a scale suite
 (#1236). Nothing else: the partition-scale work planned under this number is 0.57.0.
 
-**0.55.1, cleanup inside the crates ([#1239](https://github.com/barca-orc/barca/issues/1239)).**
+**0.55.1, cleanup inside the crates ([#1239](https://github.com/barca-orc/barca/issues/1239); shipped 2026-12-04).**
 No features, and no change to CLI output, JSON keys, run hashes or the metadata schema: module
 order in `barca-decide` and `barca-run`, the files and functions that grew too large split
 along their seams, the parser out of the crates that only need a graph, unit tests that no
@@ -218,7 +218,7 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.53.0 | 2026-12-03 | The from-scratch run, first part: a recorder thread, steps that start when their inputs are done inside a phase, one rename per batched key, one request per small upload, an end of run that says what it waits for. One artifact directory per asset; a parallel cold status read | part of #1192, #1220 item 4, part of #656 |
 | 0.54.0 | 2026-12-03 | The from-scratch run, second part: steps that start across phases and key for key, faster small uploads and batched receipts at the end of a run, checkpoint uploads beside the run, `barca sql` opens only the views a query names. `barca.toml` is TOML 1.1 | part of #1192, part of #1160, #1220 item 2, #1224 |
 | 0.55.0 | 2026-12-04 | `barca serve --timezone` on the 2026f zone database, about 1.7 MB less memory in every process and the memory gate back at 19,531 KiB; every benchmark re-measured, with a scale suite | #1231, #1234, #1236 |
-| 0.55.1 | releasing | Cleanup inside the crates, no features; the from-scratch regression of 0.54.0 on a large unpartitioned DAG; a size check beside a starting worker | #1239, #1237, #1249 |
+| 0.55.1 | 2026-12-04 | Cleanup inside the crates, no features; the from-scratch regression of 0.54.0 on a large unpartitioned DAG; a size check beside a starting worker | #1239, #1237, #1249 |
 | 0.56.0 | planned | Opaque content: the coordinator, the graph, the plan and the engine loop stop naming Python (structure and content, stages 1 to 3). No surface change. The fixed cost of a run | #1205, #1253 |
 | 0.57.0 | planned | Partition scale on disk and in memory: pack files, bounded windows in the coordinator, the waits left between steps | #1218, #655, #656 (the rest), #1192 (the rest) |
 | 0.58.0 | planned, no milestone yet | Working against a cache: a last-known SQL view, `barca try`, `barca status --disk` | #1220 (items 1 and 3) |
