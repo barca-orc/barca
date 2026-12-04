@@ -210,7 +210,7 @@ WORKSPACE_READERS = {
     "crates/barca-run/src/persist/persist_tests.rs": "python/ on PYTHONPATH",
     "crates/barca-store/src/transfer/tests.rs": ".venv/bin/python (untracked)",
     "crates/barca-engine/src/wire.rs": "python/barca/_wire.py",
-    "crates/barca-server/src/sql_query.rs": "python/ and .venv/bin/python",
+    "crates/barca-server/src/sql_query/tests.rs": "python/ and .venv/bin/python",
     "crates/barca-server/src/ui.rs": "ui/dist (untracked build output, absent in rust-tests)",
     "crates/barca-server/tests/api.rs": "python/ on PYTHONPATH",
     "crates/barca-server/tests/running.rs": "python/ on PYTHONPATH",
