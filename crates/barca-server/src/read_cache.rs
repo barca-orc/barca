@@ -1413,13 +1413,17 @@ mod tests {
             async move { crate::health_view::state_rows(&state).await.unwrap() }
         });
         tokio::task::yield_now().await;
+        // What is asserted is that both routes answer beside the computation, and it beside
+        // them: a route stuck behind it fails the limit. The limit is not a measure of how
+        // long a route may take. It was one second, which the two routes' own work (0.1 s
+        // here on an idle machine, the status itself 0.2 s) passed on a busy one.
         for _ in 0..3 {
             let started = Instant::now();
             let _ = crate::state_routes::health(State(state.clone())).await;
             let _ = crate::assets::assets(State(state.reads.clone()))
                 .await
                 .unwrap();
-            assert!(started.elapsed() < Duration::from_secs(1));
+            assert!(started.elapsed() < crate::test_support::LIMIT);
             tokio::task::yield_now().await;
         }
         assert_eq!(computing.await.unwrap().len(), 1000);

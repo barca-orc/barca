@@ -178,6 +178,10 @@ impl AppState {
         // Unit tests never write `.barca` into the crate's source directory.
         #[cfg(test)]
         crate::test_support::leave_source_tree();
+        // Nor do they share the process's metadata lock and kept connections: each test is the
+        // one server of its database.
+        #[cfg(test)]
+        barca_service::db::isolate_thread();
         let run_slot_count = config
             .resolved
             .server_max_runs

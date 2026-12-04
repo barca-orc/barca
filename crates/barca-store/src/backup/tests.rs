@@ -45,6 +45,9 @@ fn names_sort_by_age_and_only_backup_names_count() {
 }
 
 fn cfg(dir: &Path) -> ResolvedConfig {
+    // Alone with its database: another test's `gc` walk would close this one's kept
+    // connection, folding the log into a file a test here compares byte for byte.
+    barca_db::db::isolate_thread();
     let mut cfg =
         barca_model::config::resolve_with(None, dir, barca_model::config::Vars::NONE).unwrap();
     cfg.db_path = dir

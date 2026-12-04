@@ -859,8 +859,12 @@ mod tests {
         )
     }
 
-    /// A database well over its allowance, with one run still `running` when `alive`.
+    /// A database well over its allowance, with one run still `running` when `alive`. The test
+    /// is alone with it ([`db::isolate_thread`]): a pass with a budget gives up when the
+    /// process's lock is not free within [`LOCK_WAIT`], and in one test process the other
+    /// tests' operations hold that lock.
     async fn bloated(path: &str, runs: u32) {
+        db::isolate_thread();
         db::init_db(path).await.unwrap();
         exec(path, &rows_sql(1, 2000, "p.py:old", "datetime('now'), 0")).await;
         exec(path, &rows_sql(2001, 2100, "p.py:live", "NULL, 0")).await;

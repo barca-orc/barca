@@ -15,6 +15,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        // Alone with its database, as a `gc` in a process of its own: a walk closes the
+        // process's kept connections (folding each log into its database), and another test's
+        // walk would do that to this one between two of its measurements.
+        barca_db::db::isolate_thread();
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap().join("proj");
         std::fs::create_dir_all(root.join(".barca/artifacts")).unwrap();

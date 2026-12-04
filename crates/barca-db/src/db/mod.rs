@@ -235,7 +235,59 @@ pub fn prepares() -> u64 {
 /// Acquire the process-wide DB lock. Hold the returned guard only across a
 /// single database operation; never across Python execution.
 pub async fn db_guard() -> MutexGuard<'static, ()> {
-    DB_LOCK.lock().await
+    process_lock().lock().await
+}
+
+thread_local! {
+    static OWN_LOCK: std::cell::Cell<Option<&'static Mutex<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// For tests: give the calling thread what a process has one of, so the test on it is alone as
+/// it is in a process of its own. `cargo test` runs a crate's tests as the threads of one
+/// process, each on its own database, and without this they share two things a real process
+/// keeps for its one database:
+///
+/// - [`db_guard`]. A step that gives up when the lock is not free within a fraction of a
+///   second (a server's trim pass, a live scheduler step) gave up because another test's
+///   operation held it.
+/// - the kept connections. [`close_connections`], which every `gc` walk calls, closed the
+///   connections of every other test too, folding their logs into their main files while they
+///   measured or compared them.
+///
+/// From here on the thread's [`db_guard`] is a lock of its own, the connections it opens are
+/// its own, and its [`close_connections`] closes those and no others. A test on a
+/// current-thread runtime runs its tasks on its own thread, so they share the lock as a
+/// process's tasks do. Under a multi-threaded runtime this does nothing: the test's tasks run
+/// on worker threads, which would not share the thread's lock with it. A thread the test starts
+/// is not covered either, and the cross-process lock still takes turns between it and the test.
+/// Always compiled (one thread-local read per operation), like [`prepares`]: the tests of the
+/// crates above need it, and a dependency's `cfg(test)` does not reach them.
+#[doc(hidden)]
+pub fn isolate_thread() {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current().is_ok_and(|rt| rt.runtime_flavor() != RuntimeFlavor::CurrentThread) {
+        return;
+    }
+    OWN_LOCK.with(|own| {
+        if own.get().is_none() {
+            own.set(Some(Box::leak(Box::new(Mutex::new(())))));
+        }
+    });
+}
+
+/// The lock [`db_guard`] takes on this thread: the process's, or the thread's own
+/// ([`isolate_thread`]).
+fn process_lock() -> &'static Mutex<()> {
+    OWN_LOCK.with(std::cell::Cell::get).unwrap_or(&DB_LOCK)
+}
+
+/// Whose kept connections this thread's are: 0 for the process, else its own
+/// ([`isolate_thread`]).
+fn connection_scope() -> usize {
+    OWN_LOCK
+        .with(std::cell::Cell::get)
+        .map_or(0, |lock| std::ptr::from_ref(lock) as usize)
 }
 
 /// [`db_guard`] for an operation on `db_path`; none for a [`ReadView`], which reads beside
@@ -244,7 +296,7 @@ pub async fn db_guard_for(db_path: &str) -> Option<MutexGuard<'static, ()>> {
     if is_read_view(db_path) {
         return None;
     }
-    Some(DB_LOCK.lock().await)
+    Some(process_lock().lock().await)
 }
 
 /// The [`ReadView`]s open in this process: each one's path, and the database it reads.
@@ -389,6 +441,8 @@ struct Owned {
     /// Its `-wal` when the connection was last released (or opened): the log the connection
     /// has open. `None` while the database has none.
     wal: Option<FileId>,
+    /// Whose it is ([`connection_scope`]): [`close_connections`] closes its caller's.
+    scope: usize,
     /// Which connection this is, of all this process kept: tests tell a kept one from a new.
     #[cfg(test)]
     serial: u64,
@@ -444,11 +498,16 @@ fn reusable(path: &str) -> Option<libsql::Connection> {
     let mut stale = None;
     let conn = {
         let mut owned = OWNED.lock().unwrap();
-        let entry = owned.get(path)?;
+        let entry = owned.get_mut(path)?;
         if Some(entry.main) == file_id(path)
             && entry.wal == wal_id(path)
             && entry.conn.is_autocommit()
         {
+            // A test's database stays the test's when a thread it started opened it first.
+            match connection_scope() {
+                0 => {}
+                own => entry.scope = own,
+            }
             Some(entry.conn.clone())
         } else {
             stale = owned.remove(path);
@@ -469,6 +528,7 @@ fn keep(path: &str, main: FileId, db: libsql::Database, conn: libsql::Connection
         _db: db,
         main,
         wal: wal_id(path),
+        scope: connection_scope(),
         #[cfg(test)]
         serial: KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     };
@@ -583,11 +643,17 @@ pub fn close_connections() {
     close_kept(|_| true);
 }
 
-/// [`close_connections`] for the databases `which` picks.
+/// [`close_connections`] for the databases `which` picks. Only the caller's own: every one
+/// in a process, a test's own on its thread ([`isolate_thread`]).
 fn close_kept(which: impl Fn(&str) -> bool) {
+    let scope = connection_scope();
     let paths: Vec<String> = {
         let owned = OWNED.lock().unwrap();
-        owned.keys().filter(|path| which(path)).cloned().collect()
+        owned
+            .iter()
+            .filter(|(path, entry)| entry.scope == scope && which(path))
+            .map(|(path, _)| path.clone())
+            .collect()
     };
     for path in paths {
         // The lock first: while it is held no operation has the connection, and none can
