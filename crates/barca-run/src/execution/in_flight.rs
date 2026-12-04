@@ -1,0 +1,110 @@
+//! The pieces of the plan a run is working on at once (#1192): a `Batch` of steps and the work
+//! they need, which batch waits for another's recovery, and the nodes loaded and not read
+//! (`OpenNodes`, #1237).
+
+use super::*;
+
+/// One piece of the plan the run is working on: steps of one planned phase whose inputs are
+/// done, and the work they turn out to need, in order (an input computed again before they
+/// run, their cache hits' sinks republished after). Several are in flight at once (#1192).
+pub(super) struct Batch<'p> {
+    /// The planned phase its steps are from (past the last one for the returned output).
+    pub(super) planned: usize,
+    /// The planned nodes it covers.
+    pub(super) nodes: Vec<&'p str>,
+    /// Its work still to do, front first.
+    pub(super) queue: VecDeque<Work<'p>>,
+    /// The nodes of its dispatch in flight that are not over yet, by tag.
+    pub(super) open: HashMap<barca_engine::coordinator::Tag, String>,
+    /// Every tag of that dispatch: released from the coordinator together.
+    pub(super) load: Vec<barca_engine::coordinator::Tag>,
+    /// The dispatch in flight computes cached steps again (`Work::Recompute`), not its own.
+    pub(super) recompute: bool,
+}
+
+impl Batch<'_> {
+    /// Whether the run, stopping at planned phase `stop_at`, does no more of this batch's work.
+    pub(super) fn past(&self, stop_at: Option<usize>) -> bool {
+        stop_at.is_some_and(|stop| self.planned > stop)
+    }
+
+    /// The nodes whose missing result this batch is computing again (`in_flight`), or has
+    /// queued to (`queued`; none for a batch past `stop_at`, which does no more work). A node
+    /// computed again is neither a cache hit nor a result until it is read.
+    fn recovering(&self, stop_at: Option<usize>) -> (Vec<&str>, Vec<&str>) {
+        let in_flight = if self.recompute {
+            self.open.values().map(String::as_str).collect()
+        } else {
+            Vec::new()
+        };
+        let queued = if self.past(stop_at) {
+            Vec::new()
+        } else {
+            self.recompute_ids().map(recover::base_of).collect()
+        };
+        (in_flight, queued)
+    }
+
+    /// The steps this batch has queued to compute again.
+    fn recompute_ids(&self) -> impl Iterator<Item = &str> {
+        self.queue
+            .iter()
+            .filter_map(|work| match work {
+                Work::Recompute(ids) => Some(ids),
+                _ => None,
+            })
+            .flatten()
+            .map(String::as_str)
+    }
+
+    /// Whether the work this batch does next reads, or is, one of `nodes`: its own nodes and
+    /// what they read, the steps it has queued to compute again and what those read.
+    fn touches(&self, dag: &Dag, nodes: &std::collections::HashSet<&str>) -> bool {
+        self.nodes
+            .iter()
+            .copied()
+            .chain(self.recompute_ids().map(recover::base_of))
+            .any(|node| {
+                nodes.contains(node) || dag.upstream(node).iter().any(|up| nodes.contains(up))
+            })
+    }
+}
+
+/// Whether batch `at` waits for another batch that is computing a missing result again
+/// (#1192): one that it reads or would compute again itself. Any other batch is prepared and
+/// loaded meanwhile. A batch waits for what is in flight anywhere, and for what a batch before
+/// it has queued (never the other way round, so two batches that lost the same input do not
+/// wait for each other).
+pub(super) fn held_by_recovery(
+    dag: &Dag,
+    batches: &[Batch<'_>],
+    at: usize,
+    stop_at: Option<usize>,
+) -> bool {
+    let mut nodes: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (other, batch) in batches.iter().enumerate() {
+        if other == at {
+            continue;
+        }
+        let (in_flight, queued) = batch.recovering(stop_at);
+        nodes.extend(in_flight);
+        if other < at {
+            nodes.extend(queued);
+        }
+    }
+    !nodes.is_empty() && batches[at].touches(dag, &nodes)
+}
+
+/// The nodes loaded and not read, and what the run loop has done to follow them (#1237).
+#[derive(Default)]
+pub(super) struct OpenNodes {
+    pub(super) nodes: std::collections::HashSet<String>,
+    /// Nodes read as they ended (`collect_closed`).
+    pub(super) read: u64,
+    /// What the loop looked at to read them: the batches in flight each time it went round
+    /// and for each node that ended, and each upstream of such a node. A few per node read;
+    /// it was the number of open nodes per node read while the loop walked them. Reported
+    /// with the coordinator's own count as `run_loop_work` (`BARCA_TRACE_TIMING`), which
+    /// `scripts/perf-gate.py` and `test_phase_barriers.py` hold to a multiple of `read`.
+    pub(super) work: u64,
+}

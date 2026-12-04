@@ -83,7 +83,7 @@ prepare a dependency cone. [Cache decisions](../../crates/barca-decide/src/cache
 [incremental proofs](../../crates/barca-run/src/incremental.rs) decide which work can be reused.
 [Dispatch](../../crates/barca-compile/src/dispatch.rs) expands partitions and builds provided inputs.
 
-[Execution](../../crates/barca-run/src/execution.rs) joins these pieces. Its `RunSession` owns
+[Execution](../../crates/barca-run/src/execution.rs) joins these pieces. Its `RunSession` (`execution/session.rs`) owns
 a recorder, worker pool and store synchronization; `RunState` retains decision state, outputs,
 reports, failures, observations, pins and accounting. It handles phase progression, transfer
 recovery and finalization. This is the main concentration of responsibilities to untangle.

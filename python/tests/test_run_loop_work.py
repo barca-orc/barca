@@ -1,6 +1,6 @@
 """What the run loop does to follow its nodes is counted, and stays a few things per node (#1237).
 
-The count is in the run loop (`barca-run` `execution.rs`, `OpenNodes::work`) and the coordinator
+The count is in the run loop (`barca-run` `execution/in_flight.rs`, `OpenNodes::work`) and the coordinator
 (`Coordinator::tag_work`), printed by `BARCA_TRACE_TIMING` as `run_loop_work W for N nodes read`.
 It is the same on every machine, so this holds at 50 and at 300 nodes what
 `scripts/perf-gate.py` holds at 20,000.
