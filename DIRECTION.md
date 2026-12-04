@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-12-04, with 0.55.0 releasing; release milestones reconciled through 0.57.0. The pinned
+Last updated: 2026-12-04, after v0.55.0; release milestones reconciled through 0.57.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -115,7 +115,7 @@ lists the views are still given every view. Not measured: a pipeline of the repo
 the extra upload processes against a real object store. The benchmark refresh did not ship with
 it (it is in 0.55.0). The CI memory gate was raised to 20,480 KiB for this release (#1231).
 
-**0.55.0, the 2026 time zone rules and the benchmarks (releasing 2026-12-04).** `barca serve
+**0.55.0, the 2026 time zone rules and the benchmarks (shipped 2026-12-04).** `barca serve
 --timezone <name>` reads release 2026f of the zone database, from one table of bytes, which
 also takes about 1.7 MB off every barca process and puts the CI memory gate back at
 19,531 KiB (#1231, #1234). Every benchmark re-measured in one pass, with a scale suite
@@ -207,7 +207,7 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.52.0 | 2026-12-03 | Breaking: `DD_TRACE_SAMPLE_RATE` samples step traces. Time outside the steps on a server: history removed while its runs are active, changed-page backups, queue and capacity-wait timings, a drain that lets steps finish, per-node freshness evidence, 40-45% less coordinator heap per step. Memory estimates and an opt-in memory budget | part of #1082, #1160, #951, #845, #654 and #655; #1152 (items 1 and 2), #1129 |
 | 0.53.0 | 2026-12-03 | The from-scratch run, first part: a recorder thread, steps that start when their inputs are done inside a phase, one rename per batched key, one request per small upload, an end of run that says what it waits for. One artifact directory per asset; a parallel cold status read | part of #1192, #1220 item 4, part of #656 |
 | 0.54.0 | 2026-12-03 | The from-scratch run, second part: steps that start across phases and key for key, faster small uploads and batched receipts at the end of a run, checkpoint uploads beside the run, `barca sql` opens only the views a query names. `barca.toml` is TOML 1.1 | part of #1192, part of #1160, #1220 item 2, #1224 |
-| 0.55.0 | releasing 2026-12-04 | `barca serve --timezone` on the 2026f zone database, about 1.7 MB less memory in every process and the memory gate back at 19,531 KiB; every benchmark re-measured, with a scale suite | #1231, #1234, #1236 |
+| 0.55.0 | 2026-12-04 | `barca serve --timezone` on the 2026f zone database, about 1.7 MB less memory in every process and the memory gate back at 19,531 KiB; every benchmark re-measured, with a scale suite | #1231, #1234, #1236 |
 | 0.56.0 | planned | Cleanup and modularization, no features; the from-scratch regression of 0.54.0 on a large unpartitioned DAG | #1239, #1237 |
 | 0.57.0 | planned | Partition scale on disk and in memory: pack files, bounded windows in the coordinator, the waits left between steps | #1218, #655, #656 (the rest), #1192 (the rest) |
 | 0.58.0 | planned, no milestone yet | Working against a cache: a last-known SQL view, `barca try`, `barca status --disk` | #1220 (items 1 and 3) |
