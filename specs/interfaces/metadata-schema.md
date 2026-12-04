@@ -404,7 +404,7 @@ lock and stops with `busy`. `VACUUM`, the only way the file shrinks, runs only u
 `live_run`, `nothing_eligible`, `vacuum_deferred` or null. A CLI command trims as before. A pass that freed nothing backs off from 1 to 30
 minutes. Eviction counts the database and its log as at most this share, so a large file never evicts
 artifacts that fit. Connections set `journal_size_limit` to 64 MiB, so a checkpoint hands back a large log.
-Conformance: the tests in `metadata_size.rs`.
+Conformance: the tests in `metadata_size/tests.rs`.
 
 A version-1 database written by an earlier release that lacks an additive column or index of
 this release (these, or `bytes_changed`) gains them when it is opened for writing

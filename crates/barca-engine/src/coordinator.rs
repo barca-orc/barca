@@ -407,6 +407,12 @@ pub struct Coordinator {
     tag_open: HashMap<Tag, usize>,
     /// Tags whose items are all terminal, not yet taken by [`Self::take_closed`].
     closed: Vec<Tag>,
+    /// The tags made since [`Self::take_closed`] last looked: one of them may have been given
+    /// no item, and only these are looked at, never every open tag (#1237).
+    unchecked: Vec<Tag>,
+    /// Tags looked at by the calls a run makes for every node that ends
+    /// ([`Self::take_closed`], [`Self::open_tags`]): [`Self::tag_work`].
+    tag_work: u64,
     /// The tags made since [`Self::take_loaded`] was last called, with their node.
     loaded: Vec<(Tag, String)>,
     /// The item of each display id that is loaded and not released: a later load resolves
@@ -558,6 +564,8 @@ impl Coordinator {
             tag_items: HashMap::new(),
             tag_open: HashMap::new(),
             closed: Vec::new(),
+            unchecked: Vec::new(),
+            tag_work: 0,
             loaded: Vec::new(),
             by_display: HashMap::new(),
             foreign: HashSet::new(),
@@ -743,6 +751,7 @@ impl Coordinator {
         self.next_tag += 1;
         self.tag_open.insert(tag, 0);
         self.tag_items.insert(tag, Vec::new());
+        self.unchecked.push(tag);
         self.loaded.push((tag, node.to_string()));
         tag
     }
@@ -781,17 +790,25 @@ impl Coordinator {
     /// The tags whose items all became terminal since this was last called, in the order
     /// they closed. A tag with no item (every key of its node was left out) closes at once.
     pub fn take_closed(&mut self) -> Vec<Tag> {
-        let empty: Vec<Tag> = self
-            .tag_open
-            .iter()
-            .filter(|(_, open)| **open == 0)
-            .map(|(tag, _)| *tag)
-            .collect();
-        for tag in empty {
-            self.tag_open.remove(&tag);
-            self.closed.push(tag);
+        // A tag gets its items in the load that made it, and one that has items closes in
+        // `terminal`. So the only tags to find here are those made since the last call, which
+        // keeps this off the open tags: it is called once for every node that ends.
+        for tag in std::mem::take(&mut self.unchecked) {
+            self.tag_work += 1;
+            if self.tag_open.get(&tag) == Some(&0) {
+                self.tag_open.remove(&tag);
+                self.closed.push(tag);
+            }
         }
         std::mem::take(&mut self.closed)
+    }
+
+    /// How many tags [`Self::take_closed`] and [`Self::open_tags`] have looked at. A run
+    /// reads its nodes as they end, so this stays near the number of nodes loaded; it grew
+    /// with their square while each call walked the open tags (#1237). The run reports it
+    /// (`BARCA_TRACE_TIMING`, `run_loop_work`) and `scripts/perf-gate.py` holds it.
+    pub fn tag_work(&self) -> u64 {
+        self.tag_work
     }
 
     /// Whether a tag is open: something loaded is not over.
@@ -801,7 +818,10 @@ impl Coordinator {
 
     /// The tags that have not closed: what a run that ends early (cancelled, a pool that
     /// failed) still reads the finished items of.
-    pub fn open_tags(&self) -> Vec<Tag> {
+    ///
+    /// It walks every open tag: for the end of a run, not for each node that ends (#1237).
+    pub fn open_tags(&mut self) -> Vec<Tag> {
+        self.tag_work += self.tag_open.len() as u64;
         let mut tags: Vec<Tag> = self.tag_open.keys().copied().collect();
         tags.sort();
         tags

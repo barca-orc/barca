@@ -1737,6 +1737,39 @@ fn a_node_closes_when_its_keys_are_terminal_and_a_load_is_released_alone() {
     assert!(c.is_finished());
 }
 
+/// #1237: the run asks for the closed tags once for every node that ends, with every other
+/// node of the load still open. Asking looks only at the tags made since it last asked (one
+/// of them may have no item, and closes there), never at every open tag: 20,000 nodes ending
+/// one by one are 20,000 tags looked at, not 200 million.
+#[test]
+fn asking_for_closed_tags_does_not_walk_the_open_ones() {
+    let n = 20_000;
+    let mut c = Coordinator::new();
+    let items: Vec<ItemId> = (0..n)
+        .map(|i| c.add_item(dummy_step_id(&format!("n{i}")), spec("n"), vec![]))
+        .collect();
+    let tags: Vec<Tag> = c.take_loaded().into_iter().map(|(tag, _)| tag).collect();
+    assert_eq!(tags.len(), n);
+    for (item, tag) in items.iter().zip(&tags) {
+        assert!(c.next_ready().is_some());
+        c.on_item_completed(*item);
+        assert_eq!(c.take_closed(), vec![*tag]);
+    }
+    assert!(!c.has_open());
+    assert_eq!(c.tag_work(), n as u64);
+
+    // A tag that was given no item (every key of its node was left out) closes when asked.
+    let empty = c.open_tag("left_out");
+    let other = c.add_item(dummy_step_id("other"), spec("other"), vec![]);
+    assert_eq!(c.take_closed(), vec![empty]);
+    assert!(c.take_closed().is_empty());
+    assert!(c.has_open());
+    c.next_ready();
+    c.on_item_completed(other);
+    assert_eq!(c.take_closed().len(), 1);
+    assert!(!c.has_open());
+}
+
 /// A `parallel()` branch counts toward its caller's node (#1192): the node is not over while
 /// a branch runs.
 #[test]
