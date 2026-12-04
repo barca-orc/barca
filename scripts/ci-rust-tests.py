@@ -97,7 +97,7 @@ READERS = [
         "source": "crates/barca-service/src/helper_launch_tests.rs",
         "tests": ["every_helper_launch_forwards_resolved_storage_options"],
         "paths": [
-            "crates/barca-engine/src/io_loop/lifecycle.rs",
+            "crates/barca-engine/src/runtime/python.rs",
             "crates/barca-store/src/backup.rs",
             "crates/barca-store/src/store_inspect.rs",
             "crates/barca-store/src/transfer/client.rs",

@@ -39,7 +39,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("parse.rs", "partial", "Python's functools.partial"),
     (
-        "io_loop.rs",
+        "runtime/python.rs",
         "blocked",
         "the worker protocol's `blocked` frame type",
     ),

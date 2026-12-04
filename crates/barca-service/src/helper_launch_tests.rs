@@ -10,7 +10,7 @@
 fn every_helper_launch_forwards_resolved_storage_options() {
     for (source, module) in [
         (
-            include_str!("../../barca-engine/src/io_loop/lifecycle.rs"),
+            include_str!("../../barca-engine/src/runtime/python.rs"),
             "barca._worker",
         ),
         (
