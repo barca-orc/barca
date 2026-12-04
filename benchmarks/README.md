@@ -355,32 +355,31 @@ process tree, the run JSON's `timings`, `outside_steps_s` (wall minus `timings.s
 and the load average. A command that fails, passes `--timeout` (3600 s) or takes the machine
 under `--min-free-gib` (4) of available memory is stopped and recorded as `failed`.
 
-What the sizes cost on the reference machine (2026-12-03, pool 8; RESULTS.md has every number):
+What the sizes cost on the reference machine (2026-12-03, 0.54.0, pool 8; RESULTS.md has every number):
 | Project | Cold `get` | Everything else `measure.py` runs on it | Coordinator memory | Disk |
 |---|---:|---|---:|---:|
 | `dag --nodes 2000` | 4 s | under a second each | 50 MiB | 2k files, 4 MB |
 | `dag --nodes 10000` | 10–22 s | 1–5 s each | 220 MiB | 10k files, 21 MB |
-| `dag --nodes 50000` | 2 min | 25–70 s each | 1 GiB | 50k files, 106 MB |
-| `dag --nodes 100000 --width 100` | 3 min | 1.5–2.5 min each | 2.8 GiB | 100k files, 212 MB |
-| `partitions --keys 100000 --collect` | 30–50 s | seconds; the `gc` phase 2 min | 1 GiB | 200k files, 1 GB allocated |
-| `partitions --keys 300000 --collect` | 3–4 min | seconds to 20 s; the `gc` phase 8 min | 3.3 GiB (4 GiB in `gc`) | 600k files, 3.2 GB allocated |
-| `partitions --keys 1000000 --collect` | 8 min | `status` 30 s, `incremental` and `bump` 1 min each; `gc` not run | 10.9 GiB (13.8 GiB with workers) | 2M files, 2.4 GB of data |
+| `dag --nodes 50000` | 2 min | 20–40 s each | 1 GiB | 50k files, 106 MB |
+| `dag --nodes 100000 --width 100` | 7 min | 2.5 min each | 2.8 GiB | 100k files, 212 MB |
+| `partitions --keys 100000 --collect` | 30–50 s | seconds; the `gc` phase 2 min | 0.9 GiB | 200k files, 0.2 GB |
+| `partitions --keys 300000 --collect` | 2.5–4 min | seconds to 25 s; the `gc` phase 8 min | 2.8 GiB (3.8 GiB in `gc`) | 600k files, 0.7 GB |
+| `partitions --keys 1000000 --collect` | 8 min | `status` 30 s, `incremental` and `bump` over 1 min each; `gc` not run | 9.3 GiB (12.5 GiB with workers) | 2M files, 2.3 GB |
 | `batched --keys 100000` | 15 s–2 min | under a second | 0.5 GiB | 100k files, 0.2 GB |
-| `batched --keys 500000` | 1.5 min | 1–3 s | 2.8 GiB | 500k files, 1 GB |
+| `batched --keys 500000` | 2 min | 1–3 s | 2.5 GiB | 500k files, 1 GB |
 | `batched --keys 1000000 --variant dict` | 3.5 min | 3–8 s | 5.3 GiB | 1M files, 1.2 GB |
 | `fanin --keys 100000` | 1 min | under 3 s | 1.5 GiB | 303k files, 0.3 GB |
-| `issue1192` | 1 min | under 10 s | 0.8 GiB | 145k files, 0.2 GB |
-| `issue1192 --remote file://DIR` | 8 min | about a second | 1.7 GiB | 145k files, 1.0–1.4 GB with the store |
+| `issue1192` | 40 s | under 5 s | 0.7 GiB | 145k files, 0.2 GB |
+| `issue1192 --remote file://DIR` | 50 s (8–10 min before 0.54.0) | about a second | 1.0 GiB | 145k files, 0.45 GB with the store |
 
 The `batched` and `issue1192` projects import DuckDB, pyarrow and pandas in their steps: the
 barca under test needs them beside it (`--extras test` has them; a PyPI wheel in its own venv
 needs `uv pip install duckdb pyarrow pandas`). Sizes above these were not run: a cold run holds
-about 11 KB of coordinator memory per key and per partitioned asset, so 1M keys of two assets
-needs 14 GB free, and planning grows faster than the node count (100k nodes: 80 s of every
+9 to 11 KB of coordinator memory per key, so 1M keys of two assets needs 13 GB free, and planning grows faster than the node count (100k nodes: 80 to 140 s of every
 command).
 
-Before a size above these: a cold run writes one directory and one file per key and per
-partitioned asset (1M keys × 2 assets is 2M files and 2M directories), so check free inodes as
+Before a size above these: a cold run writes one file per key and per partitioned asset (1M
+keys × 2 assets is 2M files; before 0.53.0 also 2M directories), so check free inodes as
 well as bytes (`df -i`), and keep the scratch directory off `/tmp` when it is a tmpfs.
 
 ## Every benchmark

@@ -10,9 +10,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Documentation
 
-- **Benchmarks re-measured on 0.52.0, and a scale suite (#1192).** `benchmarks/RESULTS.md` is
-  now one pass on one machine and one build (main after #1217, release profile, 2026-12-03)
-  with the load beside each number; the earlier passes moved to `benchmarks/HISTORY.md`
+- **Benchmarks re-measured, and a scale suite (#1192).** `benchmarks/RESULTS.md` is now one
+  pass on one machine (2026-12-03, release profile: main after #1217, and 0.54.0 for the scale
+  suite) with the load beside each number; the earlier passes moved to `benchmarks/HISTORY.md`
   unchanged. `benchmarks/scale` generates projects of a chosen size (unpartitioned DAGs to
   100,000 nodes, partitioned assets to 1,000,000 keys, batched steps with empty keys,
   `partitions_from` and `collect()` fan-ins, the shape of the run in #1192) and records, per

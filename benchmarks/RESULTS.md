@@ -1,22 +1,132 @@
 # Benchmark results
 
-Every number here was measured on 2026-12-03, on one machine, from one build:
+Every number here was measured on 2026-12-03, on one machine, from two builds of main:
 
-- **barca**: 0.52.0 at `815e79b5` (main, 0.52.0 plus #1217), `maturin develop --uv --release`
-  (the release profile, fat LTO: what wheels ship). "0.39.4", "0.51.1" and "0.52.0" in a
-  comparison are the PyPI wheels of those versions.
+- **`815e79b5`** (0.52.0 plus #1217), where the pass started and where most of it was taken:
+  every section below unless it says 0.54.0.
+- **0.54.0** (`593324a0`), which main reached during the pass (#1221 artifact directories,
+  #1222 and #1226 steps across phases, #1227 the end of a run with a store). The scale suite,
+  the fixed-cost comparison and the merge gate were run again on it:
+  [0.54.0 against `815e79b5`](#0540-against-815e79b5) has both builds side by side, and is the
+  place to read what is true of main now. The framework comparison and the other harnesses
+  were not repeated on 0.54.0.
+
+Both are `maturin develop --uv --release` (the release profile, fat LTO: what wheels ship).
+"0.39.4", "0.51.1" and "0.52.0" in a comparison are the PyPI wheels of those versions.
+
 - **Machine**: AMD Ryzen AI Max+ 395 (16 cores, 32 threads), 62 GiB, Fedora 44, Linux 7.2.8,
   btrfs on NVMe. Python 3.14.8, DuckDB 2.0.1, pyarrow 26.0.1, hyperfine 2.0.0.
 - **Load**: the machine was shared with other builds all day. The 1-minute load average is
   beside each group of numbers; it ranged from 3 to 60 during the runs recorded here (runs taken
-  above that were thrown away and repeated). Read a wall time together with its load: the same
-  command was measured at 10 s (load 11) and 26 s (load 29). Ratios within one table hold
-  better than absolute times, and CPU time and peak memory do not move with load.
+  above that were thrown away and repeated, except where a row says otherwise). Read a wall
+  time together with its load: the same command was measured at 10 s (load 11) and 26 s
+  (load 29). Ratios within one table hold better than absolute times, and CPU time and peak
+  memory do not move with load.
 
 Earlier passes, on other machines and versions, are in [HISTORY.md](HISTORY.md), unchanged.
 [What was not re-run](#not-re-run-in-this-pass) lists the sections of it that still stand as the
 latest measurement. [Findings](#findings) lists what these numbers show that is not filed
-anywhere yet.
+anywhere yet, and which of them 0.54.0 already answers.
+
+## 0.54.0 against `815e79b5`
+
+`benchmarks/scale` (described under [Scale suite](#scale-suite)), pool 8 (pool 4 for the #1192
+shape), one cold run per cell unless it says otherwise. Raw rows:
+[`scale/results/2026-12-03-0.54.0.jsonl`](scale/results/2026-12-03-0.54.0.jsonl).
+
+### The shape of #1192, with and without a store
+
+Back to back, load 5 to 16.
+
+| | `815e79b5` | 0.54.0 |
+|---|---:|---:|
+| Local, cold `get` | 43.4 s | 40.2 s |
+| `file://` store, cold `get` | 588 s | 48.1 s |
+| of it `steps` / `record` / `publish` / `backup` | 403 / 180 / 2.2 / 0.7 s | 42.9 / 3.3 / 0.3 / 0.3 s |
+| Coordinator / tree peak, store | 1,555 / 2,780 MiB | 1,034 / 2,385 MiB |
+| Cached `get`, store | 0.74-0.82 s (earlier run) | 0.53 s |
+| `status --json`: local / store | 5.2 s / 0.9 s (earlier run) | 4.8 s / 0.64 s |
+| Disk after the cold run, store beside it | 989 MB, 8 backup objects | 450 MB, 4 backup objects |
+| Directories after the cold run, local | 144,766 | 28,631 |
+
+With a store, 0.54.0 is 12 times faster on this shape and within 8 s of the local run. On
+`815e79b5` the time went to waiting on the metadata database: the trace counted 35 holds of its
+lock for 316 s in total in an earlier run of the same project.
+
+### Unpartitioned DAGs: slower on 0.54.0
+
+`generate.py dag --shape layered`, the two builds alternating, load 4 to 10.
+
+| Nodes | Build | Cold `get` | `plan` | `start` | `steps` | Cached `get` |
+|---:|---|---:|---:|---:|---:|---:|
+| 10,000 | `815e79b5` | 10.2 s | 0.93 s | 7.4 s | 1.5 s | 1.03 s |
+| 10,000 | 0.54.0 | 10.0 s | 0.79 s | 6.5 s | 2.4 s | 1.03 s |
+| 20,000 | `815e79b5` (2 runs) | 19.8, 23.3 s | 2.8, 2.6 s | 13.5, 17.2 s | 3.0, 2.9 s | 3.3, 3.2 s |
+| 20,000 | 0.54.0 (2 runs) | 35.6, 25.0 s | 2.7, 2.8 s | 25.1, 14.0 s | 7.2, 7.4 s | 3.2, 3.4 s |
+| 50,000 | `815e79b5` (2 runs) | 59.2, 72.2 s | 16.2, 16.7 s | 34.0, 45.8 s | 7.5, 8.1 s | 18.0, 18.9 s |
+| 50,000 | 0.54.0 (2 runs) | 119, 126 s | 16.2, 16.5 s | 63.6, 70.2 s | 37.2, 37.6 s | 18.6, 19.0 s |
+| 100,000 (layers of 100) | `815e79b5` | 180 s | 79.0 s | 82.0 s | 15.6 s | 91.6 s |
+| 100,000 (layers of 100) | 0.54.0 | 435 s | 130 s | 97.9 s | 203 s | 146 s |
+
+The time in steps grew 1.6 times at 10,000 nodes, 2.5 times at 20,000, 4.8 times at 50,000 and
+13 times at 100,000: it was linear in the node count on `815e79b5` and is not on 0.54.0. At
+50,000 nodes the start of the run is also about 30 s slower in both pairs. Planning and the
+cached `get` are the same at 10,000 to 50,000; the two 100,000-node rows were taken two hours
+apart, one run each, so their `plan` difference is not established. `status --json` at 50,000
+on 0.54.0: 41.6 s cold, 39.8 s warm, 1,014 MiB, at load 17 (the `815e79b5` figure was taken at
+load 140 and is not comparable). 0.54.0 writes two directories per unpartitioned asset
+(10,005 files in 20,006 directories) where `815e79b5` wrote one.
+
+### Partitioned assets
+
+| | `815e79b5` | 0.54.0 |
+|---|---:|---:|
+| 100,000 keys, cold `get` (back to back, load 5) | 30.8 s, 1,048 MiB | 30.9 s, 907 MiB |
+| 100,000 keys, 10 keys added | 5.6 s, 715 MiB | 5.7 s, 686 MiB |
+| 100,000 keys, directories after the cold run | 200,007 | 523 |
+| 300,000 keys, cold `get` | 262 s (load 26), 3,288 MiB | 141 s (load 22), 2,765 MiB |
+| 300,000 keys, 10 keys added | 17.2 s, 2,149 MiB | 23.5 s, 2,059 MiB |
+| 300,000 keys, `--dry-run` / `status` | 6.8 s / 7.8-9.1 s, 1,824 MiB | 5.5 s / 8.4-8.5 s, 1,820 MiB |
+| 300,000 keys, `gc --max-size off` / `--max-size 1` | 44.1 s / 63.1 s | 73.0 s / 109 s |
+| 300,000 keys, directories left after `gc --max-size 1` | 600,027 | 525 |
+| 1,000,000 keys, cold `get` | 451 s, 10,860 MiB (tree 13,785) | 488 s, 9,293 MiB (tree 12,492) |
+| 1,000,000 keys, of it `record` | 40.7 s | 63.5 s |
+| 1,000,000 keys, cached `get` | 1.9 s | 2.5 s |
+| 1,000,000 keys, `--dry-run` / `status` | 17.2 s / 29.9 s, 6,225 MiB | 18.8 s / 29.8 s, 6,209 MiB |
+| 1,000,000 keys, 10 keys added | 69.2 s, 7,225 MiB | 74.0 s, 6,920 MiB |
+| 1,000,000 keys, files / directories | 2,000,005 / 2,000,007 | 2,000,005 / 523 |
+
+Except for the first three rows the two columns were taken hours apart, one run each, so only
+the memory and the directory counts are comparisons; the times say that nothing here moved by
+a large factor. gc at 300,000 keys took longer on 0.54.0 in its one run (it now removes the
+emptied directories); gc at 100,000 keys took 12.0 and 19.2 s on 0.54.0 against 11.4 and 25.2 s.
+
+### Batched steps and fan-ins
+
+| | `815e79b5` | 0.54.0 |
+|---|---:|---:|
+| batched relation, 100,000 keys, alternating, 2 runs each (load 5-10) | 15.5, 15.1 s | 16.2, 16.4 s |
+| batched relation, 500,000 keys, back to back (load 6) | 89.8 s, `record` 7.3 s, 2,840 MiB | 110 s, `record` 11.6 s, 2,491 MiB |
+| batched dict, 100,000 keys | 14.1 s (load 37) | 20.3 s (load 28) |
+| fan-in, 100,000 keys | 54.8 s, 1,512 MiB (load 26) | 66.7 s, 1,295 MiB (load 25) |
+
+The 500,000-key pair is one run each; a second 0.54.0 run two hours earlier took 122 s with
+`record` 14.9 s.
+
+### Fixed cost and the merge gate
+
+Interleaved, 10 runs each, pool 16, load 3 to 4:
+
+| Pipeline | 0.39.4 | 0.52.0 | `815e79b5` | 0.54.0 |
+|---|---:|---:|---:|---:|
+| trivial | 47.2 ms (44.6-53.2) | 59.8 ms (56.7-66.0) | 60.2 ms (56.7-67.4) | 63.4 ms (56.3-74.1) |
+| chain_100 | 111.3 ms (102-132) | 125.2 ms (123-138) | 123.9 ms (117-151) | 127.2 ms (115-131) |
+| fan_out_500_50ms | 1.730 s (1.722-1.746) | 2.180 s (2.160-2.194) | 2.163 s (2.146-2.174) | 2.165 s (2.152-2.178) |
+
+`scripts/perf-gate.py` on 0.54.0: all budgets met. Trivial wall median 55.4 ms (51.5-58.7),
+coordinator CPU 10.6 ms, coordinator peak 17,404 KiB (16,268 KiB on `815e79b5`; the limit is
+20,480 KiB since #1232); one key of 5,000 changed 12.9 ms of coordinator CPU and 17,460 KiB;
+history `plan_reasons` 1.7 ms.
 
 ## Framework comparison
 
@@ -60,6 +170,8 @@ The Airflow harnesses, the `*_server` variants, the Docker harness (`benchmarks/
 
 ### Across versions
 
+A second round, with 0.54.0, is under [0.54.0 against `815e79b5`](#0540-against-815e79b5).
+
 `benchmarks/lib/interleave.py`: the versions run in alternating rounds, 2 warmups and 10 runs
 each, cores 16-31, pool 16, so load falls on all of them alike. Median (min to max), load 21 to 24.
 
@@ -72,11 +184,11 @@ each, cores 16-31, pool 16, so load falls on all of them alike. Median (min to m
 | partitioned_10k | 2.01 s (1.84-3.22) | 2.07 s (1.92-2.59) | 2.04 s (1.91-2.79) | 2.00 s (1.92-2.47) |
 
 Between 0.39.4 and 0.51.1 the one-asset run gained about 14 ms and `fan_out_500_50ms` 0.44 s
-(25%); 0.51.1, 0.52.0 and main are within noise of each other. See [Findings](#findings).
+(25%); 0.51.1, 0.52.0 and `815e79b5` are within noise of each other. See [Findings](#findings).
 
 ### The gate and the profile
 
-`scripts/perf-gate.py` (what the merge queue runs), load 9 to 15: all budgets met.
+`scripts/perf-gate.py` (what the merge queue runs) on `815e79b5`, load 9 to 15: all budgets met.
 
 | Measure | Result | Budget |
 |---|---:|---:|
@@ -94,14 +206,14 @@ fan_out_500_50ms 1.385 s.
 
 ## Scale suite
 
-`benchmarks/scale` (new in this pass): `generate.py` writes a project of a given size,
+Everything in this section is `815e79b5`. `benchmarks/scale` (new in this pass): `generate.py` writes a project of a given size,
 `measure.py` runs it and records, per command, the wall time, the coordinator's own peak
 resident memory (`VmHWM`; never the workers), the peak of the whole process tree, the run
 JSON's `timings` and the disk it leaves. Nothing in a generated step computes or sleeps, so
 these are barca's own costs. Pool 8 unless stated. Where three runs were taken the median is
 given; cold runs and everything at 1M keys, 500k keys and 100k nodes are single runs. The raw
 rows, one JSON object per command, are in
-[`scale/results/2026-12-03.jsonl`](scale/results/2026-12-03.jsonl).
+[`scale/results/2026-12-03-815e79b5.jsonl`](scale/results/2026-12-03-815e79b5.jsonl).
 
 "Outside the steps" is the wall time minus `timings.steps_seconds`: planning, starting the run,
 recording, publishing and the backup.
@@ -246,8 +358,8 @@ Pool 4. One cold run per row.
 
 | Store | Version | Cold `get` | `steps` | `publish` | `record` | Phases | Coordinator / tree peak | Load |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| none (local) | main | 66.2 s | 58.5 s | 0.1 s | 5.9 s | 5 | 844 / 2,088 MiB | 24 |
-| `file://` | main | 485 s | 294 s | 180 s | 8.4 s | 5 | 1,670 / 3,141 MiB | 20 |
+| none (local) | `815e79b5` | 66.2 s | 58.5 s | 0.1 s | 5.9 s | 5 | 844 / 2,088 MiB | 24 |
+| `file://` | `815e79b5` | 485 s | 294 s | 180 s | 8.4 s | 5 | 1,670 / 3,141 MiB | 20 |
 | `file://` | 0.52.0 | 462 s | 360 s | 90.7 s | 9.1 s | 33 | 1,167 / 2,579 MiB | 28 |
 | `file://` | 0.51.1 | 468 s | 390 s | 67.6 s | 8.1 s | 33 | 1,654 / 3,018 MiB | 12 |
 
@@ -257,28 +369,29 @@ With a store: cached `get` 0.74 to 0.87 s on all three versions, of which the me
 403 MiB. Disk after the cold run: 144,764 files and 144,766 directories, 206 MB locally; with
 the store beside it, 1.0 to 1.4 GB.
 
-#1217 took the plan from 33 phases to 5 and the time in steps from 360 to 294 s; the time
-publishing to the store after the steps rose from 91 to 180 s, so the run as a whole did not
-get faster. `--work` (steps that take time) was not run.
+#1217 took the plan from 33 phases to 5 and the time in steps from 360 to 294 s, and the run as
+a whole did not get faster: the rest went to the store. 0.54.0 removes that (48 s; see
+[0.54.0 against `815e79b5`](#0540-against-815e79b5)). `--work` (steps that take time) was not
+run.
 
 `benchmarks/phase_barriers` (pool 4, 3 runs): `chains` 4.36 s wall against 4.25 s by declared
 inputs alone, 1 phase; `keys` 14.4 s against 9.0 s, 1 phase (the pool was busy 3.99 of 4 the
 whole time: the bound is the pool, not a barrier); `hard` 5.43 s against 4.25 s, 4 phases.
 `benchmarks/proof_interference`: 0.14 s in both cases.
 
-### main against 0.52.0 at scale
+### `815e79b5` against 0.52.0 at scale
 
 Alternating, two rounds; the first at load 11 to 26, the second at 27 to 34.
 
-| Cold `get` | 0.52.0 | main | 0.52.0 | main |
+| Cold `get` | 0.52.0 | `815e79b5` | 0.52.0 | `815e79b5` |
 |---|---:|---:|---:|---:|
 | partitions, 100,000 keys with fan-in | 52.1 s | 32.2 s | 53.0 s | 46.2 s |
 | batched relation, 50,000 keys | 10.0 s | 8.0 s | 14.8 s | 12.6 s |
 | fan-in, 20,000 keys | 9.4 s | 7.2 s | 14.0 s | 12.7 s |
 | layered DAG, 10,000 nodes | 10.4 s | 10.1 s | 26.7 s | 26.0 s |
 
-The 10,000-node plan is 201 phases on 0.52.0 and 1 on main; a cached `get` of it spends 0.35 to
-0.53 s in `steps` on 0.52.0 and 0.06 to 0.09 s on main.
+The 10,000-node plan is 201 phases on 0.52.0 and 1 on `815e79b5`; a cached `get` of it spends
+0.35 to 0.53 s in `steps` on 0.52.0 and 0.06 to 0.09 s on `815e79b5`.
 
 ## Partition domains
 
@@ -372,8 +485,34 @@ on another machine).
 Measured by `serve_ticks.py` above (9.0 KB of metadata per tick, flat server memory), and by
 `benchmarks/planning_pipeline/bench_status.py` (373 nodes, 500,000 history rows, a 1.17 GB
 database): `GET /state` 1.23 s; while a writer ran, the slowest `/health` 1.2 ms, `/assets`
-9.5 ms, `/groups` 0.8 ms. The 300-asset and 3,000-run figures this section used to carry
-(HISTORY.md, "Bounded run records" and "Read routes") were not reproduced: see below.
+9.5 ms, `/groups` 0.8 ms.
+
+### Read routes at 300 assets and 200,000 keys
+
+`benchmarks/read_routes/bench.sh` (seeded in 11 min: two full `get`s 139 s, 2,000 runs 523 s),
+load 5 to 13. Cold / warm / with `If-None-Match`:
+
+| Route | Bytes | Cold | Warm | 304 |
+|---|---:|---:|---:|---:|
+| `/state` | 522,637 | 2,918 ms | 4 ms | 4 ms |
+| `/nodes` | 595,048 | 1,731 ms | 7 ms | 6 ms |
+| `/history` | 2,192,524 | 233 ms | 213 ms | 213 ms |
+| `/plan` | 11,519 | 138 ms | 111 ms | 108 ms |
+| `/stats/retailer_sales`, `/assets/retailer_sales` | 1,109, 1,021 | 605, 677 ms | 634, 640 ms | 643, 644 ms |
+| `/assets/retail_056/schema` | 1,322 | 179 ms | 43 ms | 42 ms |
+| `/runs?limit=100` | 89,945 | 7 ms | 6 ms | 5 ms |
+| `/health`, `/project`, `/assets`, `/groups`, `/schedule`, `/list`, `/history?limit=20`, `/stats/retail_056`, `/assets/retail_056`, `/runs/{id}`, `/runs/{id}/logs`, `/logs/{id}` | 2 to 77,913 | 0 to 4 ms | 0 to 3 ms | 0 to 4 ms |
+
+`/state` right after a run 1,009 ms, 3 s later 6 ms. `barca status --json`: locally 1,026 ms
+first and 663 ms median, with `--server` 18 and 19 ms. `barca list --json`: 309 ms locally,
+8 ms with `--server`. `barca stats retailer_sales --json`: 646 ms locally, 669 ms with `--server`.
+
+### Read routes during a run over many partitioned nodes
+
+`benchmarks/wide_partitions/bench.sh` (1,000 nodes, 2,764,896 materializations, 3,000 runs),
+load 6 to 7: `status` 44.1 s cold and 30.9 s warm; the first `GET /state` 27.0 s, the next
+1.0 s. During a run of 460,816 steps (63.4 s): the slowest `/runs` 1.03 s over 28 answers, the
+slowest `/runs/{run_id}` 1.36 s over 43, the slowest `/state` 2.08 s over 19.
 
 ### Metadata backup
 
@@ -408,13 +547,9 @@ pass; the idle-memory part needs a writable cgroup and printed nothing.
 
 These sections of [HISTORY.md](HISTORY.md) remain the latest measurement of what they cover:
 
-- **Read routes at 300 assets** (`benchmarks/read_routes`) and **wide partitions**
-  (`benchmarks/wide_partitions`): both harnesses read `status` from the top level of
-  `GET /runs/{id}`, which moved under `run`; they stopped there on the first attempt (after
-  seeding: `read_routes` printed its route table first, `wide_partitions` 2,764,896
-  materializations). The harnesses are fixed; whether the re-run finished is in the pull request
-  that added this file.
 - Airflow, the `*_server` framework variants, the Docker harness, `framework_partitions`.
+- `benchmarks/end_of_run` and `benchmarks/sql_startup`, added on main during this pass with their
+  own measurements (HISTORY.md, 0.54.0).
 - `benchmarks/store_inspection` (needs a second binary to compare with) and the MinIO runs of
   `planning_pipeline`; every remote-store number here used a `file://` store on the same disk.
 - The partition sort (#721) and the batched-partition call counts of 0.39.4.
@@ -422,58 +557,82 @@ These sections of [HISTORY.md](HISTORY.md) remain the latest measurement of what
 
 ## Findings
 
-Not filed anywhere. Each has the command that reproduces it; `S` is a scratch directory on a
-real disk, `B` the barca binary, and `G`/`M` are `benchmarks/scale/generate.py` and
-`measure.py` run with `.venv/bin/python` and `BARCA_BIN=$B`.
+Not filed anywhere. Each says whether it holds on 0.54.0 and has the command that reproduces
+it; `S` is a scratch directory on a real disk, `B` the barca binary, and `G`/`M` are
+`benchmarks/scale/generate.py` and `measure.py` run with `.venv/bin/python` and `BARCA_BIN=$B`.
 
-1. **Starting a run costs about 0.7 to 2 ms of wall time per unpartitioned node, before any step
-   runs.** `timings.start_seconds` on a first run: 3.1 s at 2,000 nodes, 6.9 to 17.6 s at
-   10,000, 68 to 81 s at 50,000, 82 s at 100,000, with about 0.3 ms of CPU per node; it moves
-   with disk load. On 1,000 nodes the trace mark `db_run_started` came at 1.23 s (0.39.4),
-   1.83 s (0.51.1), 1.88 s (0.52.0) and 1.45 s (main), so it is old. `record_definitions`
-   (`crates/barca-db/src/db/materializations.rs`) inserts each new definition as its own
-   statement outside a transaction: one commit per node. A second run pays 0.2 to 2 s.
+**New on 0.54.0**
+
+1. **Running a large unpartitioned DAG from scratch got slower between `815e79b5` and 0.54.0,
+   and the more nodes the worse.** `timings.steps_seconds`, alternating builds at load 4 to 10:
+   3.0 against 7.3 s at 20,000 nodes, 7.8 against 37.4 s at 50,000 (two runs each, within 0.6 s
+   of each other), 15.6 against 203 s at 100,000 (one run each). The start of the run at 50,000
+   nodes also went from 34 to 46 s to 64 to 70 s. Partitioned and batched projects did not move.
+   The commits between the two builds that touch how steps start are #1222 and #1226.
+   `$G dag $S/d --nodes 50000 && $M $S/d --phases cold --repeats 1` with each binary.
+2. **An unpartitioned asset now has two directories** (10,005 files in 20,006 directories at
+   10,000 nodes; one each before #1221). `$M $S/d --phases cold,disk`
+
+**Still true on 0.54.0**
+
+3. **Starting a run costs about 0.7 to 2 ms of wall time per unpartitioned node, before any step
+   runs.** `timings.start_seconds` on a first run: 3.1 s at 2,000 nodes, 6.5 to 17.6 s at
+   10,000, 34 to 81 s at 50,000, 82 to 98 s at 100,000, with about 0.3 ms of CPU per node; it
+   moves with disk load. On 1,000 nodes the trace mark `db_run_started` came at 1.23 s
+   (0.39.4), 1.83 s (0.51.1), 1.88 s (0.52.0) and 1.45 s (`815e79b5`), so it is old.
+   `record_definitions` (`crates/barca-db/src/db/materializations.rs`) inserts each new
+   definition as its own statement outside a transaction: one commit per node. A second run
+   pays 0.1 to 3 s.
    `$G dag $S/d --nodes 10000 && cd $S/d && BARCA_TRACE_TIMING=1 $B get sink main.py --json`
-2. **Planning is superlinear in unpartitioned nodes.** `plan_seconds`: 0.09 s at 2,000, 0.9 to
-   1.2 s at 10,000, 3.0 s at 20,000, 23 s at 50,000, 79 to 88 s at 100,000 (the last with layers
-   of 100 instead of 50). A fully cached `get` of 100,000 nodes takes 92 s, all of it planning,
-   and 2.5 GiB. `$G dag $S/d --nodes 50000 && $M $S/d --phases cold,noop,plan`
-3. **`status --json` of a large unpartitioned project is slow and large.** 3 to 5 s and 16 MB
-   of JSON at 10,000 nodes, 6 to 8 s and 32 MB at 20,000, 94 to 147 s, 160 MB and 2.6 GiB at
-   100,000. `$M $S/d --phases cold,status`
-4. **Adding or changing 10 keys of a large `batch=` domain costs seconds and gigabytes, while
-   doing nothing costs neither.** 5.4 s / 715 MiB at 100,000 keys, 17.2 s / 2.1 GiB at 300,000,
-   69 s / 7.2 GiB at 1,000,000, for 22 step executions; the cached `get` beside it is 0.18 to
-   1.9 s at 16 MiB. The keyed, unbatched pipeline of `benchmarks/keyed_partitions` does one
+4. **Planning is superlinear in unpartitioned nodes.** `plan_seconds`: 0.09 s at 2,000, 0.8 to
+   1.2 s at 10,000, 2.6 to 3.0 s at 20,000, 16 to 23 s at 50,000, 79 to 140 s at 100,000 (the
+   last with layers of 100 instead of 50). A fully cached `get` of 100,000 nodes takes 92 to
+   146 s, all of it planning, and 2.5 GiB. `$G dag $S/d --nodes 50000 && $M $S/d --phases cold,noop,plan`
+5. **`status --json` of a large unpartitioned project is slow and large.** 2.2 to 5 s and 16 MB
+   of JSON at 10,000 nodes, 6 to 8 s and 32 MB at 20,000, 40 s and 80 MB at 50,000, 94 to 147 s,
+   160 MB and 2.6 GiB at 100,000 (the last on `815e79b5` only). `$M $S/d --phases cold,status`
+6. **Adding or changing 10 keys of a large `batch=` domain costs seconds and gigabytes, while
+   doing nothing costs neither.** 5.7 s / 686 MiB at 100,000 keys, 23.5 s / 2.1 GiB at 300,000,
+   74 s / 6.9 GiB at 1,000,000, for 22 step executions; the cached `get` beside it is 0.16 to
+   2.7 s at 16 MiB. The keyed, unbatched pipeline of `benchmarks/keyed_partitions` does one
    changed key of 200,000 in 0.33 s at 61 MB, so the cost is in the batched or fan-in path, not
    in the size of the domain. `$G partitions $S/p --keys 300000 --collect && $M $S/p --phases cold,incremental,bump`
-5. **A cold run's coordinator holds about 11 KB per key.** 1.0 GiB at 100,000 keys, 3.3 GiB at
-   300,000, 10.9 GiB at 1,000,000 (two partitioned assets); 5.3 GiB for one asset at 1,000,000.
-   `--dry-run` and `status` of the same domain hold 6 KB per key (6.2 GiB at 1,000,000) and take
-   17 and 30 s. Same command as 4 with `--phases cold,dry,status`.
-6. **With a store, the #1192-shaped run spends 6 to 7 times as long as without one, and #1217
-   moved time from the steps to the publish instead of removing it.** 66 s locally; 485 s with a
-   `file://` store on main (`publish` 180 s), 462 s on 0.52.0 (`publish` 91 s), 468 s on 0.51.1
-   (`publish` 68 s). One run each, so the 20 s between versions is noise; the 400 s between
-   local and store is not. `$G issue1192 $S/i --remote file://$S/i/store && $M $S/i --phases cold --pool 4`
-7. **`status` of the #1192 shape is slower without a store than with one.** 4.9 to 8.7 s and
-   403 MiB locally, 0.9 s and 75 MiB with a `file://` store, for the same 144,761 results.
-   `$G issue1192 $S/i && $M $S/i --phases cold,status --pool 4`
-8. **gc leaves one empty directory per key.** After `gc --max-size 1` on 300,000 keys: 7 files
-   and 600,027 directories. After evicting only the superseded generation `.barca` is larger
-   than before (452 to 478 MB at 100,000 keys): the metadata database grows by more than the
-   artifacts free when the artifacts are tiny. `$M $S/p --phases cold,gc`
-9. **The fixed cost of a run rose between 0.39.4 and 0.51.1 and has not come back.** Interleaved:
-   one asset 60.7 to 74.8 ms; `fan_out_500_50ms` on 16 workers 1.78 to 2.22 s (0.44 s over 500
-   steps, 0.9 ms per step). Main is level with 0.51.1. The merge gate did not see it: its
-   trivial budget is 150 ms. `benchmarks/lib/interleave.py out.json --runs 10 --warmup 2 --cmd "old=BARCA=<0.39.4>/barca benchmarks/fan_out_500_50ms/barca/run.sh" --cmd "new=BARCA=$B benchmarks/fan_out_500_50ms/barca/run.sh"`
-10. **`plain` early-cutoff rerun of 200,000 keys took twice its cold run** (299 s against 142 s,
+7. **A cold run's coordinator holds 9 to 11 KB per key.** 0.9 GiB at 100,000 keys, 2.8 GiB at
+   300,000, 9.3 GiB at 1,000,000 (two partitioned assets; 1.0, 3.3 and 10.9 GiB on
+   `815e79b5`). `--dry-run` and `status` of the same domain hold 6 KB per key (6.2 GiB at
+   1,000,000) and take 19 and 30 s. Same command as 6 with `--phases cold,dry,status`.
+8. **`status` of the #1192 shape is slower without a store than with one.** 4.0 to 4.8 s and
+   404 MiB locally, 0.6 to 1.2 s and 75 MiB with a `file://` store, for the same 144,761
+   results. `$G issue1192 $S/i && $M $S/i --phases cold,status --pool 4`, and again with
+   `--remote file://$S/i/store`.
+9. **Evicting tiny artifacts grows `.barca`.** After evicting only the superseded generation
+   it is larger than before (436 to 471 MB at 100,000 keys): the metadata database grows by
+   more than the artifacts free. gc of 300,000 keys took 73 s and 109 s in its one 0.54.0 run
+   against 44 s and 63 s before. `$M $S/p --phases cold,gc`
+10. **The fixed cost of a run rose between 0.39.4 and 0.51.1 and has not come back.**
+    Interleaved, twice: one asset 47 to 63 ms (61 to 78 ms at a higher load); `fan_out_500_50ms`
+    on 16 workers 1.73 to 2.17 s (0.44 s over 500 steps, 0.9 ms per step). 0.51.1, 0.52.0,
+    `815e79b5` and 0.54.0 are level. The merge gate did not see it: its trivial budget is 150 ms.
+    `benchmarks/lib/interleave.py out.json --runs 10 --warmup 2 --cmd "old=BARCA=<0.39.4>/barca benchmarks/fan_out_500_50ms/barca/run.sh" --cmd "new=BARCA=$B benchmarks/fan_out_500_50ms/barca/run.sh"`
+11. **A run that writes one file per key varies several-fold with other disk activity.** The
+    same batched step wrote a key in 0.11 ms and in 9.6 ms an hour apart. See "Batched steps".
+
+**Answered by 0.54.0**
+
+12. **With a store, the #1192-shaped run took 7 to 14 times as long as without one** (462 to
+    588 s against 43 to 66 s, on 0.51.1, 0.52.0 and `815e79b5` alike). 0.54.0: 48 s.
+    `$G issue1192 $S/i --remote file://$S/i/store && $M $S/i --phases cold --pool 4`
+13. **gc left one empty directory per key** (600,027 directories and 7 files after
+    `gc --max-size 1` on 300,000 keys). 0.54.0: 525 directories, and 523 for 2,000,005 files
+    after a cold run of 1,000,000 keys.
+
+**Measured on `815e79b5` only**
+
+14. **`plain` early-cutoff rerun of 200,000 keys took twice its cold run** (299 s against 142 s,
     400,002 steps each), at load 57 to 93 and once only. The scale suite's second generation at
-    300,000 keys was faster than its cold run, so this may be load. Unconfirmed.
+    300,000 keys was not slower than its cold run, so this may be load. Unconfirmed.
     `RUNS=1 KEYS=200000 MODES=plain benchmarks/asset_cutoff/bench.sh`
-11. **Two budgets are at their edge.** `benchmarks/perf/profile.py` measures 0.998 ms per step
+15. **Two budgets are at their edge.** `benchmarks/perf/profile.py` measures 0.998 ms per step
     against its 1.0 ms threshold. `compact_inspection.py` at 200,000 keys peaks at 103,088 KiB
     against its 97,656 KiB limit and fails. `.venv/bin/python benchmarks/perf/profile.py`;
     `KEYS=200000 BARCA_POOL_SIZE=2 PROJECT_DIR=$S/insp .venv/bin/python benchmarks/partition_audit/compact_inspection.py`
-12. **A run that writes one file per key varies several-fold with other disk activity.** The
-    same batched step wrote a key in 0.11 ms and in 9.6 ms an hour apart. See "Batched steps".
