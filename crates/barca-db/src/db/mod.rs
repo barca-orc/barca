@@ -639,6 +639,9 @@ fn handle_of_kept(path: &str, conn: &libsql::Connection, lock: FileLock) -> DbHa
 /// evict for). A connection whose lock is held (an operation of this process is using it, or
 /// another process is at work on the database) stays as it is: at exit that leaves the log
 /// to the next process to open the database, as after a crash.
+///
+/// Nothing here waits: the lock is tried once. An operation of this process that has ended
+/// has released it ([`FileLock`]), whatever copies of its descriptor a starting child holds.
 pub fn close_connections() {
     close_kept(|_| true);
 }
@@ -658,7 +661,7 @@ fn close_kept(which: impl Fn(&str) -> bool) {
     for path in paths {
         // The lock first: while it is held no operation has the connection, and none can
         // open another before this one has closed.
-        let Some(_lock) = fs::OpenOptions::new()
+        let Some(lock) = fs::OpenOptions::new()
             .write(true)
             .open(format!("{path}.lock"))
             .ok()
@@ -668,14 +671,21 @@ fn close_kept(which: impl Fn(&str) -> bool) {
         };
         let entry = OWNED.lock().unwrap().remove(&path);
         drop(entry);
+        release(&lock);
     }
 }
 
 /// The cross-process lock of one database, held: released when dropped (or when the process
 /// exits or crashes). How long it was held is counted ([`lock_holds`]).
+///
+/// Released, not only closed ([`release`]): a `flock` belongs to the open file, which every
+/// copy of the descriptor shares, and a child process another thread is starting has a copy
+/// of each from `fork` until `exec` closes it. A hold ended by closing alone lasted until
+/// then, so the lock of an operation that was over still looked held: [`close_connections`]
+/// skipped the database and `gc` measured `.barca/` with the log it meant to fold in (#1249).
 #[derive(Debug)]
 pub(crate) struct FileLock {
-    _file: fs::File,
+    file: fs::File,
     lock_path: String,
     /// The lock file's stamp when this hold began ([`Turn`]).
     stamp: Option<SystemTime>,
@@ -686,7 +696,7 @@ impl FileLock {
     fn held(file: fs::File, lock_path: String) -> Self {
         Self {
             stamp: stamp_of(&file),
-            _file: file,
+            file,
             lock_path,
             since: Instant::now(),
         }
@@ -695,6 +705,7 @@ impl FileLock {
 
 impl Drop for FileLock {
     fn drop(&mut self) {
+        release(&self.file);
         note_lock_hold(self.since.elapsed());
         let mut turns = TURNS.lock().unwrap();
         // One entry per database this process used; a test process uses thousands.
@@ -709,6 +720,12 @@ impl Drop for FileLock {
             },
         );
     }
+}
+
+/// End a hold of the lock `file` has, for every copy of its descriptor ([`FileLock`]). Best
+/// effort: closing the file, which follows, releases it too once no copy is left.
+fn release(file: &fs::File) {
+    let _ = file.unlock();
 }
 
 /// Taking turns. The lock is a `flock` that waiters poll, so a process that takes it again

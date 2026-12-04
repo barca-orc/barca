@@ -330,7 +330,7 @@ async fn a_holder_alone_never_pauses_between_holds() {
         let held = acquire_file_lock(&db_path, Duration::from_secs(1))
             .await
             .unwrap();
-        assert!(!waiter_seen(&held.lock_path, &held._file));
+        assert!(!waiter_seen(&held.lock_path, &held.file));
         drop(held);
     }
     // 200 turns given would be 1.6 s.

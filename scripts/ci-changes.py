@@ -81,6 +81,7 @@ DUCKDB1 = ALWAYS + [
     "python/barca/_sql_server.py",
     "python/barca/_sql_tables.py",
     "crates/barca-server/src/sql_query.rs",
+    "crates/barca-server/src/sql_query/tests.rs",
     "python/barca/_sinks.py",
     "python/barca/_batch.py",
     "python/barca/_artifacts.py",
