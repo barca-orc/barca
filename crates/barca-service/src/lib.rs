@@ -14,7 +14,8 @@
 //!   `partition_grid`, `key_query`, `history_filter`.
 //! - **Decisions** (`barca-decide`): `cache`, `freshness`, `schedule`, and `sizing`, the pool
 //!   size and capacity of a run.
-//! - **Storage** (`barca-store`): `gc`, `backup`, `transfer`, `ledger`, `pins`, `pauses`,
+//! - **Storage** (`barca-store`): `gc` (through this crate's `gc`, which hands eviction the
+//!   frontend's reader of `Manual` nodes), `backup`, `transfer`, `ledger`, `pins`, `pauses`,
 //!   `run_queue` (the server's queue rows), and the leaf types `results`, `envelope`, `text`
 //!   (sizes, spans and times as text) and `http`.
 //! - **Shared types** (`barca-model`): `config`, `model` and the root types `BarcaError`,
@@ -45,6 +46,7 @@
 pub mod cached;
 pub mod db;
 pub mod diagnostics;
+pub mod gc;
 pub mod loaded;
 pub mod outcome;
 pub mod queries;
@@ -107,7 +109,6 @@ pub use barca_proc::helper_proc;
 // The storage layer (`barca-store`).
 pub use barca_store::backup;
 pub use barca_store::envelope;
-pub use barca_store::gc;
 pub use barca_store::http;
 pub use barca_store::ledger;
 pub use barca_store::pauses;

@@ -85,9 +85,10 @@ barca-analysis (reads) are above barca-decide and never use each other; barca-se
 of them; barca-cli and barca-server use only barca-service, which re-exports what they name
 under its own paths (`barca_service::config`). The lower crates do not re-export each other: a
 module of barca-run names `barca_decide::cache`. barca-db, barca-store and barca-run link
-libsql; barca-decide and barca-service only in tests. barca-decide, barca-analysis and
-barca-compile take a `Dag` and use the Python frontend in tests only; a command that starts from
-files loads it in barca-service (`loaded`).
+libsql; barca-decide and barca-service only in tests. barca-store, barca-decide, barca-analysis
+and barca-compile use the Python frontend in tests only: the last three take a `Dag`, and
+barca-store's gc is handed the reader of `Manual` nodes (`gc::ManualNodes`); a command that
+starts from files loads it in barca-service (`loaded`).
 
 Cargo checks nothing between the modules of one crate, so each crate with an order keeps it in
 a test built on `barca_model::source_scan::module_graph`: rows in barca-store, barca-analysis,
