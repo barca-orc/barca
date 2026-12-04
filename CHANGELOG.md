@@ -29,6 +29,22 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   run is 16.5-16.9 MiB where it was 18.0-18.9 (a `fast` profile build, same machine), and the
   CI gate is back at the 19,531 KiB of the <20 MB target, from the 20,480 KiB of 0.54.0 (#1231).
 
+### Documentation
+
+- **Benchmarks re-measured, and a scale suite (#1192).** `benchmarks/RESULTS.md` is now one
+  pass on one machine (2026-12-03, release profile: main after #1217, and 0.54.0 for the scale
+  suite) with the load beside each number; the earlier passes moved to `benchmarks/HISTORY.md`
+  unchanged. `benchmarks/scale` generates projects of a chosen size (unpartitioned DAGs to
+  100,000 nodes, partitioned assets to 1,000,000 keys, batched steps with empty keys,
+  `partitions_from` and `collect()` fan-ins, the shape of the run in #1192) and records, per
+  command, wall time, the coordinator's peak memory, the time outside the steps, file count
+  and disk use. Fixed harnesses that no longer ran or measured something else: every
+  `bench.sh` exited 1 on success; `transfer_hash` called a removed function; `tree_discovery`
+  passed a shell redirect to hyperfine 2; the `asset_cutoff` and partitioned
+  `keyed_partitions` sensors returned `(True, value)`, which now means changed on every run;
+  `backup_cadence`, `read_routes`, `wide_partitions` and `serve_ticks.py` read run fields
+  that moved. The results list what the numbers show and what was not re-run.
+
 ## 0.54.0 (2026-12-03)
 
 ### Features

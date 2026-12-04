@@ -7,7 +7,7 @@
 # the native benchmarks/<name>/bench.sh path).
 #
 # Usage:
-#   benchmarks/docker/bench.sh                    # all 21 benchmarks
+#   benchmarks/docker/bench.sh                    # all 22 benchmarks
 #   benchmarks/docker/bench.sh trivial chain_100   # a subset
 #   benchmarks/docker/bench.sh scheduler_overhead  # the daemon/scheduler one (slow)
 #

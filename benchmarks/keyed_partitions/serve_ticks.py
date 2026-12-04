@@ -105,23 +105,23 @@ try:
             done = [
                 r
                 for r in runs
-                if r["id"] not in seen
+                if r["run_id"] not in seen
                 and r["status"] not in ("pending", "running")
                 and r["triggered_by"] == "schedule"
             ]
             if done:
-                seen.update(r["id"] for r in done)
+                seen.update(r["run_id"] for r in done)
                 run = done[0]
                 break
             time.sleep(0.2)
         if a.idle:
             time.sleep(a.idle)
         rss.append(rss_mb(server.pid))
-        view = json.loads(get(f"/runs/{run['id']}"))
-        measured.append(run["id"])
+        view = json.loads(get(f"/runs/{run['run_id']}"))["run"]
+        measured.append(run["run_id"])
         elapsed.append(view.get("elapsed_seconds") or 0.0)
         print(
-            f"{i:4d}  {run['id']:>12}  {view['status']:8} {elapsed[-1]:9.2f} "
+            f"{i:4d}  {run['run_id']:>12}  {view['status']:8} {elapsed[-1]:9.2f} "
             f"{db_bytes() / 1e6:8.2f} {rss[-1]:8d}",
             flush=True,
         )

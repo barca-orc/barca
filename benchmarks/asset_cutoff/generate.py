@@ -34,9 +34,11 @@ from barca import asset, partitions_from, sensor
 HERE = pathlib.Path(__file__).parent
 
 
+# A bare value, compared with the last one: `(True, value)` would report a change on every
+# poll and rerun `rates` (and, without cutoff, every key) when nothing moved.
 @sensor()
-def feed() -> tuple[bool, float]:
-    return True, float((HERE / "rate.txt").read_text())
+def feed() -> float:
+    return float((HERE / "rate.txt").read_text())
 
 
 @asset()

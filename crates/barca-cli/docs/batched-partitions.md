@@ -114,7 +114,7 @@ The function returns either:
   rewritten sorted, one extra pass over that key. Either way the sort about doubles the write:
   one key of a million rows and four columns took 102-112 ms against 53 ms unsorted with 32
   DuckDB threads, and 154-166 ms against 73 ms with 4; the extra pass took 101-103 ms and
-  136-149 ms (barca 0.39.4, DuckDB 2.0.0, `benchmarks/RESULTS.md`).
+  136-149 ms (barca 0.39.4, DuckDB 2.0.0, `benchmarks/HISTORY.md`).
 - **`sort_by=["col", ...]`** beside `batch=` (on `@asset` and `@task`, 0.51.1) sorts each key's
   rows by those columns only, in that order, instead of by every column. It applies to the
   tables DuckDB splits (a DuckDB relation, a polars or Arrow table); a dict and a pandas frame

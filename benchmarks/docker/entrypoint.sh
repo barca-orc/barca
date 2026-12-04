@@ -34,6 +34,7 @@ fi
 ALL_BENCHMARKS=(
     trivial
     chain_100
+    collect_fan_in
     deep_diamond
     etl_duckdb
     etl_duckdb_dataframes
