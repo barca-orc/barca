@@ -1481,8 +1481,11 @@ async fn the_last_steps_of_a_large_phase_are_not_packed_onto_one_worker() {
     let mut largest = 0;
     while coord.ready_count() > 0 {
         let ready = coord.ready_count();
-        let held: HashMap<usize, usize> =
-            pool.workers.iter().map(|(&w, h)| (w, h.leases.len())).collect();
+        let held: HashMap<usize, usize> = pool
+            .workers
+            .iter()
+            .map(|(&w, h)| (w, h.leases.len()))
+            .collect();
         pool.assign_ready(&mut coord, &cost, &cancel).await;
         for (wid, handle) in &pool.workers {
             if held[wid] == 0 {
@@ -1509,8 +1512,14 @@ async fn the_last_steps_of_a_large_phase_are_not_packed_onto_one_worker() {
             handle.batch_open &= !handle.leases.is_empty();
         }
     }
-    assert!(largest > 1, "50 ms steps are leased several at a time while many are ready");
-    assert_eq!(largest_at_the_end, 1, "the last steps of 100 are not a trivial workload");
+    assert!(
+        largest > 1,
+        "50 ms steps are leased several at a time while many are ready"
+    );
+    assert_eq!(
+        largest_at_the_end, 1,
+        "the last steps of 100 are not a trivial workload"
+    );
     pool.shutdown().await;
 }
 

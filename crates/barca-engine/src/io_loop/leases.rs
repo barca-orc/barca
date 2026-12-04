@@ -376,8 +376,7 @@ impl WorkerPool {
         // those already dispatched. The last ready steps of a large phase are not a trivial
         // workload to pack into two pulls: one worker ran ten 50 ms steps in turn while the
         // rest of the pool had nothing to do (#1253).
-        let backlog =
-            coord.remaining_count().saturating_sub(remaining) + self.steps_dispatched;
+        let backlog = coord.remaining_count().saturating_sub(remaining) + self.steps_dispatched;
         let k = cost
             .batch_size_with_backlog(&head_node, remaining, backlog, self.config.pool_size.max(1))
             .max(1);

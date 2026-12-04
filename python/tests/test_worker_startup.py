@@ -118,9 +118,8 @@ def test_a_worker_imports_no_module_that_is_not_listed():
     )
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
-    imported = {
-        name.split(".")[0] for name in done.stdout.split() if not name.startswith("_")
-    } - {"barca", "orjson"}
+    names = {name.split(".")[0] for name in done.stdout.split() if not name.startswith("_")}
+    imported = names - {"barca", "orjson"}
     # The interpreter imports some of the list itself before the worker does, so it is a
     # limit, not what must be found.
     assert imported <= WORKER_STARTUP_MODULES, (
