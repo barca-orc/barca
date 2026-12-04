@@ -123,7 +123,7 @@ the OpenAPI and CLI contract owners and their rules checked in
 `crates/barca-analysis/src/health.rs`. Also
 implemented: the server query route (#972: `POST /sql/query`, one `SELECT` over `barca.*`
 tables in a helper that can read no file, result or network resource, checked in
-`crates/barca-server/src/sql_query.rs` and `python/tests/test_sql_query_route.py`), the tick
+`crates/barca-server/src/sql_query/tests.rs` and `python/tests/test_sql_query_route.py`), the tick
 record (#960: the `schedule_ticks` table and its reads), from it
 `last_check` on every status node and the `checked_up_to_date` reason (#964: a node the read
 path cannot decide reads `ok` while the last tick's verdict stands), and the rollup (#955:
