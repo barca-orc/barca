@@ -114,7 +114,7 @@ membership/selection and freshness evidence need explicit responsibilities befor
 versions can publish concurrently.
 
 [Store synchronization](../../crates/barca-store/src/store_sync.rs),
-[transfer](../../crates/barca-store/src/transfer.rs), [pending uploads](../../crates/barca-db/src/pending_uploads.rs)
+[transfer](../../crates/barca-store/src/transfer/mod.rs), [pending uploads](../../crates/barca-db/src/pending_uploads.rs)
 and the [server ledger](../../crates/barca-store/src/ledger.rs) handle availability and sharing
 of completed artifacts. [Upload receipts](../../specs/interfaces/artifact-upload-receipts.md) protect producer
 upload evidence, not every downstream reader's input lifetime. [GC](../../crates/barca-store/src/gc/mod.rs)

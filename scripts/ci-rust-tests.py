@@ -100,7 +100,7 @@ READERS = [
             "crates/barca-engine/src/io_loop/lifecycle.rs",
             "crates/barca-store/src/backup.rs",
             "crates/barca-store/src/store_inspect.rs",
-            "crates/barca-store/src/transfer.rs",
+            "crates/barca-store/src/transfer/client.rs",
         ],
     },
     # barca-service: a read model's record, printed by the renderer above it.

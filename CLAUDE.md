@@ -52,6 +52,8 @@ python/barca/           ← `ls python/barca` is the truth; one line each:
   _range_cache.py       ← The range-read cache filesystem over a store (bounded, evicted as leftovers)
   _signing.py           ← Signed URLs for S3, GCS and Azure (`barca.signed_url`)
   _transfer.py          ← Artifact transfer helper (local dir ↔ remote store, background)
+  _transfer_requests.py ← The transfer helper's open requests: one reply each, the attempt timeout's watchdog
+  _transfer_lanes.py    ← The transfer helper's other processes (`--lane`) sharing its small uploads, their framing
   _state.py             ← Metadata backups in the store, store checks for `barca status` (RFC-0009)
   _sinks.py             ← Dataset sinks: `@sink("exports/scored/")` writes a Hive-partitioned dataset
   _duckdb.py            ← DuckDB connections for steps that take or return relations
@@ -117,7 +119,7 @@ module gets a row there; a handler takes the sub-state it uses (`State<Reads>`),
      the next worker that has nothing leased
    - No DB access — Rust owns all persistence
    - Artifacts are always local; with a remote store, `python -m barca._transfer` (one per run,
-     driven by `transfer.rs` over its own UDS) uploads them in the background and fetches
+     driven by `transfer/` over its own UDS) uploads them in the background and fetches
      cache hits this machine lacks (evicted locally, or recorded by a server's ledger) before
      they are read. The store is this machine's backup and read-through cache; sharing means a
      server (`barca docs server-mode`)

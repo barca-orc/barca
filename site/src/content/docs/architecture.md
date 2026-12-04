@@ -46,7 +46,7 @@ crates/
     io_loop.rs, wire.rs       worker pool, leased batches; compact wire tables
     cost.rs                   measured step cost and batch sizing
   barca-store/src/            what is kept on disk, in the store and in one feature's tables
-    transfer.rs, backup.rs    remote store: artifact transfer, and backups of the metadata DB
+    transfer/, backup.rs      remote store: artifact transfer, and backups of the metadata DB
     store_sync.rs             a run's link to the store: upload results, fetch remote inputs, wait at the end
     gc/, ledger.rs, pins.rs   the cache limit; a server's ledger; pinned inputs
     results.rs                what a command returns (serde types shared by the CLI and the server)
