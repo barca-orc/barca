@@ -134,7 +134,8 @@ pub use barca_db::db::{
 // them (a dependency's `cfg(test)` items do not reach its dependents).
 #[doc(hidden)]
 pub use barca_db::db::{
-    create_run, db_guard, finish_run, insert_logs, is_read_view, open_conn, persist_outputs,
+    create_run, db_guard, finish_run, insert_logs, is_read_view, isolate_thread, open_conn,
+    persist_outputs,
 };
 
 /// What a command does with the metadata DB as it ends: the connections this process kept
