@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+- Internal: the modules of barca-decide and barca-run have a checked dependency order and no longer form a cycle (#1239); no behavior change.
+
 ### Bug Fixes
 
 - **`barca serve --timezone <name>` follows the 2026 rules of the zones that changed.** Named

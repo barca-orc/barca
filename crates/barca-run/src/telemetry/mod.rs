@@ -330,6 +330,14 @@ fn failing() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     FAILING.get_or_init(Default::default)
 }
 
+/// The exception a step failure carries, as (type, message, traceback): see
+/// [`barca_db::db::split_exception`]. The type is what groups errors in a telemetry backend.
+pub(crate) fn exception_of(
+    error: &barca_compile::dispatch::StepError,
+) -> (String, String, Option<String>) {
+    barca_db::db::split_exception(&error.error_type, &error.message, &error.traceback)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +357,67 @@ mod tests {
             assert!(build(name).is_some(), "{name} is listed but not built");
         }
         assert!(build("nope").is_none());
+    }
+}
+
+#[cfg(test)]
+mod exception_tests {
+    use super::*;
+
+    fn worker_error(message: &str) -> barca_compile::dispatch::StepError {
+        barca_compile::dispatch::StepError {
+            error_type: "WorkerError".to_string(),
+            message: message.to_string(),
+            traceback: String::new(),
+            phase: None,
+            attempts: 1,
+            started_unix_ns: None,
+            elapsed_seconds: None,
+        }
+    }
+
+    #[test]
+    fn the_exception_type_message_and_frames_are_separated() {
+        let (ty, msg, stack) = exception_of(&worker_error(
+            "ValueError: cannot publish\n  File \"p.py\", line 3, in publish\n    raise ValueError(\"cannot publish\")",
+        ));
+        assert_eq!(
+            (ty.as_str(), msg.as_str()),
+            ("ValueError", "cannot publish")
+        );
+        assert_eq!(
+            stack.as_deref(),
+            Some("  File \"p.py\", line 3, in publish\n    raise ValueError(\"cannot publish\")")
+        );
+    }
+
+    #[test]
+    fn a_message_that_quotes_a_traceback_stays_whole() {
+        let (ty, msg, stack) = exception_of(&worker_error(
+            "RuntimeError: bad config:\n  File \"/etc/x.conf\" is missing\nplease fix\n  File \"p.py\", line 9, in load\n    raise RuntimeError(m)",
+        ));
+        assert_eq!(ty, "RuntimeError");
+        assert_eq!(
+            msg,
+            "bad config:\n  File \"/etc/x.conf\" is missing\nplease fix"
+        );
+        assert_eq!(
+            stack.as_deref(),
+            Some("  File \"p.py\", line 9, in load\n    raise RuntimeError(m)")
+        );
+    }
+
+    #[test]
+    fn an_error_without_frames_or_a_python_type_is_passed_through() {
+        let mut upload = worker_error("upload to s3://b/x failed: ConnectionError: reset");
+        upload.error_type = "UploadError".to_string();
+        let (ty, msg, stack) = exception_of(&upload);
+        assert_eq!(ty, "UploadError");
+        assert_eq!(msg, "upload to s3://b/x failed: ConnectionError: reset");
+        assert_eq!(stack, None);
+        assert_eq!(
+            exception_of(&worker_error("worker disconnected")).0,
+            "WorkerError"
+        );
     }
 }

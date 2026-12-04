@@ -648,8 +648,7 @@ impl Dispatch {
 
     /// The report of a step that failed for good.
     fn failed_report(&self, failure: &barca_compile::dispatch::StepFailure) -> StepReport {
-        let (error_type, error_message, error_traceback) =
-            crate::persist::exception_of(&failure.error);
+        let (error_type, error_message, error_traceback) = super::exception_of(&failure.error);
         let now = barca_model::time::unix_nanos(std::time::SystemTime::now()) as u64;
         // From the first attempt's start to the failure, retries and backoff inside.
         let (start, duration) = match (failure.error.started_unix_ns, failure.error.elapsed_seconds)

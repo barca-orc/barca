@@ -21,6 +21,8 @@ mod layering_tests;
 #[doc(hidden)]
 pub mod plan_reasons;
 #[doc(hidden)]
+pub mod plan_tally;
+#[doc(hidden)]
 pub mod predict;
 #[doc(hidden)]
 pub mod recover;
@@ -31,3 +33,6 @@ pub mod sizing;
 pub mod evidence;
 
 pub mod inspection;
+
+#[doc(hidden)]
+pub mod pin;

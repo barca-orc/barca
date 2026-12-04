@@ -271,7 +271,7 @@ pub(crate) async fn read_as_held(
             pin.run_hash.clone(),
             db::success_at(cache, base, &pin.run_hash).await?,
         ),
-        None if crate::freshness::pins_itself(dag, base) => {
+        None if crate::pin::pins_itself(dag, base) => {
             let latest = db::latest_success(cache, base).await?;
             (latest.run_hash, latest.output)
         }
@@ -315,7 +315,7 @@ pub struct DecideState {
     // Monotonic: only this component can insert, and no key is removed during a run.
     run_hashes: HashMap<String, String>,
     /// Why the steps decided to run so far run (#925, [`crate::plan_reasons`]).
-    pub plan_tally: crate::plan_reasons::PlanTally,
+    pub plan_tally: crate::plan_tally::PlanTally,
     expected_steps: BTreeMap<String, BTreeSet<String>>,
     /// Keys a dry run predicts would run, per base id (display ids): every one, not the
     /// report's preview, for a node's key grid (`GET /assets/{name}/partitions/grid`).
@@ -341,7 +341,7 @@ pub struct DecideState {
     /// by display id.
     pub read_sensors: HashMap<String, OutputRef>,
     /// `Manual` nodes read as they are in this run (RFC-0008), by base id.
-    pub pinned: HashMap<String, crate::freshness::Pin>,
+    pub pinned: HashMap<String, crate::pin::Pin>,
     partition_pins: Option<BTreeMap<String, db::AssetPin>>,
     /// Under a tick: the scheduled node. Every other task fires only when it is out of date.
     pub tick: Option<String>,
@@ -843,10 +843,10 @@ pub async fn decide_step(
                     Some(cache) => db::success_at(cache, &id, &pin.run_hash).await,
                     None => None,
                 }
-                .ok_or_else(|| barca_model::BarcaError::Usage(crate::freshness::pin_lost(&id)))?;
+                .ok_or_else(|| barca_model::BarcaError::Usage(crate::pin::pin_lost(&id)))?;
                 state.pinned.insert(
                     id,
-                    crate::freshness::Pin {
+                    crate::pin::Pin {
                         run_hash: pin.run_hash.clone(),
                         output,
                         stale: false,
@@ -1249,7 +1249,7 @@ pub async fn refresh_scope(
     policy: &CachePolicy,
     plan: &barca_compile::planner::ExecutionPlan,
     cache: &CacheReader,
-    held: &HashMap<String, crate::freshness::Pin>,
+    held: &HashMap<String, crate::pin::Pin>,
     pins: &[db::AssetPin],
     selection: Option<&barca_compile::selection::PartitionSelection>,
 ) -> Result<Vec<String>, barca_model::BarcaError> {

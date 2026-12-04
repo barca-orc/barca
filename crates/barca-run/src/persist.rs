@@ -8,7 +8,6 @@ pub(crate) use barca_db::recording;
 pub(crate) use recording::RunLedger;
 use recording::write_terminal_ledger;
 
-use barca_compile::dispatch;
 use barca_db::db;
 use barca_model::BarcaError;
 use barca_model::dag::Dag;
@@ -608,12 +607,6 @@ async fn record_steps_with_until(
     .await
 }
 
-/// The exception a step failure carries, as (type, message, traceback): see
-/// [`db::split_exception`]. The type is what groups errors in a telemetry backend.
-pub(crate) fn exception_of(error: &dispatch::StepError) -> (String, String, Option<String>) {
-    db::split_exception(&error.error_type, &error.message, &error.traceback)
-}
-
 /// Group resolved ids consistently in APM. The run ledger retains the
 /// original target spelling for CLI/history compatibility.
 pub(crate) fn canonical_job(target_ids: &[&str]) -> String {
@@ -757,7 +750,8 @@ pub(crate) fn telemetry_report(
         seen.insert(barca_model::StepId::parse(node_id).base_id().to_string());
     }
     for failure in l.all_failures {
-        let (error_type, error_message, error_traceback) = exception_of(&failure.error);
+        let (error_type, error_message, error_traceback) =
+            crate::telemetry::exception_of(&failure.error);
         let (step_start, step_duration) = match (
             failure.error.started_unix_ns,
             failure.error.elapsed_seconds,
@@ -878,7 +872,7 @@ async fn upsert_cost_estimates(
 #[cfg(test)]
 mod persist_tests {
     use super::*;
-    use barca_compile::dispatch::OutputRef;
+    use barca_compile::dispatch::{self, OutputRef};
     use std::collections::HashSet;
     use std::time::Instant;
 
@@ -2432,68 +2426,6 @@ sys.exit(_state.main())
             bad.start_unix_ns.abs_diff(started + 750_000_000) < 1_000,
             "{}",
             bad.start_unix_ns
-        );
-    }
-}
-
-#[cfg(test)]
-mod telemetry_report_tests {
-    use super::*;
-
-    fn worker_error(message: &str) -> dispatch::StepError {
-        dispatch::StepError {
-            error_type: "WorkerError".to_string(),
-            message: message.to_string(),
-            traceback: String::new(),
-            phase: None,
-            attempts: 1,
-            started_unix_ns: None,
-            elapsed_seconds: None,
-        }
-    }
-
-    #[test]
-    fn the_exception_type_message_and_frames_are_separated() {
-        let (ty, msg, stack) = exception_of(&worker_error(
-            "ValueError: cannot publish\n  File \"p.py\", line 3, in publish\n    raise ValueError(\"cannot publish\")",
-        ));
-        assert_eq!(
-            (ty.as_str(), msg.as_str()),
-            ("ValueError", "cannot publish")
-        );
-        assert_eq!(
-            stack.as_deref(),
-            Some("  File \"p.py\", line 3, in publish\n    raise ValueError(\"cannot publish\")")
-        );
-    }
-
-    #[test]
-    fn a_message_that_quotes_a_traceback_stays_whole() {
-        let (ty, msg, stack) = exception_of(&worker_error(
-            "RuntimeError: bad config:\n  File \"/etc/x.conf\" is missing\nplease fix\n  File \"p.py\", line 9, in load\n    raise RuntimeError(m)",
-        ));
-        assert_eq!(ty, "RuntimeError");
-        assert_eq!(
-            msg,
-            "bad config:\n  File \"/etc/x.conf\" is missing\nplease fix"
-        );
-        assert_eq!(
-            stack.as_deref(),
-            Some("  File \"p.py\", line 9, in load\n    raise RuntimeError(m)")
-        );
-    }
-
-    #[test]
-    fn an_error_without_frames_or_a_python_type_is_passed_through() {
-        let mut upload = worker_error("upload to s3://b/x failed: ConnectionError: reset");
-        upload.error_type = "UploadError".to_string();
-        let (ty, msg, stack) = exception_of(&upload);
-        assert_eq!(ty, "UploadError");
-        assert_eq!(msg, "upload to s3://b/x failed: ConnectionError: reset");
-        assert_eq!(stack, None);
-        assert_eq!(
-            exception_of(&worker_error("worker disconnected")).0,
-            "WorkerError"
         );
     }
 }
