@@ -120,6 +120,7 @@ async fn prepare<'p>(
             session.request.python,
             &mut session.state.next_call,
             &session.started.cancel,
+            session.request.frontend.labels,
         )
         .await;
         if session.started.cancel.is_cancelled() {

@@ -59,6 +59,32 @@ pub(super) fn blocked_steps(
         .collect()
 }
 
+/// Load the graph of a run started from files with the frontend's loader, on the blocking
+/// pool, with cancellation reaching its resolver subprocesses.
+async fn load_dag(
+    load: LoadDag,
+    file_args: &[String],
+    python: &std::path::Path,
+    until: barca_model::process::Until<'_>,
+) -> Result<Dag, BarcaError> {
+    let files = file_args.to_vec();
+    let py = python.to_path_buf();
+    let cancel = until.cancel.cloned();
+    let deadline = until.deadline;
+    tokio::task::spawn_blocking(move || {
+        load(
+            &files,
+            &py,
+            barca_model::process::Until {
+                cancel: cancel.as_ref(),
+                deadline,
+            },
+        )
+    })
+    .await
+    .map_err(|e| BarcaError::Other(format!("DAG analysis task failed: {e}")))?
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_run(
     supplied_dag: Option<std::sync::Arc<Dag>>,
@@ -76,7 +102,8 @@ pub(super) async fn prepare_run(
     let dag = match supplied_dag {
         Some(dag) => dag,
         None => std::sync::Arc::new(
-            build_dag_until(
+            load_dag(
+                request.frontend.load,
                 file_args,
                 python,
                 barca_model::process::Until::cancelled(&request.interrupt.cancel),

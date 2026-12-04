@@ -44,6 +44,7 @@
 // `<name>/mod.rs`) points at `<name>/tests.rs`, which starts with `use super::*;`.
 
 pub mod cached;
+pub mod commands;
 pub mod db;
 pub mod diagnostics;
 pub mod gc;
@@ -145,7 +146,6 @@ pub use barca_analysis::status;
 pub(crate) use barca_analysis::views;
 
 // The run orchestrator (`barca-run`).
-pub use barca_run::commands;
 pub(crate) use barca_run::execution;
 pub use barca_run::telemetry;
 
