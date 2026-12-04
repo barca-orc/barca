@@ -579,7 +579,9 @@ async fn execute_started(
     drop(session);
     // The cache size limit after a run: evict if `.barca/` is over its limit. What the run
     // produced, read or returns is never evicted.
-    executed.result.cache = barca_store::gc::after_command(cfg, &own, pin.as_ref()).await;
+    executed.result.cache =
+        barca_store::gc::after_command(cfg, &own, pin.as_ref(), barca_python::manual::manual_nodes)
+            .await;
     if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
         let waits = db::lock_waits();
         barca_model::errln!(

@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// The reader the commands pass: the Python frontend's.
+const MANUAL: ManualNodes = barca_python::manual::manual_nodes;
+
 /// A project root with an initialized metadata DB.
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -92,7 +95,9 @@ impl Fixture {
             env: None,
             ..Default::default()
         };
-        gc_in(&self.project, MaxSize::Off, &opts).await.unwrap()
+        gc_in(&self.project, MANUAL, MaxSize::Off, &opts)
+            .await
+            .unwrap()
     }
 }
 
@@ -213,7 +218,7 @@ async fn the_check_after_a_command_keeps_what_the_command_produced_and_read() {
         recorded: files.iter().cloned().collect(),
         ..Default::default()
     };
-    let report = check_in(&f.project, MaxSize::Bytes(1), &own, None)
+    let report = check_in(&f.project, MANUAL, MaxSize::Bytes(1), &own, None)
         .await
         .unwrap()
         .unwrap();
@@ -318,10 +323,16 @@ async fn backup_growth_does_not_evict_artifacts_and_unrelated_files_still_count(
     std::fs::write(&backup, vec![0; initial as usize * 10]).unwrap();
     let limit = initial * 2;
     assert!(
-        check_in(&f.project, MaxSize::Bytes(limit), &Own::default(), None)
-            .await
-            .unwrap()
-            .is_none()
+        check_in(
+            &f.project,
+            MANUAL,
+            MaxSize::Bytes(limit),
+            &Own::default(),
+            None
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
     let result = f.gc(MaxSize::Bytes(limit), false).await;
     assert!(result.size_bytes > limit && result.budget_before_bytes < result.target_bytes.unwrap());
@@ -357,7 +368,7 @@ async fn legacy_quota_evidence_is_not_reused_with_the_new_budget_meaning() {
         wrote_nothing: true,
         ..Default::default()
     };
-    let result = check_in(&f.project, MaxSize::Bytes(1), &own, None)
+    let result = check_in(&f.project, MANUAL, MaxSize::Bytes(1), &own, None)
         .await
         .unwrap()
         .unwrap();
@@ -691,7 +702,7 @@ async fn under_the_limit_the_check_after_a_command_does_not_walk() {
     assert!(read_state(&f.project).is_none());
     // The first check walks: there is no correction yet.
     assert!(
-        check_in(&f.project, limit, &Own::default(), None)
+        check_in(&f.project, MANUAL, limit, &Own::default(), None)
             .await
             .unwrap()
             .is_none()
@@ -700,7 +711,7 @@ async fn under_the_limit_the_check_after_a_command_does_not_walk() {
     state.surveyed_at -= 60;
     write_state(&f.project, &state);
     assert!(
-        check_in(&f.project, limit, &Own::default(), None)
+        check_in(&f.project, MANUAL, limit, &Own::default(), None)
             .await
             .unwrap()
             .is_none()
@@ -713,7 +724,7 @@ async fn under_the_limit_the_check_after_a_command_does_not_walk() {
     state.surveyed_at -= SURVEY_EVERY.as_secs();
     write_state(&f.project, &state);
     assert!(
-        check_in(&f.project, limit, &Own::default(), None)
+        check_in(&f.project, MANUAL, limit, &Own::default(), None)
             .await
             .unwrap()
             .is_none()
@@ -728,7 +739,7 @@ async fn a_protected_working_set_is_rechecked_without_waiting_for_growth() {
         recorded: files.iter().cloned().collect(),
         ..Default::default()
     };
-    let first = check_in(&f.project, MaxSize::Bytes(1), &own, None)
+    let first = check_in(&f.project, MANUAL, MaxSize::Bytes(1), &own, None)
         .await
         .unwrap();
     assert_eq!(first.unwrap().evicted_files, 1);
@@ -737,7 +748,7 @@ async fn a_protected_working_set_is_rechecked_without_waiting_for_growth() {
     state.surveyed_at -= 60;
     write_state(&f.project, &state);
     // Nothing more can go yet, but protection evidence must be recomputed each pass.
-    let again = check_in(&f.project, MaxSize::Bytes(1), &own, None)
+    let again = check_in(&f.project, MANUAL, MaxSize::Bytes(1), &own, None)
         .await
         .unwrap();
     assert_eq!(again.unwrap().evicted_files, 0);
@@ -819,7 +830,7 @@ async fn a_command_that_wrote_nothing_skips_the_check_the_last_one_passed() {
     };
     // Surveys, finds the cache under the limit, and records that.
     assert!(
-        check_in(&f.project, limit, &wrote, None)
+        check_in(&f.project, MANUAL, limit, &wrote, None)
             .await
             .unwrap()
             .is_none()
@@ -827,7 +838,7 @@ async fn a_command_that_wrote_nothing_skips_the_check_the_last_one_passed() {
     // Grown past the limit behind the check's back (another process, say).
     std::fs::write(f.root().join(".barca/grown"), vec![b'x'; 50_000]).unwrap();
     assert!(
-        check_in(&f.project, limit, &nothing, None)
+        check_in(&f.project, MANUAL, limit, &nothing, None)
             .await
             .unwrap()
             .is_none(),
@@ -836,14 +847,14 @@ async fn a_command_that_wrote_nothing_skips_the_check_the_last_one_passed() {
     // Under another limit it is checked.
     let lower = MaxSize::Bytes(total + 20_000);
     assert!(
-        check_in(&f.project, lower, &nothing, None)
+        check_in(&f.project, MANUAL, lower, &nothing, None)
             .await
             .unwrap()
             .is_some()
     );
     // A command that wrote something is checked, and finds the growth.
     assert!(
-        check_in(&f.project, limit, &wrote, None)
+        check_in(&f.project, MANUAL, limit, &wrote, None)
             .await
             .unwrap()
             .is_some()
@@ -905,7 +916,7 @@ async fn after_the_database_is_replaced_the_next_check_finds_the_old_files() {
     let a = f.result("p.py:a", "h1", 4000, "2026-10-01 00:00:00").await;
     let limit = MaxSize::Bytes(f.total().await + 1000);
     assert!(
-        check_in(&f.project, limit, &Own::default(), None)
+        check_in(&f.project, MANUAL, limit, &Own::default(), None)
             .await
             .unwrap()
             .is_none()
@@ -920,7 +931,7 @@ async fn after_the_database_is_replaced_the_next_check_finds_the_old_files() {
     forget_survey_in(&f.project);
     // A smaller limit: without a fresh walk the estimate would count no results at all.
     let limit = MaxSize::Bytes(2000);
-    let report = check_in(&f.project, limit, &Own::default(), None)
+    let report = check_in(&f.project, MANUAL, limit, &Own::default(), None)
         .await
         .unwrap()
         .unwrap();
@@ -982,7 +993,9 @@ async fn a_file_another_environment_names_is_not_a_leftover() {
         env: Some(barca_model::config::DEFAULT_ENV.to_string()),
         ..Default::default()
     };
-    let result = gc_in(&f.project, MaxSize::Off, &opts).await.unwrap();
+    let result = gc_in(&f.project, MANUAL, MaxSize::Off, &opts)
+        .await
+        .unwrap();
     assert!(result.evicted.is_empty(), "{result:?}");
     assert!(f.exists(&rel));
 }
@@ -1033,6 +1046,7 @@ async fn a_survey_keeps_the_store_checks_and_each_store_has_its_own() {
 
     check_in(
         &f.project,
+        MANUAL,
         MaxSize::Bytes(u64::MAX / 2),
         &Own::default(),
         None,
@@ -1336,7 +1350,7 @@ async fn a_budgeted_pass_never_runs_vacuum_and_backs_off_until_gc() {
         metadata_max_size: share,
     };
     let fifty = limits(Some(MaxSize::Bytes(50_000_000)));
-    check_in(&f.project, fifty, &Own::default(), None)
+    check_in(&f.project, MANUAL, fifty, &Own::default(), None)
         .await
         .unwrap();
     let passes = read_state(&f.project).map_or(0, |s| s.metadata_trim.len());
@@ -1437,7 +1451,7 @@ async fn checkpoint_revisits_old_generations_when_busy_run_protections_change() 
     reader.run_hashes([&"old-deploy".to_string()]);
     let busy = pin_at("continuous-backlog", f.root());
     busy.nodes(["p.py:a".to_string()]);
-    let first = check_in(&f.project, MaxSize::Bytes(1), &Own::default(), None)
+    let first = check_in(&f.project, MANUAL, MaxSize::Bytes(1), &Own::default(), None)
         .await
         .unwrap()
         .unwrap();
@@ -1449,7 +1463,7 @@ async fn checkpoint_revisits_old_generations_when_busy_run_protections_change() 
     assert!(manual.evicted.iter().any(|e| e.path == old));
     // Restore a checkpoint's stuck evidence: a CLI dry-run must not hide the repro by surveying.
     write_state(&f.project, &stuck);
-    let periodic = check_in(&f.project, MaxSize::Bytes(1), &Own::default(), None)
+    let periodic = check_in(&f.project, MANUAL, MaxSize::Bytes(1), &Own::default(), None)
         .await
         .unwrap()
         .unwrap();
@@ -1491,7 +1505,7 @@ async fn pressure_accounts_for_protections_and_unfinished_backlog() {
         pressure.protected_bytes
     );
     // A budget-exhausted pass never hides the older backlog from the next checkpoint.
-    let periodic = check_in(&f.project, MaxSize::Bytes(1), &Own::default(), None)
+    let periodic = check_in(&f.project, MANUAL, MaxSize::Bytes(1), &Own::default(), None)
         .await
         .unwrap()
         .unwrap();
@@ -1543,7 +1557,7 @@ async fn checkpoint_sweeps_predeploy_backlog_and_unrelated_current_results_while
         predicted.pressure.protected_by_reason["read_write_or_pin"],
         4096
     );
-    let periodic = check_in(&f.project, MaxSize::Bytes(1), &Own::default(), None)
+    let periodic = check_in(&f.project, MANUAL, MaxSize::Bytes(1), &Own::default(), None)
         .await
         .unwrap()
         .unwrap();

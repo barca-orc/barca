@@ -41,7 +41,7 @@ dev-dependencies included.
 | `barca-db` | model | |
 | `barca-proc` | model | |
 | `barca-engine` | model, compile, proc, python | |
-| `barca-store` | model, compile, db, proc, python | |
+| `barca-store` | model, compile, db, proc | python |
 | `barca-decide` | model, compile, db, store | python |
 | `barca-analysis` | model, compile, db, store, decide | python |
 | `barca-run` | model, compile, db, proc, engine, store, decide, python | |
@@ -133,17 +133,25 @@ changed inside them is `crate::` paths and visibility.
 
 ## What still loads the graph from a lower crate
 
-`barca-decide`, `barca-analysis` and `barca-compile` use the frontend in tests only (a test
-writes a graph as Python source). Three crates below the service layer still depend on it:
+`barca-store`, `barca-decide`, `barca-analysis` and `barca-compile` use the frontend in tests
+only (a test writes a graph as Python source). Two crates below the service layer still depend
+on it:
 
 | Crate | Where | What it does | To cut it |
 |---|---|---|---|
 | `barca-run` | `execution/prepare.rs` (`build_dag`, when the request carries no graph) | a run started from files loads them | every caller passes a graph (`ExecuteRequest.dag` is an `Option` today; the CLI's run path would load in `barca-service`) |
-| `barca-store` | `gc/mod.rs` (`manual_nodes`: `discover::discover`, `parse::extract_nodes`) | the cache limit reads which nodes are `freshness=Manual`, statically, from the project's files | pass those node ids in from the caller, which has the graph. `gc/` was being changed on another branch while this one moved it, so its body was left as it was |
 | `barca-engine` | `batch.rs` (`barca_python::batch_spec::evaluate_labels`, called by `annotate`, the dry run's account of batching, and re-exported for the run) | a batched step's `batches_by` labels are evaluated in a Python subprocess by the frontend's evaluator | pass the evaluator to `annotate` as a function, or move `annotate` to `barca-decide` beside `predict`, its one caller; the run names `barca_python::batch_spec::evaluate_labels` itself. Tried and reverted here: it is one call, not only a re-export |
 
-So `barca-decide` and `barca-analysis` reach the frontend through `barca-store` in Cargo's
-graph (an edit to the parser rebuilds them), though neither names it.
+`barca-store` was the third (#1239). The cache limit keeps the current result of a
+`freshness=Manual` node, and read those nodes itself, statically, from the files a walk of the
+project finds and the files the recorded node ids name (`gc/mod.rs`, `manual_nodes`). That
+reader is `barca_python::manual::manual_nodes` now, and gc is handed it as a function
+(`gc::ManualNodes`) by the three callers: `barca-run` after a run, and `barca-service` after a
+cached read and in its `gc` module (`barca gc`, `serve`'s minute checkpoint). A function and
+not a set of node ids, because the files to read are known only from the recorded rows, and
+only a check that finds `.barca/` over its limit reads them: a set computed by the caller
+would parse the project after every command. So an edit to the parser no longer rebuilds
+`barca-store`, `barca-decide` or `barca-analysis`, only their tests.
 
 ## Tests that moved, and hooks
 
@@ -238,8 +246,8 @@ tests and the added per-crate ones cancel): `barca` 107, `barca-analysis` 132, `
 
 ## Follow-ups
 
-- **Cut the three frontend dependencies** in the table above, `barca-store`'s first: it is
-  what puts the parser under `barca-decide` and `barca-analysis` in Cargo's graph.
+- **Cut the two frontend dependencies** in the table above (`barca-store`'s, which put the
+  parser under `barca-decide` and `barca-analysis` in Cargo's graph, is cut: #1239).
 - **The six doc comments** that name `barca_core::` or a `crate::` path of another crate:
   correct them in a change that also regenerates `ui/src/lib/generated/` (comment lines only).
 - **Order `barca-decide`'s and `barca-run`'s modules** (their cycles of 4 and 2) and turn the

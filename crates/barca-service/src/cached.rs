@@ -706,7 +706,13 @@ async fn read(
             wrote_nothing: false,
             ..Default::default()
         };
-        answer.cache = barca_store::gc::after_command(&cfg, &own, Some(&protection)).await;
+        answer.cache = barca_store::gc::after_command(
+            &cfg,
+            &own,
+            Some(&protection),
+            barca_python::manual::manual_nodes,
+        )
+        .await;
     }
     Ok(Some((answer, predicted)))
 }

@@ -44,6 +44,8 @@ const ROWS: &[&[&str]] = &[
     &["link"],
     // Project files in, a graph out.
     &["discover", "load"],
+    // The `freshness=Manual` nodes of a project's files, for garbage collection.
+    &["manual"],
 ];
 
 #[test]
