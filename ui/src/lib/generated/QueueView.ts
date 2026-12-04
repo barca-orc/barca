@@ -31,7 +31,7 @@ running: Array<QueueEntry>,
  */
 queued: Array<QueueEntry>,
 /**
- * The run slots in use, in words (`barca_core::run_list::queue_slots_line`): `1 of 4
+ * The run slots in use, in words (`barca_analysis::run_list::queue_slots_line`): `1 of 4
  * running`, or `1 of 1 running, plus 1 requested run` while a run someone asked for
  * executes in the extra slot past `max_runs`.
  */

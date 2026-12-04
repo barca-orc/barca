@@ -5,7 +5,7 @@ import type { TriggeredBy } from "./TriggeredBy";
 /**
  * The runs started in the last [`ACTIVITY_HOURS`] hours, hour by hour: the activity strip of
  * the Runs page, `activity` of `GET /runs` and `barca history --activity`. Counted by the
- * database over every run of the window ([`crate::db::run_activity`]), never over the runs a
+ * database over every run of the window ([`barca_db::db::run_activity`]), never over the runs a
  * list happens to hold.
  */
 export type RunActivity = {

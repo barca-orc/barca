@@ -3,7 +3,7 @@ import type { SelectedNode } from "./SelectedNode";
 
 /**
  * `partition_selection` in the JSON results of a run, a dry run and `barca plan` under
- * `--partition` (see [`crate::selection`]).
+ * `--partition` (see `barca_compile::selection`).
  */
 export type PartitionSelectionReport = {
 /**

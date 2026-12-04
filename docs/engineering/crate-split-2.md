@@ -126,10 +126,14 @@ changed inside them is `crate::` paths and visibility.
   another crate's tests, and the layering test of every crate needs the same lexer and module
   graph. It is a `#[doc(hidden)]` module of `barca-model` (test support: nothing in a build
   calls it, and the release binary does not grow by it), beside its test-hooks module.
-- **Three doc comments still say `barca_core::`** (`served/queue.rs`, twice, and
-  `barca-server/src/views.rs`), and three still link `crate::` paths that are another crate's
+- **Three doc comments still said `barca_core::`** (`served/queue.rs`, twice, and
+  `barca-server/src/views.rs`), and three still linked `crate::` paths that are another crate's
   now (`results.rs`, `views/schedule.rs`, `run_list.rs`). ts-rs copies them into
-  `ui/src/lib/generated/`, which had to come out byte-identical. Follow-up below.
+  `ui/src/lib/generated/`, which had to come out byte-identical in the split. Corrected in
+  0.56.0 (#1239), with the generated files, to the crate that owns each item:
+  `barca_analysis::run_list::target_line` and `queue_slots_line`,
+  `barca_analysis::schedule_standing::standing`, `barca_compile::planner::PhaseReason`,
+  `barca_decide::freshness::tick_reach` and `barca_db::db::run_activity`.
 
 ## What still loads the graph from a lower crate
 
@@ -241,7 +245,7 @@ tests and the added per-crate ones cancel): `barca` 107, `barca-analysis` 132, `
 - **Cut the three frontend dependencies** in the table above, `barca-store`'s first: it is
   what puts the parser under `barca-decide` and `barca-analysis` in Cargo's graph.
 - **The six doc comments** that name `barca_core::` or a `crate::` path of another crate:
-  correct them in a change that also regenerates `ui/src/lib/generated/` (comment lines only).
+  done in 0.56.0 (#1239), with `ui/src/lib/generated/` regenerated (comment lines only).
 - **Order `barca-decide`'s and `barca-run`'s modules** (their cycles of 4 and 2) and turn the
   two ratchets into rows.
 - **`barca-service` still names lower crates through its own re-exports** (`crate::cache` for

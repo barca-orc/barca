@@ -50,7 +50,7 @@
 //! leaves the line ([`SharedCapacity::leave`]).
 //!
 //! With a memory budget (`[server] memory_budget`, #1152) a step is admitted only when its
-//! memory estimate also fits what is left of the budget ([`crate::coordinator::memory_fits`]):
+//! memory estimate also fits what is left of the budget ([`barca_engine::coordinator::memory_fits`]):
 //! the same line, the same wake-ups, a second sum beside the weights. An estimate counts for at
 //! most the whole budget, a step with no estimate for nothing, and memory held only by steps
 //! stopped in `parallel()` (`parked`) never holds a step back: it comes back only once their
@@ -392,7 +392,7 @@ impl SharedCapacity {
     }
 
     /// Whether `memory` (already [`Self::memory_of`]) fits what is left of the memory budget
-    /// ([`crate::coordinator::memory_fits`]); always without one.
+    /// ([`barca_engine::coordinator::memory_fits`]); always without one.
     fn memory_fits(&self, inner: &Inner, memory: u64) -> bool {
         self.memory_budget().is_none_or(|budget| {
             barca_engine::coordinator::memory_fits(

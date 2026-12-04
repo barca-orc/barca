@@ -22,7 +22,7 @@ position: number | null, command: string,
  */
 target: string | null,
 /**
- * `target` in a few words, as a row shows it (`barca_core::run_list::target_line`):
+ * `target` in a few words, as a row shows it (`barca_analysis::run_list::target_line`):
  * `all assets`, `billing.py:orders +21 more`.
  */
 target_line: string, triggered_by: TriggeredBy, schedule_id: string | null,
