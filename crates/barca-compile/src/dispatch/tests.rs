@@ -1,0 +1,630 @@
+use super::*;
+use crate::planner::PhaseReason;
+use barca_model::model::ValueType;
+use barca_model::{NodeKind, PartitionKey, StepId};
+use std::sync::Arc;
+
+/// A DAG without nodes: sources are found by name among the outputs.
+fn no_dag() -> barca_model::dag::Dag {
+    barca_python::link::build(&[]).unwrap()
+}
+
+fn test_output_ref(path: &str, format: &str) -> OutputRef {
+    OutputRef {
+        path: path.to_string(),
+        format: format.to_string(),
+        size_bytes: 100,
+        elapsed_seconds: None,
+        content_hash: None,
+    }
+}
+
+fn reader_step(id: &str, param: &str, upstream: &str, ty: Option<ValueType>) -> StreamStep {
+    StreamStep {
+        step_id: StepId::unpartitioned(id),
+        kind: NodeKind::Asset,
+        function_name: Arc::from(id),
+        source_file: Arc::from("f"),
+        inputs: HashMap::from([(param.to_string(), upstream.to_string())]),
+        pending_partitions: HashMap::new(),
+        serializer: None,
+        sinks: vec![],
+        run_hashes: HashMap::new(),
+        timeout_seconds: 300,
+        retries: 1,
+        weight: 1,
+        retry_backoff_seconds: 0.0,
+        partition_keys: vec![],
+        param_types: ty
+            .map(|t| HashMap::from([(param.to_string(), t)]))
+            .unwrap_or_default(),
+        return_type: None,
+        keyed: Default::default(),
+    }
+}
+
+#[test]
+fn lazily_read_inputs_needs_every_consumer_lazy() {
+    let phase = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![
+                reader_step("f:b", "x", "f:all_lazy", Some(ValueType::DuckDB)),
+                reader_step("f:c", "x", "f:all_lazy", Some(ValueType::PolarsLazy)),
+                reader_step("f:d", "x", "f:mixed", Some(ValueType::DuckDB)),
+                reader_step("f:e", "x", "f:mixed", Some(ValueType::Pandas)),
+                reader_step("f:g", "x", "f:untyped", None),
+                reader_step("f:h", "x", "f:dataset", Some(ValueType::PyArrowDataset)),
+            ],
+        }],
+    };
+    assert_eq!(
+        lazily_read_inputs(&phase),
+        HashSet::from(["f:all_lazy".to_string()])
+    );
+}
+
+#[test]
+fn readers_of_a_partitioned_upstream_name_it_by_base_id_so_one_eager_reader_wins() {
+    // What the planner emits for a partitioned `f:up` read per key by a lazy step and an
+    // eager step (or by an eager `collect()`): every reader's input is the base id.
+    let per_key = |id: &str, ty: ValueType| {
+        let mut step = reader_step(id, "x", "f:up", Some(ty));
+        step.partition_keys = ["a", "b"]
+            .iter()
+            .map(|k| PartitionKey([("k".to_string(), k.to_string())].into_iter().collect()))
+            .collect();
+        step
+    };
+    let phase = |steps: Vec<StreamStep>| Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps,
+        }],
+    };
+    let lazy_only = phase(vec![per_key("f:lazy", ValueType::DuckDB)]);
+    assert_eq!(
+        lazily_read_inputs(&lazy_only),
+        HashSet::from(["f:up".to_string()])
+    );
+    let mixed = phase(vec![
+        per_key("f:lazy", ValueType::DuckDB),
+        per_key("f:eager", ValueType::Pandas),
+    ]);
+    assert!(lazily_read_inputs(&mixed).is_empty());
+    let eager_fan_in = phase(vec![
+        per_key("f:lazy", ValueType::PolarsLazy),
+        reader_step("f:all", "xs", "f:up", Some(ValueType::Pandas)),
+    ]);
+    assert!(lazily_read_inputs(&eager_fan_in).is_empty());
+}
+
+#[test]
+fn build_provided_inputs_direct_match() {
+    let phase = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![StreamStep {
+                step_id: StepId::unpartitioned("f:b"),
+                kind: NodeKind::Asset,
+                function_name: Arc::from("b"),
+                source_file: Arc::from("f"),
+                inputs: HashMap::from([("a_val".to_string(), "f:a".to_string())]),
+                pending_partitions: HashMap::new(),
+                serializer: None,
+                sinks: vec![],
+                run_hashes: HashMap::new(),
+                timeout_seconds: 300,
+                retries: 1,
+                weight: 1,
+                retry_backoff_seconds: 0.0,
+                partition_keys: vec![],
+                param_types: HashMap::new(),
+                return_type: None,
+                keyed: Default::default(),
+            }],
+        }],
+    };
+    let mut all_outputs = HashMap::new();
+    all_outputs.insert("f:a".to_string(), test_output_ref("f--a.json", "json"));
+
+    let provided = build_provided_inputs(&phase, &all_outputs);
+    match &provided["f:a"] {
+        ProvidedInput::Single(oref) => assert_eq!(oref.path, "f--a.json"),
+        other => panic!("expected Single, got {other:?}"),
+    }
+}
+
+/// A `collect()` reader gets its keys in the order of the keys, not of their paths: a path
+/// is `{asset}/{hh}/{run_hash}`, so path order is the order of the run hashes.
+#[test]
+fn build_provided_inputs_collects_in_key_order_whatever_the_paths() {
+    let fan_in = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![reader_step("f:all", "xs", "f:up", None)],
+        }],
+    };
+    let mut all_outputs = HashMap::new();
+    for (key, path) in [
+        ("a", "f--up/ff/ff01.json"),
+        ("b", "f--up/00/0002.json"),
+        ("c", "f--up/7a/7a03.json"),
+    ] {
+        all_outputs.insert(format!("f:up[k={key}]"), test_output_ref(path, "json"));
+    }
+    match &build_provided_inputs(&fan_in, &all_outputs)["f:up"] {
+        ProvidedInput::Collected(orefs) => assert_eq!(
+            orefs.iter().map(|o| o.path.as_str()).collect::<Vec<_>>(),
+            [
+                "f--up/ff/ff01.json",
+                "f--up/00/0002.json",
+                "f--up/7a/7a03.json"
+            ]
+        ),
+        other => panic!("expected Collected, got {other:?}"),
+    }
+}
+
+#[test]
+fn build_provided_inputs_partition_aligned() {
+    let pk = PartitionKey::from(HashMap::from([("t".to_string(), "X".to_string())]));
+    let phase = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![StreamStep {
+                step_id: StepId::new("f:b", pk),
+                kind: NodeKind::Asset,
+                function_name: Arc::from("b"),
+                source_file: Arc::from("f"),
+                inputs: HashMap::from([("a_val".to_string(), "f:a".to_string())]),
+                pending_partitions: HashMap::new(),
+                serializer: None,
+                sinks: vec![],
+                run_hashes: HashMap::new(),
+                timeout_seconds: 300,
+                retries: 1,
+                weight: 1,
+                retry_backoff_seconds: 0.0,
+                partition_keys: vec![],
+                param_types: HashMap::new(),
+                return_type: None,
+                keyed: Default::default(),
+            }],
+        }],
+    };
+    let mut all_outputs = HashMap::new();
+    all_outputs.insert(
+        "f:a[t=X]".to_string(),
+        test_output_ref("f--a_t_X.json", "json"),
+    );
+
+    let provided = build_provided_inputs(&phase, &all_outputs);
+    match &provided["f:a[t=X]"] {
+        ProvidedInput::Single(oref) => assert_eq!(oref.path, "f--a_t_X.json"),
+        other => panic!("expected Single, got {other:?}"),
+    }
+}
+
+#[test]
+fn expand_pending_partitions_no_pending_returns_none() {
+    let phase = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![StreamStep {
+                step_id: StepId::unpartitioned("f:a"),
+                kind: NodeKind::Asset,
+                function_name: Arc::from("a"),
+                source_file: Arc::from("f"),
+                inputs: HashMap::new(),
+                pending_partitions: HashMap::new(),
+                serializer: None,
+                sinks: vec![],
+                run_hashes: HashMap::new(),
+                timeout_seconds: 300,
+                retries: 1,
+                weight: 1,
+                retry_backoff_seconds: 0.0,
+                partition_keys: vec![],
+                param_types: HashMap::new(),
+                return_type: None,
+                keyed: Default::default(),
+            }],
+        }],
+    };
+    assert!(
+        expand_pending_partitions(&no_dag(), &phase, &HashMap::<String, OutputRef>::new(), 4)
+            .phase
+            .is_none()
+    );
+}
+
+#[test]
+fn expand_pending_partitions_expands_derived() {
+    // Create a temporary JSON artifact file containing partition values.
+    let dir = tempfile::tempdir().unwrap();
+    let artifact_path = dir.path().join("regions.json");
+    std::fs::write(&artifact_path, r#"["us","eu"]"#).unwrap();
+
+    let phase = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![StreamStep {
+                step_id: StepId::unpartitioned("f:transform"),
+                kind: NodeKind::Asset,
+                function_name: Arc::from("transform"),
+                source_file: Arc::from("f"),
+                inputs: HashMap::new(),
+                pending_partitions: HashMap::from([(
+                    "region".to_string(),
+                    "get_regions".to_string(),
+                )]),
+                serializer: None,
+                sinks: vec![],
+                run_hashes: HashMap::new(),
+                timeout_seconds: 300,
+                retries: 1,
+                weight: 1,
+                retry_backoff_seconds: 0.0,
+                partition_keys: vec![],
+                param_types: HashMap::new(),
+                return_type: None,
+                keyed: Default::default(),
+            }],
+        }],
+    };
+    let mut outputs = HashMap::new();
+    outputs.insert(
+        "f:get_regions".to_string(),
+        OutputRef {
+            path: artifact_path.to_string_lossy().to_string(),
+            format: "json".to_string(),
+            size_bytes: 12,
+            elapsed_seconds: None,
+            content_hash: None,
+        },
+    );
+
+    let expanded = expand_pending_partitions(&no_dag(), &phase, &outputs, 4)
+        .phase
+        .unwrap();
+    // Late expansion: expanded steps have partition_keys, not individual step_ids.
+    let all_pks: Vec<String> = expanded
+        .streams
+        .iter()
+        .flat_map(|s| &s.steps)
+        .flat_map(|st| {
+            st.partition_keys
+                .iter()
+                .map(|pk| pk.display_id(&st.step_id.base))
+        })
+        .collect();
+    assert!(all_pks.contains(&"f:transform[region=eu]".to_string()));
+    assert!(all_pks.contains(&"f:transform[region=us]".to_string()));
+    assert_eq!(all_pks.len(), 2);
+}
+
+#[test]
+fn expand_pending_partitions_carries_sinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let artifact_path = dir.path().join("regions.json");
+    std::fs::write(&artifact_path, r#"["us","eu"]"#).unwrap();
+
+    let sink = barca_model::model::SinkDecl {
+        path: "exports/out.parquet".to_string(),
+        serializer: Some(barca_model::model::SerializerKind::Parquet),
+        ..Default::default()
+    };
+    let phase = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![StreamStep {
+                step_id: StepId::unpartitioned("f:transform"),
+                kind: NodeKind::Asset,
+                function_name: Arc::from("transform"),
+                source_file: Arc::from("f"),
+                inputs: HashMap::new(),
+                pending_partitions: HashMap::from([(
+                    "region".to_string(),
+                    "get_regions".to_string(),
+                )]),
+                serializer: None,
+                sinks: vec![sink.clone()],
+                run_hashes: HashMap::new(),
+                timeout_seconds: 300,
+                retries: 1,
+                weight: 1,
+                retry_backoff_seconds: 0.0,
+                partition_keys: vec![],
+                param_types: HashMap::new(),
+                return_type: None,
+                keyed: Default::default(),
+            }],
+        }],
+    };
+    let mut outputs = HashMap::new();
+    outputs.insert(
+        "f:get_regions".to_string(),
+        test_output_ref(&artifact_path.to_string_lossy(), "json"),
+    );
+
+    let expanded = expand_pending_partitions(&no_dag(), &phase, &outputs, 4)
+        .phase
+        .unwrap();
+    let expanded_steps: Vec<&StreamStep> = expanded
+        .streams
+        .iter()
+        .flat_map(|s| &s.steps)
+        .filter(|st| !st.partition_keys.is_empty())
+        .collect();
+    assert!(!expanded_steps.is_empty());
+    for st in expanded_steps {
+        assert_eq!(st.sinks, vec![sink.clone()]);
+    }
+}
+
+fn pending_phase(source: &str) -> Phase {
+    Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![StreamStep {
+                step_id: StepId::unpartitioned("f:transform"),
+                kind: NodeKind::Asset,
+                function_name: Arc::from("transform"),
+                source_file: Arc::from("f"),
+                inputs: HashMap::new(),
+                pending_partitions: HashMap::from([("region".to_string(), source.to_string())]),
+                serializer: None,
+                sinks: vec![],
+                run_hashes: HashMap::new(),
+                timeout_seconds: 300,
+                retries: 1,
+                weight: 1,
+                retry_backoff_seconds: 0.0,
+                partition_keys: vec![],
+                param_types: HashMap::new(),
+                return_type: None,
+                keyed: Default::default(),
+            }],
+        }],
+    }
+}
+
+#[test]
+fn partition_sources_finds_the_outputs_expansion_will_read() {
+    let mut outputs = HashMap::new();
+    outputs.insert(
+        "f:get_regions".to_string(),
+        test_output_ref("/w/a/regions.json", "json"),
+    );
+    outputs.insert(
+        "f:other".to_string(),
+        test_output_ref("/w/a/o.json", "json"),
+    );
+    let found = partition_sources(&pending_phase("get_regions"), &outputs);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, "/w/a/regions.json");
+    assert!(partition_sources(&pending_phase("missing"), &outputs).is_empty());
+}
+
+#[test]
+fn expand_pending_partitions_unreadable_source_does_not_expand() {
+    // A partition source whose file can't be read falls through as
+    // passthrough (no expansion, loud error).
+    let phase = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![StreamStep {
+                step_id: StepId::unpartitioned("f:transform"),
+                kind: NodeKind::Asset,
+                function_name: Arc::from("transform"),
+                source_file: Arc::from("f"),
+                inputs: HashMap::new(),
+                pending_partitions: HashMap::from([(
+                    "region".to_string(),
+                    "get_regions".to_string(),
+                )]),
+                serializer: None,
+                sinks: vec![],
+                run_hashes: HashMap::new(),
+                timeout_seconds: 300,
+                retries: 1,
+                weight: 1,
+                retry_backoff_seconds: 0.0,
+                partition_keys: vec![],
+                param_types: HashMap::new(),
+                return_type: None,
+                keyed: Default::default(),
+            }],
+        }],
+    };
+    let mut outputs = HashMap::new();
+    outputs.insert(
+        "f:get_regions".to_string(),
+        test_output_ref(
+            "abfss://cont@acct.dfs.core.windows.net/arts/regions.json",
+            "json",
+        ),
+    );
+
+    let expanded = expand_pending_partitions(&no_dag(), &phase, &outputs, 4)
+        .phase
+        .unwrap();
+    for st in expanded.streams.iter().flat_map(|s| &s.steps) {
+        assert!(
+            st.partition_keys.is_empty(),
+            "remote source must not expand"
+        );
+    }
+}
+
+#[test]
+fn expand_pending_partitions_reads_json_artifact() {
+    // Create a temporary JSON artifact file containing partition values.
+    let dir = tempfile::tempdir().unwrap();
+    let artifact_path = dir.path().join("regions.json");
+    std::fs::write(&artifact_path, r#"["us","eu","ap"]"#).unwrap();
+
+    let phase = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![StreamStep {
+                step_id: StepId::unpartitioned("f:transform"),
+                kind: NodeKind::Asset,
+                function_name: Arc::from("transform"),
+                source_file: Arc::from("f"),
+                inputs: HashMap::new(),
+                pending_partitions: HashMap::from([(
+                    "region".to_string(),
+                    "get_regions".to_string(),
+                )]),
+                serializer: None,
+                sinks: vec![],
+                run_hashes: HashMap::new(),
+                timeout_seconds: 300,
+                retries: 1,
+                weight: 1,
+                retry_backoff_seconds: 0.0,
+                partition_keys: vec![],
+                param_types: HashMap::new(),
+                return_type: None,
+                keyed: Default::default(),
+            }],
+        }],
+    };
+
+    let mut outputs: HashMap<String, OutputRef> = HashMap::new();
+    outputs.insert(
+        "f:get_regions".to_string(),
+        OutputRef {
+            path: artifact_path.to_string_lossy().to_string(),
+            format: "json".to_string(),
+            size_bytes: 14,
+            elapsed_seconds: None,
+            content_hash: None,
+        },
+    );
+
+    let expanded = expand_pending_partitions(&no_dag(), &phase, &outputs, 4)
+        .phase
+        .unwrap();
+    // Late expansion: expanded steps have partition_keys, not individual step_ids.
+    let all_pks: Vec<String> = expanded
+        .streams
+        .iter()
+        .flat_map(|s| &s.steps)
+        .flat_map(|st| {
+            st.partition_keys
+                .iter()
+                .map(|pk| pk.display_id(&st.step_id.base))
+        })
+        .collect();
+    assert!(all_pks.contains(&"f:transform[region=us]".to_string()));
+    assert!(all_pks.contains(&"f:transform[region=eu]".to_string()));
+    assert!(all_pks.contains(&"f:transform[region=ap]".to_string()));
+    assert_eq!(all_pks.len(), 3);
+}
+
+#[test]
+fn build_provided_inputs_with_output_ref_direct() {
+    let phase = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![StreamStep {
+                step_id: StepId::unpartitioned("f:b"),
+                kind: NodeKind::Asset,
+                function_name: Arc::from("b"),
+                source_file: Arc::from("f"),
+                inputs: HashMap::from([("data".to_string(), "f:a".to_string())]),
+                pending_partitions: HashMap::new(),
+                serializer: None,
+                sinks: vec![],
+                run_hashes: HashMap::new(),
+                timeout_seconds: 300,
+                retries: 1,
+                weight: 1,
+                retry_backoff_seconds: 0.0,
+                partition_keys: vec![],
+                param_types: HashMap::new(),
+                return_type: None,
+                keyed: Default::default(),
+            }],
+        }],
+    };
+    let mut all_outputs: HashMap<String, OutputRef> = HashMap::new();
+    all_outputs.insert(
+        "f:a".to_string(),
+        OutputRef {
+            path: ".barca/artifacts/f--a.json".to_string(),
+            format: "json".to_string(),
+            size_bytes: 100,
+            elapsed_seconds: None,
+            content_hash: None,
+        },
+    );
+
+    let provided = build_provided_inputs(&phase, &all_outputs);
+    match &provided["f:a"] {
+        ProvidedInput::Single(oref) => assert_eq!(oref.path, ".barca/artifacts/f--a.json"),
+        _ => panic!("expected Single"),
+    }
+}
+
+#[test]
+fn build_provided_inputs_with_output_ref_partition_aligned() {
+    let pk = PartitionKey::from(HashMap::from([("t".to_string(), "X".to_string())]));
+    let phase = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![StreamStep {
+                step_id: StepId::new("f:b", pk),
+                kind: NodeKind::Asset,
+                function_name: Arc::from("b"),
+                source_file: Arc::from("f"),
+                inputs: HashMap::from([("data".to_string(), "f:a".to_string())]),
+                pending_partitions: HashMap::new(),
+                serializer: None,
+                sinks: vec![],
+                run_hashes: HashMap::new(),
+                timeout_seconds: 300,
+                retries: 1,
+                weight: 1,
+                retry_backoff_seconds: 0.0,
+                partition_keys: vec![],
+                param_types: HashMap::new(),
+                return_type: None,
+                keyed: Default::default(),
+            }],
+        }],
+    };
+    let mut all_outputs: HashMap<String, OutputRef> = HashMap::new();
+    all_outputs.insert(
+        "f:a[t=X]".to_string(),
+        OutputRef {
+            path: ".barca/artifacts/f--a_t_X.parquet".to_string(),
+            format: "parquet".to_string(),
+            size_bytes: 5000,
+            elapsed_seconds: None,
+            content_hash: None,
+        },
+    );
+
+    let provided = build_provided_inputs(&phase, &all_outputs);
+    match &provided["f:a[t=X]"] {
+        ProvidedInput::Single(oref) => assert_eq!(oref.format, "parquet"),
+        _ => panic!("expected Single"),
+    }
+}
