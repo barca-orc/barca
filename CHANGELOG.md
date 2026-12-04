@@ -28,6 +28,17 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   barca-service and the engine's event loop) are split into named steps (#1239); no behavior
   change.
 
+### Bug Fixes
+
+- **A size check beside a starting worker no longer counts the metadata log and evicts a result
+  that fit.** Before it measures `.barca/`, `gc` closes this process's connection to the
+  metadata database so the log is folded into the main file, and it skipped that when the
+  database's lock looked held. A child process that another thread was starting (a worker of
+  `barca serve`) kept the lock of an operation that had already ended held until the child
+  had started, so the log (about 150 KB in the tests) was counted and the eviction planned
+  from that size could remove a current result. A hold of the lock now ends when its
+  operation does. Nothing waits for this (#1249).
+
 ## 0.55.0 (2026-12-04)
 
 ### Bug Fixes
