@@ -49,9 +49,8 @@ Back to back, load 5 to 16.
 | Disk after the cold run, store beside it | 989 MB, 8 backup objects | 450 MB, 4 backup objects |
 | Directories after the cold run, local | 144,766 | 28,631 |
 
-With a store, 0.54.0 is 12 times faster on this shape and within 8 s of the local run. On
-`815e79b5` the time went to waiting on the metadata database: the trace counted 35 holds of its
-lock for 316 s in total in an earlier run of the same project.
+With a store, 0.54.0 is 12 times faster on this shape and within 8 s of the local run. Two
+earlier `815e79b5` runs of the same project took 485 s ("The shape of #1192" below).
 
 ### Unpartitioned DAGs: slower on 0.54.0
 

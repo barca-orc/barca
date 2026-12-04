@@ -159,7 +159,7 @@ def partitions(dest: Path, args: argparse.Namespace) -> dict:
     batched = args.batch != "none"
     batch = f", batch={args.batch}" if batched else ""
     if batched:
-        body = f'''
+        body = f"""
 
 @asset(partitions={{"k": partitions_from(keys)}}{batch})
 def first(k: list[str], keys: dict) -> dict:
@@ -169,7 +169,7 @@ def first(k: list[str], keys: dict) -> dict:
 @asset(partitions={{"k": partitions_from(first)}}{batch})
 def second(k: list[str], first: dict[str, dict]) -> dict:
     return {{x: first[x]["v"] + len(x) for x in k}}
-'''
+"""
     else:
         body = """
 
@@ -420,7 +420,11 @@ def issue1192(dest: Path, args: argparse.Namespace) -> dict:
     for stage in range(2):
         for s in range(args.late):
             name = f"late{stage}_{s}"
-            up = "late_names" if s == 0 and stage == 0 else (f"late{stage}_{s - 1}" if s else f"late{stage - 1}_{args.late - 1}")
+            up = (
+                "late_names"
+                if s == 0 and stage == 0
+                else (f"late{stage}_{s - 1}" if s else f"late{stage - 1}_{args.late - 1}")
+            )
             params = "n: str" if up == "late_names" else f"n: str, {up}: int"
             value = "len(n)" if up == "late_names" else f"{up} + 1"
             out += [
@@ -459,7 +463,9 @@ def issue1192(dest: Path, args: argparse.Namespace) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("scenario", choices=["dag", "partitions", "batched", "fanin", "issue1192"])
     parser.add_argument("dest", type=Path)
     parser.add_argument("--nodes", type=int, default=2000)
@@ -490,9 +496,13 @@ def main() -> None:
     if args.remote:
         toml += f'\n[remote]\nuri = "{args.remote}"\n'
     (args.dest / "barca.toml").write_text(toml)
-    scale = {"dag": dag, "partitions": partitions, "batched": batched, "fanin": fanin, "issue1192": issue1192}[
-        args.scenario
-    ](args.dest, args)
+    scale = {
+        "dag": dag,
+        "partitions": partitions,
+        "batched": batched,
+        "fanin": fanin,
+        "issue1192": issue1192,
+    }[args.scenario](args.dest, args)
     scale = {"scenario": args.scenario, **scale}
     (args.dest / "scale.json").write_text(json.dumps(scale, indent=1))
     print(json.dumps(scale))

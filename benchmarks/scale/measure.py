@@ -86,7 +86,9 @@ def run(command: list[str], cwd: Path, env: dict, timeout: float, min_free_gib: 
     out_path = cwd / ".scale-stdout"
     err_path = cwd / ".scale-stderr"
     with open(out_path, "w") as out, open(err_path, "w") as err:
-        process = subprocess.Popen(command, cwd=cwd, env=env, stdout=out, stderr=err, start_new_session=True)
+        process = subprocess.Popen(
+            command, cwd=cwd, env=env, stdout=out, stderr=err, start_new_session=True
+        )
         peak = {"self": 0, "tree": 0}
         killed: list[str] = []
         done = threading.Event()
@@ -221,7 +223,9 @@ def disk(project: Path) -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("project", type=Path)
     parser.add_argument("--phases", default="cold,noop,plan,status")
     parser.add_argument("--repeats", type=int, default=3)
@@ -239,7 +243,13 @@ def main() -> int:
     target = scale["target"]
     file = target[-1]
     env = os.environ.copy()
-    for name in ("BARCA_SERVER", "BARCA_REMOTE_URI", "BARCA_ENV", "BARCA_OUTPUT", "BARCA_CACHE_MAX_SIZE"):
+    for name in (
+        "BARCA_SERVER",
+        "BARCA_REMOTE_URI",
+        "BARCA_ENV",
+        "BARCA_OUTPUT",
+        "BARCA_CACHE_MAX_SIZE",
+    ):
         env.pop(name, None)
     env["BARCA_TRACE_TIMING"] = "1"
     env["BARCA_POOL_SIZE"] = str(args.pool)
@@ -265,7 +275,9 @@ def main() -> int:
         return row
 
     def barca(*words: str, extra_env: dict | None = None) -> dict:
-        return run([binary, *words], project, {**env, **(extra_env or {})}, args.timeout, args.min_free_gib)
+        return run(
+            [binary, *words], project, {**env, **(extra_env or {})}, args.timeout, args.min_free_gib
+        )
 
     def get(phase: str, *more: str) -> dict:
         row = barca("get", *target, "--json", *more)
@@ -276,7 +288,10 @@ def main() -> int:
 
     for phase in args.phases.split(","):
         if failed:
-            print(json.dumps({**base, "phase": phase, "skipped": "an earlier phase failed"}), flush=True)
+            print(
+                json.dumps({**base, "phase": phase, "skipped": "an earlier phase failed"}),
+                flush=True,
+            )
             continue
         if phase == "cold":
             shutil.rmtree(project / ".barca", ignore_errors=True)
@@ -296,7 +311,11 @@ def main() -> int:
         elif phase == "status":
             for i in range(1 + args.repeats):
                 row = barca("status", file, "--json")
-                emit("status_cold" if i == 0 else "status_warm", row, {"status_bytes": len(row["_stdout"])})
+                emit(
+                    "status_cold" if i == 0 else "status_warm",
+                    row,
+                    {"status_bytes": len(row["_stdout"])},
+                )
         elif phase == "incremental":
             helper("grow.py", args.add)
             get("incremental_add")
@@ -317,7 +336,16 @@ def main() -> int:
                 row = barca(*words)
                 try:
                     result = json.loads(row["_stdout"])
-                    kept = {k: result.get(k) for k in ("size_bytes", "after_bytes", "evicted_files", "evicted_bytes", "tiers")}
+                    kept = {
+                        k: result.get(k)
+                        for k in (
+                            "size_bytes",
+                            "after_bytes",
+                            "evicted_files",
+                            "evicted_bytes",
+                            "tiers",
+                        )
+                    }
                 except ValueError:
                     kept = {}
                 emit(name, row, {"output_bytes": len(row["_stdout"]), "result": kept})
