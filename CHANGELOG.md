@@ -69,7 +69,7 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   the full prediction. A node's recorded value changes are kept once per second they were
   recorded in instead of once per key, the precision their readers compare at, so the server
   no longer retains a time per key of a partitioned node. Measurements in
-  `benchmarks/RESULTS.md`.
+  `benchmarks/HISTORY.md`.
 - **A batched step installs each key with one rename, and its empty keys without reading them
   back (#1192).** A key a DuckDB split wrote was moved into a temp file beside its artifact
   and renamed again: three filesystem operations where one rename of the split's file does.
@@ -93,6 +93,22 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   (`batch=`) still wait for the whole phase before them. Run hashes, cache verdicts and keys are unchanged; `barca plan` shows
   fewer phases. A step that fails whole still stops a single-target run at the end of its phase,
   which now holds more of the graph, so more unrelated steps may finish before it stops.
+
+### Documentation
+
+- **Benchmarks re-measured on 0.52.0, and a scale suite (#1192).** `benchmarks/RESULTS.md` is
+  now one pass on one machine and one build (main after #1217, release profile, 2026-12-03)
+  with the load beside each number; the earlier passes moved to `benchmarks/HISTORY.md`
+  unchanged. `benchmarks/scale` generates projects of a chosen size (unpartitioned DAGs to
+  100,000 nodes, partitioned assets to 1,000,000 keys, batched steps with empty keys,
+  `partitions_from` and `collect()` fan-ins, the shape of the run in #1192) and records, per
+  command, wall time, the coordinator's peak memory, the time outside the steps, file count
+  and disk use. Fixed harnesses that no longer ran or measured something else: every
+  `bench.sh` exited 1 on success; `transfer_hash` called a removed function; `tree_discovery`
+  passed a shell redirect to hyperfine 2; the `asset_cutoff` and partitioned
+  `keyed_partitions` sensors returned `(True, value)`, which now means changed on every run;
+  `backup_cadence`, `read_routes`, `wide_partitions` and `serve_ticks.py` read run fields
+  that moved. The results list what the numbers show and what was not re-run.
 
 ## 0.52.0 (2026-12-03)
 

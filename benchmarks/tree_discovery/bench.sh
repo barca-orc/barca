@@ -6,7 +6,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BARCA="${BARCA:-barca}"
-PROJECT="$(mktemp -d)/tree"
+SCRATCH="$(mktemp -d)"
+trap 'rm -rf "$SCRATCH"' EXIT
+PROJECT="$SCRATCH/tree"
 python3 "$SCRIPT_DIR/generate.py" "$PROJECT" "${FILES:-1000}" "${PIPELINES:-100}"
 cd "$PROJECT"
 FILES_ARG="$(find . -name 'pipeline_*.py' | sort | tr '\n' ' ')"
@@ -16,5 +18,5 @@ hyperfine \
     --warmup 3 \
     --runs "${1:-20}" \
     --export-markdown "$SCRIPT_DIR/results.md" \
-    --command-name "barca list (discovery)" "$BARCA list --json --all >/dev/null" \
-    --command-name "barca list <100 files>" "$BARCA list $FILES_ARG --json --all >/dev/null"
+    --command-name "barca list (discovery)" "$BARCA list --json --all" \
+    --command-name "barca list <100 files>" "$BARCA list $FILES_ARG --json --all"

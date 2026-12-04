@@ -79,7 +79,9 @@ def _all():
 
 
 @sensor(partitions={{"retailer": partitions(RETAILERS)}}{", " + fresh if fresh else ""})
-def versions(retailer: str) -> tuple[bool, int]:
-    return True, _all()[retailer]
+def versions(retailer: str) -> int:
+    # A bare value, compared with the key's last one: `(True, value)` reports a change on every
+    # poll, and every key of `cleaned` and `scored` would run on every tick.
+    return _all()[retailer]
 """
 (out / "pipeline.py").write_text(sensor + CHAIN)

@@ -50,7 +50,7 @@ def main() -> None:
     parser.add_argument("--json", type=Path)
     parser.add_argument("--run", default="pipe_09.py", help="a file nothing has run yet")
     args = parser.parse_args()
-    barca = shutil.which("barca") or "barca"
+    barca = os.environ.get("BARCA") or shutil.which("barca") or "barca"
     results: dict[str, float | int] = {}
 
     for label in ("status cold", "status warm"):
@@ -99,7 +99,7 @@ def main() -> None:
         started = time.perf_counter()
         for t in pollers:
             t.start()
-        while get(f"/runs/{run_id}")["status"] in ("queued", "running"):
+        while get(f"/runs/{run_id}")["run"]["status"] in ("queued", "running"):
             time.sleep(0.5)
         results["run seconds"] = round(time.perf_counter() - started, 1)
         done.set()

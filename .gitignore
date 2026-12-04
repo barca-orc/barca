@@ -62,3 +62,9 @@ target-local/
 
 # ts-rs scratch output of `cargo test -p <crate> --features ts` (the UI types live in ui/src/lib/generated)
 crates/*/bindings/
+
+# Scratch projects of benchmarks/scale (generated, large)
+benchmarks/scale/.scratch/
+
+# partitioned_10k/scripts/run_all.py writes its results next to itself by default
+benchmarks/partitioned_10k/scripts/results.json

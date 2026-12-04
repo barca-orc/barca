@@ -1,11 +1,11 @@
 {
-  "measured_at": "2026-06-05T18:04:19Z",
-  "version": "0.1.5",
-  "platform": "Darwin arm64",
+  "measured_at": "2026-12-03T18:33:14Z",
+  "version": "0.52.0",
+  "platform": "Linux x86_64",
   "benchmarks": {
-      "trivial": {"wall_time_s": 0.022515042, "peak_rss_bytes": 22052864, "cpu_user_s": 0.02, "cpu_sys_s": 0.02, "artifact_bytes": 4096, "db_bytes": 4096},
-      "chain_100": {"wall_time_s": 0.044316584, "peak_rss_bytes": 22577152, "cpu_user_s": 0.04, "cpu_sys_s": 0.04, "artifact_bytes": 409600, "db_bytes": 4096},
-      "deep_diamond": {"wall_time_s": 0.059731791, "peak_rss_bytes": 25591808, "cpu_user_s": 0.06, "cpu_sys_s": 0.06, "artifact_bytes": 831488, "db_bytes": 4096},
-      "fan_out_500_50ms": {"wall_time_s": 1.814454958, "peak_rss_bytes": 23379968, "cpu_user_s": 1.82, "cpu_sys_s": 1.82, "artifact_bytes": 2048000, "db_bytes": 548864}
+      "trivial": {"wall_time_s": 0.043756289, "peak_rss_bytes": 24195072, "cpu_user_s": 0.03, "cpu_sys_s": 0.01, "artifact_bytes": 16, "db_bytes": 237568},
+      "chain_100": {"wall_time_s": 0.108249734, "peak_rss_bytes": 24547328, "cpu_user_s": 0.08, "cpu_sys_s": 0.03, "artifact_bytes": 2627, "db_bytes": 970752},
+      "deep_diamond": {"wall_time_s": 0.109731682, "peak_rss_bytes": 28065792, "cpu_user_s": 0.31, "cpu_sys_s": 0.05, "artifact_bytes": 808200, "db_bytes": 278528},
+      "fan_out_500_50ms": {"wall_time_s": 1.384676941, "peak_rss_bytes": 25411584, "cpu_user_s": 2.37, "cpu_sys_s": 0.62, "artifact_bytes": 12890, "db_bytes": 1626112}
   }
 }

@@ -173,7 +173,7 @@ def main() -> None:
                 headers={"content-type": "application/json"},
             )
             run = json.loads(urllib.request.urlopen(req, timeout=600).read())["run_id"]
-            while json.loads(urllib.request.urlopen(f"{base}/runs/{run}").read())["status"] in (
+            while json.loads(urllib.request.urlopen(f"{base}/runs/{run}").read())["run"]["status"] in (
                 "pending",
                 "running",
                 "queued",

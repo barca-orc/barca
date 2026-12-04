@@ -96,8 +96,8 @@ def main():
             run_id = request(port, "POST", "/run/tick")["run_id"]
             while True:
                 view = request(port, "GET", f"/runs/{run_id}")
-                if view["status"] not in ("queued", "running", "pending"):
-                    assert view["status"] == "success", view
+                if view["run"]["status"] not in ("queued", "running", "pending"):
+                    assert view["run"]["status"] == "success", view
                     break
                 if time.monotonic() - started > 60:
                     raise TimeoutError("served run")

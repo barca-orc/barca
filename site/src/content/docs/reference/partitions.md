@@ -210,7 +210,7 @@ partial   9999 of 10000 keys cached; will run: retailer=r000010 (input pipeline.
   data itself: the whole dict is written once per poll and read by every worker that runs a
   key.
 - The cost of a tick grows with the number of keys even when one changed: each key is hashed
-  and looked up. Measured on one loaded machine (`benchmarks/RESULTS.md`, "Keyed
+  and looked up. Measured on one loaded machine (`benchmarks/HISTORY.md`, "Keyed
   partitions"), `barca get` of the chain with one key changed: 0.32 s at 10k keys, 1.7 s at 50k,
   7 s at 200k (it also checks each returned artifact is there); a `barca serve`
   tick at 200k: 4.3 to 4.6 s. A sensor that runs once per key
@@ -219,7 +219,7 @@ partial   9999 of 10000 keys cached; will run: retailer=r000010 (input pipeline.
 - Under `barca serve`, what a tick keeps does not grow with the keys it served from cache:
   its outcome lists the keys it computed and counts the others ("Many keys" below). At 200k
   keys with one key changing per tick, the metadata DB grows by about 50 KB per tick and
-  the server's memory stays flat (`benchmarks/RESULTS.md`, "Bounded run records").
+  the server's memory stays flat (`benchmarks/HISTORY.md`, "Bounded run records").
 
 ### A global step every key reads
 
