@@ -211,6 +211,42 @@ move (4.25 s, 4.25 s, 14.3 s with 4 workers and 9.0 s with 8). Not measured: the
 pipeline (420 steps, 57 phases), and a `batch=N` step, which this change does not start
 earlier.
 
+## What it cost at scale, and the fix (#1237)
+
+Reading a node as it ends made three things run once per node that had run once per phase.
+Each walked every node still loaded, so a phase of N unpartitioned steps (one node each, all
+loaded together) paid N walks of up to N:
+
+- `collect_closed` asked `Coordinator::open_tags()`, a sorted copy of every open tag, twice,
+  only to learn whether any was open (`has_open` answers that);
+- for each upstream of the node being read, it looked for that upstream among the open nodes
+  of every batch by comparing names, to read a node after the nodes it reads;
+- `Coordinator::take_closed` looked through every open tag for one that had been given no
+  item.
+
+A `perf` profile of the steps of a 20,000-node layered DAG on 0.54.0 had 32% of the
+coordinator's CPU in the sort, 28% in the name comparisons and 4% in `take_closed`; the CPU
+per 2,000 nodes read fell from 1.16 s at the start of the run to 0.24 s at its end, as the
+open set shrank. `timings.steps_seconds` went from 8 s to 37 s at 50,000 nodes and from 16 s
+to 203 s at 100,000.
+
+Now the run loop keeps the set of nodes loaded and not read (`running` in `drive_phases`,
+added to when a batch is loaded, taken from when a node is read) and both the preparation and
+`collect_closed` ask it; `take_closed` looks only at the tags made since it was last called
+(a tag gets its items in the load that makes it); the count of cache hits the progress line
+asks for with every node is kept as it changes (`Incremental::cached_total`). Nothing about
+which step starts when, or in which order nodes are read, changed. The numbers are in
+[RESULTS.md](../../benchmarks/RESULTS.md) ("Unpartitioned DAGs after #1237"), and what the
+loop looks at to follow its nodes is counted (`OpenNodes::work`, `Coordinator::tag_work`;
+`run_loop_work` under `BARCA_TRACE_TIMING`): about 5 per node read, where a walk makes it the
+number of open nodes. `python/tests/test_run_loop_work.py` and the merge gate
+(`scripts/perf-gate.py` `unpartitioned`,
+[performance](../../specs/behavior/performance.md#gates)) hold it under 10.
+
+Still per node and proportional to something larger than the node: `collect_closed` finds a
+closed tag's batch by asking each batch in flight, which is the number of batches loaded at
+once, not the number of nodes.
+
 ## What remains
 
 - **Counted calls.** A batched step with `batch=N` above 1, `max_size` or `strict` groups waits

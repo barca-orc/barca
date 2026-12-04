@@ -8,6 +8,21 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **A run of many unpartitioned steps is no longer slower the more of them there are (0.54.0
+  and 0.55.0).** Since 0.54.0 a step starts when the steps it reads are done, so the run reads
+  each step's result as it ends; doing that walked every step still loaded, twice over, for
+  each one that ended. A project of 50,000 unpartitioned assets run from scratch spent 38 s in
+  its steps where 0.52.0 spent 5.6 s, and one of 100,000 spent 158 s where it had spent 16 s;
+  at 20,000 it was 6.5 s against 2.3 s, and below a few thousand assets it did not show. The
+  run now keeps the set of loaded steps as it changes: 2.5 s at 20,000 assets, 6.5 s at 50,000
+  and 13 s at 100,000 (release builds, one machine, `benchmarks/RESULTS.md`). Partitioned and
+  batched steps were not affected, since a step with 100,000 keys is one step here; which
+  step starts when is unchanged, and so are plans, run hashes and output. The run now
+  counts what it looks at to follow its steps (`BARCA_TRACE_TIMING` prints it as
+  `run_loop_work`), and the merge gate fails when that is more than a few per step (#1237).
+
 - Internal: the modules of barca-decide and barca-run have a checked dependency order and no longer form a cycle (#1239); no behavior change.
 - Internal: the three functions over 500 lines (the CLI's `Request::of`, the cached read in
   barca-service and the engine's event loop) are split into named steps (#1239); no behavior

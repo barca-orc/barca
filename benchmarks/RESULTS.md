@@ -27,6 +27,7 @@ Earlier passes, on other machines and versions, are in [HISTORY.md](HISTORY.md),
 [What was not re-run](#not-re-run-in-this-pass) lists the sections of it that still stand as the
 latest measurement. [Findings](#findings) lists what these numbers show that is not filed
 anywhere yet, and which of them 0.54.0 already answers.
+[Unpartitioned DAGs after #1237](#unpartitioned-dags-after-1237) was added on 2026-12-04.
 
 ## 0.54.0 against `815e79b5`
 
@@ -75,6 +76,83 @@ apart, one run each, so their `plan` difference is not established. `status --js
 on 0.54.0: 41.6 s cold, 39.8 s warm, 1,014 MiB, at load 17 (the `815e79b5` figure was taken at
 load 140 and is not comparable). 0.54.0 writes two directories per unpartitioned asset
 (10,005 files in 20,006 directories) where `815e79b5` wrote one.
+
+### Unpartitioned DAGs after #1237
+
+Measured on 2026-12-04, same machine. Three release builds: `815e79b5`; main at `4b664d0a`
+(0.54.0 plus a time zone change, the run loop of 0.54.0 and 0.55.0); and `4b664d0a` with the
+fix of #1237 (reading a node that ended no longer walks the nodes still open:
+[phase barriers](../docs/engineering/phase-barriers.md)). `generate.py dag --shape layered`,
+pool 8, every run from scratch, the three builds alternating; the 1-minute load average when
+each run started is in the last column. Raw rows:
+[`scale/results/2026-12-04-1237.jsonl`](scale/results/2026-12-04-1237.jsonl).
+
+On the machine's disk (btrfs on NVMe):
+
+| Nodes | Build | Cold `get` | `plan` | `start` | `steps` | Coordinator CPU | Load |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 20,000 | `815e79b5` | 34.0, 24.6 s | 2.7, 2.7 s | 28.3, 18.7 s | 2.3, 2.3 s | 7.6, 7.4 s | 6, 4 |
+| 20,000 | `4b664d0a` | 31.1, 37.4 s | 2.7, 2.7 s | 21.2, 27.5 s | 6.4, 6.6 s | 12.2, 12.4 s | 4, 3 |
+| 20,000 | with the fix | 20.8, 33.7 s | 2.7, 2.7 s | 14.7, 27.8 s | 2.6, 2.5 s | 7.7, 7.8 s | 4, 3 |
+| 50,000 | `815e79b5` | 82.9, 70.4 s | 19.1, 19.3 s | 56.7, 44.0 s | 5.7, 5.5 s | 30.9, 31.4 s | 3, 4 |
+| 50,000 | `4b664d0a` | 137, 107 s | 17.5, 18.1 s | 80.2, 47.5 s | 37.6, 39.4 s | 63.6, 66.0 s | 3, 3 |
+| 50,000 | with the fix | 72.1, 80.2 s | 19.2, 17.9 s | 44.8, 53.9 s | 6.4, 6.6 s | 32.2, 31.7 s | 4, 5 |
+| 100,000 (layers of 100) | `815e79b5` | 255 s | 135 s | 102 s | 15.7 s | 161 s | 14 |
+| 100,000 (layers of 100) | `4b664d0a` | 380 s | 122 s | 95.7 s | 158 s | 298 s | 6 |
+| 100,000 (layers of 100) | with the fix | 239 s | 123 s | 100 s | 13.2 s | 149 s | 5 |
+
+On tmpfs, which takes the disk out of it (the start of a run is then under 2 s):
+
+| Nodes | Build | Cold `get` | `plan` | `steps` | Coordinator CPU | Load |
+|---:|---|---:|---:|---:|---:|---:|
+| 20,000 | `815e79b5` | 6.6, 6.2, 5.4 s | 2.7, 3.5, 2.6 s | 3.0, 1.8, 1.9 s | 5.6, 5.9, 5.1 s | 11, 9, 9 |
+| 20,000 | `4b664d0a` | 10.1, 10.5, 10.0 s | 2.8, 2.9, 2.7 s | 6.4, 6.5, 6.4 s | 10.3, 10.6, 10.3 s | 11, 9, 9 |
+| 20,000 | with the fix | 6.0, 5.8, 5.8 s | 2.7, 2.8, 2.7 s | 2.1, 2.0, 2.0 s | 5.6, 5.5, 5.4 s | 9, 9, 8 |
+| 50,000 | `815e79b5` | 25.3, 24.1, 36.0 s | 16.1, 16.5, 25.2 s | 6.9, 4.7, 8.0 s | 23.2, 23.6, 33.0 s | 8, 8, 10 |
+| 50,000 | `4b664d0a` | 60.3, 58.4, 85.0 s | 18.8, 17.4, 27.5 s | 39.1, 38.5, 55.1 s | 60.9, 59.1, 75.7 s | 8, 7, 43 |
+| 50,000 | with the fix | 25.3, 29.2, 25.3 s | 18.1, 20.7, 17.8 s | 4.9, 5.8, 5.0 s | 25.0, 28.8, 25.0 s | 9, 10, 86 |
+
+- **The time in steps is back to what `815e79b5` took**: 2.5 s against 2.3 s at 20,000 nodes
+  on disk, 6.5 s against 5.6 s at 50,000 and 13.2 s against 15.7 s at 100,000 (one run each
+  at 100,000), where `4b664d0a` took 6.5, 38.5 and 158 s. The coordinator's CPU for the whole
+  command is the same as on `815e79b5` to within 3%.
+- **The start of a run did not get slower in 0.54.0.** The 34 to 46 s against 64 to 70 s of the
+  first pass was the disk: `start` is 14.7 to 28.3 s at 20,000 nodes and 44 to 80 s at 50,000
+  for all three builds here, in no order, and 0.3 s and 0.9 s on tmpfs for all three. Both
+  builds use the same CPU up to the trace mark `db_run_started` (5.83 s at 20,000 nodes); the
+  wall time there is one database commit per new definition (finding 3 below).
+- **A partitioned project is unchanged by the fix**: `generate.py partitions --keys 100000`
+  from scratch on disk took 27.1 and 27.1 s on `815e79b5`, 30.0 and 38.4 s on `4b664d0a` and
+  27.5 and 36.9 s with the fix (load 5 to 15; the second round was slower for both).
+- An earlier attempt on disk at load 40 to 78, most of it other processes waiting for the
+  disk, was thrown away: the same binary's `steps` at 20,000 nodes ranged from 2.9 to 28.6 s.
+  The coordinator's CPU in those nine runs was 8.9 to 14.9 s on `815e79b5`, 12.4 to 24.7 s on
+  `4b664d0a` and 12.3 to 15.1 s with the fix.
+
+`benchmarks/phase_barriers` (what #1222 and #1226 were for) with the fix, `fast` build, two
+runs each, first step start to last step end: `hard` 4.25 and 4.26 s, `chains` 4.26 and 4.29 s,
+`keys` 14.3 s with 4 workers and 9.05 and 9.08 s with 8, as recorded for those changes. `wide`
+(10.9 and 11.0 s with 8 workers against 10.8 s by inputs alone) and `prep` (3.03 s against
+3.00 s) were generated with `generate.py`'s default step times, which are longer than the ones
+their recorded figures used; `origin/main` without the fix measures the same on the same
+projects (10.9 s and 3.05 s).
+
+The merge gate's new check (`scripts/perf-gate.py` `unpartitioned`,
+[performance](../specs/behavior/performance.md#gates)) runs this DAG at 2,000 and at 20,000
+nodes, `fast` builds:
+
+| | With the fix | Without |
+|---|---:|---:|
+| What the run loop looked at per node read (`run_loop_work`), 300 to 20,000 nodes | 4.83-5.00 (4.00 for `--shape deep` and `wide` at 2,000) | 155 at 300 nodes, 2,505 at 5,000 (one walk put back) |
+| CPU per node, first quarter of 20,000 nodes against 2,000 nodes | 1.09-1.79 (8 runs pinned to 4, 8 and 32 CPUs, load 3-9) | 5.1, 6.8 (`f12adcd4`, pinned to 4 CPUs) |
+| Limits | 10 and 4 | |
+
+The check takes 27 to 40 s on this machine's disk, the whole gate 40 s. Its first form timed 5,000 nodes against
+1,000 with a limit of 1.5 and failed on the fixed build on the CI runner (1.77): here the fixed
+build measured 0.90 to 1.23 unpinned at load 10 to 58 and 1.30 to 1.48 pinned to 4 CPUs, the
+unfixed one 1.89 to 2.68. With that form the whole gate, `fast` builds at load 10: the fix
+1.07, every other budget met (trivial 52.8 ms and 17,644 KiB, one key of 5,000 changed 12.1 ms
+and 18,768 KiB; 17,808 and 19,068 KiB without the fix).
 
 ### Partitioned assets
 
@@ -562,7 +640,9 @@ it; `S` is a scratch directory on a real disk, `B` the barca binary, and `G`/`M`
 
 **New on 0.54.0**
 
-1. **Running a large unpartitioned DAG from scratch got slower between `815e79b5` and 0.54.0,
+1. **Fixed in #1237** ([Unpartitioned DAGs after #1237](#unpartitioned-dags-after-1237)); the
+   start of the run had not moved, that was the disk. As found:
+   **Running a large unpartitioned DAG from scratch got slower between `815e79b5` and 0.54.0,
    and the more nodes the worse.** `timings.steps_seconds`, alternating builds at load 4 to 10:
    3.0 against 7.3 s at 20,000 nodes, 7.8 against 37.4 s at 50,000 (two runs each, within 0.6 s
    of each other), 15.6 against 203 s at 100,000 (one run each). The start of the run at 50,000
@@ -570,7 +650,12 @@ it; `S` is a scratch directory on a real disk, `B` the barca binary, and `G`/`M`
    The commits between the two builds that touch how steps start are #1222 and #1226.
    `$G dag $S/d --nodes 50000 && $M $S/d --phases cold --repeats 1` with each binary.
 2. **An unpartitioned asset now has two directories** (10,005 files in 20,006 directories at
-   10,000 nodes; one each before #1221). `$M $S/d --phases cold,disk`
+   10,000 nodes; one each before #1221). `$M $S/d --phases cold,disk`. This is the layout
+   #1221 chose for every result, `artifacts/<asset>/<hh>/<run_hash><ext>`: the `<hh>`
+   directory that keeps 200,000 partitions of one asset out of one directory is also made
+   for an asset with one result. Writing an unpartitioned asset's result straight into
+   `<asset>/` would be a second artifact layout (the local tree, the store and `gc` all know
+   this one), so it is left as it is.
 
 **Still true on 0.54.0**
 

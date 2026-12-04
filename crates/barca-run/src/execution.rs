@@ -2021,18 +2021,24 @@ async fn advance<'p>(
 }
 
 /// Read the nodes that are over, in dependency order, and tell the frontier. Returns the
-/// planned phase of the earliest batch in which a step failed whole.
+/// planned phase of the earliest batch in which a step failed whole. `open` has the nodes
+/// loaded and not read yet (`drive_phases` keeps it): a node read here leaves it.
+///
+/// This runs once for every node that ends, so nothing in it may walk the nodes still open:
+/// a run of 50,000 unpartitioned steps has that many open at once (#1237). What it does look
+/// at is counted in `open.work`.
 async fn collect_closed(
     session: &mut RunSession<'_, '_>,
     coord: &mut barca_engine::coordinator::Coordinator,
     batches: &mut [Batch<'_>],
     frontier: &mut frontier::Frontier<'_>,
     held: &mut Vec<barca_engine::coordinator::Tag>,
+    open: &mut OpenNodes,
 ) -> Result<Option<usize>, BarcaError> {
     // A worker's KeyboardInterrupt can be reported before this process sees its own signal
     // (`collect_failures`). Such a node is read when the run is cancelled or nothing else is
     // running, as it was at the end of its phase: reading it now would record a failure.
-    let wait_for_cancel = !session.started.cancel.is_cancelled() && !coord.open_tags().is_empty();
+    let wait_for_cancel = !session.started.cancel.is_cancelled() && coord.has_open();
     let mut closed: Vec<(usize, barca_engine::coordinator::Tag, usize, String)> =
         std::mem::take(held)
             .into_iter()
@@ -2051,6 +2057,7 @@ async fn collect_closed(
             })
             .filter_map(|tag| {
                 let at = batches.iter().position(|b| b.open.contains_key(&tag))?;
+                open.work += at as u64 + 1;
                 let base = batches[at].open[&tag].clone();
                 Some((frontier.order_of(&base), tag, at, base))
             })
@@ -2058,7 +2065,7 @@ async fn collect_closed(
     closed.sort();
     if closed.is_empty()
         && held.is_empty()
-        && coord.open_tags().is_empty()
+        && !coord.has_open()
         && session.state.phase_error.is_none()
     {
         // Nothing is running and nothing was read: waiting again would wait for ever.
@@ -2071,11 +2078,9 @@ async fn collect_closed(
         // A node is read after the nodes it reads: a key skipped because its input's key
         // failed names that failure, which is recorded when the input is read. A reader
         // loaded beside its input can be over before it (its keys are a part of the input's).
-        let unread = dag.upstream(&base).into_iter().any(|up| {
-            batches
-                .iter()
-                .any(|b| !b.recompute && b.open.values().any(|open| open == up))
-        });
+        let upstream = dag.upstream(&base);
+        open.work += upstream.len() as u64;
+        let unread = upstream.into_iter().any(|up| open.nodes.contains(up));
         if unread {
             held.push(tag);
             continue;
@@ -2086,9 +2091,11 @@ async fn collect_closed(
             failed_in =
                 Some(failed_in.map_or(batches[at].planned, |p: usize| p.min(batches[at].planned)));
         }
+        open.read += 1;
         let batch = &mut batches[at];
         batch.open.remove(&tag);
         if !batch.recompute {
+            open.nodes.remove(&base);
             frontier.finish(&base);
         }
         if batch.open.is_empty() {
@@ -2096,6 +2103,20 @@ async fn collect_closed(
         }
     }
     Ok(failed_in)
+}
+
+/// The nodes loaded and not read, and what the run loop has done to follow them (#1237).
+#[derive(Default)]
+struct OpenNodes {
+    nodes: std::collections::HashSet<String>,
+    /// Nodes read as they ended (`collect_closed`).
+    read: u64,
+    /// What the loop looked at to read them: the batches in flight each time it went round
+    /// and for each node that ended, and each upstream of such a node. A few per node read;
+    /// it was the number of open nodes per node read while the loop walked them. Reported
+    /// with the coordinator's own count as `run_loop_work` (`BARCA_TRACE_TIMING`), which
+    /// `scripts/perf-gate.py` and `test_phase_barriers.py` hold to a multiple of `read`.
+    work: u64,
 }
 
 /// Whether `down` can be loaded while `up`, which it reads, is still running: the coordinator
@@ -2145,6 +2166,13 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
     // Steps of that phase and of the phases before it still start; no later one does.
     let mut stop_at: Option<usize> = None;
     let mut held: Vec<barca_engine::coordinator::Tag> = Vec::new();
+    // The nodes loaded and not read: a step prepared now reads them in step, and a node that
+    // ended is read after those of them it reads. Kept as nodes are loaded and read, not
+    // gathered from the batches each time it is asked (#1237). A node is open in one batch
+    // that runs its own steps at a time (the frontier starts it once; a sink republished or
+    // the returned output is loaded after its batch's steps are read), and a batch computing
+    // a lost input again (`recompute`) is left out: its nodes are not results yet.
+    let mut open = OpenNodes::default();
     let stop_at_earliest = |stop_at: &mut Option<usize>, phase: usize| {
         *stop_at = Some(stop_at.map_or(phase, |p| p.min(phase)));
     };
@@ -2165,6 +2193,7 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
         {
             let mut progressed = false;
             let mut at = 0;
+            open.work += batches.len() as u64;
             while at < batches.len() {
                 let batch = &batches[at];
                 if !batch.open.is_empty()
@@ -2176,19 +2205,13 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
                 }
                 progressed = true;
                 let whole_before = session.state.whole_failure;
-                // The nodes loaded and not read: a step prepared now reads them in step.
-                let running: std::collections::HashSet<String> = batches
-                    .iter()
-                    .filter(|b| !b.recompute)
-                    .flat_map(|b| b.open.values().cloned())
-                    .collect();
                 let outcome = advance(
                     session,
                     &mut coord,
                     &mut batches[at],
                     &requested,
                     &mut prepared_count,
-                    &running,
+                    &open.nodes,
                 )
                 .await?;
                 // A step that could not be expanded failed whole without running.
@@ -2199,11 +2222,12 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
                     Advanced::Loaded => {
                         let batch = &batches[at];
                         if !batch.recompute {
+                            open.nodes.extend(batch.open.values().cloned());
                             // Its other steps are cache hits, proven fresh or blocked: over.
-                            let running: std::collections::HashSet<&str> =
+                            let loaded: std::collections::HashSet<&str> =
                                 batch.open.values().map(String::as_str).collect();
                             for node in &batch.nodes {
-                                if running.contains(node) {
+                                if loaded.contains(node) {
                                     frontier.loaded(node);
                                 } else {
                                     frontier.finish(node);
@@ -2266,8 +2290,15 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
         }
         run_pool(session, &mut coord, true).await;
         trace_point!(session.started.trace, "run_until_closed_done");
-        if let Some(phase) =
-            collect_closed(session, &mut coord, &mut batches, &mut frontier, &mut held).await?
+        if let Some(phase) = collect_closed(
+            session,
+            &mut coord,
+            &mut batches,
+            &mut frontier,
+            &mut held,
+            &mut open,
+        )
+        .await?
             && !prepared.keep_going
         {
             // A failed key blocks only the keys that read it: the run goes on and what reads
@@ -2279,6 +2310,14 @@ async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(), BarcaError
             break;
         }
     }
+    // What following the nodes cost, beside how many were read: a few per node, whatever
+    // the number loaded at once (#1237).
+    trace_point!(
+        session.started.trace,
+        "run_loop_work {} for {} nodes read",
+        open.work + coord.tag_work(),
+        open.read
+    );
     // A run that ended early (cancelled, a pool that failed) keeps what finished of the
     // steps that were in flight.
     let open: Vec<barca_engine::coordinator::Tag> = held
