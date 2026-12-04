@@ -568,8 +568,21 @@ sys.exit(_state.main())
     std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Run the new script once before a test uses it: macOS assesses a newly written
     // executable on its first exec, which made the first backup start about 150ms late.
-    // Without arguments it prints its usage and exits.
-    barca_proc::helper_proc::output_std(&mut std::process::Command::new(&python)).unwrap();
+    // Without arguments it prints its usage and exits. Another test's child, forked while the
+    // script was open for writing, holds it open until it execs, and the kernel refuses to run
+    // a file open for writing ("Text file busy", #1263): wait that moment out here, so no later
+    // start of the script meets it.
+    let mut tries = 0;
+    loop {
+        match barca_proc::helper_proc::output_std(&mut std::process::Command::new(&python)) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 200 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => panic!("{}: {e}", python.display()),
+        }
+    }
     let mut cfg =
         barca_model::config::resolve_with(None, root, barca_model::config::Vars::NONE).unwrap();
     cfg.db_path = root.join("meta/metadata.db").to_string_lossy().into_owned();
