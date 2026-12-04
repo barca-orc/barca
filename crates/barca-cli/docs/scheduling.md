@@ -435,6 +435,9 @@ Cron is evaluated in one timezone for the whole server, set with `--timezone`: `
 default: the zone of the machine or container), `utc`, or an IANA name such as
 `America/New_York`. `local` and `utc` are accepted in any letter case; IANA names are spelled as
 in the tz database. Any other value is a usage error: the server exits 2 and names the value.
+A named zone's rules come from the copy of the database inside the binary (release 2026f), on
+every machine; `local` asks the machine. A zone whose rules change after that release follows
+them when barca ships the newer database.
 
 `barca list` talks to no server and does not know its `--timezone`. Its next fire times (the
 `NEXT FIRE (LOCAL TIME)` column, `next_fire` in JSON) are the next match of the cron expression

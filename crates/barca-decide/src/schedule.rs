@@ -8,6 +8,9 @@ use chrono::{DateTime, FixedOffset, Local, TimeZone, Utc};
 use croner::Cron;
 use serde::Serialize;
 
+mod named_zone;
+pub use named_zone::NamedZone;
+
 /// Static description of one scheduled job, for `barca list` (no server).
 #[derive(Debug, Clone, Serialize)]
 pub struct ScheduleInfo {
@@ -134,7 +137,7 @@ pub fn jobs_from_dag(dag: &barca_model::dag::Dag) -> Vec<ScheduledJob> {
 pub enum Zone {
     Local,
     Utc,
-    Named(chrono_tz::Tz),
+    Named(NamedZone),
 }
 
 impl Zone {
@@ -147,7 +150,7 @@ impl Zone {
         match name.to_ascii_lowercase().as_str() {
             "local" => Ok(Zone::Local),
             "utc" => Ok(Zone::Utc),
-            _ => name.parse::<chrono_tz::Tz>().map(Zone::Named).map_err(|_| {
+            _ => NamedZone::named(name).map(Zone::Named).ok_or_else(|| {
                 format!(
                     "unknown timezone '{s}': use `local`, `utc`, or an IANA name such as \
                      `America/New_York` (IANA names are case-sensitive)"

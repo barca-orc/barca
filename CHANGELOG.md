@@ -8,6 +8,27 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **`barca serve --timezone <name>` follows the 2026 rules of the zones that changed.** Named
+  zones were read from a copy of the IANA database from early 2025 (2025b); they are now read
+  from release 2026f. Schedules in British Columbia, Alberta and Manitoba
+  (`America/Vancouver`, `America/Edmonton`, `America/Winnipeg` and their aliases), whose rules
+  changed in 2026, fired an hour off from November 2026 (in Vancouver, an hour late); Morocco
+  (`Africa/Casablanca`), Cuba (`America/Havana`) and the hour of Moldova's changes
+  (`Europe/Chisinau`) are corrected the same way. Every zone name accepted before is still
+  accepted, with the same spelling, and every other zone has the offsets it had. `local` is
+  unchanged: it asks the machine.
+
+### Performance
+
+- **Every `barca` process uses about 1.7 MB less memory.** The time zone tables for
+  `--timezone <name>` were 28,000 pointers the dynamic loader relocated at the start of every
+  command, 1.0 MB written and 0.7 MB of records read, used or not; named zones are now read
+  from one table of bytes when a server asks for one. The coordinator's peak on a trivial
+  run is 16.5-16.9 MiB where it was 18.0-18.9 (a `fast` profile build, same machine), and the
+  CI gate is back at the 19,531 KiB of the <20 MB target, from the 20,480 KiB of 0.54.0 (#1231).
+
 ### Documentation
 
 - **Benchmarks re-measured, and a scale suite (#1192).** `benchmarks/RESULTS.md` is now one

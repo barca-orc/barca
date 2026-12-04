@@ -16,7 +16,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 croner = { workspace = true }
 chrono = { workspace = true }
-chrono-tz = { workspace = true }
+jiff = { workspace = true }
 tokio = { workspace = true, features = ["rt", "io-util", "time", "sync", "process"] }
 indicatif = "0.18.4"
 
@@ -26,4 +26,7 @@ indicatif = "0.18.4"
 # Tests write graphs as Python source. No code of this crate loads one: it takes a graph.
 barca-python = { path = "../barca-python" }
 tempfile = { workspace = true }
+# The reference the bundled zones are compared against (`schedule::zone` tests); see the
+# workspace manifest for why it is not linked.
+chrono-tz = { workspace = true }
 libsql = { version = "=0.10.0", default-features = false, features = ["core"] }

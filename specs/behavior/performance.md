@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 4. Status: measured regression budgets and approved targets, separated below.
+Specification version: 5. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -57,30 +57,37 @@ warm-up/seed treatment, sample count and concurrent load. Preserve failed sample
 limits does not reach `main`. It runs against the wheel CI builds (the `fast` Cargo profile, no
 whole-program LTO) on a shared 4-CPU runner and takes a few seconds:
 
-| Check | Limit | Reference measurement (2026-11-04, `fast` wheel, Ryzen AI MAX+ 395, load 3.1-3.2) |
+| Check | Limit | Reference measurement (2026-12-03, `fast` wheel, Ryzen AI MAX+ 395, load 22-25, three runs of the gate) |
 | --- | --- | --- |
-| Trivial pipeline (`benchmarks/trivial`, `get --refresh-all`), median wall of 15 runs | <150 ms | 38.8-41.0 ms |
-| Same, median coordinator CPU | <50 ms ([resources](resources.md) ordinary-overhead target) | 9.2-9.8 ms |
-| Same, coordinator peak in every run | <20,480 KiB (see below; the [resources](resources.md) target for simple coordination is <19,531 KiB) | 16.7 MiB |
-| `incremental_dag/bench.py`, 5,000 keys, every warm one-key and unchanged run: coordinator peak | <20,480 KiB | 16.9 MiB |
-| Same, coordinator CPU | <40 ms | 13.7-18.0 ms |
-| Long-lived database: 300 partition keys, each with 200 times its history (60k rows, a seventh of the copies failed), every key missed: median plan-reasons lookup of 3 runs (`BARCA_TRACE_TIMING`'s `plan reasons so far`) | <25 ms | 1.6-2.3 ms (2026-11-17, load ~30; 76-87 ms before #1009) |
+| Trivial pipeline (`benchmarks/trivial`, `get --refresh-all`), median wall of 15 runs | <150 ms | 65.4-66.9 ms (38.8-41.0 ms on 2026-11-04 at load 3) |
+| Same, median coordinator CPU | <50 ms ([resources](resources.md) ordinary-overhead target) | 10.9-11.7 ms |
+| Same, coordinator peak in every run | <19,531 KiB ([resources](resources.md) simple coordination) | 16,884-17,352 KiB (16.5-16.9 MiB) over 90 runs |
+| `incremental_dag/bench.py`, 5,000 keys, every warm one-key and unchanged run: coordinator peak | <19,531 KiB | 17,424-18,324 KiB (17.0-17.9 MiB) over 24 runs |
+| Same, coordinator CPU | <40 ms | 15.4-17.4 ms |
+| Long-lived database: 300 partition keys, each with 200 times its history (60k rows, a seventh of the copies failed), every key missed: median plan-reasons lookup of 3 runs (`BARCA_TRACE_TIMING`'s `plan reasons so far`) | <25 ms | 1.8-2.7 ms (76-87 ms before #1009) |
 
-The memory limit was 19,531 KiB, the [resources](resources.md) target itself, until 0.54.0. On
-the CI runner the peak of the warm one-key run was 18,872 KiB at 0.53.0, 19,332 KiB after the
-dependency update (#1224) and 19,168 to 19,804 KiB over the changes of 0.54.0, with the check
-passing only on its second attempt in three of the last five merge groups and failing on the
-release PR. The gate is 20,480 KiB (20 MiB) from 0.54.0 so that it fails on a regression and
-not at random. This is a known shortfall against the target, not a new target: the target stays
-<20 MB, where the growth came from has not been found, and the limit returns to 19,531 KiB when
-it is removed. The reference measurements in the table are from 2026-11-04 and have not been
-taken again.
+The memory limit is the [resources](resources.md) target itself. It was 20,480 KiB for 0.54.0
+alone, when the peak of the warm one-key run on the CI runner had grown from 18,872 KiB at
+0.53.0 to 19,168-19,804 KiB and the check failed at random; with the time zone tables gone
+(#1231) the same build measures 1.7 MB less, and the worst of the runs above is 1,207 KiB
+under the limit, against a spread of 900 KiB between runs of one binary.
+
+The peak is not the coordinator's heap, which is 640 KiB on the trivial pipeline. It is the
+binary's own pages (`/proc/<pid>/smaps` at exit, medians, [results](../../benchmarks/RESULTS.md)):
+10.5 MB of its 20.4 MB of code, which the kernel maps around each page a run touches and so
+moves by hundreds of KiB with the order the linker put the functions in; 1.4 MB of relocation
+records the dynamic loader reads at startup and 0.8 MB of relocated tables it writes; 1.3 MB of
+constants; and 2.7 MB of libc. A dependency update that changes no size can therefore move the
+peak, as #1224 did by about 450 KiB on the CI runner, and code added to any command raises it
+for all of them: the 5.7 MB of code added between 0.39.4 and 0.53.0 raised it 2.1 MB. The margin above is what
+absorbs both. A static table of pointers costs twice, as records and as written pages, in every
+process, whether or not the command reads it: prefer bytes that are parsed when asked for.
 
 The wall-time limit is about 3.7 times the reference median: it fails a fixed cost of about
 100 ms more per run (a survey of `.barca/`, a sleep, a second interpreter), not a few
 milliseconds, which shared runners cannot resolve. The CI CPU limit is twice the 20 ms budget
 above, which this machine still meets with the release binary and the `fast` wheel nearly
-reaches (18.0 ms); slower runner cores would fail it without a regression. The 5,000-key
+reaches (17.4 ms); slower runner cores would fail it without a regression. The 5,000-key
 domain keeps the cold seed (excluded from the budget) near two seconds; the 50k and 200k
 budgets above are measured, not gated. The long-lived database check stands for a server that
 has run for weeks: its history is seeded with sqlite3 after one run, and a lookup that reads a

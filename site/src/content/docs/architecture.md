@@ -200,7 +200,8 @@ puts one back. See [Remote storage](/reference/remote-storage/).
 ## Dependencies
 
 - **Rust**: `ruff_python_parser`, `petgraph`, `libsql`, `serde`, `sha2`, `tokio`, `croner`,
-  `clap`, `toml`; the server adds `axum`, `notify`, `chrono-tz` and `rust-embed`.
+  `clap`, `toml`, `jiff` (the bundled time zone database); the server adds `axum`, `notify`
+  and `rust-embed`.
 - **Python**: 3.12 or later, standard library only. Extras: `parquet`, `fast` (orjson), and
   `s3`, `r2`, `gcs`, `azure`, `remote` (fsspec and the store's client).
 - **Build**: maturin packages the binary and the Python package into one wheel. Since 0.22.0
