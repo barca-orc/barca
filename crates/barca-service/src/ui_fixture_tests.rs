@@ -341,6 +341,7 @@ impl Project {
     }
 
     async fn new() -> Self {
+        crate::leave_source_tree();
         let dir = tempfile::tempdir().unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/ui_fixture");
         let mut files = Vec::new();

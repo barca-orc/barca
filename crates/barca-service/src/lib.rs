@@ -165,3 +165,23 @@ mod step_status_literals_tests;
 mod ui_fixture_tests;
 #[cfg(test)]
 mod write_boundary_tests;
+
+/// Move this test process out of the crate's source directory, once, into a directory of its
+/// own under the build directory. `.barca` is created in the working directory whatever `db_path` says
+/// (`db::ensure_env_dirs`), so a test that opened metadata through `db::open_metadata` used to
+/// create `crates/barca-service/.barca`.
+/// Cargo runs a test binary in its package's directory, so a test that gets there calls this
+/// first; it reads nothing relative to the working directory afterwards.
+#[cfg(test)]
+pub(crate) fn leave_source_tree() {
+    static LEFT: std::sync::Once = std::sync::Once::new();
+    LEFT.call_once(|| {
+        // `<target>/<profile>/deps/<test binary>`: beside `deps`, removed with the build.
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.parent()?.join("barca-service-test-cwd")))
+            .unwrap_or_else(|| std::env::temp_dir().join("barca-service-test-cwd"));
+        std::fs::create_dir_all(&dir).expect("a working directory for the tests");
+        std::env::set_current_dir(&dir).expect("the tests' working directory");
+    });
+}

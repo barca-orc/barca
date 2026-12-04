@@ -29,3 +29,23 @@ mod step_json;
 pub mod step_trace;
 #[doc(hidden)]
 pub mod wire;
+
+/// Move this test process out of the crate's source directory, once, into a directory of its
+/// own under the build directory. A step batch's result journal is created under `.barca/staging` of the working
+/// directory (`result_journal`), so a test that assigned steps used to create
+/// `crates/barca-engine/.barca`.
+/// Cargo runs a test binary in its package's directory, so a test that gets there calls this
+/// first; it reads nothing relative to the working directory afterwards.
+#[cfg(test)]
+pub(crate) fn leave_source_tree() {
+    static LEFT: std::sync::Once = std::sync::Once::new();
+    LEFT.call_once(|| {
+        // `<target>/<profile>/deps/<test binary>`: beside `deps`, removed with the build.
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.parent()?.join("barca-engine-test-cwd")))
+            .unwrap_or_else(|| std::env::temp_dir().join("barca-engine-test-cwd"));
+        std::fs::create_dir_all(&dir).expect("a working directory for the tests");
+        std::env::set_current_dir(&dir).expect("the tests' working directory");
+    });
+}
