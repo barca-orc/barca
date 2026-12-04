@@ -30,6 +30,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 - Internal: the run orchestrator's `execution.rs` (2,660 lines) is split into submodules by
   what each part does, and the end of a run (`finalize_run`) into named steps (#1239); no
   behavior change.
+- Internal: the engine and the run orchestrator (barca-engine, barca-run) no longer depend on
+  the Python frontend outside their tests; a run is handed its loader, its reader of `Manual`
+  nodes and its `batches_by` label evaluator by the service layer (#1239); no behavior change.
 
 ## 0.55.0 (2026-12-04)
 

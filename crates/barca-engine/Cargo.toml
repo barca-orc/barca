@@ -4,12 +4,11 @@ version = "0.55.0"
 edition = "2024"
 description = "Engine layer — plan in, results out: the coordinator, the worker pool, the wire protocol"
 
-# barca-model, barca-compile and barca-proc, and barca-python for `batch` alone; no metadata
-# database (#905, #1056).
+# barca-model, barca-compile and barca-proc; no Python frontend (`batch::Labels` is handed in)
+# and no metadata database (#905, #1056, #1239).
 [dependencies]
 barca-model = { path = "../barca-model" }
 barca-compile = { path = "../barca-compile" }
-barca-python = { path = "../barca-python" }
 barca-proc = { path = "../barca-proc" }
 serde = { workspace = true }
 serde_json = { workspace = true }

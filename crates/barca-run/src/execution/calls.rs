@@ -23,6 +23,7 @@ pub(super) async fn plan_calls(
     python: &std::path::Path,
     next_call: &mut u64,
     cancel: &CancellationToken,
+    labels: barca_engine::batch::Labels,
 ) -> PlannedCalls {
     let mut keys_of: Vec<BatchKeys> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
@@ -70,6 +71,7 @@ pub(super) async fn plan_calls(
         let labels = match &grouping {
             barca_engine::batch::Grouping::By { source_text, .. } => {
                 match barca_engine::batch::evaluate_labels_until(
+                    labels,
                     python,
                     &node.invoke.python().source_file,
                     source_text,

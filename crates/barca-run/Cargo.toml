@@ -9,7 +9,6 @@ description = "Run orchestrator — executes a plan and records what happened: t
 [dependencies]
 barca-model = { path = "../barca-model" }
 barca-compile = { path = "../barca-compile" }
-barca-python = { path = "../barca-python" }
 barca-db = { path = "../barca-db" }
 barca-proc = { path = "../barca-proc" }
 barca-engine = { path = "../barca-engine" }
@@ -29,6 +28,11 @@ reqwest = { workspace = true }
 # Optional: TypeScript binding generation (enable with --features ts). Kept out
 # of the production binary; used only to regenerate ui/src/lib/generated/.
 ts-rs = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Tests write graphs as Python source. No code of this crate uses the frontend: a run is handed
+# its loader, its reader of `Manual` nodes and its label evaluator (`execution::Frontend`).
+barca-python = { path = "../barca-python" }
 
 [features]
 # Generate TS type bindings for the frontend. Off by default.

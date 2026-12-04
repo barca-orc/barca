@@ -26,7 +26,6 @@ use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
-use barca_python::load::build_dag_until;
 use barca_store::results::{GetResult, MultiResult, StepReport, TargetOutcome};
 
 use crate::persist::{
@@ -141,7 +140,34 @@ impl Executed {
     }
 }
 
+/// What a run asks of the Python frontend, as functions its caller hands it
+/// (`barca_service::commands`): this crate takes a graph and does not name `barca-python`
+/// outside its tests. They are functions and not values because each is called only when the
+/// run needs it, at the point it did so itself before (#1239): the files are loaded after the
+/// transfer helper is started, so the two overlap; `Manual` nodes are read only when `.barca/`
+/// is over its limit; labels are evaluated for the keys that run, when their phase is prepared.
+#[derive(Clone, Copy)]
+pub struct Frontend {
+    /// Loads the graph of a run started from files (`barca_python::load::build_dag_blocking_until`).
+    /// Not called for a run that is given its graph (`barca serve`).
+    pub load: LoadDag,
+    /// The reader of `Manual` nodes the cache size limit is handed after the run
+    /// (`barca_python::manual::manual_nodes`).
+    pub manual_nodes: barca_store::gc::ManualNodes,
+    /// Evaluates `batches_by` labels (`barca_python::batch_spec::evaluate_labels_blocking`).
+    pub labels: barca_engine::batch::Labels,
+}
+
+/// Loads a run's graph from the files it was given, blocking; `until` stops its resolver
+/// subprocesses.
+pub type LoadDag = fn(
+    file_args: &[String],
+    python: &std::path::Path,
+    until: barca_model::process::Until<'_>,
+) -> Result<Dag, BarcaError>;
+
 pub(crate) struct ExecuteRequest<'a> {
+    pub(crate) frontend: Frontend,
     pub(crate) dag: Option<std::sync::Arc<Dag>>,
     pub(crate) cfg: &'a barca_model::config::ResolvedConfig,
     pub(crate) target_names: &'a [String],
@@ -366,7 +392,7 @@ async fn execute_started(
     // The cache size limit after a run: evict if `.barca/` is over its limit. What the run
     // produced, read or returns is never evicted.
     executed.result.cache =
-        barca_store::gc::after_command(cfg, &own, pin.as_ref(), barca_python::manual::manual_nodes)
+        barca_store::gc::after_command(cfg, &own, pin.as_ref(), request.frontend.manual_nodes)
             .await;
     if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
         let waits = db::lock_waits();
