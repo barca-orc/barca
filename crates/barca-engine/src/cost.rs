@@ -272,11 +272,12 @@ impl CostModel {
         self.batch_size_with_backlog(node_id, remaining_tasks, 0, workers)
     }
 
-    /// [`Self::batch_size`], with `backlog` more tasks of the phase waiting behind the ready
-    /// ones (on upstreams, or later in their stream). They count toward whether the workload
-    /// is trivial, never toward the ceiling: 16 ready heads of streams 31 steps long are not a
-    /// trivial 16 steps to pack into two pulls, which left most of the pool idle while each
-    /// pull ran its steps in turn (#560).
+    /// [`Self::batch_size`], with `backlog` more tasks of the run beside the ready ones: those
+    /// waiting (on upstreams, or later in their stream) and those already dispatched. They
+    /// count toward whether the workload is trivial, never toward the ceiling: 16 ready heads
+    /// of streams 31 steps long are not a trivial 16 steps to pack into two pulls, which left
+    /// most of the pool idle while each pull ran its steps in turn (#560), and neither are the
+    /// last 19 ready steps of 500 (#1253).
     pub(crate) fn batch_size_with_backlog(
         &self,
         node_id: &str,

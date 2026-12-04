@@ -25,7 +25,6 @@ import os
 import threading
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -83,13 +82,15 @@ def _norm(key, dims: list[str]):
 
 
 # The formats DuckDB reads as a table; a pickle artifact is not one.
-@dataclass(frozen=True)
 class Keys:
     """The keys of one batched call."""
 
-    dims: list[str]  # the partition dimensions, sorted
-    keys: list[Any]  # what the function sees for each step: a value, or a tuple of values
-    texts: list[str]  # `retailer=r7`, for messages
+    __slots__ = ("dims", "keys", "texts")
+
+    def __init__(self, dims: list[str], keys: list[Any], texts: list[str]) -> None:
+        self.dims = dims  # the partition dimensions, sorted
+        self.keys = keys  # what the function sees for each step: a value, or a tuple of values
+        self.texts = texts  # `retailer=r7`, for messages
 
     @classmethod
     def of(cls, steps: list[dict]) -> Keys:

@@ -37,8 +37,6 @@ import sys
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -119,19 +117,42 @@ def _prefix(path: str) -> str:
 # ─── Writing one key ─────────────────────────────────────────────────────────
 
 
-@dataclass
 class _Staged:
     """One key of a dataset sink, written to local staging and not yet swapped in."""
 
-    target: Any
-    stage: Path
-    rel: str
-    layout: dict
-    where: str
-    sink_path: str
-    partition_by: list[str]
-    stats: dict
-    asset: str
+    __slots__ = (
+        "target",
+        "stage",
+        "rel",
+        "layout",
+        "where",
+        "sink_path",
+        "partition_by",
+        "stats",
+        "asset",
+    )
+
+    def __init__(
+        self,
+        target: Any,
+        stage: Path,
+        rel: str,
+        layout: dict,
+        where: str,
+        sink_path: str,
+        partition_by: list[str],
+        stats: dict,
+        asset: str,
+    ) -> None:
+        self.target = target
+        self.stage = stage
+        self.rel = rel
+        self.layout = layout
+        self.where = where
+        self.sink_path = sink_path
+        self.partition_by = partition_by
+        self.stats = stats
+        self.asset = asset
 
 
 def _stage(
@@ -1083,6 +1104,10 @@ def publish_one(item: dict) -> dict:
 def serve_publish(requests: Any, answers: Any) -> None:
     """Publish the prepared sinks named on `requests`, one JSON document per line, until it
     ends, writing one answer line per sink to `answers` as each is done."""
+    # Imported here: `concurrent.futures` brings `logging` and `traceback`, and every worker
+    # imports this module at start-up while only the publish helper runs this (#1253).
+    from concurrent.futures import ThreadPoolExecutor
+
     small = ThreadPoolExecutor(max_workers=PUBLISH_CONCURRENCY, thread_name_prefix="barca-sink")
     large = ThreadPoolExecutor(max_workers=1, thread_name_prefix="barca-sink-large")
     lock = threading.Lock()

@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 6. Status: measured regression budgets and approved targets, separated below.
+Specification version: 7. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -56,13 +56,20 @@ warm-up/seed treatment, sample count and concurrent load. Preserve failed sample
 `scripts/perf-gate.py` runs in the `perf` job of CI's merge tier, so a merge group over these
 limits does not reach `main`. It runs against the wheel CI builds (the `fast` Cargo profile, no
 whole-program LTO) on a shared runner and takes a few seconds a check, the last one about half
-a minute:
+a minute. The reference measurements of the trivial, worker start and fan-out rows are of
+2026-12-04 (Ryzen AI MAX+ 395, the `fast` wheel, Python 3.14, the gate pinned to 8 CPUs, load
+15-30); the others are as dated:
 
-| Check | Limit | Reference measurement (2026-12-03, `fast` wheel, Ryzen AI MAX+ 395, load 22-25, three runs of the gate) |
+| Check | Limit | Reference measurement (2026-12-03, `fast` wheel, Ryzen AI MAX+ 395, load 22-25, three runs of the gate, unless the row or the paragraph above says otherwise) |
 | --- | --- | --- |
-| Trivial pipeline (`benchmarks/trivial`, `get --refresh-all`), median wall of 15 runs | <150 ms | 65.4-66.9 ms (38.8-41.0 ms on 2026-11-04 at load 3) |
-| Same, median coordinator CPU | <50 ms ([resources](resources.md) ordinary-overhead target) | 10.9-11.7 ms |
-| Same, coordinator peak in every run | <19,531 KiB ([resources](resources.md) simple coordination) | 16,884-17,352 KiB (16.5-16.9 MiB) over 90 runs |
+| Trivial pipeline (`benchmarks/trivial`, `get --refresh-all`), median wall of 15 runs | <100 ms (150 until #1253) | 34.9-42.2 ms over three runs of the gate; 46.0-47.9 ms with the worker imports of 0.55.0; 53-55 ms on the CI runner at 0.55.0 |
+| Same, median coordinator CPU | <25 ms (50, the [resources](resources.md) ordinary-overhead target, until #1253) | 8.4-10.8 ms; 9.1 ms on the CI runner; 16.8 ms at worst on the reference machine with its CPUs shared |
+| Same, coordinator peak in every run | <19,531 KiB ([resources](resources.md) simple coordination) | 16,884-17,352 KiB (16.5-16.9 MiB) over 90 runs (2026-12-03) |
+| Worker start: CPU time of the worker's Python importing `barca._worker` over that of the same Python doing nothing (`python -c pass`), medians of 25 taken in turn | ratio <4.7 | 3.75-4.00 over seven runs (3.97-4.06 on Python 3.12); 5.38-5.91 (5.32-5.58) with the imports of 0.39.6 and 0.48.0 put back |
+| The modules a worker imports to start (`python/tests/test_worker_startup.py`, in the quick Python subset of every merge, not this script) | none outside its list of 49 standard-library names | 42 to 44 of them on Python 3.12, 3.13 and 3.14; 18 more with the imports of 0.55.0 (Python 3.14) |
+| Fan-out: 160 unpartitioned assets that sleep 50 ms, 8 workers, the worst of two runs after one that records their cost: steps run by the busiest worker over the mean | <1.15 | 1.00-1.05 (20 or 21 steps of 160) in every run; 1.35 (27 steps) on 0.46.3 to 0.55.0 |
+| Same runs, the backstop: first dispatch to last completion, times the workers, over the steps (what a worker spends per step), over the sleep | <1.25 | 1.03-1.08 (51.3-54.1 ms a step); 1.39-1.41 (69.3-70.4 ms) on 0.55.0 |
+| Same runs, coordinator CPU per step, the run's fixed cost included | <800 us | 283-337 us |
 | `incremental_dag/bench.py`, 5,000 keys, every warm one-key and unchanged run: coordinator peak | <19,531 KiB | 17,424-18,324 KiB (17.0-17.9 MiB) over 24 runs |
 | Same, coordinator CPU | <40 ms | 15.4-17.4 ms |
 | Long-lived database: 300 partition keys, each with 200 times its history (60k rows, a seventh of the copies failed), every key missed: median plan-reasons lookup of 3 runs (`BARCA_TRACE_TIMING`'s `plan reasons so far`) | <25 ms | 1.8-2.7 ms (76-87 ms before #1009) |
@@ -86,11 +93,47 @@ for all of them: the 5.7 MB of code added between 0.39.4 and 0.53.0 raised it 2.
 absorbs both. A static table of pointers costs twice, as records and as written pages, in every
 process, whether or not the command reads it: prefer bytes that are parsed when asked for.
 
-The wall-time limit is about 3.7 times the reference median: it fails a fixed cost of about
-100 ms more per run (a survey of `.barca/`, a sleep, a second interpreter), not a few
-milliseconds, which shared runners cannot resolve. The CI CPU limit is twice the 20 ms budget
-above, which this machine still meets with the release binary and the `fast` wheel nearly
-reaches (17.4 ms); slower runner cores would fail it without a regression. The 5,000-key
+The trivial wall-time limit is twice what the CI runner measures: it fails a fixed cost of
+about 50 ms more per run (a survey of `.barca/`, a sleep, a second interpreter), not ten
+milliseconds, which a shared runner's wall time cannot resolve (the reference machine's own
+median moved between 35 and 129 ms with what else it was running). It was 150 ms, three
+times the measurement, while the one-asset run went from 47 to 60 ms between 0.39.4 and 0.51.1
+without failing it (#1253). The limits that hold the fixed cost of a run now are the two on
+what a worker does before its first step, which was 10 of those 13 ms:
+
+- the count, which decides: the standard-library modules a worker imports to start, by
+  top-level name, are a list in `python/tests/test_worker_startup.py`, and the test fails on
+  one that is not in it (the optional `orjson` is left out, so the list is the same in every
+  environment). What it can detect: any import added at module level anywhere a worker's
+  start reaches, which is how `dataclasses` (and `inspect`, `ast`, `dis`, `tokenize`) arrived
+  in 0.39.6 and `concurrent.futures` (and `logging`, `traceback`) in 0.48.0. What it cannot:
+  work a module already imported does at import, a third-party import (none is made at start
+  today), or a module that became more expensive in a new Python;
+- the ratio, a backstop for those: both terms are CPU time of the same interpreter on the same
+  machine in the same seconds, so the runner's speed cancels and most of its load does (the
+  ratio stayed within 3.75-4.06 over eleven runs at load 9 to 30). The limit
+  is 18% above the highest measurement and 12% below the lowest with the two imports put
+  back, so it detects a worker start about a quarter more expensive, and passes one a tenth
+  more expensive. It does not cover the coordinator's own start, which only the trivial CPU
+  and wall limits see, at two to three times their measurements.
+
+The fan-out check holds what a worker's time per step is when many steps are ready at once.
+Every step takes the same 50 ms, so a worker that ran more of them than the others ran on
+while they had nothing to do: from 0.46.3, when the steps of a wide phase became ready
+together (#1108), to 0.55.0 the last 19 ready steps were sized as a workload of their own,
+under a second and so "trivial", and half of them leased to one worker (#1253). The count
+has one step of noise (20 or 21 of 160) and the limit is at 23. What it can detect: any
+lease that leaves workers idle at the end of a phase of equal steps. What it cannot: an
+imbalance among steps of different costs, a phase under a second in all (where packing two
+pulls is the rule, see `barca-engine`'s `cost`), or a delay per step that every worker has
+alike. The timed limit is the backstop for the last: a quarter of the sleep, 12.5 ms a step,
+where the fixed build measures 1.3 to 4.1 ms and the imbalance cost 19 ms. The CPU limit is
+2.4 times its measurement, for slower runner cores: it fails a coordinator that spends half a
+millisecond more on each step, and a tenth of a millisecond passes it.
+
+The incremental CPU limit is twice the 20 ms budget above, which this machine still meets with
+the release binary and the `fast` wheel nearly reaches (17.4 ms); slower runner cores would
+fail it without a regression. The 5,000-key
 domain keeps the cold seed (excluded from the budget) near two seconds; the 50k and 200k
 budgets above are measured, not gated. The long-lived database check stands for a server that
 has run for weeks: its history is seeded with sqlite3 after one run, and a lookup that reads a
