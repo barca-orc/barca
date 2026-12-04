@@ -190,16 +190,21 @@ blocks the server route.
 3. **A sent graph that names the Python runtime.** A client's graph could name functions
    already in the server's project. Proposed and not decided: refuse it, so a sent graph uses
    only runtimes whose content is in the graph itself.
-4. **`DIRECTION.md`.** The non-goal is amended; none of the work is scheduled there yet.
-   Stages 1 to 3 change no surface; stage 4 adds experimental surface and needs a line under
-   "Now, in order".
+4. **`DIRECTION.md`.** The non-goal is amended and stages 1 to 3 are 0.56.0 there. Stage 4
+   adds experimental surface and needs a line of its own under "Now, in order".
 
 ## Milestones
 
-Proposed, not created on GitHub.
+Opaque content is the 0.56.0 milestone (2026-12-04). The other two are proposed and have no
+release.
 
 | Milestone | Stages | Surface change |
 |---|---|---|
-| Opaque content | 1 to 3 | none |
+| Opaque content (0.56.0) | 1 to 3 | none |
 | DuckDB prototype | 4 | experimental, behind a cargo feature |
 | Recomposition | 5 to 7 | none |
+
+Since the inventory above was measured, the cleanup of 0.55.1 (#1239) did part of stage 5:
+`barca-store` uses the frontend in tests only (gc is handed the reader of `Manual` nodes), and
+the uses in `barca-engine` (`batch.rs`) and `barca-run` are being cut the same way. The Python
+helpers Rust starts are untouched.

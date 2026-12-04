@@ -38,6 +38,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   had started, so the log (about 150 KB in the tests) was counted and the eviction planned
   from that size could remove a current result. A hold of the lock now ends when its
   operation does. Nothing waits for this (#1249).
+### Documentation
+
+- **Structure and content (#1205): a design.** A plan for a graph format that separates what
+  barca schedules (nodes, edges, partitions, limits, caching) from what a step runs (a Python
+  function, a DuckDB query), so an application can send barca a graph without writing Python.
+  `DIRECTION.md`'s non-goal now reads: barca parses the Python of its own project and never
+  Python a client sent; what a client sends to be run is a whole graph in that format. Not
+  implemented.
 
 ## 0.55.0 (2026-12-04)
 
@@ -319,15 +327,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   (`batch=`) still wait for the whole phase before them. Run hashes, cache verdicts and keys are unchanged; `barca plan` shows
   fewer phases. A step that fails whole still stops a single-target run at the end of its phase,
   which now holds more of the graph, so more unrelated steps may finish before it stops.
-
-### Documentation
-
-- **Structure and content (#1205): a design.** A plan for a graph format that separates what
-  barca schedules (nodes, edges, partitions, limits, caching) from what a step runs (a Python
-  function, a DuckDB query), so an application can send barca a graph without writing Python.
-  `DIRECTION.md`'s non-goal now reads: barca parses the Python of its own project and never
-  Python a client sent; what a client sends to be run is a whole graph in that format. Not
-  implemented.
 
 ## 0.52.0 (2026-12-03)
 

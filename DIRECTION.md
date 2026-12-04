@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-12-04, after v0.55.0; release milestones reconciled through 0.57.0. The pinned
+Last updated: 2026-12-04, after v0.55.0, with 0.55.1 releasing; release milestones reconciled through 0.57.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -16,7 +16,8 @@ An embedded orchestrator. You mark Python functions with `@asset`, `@sensor`, `@
 - Sharing state without a server. Two machines writing one bucket is not supported; a store without a server is one machine's backup and cache.
 - Parsing or running Python sent by a client on the server (experiments, overlays,
   namespaces). barca parses the Python of its own project. What a client sends to be run is a
-  whole graph in barca's intermediate representation (#1205, design only).
+  whole graph in barca's intermediate representation (#1205; the design, and 0.56.0 for its
+  first stages, which accept no graph from a client yet).
 - Built-in user accounts and SSO/OIDC providers. Opt-in API tokens issued and validated by
   barca are the approved 0.36.0 exception (#187); existing proxy deployments remain supported.
 - More than one project root per server.
@@ -123,12 +124,22 @@ also takes about 1.7 MB off every barca process and puts the CI memory gate back
 19,531 KiB (#1231, #1234). Every benchmark re-measured in one pass, with a scale suite
 (#1236). Nothing else: the partition-scale work planned under this number is 0.57.0.
 
-**0.56.0, cleanup and modularization ([#1239](https://github.com/barca-orc/barca/issues/1239)).**
+**0.55.1, cleanup inside the crates ([#1239](https://github.com/barca-orc/barca/issues/1239)).**
 No features, and no change to CLI output, JSON keys, run hashes or the metadata schema: module
 order in `barca-decide` and `barca-run`, the files and functions that grew too large split
-along their seams, the parser out of the crates that only need a graph, and the documents made
-true. Also the regression of 0.54.0 (#1237): a from-scratch run of a large unpartitioned DAG
-is 5 to 13 times slower on 0.54.0 (37 s for 50,000 nodes, was 8 s).
+along their seams, the parser out of the crates that only need a graph, unit tests that no
+longer fail on a loaded machine, and the documents made true. Also the regression of 0.54.0
+(#1237: a from-scratch run of 50,000 unpartitioned nodes spent 38 s in its steps where it had
+spent 6; fixed) and a size check that counted the metadata log beside a starting worker
+(#1249; fixed).
+
+**0.56.0, opaque content ([#1205](https://github.com/barca-orc/barca/issues/1205), stages 1 to
+3).** barca's own model stops naming Python: the coordinator reads a trait and nothing else of
+what it schedules, a step's invocation is a runtime name and a payload in the graph and the
+plan, and the engine loop drives a runtime trait whose first implementation is the Python
+worker pool. No surface change. The design is
+[structure-and-content.md](docs/engineering/structure-and-content.md); the DuckDB prototype
+(stage 4) and the recomposition of the crates (stages 5 to 7) have no release yet.
 
 **0.57.0, partition scale on disk and in memory.** Pack files for small results (#1218) and
 cold work in bounded windows in the coordinator (#655), with the rest of #656 and the waits
@@ -210,7 +221,8 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.53.0 | 2026-12-03 | The from-scratch run, first part: a recorder thread, steps that start when their inputs are done inside a phase, one rename per batched key, one request per small upload, an end of run that says what it waits for. One artifact directory per asset; a parallel cold status read | part of #1192, #1220 item 4, part of #656 |
 | 0.54.0 | 2026-12-03 | The from-scratch run, second part: steps that start across phases and key for key, faster small uploads and batched receipts at the end of a run, checkpoint uploads beside the run, `barca sql` opens only the views a query names. `barca.toml` is TOML 1.1 | part of #1192, part of #1160, #1220 item 2, #1224 |
 | 0.55.0 | 2026-12-04 | `barca serve --timezone` on the 2026f zone database, about 1.7 MB less memory in every process and the memory gate back at 19,531 KiB; every benchmark re-measured, with a scale suite | #1231, #1234, #1236 |
-| 0.56.0 | planned | Cleanup and modularization, no features; the from-scratch regression of 0.54.0 on a large unpartitioned DAG | #1239, #1237 |
+| 0.55.1 | releasing | Cleanup inside the crates, no features; the from-scratch regression of 0.54.0 on a large unpartitioned DAG; a size check beside a starting worker | #1239, #1237, #1249 |
+| 0.56.0 | planned | Opaque content: the coordinator, the graph, the plan and the engine loop stop naming Python (structure and content, stages 1 to 3). No surface change | #1205 |
 | 0.57.0 | planned | Partition scale on disk and in memory: pack files, bounded windows in the coordinator, the waits left between steps | #1218, #655, #656 (the rest), #1192 (the rest) |
 | 0.58.0 | planned, no milestone yet | Working against a cache: a last-known SQL view, `barca try`, `barca status --disk` | #1220 (items 1 and 3) |
 
