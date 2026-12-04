@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.55.1 (2026-12-04)
+
 ### Performance
 
 - **A run of many unpartitioned steps is no longer slower the more of them there are (0.54.0
