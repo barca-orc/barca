@@ -280,21 +280,7 @@ pub(super) async fn finalize_run(
     macro_rules! trace_point {
         ($($arg:tt)*) => { trace(&format!($($arg)*)); };
     }
-    results.settle_divided();
-    let batch_lines: Vec<String> = results
-        .batch_execution
-        .iter()
-        .map(|(node, calls)| batch_line(node, calls))
-        .collect();
-    // A node whose calls were divided says so at the end, whatever the output mode (#1192).
-    let divided_lines: Vec<String> = results
-        .batch_execution
-        .iter()
-        .filter_map(|(node, calls)| Some(divided_line(node, calls.divided.as_ref()?)))
-        .collect();
-    for line in batch_lines.iter().chain(&divided_lines) {
-        logs_buffer.push_note(line.clone());
-    }
+    let (batch_lines, divided_lines) = batch_summary(results, logs_buffer);
     stop_workers(
         StopProgress {
             batch_lines: &batch_lines,
@@ -314,46 +300,17 @@ pub(super) async fn finalize_run(
         &trace,
     )
     .await;
-    // A `get` of a target that is cached here but missing from the store, or different there,
-    // repairs the store from this machine's copy without a step running (RFC-0009). The
-    // uploads are drained, and kept pending on failure, with the run's own below.
-    //
-    // A run inside the store check window that started no helper (it transferred nothing)
-    // does not ask the store either (#593).
-    if !cancel.is_cancelled()
-        && let Some(s) = store.as_mut()
-        && s.client.started()
-    {
-        // What is already pending was retried before the run; it is not repaired twice.
-        let pending: std::collections::HashSet<String> = barca_db::pending_uploads::list(db_path)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.store_path)
-            .collect();
-        repair_targets(
-            s,
-            targets,
-            cached_node_ids,
-            &results.outputs,
-            &pending,
-            repaired_mismatches,
-        )
-        .await;
-    }
-    // The steps are done. When many uploads are still unconfirmed the run is about to wait
-    // for the store, and the recorder is still running: a checkpoint taken now, beside that
-    // wait, leaves the backup at the end only the pages that change after it (#1192).
-    if !cancel.is_cancelled()
-        && let Some(s) = store.as_ref()
-    {
-        let at = s.client.upload_progress_reader().read();
-        if at.queued.saturating_sub(at.answered) >= EARLY_CHECKPOINT_UPLOADS
-            || at.queued_bytes.saturating_sub(at.bytes) >= EARLY_CHECKPOINT_BYTES
-        {
-            recorder.checkpoint_now();
-        }
-    }
+    repair_cached_targets(
+        store,
+        cancel,
+        db_path,
+        targets,
+        cached_node_ids,
+        &results.outputs,
+        repaired_mismatches,
+    )
+    .await;
+    checkpoint_before_long_drain(cancel, store.as_ref(), &recorder);
     let mut pending = Vec::new();
     let mut upload_error = None;
     let store_location = store
@@ -384,22 +341,15 @@ pub(super) async fn finalize_run(
             "[barca] still recording this run's results in the metadata DB ({secs}s): {steps_executed} steps"
         )
     });
-    let recording = recorder.busy_seconds();
-    let receipts = recorder.receipt_log();
-    let recorder_error = recorder.finish().await.err();
-    trace_point!("recorder_stopped");
-    // Every upload the store confirmed is settled, whether or not the recorder got to it
-    // (#1006): what stays pending is what failed, was abandoned, or was never confirmed.
-    // The recorder has written most of them as they came.
-    barca_db::pending_uploads::settle(db_path, &receipts.unwritten()).await?;
-    // Before the rows: a result recorded with a store location whose upload failed is always
-    // known to be pending. (A crash in between leaves a pending upload with no row, which the
-    // next command uploads harmlessly.)
-    for p in &mut pending {
-        p.run_hash = decide_state.run_hashes().get(&p.node_id).cloned();
-        p.run_id = Some(run_id.to_string());
-    }
-    barca_db::pending_uploads::record(db_path, &pending).await?;
+    let (recording, recorder_error) = stop_recorder(
+        recorder,
+        db_path,
+        &mut pending,
+        decide_state,
+        run_id,
+        &trace,
+    )
+    .await?;
     // A transfer that failed: the next run checks the store again (#593).
     if store_location.is_some() && (upload_error.is_some() || transfer_error.is_some()) {
         barca_store::gc::forget_store_check(cfg);
@@ -415,20 +365,12 @@ pub(super) async fn finalize_run(
     let mut ledger = results.ledger(
         LedgerContext {
             run_id,
-            status: if was_cancelled {
-                "cancelled"
-            } else if phase_error.is_some() || step_failure.is_some() || transfer_error.is_some() {
-                "failed"
-            } else if !results.task_skips.is_empty()
-                && results
-                    .outputs
-                    .keys()
-                    .all(|id| cached_node_ids.contains(id))
-            {
-                "skipped"
-            } else {
-                "success"
-            },
+            status: run_status(
+                was_cancelled,
+                phase_error.is_some() || step_failure.is_some() || transfer_error.is_some(),
+                results,
+                cached_node_ids,
+            ),
             command: command_label,
             files: file_args,
             target: target_label.as_deref(),
@@ -452,69 +394,39 @@ pub(super) async fn finalize_run(
     if let Some(reason) = &cancel_reason {
         logs_buffer.push_note(format!("[barca] run cancelled: {reason}"));
     }
-    // The captured output goes in before the terminal status: a reader that sees the run
-    // finished finds its logs (#1164). Until then readers use the spool.
-    db::insert_logs(db_path, run_id, logs_buffer.lines()).await?;
-    let logged = logs_buffer.lines().len();
-    let writing_ledger = std::time::Instant::now();
-    persist_run(db_path, &ledger).await?;
-    if !batch_lines.is_empty() {
-        let seconds = recording + writing_ledger.elapsed().as_secs_f64();
-        *metadata_seconds = Some(seconds);
-        let line = format!("[barca] metadata {seconds:.1}s recording this run's results");
-        logs_buffer.push_note(line.clone());
-        if pb.is_some() || agent_mode {
-            barca_model::run_line!(Always, "{line}");
-        }
-    }
-    if let Some(error) = recorder_error {
-        barca_model::run_line!(
-            Always,
-            "[barca] {error}; terminal results have been recorded"
-        );
-    }
-    // Rust owns persistence: logs land in the DB regardless of how the run was triggered (CLI
-    // or server). What was noted since the terminal status (the time recording it took) is
-    // added now. The spool, which readers of a run in progress used, goes once the lines are in.
-    let spool = logs_buffer.close_spool();
-    db::append_logs(db_path, run_id, logs_buffer.lines(), logged).await?;
-    if let Some(spool) = spool {
-        let _ = std::fs::remove_file(spool);
-    }
+    record_terminal(TerminalRecord {
+        db_path,
+        run_id,
+        ledger: &ledger,
+        logs_buffer,
+        recording,
+        batched: !batch_lines.is_empty(),
+        metadata_seconds,
+        shown: pb.is_some() || agent_mode,
+        recorder_error,
+    })
+    .await?;
     drop(recording_heartbeat);
     trace_point!("persist_run_done");
 
     if !telemetry.is_empty() {
-        let mut report = telemetry_report(
-            &ledger,
+        export_telemetry(ExportTelemetry {
+            telemetry,
+            ledger: &ledger,
             dag,
-            crate::persist::TelemetryRun {
-                started: run_started,
-                clocks: &results.clocks,
-                skipped: skipped_bases,
-                files: file_args,
-                env: Some(&cfg.env),
-            },
-        );
-        if let Some(incremental) = incremental {
-            incremental.telemetry(dag, &mut report);
-        }
-        if report.reason.is_none() {
-            report.reason = cancel_reason;
-        }
-        report.trigger = trigger.clone();
-        // A tick reports as its scheduled node's job; its span names every target it ran.
-        if decide_state.tick.is_some() {
-            let mut names: Vec<String> = targets
-                .iter()
-                .map(|(_, id)| crate::telemetry::short_name(id).to_string())
-                .collect();
-            names.sort();
-            names.dedup();
-            report.targets = names;
-        }
-        let history = crate::telemetry::JobHistory::new(db_path);
-        crate::telemetry::export(telemetry, &report, &history).await;
+            run_started,
+            clocks: &results.clocks,
+            skipped_bases,
+            file_args,
+            cfg,
+            incremental,
+            cancel_reason,
+            trigger,
+            decide_state,
+            targets,
+            db_path,
+        })
+        .await;
         trace_point!("telemetry_exported");
     }
 
@@ -523,7 +435,6 @@ pub(super) async fn finalize_run(
     // (#390), and the next backup sends the copy.
     let recorded = t0.elapsed().as_secs_f64();
     timings.record_seconds = recorded - drained;
-    let mut publish_error = None;
     // A run that recorded no new result takes no backup (#554): nothing failed, nothing was
     // uploaded (no new artifact, no repair, no pending retry), every step it ran was a sensor
     // whose observation stayed unchanged, and every earlier run is in a backup the store
@@ -542,8 +453,8 @@ pub(super) async fn finalize_run(
         barca_store::backup::mark_covered(cfg, run_id);
         trace_point!("backup_skipped (no new result)");
     }
-    if cfg.backup_uri.is_some() && !nothing_new {
-        match final_backup(
+    let publish_error = if cfg.backup_uri.is_some() && !nothing_new {
+        backup_or_warn(
             FinalBackup {
                 python,
                 cfg,
@@ -559,76 +470,21 @@ pub(super) async fn finalize_run(
             },
             &trace,
         )
-        .await
-        {
-            Ok(None) => {}
-            Ok(Some(why)) => {
-                barca_model::run_line!(
-                    Always,
-                    "[barca] warning: the metadata backup was not uploaded: {why}; the run is \
-                     recorded on this machine, a copy is in {}, and the next backup uploads it",
-                    cfg.local_backup_dir().display()
-                );
-                publish_error = Some(why);
-            }
-            Err(
-                e @ (BarcaError::Cancelled
-                | BarcaError::Db(_)
-                | BarcaError::MetadataUnusable { .. }),
-            ) => return Err(e),
-            Err(e) => {
-                let e = e.to_string();
-                let e = e.lines().next().unwrap_or_default().to_string();
-                barca_model::run_line!(
-                    Always,
-                    "[barca] warning: the metadata backup failed: {e}; the run is recorded on \
-                     this machine and the next backup tries again"
-                );
-                publish_error = Some(format!("metadata backup failed: {e}"));
-            }
-        }
-    }
+        .await?
+    } else {
+        None
+    };
     if store_location.is_some() || publish_error.is_some() {
-        // Not the uploads another run on this machine is still making.
-        let left = barca_db::pending_uploads::retryable(db_path, Some(run_id)).await?;
-        if !pending.is_empty() {
-            let mut nodes: Vec<&str> = pending.iter().map(|p| p.node_id.as_str()).collect();
-            nodes.sort_unstable();
-            let shown = nodes
-                .iter()
-                .take(10)
-                .copied()
-                .collect::<Vec<_>>()
-                .join(", ");
-            let more = match nodes.len().saturating_sub(10) {
-                0 => String::new(),
-                n => format!(" and {n} more"),
-            };
-            barca_model::run_line!(
-                Always,
-                "[barca] warning: {} result{} not uploaded to {} ({shown}{more}): {}; {}, the \
-                 results are kept on this machine (`unsynced`, local only) and the next command \
-                 that uses the store uploads them",
-                pending.len(),
-                if pending.len() == 1 { "" } else { "s" },
-                store_location.as_deref().unwrap_or_default(),
-                upload_error.as_deref().unwrap_or(if was_cancelled {
-                    CANCELLED_UPLOAD
-                } else {
-                    "upload failed"
-                }),
-                if was_cancelled {
-                    "those steps finished"
-                } else {
-                    "every step succeeded"
-                },
-            );
-        }
-        let error = match (upload_error, publish_error) {
-            (Some(u), Some(p)) => Some(format!("{u}; {p}")),
-            (u, p) => u.or(p),
-        };
-        *uploads = barca_db::pending_uploads::report(&left, error);
+        *uploads = uploads_left(
+            db_path,
+            run_id,
+            &pending,
+            store_location.as_deref(),
+            upload_error,
+            publish_error,
+            was_cancelled,
+        )
+        .await?;
     }
 
     timings.backup_seconds = t0.elapsed().as_secs_f64() - recorded;
@@ -646,6 +502,357 @@ pub(super) async fn finalize_run(
     }
 
     Ok(elapsed)
+}
+
+/// The lines that end a run with batched calls, noted in its logs: one for each batched node,
+/// and one for each node whose calls were divided. `stop_workers` prints them.
+fn batch_summary(
+    results: &mut RunResults,
+    logs_buffer: &mut barca_db::run_logs::Recorder,
+) -> (Vec<String>, Vec<String>) {
+    results.settle_divided();
+    let batch_lines: Vec<String> = results
+        .batch_execution
+        .iter()
+        .map(|(node, calls)| batch_line(node, calls))
+        .collect();
+    // A node whose calls were divided says so at the end, whatever the output mode (#1192).
+    let divided_lines: Vec<String> = results
+        .batch_execution
+        .iter()
+        .filter_map(|(node, calls)| Some(divided_line(node, calls.divided.as_ref()?)))
+        .collect();
+    for line in batch_lines.iter().chain(&divided_lines) {
+        logs_buffer.push_note(line.clone());
+    }
+    (batch_lines, divided_lines)
+}
+
+/// A `get` of a target that is cached here but missing from the store, or different there,
+/// repairs the store from this machine's copy without a step running (RFC-0009). The
+/// uploads are drained, and kept pending on failure, with the run's own (`drain_store`).
+///
+/// A run inside the store check window that started no helper (it transferred nothing)
+/// does not ask the store either (#593).
+async fn repair_cached_targets(
+    store: &mut Option<StoreSync>,
+    cancel: &CancellationToken,
+    db_path: &str,
+    targets: &[(String, String)],
+    cached_node_ids: &std::collections::HashSet<String>,
+    outputs: &HashMap<String, OutputRef>,
+    repaired_mismatches: &mut Vec<String>,
+) {
+    if !cancel.is_cancelled()
+        && let Some(s) = store.as_mut()
+        && s.client.started()
+    {
+        // What is already pending was retried before the run; it is not repaired twice.
+        let pending: std::collections::HashSet<String> = barca_db::pending_uploads::list(db_path)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.store_path)
+            .collect();
+        repair_targets(
+            s,
+            targets,
+            cached_node_ids,
+            outputs,
+            &pending,
+            repaired_mismatches,
+        )
+        .await;
+    }
+}
+
+/// The steps are done. When many uploads are still unconfirmed the run is about to wait
+/// for the store, and the recorder is still running: a checkpoint taken now, beside that
+/// wait, leaves the backup at the end only the pages that change after it (#1192).
+fn checkpoint_before_long_drain(
+    cancel: &CancellationToken,
+    store: Option<&StoreSync>,
+    recorder: &StepRecorder,
+) {
+    if !cancel.is_cancelled()
+        && let Some(s) = store
+    {
+        let at = s.client.upload_progress_reader().read();
+        if at.queued.saturating_sub(at.answered) >= EARLY_CHECKPOINT_UPLOADS
+            || at.queued_bytes.saturating_sub(at.bytes) >= EARLY_CHECKPOINT_BYTES
+        {
+            recorder.checkpoint_now();
+        }
+    }
+}
+
+/// Stop the step recorder, then settle the uploads the store confirmed and record the ones
+/// still `pending`. Returns the time the recorder spent recording, and its error if it had one.
+async fn stop_recorder(
+    recorder: StepRecorder,
+    db_path: &str,
+    pending: &mut [barca_db::pending_uploads::PendingUpload],
+    decide_state: &DecideState,
+    run_id: &str,
+    trace: &impl Fn(&str),
+) -> Result<(f64, Option<BarcaError>), BarcaError> {
+    let recording = recorder.busy_seconds();
+    let receipts = recorder.receipt_log();
+    let recorder_error = recorder.finish().await.err();
+    trace("recorder_stopped");
+    // Every upload the store confirmed is settled, whether or not the recorder got to it
+    // (#1006): what stays pending is what failed, was abandoned, or was never confirmed.
+    // The recorder has written most of them as they came.
+    barca_db::pending_uploads::settle(db_path, &receipts.unwritten()).await?;
+    // Before the rows: a result recorded with a store location whose upload failed is always
+    // known to be pending. (A crash in between leaves a pending upload with no row, which the
+    // next command uploads harmlessly.)
+    for p in pending.iter_mut() {
+        p.run_hash = decide_state.run_hashes().get(&p.node_id).cloned();
+        p.run_id = Some(run_id.to_string());
+    }
+    barca_db::pending_uploads::record(db_path, pending).await?;
+    Ok((recording, recorder_error))
+}
+
+/// The status a run is recorded with. `failed`: the pool, a step or a transfer failed.
+fn run_status(
+    was_cancelled: bool,
+    failed: bool,
+    results: &RunResults,
+    cached_node_ids: &std::collections::HashSet<String>,
+) -> &'static str {
+    if was_cancelled {
+        "cancelled"
+    } else if failed {
+        "failed"
+    } else if !results.task_skips.is_empty()
+        && results
+            .outputs
+            .keys()
+            .all(|id| cached_node_ids.contains(id))
+    {
+        "skipped"
+    } else {
+        "success"
+    }
+}
+
+/// What `record_terminal` writes: the run's captured output and its ledger.
+struct TerminalRecord<'a, 'run> {
+    db_path: &'a str,
+    run_id: &'a str,
+    ledger: &'a RunLedger<'run>,
+    logs_buffer: &'a mut barca_db::run_logs::Recorder,
+    /// The time the step recorder spent recording, and its error if it had one.
+    recording: f64,
+    recorder_error: Option<BarcaError>,
+    /// The run made batched calls: the time recording took is said and reported.
+    batched: bool,
+    metadata_seconds: &'a mut Option<f64>,
+    /// The run prints its lines (a progress bar or `--agent`).
+    shown: bool,
+}
+
+/// Write the run's logs, then its terminal ledger, then the lines noted since.
+async fn record_terminal(ctx: TerminalRecord<'_, '_>) -> Result<(), BarcaError> {
+    let TerminalRecord {
+        db_path,
+        run_id,
+        ledger,
+        logs_buffer,
+        recording,
+        recorder_error,
+        batched,
+        metadata_seconds,
+        shown,
+    } = ctx;
+    // The captured output goes in before the terminal status: a reader that sees the run
+    // finished finds its logs (#1164). Until then readers use the spool.
+    db::insert_logs(db_path, run_id, logs_buffer.lines()).await?;
+    let logged = logs_buffer.lines().len();
+    let writing_ledger = std::time::Instant::now();
+    persist_run(db_path, ledger).await?;
+    if batched {
+        let seconds = recording + writing_ledger.elapsed().as_secs_f64();
+        *metadata_seconds = Some(seconds);
+        let line = format!("[barca] metadata {seconds:.1}s recording this run's results");
+        logs_buffer.push_note(line.clone());
+        if shown {
+            barca_model::run_line!(Always, "{line}");
+        }
+    }
+    if let Some(error) = recorder_error {
+        barca_model::run_line!(
+            Always,
+            "[barca] {error}; terminal results have been recorded"
+        );
+    }
+    // Rust owns persistence: logs land in the DB regardless of how the run was triggered (CLI
+    // or server). What was noted since the terminal status (the time recording it took) is
+    // added now. The spool, which readers of a run in progress used, goes once the lines are in.
+    let spool = logs_buffer.close_spool();
+    db::append_logs(db_path, run_id, logs_buffer.lines(), logged).await?;
+    if let Some(spool) = spool {
+        let _ = std::fs::remove_file(spool);
+    }
+    Ok(())
+}
+
+/// What `export_telemetry` reports of the recorded run.
+struct ExportTelemetry<'a, 'run> {
+    telemetry: &'a [(String, Box<dyn crate::telemetry::Integration>)],
+    ledger: &'a RunLedger<'run>,
+    dag: &'a Dag,
+    run_started: std::time::SystemTime,
+    clocks: &'a HashMap<String, (f64, f64)>,
+    skipped_bases: &'a std::collections::HashSet<String>,
+    file_args: &'a [String],
+    cfg: &'a barca_model::config::ResolvedConfig,
+    incremental: Option<&'a crate::incremental::Incremental>,
+    cancel_reason: Option<String>,
+    trigger: &'a barca_model::trigger::Trigger,
+    decide_state: &'a DecideState,
+    targets: &'a [(String, String)],
+    db_path: &'a str,
+}
+
+/// Hand the recorded run to the telemetry integrations.
+async fn export_telemetry(ctx: ExportTelemetry<'_, '_>) {
+    let ExportTelemetry {
+        telemetry,
+        ledger,
+        dag,
+        run_started,
+        clocks,
+        skipped_bases,
+        file_args,
+        cfg,
+        incremental,
+        cancel_reason,
+        trigger,
+        decide_state,
+        targets,
+        db_path,
+    } = ctx;
+    let mut report = telemetry_report(
+        ledger,
+        dag,
+        crate::persist::TelemetryRun {
+            started: run_started,
+            clocks,
+            skipped: skipped_bases,
+            files: file_args,
+            env: Some(&cfg.env),
+        },
+    );
+    if let Some(incremental) = incremental {
+        incremental.telemetry(dag, &mut report);
+    }
+    if report.reason.is_none() {
+        report.reason = cancel_reason;
+    }
+    report.trigger = trigger.clone();
+    // A tick reports as its scheduled node's job; its span names every target it ran.
+    if decide_state.tick.is_some() {
+        let mut names: Vec<String> = targets
+            .iter()
+            .map(|(_, id)| crate::telemetry::short_name(id).to_string())
+            .collect();
+        names.sort();
+        names.dedup();
+        report.targets = names;
+    }
+    let history = crate::telemetry::JobHistory::new(db_path);
+    crate::telemetry::export(telemetry, &report, &history).await;
+}
+
+/// The backup at the end of a run (`final_backup`), with its failures turned into warnings:
+/// `Ok(Some(why))` when the backup was not uploaded or failed, which the run reports in
+/// `uploads.error`. Only a cancelled backup or an unusable database is an error of the run.
+async fn backup_or_warn(
+    ctx: FinalBackup<'_, '_>,
+    trace: &impl Fn(&str),
+) -> Result<Option<String>, BarcaError> {
+    let cfg = ctx.cfg;
+    match final_backup(ctx, trace).await {
+        Ok(None) => Ok(None),
+        Ok(Some(why)) => {
+            barca_model::run_line!(
+                Always,
+                "[barca] warning: the metadata backup was not uploaded: {why}; the run is \
+                 recorded on this machine, a copy is in {}, and the next backup uploads it",
+                cfg.local_backup_dir().display()
+            );
+            Ok(Some(why))
+        }
+        Err(
+            e @ (BarcaError::Cancelled | BarcaError::Db(_) | BarcaError::MetadataUnusable { .. }),
+        ) => Err(e),
+        Err(e) => {
+            let e = e.to_string();
+            let e = e.lines().next().unwrap_or_default().to_string();
+            barca_model::run_line!(
+                Always,
+                "[barca] warning: the metadata backup failed: {e}; the run is recorded on \
+                 this machine and the next backup tries again"
+            );
+            Ok(Some(format!("metadata backup failed: {e}")))
+        }
+    }
+}
+
+/// Warn about the results this run did not upload (`pending`), and report what is left to
+/// upload with the first error, for the run JSON's `uploads`.
+async fn uploads_left(
+    db_path: &str,
+    run_id: &str,
+    pending: &[barca_db::pending_uploads::PendingUpload],
+    store_location: Option<&str>,
+    upload_error: Option<String>,
+    publish_error: Option<String>,
+    was_cancelled: bool,
+) -> Result<Option<barca_store::results::UploadsReport>, BarcaError> {
+    // Not the uploads another run on this machine is still making.
+    let left = barca_db::pending_uploads::retryable(db_path, Some(run_id)).await?;
+    if !pending.is_empty() {
+        let mut nodes: Vec<&str> = pending.iter().map(|p| p.node_id.as_str()).collect();
+        nodes.sort_unstable();
+        let shown = nodes
+            .iter()
+            .take(10)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = match nodes.len().saturating_sub(10) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        barca_model::run_line!(
+            Always,
+            "[barca] warning: {} result{} not uploaded to {} ({shown}{more}): {}; {}, the \
+             results are kept on this machine (`unsynced`, local only) and the next command \
+             that uses the store uploads them",
+            pending.len(),
+            if pending.len() == 1 { "" } else { "s" },
+            store_location.unwrap_or_default(),
+            upload_error.as_deref().unwrap_or(if was_cancelled {
+                CANCELLED_UPLOAD
+            } else {
+                "upload failed"
+            }),
+            if was_cancelled {
+                "those steps finished"
+            } else {
+                "every step succeeded"
+            },
+        );
+    }
+    let error = match (upload_error, publish_error) {
+        (Some(u), Some(p)) => Some(format!("{u}; {p}")),
+        (u, p) => u.or(p),
+    };
+    Ok(barca_db::pending_uploads::report(&left, error))
 }
 
 /// Unconfirmed uploads at the end of the steps from which the wait for them is long enough

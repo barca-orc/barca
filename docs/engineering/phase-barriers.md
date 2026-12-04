@@ -71,7 +71,7 @@ phase's coordinator was (#655). The settings that were per coordinator (`drop_ex
 `sort_by`, `require_calls`) accumulate; unassigned calls and call attempts are read
 incrementally.
 
-**Run loop** (`barca-run` `execution.rs` `drive_phases`, `execution/frontier.rs`). The
+**Run loop** (`barca-run` `execution/drive.rs` `drive_phases`, `execution/frontier.rs`). The
 frontier holds the planned nodes and their upstreams in the plan. A node is startable when
 each upstream is finished, or is in the same planned phase and startable with it. The startable
 nodes of one planned phase make a *batch*: the planned phase itself when they are all of it
@@ -162,7 +162,7 @@ stream no longer takes the gate. This is the reporter's wide stage (54 steps × 
 **A batched reader beside its input.** The plan still puts a batched step in a later phase (a
 maintainer pinned that, `planner::tests::a_batched_consumer_stays_a_phase_barrier`); the run
 treats the edge as in step when the calls do not depend on which keys run
-(`execution::reads_in_step`): `batch=1`, `batch="all"`, `batches(...)` not `strict`,
+(`execution/drive.rs` `reads_in_step`): `batch=1`, `batch="all"`, `batches(...)` not `strict`,
 `batches_by(...)` without `max_size`. The calls are grouped from the keys handed to the node
 when its input is loaded, each call waits for its keys in the coordinator as before, and a key
 whose input failed is left out of its call by the coordinator, as for a call loaded with its
@@ -173,7 +173,7 @@ change. `strict` groups are not either: their usage error is raised from the key
 
 **Preparation beside the pool.** `WorkerPool::run_beside` drives the coordinator as
 `run_until_closed` does and polls one more future at its top-level `select!`: the preparation
-of the next batch (`execution::prepare_beside`). The preparation has the session; the pool's
+of the next batch (`execution/advance.rs` `prepare_beside`). The preparation has the session; the pool's
 step and event callbacks cannot, so while a preparation runs they are buffered (`Reported`)
 and replayed in order when it returns. That delays the recording and the progress line of a
 step that finished during a preparation by at most that preparation, not the step's workers:

@@ -121,7 +121,14 @@ impl Fixture {
             dry_runs.push(match result {
                 Ok(mut result) => {
                     let batch = crate::batch::BatchOverride::default();
-                    crate::batch::annotate(dag, &mut result.steps, &batch, &self.python).unwrap();
+                    crate::batch::annotate(
+                        dag,
+                        &mut result.steps,
+                        &batch,
+                        &self.python,
+                        crate::commands::FRONTEND.labels,
+                    )
+                    .unwrap();
                     serde_json::to_value(&result).unwrap()
                 }
                 Err(error) => serde_json::json!({ "error": error.to_string() }),

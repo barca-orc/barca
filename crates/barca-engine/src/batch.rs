@@ -9,16 +9,64 @@
 //! own (`python/barca/_worker.py`).
 //!
 //! This module holds the grouping of a run's keys into calls and the dry run's account of it.
-//! Reading `batch=` from the source ([`spec::extract`]), the per-run override (`--batch`,
-//! [`BatchOverride`]) and the Python evaluation of `batches(<expression>)` and
-//! `batches_by(<function>)` are [`spec`]'s: loading a pipeline needs them.
+//! Reading `batch=` from the source and the Python evaluation of `batches(<expression>)` and
+//! `batches_by(<function>)` are the frontend's (`barca_python::batch_spec`): loading a pipeline
+//! needs them. The engine does not name the frontend: the one evaluation it asks for, the
+//! `batches_by` labels of the keys that run, is a function its caller hands it ([`Labels`]).
 
 use barca_model::model::BatchSpec;
+use barca_model::process::Until;
 
-pub(crate) use barca_python::batch_spec as spec;
+pub use barca_model::batch_override::{BatchOverride, OverrideValue};
 
-pub use spec::{BatchOverride, OverrideValue};
-pub use spec::{evaluate_labels, evaluate_labels_until};
+/// The `batches_by` label of each key (inner display forms, `retailer=r1`): the path of the
+/// Python interpreter, the node's source file, the text of the label function and the keys.
+/// It runs a Python subprocess and blocks until that ends or `until` stops it. The frontend's
+/// `barca_python::batch_spec::evaluate_labels_blocking`, handed down by `barca-service`.
+///
+/// A function and not the labels themselves: they are evaluated only for the keys that need
+/// to run (RFC-0013), which a run knows when it prepares the node's phase and a dry run when
+/// it has predicted the node, and a graph without a `batches_by` node starts no subprocess.
+pub type Labels = fn(
+    python: &std::path::Path,
+    source_file: &str,
+    expr: &str,
+    keys: &[String],
+    until: Until<'_>,
+) -> Result<Vec<String>, String>;
+
+/// Runtime grouping: keep the blocking resolver off the async executor and reap it on cancel.
+pub async fn evaluate_labels_until(
+    labels: Labels,
+    python: &std::path::Path,
+    source_file: &str,
+    expr: &str,
+    keys: &[String],
+    until: Until<'_>,
+) -> Result<Vec<String>, String> {
+    let (python, source_file, expr, keys) = (
+        python.to_path_buf(),
+        source_file.to_owned(),
+        expr.to_owned(),
+        keys.to_vec(),
+    );
+    let cancel = until.cancel.cloned();
+    let deadline = until.deadline;
+    tokio::task::spawn_blocking(move || {
+        labels(
+            &python,
+            &source_file,
+            &expr,
+            &keys,
+            Until {
+                cancel: cancel.as_ref(),
+                deadline,
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("batch resolver task failed: {e}"))?
+}
 
 // ─── Grouping ────────────────────────────────────────────────────────────────
 
@@ -222,6 +270,7 @@ pub fn annotate(
     steps: &mut [barca_model::reports::StepReport],
     over: &BatchOverride,
     python: &std::path::Path,
+    labels: Labels,
 ) -> Result<(), barca_model::BarcaError> {
     for step in steps.iter_mut() {
         let Some(node) = dag.get_node(&step.id) else {
@@ -242,7 +291,13 @@ pub fn annotate(
             let labels = match &grouping {
                 Grouping::By { source_text, .. } => labels_module(node)
                     .and_then(|module| {
-                        evaluate_labels(python, module, source_text, &parts.will_run_keys)
+                        labels(
+                            python,
+                            module,
+                            source_text,
+                            &parts.will_run_keys,
+                            Until::done(),
+                        )
                     })
                     .map(Some)
                     .map_err(|e| barca_model::BarcaError::Usage(format!("{}: {e}", step.id)))?,

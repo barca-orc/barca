@@ -422,49 +422,10 @@ pub(crate) fn check_label_function(
     .map_err(|e| format!("batches_by({expr}) raised {e}"))
 }
 
-/// The `batches_by` label of each key (inner display forms, `retailer=r1`).
-pub fn evaluate_labels(
-    python: &std::path::Path,
-    source_file: &str,
-    expr: &str,
-    keys: &[String],
-) -> Result<Vec<String>, String> {
-    evaluate_labels_blocking(python, source_file, expr, keys, Until::done())
-}
-
-/// Runtime grouping: keep the blocking resolver off the async executor and reap it on cancel.
-pub async fn evaluate_labels_until(
-    python: &std::path::Path,
-    source_file: &str,
-    expr: &str,
-    keys: &[String],
-    until: Until<'_>,
-) -> Result<Vec<String>, String> {
-    let (python, source_file, expr, keys) = (
-        python.to_path_buf(),
-        source_file.to_owned(),
-        expr.to_owned(),
-        keys.to_vec(),
-    );
-    let cancel = until.cancel.cloned();
-    let deadline = until.deadline;
-    tokio::task::spawn_blocking(move || {
-        evaluate_labels_blocking(
-            &python,
-            &source_file,
-            &expr,
-            &keys,
-            Until {
-                cancel: cancel.as_ref(),
-                deadline,
-            },
-        )
-    })
-    .await
-    .map_err(|e| format!("batch resolver task failed: {e}"))?
-}
-
-fn evaluate_labels_blocking(
+/// The `batches_by` label of each key (inner display forms, `retailer=r1`), from a Python
+/// subprocess that `until` stops. Blocking: the engine is handed this function
+/// (`barca_engine::batch::Labels`) and keeps it off the async executor.
+pub fn evaluate_labels_blocking(
     python: &std::path::Path,
     source_file: &str,
     expr: &str,
