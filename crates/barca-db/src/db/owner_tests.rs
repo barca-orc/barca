@@ -324,3 +324,32 @@ async fn closing_the_kept_connections_folds_the_log_in() {
     std::fs::copy(&path, &copy).unwrap();
     assert_eq!(raw_run_ids(&copy).await.len(), 50);
 }
+
+/// A child process another thread starts has a copy of every open descriptor from `fork` to
+/// `exec`, the lock file's among them, and a `flock` belongs to what the copies share: closing
+/// this process's descriptor does not free it while a copy is open. The end of a hold frees
+/// it all the same, so the close that follows an operation finds its database's lock free and
+/// folds the log in (`gc` measures `.barca/` right after, #1249).
+#[tokio::test]
+async fn a_copy_of_the_lock_descriptor_does_not_keep_an_ended_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_in(&dir);
+    init_db(&path).await.unwrap();
+    for i in 0..50 {
+        write_run(&path, &format!("r{i}")).await;
+    }
+    assert!(!wal_is_clean(&path), "commits are in the log");
+    // What the child holds: a duplicate of the descriptor of a hold, open past its end.
+    let hold = acquire_file_lock(&path, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let childs = hold.file.try_clone().unwrap();
+    drop(hold);
+    close_kept(|kept| kept == path);
+    assert_eq!(kept_serial(&path), None, "the connection is closed");
+    assert!(wal_is_clean(&path), "and its log folded in");
+    // The copy was open throughout, and the lock is anyone's to take.
+    let other = fs::File::open(format!("{path}.lock")).unwrap();
+    assert!(other.try_lock().is_ok());
+    drop(childs);
+}
