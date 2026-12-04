@@ -1,12 +1,17 @@
-//! Async I/O layer — a persistent pool of stateless workers pulling leased
-//! batches from the coordinator's global ready queue.
+//! The engine loop — leases batches of the coordinator's global ready queue to the workers of
+//! the run's runtimes ([`crate::runtime`]) and applies what they report.
 //!
-//! Workers are long-lived across phases of a run (amortizing interpreter
-//! startup and user-module imports) and stateless between tasks. Each pull
+//! The loop schedules and a runtime executes. What is here holds for any runtime: leases,
+//! the capacity and the memory budget, what a run's host shares between runs, retries,
+//! `parallel()` groups and the directory their results are handed back through, progress and
+//! tracing. A step goes to the runtime its `invoke.runtime` names; a batch is of one runtime,
+//! and only the head of the ready queue is ever considered, whatever runtime it names.
+//!
+//! Workers are long-lived across phases of a run and stateless between tasks. Each pull
 //! leases `K` tasks, where `K` comes from the measured-cost model
 //! ([`crate::cost::CostModel`]): heavy tasks pull one-at-a-time (fully
 //! parallel), light tasks batch enough to amortize the per-pull coordination
-//! cost. The completion message closes the lease, carries the output ref, and
+//! cost. The completion event closes the lease, carries the output ref, and
 //! feeds the cost estimator.
 //!
 //! Lease state machine (at-least-once):
@@ -15,37 +20,32 @@
 //! unstarted remainder returns to the queue front untouched.
 //!
 //! Workers start together: when ready work has no idle worker, every worker the ready
-//! queue can use (up to `pool_size`) is started at once, and each connection is taken as
-//! it arrives (identified by the `worker_id` in its hello), so start-ups overlap instead of
-//! adding up (#560). Work goes to whichever worker connects first.
+//! queue can use (up to `pool_size` for each runtime) is asked for at once, and each is taken
+//! as it joins, so start-ups overlap instead of adding up (#560). Work goes to whichever
+//! worker joins first.
 //!
-//! On parallel(), the requesting worker is SIGSTOP'd, a replacement is
-//! started, and children enter the ready queue. When all children complete,
-//! the original is SIGCONT'd; the pool is then one worker over strength, and
-//! the next worker that has nothing leased is stopped.
+//! When a unit asks for children (`parallel()`), its worker is suspended, a replacement is
+//! started, and the children enter the ready queue. When all children complete,
+//! the original is resumed; the pool is then one worker over strength, and
+//! the next worker that has nothing leased is retired.
 //!
-//! Everything runs on the caller's runtime — no runtime is constructed here.
+//! Everything runs on the caller's runtime — no tokio runtime is constructed here.
 //! Cancellation is cooperative: `run_phase` returns early when the token
-//! fires, and `shutdown` terminates every worker.
+//! fires, and `shutdown` ends every worker.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::coordinator::{
     Coordinator, FailureAction, GroupId, ItemId, ItemSpec, NodeSpec, Schedulable,
 };
 use crate::cost::CostModel;
+use crate::runtime::{Event, Runtimes, WorkerId};
 use barca_model::events::RunEvent;
-use barca_proc::protocol::{
-    CoordinatorMessage, FrameReader, ParallelResult, WorkerMessage, write_frame,
-};
 
 mod events;
 mod leases;
@@ -53,23 +53,17 @@ mod lifecycle;
 mod parallel;
 mod phase;
 mod shared;
+mod work;
 
-use crate::step_json::build_step_json;
-use lifecycle::*;
 use parallel::*;
 use shared::{Share, Steps, share_changed, share_due};
+pub(crate) use work::work_of;
 
 // ─── Configuration ───────────────────────────────────────────────────────────
 
+/// What the loop schedules with. What a runtime's workers are started with is that
+/// runtime's own (`crate::runtime::python::PythonConfig`).
 pub struct IoConfig {
-    pub upload_snapshot_prefix: Option<String>,
-    /// Where the run's steps prepare their sinks for the run's publisher (#1006); `None`
-    /// when nothing publishes them, and each step writes its own.
-    pub sink_staging: Option<String>,
-    /// How many bytes of prepared sinks may wait there (`BARCA_SINK_STAGING_BUDGET` for the
-    /// workers); `None` is no limit.
-    pub sink_staging_budget: Option<u64>,
-    pub python: PathBuf,
     pub pool_size: usize,
     /// How many workers the run may have while sensors that are not counted against the
     /// capacity are next in line or running (#1160): the cores, or `pool_size` when the pool
@@ -88,17 +82,6 @@ pub struct IoConfig {
     pub run_id: String,
     /// Present only when the Datadog integration successfully configured.
     pub datadog: Option<std::sync::Arc<crate::step_trace::StepTrace>>,
-    /// Local artifact directory workers write to and read from. Always local:
-    /// a separate artifact store is synced by `transfer::TransferClient`.
-    /// Set explicitly on every worker so env-separated layouts work
-    /// regardless of the coordinator's own environment.
-    pub artifact_root: String,
-    /// Merged fsspec storage options (JSON), forwarded to workers (for remote
-    /// `@sink` destinations).
-    pub storage_options_json: Option<String>,
-    /// `--agent` (and every run `barca serve` starts): workers announce each module they
-    /// import (`[barca] importing <module>`); otherwise they say nothing of their own (#496).
-    pub agent_mode: bool,
 }
 
 /// Callback invoked on each step completion with (node_id, artifact_json, attempts made).
@@ -108,19 +91,26 @@ pub type StepCallback<'a> = Box<dyn FnMut(&str, &serde_json::Value, u32) + Send 
 /// Callback invoked with each live [`RunEvent`] as a run progresses.
 pub type EventCallback<'a> = Box<dyn FnMut(RunEvent) + Send + 'a>;
 
-/// What a run does while its steps go on ([`WorkerPool::run_beside`]).
+/// What a run does while its steps go on ([`EngineLoop::run_beside`]).
 pub type Beside<'a> = std::pin::Pin<&'a mut (dyn std::future::Future<Output = ()> + Send + 'a)>;
 
 /// Called periodically while steps are running, with `(node_id, seconds running)` for each
 /// step that has been in flight longer than the progress interval.
 pub(crate) type RunningHook = Box<dyn FnMut(&[(String, f64)]) + Send + 'static>;
 
-// ─── Worker handle ───────────────────────────────────────────────────────────
+// ─── Workers, as the loop sees them ──────────────────────────────────────────
 
+/// One worker of one registered runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct WorkerKey {
+    /// Which runtime, as [`Runtimes`] numbers them.
+    pub(crate) runtime: usize,
+    pub(crate) id: WorkerId,
+}
+
+/// What the loop keeps of a worker that joined: what it has leased. The worker itself (a
+/// process, a connection) is its runtime's.
 struct WorkerHandle {
-    child: Child,
-    cmd_tx: mpsc::Sender<serde_json::Value>,
-    _task: JoinHandle<()>,
     /// Items leased to this worker, in execution order (front = in-flight).
     leases: VecDeque<ItemId>,
     batch_open: bool,
@@ -132,239 +122,80 @@ struct WorkerHandle {
     front_since: std::time::Instant,
 }
 
-// ─── Frozen worker (SIGSTOP'd, waiting for parallel group) ──────────────────
+impl WorkerHandle {
+    fn idle() -> Self {
+        Self {
+            leases: VecDeque::new(),
+            batch_open: false,
+            call: false,
+            front_since: std::time::Instant::now(),
+        }
+    }
+}
+
+// ─── A worker suspended while the children of its unit run ───────────────────
 
 struct FrozenWorker {
-    child: Child,
-    cmd_tx: mpsc::Sender<serde_json::Value>,
-    _task: JoinHandle<()>,
+    /// The worker, by the key it had while it ran: its events still arrive under it.
+    key: WorkerKey,
     parent_item: ItemId,
     front_since: std::time::Instant,
     group_id: GroupId,
-    /// The worker_id used when this worker was originally spawned (matches
-    /// the worker_io_task's worker_id, so events arrive with this key).
-    original_worker_id: usize,
     /// What the worker had leased behind the step that called `parallel()`. It has those
     /// steps in hand (a batch is sent whole) and runs them when it is resumed, so they stay
     /// leased to it: returned to the queue they would run a second time on another worker.
     rest: VecDeque<ItemId>,
-    /// Whether the worker reads branch results from their artifacts (`Submit::artifact_results`).
-    artifact_results: bool,
     batch_open: bool,
 }
 
-// ─── Events ──────────────────────────────────────────────────────────────────
+// ─── The loop's own events ───────────────────────────────────────────────────
 
-enum IoEvent {
-    BatchFinished {
-        worker_id: usize,
-    },
-    Message {
-        worker_id: usize,
-        msg: Box<WorkerMessage>,
-    },
-    Disconnected {
-        worker_id: usize,
-    },
+/// What the loop is told by its own timers and by the run's host. What a runtime tells it is
+/// an [`Event`], on the registry's queue.
+enum LoopEvent {
     /// A retry-backoff timer elapsed — the item may be re-queued.
-    RetryReady {
-        item_id: ItemId,
-    },
+    RetryReady { item_id: ItemId },
     /// Another run's claim on a step this run waited for ended (`barca_service::serve::claims`): with the
     /// owner's artifact when it finished the step, `None` when this run must execute it.
     Settled {
         item_id: ItemId,
         artifact: Option<serde_json::Value>,
     },
-    /// A process connected to the coordination socket and negotiated (or failed to).
-    /// `worker_id` is from its hello, `pid` from the socket (`SO_PEERCRED`).
-    Connected {
-        worker_id: Option<usize>,
-        pid: Option<u32>,
-        stream: Result<UnixStream, String>,
-    },
 }
 
-/// The task that takes connections, stopped when dropped: a pool dropped on some path that did
-/// not shut it down (a long-lived `barca serve` runs many) leaves no task holding its socket.
-struct Acceptor(JoinHandle<()>);
-
-impl Drop for Acceptor {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// A worker that has been started and has not connected yet.
-struct PendingWorker {
-    child: Child,
-    started: std::time::Instant,
-}
-
-/// Take every connection to the coordination socket, each negotiated in a task of its own so
-/// that one slow or silent process holds up no other. Ends when the pool drops its handle.
-async fn accept_connections(listener: UnixListener, event_tx: mpsc::Sender<IoEvent>) {
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            // Transient (out of descriptors): a worker still starting is failed by its
-            // deadline if this does not clear.
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            continue;
-        };
-        let tx = event_tx.clone();
-        tokio::spawn(async move {
-            let mut stream = stream;
-            let pid = stream
-                .peer_cred()
-                .ok()
-                .and_then(|c| c.pid())
-                .and_then(|p| u32::try_from(p).ok());
-            let negotiated = tokio::time::timeout(
-                WORKER_CONNECT_LIMIT,
-                barca_proc::protocol::accept_hello(&mut stream, "worker"),
-            )
-            .await;
-            let (worker_id, stream) = match negotiated {
-                Ok(Ok(hello)) => (
-                    hello
-                        .get("worker_id")
-                        .and_then(serde_json::Value::as_u64)
-                        .and_then(|id| usize::try_from(id).ok()),
-                    Ok(stream),
-                ),
-                Ok(Err(e)) => (None, Err(format!("connection/protocol: {e}"))),
-                // The worker's own start deadline reports this.
-                Err(_) => return,
-            };
-            let _ = tx
-                .send(IoEvent::Connected {
-                    worker_id,
-                    pid,
-                    stream,
-                })
-                .await;
-        });
-    }
+/// What the loop woke for.
+enum IoEvent {
+    Runtime { runtime: usize, event: Event },
+    Loop(LoopEvent),
 }
 
 /// Re-deliver an item to the ready queue after its retry backoff elapses.
 /// The sleep runs off the event loop so independent work keeps flowing.
-fn schedule_retry(event_tx: &mpsc::Sender<IoEvent>, item_id: ItemId, delay: Duration) {
-    let tx = event_tx.clone();
+fn schedule_retry(timers: &mpsc::Sender<LoopEvent>, item_id: ItemId, delay: Duration) {
+    let tx = timers.clone();
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
-        let _ = tx.send(IoEvent::RetryReady { item_id }).await;
+        let _ = tx.send(LoopEvent::RetryReady { item_id }).await;
     });
 }
 
-// ─── Worker I/O task ─────────────────────────────────────────────────────────
+// ─── The loop ────────────────────────────────────────────────────────────────
 
-async fn worker_io_task(
-    worker_id: usize,
-    mut stream: UnixStream,
-    mut cmd_rx: mpsc::Receiver<serde_json::Value>,
-    event_tx: mpsc::Sender<IoEvent>,
-) {
-    let mut journal: Option<crate::result_journal::ResultJournal> = None;
-    // The read races commands to send: a FrameReader keeps a partly received frame when a
-    // command wins (#1001).
-    let mut frames = FrameReader::new();
-    loop {
-        tokio::select! {
-            result = frames.next::<_, serde_json::Value>(&mut stream) => {
-                // File receipts can be ahead of socket consumption. Only publish a
-                // counted prefix after its earlier stdout frames were consumed. Submit
-                // blocks the producer, and EOF follows all complete socket frames.
-                let through = match &result {
-                    Ok(Some(frame)) if frame["type"] == "result_checkpoint" => frame.get("completed").and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok()),
-                    Ok(Some(frame)) if frame["type"] == "results" => frame["node_ids"].as_array().map(Vec::len),
-                    Ok(Some(frame)) if frame["type"] == "submit" => Some(usize::MAX),
-                    Ok(None) | Err(_) => Some(usize::MAX),
-                    _ => None,
-                };
-                if let (Some(receipts), Some(count)) = (journal.as_mut(), through) {
-                    let Ok(messages) = receipts.read_through(count) else {
-                        let _ = event_tx.send(IoEvent::Disconnected { worker_id }).await;
-                        break;
-                    };
-                    for msg in messages {
-                        if event_tx.send(IoEvent::Message { worker_id, msg: Box::new(msg) }).await.is_err() { return; }
-                    }
-                }
-                match result {
-                    Ok(Some(frame)) => {
-                        if frame["type"] == "result_checkpoint" { continue; }
-                        let batched = frame["type"] == "results";
-                        let messages = if batched { crate::wire::decode_results(&frame) }
-                            else if matches!(frame["type"].as_str(), Some("step_completed" | "step_error" | "blocked")) { Err("v3 results require a compact result frame".into()) }
-                            else { serde_json::from_value(frame).map(|message| vec![message]).map_err(|e| e.to_string()) };
-                        let Ok(messages) = messages else {
-                            let _ = event_tx.send(IoEvent::Disconnected { worker_id }).await;
-                            break;
-                        };
-                        for msg in messages {
-                            let accepted = match journal.as_mut() {
-                                Some(receipts) => receipts.accept(&msg), None => Ok(true),
-                            };
-                            match accepted {
-                                Ok(false) => continue,
-                                Ok(true) => {},
-                                Err(_) => { let _ = event_tx.send(IoEvent::Disconnected { worker_id }).await; return; }
-                            }
-                            if event_tx.send(IoEvent::Message { worker_id, msg: Box::new(msg) }).await.is_err() { return; }
-                        }
-                        if batched && journal.take().is_some() && event_tx.send(IoEvent::BatchFinished {worker_id}).await.is_err() { return; }
-                    }
-                    Ok(None) | Err(_) => {
-                        let _ = event_tx.send(IoEvent::Disconnected { worker_id }).await;
-                        break;
-                    }
-                }
-            }
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(mut msg) => {
-                        if msg["type"] == "execute_batch" {
-                            match crate::result_journal::ResultJournal::new(&mut msg) {
-                                Ok(receipts) => journal = Some(receipts),
-                                Err(_) => { let _ = event_tx.send(IoEvent::Disconnected { worker_id }).await; break; }
-                            }
-                        }
-                        if write_frame(&mut stream, &msg).await.is_err() {
-                            let _ = event_tx.send(IoEvent::Disconnected { worker_id }).await;
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-        }
-    }
-}
-
-// ─── Worker pool ─────────────────────────────────────────────────────────────
-
-/// A pool of long-lived Python workers, persistent across the phases of a run.
-///
-/// Spawned lazily up to `pool_size`, supervised, and replaced on death.
-/// Workers keep their interpreter (and imported user modules) warm between
-/// phases — the dominant per-spawn cost is `importlib` + heavy imports, not
-/// the fork itself.
-pub struct WorkerPool {
+/// The engine loop of one run: it leases the coordinator's ready items to the workers of the
+/// run's runtimes ([`Runtimes`]) and applies what they report. Persistent across the phases
+/// of a run, so the workers are too.
+pub struct EngineLoop {
     config: IoConfig,
-    socket_path: PathBuf,
-    /// Takes connections to the socket ([`accept_connections`]); stopped at shutdown, or when
-    /// the pool is dropped without one.
-    acceptor: Acceptor,
-    event_tx: mpsc::Sender<IoEvent>,
-    event_rx: mpsc::Receiver<IoEvent>,
-    workers: HashMap<usize, WorkerHandle>,
-    /// Workers started and not connected yet, by worker id.
-    pending: HashMap<usize, PendingWorker>,
+    /// The run's runtimes, by name, and the queue their events arrive on.
+    runtimes: Runtimes,
+    /// The loop's own events: retry timers and settled claims.
+    timers_tx: mpsc::Sender<LoopEvent>,
+    timers_rx: mpsc::Receiver<LoopEvent>,
+    /// The workers that joined and are not suspended, with what each has leased.
+    workers: HashMap<WorkerKey, WorkerHandle>,
     frozen: Vec<FrozenWorker>,
-    /// Workers removed from the pool whose kill/wait jobs are still running.
-    reaping: Vec<tokio::task::JoinHandle<()>>,
-    next_worker_id: usize,
+    /// How many workers the run asked its runtimes for.
+    workers_started: usize,
     trace_start: std::time::Instant,
     trace_on: bool,
     /// How long a step must run before it is reported as "still running" (0 = never).
@@ -400,25 +231,8 @@ pub struct WorkerPool {
     memory_waits: std::collections::HashSet<String>,
 }
 
-/// Where workers claim "first in this run to print this warning": a directory next to the
-/// coordination socket. `python/barca/_dedupe.py` derives the same path from `BARCA_SOCKET`.
-fn warning_claims_dir(socket_path: &Path) -> PathBuf {
-    let mut dir = socket_path.as_os_str().to_owned();
-    dir.push(".warnings");
-    PathBuf::from(dir)
-}
-
-impl WorkerPool {}
-
-// ─── Worker spawning ─────────────────────────────────────────────────────────
-
-/// How long a worker may take from being started to connecting.
-const WORKER_CONNECT_LIMIT: Duration = Duration::from_secs(10);
-
-/// How long a disconnect waits for the worker's exit status. The socket can close a moment
-/// before the kernel has finished tearing the process down; a worker that is still alive
-/// after this is reported with the plain "worker disconnected" wording.
-const EXIT_STATUS_WAIT: Duration = Duration::from_millis(300);
+#[cfg(test)]
+mod fake_runtime;
 
 #[cfg(test)]
 mod tests;

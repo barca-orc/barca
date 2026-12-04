@@ -3,7 +3,7 @@
 //! step is now at the front has to take the capacity that is free without waiting for another
 //! run to release, withdraw or leave.
 //!
-//! These run the engine's own worker loop (`WorkerPool::run_phase`) against one
+//! These run the engine's own worker loop (`EngineLoop::run_phase`) against one
 //! [`SharedCapacity`], on tokio's paused clock, and look only at who holds the capacity: they
 //! say nothing of how a waiting run comes to ask again.
 
@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use barca_engine::coordinator::Coordinator;
 use barca_engine::cost::CostModel;
-use barca_engine::io_loop::{IoConfig, WorkerPool};
+use barca_engine::io_loop::{EngineLoop, IoConfig};
 
 use super::ServeHost;
 use super::capacity::Origin::{Requested, Scheduled};
@@ -94,11 +94,17 @@ impl Run {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = format!("{name}-{}-{n}", std::process::id());
-        let config = IoConfig {
+        let python_config = barca_engine::runtime::python::PythonConfig {
+            python: python.to_path_buf(),
+            run_id: id.clone(),
+            artifact_root: ".".to_string(),
+            storage_options_json: None,
+            agent_mode: false,
             upload_snapshot_prefix: None,
             sink_staging: None,
             sink_staging_budget: None,
-            python: python.to_path_buf(),
+        };
+        let config = IoConfig {
             pool_size: 1,
             sensor_pool: 1,
             capacity: capacity.total() as usize,
@@ -110,14 +116,15 @@ impl Run {
             )),
             run_id: id.clone(),
             datadog: None,
-            artifact_root: ".".to_string(),
-            storage_options_json: None,
-            agent_mode: false,
         };
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
-            let mut pool = WorkerPool::start(config)?;
+            let mut runtimes = barca_engine::runtime::Runtimes::new(1);
+            runtimes.add("python", |events| {
+                barca_engine::runtime::python::PythonPool::start(python_config, events)
+            })?;
+            let mut pool = EngineLoop::start(config, runtimes)?;
             let mut cost = CostModel::new();
             if let Some(bytes) = memory {
                 cost.seed([(

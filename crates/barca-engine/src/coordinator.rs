@@ -10,7 +10,7 @@
 //! calls and tags are written against that alone (`impl<W: Schedulable> Coordinator<W>`), so
 //! the compiler refuses a scheduling decision that reads a function, a file, a frame type, a
 //! sink or a sensor's output. Those are barca's own work, [`ItemSpec`], which the coordinator
-//! carries: `step_json` and the worker pool read it to build what a worker is sent, and the
+//! carries: the loop reads it to build what a runtime is handed (`io_loop::work_of`), and the
 //! only code here that names it is what makes items of a plan ([`Coordinator::load_phase`],
 //! [`Coordinator::sensor_previous`], in `impl Coordinator<ItemSpec>`).
 
@@ -57,7 +57,8 @@ pub struct Dep {
 #[derive(Debug, Clone)]
 pub struct NodeSpec {
     /// What the step does, as the plan carries it: a runtime name and its payload. The
-    /// scheduler reads nothing in it; the worker's frame is written from it (`step_json`).
+    /// scheduler reads nothing in it; the loop reads the name to pick the runtime, which is
+    /// handed the payload.
     pub invoke: std::sync::Arc<barca_model::ir::Invocation>,
     pub timeout_seconds: u32,
     pub retries: u32,
@@ -192,6 +193,13 @@ pub trait Schedulable {
     fn input_done(&mut self, upstream: &str, artifact: &str) {
         let _ = (upstream, artifact);
     }
+    /// The identity under which the item's result may be shared between the runs of one host:
+    /// two items of the same step id and the same identity compute the same thing, so a run
+    /// waits for another's instead of computing it again (#654). Whoever makes the work
+    /// provides it. `None` by default: the work is this run's alone.
+    fn shared_as(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl Schedulable for ItemSpec {
@@ -225,6 +233,14 @@ impl Schedulable for ItemSpec {
         for param in params {
             self.dag_inputs.insert(param, artifact.to_string());
         }
+    }
+    /// An asset's result is addressed by its run hash, which names everything that goes into
+    /// it. A task and a sensor run for their effect, each time; a step without a run hash has
+    /// no identity to share.
+    fn shared_as(&self) -> Option<&str> {
+        (self.node.kind == "asset")
+            .then_some(self.run_hash.as_deref())
+            .flatten()
     }
 }
 
@@ -418,7 +434,7 @@ pub struct Coordinator<W = ItemSpec> {
     /// then to the permanent failure, retries and backoff included.
     failure_clocks: HashMap<ItemId, (std::time::SystemTime, std::time::Duration)>,
     /// For a permanently failed item whose worker said so: where its last attempt failed.
-    failure_phases: HashMap<ItemId, barca_compile::dispatch::ErrorPhase>,
+    failure_phases: HashMap<ItemId, crate::runtime::ErrorPhase>,
     /// Skipped items (upstream data dep failed).
     skipped: HashSet<ItemId>,
     explicit_skips: HashMap<ItemId, (String, f64)>,
@@ -428,7 +444,7 @@ pub struct Coordinator<W = ItemSpec> {
     /// Output artifacts from completed items, as the worker reported them. Typed, not a JSON
     /// value: a phase holds one per key until it ends, and a JSON object of the same fields
     /// costs several times the memory in allocations of its own (#655).
-    outputs: HashMap<ItemId, Box<barca_proc::protocol::ArtifactRef>>,
+    outputs: HashMap<ItemId, Box<crate::runtime::ArtifactRef>>,
     /// Parallel groups.
     groups: HashMap<GroupId, ParallelGroup>,
     /// Ordering gates, by gate id: how many member items are not yet terminal (done, failed or
@@ -949,7 +965,7 @@ impl<W: Schedulable> Coordinator<W> {
     }
 
     /// The recorded output of `id`, if it finished.
-    pub fn output(&self, id: ItemId) -> Option<&barca_proc::protocol::ArtifactRef> {
+    pub fn output(&self, id: ItemId) -> Option<&crate::runtime::ArtifactRef> {
         self.outputs.get(&id).map(|artifact| &**artifact)
     }
 
@@ -994,7 +1010,7 @@ mod schedulable_tests;
 
 /// A recorded output at `path`, for tests.
 #[cfg(test)]
-pub(crate) fn tests_artifact(path: &str) -> Box<barca_proc::protocol::ArtifactRef> {
+pub(crate) fn tests_artifact(path: &str) -> Box<crate::runtime::ArtifactRef> {
     serde_json::from_value(serde_json::json!({"path": path, "format": "json", "size_bytes": 0}))
         .expect("an artifact")
 }

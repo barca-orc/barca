@@ -154,7 +154,7 @@ pub struct Frontend {
     /// The reader of `Manual` nodes the cache size limit is handed after the run
     /// (`barca_python::manual::manual_nodes`).
     pub manual_nodes: barca_store::gc::ManualNodes,
-    /// Evaluates `batches_by` labels (`barca_python::batch_spec::evaluate_labels_blocking`).
+    /// Evaluates `batches_by` labels (`barca_python::batch_spec::evaluate_labels_of`).
     pub labels: barca_engine::batch::Labels,
 }
 

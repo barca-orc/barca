@@ -212,7 +212,7 @@ pub(super) struct RunSession<'a, 'r> {
     pub(super) recorder: Option<StepRecorder>,
     /// Publishes the sinks the steps prepared, while the steps go on (`publisher`).
     pub(super) publisher: publisher::SinkPublisher,
-    pub(super) pool: Option<barca_engine::io_loop::WorkerPool>,
+    pub(super) pool: Option<barca_engine::io_loop::EngineLoop>,
     /// The run's Datadog exporter, when that integration is on.
     pub(super) datadog: Option<std::sync::Arc<crate::telemetry::datadog::Dispatch>>,
     pub(super) store: Option<StoreSync>,

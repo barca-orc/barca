@@ -1123,7 +1123,9 @@ fn a_partition_key_is_dispatched_with_its_values_and_its_keyed_input() {
     assert!(std::sync::Arc::ptr_eq(&first.spec.node, &second.spec.node));
     for key in ["r1", "r2"] {
         let item = c.item(id_of(&c, &format!("f:cleaned[retailer={key}]")));
-        let frame = crate::step_json::build_step_json(item, &c);
+        let frame = crate::runtime::python::frame::build_step_json(&crate::io_loop::work_of(
+            item, &c, None,
+        ));
         assert_eq!(frame["direct_kwargs"], serde_json::json!({"retailer": key}));
         assert_eq!(
             frame["inputs"],

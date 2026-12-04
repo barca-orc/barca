@@ -14,17 +14,17 @@ pub(super) fn item_memory(coord: &Coordinator, cost: &CostModel, id: ItemId) -> 
     cost.memory_bytes(&item.step_id.display())
 }
 
-impl WorkerPool {
+impl EngineLoop {
     /// Close a worker's lease for `node_id`. Workers execute their batch in
     /// order, so this is normally the front of the deque; matching by node id
     /// keeps us honest if a worker ever reports out of order.
     pub(super) fn take_lease(
         &mut self,
-        worker_id: usize,
+        worker: WorkerKey,
         node_id: &str,
         coord: &Coordinator,
     ) -> Option<ItemId> {
-        let handle = self.workers.get_mut(&worker_id)?;
+        let handle = self.workers.get_mut(&worker)?;
         let pos = handle
             .leases
             .iter()
@@ -49,10 +49,12 @@ impl WorkerPool {
     /// workers on demand up to `pool_size`.
     ///
     /// When ready work finds no idle worker, every worker it can use is started at once
-    /// ([`Self::start_workers`]) and none is waited for: each joins the pool when it connects
-    /// (`IoEvent::Connected`), and this runs again then. Starting them one at a time, each
+    /// ([`Self::start_workers`]) and none is waited for: each joins the pool when its runtime
+    /// says so ([`Event::Poll`]), and this runs again then. Starting them one at a time, each
     /// waited for before the next, cost 30-40 ms per worker (#560).
-    pub(super) async fn assign_ready(
+    ///
+    /// The step at the head of the queue goes to a worker of the runtime it names.
+    pub(super) fn assign_ready(
         &mut self,
         coord: &mut Coordinator,
         cost: &CostModel,
@@ -96,14 +98,25 @@ impl WorkerPool {
                 return;
             }
 
-            // Find an idle worker, or start the ones the ready work can use.
+            // The runtime the head names. A plan that names one the run does not have is
+            // refused before the run starts (`runtime::refuse_unregistered`), so only a child
+            // a unit asked for gets here: it fails, with no worker.
+            let head = coord.ready_items().next().expect("ready_count is not 0");
+            let Some(runtime) = self.runtime_of(coord, head) else {
+                self.fail_unroutable(coord);
+                // No event follows a failure made here: the caller that waited for this
+                // child alone is resumed now.
+                self.resume_frozen(coord);
+                continue;
+            };
+            // Find an idle worker of it, or start the ones the ready work can use.
             let Some(wid) = self
                 .workers
                 .iter()
-                .find(|(_, w)| w.leases.is_empty() && !w.batch_open)
+                .find(|(k, w)| k.runtime == runtime && w.leases.is_empty() && !w.batch_open)
                 .map(|(&id, _)| id)
             else {
-                self.start_workers(coord, cost);
+                self.start_workers(coord, cost, runtime);
                 return;
             };
 
@@ -128,62 +141,50 @@ impl WorkerPool {
                 continue;
             }
 
-            let call = coord.call_id(batch[0]).map(str::to_string);
-            let msg = if let Some(call) = &call {
-                // A batched call (RFC-0013): its keys go together, as one call of the function.
-                let steps: Vec<serde_json::Value> = batch
-                    .iter()
-                    .map(|&iid| self.traced_step(coord.item(iid), coord))
-                    .collect();
-                let mut msg = crate::wire::encode_steps(&steps);
-                msg["call"] = serde_json::json!({"id": call});
-                if coord.drops_extra_keys(batch[0]) {
-                    msg["call"]["extra_keys"] = serde_json::json!("drop");
-                }
-                if let Some(columns) = coord.sorted_by(batch[0]) {
-                    msg["call"]["sort_by"] = serde_json::json!(columns);
-                }
-                msg
-            } else if batch.len() == 1 {
-                let step = self.traced_step(coord.item(batch[0]), coord);
-                serde_json::json!({"type": "execute", "step": crate::wire::normalize_step(&step)})
-            } else {
-                let steps: Vec<serde_json::Value> = batch
-                    .iter()
-                    .map(|&iid| self.traced_step(coord.item(iid), coord))
-                    .collect();
-                crate::wire::encode_steps(&steps)
-            };
-
             if self.trace_on {
                 let names: Vec<String> = batch
                     .iter()
                     .map(|&iid| coord.item(iid).step_id.display())
                     .collect();
                 barca_model::errln!(
-                    "[trace]  {:>8.1}ms  dispatch -> worker {wid}: {names:?}",
-                    self.trace_start.elapsed().as_secs_f64() * 1000.0
+                    "[trace]  {:>8.1}ms  dispatch -> worker {}: {names:?}",
+                    self.trace_start.elapsed().as_secs_f64() * 1000.0,
+                    wid.id
                 );
             }
 
+            // A batched call (RFC-0013): its keys go together, as one call of the function.
+            let call = coord.call_id(batch[0]).map(|id| crate::runtime::Call {
+                id,
+                drop_extra_keys: coord.drops_extra_keys(batch[0]),
+                sort_by: coord.sorted_by(batch[0]),
+            });
+            let is_call = call.is_some();
+            let handed = crate::runtime::Batch {
+                work: batch
+                    .iter()
+                    .map(|&iid| self.traced_work(coord.item(iid), coord))
+                    .collect(),
+                call,
+            };
             self.steps_dispatched += batch.len();
+            if !self.runtimes.get(runtime).dispatch(wid.id, handed) {
+                // The worker cannot take it — undo the lease and drop the
+                // worker; its `Gone` does no further harm.
+                for &item_id in batch.iter().rev() {
+                    coord.return_leased(item_id);
+                }
+                if self.workers.remove(&wid).is_some() {
+                    self.runtimes.get(runtime).retire(wid.id);
+                }
+                continue;
+            }
             let handle = self
                 .workers
                 .get_mut(&wid)
                 .expect("worker inserted or found above");
-            if handle.cmd_tx.send(msg).await.is_err() {
-                // Worker's I/O task is gone — undo the lease and drop the
-                // worker; its Disconnected event does no further harm.
-                for &item_id in batch.iter().rev() {
-                    coord.return_leased(item_id);
-                }
-                if let Some(dead) = self.workers.remove(&wid) {
-                    self.reap(dead.child, Some(dead.cmd_tx));
-                }
-                continue;
-            }
-            handle.batch_open = batch.len() > 1 || call.is_some();
-            handle.call = call.is_some();
+            handle.batch_open = batch.len() > 1 || is_call;
+            handle.call = is_call;
             // Each leased step holds the memory it was estimated at as it was admitted, until
             // it ends (`memory_against`).
             if self.config.memory_budget.is_some()
@@ -209,8 +210,25 @@ impl WorkerPool {
         }
     }
 
-    /// The capacity as a weight, at least 1.
-    /// How many workers the pool may have now: `pool_size`, or `sensor_pool` while the step
+    /// A step is at the head of the ready queue whose runtime the run does not have: it fails
+    /// here, once for each attempt it is allowed, and what waits for it is skipped.
+    fn fail_unroutable(&mut self, coord: &mut Coordinator) {
+        let Some(id) = coord.next_ready() else {
+            return;
+        };
+        let item = coord.item(id);
+        let registered: Vec<&str> = self.runtimes.names().collect();
+        let error = crate::runtime::unregistered(
+            &item.step_id.display(),
+            &item.spec.invoke.runtime,
+            &registered,
+        );
+        if let FailureAction::RetryAfter(delay) = coord.on_item_failed(id, error, Duration::ZERO) {
+            schedule_retry(&self.timers_tx, id, delay);
+        }
+    }
+
+    /// How many workers each runtime may have now: `pool_size`, or `sensor_pool` while the step
     /// next in line, or one that is running, is a sensor that is not counted against the
     /// capacity. Sensors run in the first phases, so the pool is back at `pool_size` (and
     /// the workers over it are retired) once they are done.
@@ -230,6 +248,7 @@ impl WorkerPool {
         }
     }
 
+    /// The capacity as a weight, at least 1.
     pub(super) fn capacity(&self) -> u32 {
         u32::try_from(self.config.capacity.max(1)).unwrap_or(u32::MAX)
     }
@@ -370,6 +389,7 @@ impl WorkerPool {
             return 1;
         }
         let head_node = coord.item(first).step_id.display();
+        let head_runtime = &coord.item(first).spec.invoke.runtime;
         // The phase's other steps (waiting on upstreams or on their stream) count toward
         // whether the work is trivial, not toward the ceiling.
         let backlog = coord.remaining_count().saturating_sub(coord.ready_count());
@@ -389,6 +409,10 @@ impl WorkerPool {
             // of keys): never in a lease of other steps, which is sent without one, so its
             // function would get a single key.
             if coord.item(id).spec.weight() > 1 || coord.call_id(id).is_some() {
+                break;
+            }
+            // A batch is one runtime's: a step of another waits for a worker of its own.
+            if coord.item(id).spec.invoke.runtime != *head_runtime {
                 break;
             }
             // A sensor that is not counted is never leased with a step that is: the lease

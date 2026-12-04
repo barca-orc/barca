@@ -113,7 +113,7 @@ impl<W: Schedulable> Coordinator<W> {
         item_id: ItemId,
         error: String,
         elapsed: std::time::Duration,
-        phase: Option<barca_compile::dispatch::ErrorPhase>,
+        phase: Option<crate::runtime::ErrorPhase>,
     ) -> FailureAction {
         self.executing.remove(&item_id);
 
@@ -199,7 +199,7 @@ impl<W: Schedulable> Coordinator<W> {
     }
 
     /// Where a permanently failed item failed, when its worker reported it.
-    pub fn failure_phase(&self, item_id: ItemId) -> Option<barca_compile::dispatch::ErrorPhase> {
+    pub fn failure_phase(&self, item_id: ItemId) -> Option<crate::runtime::ErrorPhase> {
         self.failure_phases.get(&item_id).copied()
     }
 
@@ -215,7 +215,7 @@ impl<W: Schedulable> Coordinator<W> {
     pub(crate) fn record_output(
         &mut self,
         item_id: ItemId,
-        artifact: Box<barca_proc::protocol::ArtifactRef>,
+        artifact: Box<crate::runtime::ArtifactRef>,
     ) {
         if let Some(item) = self.items.get(&item_id) {
             self.output_by_display
@@ -228,7 +228,7 @@ impl<W: Schedulable> Coordinator<W> {
     pub(crate) fn output_for_display(
         &self,
         display_id: &str,
-    ) -> Option<&barca_proc::protocol::ArtifactRef> {
+    ) -> Option<&crate::runtime::ArtifactRef> {
         self.output_by_display
             .get(display_id)
             .and_then(|id| self.outputs.get(id))
@@ -236,7 +236,7 @@ impl<W: Schedulable> Coordinator<W> {
     }
 
     /// Return all recorded outputs.
-    pub fn outputs(&self) -> &HashMap<ItemId, Box<barca_proc::protocol::ArtifactRef>> {
+    pub fn outputs(&self) -> &HashMap<ItemId, Box<crate::runtime::ArtifactRef>> {
         &self.outputs
     }
 

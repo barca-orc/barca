@@ -208,6 +208,9 @@ pub(super) async fn prepare_run(
     }
     // A planned step whose file imports a helper that does not parse cannot run (#550).
     dag.check_imports(exec_plan.step_ids())?;
+    // Nor can a step of a runtime this run will not have (#1205): refused here, with the
+    // plan in hand and nothing of the run started or recorded.
+    super::workers::refuse_other_runtimes(&exec_plan)?;
     // Plan-time warnings for the steps this command planned, before anything runs.
     let plan_warnings = barca_compile::warnings::for_plan(&dag, &exec_plan);
     barca_compile::warnings::print(&plan_warnings);

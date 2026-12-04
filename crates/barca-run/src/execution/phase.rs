@@ -295,7 +295,7 @@ pub(super) struct DispatchPhase<'a> {
     pub(super) run: bool,
     /// The run's coordinator, with everything loaded and not yet over.
     pub(super) coord: &'a mut barca_engine::coordinator::Coordinator,
-    pub(super) pool: &'a mut barca_engine::io_loop::WorkerPool,
+    pub(super) pool: &'a mut barca_engine::io_loop::EngineLoop,
     /// The run's Datadog exporter, when that integration is on.
     pub(super) datadog: Option<std::sync::Arc<crate::telemetry::datadog::Dispatch>>,
     pub(super) cost_model: &'a mut barca_engine::cost::CostModel,
