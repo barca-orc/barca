@@ -199,7 +199,7 @@ impl WorkerPool {
             let Some(&head) = ready.peek() else {
                 break;
             };
-            let weight = coord.item(head).spec.weight;
+            let weight = coord.item(head).spec.weight();
             if !crate::coordinator::fits(running, weight, capacity) {
                 break;
             }

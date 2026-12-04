@@ -38,7 +38,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::coordinator::{Coordinator, FailureAction, GroupId, ItemId, ItemSpec, NodeSpec};
+use crate::coordinator::{
+    Coordinator, FailureAction, GroupId, ItemId, ItemSpec, NodeSpec, Schedulable,
+};
 use crate::cost::CostModel;
 use barca_model::events::RunEvent;
 use barca_proc::protocol::{

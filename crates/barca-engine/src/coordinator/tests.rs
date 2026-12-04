@@ -19,6 +19,11 @@ fn spec(name: &str) -> ItemSpec {
     }))
 }
 
+/// A `parallel()` branch: the base of its step id, and its work.
+fn branch(name: &str) -> (std::sync::Arc<str>, ItemSpec) {
+    (std::sync::Arc::from(format!("test.py:{name}")), spec(name))
+}
+
 fn dummy_step_id(name: &str) -> barca_model::StepId {
     barca_model::StepId {
         base: std::sync::Arc::from(format!("test.py:{name}")),
@@ -157,7 +162,7 @@ fn parallel_creates_children_in_ready_queue() {
 
     let (group_id, children) = c.on_parallel_requested(
         parent,
-        vec![spec("child_0"), spec("child_1"), spec("child_2")],
+        vec![branch("child_0"), branch("child_1"), branch("child_2")],
     );
 
     assert_eq!(children.len(), 3);
@@ -178,7 +183,7 @@ fn an_abandoned_group_drops_the_branches_that_have_not_started() {
     );
     assert_eq!(c.next_ready(), Some(parent));
     let (group, children) =
-        c.on_parallel_requested(parent, vec![spec("c0"), spec("c1"), spec("c2")]);
+        c.on_parallel_requested(parent, vec![branch("c0"), branch("c1"), branch("c2")]);
     let running = c.next_ready().unwrap();
     assert_eq!(running, children[0]);
 
@@ -206,7 +211,7 @@ fn parallel_group_completes_when_all_children_done() {
     let parent = c.add_item(dummy_step_id("parent"), spec("parent"), vec![]);
     c.next_ready();
 
-    let (group_id, children) = c.on_parallel_requested(parent, vec![spec("c0"), spec("c1")]);
+    let (group_id, children) = c.on_parallel_requested(parent, vec![branch("c0"), branch("c1")]);
 
     let c0 = c.next_ready().unwrap();
     let c1 = c.next_ready().unwrap();
@@ -1477,7 +1482,7 @@ fn parallel_branches_take_the_weight_of_the_step_that_called_parallel() {
     let mut c = Coordinator::new();
     let parent = c.add_item(dummy_step_id("p"), weighted("p", 3), vec![]);
     c.next_ready();
-    let (_, children) = c.on_parallel_requested(parent, vec![spec("c0"), spec("c1")]);
+    let (_, children) = c.on_parallel_requested(parent, vec![branch("c0"), branch("c1")]);
     for child in children {
         assert_eq!(c.item(child).spec.weight, 3);
     }
@@ -1546,7 +1551,7 @@ fn a_fresh_retry_is_one_attempt_beyond_retries_once() {
 #[test]
 fn worker_failure_diagnostics_keep_first_cause_with_bounded_copies() {
     use barca_model::run_explain::{WORKER_ERROR_BYTES, WORKER_FAILURE_LIMIT};
-    let mut c = Coordinator::new();
+    let mut c: Coordinator = Coordinator::new();
     c.record_worker_failure(ItemId(0), "original");
     c.record_worker_failure(ItemId(0), "secondary");
     for n in 1..WORKER_FAILURE_LIMIT + 10 {
@@ -1778,7 +1783,7 @@ fn a_node_is_not_over_while_its_branches_run() {
     let parent = c.add_item(dummy_step_id("a"), spec("a"), vec![]);
     let tag = c.take_loaded()[0].0;
     assert_eq!(c.next_ready(), Some(parent));
-    let (_, children) = c.on_parallel_requested(parent, vec![spec("child")]);
+    let (_, children) = c.on_parallel_requested(parent, vec![branch("child")]);
     let child = c.next_ready().expect("the branch");
     assert_eq!(child, children[0]);
     c.on_item_completed(child);

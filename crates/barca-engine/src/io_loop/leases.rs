@@ -8,7 +8,7 @@ use super::*;
 /// poll and not a load.
 pub(super) fn item_memory(coord: &Coordinator, cost: &CostModel, id: ItemId) -> u64 {
     let item = coord.item(id);
-    if item.spec.weight == 0 {
+    if item.spec.weight() == 0 {
         return 0;
     }
     cost.memory_bytes(&item.step_id.display())
@@ -216,7 +216,7 @@ impl WorkerPool {
     /// the workers over it are retired) once they are done.
     pub(super) fn strength(&self, coord: &Coordinator) -> usize {
         let pool = self.config.pool_size.max(1);
-        let uncounted = |id: ItemId| coord.item(id).spec.weight == 0;
+        let uncounted = |id: ItemId| coord.item(id).spec.weight() == 0;
         if self.config.sensor_pool > pool
             && (coord.ready_items().next().is_some_and(uncounted)
                 || self
@@ -251,7 +251,7 @@ impl WorkerPool {
                 w.leases
                     .iter()
                     .map(|&id| {
-                        crate::coordinator::effective_weight(coord.item(id).spec.weight, capacity)
+                        crate::coordinator::effective_weight(coord.item(id).spec.weight(), capacity)
                     })
                     .max()
                     .unwrap_or(0)
@@ -366,7 +366,7 @@ impl WorkerPool {
         }
         // A step with a weight above 1 is leased on its own, and none is leased behind a
         // lighter one, so a worker's weight is the weight of the step it is running (#436).
-        if coord.item(first).spec.weight > 1 {
+        if coord.item(first).spec.weight() > 1 {
             return 1;
         }
         let head_node = coord.item(first).step_id.display();
@@ -392,12 +392,12 @@ impl WorkerPool {
             // A key of a call is sent with its call (a batched node's function takes a list
             // of keys): never in a lease of other steps, which is sent without one, so its
             // function would get a single key.
-            if coord.item(id).spec.weight > 1 || coord.call_id(id).is_some() {
+            if coord.item(id).spec.weight() > 1 || coord.call_id(id).is_some() {
                 break;
             }
             // A sensor that is not counted is never leased with a step that is: the lease
             // would run a counted step the capacity did not admit.
-            if coord.item(id).spec.weight != coord.item(first).spec.weight {
+            if coord.item(id).spec.weight() != coord.item(first).spec.weight() {
                 break;
             }
             // Under a memory budget, nothing estimated above the head is leased behind it:
