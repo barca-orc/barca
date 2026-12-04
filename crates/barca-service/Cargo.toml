@@ -1,6 +1,6 @@
 [package]
 name = "barca-service"
-version = "0.55.1"
+version = "0.56.0"
 edition = "2024"
 description = "Service layer — one operation per command, its typed result and its text; the one crate barca-cli and barca-server import"
 
