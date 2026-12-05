@@ -647,6 +647,63 @@ The 200,000-key run failed the harness's own limit: a peak of 103,088 KiB agains
 `INSPECTION_MAX_KIB=97656`. The same case took 90 to 160 s on main before #1217 (HISTORY.md,
 on another machine).
 
+#### After #656 (2026-12-04)
+
+The same harness, release builds of 0.56.0 and of the change on one machine (32 cores, 62 GB,
+Fedora 44, Python 3.14.8, pool 4, load 8 to 40 from other work), each row a new server. The
+change passes the harness's default limits at all three sizes; 0.56.0 fails them at 200,000.
+
+| Keys an asset | Build | Cold `GET /state` | Cold `GET /nodes?sample=0` | Server peak | Kept after the cold read | `/state` after an unchanged `get` (5) | Slowest `GET /health` |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 5,000 | 0.56.0 | 0.057 s | 0.057 s | 26.3 MiB | 20.1 MiB | 7-8 ms | 24 ms |
+| 5,000 | change | 0.047 s | 0.052 s | 26.6 MiB | 26.3 MiB | 5-6 ms | 24 ms |
+| 50,000 | 0.56.0 | 0.54 s | 0.066 s | 66.1 MiB | 31.6 MiB | 19-24 ms | 11 ms |
+| 50,000 | change | 0.26 s | 0.079 s | 30.1 MiB | 18.3 MiB | 10-21 ms | 11 ms |
+| 200,000 | 0.56.0 | 1.59 s | 0.088 s | 111.4 MiB | 77.6 MiB | 43-50 ms | 1.8 ms |
+| 200,000 | change | 1.14 s | 0.091 s | 31.0 MiB | 17.8 MiB | 21-23 ms | 2.7 ms |
+
+The peak is the whole run of the harness (cold reads, five unchanged runs, a run in progress),
+not the cold read alone: after the cold `/state` the change's peak was 28.7 MiB at 200,000
+keys. A cold `/state` of 0.56.0 at 200,000 was measured six more times: 89 to 145 MiB. What grew with the keys
+was SQLite's page cache: each read connection had 32 MiB and several read at once. A read
+connection now has 2 MiB, and the first `/state` reads the ages beside the cache decisions
+instead of after them.
+
+On the 200,000-key project (400,000 partition keys, a 462 MB database), each a new process,
+two to four runs each (the code edit one):
+
+| Case | Build | `barca status --json` | Cold `GET /state` | Then `GET /nodes?sample=0` | Server peak | Server kept |
+|---|---|---:|---:|---:|---:|---:|
+| As recorded | 0.56.0 | 1.7-2.8 s, 47-49 MiB | 1.5-2.5 s | 0.04-0.05 s | 89-97 MiB | 88-97 MiB |
+| As recorded | change | 1.4-2.7 s, 20.2-22.1 MiB | 1.03-2.13 s | 0.05-0.08 s | 29-31 MiB | 18-21 MiB |
+| One artifact of `scored` deleted | 0.56.0 | 5.1-5.8 s, 1,164-1,166 MiB | 4.9-6.6 s | 4.8-7.4 s | 1,262-2,590 MiB | 808-2,204 MiB |
+| One artifact of `scored` deleted | change | 1.6-1.8 s, 20.3-20.7 MiB | 1.03-1.61 s | 0.39-0.52 s | 27-29 MiB | 18 MiB |
+| Code of `scored` edited (the full prediction in both) | 0.56.0 | 6.0 s, 1,185 MiB | 6.4 s | 5.0 s | 2,139 MiB | 1,947 MiB |
+| Code of `scored` edited (the full prediction in both) | change | 5.1 s, 1,153 MiB | 5.0 s | 4.4 s | 1,187 MiB | 61 MiB |
+
+The answers of the two builds are the same JSON in all three cases (`disk_usage` and `as_of`
+aside). With an artifact missing 0.56.0 expanded every key (about 3.4 KB a key: a heap profile
+at 40,000 keys is 136 MB, in the per-key decisions, the expanded steps and the key maps); the
+change looks at the files of the nodes whose results the command returns and marks the keys
+that are gone. Not changed: a code edit, a failed key, a changed key set, and any graph with an
+unpartitioned asset, a task, a cutoff, a remote store or a server's ledger still expand every
+key, in 5 s and 1.2 GiB at this size. The server now gives that memory back after the read
+(61 MiB kept against 1.9 GiB).
+
+The memory of `barca status` is the process and its children. For about 20 seconds after a
+run both builds measure 53 to 54 MiB instead: the Python helper that reads one artifact per
+node for its shape (`barca._inspect`) reads the sensor's value again, which in this project
+is a 200,000-entry object, and peaks at 41 MiB or more itself. Not changed.
+
+`GET /assets/scored/partitions?limit=50` on the same project: 0.30 s and 200 MiB more
+resident on 0.56.0, 0.22 s and no growth with the change (it counts the keys as it reads
+them, and keeps the page it returns).
+
+`scripts/perf-gate.py`'s `inspection` check at 20,000 keys an asset (two `status` reads by new
+processes, as recorded and with one artifact deleted): the change 196-280 ms and 22.1-24.2 MiB
+in both, expanding in neither; 0.56.0 280 ms and 41.4 MiB as recorded, 729 ms and 147.6 MiB
+expanded with the artifact deleted.
+
 ## Server and store
 
 ### Bounded run records
@@ -812,5 +869,5 @@ it; `S` is a scratch directory on a real disk, `B` the barca binary, and `G`/`M`
     `RUNS=1 KEYS=200000 MODES=plain benchmarks/asset_cutoff/bench.sh`
 15. **Two budgets are at their edge.** `benchmarks/perf/profile.py` measures 0.998 ms per step
     against its 1.0 ms threshold. `compact_inspection.py` at 200,000 keys peaks at 103,088 KiB
-    against its 97,656 KiB limit and fails. `.venv/bin/python benchmarks/perf/profile.py`;
+    against its 97,656 KiB limit and fails (31,716 KiB after #656, above). `.venv/bin/python benchmarks/perf/profile.py`;
     `KEYS=200000 BARCA_POOL_SIZE=2 PROJECT_DIR=$S/insp .venv/bin/python benchmarks/partition_audit/compact_inspection.py`

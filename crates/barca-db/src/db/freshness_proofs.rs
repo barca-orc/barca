@@ -89,15 +89,16 @@ pub async fn read(conn: &Connection, id: &str) -> Result<Option<(i64, String)>, 
 
 /// Visit the selected successful paths with constant-size pages. Historical membership
 /// beyond `expected` is deliberately rejected: only the full predictor can resolve it.
-/// `available` checks one page of paths at a time (at most [`PATH_PAGE`]), so the caller can
-/// check a page's files concurrently; a page is all the memory this holds.
+/// `visit` is handed one page at a time (at most [`PATH_PAGE`]) of `(step id, artifact path)`
+/// in step order, so the caller can check a page's files concurrently; a page is all the
+/// memory this holds. It returns false to stop, and the answer is then false.
 pub async fn inspect_paths(
     conn: &Connection,
     base: &str,
     generation: i64,
     expected: usize,
     selected: &std::collections::HashMap<String, String>,
-    mut available: impl FnMut(&[String]) -> bool,
+    mut visit: impl FnMut(&[(String, String)]) -> bool,
 ) -> Result<bool, libsql::Error> {
     let mut after = format!("{base}[");
     let upper = format!("{base}\\");
@@ -105,7 +106,7 @@ pub async fn inspect_paths(
     let page = conn.prepare(&format!(
         "SELECT w.node_id, (SELECT artifact_path FROM materializations m WHERE m.node_id = w.node_id AND m.id <= ?3 AND m.status = 'success' AND m.artifact_path IS NOT NULL ORDER BY m.id DESC LIMIT 1) FROM (SELECT DISTINCT node_id FROM materializations WHERE node_id > ?1 AND node_id < ?2 AND id <= ?3 ORDER BY node_id LIMIT {PATH_PAGE}) w"
     )).await?;
-    let exception = conn.prepare("SELECT artifact_path FROM materializations WHERE node_id = ?1 AND id <= ?2 AND status = 'success' AND artifact_path IS NOT NULL AND run_hash = ?3 ORDER BY id DESC LIMIT 1").await?;
+    let exception = conn.prepare(SELECTED_PATH).await?;
     let mut paths = Vec::with_capacity(PATH_PAGE);
     loop {
         page.reset();
@@ -113,7 +114,6 @@ pub async fn inspect_paths(
             .query((after.clone(), upper.clone(), generation))
             .await?;
         paths.clear();
-        let mut last = None;
         while let Some(row) = rows.next().await? {
             let id = row.get::<String>(0)?;
             count += 1;
@@ -136,18 +136,48 @@ pub async fn inspect_paths(
             let Some(path) = path else {
                 return Ok(false);
             };
-            paths.push(path);
-            last = Some(id);
+            paths.push((id, path));
         }
-        let Some(last) = last else {
+        let Some((last, _)) = paths.last() else {
             break;
         };
-        if !available(&paths) {
+        after.clone_from(last);
+        if !visit(&paths) {
             return Ok(false);
         }
-        after = last;
     }
     Ok(count == expected)
+}
+
+/// The successful row of one step at a selected run hash, as [`inspect_paths`] reads it.
+const SELECTED_PATH: &str = "SELECT artifact_path FROM materializations WHERE node_id = ?1 AND id <= ?2 AND status = 'success' AND artifact_path IS NOT NULL AND run_hash = ?3 ORDER BY id DESC LIMIT 1";
+
+/// The artifact path [`inspect_paths`] visits for one step (`node[key]`): its newest successful
+/// result up to `generation`, or the one at the run hash `selected` names for it. `None` when
+/// the step has none.
+pub async fn inspect_path(
+    conn: &Connection,
+    id: &str,
+    generation: i64,
+    selected: &std::collections::HashMap<String, String>,
+) -> Result<Option<String>, libsql::Error> {
+    let mut rows = match selected.get(id) {
+        Some(hash) => {
+            conn.query(SELECTED_PATH, (id.to_owned(), generation, hash.clone()))
+                .await?
+        }
+        None => {
+            conn.query(
+                "SELECT artifact_path FROM materializations WHERE node_id = ?1 AND id <= ?2 AND status = 'success' AND artifact_path IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (id.to_owned(), generation),
+            )
+            .await?
+        }
+    };
+    rows.next()
+        .await?
+        .map(|row| row.get::<String>(0))
+        .transpose()
 }
 
 /// Rows per page of [`inspect_paths`].
