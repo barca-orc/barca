@@ -189,7 +189,7 @@ runnable example collection, and `barca docs <topic>` for detailed behavior.
 | `barca doctor [<FILES>...]` | Diagnose project prerequisites without running pipeline steps (experimental) |
 | `barca logs [<RUN_ID>]` | Read a run's recorded step output (stdout and stderr), without progress messages |
 | `barca history [<RUN_ID>]` | Show recent run history, or one run's steps and errors |
-| `barca gc` | Evict cached results to keep .barca/ under its size limit (experimental) |
+| `barca gc` | Evict cached results to keep .barca/ under its size limit, and pack small ones (experimental) |
 | `barca stats <TARGET> [<FILES>...]` | Show execution statistics for an asset |
 | `barca pin [<TARGET>] [<FILES>...]` | Pin an asset to an earlier materialization, or list pins and versions (experimental) |
 | `barca unpin <TARGET> [<FILES>...]` | Remove an asset's pin; the next run decides it as before (experimental) |

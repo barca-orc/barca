@@ -33,8 +33,10 @@
 //! **Deleting** a file comes first, recording `evicted_at` second: a crash between the two
 //! leaves a row whose file is missing, which a run handles as before (#252).
 
+pub mod packs;
 pub mod plan;
 pub use barca_model::cache_size as size;
+pub use packs::GcPacks;
 
 pub use plan::Plan;
 pub(crate) use plan::{Eviction, Goal, LeftoverKind, Protections, Tier};
@@ -182,7 +184,13 @@ impl Pinned {
             return true;
         }
         // A run that started since the plan was made may be writing files no row names yet.
-        if self.others && e.leftover == Some(LeftoverKind::Unreferenced) {
+        // And reading the copies written out of packs.
+        if self.others
+            && matches!(
+                e.leftover,
+                Some(LeftoverKind::Unreferenced | LeftoverKind::Unpacked)
+            )
+        {
             return true;
         }
         e.tier >= Tier::StoreHeld
@@ -268,6 +276,19 @@ struct EnvDb {
     db_path: String,
     /// The artifact store's layout, when it is separate from the local artifact directory.
     layout: Option<ArtifactLayout>,
+    /// The environment's configuration resolves, and it has no separate artifact store and no
+    /// server ([`local_only`]): its results are files of this machine only, which a pack pass
+    /// may move ([`packs`]).
+    local_only: bool,
+}
+
+/// Whether an environment's results are files of this machine only, which a pack pass may
+/// move: it has no separate artifact store, and no server is configured for it (`[server] url`
+/// or `BARCA_SERVER`), whose ledger records results by the location of one object each. What
+/// the configuration says decides, not whether this command attached the ledger: `barca gc`
+/// never does.
+fn local_only(cfg: &ResolvedConfig) -> bool {
+    !cfg.remote_artifacts() && cfg.server_url.is_none() && cfg.ledger.is_none()
 }
 
 /// Every environment with a metadata DB under `.barca/`. An empty `metadata.db` records no
@@ -294,8 +315,9 @@ fn envs(project: &Project) -> Vec<EnvDb> {
         .into_iter()
         .map(|env| {
             let local = barca_model::layout::env_local_paths(&env);
-            let layout = barca_model::config::resolve_in(Some(&env), &project.root)
-                .ok()
+            let resolved = barca_model::config::resolve_in(Some(&env), &project.root).ok();
+            let local_only = resolved.as_ref().is_some_and(local_only);
+            let layout = resolved
                 .filter(|cfg| cfg.remote_artifacts())
                 .and_then(|cfg| {
                     let local =
@@ -306,6 +328,7 @@ fn envs(project: &Project) -> Vec<EnvDb> {
                 db_path: project.root.join(local.db_path).display().to_string(),
                 env,
                 layout,
+                local_only,
             }
         })
         .collect()
@@ -493,6 +516,8 @@ pub(crate) struct Limits {
     pub max_size: MaxSize,
     /// `None`: [`barca_db::metadata_size::allowance`] of the limit.
     pub metadata_max_size: Option<MaxSize>,
+    /// `[cache] pack_small`: whether small results are packed ([`packs`]).
+    pub pack_small: bool,
 }
 
 impl From<MaxSize> for Limits {
@@ -500,6 +525,7 @@ impl From<MaxSize> for Limits {
         Self {
             max_size,
             metadata_max_size: None,
+            pack_small: true,
         }
     }
 }
@@ -509,6 +535,7 @@ impl Limits {
         Self {
             max_size: cfg.cache_max_size,
             metadata_max_size: cfg.cache_metadata_max_size,
+            pack_small: cfg.cache_pack_small,
         }
     }
 
@@ -635,6 +662,10 @@ struct State {
     /// New polls inspect only appended rows. A full survey corrects duplicate paths.
     #[serde(default)]
     recorded: BTreeMap<String, Recorded>,
+    /// By metadata DB: the small loose results recorded since each asset's last pack pass
+    /// ([`packs::LooseCount`]). A full survey keeps it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pack: BTreeMap<String, packs::LooseCount>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1044,8 +1075,15 @@ fn sql_cache_leftovers(project: &Project) -> Vec<plan::Leftover> {
         if modified > fresh_after {
             continue;
         }
+        // A packed result written out as a file (`barca_model::packs::as_file`): what a
+        // running step reads in place of the artifact file it had before the result was packed.
+        let unpacked = path.starts_with(project.barca.join(barca_model::packs::UNPACKED_DIR));
         out.push(plan::Leftover {
-            kind: LeftoverKind::SqlCache,
+            kind: if unpacked {
+                LeftoverKind::Unpacked
+            } else {
+                LeftoverKind::SqlCache
+            },
             path: data,
             bytes: meta.len() + stamp_meta.map(|m| m.len()).unwrap_or(0),
             with: stamp.into_iter().collect(),
@@ -1255,7 +1293,7 @@ async fn rows_of(
     let raw = scan(
         &env.db_path,
         "node_id, run_hash, COALESCE(artifact_path, ''), COALESCE(created_at, ''), \
-         last_read_at, output_hash IS NOT NULL",
+         last_read_at, output_hash IS NOT NULL, evicted_at IS NOT NULL",
         "status = 'success'",
         |row| {
             Ok((
@@ -1266,6 +1304,7 @@ async fn rows_of(
                 row.get::<String>(4).unwrap_or_default(),
                 row.get::<String>(5).ok(),
                 row.get::<i64>(6).unwrap_or(0) != 0,
+                row.get::<i64>(7).unwrap_or(0) != 0,
             ))
         },
     )
@@ -1273,14 +1312,38 @@ async fn rows_of(
     let rows = raw
         .into_iter()
         .map(
-            |(id, node_id, run_hash, recorded, created_at, last_read_at, digest)| {
+            |(id, node_id, run_hash, recorded, created_at, last_read_at, digest, evicted)| {
                 let (file, store_held) = local_file(project, env, &recorded, digest);
                 let seen = file
                     .as_ref()
                     .and_then(|f| walked.and_then(|w| w.get(&project.key(f))).copied());
-                let (present, bytes) = match seen {
-                    Some(bytes) => (true, bytes),
-                    None => {
+                // A packed result (`barca_model::packs`) is a range of its pack. Its row's
+                // `file` is the range's own path, which no file has: evicting it deletes
+                // nothing and marks the row, and [`packs::reclaim`] gives the space back. It is
+                // there while its pack holds the range and the row is not marked evicted.
+                let packed = barca_model::packs::packed(&recorded).map(|range| {
+                    let pack = project.owned(Path::new(range.pack));
+                    let held = pack
+                        .as_ref()
+                        .and_then(|pack| walked.and_then(|w| w.get(&project.key(pack))).copied())
+                        .or_else(|| {
+                            let meta = std::fs::metadata(pack.as_ref()?).ok()?;
+                            meta.is_file().then_some(meta.len())
+                        });
+                    let present = !evicted
+                        && held
+                            .is_some_and(|size| size >= range.offset.saturating_add(range.length));
+                    let bytes = barca_model::packs::entry_bytes(
+                        run_hash.as_deref().unwrap_or(""),
+                        barca_model::artifact_format::format_of(&recorded),
+                        range.length,
+                    );
+                    (present, if present { bytes } else { 0 })
+                });
+                let (present, bytes) = match (packed, seen) {
+                    (Some(packed), _) => packed,
+                    (None, Some(bytes)) => (true, bytes),
+                    (None, None) => {
                         let meta = file.as_ref().and_then(|f| std::fs::metadata(f).ok());
                         let present = meta.as_ref().is_some_and(|m| m.is_file());
                         (
@@ -1353,6 +1416,13 @@ async fn named_of(project: &Project, env: &EnvDb) -> Result<Option<Vec<PathBuf>>
     .collect();
     let mut out = Vec::with_capacity(recorded.len());
     for path in recorded {
+        // A packed result names its pack: the file is named while any row names a range of it.
+        if let Some(range) = barca_model::packs::packed(&path) {
+            if let Some(pack) = project.owned(Path::new(range.pack)) {
+                out.push(project.key(&pack));
+            }
+            continue;
+        }
         match local_file(project, env, &path, false).0 {
             Some(file) => out.push(project.key(&file)),
             // A store location with no local mirror known: its copy here cannot be told apart.
@@ -1474,6 +1544,7 @@ async fn survey(project: &Project, envs: &[EnvDb]) -> Result<Survey, BarcaError>
                 .as_ref()
                 .map(|s| s.store_checks.clone())
                 .unwrap_or_default(),
+            pack: packs::count_survey(envs, &rows),
             // Backoff and the last outcome of a trim outlive a survey: `barca gc` and its dry run
             // survey too.
             metadata_trim: previous.map(|s| s.metadata_trim).unwrap_or_default(),
@@ -1685,6 +1756,7 @@ async fn protections(
             || pinned.others
             || pinned.unresolved
             || pending_failed,
+        keep_unpacked: !elsewhere.is_empty() || pinned.others || pinned.unresolved,
     };
     (protect, restricted)
 }
@@ -1870,10 +1942,12 @@ async fn check_after(
     manual: ManualNodes,
 ) -> Option<CacheReport> {
     if cfg.cache_max_size == MaxSize::Off {
+        pack_after(cfg, own, pin).await;
         return None;
     }
     let started = Instant::now();
     let checked = off_the_event_loop(check(manual, Limits::of(cfg), own, pin)).await;
+    pack_after(cfg, own, pin).await;
     if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
         barca_model::errln!(
             "[trace] cache size check {:.1}ms",
@@ -1886,6 +1960,55 @@ async fn check_after(
             barca_model::errln!("[barca] warning: cache size check failed: {e}");
             None
         }
+    }
+}
+
+/// After a command that wrote results (and on `serve`'s checkpoint): count the small loose
+/// results recorded since the last look, and pack the assets that passed
+/// [`packs::LOOSE_BEFORE_PASS`], for at most [`AFTER_COMMAND_BUDGET`]. Never fails the command.
+async fn pack_after(cfg: &ResolvedConfig, own: &Own, pin: Option<&Pin>) {
+    if !cfg.cache_pack_small || own.wrote_nothing {
+        return;
+    }
+    let Ok(project) = Project::here() else {
+        return;
+    };
+    if !project.barca.is_dir() {
+        return;
+    }
+    // The command's own environment, from the configuration it already resolved.
+    let env = EnvDb {
+        db_path: project
+            .root
+            .join(barca_model::layout::env_local_paths(&cfg.env).db_path)
+            .display()
+            .to_string(),
+        env: cfg.env.clone(),
+        layout: None,
+        local_only: local_only(cfg),
+    };
+    if !env.local_only {
+        return;
+    }
+    let started = Instant::now();
+    let packed = off_the_event_loop(packs::pack_due(&project, &env, pin.map(|p| p.id))).await;
+    if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
+        barca_model::errln!(
+            "[trace] pack pass {:.1}ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    match packed {
+        Ok(report) if report.packed_results > 0 => barca_model::errln!(
+            "[barca] packed {} small result{} ({}) into {} pack file{}",
+            report.packed_results,
+            if report.packed_results == 1 { "" } else { "s" },
+            size::human(report.packed_bytes),
+            report.packs_written,
+            if report.packs_written == 1 { "" } else { "s" },
+        ),
+        Ok(_) => {}
+        Err(e) => barca_model::errln!("[barca] warning: packing small results failed: {e}"),
     }
 }
 
@@ -2316,8 +2439,34 @@ async fn check_in(
     )
     .await;
     warn_failed(&done.failed);
+    // The packed results among them only had their rows marked, which frees nothing: this
+    // pass is over the limit, so their packs are written again without them now (and deleted
+    // when nothing live is left), then the other packs that are mostly dead, within the same
+    // budget. Beside a run elsewhere only dead packs are deleted. A pack whose turn did not
+    // come within the budget keeps its dead results until `barca gc` or until half of it is.
+    let mut reclaimed = GcPacks::default();
+    let named = packs::named_packs(&survey.rows);
+    if !named.is_empty() {
+        let pass = packs::Pass {
+            project,
+            own_pin,
+            settle: packs::SETTLE,
+            deadline: packs::within(AFTER_COMMAND_BUDGET),
+        };
+        let touched = packs::packs_of_evictions(&done.evicted);
+        let rest = named.difference(&touched).cloned().collect();
+        for (packs, under_pressure) in [(&touched, true), (&rest, false)] {
+            let rewrite = packs::Rewrite::when(restricted.is_some(), under_pressure);
+            if let Err(e) = packs::reclaim(&pass, &envs, packs, rewrite, &mut reclaimed).await {
+                barca_model::errln!("[barca] warning: could not reclaim evicted packs: {e}");
+            }
+        }
+    }
     let evicted_bytes: u64 = done.evicted.iter().map(|e| e.bytes).sum();
-    let size_after = survey.total.saturating_sub(evicted_bytes);
+    // What left the disk, not what was marked.
+    let size_after = survey
+        .total
+        .saturating_sub(packs::loose_bytes(&done.evicted) + reclaimed.reclaimed_bytes);
     pressure.finish(done.evicted.len(), evicted_bytes, Some(limit));
     report_pressure(&pressure);
     remember(size_after, limit);
@@ -2562,6 +2711,10 @@ pub struct GcResult {
     /// Protected bytes, overshoot and progress of this pass (predicted for a dry run).
     #[serde(default)]
     pub pressure: GcPressure,
+    /// What the pack pass did: small results moved into pack files, and packs deleted or
+    /// written again ([`packs`]).
+    #[serde(default)]
+    pub packs: GcPacks,
 }
 
 /// `barca gc`: evict now, to [`LOW_WATERMARK_PERCENT`] of the limit, or with the limit off
@@ -2613,17 +2766,65 @@ async fn gc_in(
             return Err(BarcaError::Cancelled);
         }
     }
-    let survey = if project.barca.is_dir() {
+    let mut packed = GcPacks::default();
+    let pass = packs::Pass {
+        project,
+        own_pin: None,
+        settle: Duration::ZERO,
+        deadline: None,
+    };
+    let empty = || Survey {
+        total: 0,
+        rows: Vec::new(),
+        leftovers: Vec::new(),
+        held: BTreeMap::new(),
+        empty_dirs: Vec::new(),
+    };
+    let mut survey = if project.barca.is_dir() {
         survey(project, &envs).await?
     } else {
-        Survey {
-            total: 0,
-            rows: Vec::new(),
-            leftovers: Vec::new(),
-            held: BTreeMap::new(),
-            empty_dirs: Vec::new(),
+        empty()
+    };
+    // With something to evict for space, evicting comes first: a pack is written before the
+    // files it replaces are deleted, so packing needs space before it gives any back. With
+    // nothing to, pack first and measure again, so that what is planned and reported is what
+    // is there.
+    let over = |survey: &Survey| {
+        let backups = survey.held.get(&Held::Backups).copied().unwrap_or(0);
+        // `barca gc` evicts down to the target, also from under the limit.
+        limit.is_some_and(|limit| {
+            survey
+                .total
+                .saturating_sub(backups)
+                .saturating_sub(metadata_excess(&envs, allowance))
+                > target_of(limit)
+        })
+    };
+    let under_pressure = over(&survey);
+    let pack = async |packed: &mut GcPacks, dry_run: bool| {
+        let started = Instant::now();
+        // Never the reason `barca gc` evicts nothing: an error is a warning and `skipped`.
+        if let Err(e) =
+            packs::pack_everything(&pass, &envs, configured.pack_small, dry_run, packed).await
+        {
+            barca_model::errln!(
+                "[barca] warning: could not pack small results: {e}; left as files"
+            );
+            packed.skipped.get_or_insert(e.to_string());
+        }
+        if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
+            barca_model::errln!(
+                "[trace] pack pass {:.1}ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
         }
     };
+    if project.barca.is_dir() && (opts.dry_run || !under_pressure) {
+        pack(&mut packed, opts.dry_run).await;
+        if !opts.dry_run && packed.packed_results > 0 {
+            survey = self::survey(project, &envs).await?;
+        }
+    }
     if !opts.dry_run {
         prune_empty_dirs(&survey.empty_dirs);
     }
@@ -2663,22 +2864,55 @@ async fn gc_in(
             pinned_except(&project.root, None).holds(e)
         })
         .await;
+        // Evicting a packed result only marked its row: delete the packs nothing live names
+        // now, and write again those with dead results in them (any, when this pass evicts
+        // for space; mostly dead ones otherwise). Moving a live result waits while another run
+        // is in progress.
+        if let Err(e) = packs::reclaim(
+            &pass,
+            &envs,
+            &packs::named_packs(&survey.rows),
+            packs::Rewrite::when(restricted.is_some(), under_pressure),
+            &mut packed,
+        )
+        .await
+        {
+            barca_model::errln!("[barca] warning: could not reclaim evicted packs: {e}");
+        }
         (done.evicted, done.failed)
     };
     let evicted_bytes: u64 = evicted.iter().map(|e| e.bytes).sum();
+    // What left the disk: the files that were deleted, and what the packs gave back. A packed
+    // result that was only marked evicted is in `evicted_bytes` and not in this.
+    let mut freed_bytes = if opts.dry_run {
+        evicted_bytes
+    } else {
+        packs::loose_bytes(&evicted) + packed.reclaimed_bytes
+    };
+    let mut total_after = survey.total.saturating_sub(freed_bytes);
+    if !opts.dry_run && under_pressure && project.barca.is_dir() {
+        let before = packed.packed_results;
+        pack(&mut packed, false).await;
+        if packed.packed_results > before {
+            // Packing changed what is on disk after it was measured: measure again.
+            let walked = walk(project, true);
+            total_after = walked.other + walked.artifacts;
+            freed_bytes = survey.total.saturating_sub(total_after);
+        }
+    }
     pressure.finish(evicted.len(), evicted_bytes, limit);
     if !opts.dry_run {
         report_pressure(&pressure);
     }
     let held = held_after(survey.held, &evicted);
     if let Some(limit) = limit {
-        remember(survey.total.saturating_sub(evicted_bytes), limit);
+        remember(total_after, limit);
     }
     if !opts.dry_run {
         record_measurement(
             project,
             Measurement {
-                size_bytes: survey.total.saturating_sub(evicted_bytes),
+                size_bytes: total_after,
                 backup_bytes,
             },
         );
@@ -2687,11 +2921,11 @@ async fn gc_in(
         dry_run: opts.dry_run,
         size_bytes: survey.total,
         budget_before_bytes,
-        budget_after_bytes: budget_before_bytes.saturating_sub(evicted_bytes),
+        budget_after_bytes: budget_before_bytes.saturating_sub(freed_bytes),
         backup_bytes,
         limit_bytes: limit,
         target_bytes: limit.map(target_of),
-        after_bytes: survey.total.saturating_sub(evicted_bytes),
+        after_bytes: total_after,
         evicted_files: evicted.len(),
         evicted_bytes,
         tiers: per_tier(&evicted)
@@ -2721,6 +2955,7 @@ async fn gc_in(
             .collect(),
         held,
         pressure,
+        packs: packed,
     })
 }
 

@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from barca import _artifacts
+from barca import _artifacts, _packs
 
 
 class UnsupportedValue(ValueError):
@@ -41,7 +41,7 @@ _EXECUTABLE = frozenset(
 def deserialize(path: str, fmt: str, *, frame_type: str | None = None) -> Any:
     if fmt != "pickle":
         return _artifacts.deserialize(path, fmt, frame_type=frame_type)
-    data = Path(path).read_bytes()
+    data = _packs.read_any(path)
     for opcode, _, _ in pickletools.genops(data):
         if opcode.name in _EXECUTABLE:
             raise UnsupportedValue(

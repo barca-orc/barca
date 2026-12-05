@@ -376,6 +376,19 @@ opens a database written by a release of every minor from 0.20 (legacy format 0)
 (committed fixtures, rebuilt by `scripts/make-metadata-fixtures.py`) with `barca serve
 --read-only`, `history`, `logs`, `status`, a cached `get` and `barca serve`.
 
+## Packed results in `artifact_path` (#1218)
+
+From 0.57 `materializations.artifact_path` may hold a place in a pack file,
+`<pack file>#<offset>+<length><ext>` (`artifact-formats.md`, "Pack files"), where it held a
+file's path, once `[cache] pack_small` has been turned on (it is off by default). No column,
+index or format version changed, so there is no migration: `barca gc` rewrites the value of a
+row whose result it packs, and of every row that recorded the same file up to the newest it
+read. A barca older than 0.57 opens the database as before and takes such a value for the path
+of a file that is missing: it computes the result again when something needs it
+(`artifact_missing`); its `barca gc` counts the pack files as `unreferenced` and deletes them
+only when it evicts leftovers (over its limit, or `--max-size off`; seen with 0.56.0). A
+database in which packing was never turned on has no such value.
+
 ## Cache size limit columns (RFC-0012)
 
 Materializations carry `evicted_at TEXT` and `last_read_at TEXT`, additive format-1 columns, and

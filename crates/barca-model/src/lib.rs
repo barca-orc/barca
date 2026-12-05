@@ -36,6 +36,7 @@ pub mod model;
 pub mod names;
 #[doc(hidden)]
 pub mod node_estimate;
+pub mod packs;
 #[doc(hidden)]
 pub mod process;
 // The Python runtime's payload: its shape, for the Python frontend and the Python worker pool.

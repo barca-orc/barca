@@ -43,6 +43,7 @@ mod logs;
 pub mod materializations;
 pub mod notifications;
 mod online_backup;
+pub mod packs;
 mod partition_keys;
 pub(crate) mod pins;
 mod read_activity;

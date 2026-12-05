@@ -284,6 +284,9 @@ pub struct CacheToml {
     /// The metadata database's share of `max_size`, in the same grammar. Not set: 10% of
     /// `max_size`, at most 1 GiB (#1082).
     pub metadata_max_size: Option<toml::Value>,
+    /// Whether `barca gc` and the check after a command pack the small results of partitioned
+    /// assets into pack files (`barca_model::packs`). Not set: `true`.
+    pub pack_small: Option<bool>,
 }
 
 /// `[server]`: the `barca serve` this project's commands talk to (RFC-0007), and how
@@ -570,6 +573,10 @@ pub struct ResolvedConfig {
     /// The metadata database's share of the limit: `BARCA_CACHE_METADATA_MAX_SIZE` >
     /// `[cache] metadata_max_size`; `None`: 10% of the limit, at most 1 GiB (#1082).
     pub cache_metadata_max_size: Option<crate::cache_size::MaxSize>,
+    /// Whether small results of partitioned assets are packed into pack files
+    /// (`barca_model::packs`): `BARCA_CACHE_PACK_SMALL` > `[cache] pack_small` > `false`. Off,
+    /// nothing more is packed; results already packed are read as before.
+    pub cache_pack_small: bool,
     /// How many bytes of prepared sinks may wait to be published before a step publishes its
     /// own: `BARCA_SINK_STAGING_MAX_SIZE` > `[execution] sink_staging_max_size` > 8 GiB.
     pub sink_staging_max_size: crate::cache_size::MaxSize,
@@ -1082,6 +1089,7 @@ pub fn resolve_with(
 
     let (cache_max_size, cache_max_size_source) = cache_max_size(vars, file.cache.as_ref())?;
     let cache_metadata_max_size = cache_metadata_max_size(vars, file.cache.as_ref())?;
+    let cache_pack_small = cache_pack_small(vars, file.cache.as_ref())?;
     let sink_staging_max_size = sink_staging_max_size(vars, file.execution.as_ref())?;
     let capacity = capacity_setting_with(vars, file.execution.as_ref())?;
     let pool_size = pool_setting_with(vars, file.execution.as_ref())?;
@@ -1119,6 +1127,7 @@ pub fn resolve_with(
                 cache_max_size,
                 cache_max_size_source,
                 cache_metadata_max_size,
+                cache_pack_small,
                 sink_staging_max_size,
                 drain_timeout_secs,
                 server_max_runs,
@@ -1238,6 +1247,7 @@ pub fn resolve_with(
         cache_max_size,
         cache_max_size_source,
         cache_metadata_max_size,
+        cache_pack_small,
         sink_staging_max_size,
         drain_timeout_secs,
         server_max_runs,
@@ -1306,6 +1316,21 @@ fn cache_metadata_max_size(
              bytes, got {other}"
         ))),
     }
+}
+
+/// `BARCA_CACHE_PACK_SMALL` > `[cache] pack_small` > `false`: packing is opted into in this
+/// release, so that a project can go back one release and still read every result.
+fn cache_pack_small(vars: Vars<'_>, file: Option<&CacheToml>) -> Result<bool, BarcaError> {
+    if let Some(raw) = vars.get("BARCA_CACHE_PACK_SMALL") {
+        return match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => Ok(true),
+            "0" | "false" | "off" | "no" => Ok(false),
+            _ => Err(BarcaError::Usage(format!(
+                "BARCA_CACHE_PACK_SMALL: expected true or false, got {raw:?}"
+            ))),
+        };
+    }
+    Ok(file.and_then(|c| c.pack_small).unwrap_or(false))
 }
 
 /// The default of `[execution] sink_staging_max_size`.

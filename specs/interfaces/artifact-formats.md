@@ -73,6 +73,46 @@ extension is not an artifact format: the worker reads it as JSON, `barca sql` re
 
 A dataset sink writes JSON as `.jsonl` files, which are sink files, not artifacts.
 
+## Pack files
+
+A worker writes one file per result. With `[cache] pack_small` on (off by default; every barca
+from 0.57 reads a packed result whatever the setting), Rust (`barca_store::gc::packs`, the only
+writer) later copies small results into pack files and records each as a place in its pack. A recorded local
+artifact path is therefore one of:
+
+- a file: `<artifacts>/<asset>/<hh>/<run_hash><ext>`;
+- a place in a pack: `<artifacts>/<asset>/packs/<id>.pack#<offset>+<length><ext>`, where
+  `<offset>` and `<length>` (decimal) are the result's own bytes in the pack file and `<ext>` is
+  its format's extension from the table above, so a format is read from a packed path as from a
+  file's. Only `.json` and `.pkl` are packed. The string is not a file's path; every reader goes
+  through `barca_model::packs` (Rust) or `barca._packs` (Python).
+
+A pack file is the line `barca-pack 1`, then for each result a header line
+`<run_hash> <format> <length> <sha256>` (single spaces, `<sha256>` of the bytes, the value its
+row's `output_hash` records), a newline, the `<length>` bytes, and a newline. `<id>` is
+`<unix seconds>-<12 hex digits>`. A pack is written to `.<id>.pack.tmp` beside it, synced,
+renamed, and never changed afterwards: a result is removed from a pack only by writing the pack's
+other results to a new one. A reader takes a place as present when the pack file is at least
+`<offset> + <length>` bytes long.
+
+A result is packed only when all of these hold: it is a successful result of one key of a
+partitioned asset; its format is json or pickle; it is at most 16 KiB; its file's bytes hash to
+its row's `output_hash`; its environment's configuration has no artifact store and no server
+URL (`[server] url` or `BARCA_SERVER`, whether or not the command attached the ledger); no other
+process has a run in progress, and no run of this process holds it (checked inside the
+transaction that repoints the rows, which also checks that the pack is still the file that was
+written and repoints nothing otherwise). The loose file is deleted only after that transaction
+is durable, and only if it is still the file that was copied: it is moved aside to
+`.<name>.packed-<pid>` in its directory, looked at there, and removed or put back.
+
+Evicting a packed result marks its row. A pass that evicts for space writes the packs it took
+results from again in the same pass (while no other process has a run in progress); the sizes it
+reports and remembers count what left the disk, not what was marked. A copy of a packed result
+written out as a file (`.barca/sql-cache/unpacked/`) is not evicted while a run is in progress
+on the `.barca/`. Conformance: `crates/barca-model/src/packs.rs` (the format),
+`crates/barca-store/src/gc/tests/packs.rs` (the pass) and `python/tests/test_packs.py` (every
+reader, and a pass killed at each step).
+
 ## File sinks
 
 Version 5. A file sink (a `@sink` path not ending in `/`) is written in its format: its

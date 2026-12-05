@@ -69,6 +69,11 @@ pub enum LeftoverKind {
     /// The byte ranges lazy inputs fetched from one store object, a directory in
     /// `.barca/range-cache/` (#577).
     RangeCache,
+    /// A packed result written out as a file of its own under `.barca/sql-cache/unpacked/`,
+    /// for a reader that needs a path (a step's lazy input, `barca sql`, the path `barca get`
+    /// prints). Kept while any run is in flight: a step may be reading it, as it read the
+    /// artifact file before the result was packed.
+    Unpacked,
 }
 
 /// One successful materialization row whose artifact has a file on this machine.
@@ -151,6 +156,9 @@ pub struct Protections {
     /// Keep every artifact file no row names: a run is in flight on this `.barca/`, and its
     /// files have no rows yet.
     pub keep_unreferenced: bool,
+    /// Keep every copy written out of a pack: a run is in flight on this `.barca/`, and a step
+    /// of it may be reading one.
+    pub keep_unpacked: bool,
 }
 
 impl Protections {
@@ -302,6 +310,8 @@ pub fn plan(
                 Some("active_staging")
             } else if protect.keep_unreferenced && l.kind == LeftoverKind::Unreferenced {
                 Some("active_unreferenced")
+            } else if protect.keep_unpacked && l.kind == LeftoverKind::Unpacked {
+                Some("active_unpacked")
             } else {
                 None
             };

@@ -111,7 +111,9 @@ def _tabular_format(path: str) -> str | None:
 
 def _json_records(path: str) -> bool:
     """Whether a JSON artifact holds a list of records (it starts with `[`)."""
-    with open(path, "rb") as f:
+    from barca import _packs
+
+    with _packs.open_binary(path) as f:
         head = f.read(64).lstrip()
     return head.startswith(b"[")
 
@@ -134,6 +136,11 @@ def lazy_table(param: str, frame_type: str, dims: list[str], keys: list, paths: 
     """One lazy table over ``paths`` (one artifact per key) with the column ``dim`` holding
     each row's key. Nothing is loaded until the table is queried."""
     formats = set()
+    if any(".pack#" in p for p in paths):
+        # DuckDB and polars read a JSON file by its path: a packed result is written out.
+        from barca import _packs
+
+        paths = [_packs.as_file(p) for p in paths]
     for i, (k, p) in enumerate(zip(texts, paths, strict=False)):
         fmt = _tabular_format(p)
         if fmt is None or (frame_type == "pyarrow_dataset" and fmt == "json"):

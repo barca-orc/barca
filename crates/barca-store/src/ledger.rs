@@ -1096,6 +1096,11 @@ pub async fn lookup(
 /// the result from its local artifact.
 async fn confirmed(cache: &CacheReader, node_id: &str, run_hash: &str) -> Option<OutputRef> {
     let found = lookup_cached(cache, node_id, run_hash).await?;
+    // A packed result (`barca_model::packs`) is a range of a pack file on this machine, not an
+    // object another machine can fetch: the asker computes it.
+    if barca_model::packs::is_packed(&found.path) {
+        return None;
+    }
     if barca_db::pending_uploads::is_pending(cache.conn(), &found.path).await {
         return None;
     }

@@ -1,4 +1,4 @@
-Evict cached results to keep .barca/ under its size limit
+Evict cached results to keep .barca/ under its size limit, and pack small ones
 
 Usage: barca gc [OPTIONS]
 

@@ -1197,6 +1197,9 @@ def republish(request: dict) -> dict:
         step = {"sinks": sinks, "partition": item.get("partition") or {}}
         fmt = item["format"]
         local = _storage.local_path_of(item["path"])
+        # A packed result (`_packs`) is a range of a pack, not a file to copy: its value is read.
+        if local is not None and ".pack#" in str(local):
+            local = None
         source = str(local) if local is not None else None
         try:
             # A sink in the artifact's format is a copy of the cached bytes (#1005); the value is

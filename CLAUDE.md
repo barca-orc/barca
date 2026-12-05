@@ -50,6 +50,7 @@ python/barca/           ← `ls python/barca` is the truth; one line each:
   _branches.py          ← How a `parallel()` branch's return value gets back to its caller
   _artifacts.py         ← Serialization: json, pickle, parquet, CSV format detection + I/O, staging
   _storage.py           ← Storage backends: local filesystem and fsspec object stores
+  _packs.py             ← Packed results: read a result `barca gc` moved into a pack file (never writes one)
   _range_cache.py       ← The range-read cache filesystem over a store (bounded, evicted as leftovers)
   _signing.py           ← Signed URLs for S3, GCS and Azure (`barca.signed_url`)
   _transfer.py          ← Artifact transfer helper (local dir ↔ remote store, background)

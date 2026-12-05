@@ -26,7 +26,7 @@ pub const BLOCKED_ARTIFACT_PATH: &str = "ArtifactPathError";
 /// writes the file moves the directory out of the way first (`barca._storage.make_way`).
 pub fn on_disk(path: &str, separate_store: bool) -> bool {
     match crate::transfer::local_path(path) {
-        Some(file) => file.is_file(),
+        Some(file) => file.to_str().is_some_and(barca_model::packs::is_file),
         None => !separate_store,
     }
 }

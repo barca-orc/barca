@@ -69,6 +69,7 @@ pub use barca_model::jsonlog;
 pub use barca_model::lines;
 pub use barca_model::model;
 pub use barca_model::model::{CronExpr, Freshness, NodeKind, StepId};
+pub use barca_model::packs;
 pub use barca_model::process;
 pub use barca_model::run_explain;
 pub use barca_model::run_scope;
