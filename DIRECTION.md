@@ -143,9 +143,12 @@ leased to one worker, so one asset is 50 ms where it was 57 (47 on 0.39.4) and 5
 50 ms are 1.76 s where they were 2.18; the merge gate now checks a worker's start and a
 fan-out's balance.
 
-**0.57.0, partition scale on disk and in memory.** Pack files for small results (#1218) and
-cold work in bounded windows in the coordinator (#655), with the rest of #656 and the waits
-left in #1192.
+**0.57.0, the core at scale.** barca's first promise is that a command costs almost nothing
+when nothing changed, and that holds at small sizes (seven steps: 8 ms unchanged on 0.56.0) and
+not at large ones. A no-op `get` in a few seconds on a project of 200,000 steps (#1160, not
+measured since 0.48.0), cold work in bounded windows in the coordinator (#655), a cold
+inspection read that does not hold every key (#656), pack files for small results (#1218),
+and the waits left in #1192.
 
 **0.58.0, working against a cache ([#1220](https://github.com/barca-orc/barca/issues/1220)).**
 A last-known SQL view for a partitioned asset whose key source is stale, `barca try` (one
@@ -155,7 +158,7 @@ design pass first, and has no milestone until that is done.
 **Not scheduled.** The two open gaps of shared in-flight steps (#654: a cancelled owner, the
 durable handoff), one trace per step (#845), the measurements of time outside the steps
 (#951), removing old history while runs that are not the server's are active (#1082),
-the backup's local copy and a dry run that evaluates sensors (#1160),
+a dry run that evaluates sensors (#1160; the rest of that issue is 0.57.0),
 splitting batches by memory and reordering the queue (#1152 items 3 and 4), and the
 scheduler liveness validation (#1087). Each stays open without a milestone, except #1087,
 which keeps 0.46.1's.
@@ -225,7 +228,7 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.55.0 | 2026-12-04 | `barca serve --timezone` on the 2026f zone database, about 1.7 MB less memory in every process and the memory gate back at 19,531 KiB; every benchmark re-measured, with a scale suite | #1231, #1234, #1236 |
 | 0.55.1 | 2026-12-04 | Cleanup inside the crates, no features; the from-scratch regression of 0.54.0 on a large unpartitioned DAG; a size check beside a starting worker | #1239, #1237, #1249 |
 | 0.56.0 | 2026-12-04 | Opaque content: the coordinator, the graph, the plan and the engine loop stop naming Python (structure and content, stages 1 to 3). No surface change. The fixed cost of a run back near 0.39.4's | #1205 (stages 1 to 3), #1253 |
-| 0.57.0 | planned | Partition scale on disk and in memory: pack files, bounded windows in the coordinator, the waits left between steps | #1218, #655, #656 (the rest), #1192 (the rest) |
+| 0.57.0 | planned | The core at scale: a no-op command in seconds on a large project, bounded windows in the coordinator, a bounded cold inspection read, pack files, the waits left between steps | #1160, #1218, #655, #656 (the rest), #1192 (the rest) |
 | 0.58.0 | planned, no milestone yet | Working against a cache: a last-known SQL view, `barca try`, `barca status --disk` | #1220 (items 1 and 3) |
 
 The milestone is the authoritative assignment. Tickets that missed an earlier milestone have
@@ -258,6 +261,14 @@ Design questions nobody has answered yet, the issue each blocks, and the release
 Settled by what shipped, and documented in the manual: schedule times and run-list keys (#943: `GET /schedule`, the `schedule` block and `next_run`, `prev_run` and `late_since` of `GET /state`, and the schedule times of `GET /pauses` are RFC 3339 UTC strings, not Unix seconds; a run in a list has `run_id`, not `id` or `handle`, and `failure: {node, error}`, not `first_failure`; 0.47.0), the metadata backup after a run that computed something (#1160: the store gets the pages that changed, and a whole copy first, after a quarter of the pages changed or after 20 changed-page backups, `barca docs backup`; 0.52.0), drain defaults (#190: `--drain-timeout` and `[server] drain_timeout`, 30 s; the server exits 0 when the runs in flight finish and when the timeout requeues them, and 1 only when a second SIGTERM or SIGINT cancels them, `barca docs scheduling`, "Stopping the server"; 0.27.0), pause persistence (#435: a pause survives a restart; 0.27.0) and the fixture home (#250: `benchmarks/planning_pipeline/`; 0.29.0).
 
 ## Decided, December 2026
+
+**The core before the next stages of structure and content (2026-12-04, #1205).** Stages 1 to
+3 shipped in 0.56.0 and cost no surface. What comes after them (a public graph format, a
+DuckDB runtime, a graph an application sends to a server) is a new capability and repairs
+nothing in the list of 0.57.0, so it waits until 0.57.0 has shipped. Discussed and not
+decided, for when it resumes: single-node only; `python` and `duckdb` as the two runtimes; a
+graph file read by the binary; a sent graph restricted to DuckDB nodes under a fenced
+connection.
 
 **A whole failure once phases overlap (2026-12-03, #1192, #1222).** After a step fails whole, a
 single-target run without `--keep-going` starts no step of a later planned phase than the
