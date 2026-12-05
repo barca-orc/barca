@@ -259,7 +259,7 @@ fn scan(
     all: bool,
     summary: bool,
 ) -> Result<Read, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file = crate::packs::open(path).map_err(|e| e.to_string())?;
     let mut parser =
         serde_json::Deserializer::from_reader(std::io::BufReader::with_capacity(64 * 1024, file));
     let result = serde::Deserializer::deserialize_any(

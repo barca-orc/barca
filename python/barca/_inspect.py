@@ -22,12 +22,11 @@ one JSON array on stdout with a shape object per artifact, in order. Optional
 
 import io
 import json
-import os
 import pickletools
 from concurrent.futures import ThreadPoolExecutor
 from typing import IO, Any
 
-from barca import _helper, _storage
+from barca import _helper, _packs, _storage
 from barca._sql_tables import jsonable as _jsonable
 
 MAX_KEYS = 100
@@ -50,18 +49,19 @@ def shape(path: str, fmt: str, sample: int = 0, fields: bool = False) -> dict:
             return _remote_shape(path, fmt, sample, fields)
         # A store that is a directory records its objects as file:// URIs; read the file.
         path = str(_storage.local_path_of(path) or path)
-        if not os.path.exists(path):
+        if not _storage.exists(path):
             return {"note": "artifact file not found"}
         if fmt == "parquet":
             return _parquet_shape(path, sample)
         if fmt == "csv":
             with open(path, "rb") as f:
                 return _csv_shape(f, sample)
+        # json and pickle may be packed (a range of a pack file, `_packs`).
         if fmt == "json":
-            with open(path, "rb") as f:
+            with _packs.open_binary(path) as f:
                 return _json_shape(f, sample, fields)
         if fmt == "pickle":
-            with open(path, "rb") as f:
+            with _packs.open_binary(path) as f:
                 return {"type": _pickle_type(f)}
         return {"note": f"unknown format '{fmt}'"}
     except Exception as e:  # noqa: BLE001 — report, never fail the status command

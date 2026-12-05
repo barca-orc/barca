@@ -762,7 +762,7 @@ pub async fn output(
         }
     };
     let read = path.clone();
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(read))
+    let bytes = tokio::task::spawn_blocking(move || barca_service::packs::read(&read))
         .await
         .map_err(|e| ApiError::Barca(BarcaError::Other(e.to_string())))?
         .map_err(|e| {

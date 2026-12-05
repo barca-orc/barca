@@ -8548,9 +8548,24 @@ components:
       type: object
       additionalProperties: false
       required: [dry_run, size_bytes, budget_before_bytes, budget_after_bytes, backup_bytes, limit_bytes,
-        target_bytes, after_bytes, evicted_files, evicted_bytes, tiers, restricted, evicted, failed, held, pressure]
+        target_bytes, after_bytes, evicted_files, evicted_bytes, tiers, restricted, evicted, failed, held, pressure, packs]
       properties:
         pressure: {$ref: '#/components/schemas/GcPressure'}
+        packs:
+          description: What the pack pass did (#1218). Small results of a partitioned asset's keys are moved from a file each into pack files
+          type: object
+          additionalProperties: false
+          required: [packed_results, packed_bytes, packs_written, packs_rewritten, packs_deleted, reclaimed_bytes, skipped]
+          properties:
+            packed_results: {type: integer, minimum: 0, description: Results moved into a pack; under dry_run how many are small enough to be}
+            packed_bytes: {type: integer, minimum: 0}
+            packs_written: {type: integer, minimum: 0, description: 'New packs, and packs written again with their live results'}
+            packs_rewritten: {type: integer, minimum: 0}
+            packs_deleted: {type: integer, minimum: 0}
+            reclaimed_bytes: {type: integer, minimum: 0, description: Bytes given back by deleting and rewriting packs}
+            skipped:
+              description: Why results that would be packed were left as files (a run in progress, a pack that could not be written); null otherwise and when packing is off
+              anyOf: [{type: string}, {type: 'null'}]
         dry_run: {type: boolean}
         size_bytes: {type: integer, minimum: 0, description: Bytes under .barca/ before}
         budget_before_bytes: {type: integer, minimum: 0, description: Bytes subject to the cache limit before (metadata backups excluded)}

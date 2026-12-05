@@ -189,7 +189,7 @@ pub fn expand_pending_partitions_filtered(
                         };
                     }
                     // Always local: a store-backed cache hit is fetched before expansion.
-                    let text = std::fs::read_to_string(&oref.path).map_err(|e| {
+                    let text = barca_model::packs::read_to_string(&oref.path).map_err(|e| {
                         format!(
                             "partitions_from source '{source_name}': cannot read {}: {e}",
                             oref.path

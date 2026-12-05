@@ -30,6 +30,22 @@ pub fn load_window() -> Option<usize> {
     var("BARCA_TEST_LOAD_WINDOW")?.parse().ok()
 }
 
+/// `BARCA_TEST_PACK_CRASH`: the step of `barca gc`'s pack pass at which the process aborts
+/// (`after-pack-written`, `after-repoint`, `after-first-unlink`, `after-rewrite-written`,
+/// `after-rewrite-repoint`), so a test can look at what a crash there leaves.
+pub fn pack_crash() -> Option<String> {
+    var("BARCA_TEST_PACK_CRASH")
+}
+
+/// `BARCA_TEST_PACK_SETTLE_SECS`: how long a result stays a file before the check after a
+/// command may pack it, in place of the minute it waits. `None` unless a whole number.
+pub fn pack_settle() -> Option<Duration> {
+    var("BARCA_TEST_PACK_SETTLE_SECS")?
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
 /// Slack's variables are read trimmed, an empty value as unset.
 fn slack_var(name: &str) -> Option<String> {
     var(name)

@@ -38,7 +38,7 @@ import re
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-from barca import _helper, _sql_tables, _storage
+from barca import _helper, _packs, _sql_tables, _storage
 from barca._duckdb import _quote
 from barca._sql_tables import jsonable as _jsonable
 from barca._sql_tables import quote_str as _quote_str
@@ -67,6 +67,8 @@ def _register(con, view: dict) -> str | None:
     name = _quote(view["name"])
     if view.get("placeholder"):
         why = f"barca: the remote artifact of {view['name']} was not fetched for this query"
+        if view.get("packed"):
+            why = f"barca: the packed results of {view['name']} were not unpacked for this query"
         con.execute(f"CREATE VIEW {name} AS SELECT error({_quote_str(why)}) AS not_fetched")
         return None
     files = view["files"]
@@ -246,6 +248,26 @@ def _localize(views: list[dict], query: str, cache_dir: str) -> tuple[list[dict]
     return keep, unreachable, fetched
 
 
+def _unpack(views: list[dict], query: str, cache_dir: str) -> list[dict]:
+    """Write out the packed results (`barca._packs`) of the views the query names: DuckDB reads
+    a file by its path. The copies go beside the fetched ones, under `cache_dir`, and `barca gc`
+    evicts them the same way. A view the query does not name is left as a placeholder, as an
+    unfetched remote one is."""
+    out = []
+    for view in views:
+        if view.get("placeholder") or not any(".pack#" in f["path"] for f in view["files"]):
+            out.append(view)
+        elif view["format"] not in _QUERYABLE:
+            out.append(view)
+        elif _names(query, view["name"]):
+            root = os.path.join(cache_dir, "unpacked")
+            files = [{**f, "path": _packs.as_file(f["path"], root)} for f in view["files"]]
+            out.append({**view, "files": files})
+        else:
+            out.append({**view, "placeholder": True, "packed": True})
+    return out
+
+
 def run(request: dict) -> dict:
     try:
         import duckdb
@@ -261,6 +283,7 @@ def run(request: dict) -> dict:
     views, unreachable, fetched = _localize(
         request["views"], query, request.get("cache_dir") or DEFAULT_CACHE_DIR
     )
+    views = _unpack(views, query, request.get("cache_dir") or DEFAULT_CACHE_DIR)
     con = _sql_tables.connect(duckdb)
     unavailable: dict[str, str] = {}
     for view in views:

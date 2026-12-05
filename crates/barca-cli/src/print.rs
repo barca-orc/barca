@@ -79,7 +79,43 @@ pub(crate) fn print_gc(result: &GcResult, json: bool) {
     }
 }
 
+/// The pack pass, when it did or was kept from doing something.
+fn gc_packs_text(r: &GcResult) {
+    let p = &r.packs;
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    if p.packed_results > 0 && r.dry_run {
+        barca_service::outln!(
+            "would pack {} small result{} ({})",
+            p.packed_results,
+            plural(p.packed_results),
+            human(p.packed_bytes)
+        );
+    } else if p.packed_results > 0 {
+        let packs = p.packs_written - p.packs_rewritten;
+        barca_service::outln!(
+            "packed {} small result{} ({}) into {} pack file{}",
+            p.packed_results,
+            plural(p.packed_results),
+            human(p.packed_bytes),
+            packs,
+            plural(packs)
+        );
+    }
+    if p.packs_deleted > 0 || p.packs_rewritten > 0 {
+        barca_service::outln!(
+            "reclaimed {} from pack files: {} deleted, {} written again",
+            human(p.reclaimed_bytes),
+            p.packs_deleted,
+            p.packs_rewritten
+        );
+    }
+    if let Some(why) = &p.skipped {
+        barca_service::outln!("small results not packed: {why}");
+    }
+}
+
 fn gc_text(r: &GcResult) {
+    gc_packs_text(r);
     let limit = match r.limit_bytes {
         Some(limit) => format!(" of {}", human(limit)),
         None => " (no limit: leftovers and superseded results only)".to_string(),

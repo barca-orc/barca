@@ -1352,6 +1352,7 @@ async fn a_budgeted_pass_never_runs_vacuum_and_backs_off_until_gc() {
     let limits = |share: Option<MaxSize>| Limits {
         max_size: MaxSize::Bytes(20_000_000),
         metadata_max_size: share,
+        pack_small: true,
     };
     let fifty = limits(Some(MaxSize::Bytes(50_000_000)));
     check_in(&f.project, MANUAL, fifty, &Own::default(), None)
@@ -1620,3 +1621,7 @@ async fn gc_removes_artifact_directories_left_empty() {
     assert!(f.exists(&kept));
     assert!(art.is_dir(), "the artifact tree itself stays");
 }
+
+// The pack pass (`gc/packs.rs`).
+#[cfg(test)]
+mod packs;

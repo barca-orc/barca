@@ -494,6 +494,19 @@ def deserialize(path: "Path | str", fmt: str, *, frame_type: str | None = None) 
     place: only the byte ranges the step's query touches are fetched. Any other remote artifact
     is downloaded to a staging file that is removed before returning.
     """
+    if ".pack#" in str(path):
+        from barca import _packs
+
+        if _packs.parse(path) is not None:
+            # A result `barca gc` packed: a range of its pack. Only json and pickle are packed.
+            data = _packs.read(path)
+            if fmt == "json":
+                return json.loads(data)
+            if fmt == "pickle":
+                import io
+
+                return _ProjectUnpickler(io.BytesIO(data)).load()
+            raise ValueError(f"a packed result is json or pickle, not {fmt}: {path}")
     if _storage.is_remote(path):
         if fmt == "parquet" and frame_type == "pyarrow_dataset":
             raise ValueError("Dataset inputs must be fetched to local disk before reading")
