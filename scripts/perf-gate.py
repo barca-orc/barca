@@ -811,6 +811,8 @@ def inspection(binary: str) -> tuple[bool, dict]:
         and max(row["wall_ms"]) < INSPECTION_MAX_MS
     )
     return ok, row
+
+
 def cold_run(binary: str, root: Path, keys: int) -> tuple[int, int, float]:
     """A cold run over `keys` keys: (steps executed, coordinator peak KiB, seconds)."""
     spec = importlib.util.spec_from_file_location(
