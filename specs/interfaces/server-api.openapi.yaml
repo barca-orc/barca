@@ -8564,7 +8564,7 @@ components:
             packs_deleted: {type: integer, minimum: 0}
             reclaimed_bytes: {type: integer, minimum: 0, description: Bytes given back by deleting and rewriting packs}
             skipped:
-              description: Why results were left as files (a run in progress, pack_small off); null otherwise
+              description: Why results that would be packed were left as files (a run in progress, a pack that could not be written); null otherwise and when packing is off
               anyOf: [{type: string}, {type: 'null'}]
         dry_run: {type: boolean}
         size_bytes: {type: integer, minimum: 0, description: Bytes under .barca/ before}

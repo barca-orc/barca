@@ -24,18 +24,29 @@ pub struct ResultRow {
     pub evicted: bool,
     /// SHA-256 of the artifact's bytes, when the worker recorded it.
     pub output_hash: Option<String>,
+    /// The newest successful row of its key that names an artifact.
+    pub current: bool,
 }
 
-/// Every successful row with an artifact of the keys of `base`, in id order.
-pub async fn asset_results(conn: &Connection, base: &str) -> Result<Vec<ResultRow>, libsql::Error> {
+/// Every successful row of the keys of `base` whose artifact is a file of its own on this
+/// machine (not a place in a pack, not a store location), in id order. The rows of results
+/// already packed are not read: an asset of 100,000 packed keys that comes due for its last
+/// thousand costs those thousand.
+pub async fn loose_results(conn: &Connection, base: &str) -> Result<Vec<ResultRow>, libsql::Error> {
     let (from, to) = super::materializations::key_range(base);
     let mut rows = conn
         .query(
-            "SELECT id, node_id, run_hash, artifact_path, COALESCE(artifact_format, ''), \
-             COALESCE(artifact_size_bytes, 0), COALESCE(created_at, ''), evicted_at IS NOT NULL, \
-             output_hash FROM materializations \
-             WHERE node_id >= ?1 AND node_id < ?2 AND status = 'success' \
-             AND artifact_path IS NOT NULL AND artifact_path != '' ORDER BY id",
+            "SELECT m.id, m.node_id, m.run_hash, m.artifact_path, \
+             COALESCE(m.artifact_format, ''), COALESCE(m.artifact_size_bytes, 0), \
+             COALESCE(m.created_at, ''), m.evicted_at IS NOT NULL, m.output_hash, \
+             m.id = (SELECT n.id FROM materializations n WHERE n.node_id = m.node_id \
+                     AND n.status = 'success' AND n.artifact_path IS NOT NULL \
+                     ORDER BY n.id DESC LIMIT 1) \
+             FROM materializations m \
+             WHERE m.node_id >= ?1 AND m.node_id < ?2 AND m.status = 'success' \
+             AND m.artifact_path IS NOT NULL AND m.artifact_path != '' \
+             AND m.artifact_path NOT LIKE '%.pack#%' AND m.artifact_path NOT LIKE '%://%' \
+             ORDER BY m.id",
             [from, to],
         )
         .await?;
@@ -51,6 +62,7 @@ pub async fn asset_results(conn: &Connection, base: &str) -> Result<Vec<ResultRo
             created_at: row.get(6)?,
             evicted: row.get::<i64>(7)? != 0,
             output_hash: row.get::<String>(8).ok().filter(|h| !h.is_empty()),
+            current: row.get::<i64>(9).unwrap_or(0) != 0,
         });
     }
     Ok(out)
@@ -237,24 +249,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_rows_of_an_asset_are_its_keys_only() {
+    async fn the_loose_rows_of_an_asset_are_its_keys_files_only() {
         let (_dir, path) = seeded().await;
         let (_db, conn) = db::open_conn(&path).await.unwrap();
-        let rows = asset_results(&conn, "p.py:a").await.unwrap();
+        // Not the packed key (k=5), not the one in a store (k=6), not `p.py:ab` or `p.py:a`.
+        let rows = loose_results(&conn, "p.py:a").await.unwrap();
         let nodes: Vec<&str> = rows.iter().map(|r| r.node_id.as_str()).collect();
         assert_eq!(
             nodes,
+            ["p.py:a[k=1]", "p.py:a[k=2]", "p.py:a[k=3]", "p.py:a[k=4]"]
+        );
+        assert!(rows.iter().all(|r| r.current && !r.evicted));
+        assert_eq!(rows[0].run_hash.as_deref(), Some("h1"));
+        assert_eq!(
+            (rows[1].format.as_str(), rows[1].size_bytes),
+            ("pickle", 30)
+        );
+        // A newer result of a key, loose or packed, makes the older one superseded.
+        for (node, artifact) in [
+            ("p.py:a[k=1]", "art/a/h9/h9.json"),
+            ("p.py:a[k=2]", "art/a/packs/1.pack#20+2.pkl"),
+        ] {
+            conn.execute(
+                "INSERT INTO materializations (node_id, run_hash, artifact_path, status) \
+                 VALUES (?1, 'h9', ?2, 'success')",
+                (node, artifact),
+            )
+            .await
+            .unwrap();
+        }
+        let rows = loose_results(&conn, "p.py:a").await.unwrap();
+        let current: Vec<(&str, bool)> =
+            rows.iter().map(|r| (r.path.as_str(), r.current)).collect();
+        assert_eq!(
+            current,
             [
-                "p.py:a[k=1]",
-                "p.py:a[k=2]",
-                "p.py:a[k=3]",
-                "p.py:a[k=4]",
-                "p.py:a[k=5]",
-                "p.py:a[k=6]"
+                ("art/a/h1/h1.json", false),
+                ("art/a/h2/h2.pkl", false),
+                ("art/a/h3/h3.json", true),
+                ("art/a/h4/h4.parquet", true),
+                ("art/a/h9/h9.json", true),
             ]
         );
-        assert_eq!(rows[0].run_hash.as_deref(), Some("h1"));
-        assert_eq!((rows[0].size_bytes, rows[0].evicted), (20, false));
     }
 
     #[tokio::test]

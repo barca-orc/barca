@@ -62,7 +62,9 @@ def write(root: Path, *, keys: int = KEYS, factor: int = 1) -> None:
 
 
 def barca(cwd: Path, *args: str, code: int | None = 0, **extra: str) -> subprocess.CompletedProcess:
-    proc = helpers.barca(cwd, *args, env=clean_env(BARCA_PROGRESS_SECS="0", **extra))
+    # Packing is opted into (`[cache] pack_small`); these tests run with it on.
+    env = clean_env(**{"BARCA_PROGRESS_SECS": "0", "BARCA_CACHE_PACK_SMALL": "true", **extra})
+    proc = helpers.barca(cwd, *args, env=env)
     if code is not None:
         assert proc.returncode == code, (
             f"barca {' '.join(args)}: exit {proc.returncode}\nstdout: {proc.stdout}\n"
@@ -195,7 +197,7 @@ def test_status_sql_and_the_python_api_read_packed_results(packed: Path):
     proc = subprocess.run(
         [sys.executable, "-c", code],
         cwd=packed,
-        env=clean_env(BARCA_PROGRESS_SECS="0"),
+        env=clean_env(BARCA_PROGRESS_SECS="0", BARCA_CACHE_PACK_SMALL="true"),
         capture_output=True,
         text=True,
         timeout=RUN,
@@ -204,17 +206,34 @@ def test_status_sql_and_the_python_api_read_packed_results(packed: Path):
     assert json.loads(proc.stdout.strip().splitlines()[-1]) == {"k=11": {"k": 11, "v": 22}}
 
 
-def test_with_pack_small_off_results_stay_files(tmp_path: Path):
+def test_packing_is_off_unless_asked_for(tmp_path: Path):
     write(tmp_path)
-    get(tmp_path)
-    report = gc(tmp_path, BARCA_CACHE_PACK_SMALL="false")
-    assert report["packs"]["packed_results"] == 0
-    assert report["packs"]["skipped"] == "[cache] pack_small is off"
-    assert len(loose_files(tmp_path)) == 3 * KEYS + 1
-    assert pack_files(tmp_path) == []
-    # Packed earlier, read with it off.
-    gc(tmp_path)
-    assert get(tmp_path, BARCA_CACHE_PACK_SMALL="false")["steps_executed"] == 0
+    # Unset (the default) and `false`: one file per result, and gc says nothing of packs.
+    proc = helpers.barca(tmp_path, "get", "pipeline.py", "--json", env=clean_env())
+    assert proc.returncode == 0, proc.stderr
+    for env in (clean_env(), clean_env(BARCA_CACHE_PACK_SMALL="false")):
+        proc = helpers.barca(tmp_path, "gc", "--json", env=env)
+        assert proc.returncode == 0, proc.stderr
+        report = json.loads(proc.stdout)
+        assert report["packs"] == {
+            "packed_results": 0,
+            "packed_bytes": 0,
+            "packs_written": 0,
+            "packs_rewritten": 0,
+            "packs_deleted": 0,
+            "reclaimed_bytes": 0,
+            "skipped": None,
+        }
+        assert len(loose_files(tmp_path)) == 3 * KEYS + 1
+        assert pack_files(tmp_path) == []
+    # `[cache] pack_small = true` in barca.toml opts in.
+    (tmp_path / "barca.toml").write_text("[cache]\npack_small = true\n")
+    proc = helpers.barca(tmp_path, "gc", "--json", env=clean_env())
+    assert json.loads(proc.stdout)["packs"]["packed_results"] == 3 * KEYS
+    # Packed earlier, read with it off again.
+    (tmp_path / "barca.toml").write_text("")
+    proc = helpers.barca(tmp_path, "get", "pipeline.py", "--json", env=clean_env())
+    assert json.loads(proc.stdout)["steps_executed"] == 0
 
 
 def test_the_check_after_a_command_packs_an_asset_past_the_threshold(tmp_path: Path):
@@ -233,6 +252,36 @@ def test_the_check_after_a_command_packs_an_asset_past_the_threshold(tmp_path: P
     assert pack_files(tmp_path)
     assert_every_result_reads(tmp_path)
     assert get(tmp_path)["steps_executed"] == 0
+
+
+def test_gc_evicts_though_a_pack_cannot_be_written(tmp_path: Path):
+    write(tmp_path)
+    get(tmp_path)
+    asset = tmp_path / ".barca/artifacts/pipeline.py--small"
+    asset.chmod(0o555)
+    try:
+        # Not over a limit: the assets that can be packed are, and this one is a warning.
+        proc = barca(tmp_path, "gc", "--json")
+        report = json.loads(proc.stdout)
+        assert "could not pack the small results of pipeline.py:small" in proc.stderr
+        assert "failed to write a pack" in report["packs"]["skipped"]
+        assert report["packs"]["packed_results"] == 2 * KEYS
+        # Over one: gc frees space, which is what it was asked for.
+        report = gc(tmp_path, "--max-size", "1KB")
+    finally:
+        asset.chmod(0o755)
+    assert report["evicted_files"] >= KEYS, report["tiers"]
+    assert not [p for p in loose_files(tmp_path) if p.parent.parent == asset]
+
+
+def test_a_project_with_a_server_configured_is_not_packed(tmp_path: Path):
+    write(tmp_path)
+    get(tmp_path)
+    (tmp_path / "barca.toml").write_text('[server]\nurl = "http://127.0.0.1:9"\n')
+    report = gc(tmp_path, "--local")
+    assert report["packs"]["packed_results"] == 0
+    assert pack_files(tmp_path) == []
+    assert len(loose_files(tmp_path)) == 3 * KEYS + 1
 
 
 # ─── a pass that is killed ──────────────────────────────────────────────────
@@ -309,7 +358,7 @@ def test_a_pass_killed_at_any_moment_loses_nothing(tmp_path: Path):
     write(tmp_path, keys=1500)
     get(tmp_path)
     binary = _find_binary()
-    env = clean_env(BARCA_PROGRESS_SECS="0")
+    env = clean_env(BARCA_PROGRESS_SECS="0", BARCA_CACHE_PACK_SMALL="true")
     killed = 0
     for delay in (0.0, 0.01, 0.02, 0.04, 0.06, 0.09, 0.13, 0.2, 0.3):
         proc = subprocess.Popen(

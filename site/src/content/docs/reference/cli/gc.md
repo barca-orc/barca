@@ -3,11 +3,12 @@ title: "barca gc"
 description: "Evict cached results to keep .barca/ under its size limit (experimental)."
 ---
 
-Pack the small results of partitioned assets into pack files
-([Small results are packed](/reference/disk/#small-results-are-packed)) and evict eligible cached results toward `.barca/`'s size target (`[cache].max_size` or
+Evict eligible cached results toward `.barca/`'s size target (`[cache].max_size` or
 `BARCA_CACHE_MAX_SIZE`, default 10% of the filesystem; see
 [Cache size](/reference/config/#cache-size)). barca already does this after every `get` and
-`run` once the limit is passed; `barca gc` does it now. Experimental.
+`run` once the limit is passed; `barca gc` does it now. With `[cache].pack_small` on (off by
+default) it also packs the small results of partitioned assets into pack files
+([Small results are packed](/reference/disk/#small-results-are-packed)). Experimental.
 
 ## Usage
 
@@ -32,7 +33,7 @@ would evict 4 files (1.4 MB), leaving 342 KB of 400 KB:
 
 When small results were packed, a line says so first
 (`packed 200000 small results (4.0 MB) into 50 pack files`), and `packs` in the JSON has the
-counts; this happens whatever the limit says. Each tier that has something to evict gets a line; `leftovers` and `held by the store` appear
+counts. A pack that cannot be written is a warning, and the eviction still runs. Each tier that has something to evict gets a line; `leftovers` and `held by the store` appear
 the same way. Under the limit it prints one line, such as `nothing to evict: 284 KB of 3.4 GB`.
 
 The order is leftovers, superseded results, local copies the artifact store holds, then the

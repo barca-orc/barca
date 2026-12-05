@@ -110,7 +110,7 @@ fn gc_packs_text(r: &GcResult) {
         );
     }
     if let Some(why) = &p.skipped {
-        barca_service::outln!("small results left as files: {why}");
+        barca_service::outln!("small results not packed: {why}");
     }
 }
 

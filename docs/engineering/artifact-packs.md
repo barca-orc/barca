@@ -1,6 +1,8 @@
 # Packing small results
 
-Status: built for local results (#1218, 0.57). Non-normative: the contracts are
+Status: built for local results (#1218, 0.57), **off by default**: `[cache] pack_small = true`
+turns it on. The readers ship in 0.57 so that the default can change a release later and a
+project can still go back one release. Non-normative: the contracts are
 `specs/interfaces/artifact-formats.md` ("Pack files"), `specs/interfaces/dot-barca-layout.md`
 and `barca docs disk` ("Small results are packed"). This document keeps the reasons, the
 decisions taken where the plan left a question open or did not survive the code, the
@@ -59,28 +61,66 @@ column was added and the format version did not move, so there is no migration. 
 keyed by the path (`mark_evicted`, `touch_read`, `idx_mat_path`) works per place, and the
 eviction planner sees a packed result as a row like any other.
 
-What an older barca does with a newer database: it reads the value as the path of a file that
-is missing, so it computes the result again when something needs it, and its `barca gc` deletes
-the pack files as files no row names. Nothing is corrupted; cached work is lost. The release
-note is a Breaking line. `[cache] pack_small = false` keeps a database free of such values.
+What an older barca does with a database in which packing was turned on (seen with 0.56.0 on
+a project packed by this branch): `barca get` reads the value as the path of a file that is
+missing and computes each packed result again (`artifact_missing`); `barca gc` under its limit
+leaves the pack files and counts them as `unreferenced`; `barca gc --max-size off`, or a gc
+over its limit, deletes them as leftovers. Nothing is corrupted; cached work is lost. Since
+packing is opt-in in 0.57, nothing changes for a project that does not set it, and the release
+note is under Features, not Breaking.
 
 ### The pass, for one asset
 
-1. Read the asset's loose, successful, not-evicted rows of the eligible kind.
-2. Write a pack of at most 4,096 results and 64 MiB (temp, fsync, rename), checking each
-   file's bytes against the row's `output_hash` as they are copied; a file that does not match
-   stays a file. The loose file's inode is remembered.
+1. Read the asset's loose, successful rows (`db::packs::loose_results`: not the rows of results
+   already packed, so an asset of 100,000 packed keys that comes due for its last thousand
+   reads those thousand).
+2. Write a pack of at most 4,096 results and 64 MiB (temp, fsync, rename, directory fsync;
+   the asset directory too when `packs/` was just created), checking each file's bytes against
+   the row's `output_hash` as they are copied; a file that does not match stays a file. The
+   loose file's inode is remembered, and so are the pack's inode and size.
 3. Repoint in one `BEGIN IMMEDIATE` transaction that first asks whether a run is in progress
-   (below), then `UPDATE materializations SET artifact_path = <place> WHERE artifact_path =
-   <loose path> AND id <= <the newest row id read in step 1>`: a row recorded at the same path
-   since (the same run hash computed again by a run that came and went meanwhile) names bytes
-   written after the copy, and keeps its path. The WAL is synced before the next step.
-4. Delete each loose file whose rows were repointed, only if it is still the inode that was
-   copied (a step computing the same run hash again in between wrote a new file, which keeps
-   its new row's path).
+   (below) and whether the pack is still the file that was written, then `UPDATE
+   materializations SET artifact_path = <place> WHERE artifact_path = <loose path> AND id <=
+   <the newest row id read in step 1>`: a row recorded at the same path since (the same run
+   hash computed again by a run that came and went meanwhile) names bytes written after the
+   copy, and keeps its path. After the commit the pack is looked at once more; if it is gone
+   the rows are pointed back at their files, which are all still there. The WAL is synced
+   before the next step.
+4. Remove each loose file whose rows were repointed, only if it is still the inode that was
+   copied: the file is renamed to `.<name>.packed-<pid>` beside it, looked at under that name
+   (where no run replaces it), and removed if it is the one that was copied or linked back
+   under its name if it is not.
 
 Current results (the newest of their key) and superseded ones go into separate packs, so a pack
 of superseded results dies whole.
+
+**A pass that is stopped** (SIGSTOP, a laptop asleep) between its rename and its repoint has a
+pack that no row names, which another `barca gc` deletes as a leftover once it is 60 seconds
+old (`UNREFERENCED_GRACE`). That is why step 3 looks at the pack inside the transaction and
+again after it: without the check, the stopped pass would resume, commit rows naming a deleted
+pack and delete the files. What is left of that race is a pack deleted between the second look
+and the first unlink, by a gc that planned the deletion before the rows were committed: a
+window of one `stat` and one `fsync`, not of the time the pass was stopped. Not closed: it
+would take the other gc re-reading the rows under the database lock before every unlink of a
+leftover.
+
+**The loose file's removal** used to be a `stat` and then an `unlink` of the path, and a run
+computing the same run hash again renames its new file into place at any moment, so the unlink
+could remove the new file. Linux has no unlink by handle. Step 4 does not remove a path it has
+not looked at under a name of its own; the cost is one more rename per packed file, and that a
+replaced file is absent from its path for the instant between the rename aside and the link
+back (a reader in that instant sees a missing artifact and the step is computed again).
+
+**A pack that cannot be written** (a full disk, a read-only directory) leaves that asset's
+results as files with one warning, in `barca gc` as in the check after a command, and
+`packs.skipped` says why. `barca gc` goes on to the other assets and to evicting.
+
+**Order in `barca gc`.** A pack is written before the files it replaces are deleted, so packing
+needs space before it gives any back. `barca gc` therefore measures first. With nothing to
+evict for space (under its target, or `--max-size off`) it packs, measures again when it packed
+something, and plans from that. Above its target it evicts first, reclaims the packs it took
+results from, and packs afterwards; when that packed something it walks `.barca/` once more so
+that `after_bytes` is what is there.
 
 ### Crash safety
 
@@ -94,6 +134,7 @@ not there:
 | after the repoint commits | rows name the pack, which is complete and synced; the loose files are still there | the files are leftovers (no row names them) |
 | between unlinks | the same, for the files not yet deleted | the same |
 | while a pack is written again | as the first three rows, with the old pack in the place of the files | the old pack is deleted once no live row names it |
+| between a file's rename aside and its removal | rows name the pack; a `.<name>.packed-<pid>` file | a leftover (no row names it) |
 
 Tested: `python/tests/test_packs.py` aborts the real binary at each of five points
 (`BARCA_TEST_PACK_CRASH`: `after-pack-written`, `after-repoint`, `after-first-unlink`,
@@ -127,17 +168,36 @@ failed. A read command fails with a missing file and succeeds when repeated. Not
 ### Eviction and reclaim
 
 Evicting a packed result marks its row `evicted_at` and deletes nothing: the planner is
-unchanged, and a row's file is its recorded place, which is not a file. `packs::reclaim` then
-runs in the same pass over the packs the evictions touched (or, in `barca gc`, every named
-pack): a pack no live row names is deleted; a pack whose live entries take less than half of
-its bytes is written again with only those (same write, repoint, delete protocol), unless
-another process has a run in progress. `evicted_bytes` counts a packed result at its entry's
-size in the pack, so the bytes a pass reports as evicted can exceed what it freed until the
-pack is more than half dead. `packs.reclaimed_bytes` is what was actually given back.
+unchanged, and a row's file is its recorded place, which is not a file. The bytes leave the
+disk in `packs::reclaim`, which runs in the same pass: a pack no live row names is deleted, and
+a pack with dead results is written again with only its live ones (same write, repoint, delete
+protocol). When it is written again depends on the pass (`packs::Rewrite`):
 
-The plan had "the pack's recency is that of its most recently used live entry". Not built:
-entries are evicted one by one by their own `last_read_at`, which needs no new rule and lets a
-cold entry go without its warm neighbours. The cost is the delay above.
+| Pass | Packs looked at | Written again when |
+| --- | --- | --- |
+| evicting for space: `barca gc` above its target | every named pack | any of it is dead |
+| evicting for space: the check after a command, over the limit | the packs it took results from, then the others | any of it is dead; the others when more than half is |
+| `barca gc` with nothing to evict for space (`--max-size off`, under its target) | every named pack | more than half is dead |
+| any pass while another process has a run in progress | as above | never (a live result does not move beside a run); dead packs are still deleted |
+
+The first version rewrote only past half dead in every case. A review reproduced the
+consequence: 2,000 results of 8 kB in one 16.3 MB pack, a limit of 17 MB, and two passes that
+evicted 54% of the results to free what 544 would have, while reporting `after_bytes` 13.9 MB
+for a directory still at 18.4 MB. Now a pass that needs the space takes it in the same pass,
+and what is reported is what left the disk: `after_bytes`, `budget_after_bytes`, the size
+barca remembers for its next check and the `cache` report of a run subtract the files that were
+deleted plus `packs.reclaimed_bytes`, not `evicted_bytes` (which still counts each marked entry
+at its size in the pack). They differ when a pack was not written again: beside a run
+elsewhere, or when the check after a command ran out of its five seconds.
+
+The cost is that evicting one 16 KiB result for space rewrites its whole pack (up to 64 MiB).
+The check after a command bounds it by its time budget; a pack whose turn did not come keeps
+its dead results until `barca gc` or until half of it is dead. Choosing victims a pack at a
+time would avoid the rewrite and was not done: the planner orders by `last_read_at` per result,
+and a pack of 4,096 keys is rarely cold as a whole.
+
+The plan had "the pack's recency is that of its most recently used live entry". Not built, for
+the same reason.
 
 ### Reading: every reader
 
@@ -169,8 +229,13 @@ result packed before a store was configured is read locally and not uploaded.
 
 The plan leaned to writing a packed result out on demand. Built so, under
 `.barca/sql-cache/unpacked/<asset>/<pack id>/<offset>+<length><ext>` rather than a new
-`.barca/unpacked/`: the existing `sql-cache` leftover rule (unused for five minutes) then
-evicts it with no new rule and no new top-level entry. A copy is written once (a pack never
+`.barca/unpacked/`, so there is no new top-level entry. A copy is a tier-1 leftover of its own
+kind (`LeftoverKind::Unpacked`): unused for five minutes like a `sql-cache` download, and in
+addition kept while any run is in progress on the `.barca/` (another process's, or one of this
+server's), because a step reads such copies for an input that needs a path (a DuckDB relation
+or lazy frame over JSON keys, `_batch.lazy_table`), where before packing it read artifact files
+that a live run protected. The first version had only the five minutes, and a review made a
+`barca gc` in another process delete the copies under a running batch step. A copy is written once (a pack never
 changes) and its modification time is set at each reuse. `-o value` reads the pack directly.
 `status`, `history` and `barca.materializations` show the recorded place.
 
@@ -187,8 +252,9 @@ changes) and its modification time is set at each reuse. `-o value` reads the pa
 | An asset past the count whose results have not settled | not looked at again until they can have (`not_before` beside the count) | without it every command after a large run read the asset's rows again: `scripts/perf-gate.py`'s `incremental` check went from 12.9 to 40 ms of coordinator CPU and from 18.3 to 27.4 MB peak; with it, 14.2 ms and 19.3 MB (the budget is 19.5 MB) |
 | Results per pack | at most 4,096 (and 64 MiB) | one repoint transaction per pack stays short beside a server's writes |
 | `-o path` for a packed result | written out on demand | above |
-| On by default | yes, `[cache] pack_small` (and `BARCA_CACHE_PACK_SMALL`) turns it off | the plan's last rollout step. The steps were not shipped a release apart, so a downgrade by one release recomputes packed results; a maintainer who wants the readers out one release ahead flips the default in `cache_pack_small` |
-| With a store or a server ledger | never packed | the plan's first version; below |
+| On by default | no: `[cache] pack_small = true` (or `BARCA_CACHE_PACK_SMALL`) opts in | the plan's rollout: the readers ship a release before the default flips, so going back one release stays safe. With it off no command does any work for packing (`pack_after` and `pack_everything` return before reading a row) |
+| With a store or a server | never packed, decided from the configuration: no `[remote] uri` and no `[server] url` / `BARCA_SERVER` | the plan's first version. The first build tested whether a ledger was attached, which only `get` and `run` do, so `barca gc --local` in a project with a server URL packed; now the URL decides, for every command |
+| The check after a command | looks at the command's own environment only, from the configuration it already resolved; rewrites `gc-state.json` only when a count changed or the rows it has looked past grew by 1,000 | it resolved every environment's configuration again and rewrote the file at every command |
 
 ## Measurements
 
@@ -210,7 +276,8 @@ project after one `barca gc`. Timings are the median of three, warm page cache.
 - `barca gc` reported `packed_results: 200000`, `packed_bytes: 3977780`, `packs_written: 50`,
   nothing evicted; the next `barca get` executed 0 steps.
 - The pack pass is 13,500 results a second: it reads and hashes each file, writes it, repoints
-  4,096 rows per transaction and unlinks. The other 3 s of `barca gc` is its usual measurement
+  4,096 rows per transaction and unlinks (measured before the removal became rename, look,
+  unlink). The other 3 s of `barca gc` is its usual measurement
   of `.barca/` (a 194 MB metadata database).
 - Disk use fell 25 times, not the 240 times of the worker-side prototype (782 MB to 3.2 MB),
   because a pack here describes itself: 138 bytes of header (run hash and SHA-256 in hex) per
@@ -237,3 +304,9 @@ project after one `barca gc`. Timings are the median of three, warm page cache.
   lists its run hashes and digests, so it is possible; a restore today leaves such a pack a
   leftover and the results are computed again.
 - **Power loss** is not tested (see "Crash safety").
+- **The check after a command still opens the metadata database once** when packing is on, to
+  count the rows recorded since its last look. It does not use the run's own connection: the
+  check runs after the run has given it up. With packing off it opens nothing.
+- **The measurements were not taken again** after the loose file's removal gained a rename
+  (one more metadata operation per packed file), so the 14.8 s of the pack pass is the first
+  version's.

@@ -297,7 +297,13 @@ fn new_id() -> String {
 impl Writer {
     /// Start a pack in `dir` (an asset's `packs/` directory, created if it is not there).
     pub fn create(dir: &Path) -> std::io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        if !dir.is_dir() {
+            std::fs::create_dir_all(dir)?;
+            // The new directory's own entry survives a crash only once its parent is synced.
+            if let Some(parent) = dir.parent() {
+                std::fs::File::open(parent).and_then(|d| d.sync_all())?;
+            }
+        }
         let id = new_id();
         let dest = dir.join(format!("{id}{PACK_SUFFIX}"));
         let tmp = dir.join(format!(".{id}{PACK_SUFFIX}.tmp"));

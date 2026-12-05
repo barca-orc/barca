@@ -574,7 +574,7 @@ pub struct ResolvedConfig {
     /// `[cache] metadata_max_size`; `None`: 10% of the limit, at most 1 GiB (#1082).
     pub cache_metadata_max_size: Option<crate::cache_size::MaxSize>,
     /// Whether small results of partitioned assets are packed into pack files
-    /// (`barca_model::packs`): `BARCA_CACHE_PACK_SMALL` > `[cache] pack_small` > `true`. Off,
+    /// (`barca_model::packs`): `BARCA_CACHE_PACK_SMALL` > `[cache] pack_small` > `false`. Off,
     /// nothing more is packed; results already packed are read as before.
     pub cache_pack_small: bool,
     /// How many bytes of prepared sinks may wait to be published before a step publishes its
@@ -1318,7 +1318,8 @@ fn cache_metadata_max_size(
     }
 }
 
-/// `BARCA_CACHE_PACK_SMALL` > `[cache] pack_small` > `true`.
+/// `BARCA_CACHE_PACK_SMALL` > `[cache] pack_small` > `false`: packing is opted into in this
+/// release, so that a project can go back one release and still read every result.
 fn cache_pack_small(vars: Vars<'_>, file: Option<&CacheToml>) -> Result<bool, BarcaError> {
     if let Some(raw) = vars.get("BARCA_CACHE_PACK_SMALL") {
         return match raw.trim().to_ascii_lowercase().as_str() {
@@ -1329,7 +1330,7 @@ fn cache_pack_small(vars: Vars<'_>, file: Option<&CacheToml>) -> Result<bool, Ba
             ))),
         };
     }
-    Ok(file.and_then(|c| c.pack_small).unwrap_or(true))
+    Ok(file.and_then(|c| c.pack_small).unwrap_or(false))
 }
 
 /// The default of `[execution] sink_staging_max_size`.

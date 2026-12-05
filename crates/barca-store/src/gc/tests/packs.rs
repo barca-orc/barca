@@ -45,6 +45,17 @@ async fn keyed_as(
     rel
 }
 
+/// The fixture's environment as the check after a command builds it: from the configuration,
+/// not from what is on disk.
+fn own_env(f: &Fixture) -> EnvDb {
+    EnvDb {
+        env: barca_model::config::DEFAULT_ENV.to_string(),
+        db_path: f.db.clone(),
+        layout: None,
+        local_only: true,
+    }
+}
+
 /// (node id, recorded path, evicted) of every successful row, in id order.
 async fn recorded(f: &Fixture) -> Vec<(String, String, bool)> {
     let _g = barca_db::db::db_guard().await;
@@ -202,10 +213,7 @@ async fn with_packing_off_results_stay_files_and_packed_ones_still_read() {
         .await
         .unwrap();
     assert_eq!(result.packs.packed_results, 0);
-    assert_eq!(
-        result.packs.skipped.as_deref(),
-        Some("[cache] pack_small is off")
-    );
+    assert_eq!(result.packs, GcPacks::default());
     assert!(!f.exists(&first) && f.exists(&second));
     let rows = recorded(&f).await;
     assert_eq!(bytes_at(&f, &rows[0].1).unwrap(), body(1));
@@ -434,7 +442,9 @@ async fn the_check_after_a_command_packs_an_asset_once_it_has_enough_settled_res
     let f = Fixture::new().await;
     // The first look counts nothing: what is there already waits for a full walk.
     keyed(&f, "p.py:old[k=1]", &hash(5000), &body(1), OLD).await;
-    let report = pass::pack_due(&f.project, None).await.unwrap();
+    let report = pass::pack_due(&f.project, &own_env(&f), None)
+        .await
+        .unwrap();
     assert_eq!(report, GcPacks::default());
     let state = read_state(&f.project).unwrap();
     assert_eq!(state.pack[&f.db].through, 1);
@@ -445,7 +455,9 @@ async fn the_check_after_a_command_packs_an_asset_once_it_has_enough_settled_res
         keyed(&f, &format!("p.py:a[k={i}]"), &hash(i), &body(i), OLD).await;
     }
     keyed(&f, "p.py:few[k=1]", &hash(6000), &body(1), OLD).await;
-    let report = pass::pack_due(&f.project, None).await.unwrap();
+    let report = pass::pack_due(&f.project, &own_env(&f), None)
+        .await
+        .unwrap();
     assert_eq!(report.packed_results, 0);
     let state = read_state(&f.project).unwrap();
     assert_eq!(state.pack[&f.db].loose["p.py:a"], many as u64 - 1);
@@ -455,7 +467,9 @@ async fn the_check_after_a_command_packs_an_asset_once_it_has_enough_settled_res
     for i in many..many + 3 {
         keyed(&f, &format!("p.py:a[k={i}]"), &hash(i), &body(i), &now).await;
     }
-    let report = pass::pack_due(&f.project, None).await.unwrap();
+    let report = pass::pack_due(&f.project, &own_env(&f), None)
+        .await
+        .unwrap();
     assert_eq!(report.packed_results, many - 1, "{report:?}");
     assert_eq!(report.packs_written, 1);
     let state = read_state(&f.project).unwrap();
@@ -513,14 +527,18 @@ fn an_asset_whose_results_have_not_settled_is_not_due_again_until_they_can_have(
 async fn the_check_after_a_command_does_not_read_an_unsettled_asset_twice() {
     let f = Fixture::new().await;
     assert_eq!(
-        pass::pack_due(&f.project, None).await.unwrap(),
+        pass::pack_due(&f.project, &own_env(&f), None)
+            .await
+            .unwrap(),
         GcPacks::default()
     );
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     for i in 0..pass::LOOSE_BEFORE_PASS as usize {
         keyed(&f, &format!("p.py:a[k={i}]"), &hash(i), &body(i), &now).await;
     }
-    let report = pass::pack_due(&f.project, None).await.unwrap();
+    let report = pass::pack_due(&f.project, &own_env(&f), None)
+        .await
+        .unwrap();
     assert_eq!(report.packed_results, 0);
     let state = read_state(&f.project).unwrap();
     let count = &state.pack[&f.db];
@@ -528,4 +546,293 @@ async fn the_check_after_a_command_does_not_read_an_unsettled_asset_twice() {
     let at = count.not_before["p.py:a"];
     assert!(at > now_secs() && at <= now_secs() + 60, "{at}");
     assert_eq!(count.due(now_secs()), Vec::<String>::new());
+}
+
+// ─── what a review of the first version found ───────────────────────────────
+
+fn read_only(path: &Path, yes: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if yes { 0o555 } else { 0o755 };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[tokio::test]
+async fn a_pack_that_cannot_be_written_is_a_warning_and_gc_still_evicts() {
+    let f = Fixture::new().await;
+    let stuck = keyed(&f, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
+    let fine = keyed(&f, "p.py:b[k=1]", &hash(2), &body(2), OLD).await;
+    // A superseded result, which `barca gc` evicts whatever the limit.
+    let old = keyed(&f, "p.py:c[k=1]", &hash(3), &vec![b'1'; 20_000], OLD).await;
+    keyed(
+        &f,
+        "p.py:c[k=1]",
+        &hash(4),
+        &vec![b'2'; 20_000],
+        "2026-10-02 00:00:00",
+    )
+    .await;
+    // `packs/` cannot be created in this asset's directory.
+    let asset = f.root().join(".barca/artifacts/p.py--a");
+    read_only(&asset, true);
+    let result = f.gc(MaxSize::Off, false).await;
+    assert!(f.exists(&stuck), "left as a file");
+    let why = result.packs.skipped.clone().unwrap_or_default();
+    assert!(why.contains("failed to write a pack"), "{why}");
+    assert!(!f.exists(&fine), "the other asset was packed");
+    assert_eq!(result.packs.packed_results, 1);
+    assert_eq!(paths(&result), [("superseded".to_string(), old.clone())]);
+    assert!(!f.exists(&old));
+    // Over a limit: everything that can go goes, and nothing is packed first.
+    let result = f.gc(MaxSize::Bytes(1), false).await;
+    read_only(&asset, false);
+    assert!(result.evicted_files >= 3, "{:?}", paths(&result));
+    assert!(recorded(&f).await.iter().all(|(_, _, evicted)| *evicted));
+    assert!(!f.exists(&stuck));
+}
+
+#[tokio::test]
+async fn evicting_packed_results_for_space_frees_it_in_the_same_pass() {
+    let f = Fixture::new().await;
+    let big = |i: usize| vec![b'0' + (i % 10) as u8; 8_000];
+    for i in 0..100 {
+        let created = format!("2026-10-01 00:{:02}:{:02}", i / 60, i % 60);
+        keyed(&f, &format!("p.py:a[k={i}]"), &hash(i), &big(i), &created).await;
+    }
+    let packed = f.gc(MaxSize::Off, false).await;
+    assert_eq!(packed.packs.packed_results, 100);
+    let pack = pack_files(&f, "p.py--a").remove(0);
+    let pack_before = std::fs::metadata(&pack).unwrap().len();
+    // A target 40 kB under what is there: five or six results of 8 kB have to go.
+    let budget = packed.budget_after_bytes;
+    let result = f.gc(Fixture::limit_for(budget - 40_000), false).await;
+    assert!(
+        (5..=7).contains(&result.evicted_files),
+        "{:?}",
+        paths(&result)
+    );
+    // Their pack was written again without them, though far less than half of it was dead.
+    assert_eq!(result.packs.packs_rewritten, 1, "{:?}", result.packs);
+    let after = pack_files(&f, "p.py--a");
+    assert_eq!(after.len(), 1);
+    let pack_after = std::fs::metadata(&after[0]).unwrap().len();
+    // What is reported is what left the disk.
+    assert_eq!(result.packs.reclaimed_bytes, pack_before - pack_after);
+    assert_eq!(result.packs.reclaimed_bytes, result.evicted_bytes);
+    assert_eq!(
+        result.after_bytes,
+        result.size_bytes - (pack_before - pack_after)
+    );
+    assert_eq!(
+        result.budget_after_bytes,
+        result.budget_before_bytes - (pack_before - pack_after)
+    );
+    assert!(result.budget_after_bytes <= budget - 40_000);
+    // So the next pass under the same limit starts from where this one said it ended (the
+    // metadata database may have grown by a page meanwhile), not from 40 kB above it.
+    let again = f.gc(Fixture::limit_for(budget - 40_000), true).await;
+    assert!(again.evicted_files <= 1, "{:?}", paths(&again));
+    // The results that stayed read from the new pack.
+    let rows = recorded(&f).await;
+    assert_eq!(
+        rows.iter().filter(|(_, _, evicted)| *evicted).count(),
+        result.evicted_files
+    );
+    for (i, (node, path, evicted)) in rows.iter().enumerate() {
+        if !evicted {
+            assert_eq!(bytes_at(&f, path).unwrap(), big(i), "{node}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn packed_results_marked_evicted_beside_a_run_are_not_reported_as_freed() {
+    let f = Fixture::new().await;
+    for i in 0..10 {
+        let node = format!("p.py:a[k={i}]");
+        keyed(&f, &node, &hash(i), &vec![b'1'; 8_000], OLD).await;
+    }
+    f.gc(MaxSize::Off, false).await;
+    // Their keys are computed again: the packed ones are superseded now, which a pass beside
+    // a run elsewhere may still evict, without moving the pack's other results.
+    for i in 0..3 {
+        let node = format!("p.py:a[k={i}]");
+        let h = hash(100 + i);
+        keyed(&f, &node, &h, &vec![b'2'; 20_000], "2026-10-02 00:00:00").await;
+    }
+    f.sql(&format!(
+        "INSERT INTO runs (run_id, command, files, status, pid, host) VALUES \
+         ('elsewhere', 'get', '[]', 'running', {}, '{}')",
+        std::process::id(),
+        barca_model::process::local_host()
+    ))
+    .await;
+    let result = f.gc(MaxSize::Bytes(1), false).await;
+    assert_eq!(result.evicted_files, 3, "{:?}", paths(&result));
+    assert!(result.evicted_bytes > 24_000);
+    assert_eq!(result.packs.reclaimed_bytes, 0);
+    assert_eq!(
+        result.after_bytes, result.size_bytes,
+        "nothing left the disk"
+    );
+    assert_eq!(result.budget_after_bytes, result.budget_before_bytes);
+}
+
+#[tokio::test]
+async fn a_copy_written_out_of_a_pack_is_kept_while_a_run_is_in_progress() {
+    let f = Fixture::new().await;
+    f.result("p.py:x", "h-x", 10, OLD).await;
+    let copy = unnamed(
+        &f,
+        ".barca/sql-cache/unpacked/p.py--a/1-aa/13+100.json",
+        100,
+        3600,
+    );
+    let download = unnamed(&f, ".barca/sql-cache/s3/bucket/x.json", 100, 3600);
+    f.sql(&format!(
+        "INSERT INTO runs (run_id, command, files, status, pid, host) VALUES \
+         ('elsewhere', 'get', '[]', 'running', {}, '{}')",
+        std::process::id(),
+        barca_model::process::local_host()
+    ))
+    .await;
+    let result = f.gc(MaxSize::Bytes(1), false).await;
+    assert_eq!(
+        result.restricted.as_deref(),
+        Some("run elsewhere is in progress")
+    );
+    assert!(f.exists(&copy), "a step of the run may be reading it");
+    assert!(!f.exists(&download), "a download is fetched again");
+    assert_eq!(
+        result.pressure.protected_by_reason.get("active_unpacked"),
+        Some(&100)
+    );
+    // A run of this process holds them too.
+    f.sql("UPDATE runs SET status = 'success'").await;
+    let pin = pin_at("serving-run", f.root());
+    f.gc(MaxSize::Bytes(1), false).await;
+    assert!(f.exists(&copy));
+    drop(pin);
+    // With no run, unused for more than five minutes: a leftover like any other.
+    let result = f.gc(MaxSize::Bytes(1), false).await;
+    assert!(!f.exists(&copy), "{:?}", paths(&result));
+}
+
+#[tokio::test]
+async fn an_environment_with_a_server_configured_is_never_packed() {
+    let f = Fixture::new().await;
+    std::fs::write(
+        f.root().join("barca.toml"),
+        "[server]\nurl = \"http://127.0.0.1:9\"\n",
+    )
+    .unwrap();
+    let rel = keyed(&f, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
+    assert!(!envs(&f.project)[0].local_only);
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs, GcPacks::default());
+    assert!(f.exists(&rel));
+    assert_eq!(pack_files(&f, "p.py--a"), Vec::<PathBuf>::new());
+}
+
+#[tokio::test]
+async fn a_pack_deleted_before_its_rows_are_repointed_loses_nothing() {
+    let f = Fixture::new().await;
+    let mut loose = Vec::new();
+    for i in 0..5 {
+        loose.push(keyed(&f, &format!("p.py:a[k={i}]"), &hash(i), &body(i), OLD).await);
+    }
+    // Another `barca gc` deletes the pack as a file no row names, while this pass is stopped
+    // between its rename and its repoint.
+    pass::BEFORE_REPOINT.with(|h| {
+        *h.borrow_mut() = Some(Box::new(|pack: &Path| std::fs::remove_file(pack).unwrap()))
+    });
+    let result = f.gc(MaxSize::Off, false).await;
+    pass::BEFORE_REPOINT.with(|h| *h.borrow_mut() = None);
+    assert_eq!(result.packs.packed_results, 0, "{:?}", result.packs);
+    assert!(loose.iter().all(|rel| f.exists(rel)), "the files stay");
+    for (i, (node, path, _)) in recorded(&f).await.iter().enumerate() {
+        assert_eq!(path, &loose[i], "{node} still names its file");
+        assert_eq!(bytes_at(&f, path).unwrap(), body(i));
+    }
+    // The next pass packs them.
+    assert_eq!(f.gc(MaxSize::Off, false).await.packs.packed_results, 5);
+}
+
+#[tokio::test]
+async fn a_file_written_again_just_before_it_is_removed_is_not_the_one_removed() {
+    let f = Fixture::new().await;
+    let rel = keyed(&f, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
+    // A run computes the same run hash again and renames its new file into place, after the
+    // pass looked at the file and before it removes it.
+    pass::BEFORE_UNLINK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(|file: &Path| {
+            let tmp = file.with_extension("tmp");
+            std::fs::write(&tmp, b"[\"computed again\"]").unwrap();
+            std::fs::rename(&tmp, file).unwrap();
+        }))
+    });
+    let result = f.gc(MaxSize::Off, false).await;
+    pass::BEFORE_UNLINK.with(|h| *h.borrow_mut() = None);
+    assert_eq!(result.packs.packed_results, 1);
+    assert_eq!(
+        std::fs::read(f.root().join(&rel)).unwrap(),
+        b"[\"computed again\"]",
+        "the new file is still at its path"
+    );
+    let dir = f.root().join(&rel).parent().unwrap().to_path_buf();
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1, "nothing is left moved aside: {names:?}");
+    // The packed row reads what was packed.
+    assert_eq!(bytes_at(&f, &recorded(&f).await[0].1).unwrap(), body(1));
+}
+
+#[tokio::test]
+async fn the_check_after_a_command_rewrites_its_state_only_when_a_count_changed() {
+    let f = Fixture::new().await;
+    keyed(&f, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
+    pass::pack_due(&f.project, &own_env(&f), None)
+        .await
+        .unwrap();
+    let state = f.root().join(".barca/gc-state.json");
+    let before = std::fs::read(&state).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&state)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(600))
+        .unwrap();
+    let stamp = std::fs::metadata(&state).unwrap().modified().unwrap();
+    // A command that recorded nothing a pass would pack: an unpartitioned result.
+    f.result("p.py:whole", "h-whole", 10, OLD).await;
+    pass::pack_due(&f.project, &own_env(&f), None)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&state).unwrap(), before);
+    assert_eq!(
+        std::fs::metadata(&state).unwrap().modified().unwrap(),
+        stamp
+    );
+    // One that did: counted, and written.
+    keyed(&f, "p.py:a[k=2]", &hash(2), &body(2), OLD).await;
+    pass::pack_due(&f.project, &own_env(&f), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_state(&f.project).unwrap().pack[&f.db].loose["p.py:a"],
+        1
+    );
+    // An environment with a store or a server is not looked at.
+    let remote = EnvDb {
+        local_only: false,
+        ..own_env(&f)
+    };
+    keyed(&f, "p.py:a[k=3]", &hash(3), &body(3), OLD).await;
+    pass::pack_due(&f.project, &remote, None).await.unwrap();
+    assert_eq!(
+        read_state(&f.project).unwrap().pack[&f.db].loose["p.py:a"],
+        1
+    );
 }

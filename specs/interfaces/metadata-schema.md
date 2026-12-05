@@ -380,12 +380,14 @@ opens a database written by a release of every minor from 0.20 (legacy format 0)
 
 From 0.57 `materializations.artifact_path` may hold a place in a pack file,
 `<pack file>#<offset>+<length><ext>` (`artifact-formats.md`, "Pack files"), where it held a
-file's path. No column, index or format version changed, so there is no migration: `barca gc`
-rewrites the value of a row whose result it packs, and of every row that recorded the same file.
-A barca older than 0.57 opens the database as before and takes such a value for the path of a
-file that is missing: it computes the result again when something needs it, and its `barca gc`
-deletes the pack files as files no row names. `[cache] pack_small = false` keeps a database free
-of such values.
+file's path, once `[cache] pack_small` has been turned on (it is off by default). No column,
+index or format version changed, so there is no migration: `barca gc` rewrites the value of a
+row whose result it packs, and of every row that recorded the same file up to the newest it
+read. A barca older than 0.57 opens the database as before and takes such a value for the path
+of a file that is missing: it computes the result again when something needs it
+(`artifact_missing`); its `barca gc` counts the pack files as `unreferenced` and deletes them
+only when it evicts leftovers (over its limit, or `--max-size off`; seen with 0.56.0). A
+database in which packing was never turned on has no such value.
 
 ## Cache size limit columns (RFC-0012)
 

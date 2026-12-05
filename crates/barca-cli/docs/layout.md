@@ -9,7 +9,7 @@ what a run records while it goes and after it is killed, and what an upgrade rec
 ```
 .barca/metadata.db                          run history and materialization records (a local libSQL database)
 .barca/artifacts/<asset>/<hh>/<run_hash>.<ext>    one file per result
-.barca/artifacts/<asset>/packs/<id>.pack          small results of the asset's keys, packed (`barca docs disk`, "Small results are packed")
+.barca/artifacts/<asset>/packs/<id>.pack          with `[cache] pack_small`: small results of the asset's keys, packed (`barca docs disk`, "Small results are packed")
 .barca/envs/<env>/                          the same layout for a named environment (`barca docs cache`, "Environments")
 .barca/backups/                             with a store: the five newest backups of the metadata DB (`barca docs remote`)
 ```
@@ -27,9 +27,10 @@ of the run hash. Every partition of an asset shares its directory, since the par
 of the run hash; the 256 `<hh>` directories keep each one small. A pinned upload is under
 `<node>/<run_hash><ext>`, the partition key included (`barca docs pins`).
 
-A worker writes one file per result. `barca gc`, and the check after a command once an asset has
-1,000 of them, later copies the small JSON and pickle results of a partitioned asset's keys into
-pack files and deletes their files; such a result is recorded as its place in the pack,
+A worker writes one file per result. With `[cache] pack_small = true` (off by default), `barca
+gc`, and the check after a command once an asset has 1,000 of them, later copies the small JSON
+and pickle results of a partitioned asset's keys into pack files and deletes their files; such a
+result is recorded as its place in the pack,
 `.barca/artifacts/<asset>/packs/<id>.pack#<offset>+<length><ext>`, which is not a file. Every
 barca command reads it there, and `barca get` gives you a file for it. Do not read
 `artifact_path` from the database and open it yourself.

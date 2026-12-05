@@ -76,8 +76,8 @@ pub struct GcPacks {
     pub packs_deleted: usize,
     /// Bytes given back by deleting and rewriting packs.
     pub reclaimed_bytes: u64,
-    /// Why results were left as files (another run in progress, `[cache] pack_small = false`),
-    /// or `null`.
+    /// Why results that would be packed were left as files (another run in progress, a pack
+    /// that could not be written), or `null`. Also `null` when packing is off.
     pub skipped: Option<String>,
 }
 
@@ -112,15 +112,75 @@ struct Move {
 enum Repointed {
     /// Nothing was changed: a run is in progress.
     Blocked(String),
+    /// Nothing was changed: the pack the rows would name is no longer the file that was
+    /// written.
+    PackGone,
     /// For each move, whether a row was repointed.
     Done(Vec<bool>),
+}
+
+/// The pack a batch of moves points at, as it was when its writer finished.
+struct Written {
+    file: PathBuf,
+    identity: (u64, u64),
+    len: u64,
+}
+
+impl Written {
+    fn of(file: PathBuf) -> std::io::Result<Self> {
+        let meta = std::fs::symlink_metadata(&file)?;
+        Ok(Self {
+            identity: identity(&meta),
+            len: meta.len(),
+            file,
+        })
+    }
+
+    /// Whether the file is still the one that was written. A pass can be stopped for any length
+    /// of time between its rename and its repoint (SIGSTOP, a laptop asleep); meanwhile its
+    /// pack is a file no row names, which another `barca gc` deletes as a leftover once it is
+    /// [`super::UNREFERENCED_GRACE`] old.
+    fn intact(&self) -> bool {
+        std::fs::symlink_metadata(&self.file)
+            .is_ok_and(|m| m.is_file() && identity(&m) == self.identity && m.len() == self.len)
+    }
+}
+
+/// A test's stand-in for another process, called with a path.
+#[cfg(test)]
+pub(super) type Hook = std::cell::RefCell<Option<Box<dyn Fn(&Path)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called with the pack between its rename and the repoint, and with a loose file between
+    /// the repoint and its removal: where a test stands in for another process.
+    pub(super) static BEFORE_REPOINT: Hook =
+        const { std::cell::RefCell::new(None) };
+    pub(super) static BEFORE_UNLINK: Hook =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn hook(slot: &'static std::thread::LocalKey<Hook>, path: &Path) {
+    slot.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(path)
+        }
+    });
 }
 
 /// Point the rows of `moves` at their new paths, in one transaction that first checks that
 /// nothing else may be reading them: no run of another process in progress in this
 /// environment, and no run of this process still planning. A move whose run hash or node a run
 /// of this process holds is skipped.
-async fn repoint(pass: &Pass<'_>, env: &EnvDb, moves: &[&Move]) -> Result<Repointed, BarcaError> {
+async fn repoint(
+    pass: &Pass<'_>,
+    env: &EnvDb,
+    pack: &Written,
+    moves: &[&Move],
+) -> Result<Repointed, BarcaError> {
+    #[cfg(test)]
+    hook(&BEFORE_REPOINT, &pack.file);
     let failed = |e| BarcaError::Db(format!("failed to repoint packed results: {e}"));
     let _g = db::db_guard().await;
     let (_db, conn) = db::open_conn(&env.db_path).await?;
@@ -134,6 +194,9 @@ async fn repoint(pass: &Pass<'_>, env: &EnvDb, moves: &[&Move]) -> Result<Repoin
         let live = db::live_runs(&conn, &env.db_path).await;
         if let Some(run) = live.iter().find(|id| !pinned.run_ids.contains(*id)) {
             return Ok(Repointed::Blocked(format!("run {run} is in progress")));
+        }
+        if !pack.intact() {
+            return Ok(Repointed::PackGone);
         }
         let mut flags = Vec::with_capacity(moves.len());
         for m in moves {
@@ -152,9 +215,58 @@ async fn repoint(pass: &Pass<'_>, env: &EnvDb, moves: &[&Move]) -> Result<Repoin
         Ok(Repointed::Done(flags))
     })
     .await?;
+    // Looked at once more now that rows name it: a pack deleted while the transaction was
+    // committing is not named by anything, so the rows go back to what they named before, which
+    // is still there (nothing is removed until this returns).
+    if let Repointed::Done(flags) = &done
+        && !pack.intact()
+    {
+        db::with_tx(&conn, "BEGIN IMMEDIATE", "pack repoint undone", async {
+            for (m, repointed) in moves.iter().zip(flags) {
+                if *repointed {
+                    db::packs::repoint(&conn, &m.to, &m.from, i64::MAX)
+                        .await
+                        .map_err(failed)?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        return Ok(Repointed::PackGone);
+    }
     // The rows are durable before a file they named is deleted.
     let _ = std::fs::File::open(format!("{}-wal", env.db_path)).and_then(|f| f.sync_all());
     Ok(done)
+}
+
+/// Remove the loose file at `file` if it is still the one that was packed (`packed`, its
+/// identity when it was copied). A run computing the same run hash again replaces the file by a
+/// rename at any moment, so looking and then unlinking the path could unlink the new file. The
+/// file is moved aside first and looked at where nothing replaces it: the one that was packed
+/// is removed there, and any other is put back under its name (unless a newer one is there
+/// already, which then is the result).
+fn remove_packed(file: &Path, packed: (u64, u64)) {
+    if !std::fs::symlink_metadata(file).is_ok_and(|m| identity(&m) == packed) {
+        return;
+    }
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
+        return;
+    };
+    let aside = dir.join(format!(
+        ".{}.packed-{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    #[cfg(test)]
+    hook(&BEFORE_UNLINK, file);
+    if std::fs::rename(file, &aside).is_err() {
+        return;
+    }
+    if !std::fs::symlink_metadata(&aside).is_ok_and(|m| identity(&m) == packed) {
+        // Not the file that was packed: `hard_link` fails when the name is taken again.
+        let _ = std::fs::hard_link(&aside, file);
+    }
+    let _ = std::fs::remove_file(&aside);
 }
 
 /// `<asset>/<hh>/<name>` below an artifact tree of the project: where a worker writes a
@@ -215,20 +327,13 @@ async fn eligible(
     let rows = {
         let _g = db::db_guard().await;
         let (_db, conn) = db::open_conn(&env.db_path).await?;
-        db::packs::asset_results(&conn, base)
+        db::packs::loose_results(&conn, base)
             .await
             .map_err(failed)?
     };
-    let mut newest: HashMap<&str, i64> = HashMap::new();
-    for row in &rows {
-        let slot = newest.entry(row.node_id.as_str()).or_insert(row.id);
-        *slot = (*slot).max(row.id);
-    }
     let mut by_path: HashMap<&str, Vec<&db::packs::ResultRow>> = HashMap::new();
     for row in &rows {
-        if !packs::is_packed(&row.path) && !row.path.contains("://") {
-            by_path.entry(row.path.as_str()).or_default().push(row);
-        }
+        by_path.entry(row.path.as_str()).or_default().push(row);
     }
     let trees = pass.project.artifact_trees();
     let settled_before = barca_model::time::now_secs_f64() - pass.settle.as_secs_f64();
@@ -266,9 +371,7 @@ async fn eligible(
             recorded: path.to_string(),
             file,
             asset_dir: asset_dir.to_string(),
-            current: rows
-                .iter()
-                .any(|r| newest.get(r.node_id.as_str()) == Some(&r.id)),
+            current: rows.iter().any(|r| r.current),
             node_base: base.to_string(),
             run_hash: run_hash.clone(),
             format: last.format.clone(),
@@ -399,13 +502,16 @@ pub(super) async fn pack_asset(
         };
         crash_point("after-pack-written");
         let moves: Vec<&Move> = copied.iter().map(|c| &c.mv).collect();
-        let flags = match repoint(pass, env, &moves).await {
+        let written = Written::of(pack.clone()).map_err(io)?;
+        let flags = match repoint(pass, env, &written, &moves).await {
             Ok(Repointed::Done(flags)) => flags,
             Ok(Repointed::Blocked(why)) => {
                 let _ = std::fs::remove_file(&pack);
                 report.skipped = Some(why);
                 return Ok(left);
             }
+            // The files are as they were; the next pass packs them.
+            Ok(Repointed::PackGone) => continue,
             Err(e) => {
                 let _ = std::fs::remove_file(&pack);
                 return Err(e);
@@ -421,9 +527,7 @@ pub(super) async fn pack_asset(
             report.packed_bytes += c.bytes;
             // Only the file that was copied: one written since (the result computed again) is
             // another inode, and has a row of its own.
-            if std::fs::symlink_metadata(&c.file).is_ok_and(|m| identity(&m) == c.identity) {
-                let _ = std::fs::remove_file(&c.file);
-            }
+            remove_packed(&c.file, c.identity);
             if packed == 1 {
                 crash_point("after-first-unlink");
             }
@@ -476,14 +580,38 @@ pub(super) fn named_packs(rows: &[super::plan::Row]) -> BTreeSet<(String, String
         .collect()
 }
 
+/// When [`reclaim`] writes a pack again with only its live results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rewrite {
+    /// Never: another process has a run in progress, and a live result does not move beside it.
+    No,
+    /// When more than half of the pack is dead: the housekeeping of a pass that is not short
+    /// of space.
+    HalfDead,
+    /// When any of it is dead: a pass that evicted to get under the size limit, for which a
+    /// result that is only marked evicted has freed nothing.
+    AnyDead,
+}
+
+impl Rewrite {
+    /// For a pass that is `restricted` by a run elsewhere, or evicting `under_pressure`.
+    pub(super) fn when(restricted: bool, under_pressure: bool) -> Self {
+        match (restricted, under_pressure) {
+            (true, _) => Self::No,
+            (false, true) => Self::AnyDead,
+            (false, false) => Self::HalfDead,
+        }
+    }
+}
+
 /// Give back the space of `named` packs whose results are gone: delete a pack no live row
-/// names, and (when `rewrite` allows moving live results: no other run in progress) write a
-/// pack again with its live results when more than half of it is dead.
+/// names, and write a pack again with its live results when `rewrite` says so.
+/// `report.reclaimed_bytes` grows by exactly what left the disk.
 pub(super) async fn reclaim(
     pass: &Pass<'_>,
     envs: &[EnvDb],
     named: &BTreeSet<(String, String)>,
-    rewrite: bool,
+    rewrite: Rewrite,
     report: &mut GcPacks,
 ) -> Result<(), BarcaError> {
     for (env_name, pack) in named {
@@ -531,7 +659,12 @@ pub(super) async fn reclaim(
             })
             .sum::<u64>()
             + packs::MAGIC.len() as u64;
-        if !rewrite || live_bytes.saturating_mul(2) >= size {
+        let worth = match rewrite {
+            Rewrite::No => false,
+            Rewrite::HalfDead => live_bytes.saturating_mul(2) < size,
+            Rewrite::AnyDead => live_bytes < size,
+        };
+        if !worth {
             continue;
         }
         match rewrite_pack(pass, env, pack, &file, &live).await {
@@ -651,12 +784,14 @@ async fn rewrite_pack(
     let new_file = writer.finish().map_err(io)?;
     let new_size = std::fs::metadata(&new_file).map_or(0, |m| m.len());
     crash_point("after-rewrite-written");
-    let flags = match repoint(pass, env, &moves.iter().collect::<Vec<_>>()).await {
+    let written = Written::of(new_file.clone()).map_err(io)?;
+    let flags = match repoint(pass, env, &written, &moves.iter().collect::<Vec<_>>()).await {
         Ok(Repointed::Done(flags)) => flags,
         Ok(Repointed::Blocked(_)) => {
             let _ = std::fs::remove_file(&new_file);
             return Ok(None);
         }
+        Ok(Repointed::PackGone) => return Ok(None),
         Err(e) => {
             let _ = std::fs::remove_file(&new_file);
             return Err(e);
@@ -685,6 +820,20 @@ pub(super) fn packs_of_evictions<'a>(
             packs::packed(recorded).map(|range| (env.clone(), range.pack.to_string()))
         })
         .collect()
+}
+
+/// The bytes of the evictions that deleted a file: all but the packed results, whose eviction
+/// marks a row and leaves the bytes in their pack until [`reclaim`] ([`GcPacks::reclaimed_bytes`]).
+pub(super) fn loose_bytes(evicted: &[super::Eviction]) -> u64 {
+    evicted
+        .iter()
+        .filter(|e| {
+            !e.rows
+                .iter()
+                .any(|(_, recorded)| packs::is_packed(recorded))
+        })
+        .map(|e| e.bytes)
+        .sum()
 }
 
 /// The small loose results recorded since the last look, by environment database and asset:
@@ -777,13 +926,13 @@ pub(super) async fn pack_everything(
     dry_run: bool,
     report: &mut GcPacks,
 ) -> Result<(), BarcaError> {
+    // Off (the default), nothing is read for it: no row, no file.
+    if !enabled {
+        return Ok(());
+    }
     for env in envs.iter().filter(|e| e.local_only) {
         let counts = recount(env).await?;
         if counts.is_empty() {
-            continue;
-        }
-        if !enabled {
-            report.skipped = Some("[cache] pack_small is off".to_string());
             continue;
         }
         if dry_run {
@@ -799,65 +948,90 @@ pub(super) async fn pack_everything(
         }
         let mut bases: Vec<&String> = counts.keys().collect();
         bases.sort();
+        // An asset whose pack cannot be written (a full disk, a directory that cannot be
+        // written to) stays as files, with one warning for the pass: `barca gc` goes on to the
+        // other assets and to evicting, which is what frees space.
+        let mut failed: Option<String> = None;
         for base in bases {
-            pack_asset(pass, env, base, report).await?;
+            if let Err(e) = pack_asset(pass, env, base, report).await {
+                if failed.is_none() {
+                    barca_model::errln!(
+                        "[barca] warning: could not pack the small results of {base}: {e}; \
+                         left as files"
+                    );
+                }
+                failed.get_or_insert(e.to_string());
+                continue;
+            }
             if report.skipped.is_some() || pass.out_of_time() {
                 return Ok(());
             }
+        }
+        if report.skipped.is_none() {
+            report.skipped = failed;
         }
     }
     Ok(())
 }
 
-/// The check after a command: count what was recorded since the last look, and pack the
-/// assets that are due, within the pass's deadline.
+/// How many rows a look may run ahead of what `gc-state.json` records before the file is
+/// written for that alone: a command that recorded nothing packable rewrites nothing.
+const THROUGH_SLACK: i64 = 1000;
+
+/// The check after a command, for the command's own environment: count what was recorded since
+/// the last look, and pack the assets that are due, within the pass's deadline.
 pub(super) async fn pack_due(
     project: &Project,
+    env: &EnvDb,
     own_pin: Option<u64>,
 ) -> Result<GcPacks, BarcaError> {
     let mut report = GcPacks::default();
-    let envs = super::envs(project);
-    let mut state = super::read_state(project).unwrap_or_default();
-    let before = state.pack.clone();
-    let mut due: Vec<(&EnvDb, String)> = Vec::new();
-    for env in envs.iter().filter(|e| e.local_only) {
-        match state.pack.get_mut(&env.db_path) {
-            Some(count) => count.update(env).await?,
-            // The first look at a database counts nothing: what it holds already is counted
-            // by the next full walk, a chunk of rows at a time.
-            None => {
-                let through = db::materializations::max_materialization_id(&env.db_path).await?;
-                state.pack.insert(
-                    env.db_path.clone(),
-                    LooseCount {
-                        through,
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-        for base in state.pack[&env.db_path].due(super::now_secs()) {
-            due.push((env, base));
-        }
+    if !env.local_only {
+        return Ok(report);
     }
-    let store = |project: &Project, pack: &std::collections::BTreeMap<String, LooseCount>| {
+    let state = super::read_state(project).unwrap_or_default();
+    let before = state.pack.get(&env.db_path).cloned();
+    let mut count = match &before {
+        Some(count) => {
+            let mut count = count.clone();
+            count.update(env).await?;
+            count
+        }
+        // The first look at a database counts nothing: what it holds already is counted by
+        // the next full walk, a chunk of rows at a time.
+        None => LooseCount {
+            through: db::materializations::max_materialization_id(&env.db_path).await?,
+            ..Default::default()
+        },
+    };
+    let store = |project: &Project, count: &LooseCount| {
         // The size check may have written the file since it was read here.
         let mut latest = super::read_state(project).unwrap_or_default();
-        latest.pack = pack.clone();
+        latest.pack.insert(env.db_path.clone(), count.clone());
         super::write_state(project, &latest);
     };
-    if state.pack != before {
-        store(project, &state.pack);
-    }
+    let due = count.due(super::now_secs());
+    let moved = before.as_ref().is_none_or(|b| {
+        b.loose != count.loose
+            || b.not_before != count.not_before
+            || count.through < b.through
+            || count.through - b.through >= THROUGH_SLACK
+    });
     if due.is_empty() {
+        if moved {
+            store(project, &count);
+        }
         return Ok(report);
     }
     let pinned = pinned_except(&project.root, own_pin);
-    if !super::live_elsewhere(&envs, &pinned.run_ids)
-        .await
-        .is_empty()
-        || pinned.unresolved
+    if pinned.unresolved
+        || !super::live_elsewhere(std::slice::from_ref(env), &pinned.run_ids)
+            .await
+            .is_empty()
     {
+        if moved {
+            store(project, &count);
+        }
         return Ok(report);
     }
     let pass = Pass {
@@ -866,34 +1040,41 @@ pub(super) async fn pack_due(
         settle: barca_model::test_hooks::pack_settle().unwrap_or(SETTLE),
         deadline: within(super::AFTER_COMMAND_BUDGET),
     };
-    let mut counts = state.pack.clone();
-    for (env, base) in due {
+    for base in due {
         if pass.out_of_time() || report.skipped.is_some() {
             break;
         }
-        let left = pack_asset(&pass, env, &base, &mut report).await?;
-        if let Some(count) = counts.get_mut(&env.db_path) {
-            match left {
-                0 => {
-                    count.loose.remove(&base);
+        let left = match pack_asset(&pass, env, &base, &mut report).await {
+            Ok(left) => left,
+            // Kept as counted, and not tried again at every command.
+            Err(e) => {
+                count
+                    .not_before
+                    .insert(base, super::now_secs() + SETTLE.as_secs());
+                store(project, &count);
+                return Err(e);
+            }
+        };
+        match left {
+            0 => {
+                count.loose.remove(&base);
+                count.not_before.remove(&base);
+            }
+            left => {
+                // What is left has not settled (or a run stopped the pass): look again once
+                // it can have. A pass that ran out of time goes on at the next check.
+                if pass.out_of_time() {
                     count.not_before.remove(&base);
+                } else {
+                    count
+                        .not_before
+                        .insert(base.clone(), super::now_secs() + pass.settle.as_secs());
                 }
-                left => {
-                    // What is left has not settled (or a run stopped the pass): look again
-                    // once it can have. A pass that ran out of time goes on at the next check.
-                    if pass.out_of_time() {
-                        count.not_before.remove(&base);
-                    } else {
-                        count
-                            .not_before
-                            .insert(base.clone(), super::now_secs() + pass.settle.as_secs());
-                    }
-                    count.loose.insert(base, left as u64);
-                }
+                count.loose.insert(base, left as u64);
             }
         }
     }
-    store(project, &counts);
+    store(project, &count);
     Ok(report)
 }
 
