@@ -75,6 +75,10 @@ about half a minute. The reference measurements of the trivial, worker start and
 | Long-lived database: 300 partition keys, each with 200 times its history (60k rows, a seventh of the copies failed), every key missed: median plan-reasons lookup of 3 runs (`BARCA_TRACE_TIMING`'s `plan reasons so far`) | <25 ms | 1.8-2.7 ms (76-87 ms before #1009) |
 | Unpartitioned DAG from scratch (`benchmarks/scale/generate.py dag`, layers of 50 assets that do no work), 4 workers, 2,000 and 20,000 nodes: what the run loop looked at to follow its nodes, per node read (`BARCA_TRACE_TIMING`'s `run_loop_work`) | <10 in both runs | 4.98 and 5.00 in every run (2026-12-04; the count does not depend on the machine); 155 at 300 nodes and 2,505 at 5,000 with one of the walks of #1237 put back |
 | Same runs, the backstop: coordinator CPU per node that ends over the first quarter of the 20,000-node run, against the CPU per node of the 2,000-node run (`run_until_closed_done` marks) | ratio <4 | 1.09-1.79 over eight runs pinned to 4, 8 and 32 CPUs (load 3-9); 0.55.0, the last build with the walks: 5.1 and 6.8 pinned to 4 CPUs |
+| Nothing to compute, on the project shape of #1160 (`benchmarks/scale/generate.py issue1160`: 40 sensors, 355 assets, 148 of them per-key partitions; steps that do no work), 4 workers, at 10 and at 100 keys a domain (1,727 and 15,047 steps): what each of 7 unchanged `get`s, and one after the code of a leaf asset changed and not its value, decided (`BARCA_TRACE_TIMING`'s `incremental identities`), with the steps each ran checked exactly (the 40 sensors; one more after the edit) | <80 in every run | 41 and 42 in every run at 10, 20, 100, 200 and 1,250-1,450 keys (1,727 to 199,763 steps; 2026-12-04, release build; the count does not depend on the machine); 15,047 at 100 keys with the `freshness_proofs` rows deleted |
+| Same runs: the coordinator's lowest peak over the unchanged runs at 100 keys, over that at 10 | <2,048 KiB more | 208 KiB less to 552 KiB more over four runs of the gate; about 54,500 KiB more with the proofs deleted (one run) |
+| Same runs, the backstop: median coordinator CPU of the unchanged runs at 100 keys over that at 10 | ratio <1.75 | 0.92-1.08 over four runs (43.5-49.4 ms at either size); 6.6 with the proofs deleted (361 ms) |
+| Same runs: median wall time of the unchanged runs at 100 keys | <1,000 ms | 83-90 ms; 0.15-0.20 s at 199,763 steps |
 | Inspection (#656): a sensor and two partitioned assets of 20,000 keys each, run, run again unchanged, then `barca status --json` by a new process, as recorded and again with one artifact of the last asset deleted: the read reports every key (the deleted one as missing) without expanding the domain (no `dry run: phase` in `BARCA_TRACE_TIMING`'s output) | counted: both reads | both reads on the change; 0.56.0 expanded every key once an artifact was missing |
 | Same reads, the peak memory of the process and its children | <32,768 KiB | 22,608-24,752 KiB over three runs of the check, `fast` and release wheels (2026-12-04, load 11-40; the same at 200,000 keys: 20,732-22,660 KiB); 0.56.0: 42,384 KiB as recorded and 151,132 KiB with the artifact deleted (1,191,900 KiB at 200,000 keys) |
 | Same reads, the backstop: wall time | <3,000 ms | 196-280 ms; 0.56.0: 280 ms and 729 ms |
@@ -133,6 +137,20 @@ alike. The timed limit is the backstop for the last: a quarter of the sleep, 12.
 where the fixed build measures 1.3 to 4.1 ms and the imbalance cost 19 ms. The CPU limit is
 2.4 times its measurement, for slower runner cores: it fails a coordinator that spends half a
 millisecond more on each step, and a tenth of a millisecond passes it.
+
+The no-op check holds the promise of #1160: a command that has nothing to compute costs the
+same whatever the plan's size (0.15 to 0.2 s and 22 to 23 MiB at 199,763 steps on the
+reference machine, [results](../../benchmarks/RESULTS.md), "The shape of #1160"). It can be
+that cheap because a node whose last run left a proof is not decided key by key, so the count
+of what a run decided is what gates it: 41 here, the 40 sensors and the target, against one
+per step when the proofs are not used. What it can detect: a change that makes an unchanged
+run decide, read or keep something per key or per step, in a project of this shape (per-key
+`partitions_from` chains over keyed sensors, `collect()` fan-ins, unpartitioned assets). What
+it cannot: a cost per key under about 5 us or 140 bytes that the count does not see (the CPU
+ratio and the memory difference are the backstops, sized for those), a cost that only a store
+adds, the sensors' own time, and the first run after a proof format changes, which decides
+every key once by design. It does not cover `--dry-run` or `status`, which take 1.6 to 2.5 s
+and 515 MiB at that size.
 
 The incremental CPU limit is twice the 20 ms budget above, which this machine still meets with
 the release binary and the `fast` wheel nearly reaches (17.4 ms); slower runner cores would

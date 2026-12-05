@@ -13,6 +13,8 @@ status       `barca status FILE --json`: the first one after the run (`status_co
              `--repeats` more (`status_warm`).
 incremental  `grow.py --add` adds keys (default 10), then `get`; then one more `noop`.
 bump         `bump.py --add` changes the version of that many keys, then `get`.
+touch        `touch.py` changes the code of one leaf asset and not its value (`issue1160`),
+             then `get`: one step runs.
 gc           writes a second generation of every key (`bump.py` of all keys, `get`), then
              `barca gc --max-size off` (`--dry-run` first), which evicts the superseded
              generation, then `barca gc --max-size 1`, which evicts the current results too,
@@ -234,13 +236,16 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=3600)
     parser.add_argument("--min-free-gib", type=float, default=4)
     parser.add_argument("--label", default="")
+    parser.add_argument(
+        "--target", help="one of the project's named targets (scale.json `targets`), e.g. small"
+    )
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
 
     binary = str(Path(os.environ.get("BARCA_BIN") or shutil.which("barca") or "barca").resolve())
     project = args.project.resolve()
     scale = json.loads((project / "scale.json").read_text())
-    target = scale["target"]
+    target = scale["targets"][args.target] if args.target else scale["target"]
     file = target[-1]
     env = os.environ.copy()
     for name in (
@@ -258,7 +263,8 @@ def main() -> int:
         "label": args.label,
         "barca": version,
         "pool": args.pool,
-        **{k: v for k, v in scale.items() if k != "target"},
+        **({"target": args.target} if args.target else {}),
+        **{k: v for k, v in scale.items() if k not in ("target", "targets")},
     }
     failed = False
 
@@ -323,6 +329,9 @@ def main() -> int:
         elif phase == "bump":
             helper("bump.py", args.add)
             get("incremental_change")
+        elif phase == "touch":
+            helper("touch.py", 1)
+            get("touch_one_leaf")
         elif phase == "gc":
             keys = scale["keys"]
             helper("bump.py", keys)
