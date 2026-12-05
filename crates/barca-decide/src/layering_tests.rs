@@ -19,8 +19,10 @@ const ROWS: &[&[&str]] = &[
     // compact prediction needs, freshness.
     &["changes", "evidence", "freshness"],
     // Why a step runs, what is computed again because an artifact is gone, when a schedule
-    // fires, the compact status prediction.
-    &["inspection", "plan_reasons", "recover", "schedule"],
+    // fires.
+    &["plan_reasons", "recover", "schedule"],
+    // The compact status prediction, which marks a missing artifact as `recover` does.
+    &["inspection"],
     // What a run would do (the dry run).
     &["predict"],
 ];

@@ -53,6 +53,41 @@ def test_compact_inspection_revalidates_changes(tmp_path):
     assert nodes["report"]["partitions"]["failed"] == 1
 
 
+def artifact_of(root, step):
+    """The artifact of `step`'s newest successful result (`report[customer=c1]`)."""
+    with closing(sqlite3.connect(root / ".barca/metadata.db")) as db:
+        (path,) = db.execute(
+            "SELECT artifact_path FROM materializations WHERE node_id = ? "
+            "AND status = 'success' ORDER BY id DESC LIMIT 1",
+            (f"pipeline.py:{step}",),
+        ).fetchone()
+    return root / path
+
+
+def expanded_status(root, *targets):
+    """`barca status` decided by the full predictor: the proofs are put back afterwards."""
+    with closing(sqlite3.connect(root / ".barca/metadata.db")) as db:
+        proofs = db.execute("SELECT id, generation, snapshot FROM freshness_proofs").fetchall()
+        db.execute("DELETE FROM freshness_proofs")
+        db.commit()
+    try:
+        result, trace = run(root, "status", *targets, "pipeline.py")
+    finally:
+        with closing(sqlite3.connect(root / ".barca/metadata.db")) as db:
+            db.executemany(
+                "INSERT INTO freshness_proofs (id, generation, snapshot) VALUES (?, ?, ?)", proofs
+            )
+            db.commit()
+    assert "dry run: phase" in trace, trace
+    return {node["name"]: node for node in result["nodes"]}
+
+
+def compact_status(root, *targets):
+    result, trace = run(root, "status", *targets, "pipeline.py")
+    assert "dry run: phase" not in trace, trace
+    return {node["name"]: node for node in result["nodes"]}
+
+
 def test_compact_inspection_checks_selected_missing_artifact(tmp_path):
     project(tmp_path, 7)
     get(tmp_path)
@@ -65,9 +100,104 @@ def test_compact_inspection_checks_selected_missing_artifact(tmp_path):
             "AND status = 'success' ORDER BY id DESC LIMIT 1"
         ).fetchone()[0]
     (tmp_path / artifact).unlink()
-    nodes, trace = status(tmp_path)
-    assert "dry run: phase" in trace
-    assert nodes["report"]["cache"]["state"] != "cached"
+    # Answered without expanding every key (#656), and as the full predictor answers.
+    nodes = compact_status(tmp_path)
+    assert nodes["report"]["cache"]["state"] == "partial"
+    assert nodes["report"]["partitions"]["missing"] == 1
+    assert nodes == expanded_status(tmp_path)
+
+
+def test_missing_artifacts_are_reported_as_the_full_prediction_reports_them(tmp_path):
+    """A missing artifact counts only when something reads it: the returned node's keys, and
+    the same keys of what a key computed again reads. Each case is decided twice, from the
+    proofs and by the full predictor, and the two answers are the same document (#656)."""
+    project(tmp_path, 70)
+    get(tmp_path)
+    get(tmp_path)
+
+    def agree(*targets):
+        compact = compact_status(tmp_path, *targets)
+        assert compact == expanded_status(tmp_path, *targets)
+        return compact
+
+    def lose(step):
+        path = artifact_of(tmp_path, step)
+        kept = path.read_bytes()
+        path.unlink()
+        return path, kept
+
+    agree()
+    # An intermediate result nothing reads: still cached.
+    cleaned_9, cleaned_9_bytes = lose("cleaned[customer=c9]")
+    nodes = agree()
+    assert nodes["cleaned"]["cache"]["state"] == "cached"
+    assert nodes["report"]["cache"]["state"] == "cached"
+    # As the target, its own artifacts are read.
+    nodes = agree("cleaned")
+    assert nodes["cleaned"]["partitions"]["missing_keys"] == ["customer=c9"]
+
+    # A returned key, whose input is there.
+    report_3, report_3_bytes = lose("report[customer=c3]")
+    nodes = agree()
+    assert nodes["report"]["cache"]["state"] == "partial"
+    assert nodes["report"]["cache"]["reason"] == "partitions_missing"
+    assert nodes["report"]["partitions"]["missing_keys"] == ["customer=c3"]
+    assert nodes["cleaned"]["cache"]["state"] == "cached"
+
+    # A returned key whose input is gone too: both are computed again.
+    lose("report[customer=c9]")
+    nodes = agree()
+    assert nodes["report"]["partitions"]["missing_keys"] == ["customer=c3", "customer=c9"]
+    assert nodes["cleaned"]["partitions"]["missing_keys"] == ["customer=c9"]
+    assert nodes["cleaned"]["partitions"]["cached"] == 69
+    agree("cleaned")
+    agree("cleaned,report")
+
+    # More keys than the report previews.
+    for i in range(20, 50):
+        lose(f"report[customer=c{i}]")
+    lose("cleaned[customer=c33]")
+    nodes = agree()
+    assert nodes["report"]["partitions"]["missing"] == 32
+    assert len(nodes["report"]["partitions"]["missing_keys"]) == 20
+    assert nodes["cleaned"]["partitions"]["missing"] == 2
+
+    # A file put back is found: nothing remembers that it was gone.
+    report_3.write_bytes(report_3_bytes)
+    cleaned_9.write_bytes(cleaned_9_bytes)
+    nodes = agree()
+    assert nodes["report"]["partitions"]["missing"] == 31
+    assert nodes["cleaned"]["partitions"]["missing_keys"] == ["customer=c33"]
+
+    # A directory where the file was is not a result.
+    report_3.unlink()
+    report_3.mkdir()
+    nodes = agree()
+    assert nodes["report"]["partitions"]["missing"] == 32
+
+    # A run computes exactly what status said it would, and status is clean again.
+    report_3.rmdir()
+    nodes = agree()
+    predicted = sum(nodes[name]["partitions"]["missing"] for name in ("cleaned", "report"))
+    assert predicted == 1 + 32
+    result, _ = get(tmp_path)
+    assert result["steps_executed"] == 1 + predicted, result["steps_executed"]
+    nodes = agree()
+    assert nodes["report"]["cache"]["state"] == "cached"
+    assert nodes["cleaned"]["cache"]["state"] == "cached"
+
+
+def test_every_artifact_of_the_returned_node_missing(tmp_path):
+    project(tmp_path, 9)
+    get(tmp_path)
+    get(tmp_path)
+    for i in range(9):
+        artifact_of(tmp_path, f"report[customer=c{i}]").unlink()
+    nodes = compact_status(tmp_path)
+    assert nodes["report"]["cache"]["state"] == "stale"
+    assert nodes["report"]["cache"]["reason"] == "artifact_missing"
+    assert nodes["report"]["partitions"]["cached"] == 0
+    assert nodes == expanded_status(tmp_path)
 
 
 def test_compact_and_full_predictions_agree(tmp_path):
@@ -155,8 +285,8 @@ def test_gc_eviction_invalidates_compact_availability(tmp_path):
     report, _ = run(tmp_path, "gc", "--max-size", "1")
     assert report["evicted"], report
     nodes, trace = status(tmp_path)
-    assert "dry run: phase" in trace
     assert nodes["report"]["cache"]["state"] != "cached"
+    assert nodes == expanded_status(tmp_path)
     get(tmp_path)
     nodes, _ = status(tmp_path)
     assert nodes["report"]["cache"]["state"] == "cached"
