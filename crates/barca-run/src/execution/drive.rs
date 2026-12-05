@@ -164,7 +164,9 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             open.work += batches.len() as u64;
             while at < batches.len() {
                 let batch = &batches[at];
-                if !batch.open.is_empty()
+                // A batch waits for what it loaded, unless its dispatch has a window to load
+                // beside the ones in flight (#655).
+                if (!batch.open.is_empty() && !batch.wants_window())
                     || batch.past(stop_at)
                     || held_by_recovery(&prepared.dag, &batches, at, stop_at)
                 {
@@ -191,19 +193,30 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                         let batch = &batches[at];
                         if !batch.recompute {
                             open.nodes.extend(batch.open.values().cloned());
+                            open.nodes.extend(batch.later.keys().cloned());
                             // Its other steps are cache hits, proven fresh or blocked: over.
-                            let loaded: std::collections::HashSet<&str> =
-                                batch.open.values().map(String::as_str).collect();
+                            let loaded: std::collections::HashSet<&str> = batch
+                                .open
+                                .values()
+                                .chain(batch.later.keys())
+                                .map(String::as_str)
+                                .collect();
+                            // A dispatch loaded in windows has only some of its steps in the
+                            // coordinator: nothing is loaded beside it to read them in step,
+                            // and what reads its nodes starts when they are over.
+                            let windowed = !batch.windowed.is_empty();
                             for node in &batch.nodes {
-                                if loaded.contains(node) {
-                                    frontier.loaded(node);
-                                } else {
+                                if !loaded.contains(node) {
                                     frontier.finish(node);
+                                } else if !windowed {
+                                    frontier.loaded(node);
                                 }
                             }
                         }
                         at += 1;
                     }
+                    // A later window of a dispatch the frontier was told of.
+                    Advanced::Window => at += 1,
                     Advanced::Done => {
                         for node in batches.remove(at).nodes {
                             frontier.finish(node);
@@ -222,14 +235,8 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             }
             for (planned, nodes) in frontier.take_startable(stop_at) {
                 progressed = true;
-                batches.push(Batch {
-                    planned,
-                    queue: VecDeque::from([Work::Planned(frontier.steps(planned, &nodes))]),
-                    nodes,
-                    open: HashMap::new(),
-                    load: Vec::new(),
-                    recompute: false,
-                });
+                let work = Work::Planned(frontier.steps(planned, &nodes));
+                batches.push(Batch::new(planned, nodes, work));
             }
             // Every step is over: check the output the command returns.
             if !progressed
@@ -240,14 +247,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             {
                 returned = true;
                 progressed = true;
-                batches.push(Batch {
-                    planned: phases.len(),
-                    queue: VecDeque::from([Work::Returned]),
-                    nodes: Vec::new(),
-                    open: HashMap::new(),
-                    load: Vec::new(),
-                    recompute: false,
-                });
+                batches.push(Batch::new(phases.len(), Vec::new(), Work::Returned));
             }
             if !progressed {
                 break;

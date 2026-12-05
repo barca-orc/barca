@@ -418,9 +418,7 @@ def late(key: str) -> int:
             .iter()
             .map(|k| {
                 let mut step = planned.clone();
-                step.partition_keys = vec![barca_model::PartitionKey(
-                    [("key".to_string(), k.to_string())].into_iter().collect(),
-                )];
+                step.partition_keys = vec![barca_model::PartitionKey::single("key", k.to_string())];
                 barca_compile::planner::WorkerStream {
                     stream_id: format!("s-{k}"),
                     steps: vec![step],

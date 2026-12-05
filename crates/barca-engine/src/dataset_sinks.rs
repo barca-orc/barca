@@ -55,7 +55,7 @@ pub fn collect(
         }
         let dims = &entry.sinks[0].dims;
         for key in &step.partition_keys {
-            let values: Option<Vec<String>> = dims.iter().map(|d| key.0.get(d).cloned()).collect();
+            let values: Option<Vec<String>> = dims.iter().map(|d| key.get(d).cloned()).collect();
             if let Some(values) = values {
                 entry.keys.insert(values);
             }
@@ -83,7 +83,7 @@ pub fn collect_membership(
         if let Some(values) = sink
             .dims
             .iter()
-            .map(|dim| key.0.get(dim).cloned())
+            .map(|dim| key.get(dim).cloned())
             .collect::<Option<Vec<_>>>()
         {
             entry.keys.insert(values);
@@ -263,11 +263,7 @@ mod tests {
             partition_keys: keys
                 .iter()
                 .map(|k| {
-                    PartitionKey(
-                        k.iter()
-                            .map(|(d, v)| (d.to_string(), v.to_string()))
-                            .collect(),
-                    )
+                    PartitionKey::from_iter(k.iter().map(|(d, v)| (d.to_string(), v.to_string())))
                 })
                 .collect(),
             ranged_inputs: Default::default(),

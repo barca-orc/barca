@@ -48,7 +48,7 @@ fn named(name: &str) -> barca_model::StepId {
 fn key(node: &str, k: &str) -> barca_model::StepId {
     barca_model::StepId::new(
         std::sync::Arc::from(node),
-        barca_model::model::PartitionKey(std::collections::BTreeMap::from([(
+        barca_model::model::PartitionKey::from(std::collections::BTreeMap::from([(
             "k".to_string(),
             k.to_string(),
         )])),

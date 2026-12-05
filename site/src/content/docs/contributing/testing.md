@@ -331,7 +331,10 @@ sensors and nothing else, decide fewer than 80 things (it decides 41 at any size
 no more coordinator memory (2 MiB) or CPU (1.75 times) at the larger size; and the first
 `barca status --json` over a sensor and two partitioned assets of 20,000 keys each, as
 recorded and with one artifact deleted, which must report every key without expanding the
-domain and stay under 32 MiB. A check over
+domain and stay under 32 MiB; and the pipeline of
+`benchmarks/incremental_dag` run from scratch at 5,000 and at 50,000 keys, where the
+coordinator's peak memory must grow by less than 3.8 KiB for each step the larger run has
+more of (#655). A check over
 budget is measured once more from scratch and fails the job only if it fails again. Run it
 locally with `BARCA_BIN=.venv/bin/barca python3 scripts/perf-gate.py`; on a loaded machine
 the wall-time check can fail without a regression. The modules a worker imports to start are

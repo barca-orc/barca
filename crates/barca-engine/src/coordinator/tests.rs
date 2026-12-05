@@ -25,7 +25,7 @@ fn branch(name: &str) -> (std::sync::Arc<str>, ItemSpec) {
 fn dummy_step_id(name: &str) -> barca_model::StepId {
     barca_model::StepId {
         base: std::sync::Arc::from(format!("test.py:{name}")),
-        partition: barca_model::model::PartitionKey(std::collections::BTreeMap::new()),
+        partition: barca_model::model::PartitionKey::empty(),
     }
 }
 

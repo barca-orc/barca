@@ -10,12 +10,7 @@ use crate::selection::*;
 use std::collections::BTreeMap;
 
 fn key(pairs: &[(&str, &str)]) -> PartitionKey {
-    PartitionKey(
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
-    )
+    PartitionKey::from_iter(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())))
 }
 
 use crate::planner::{ResourceConfig, plan_from_dag_narrowed};

@@ -378,9 +378,8 @@ pub fn validate_refresh_names(
         if name.contains('[') {
             let (_, key) = barca_model::model::PartitionKey::parse_from_id(name);
             if !name.ends_with(']')
-                || key.0.len() != 1
+                || key.len() != 1
                 || key
-                    .0
                     .iter()
                     .any(|(d, v)| d.is_empty() || v.is_empty() || v.contains(['[', ']']))
             {

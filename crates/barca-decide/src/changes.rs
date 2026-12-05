@@ -83,7 +83,7 @@ pub(crate) fn own_components(
         );
     }
     // A dict `partitions_from` source's value for this key (`barca_model::keyed`).
-    for (source, token) in state.keyed_tokens(step.base_id(), &step.partition.0) {
+    for (source, token) in state.keyed_tokens(step.base_id(), &step.partition) {
         out.insert(
             format!("value {source}"),
             barca_model::hash::short_digest(token.as_bytes()),

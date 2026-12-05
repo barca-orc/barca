@@ -776,7 +776,7 @@ fn plan_static_partitions_late_expansion() {
         .flat_map(|s| {
             s.partition_keys
                 .iter()
-                .map(|pk| pk.0.get("ticker").unwrap().clone())
+                .map(|pk| pk.get("ticker").unwrap().clone())
         })
         .collect();
     all_tickers.sort();

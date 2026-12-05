@@ -822,7 +822,7 @@ fn a_batched_nodes_step_says_it_takes_keys_with_or_without_a_call() {
     let key = |k: &str| {
         barca_model::StepId::new(
             "p.py:b",
-            barca_model::model::PartitionKey([("k".to_string(), k.to_string())].into()),
+            barca_model::model::PartitionKey::from_iter([("k".to_string(), k.to_string())]),
         )
     };
     let mut coord = Coordinator::new();

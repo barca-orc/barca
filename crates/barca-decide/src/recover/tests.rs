@@ -5,7 +5,7 @@ use barca_model::StepId;
 fn step(id: &str, inputs: &[(&str, &str)], keys: &[&str]) -> StreamStep {
     let partition_keys: Vec<PartitionKey> = keys
         .iter()
-        .map(|k| PartitionKey([("k".to_string(), k.to_string())].into_iter().collect()))
+        .map(|k| PartitionKey::from_iter([("k".to_string(), k.to_string())]))
         .collect();
     let run_hashes = if keys.is_empty() {
         HashMap::from([(id.to_string(), format!("h-{id}"))])

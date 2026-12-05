@@ -41,13 +41,13 @@ impl Progress {
             RunEvent::StepFinished { node_id, ok, .. } => {
                 let id = StepId::parse(node_id);
                 // A `parallel()` child is not a step of the plan.
-                if id.partition.0.contains_key("_branch") {
+                if id.partition.contains_key("_branch") {
                     return;
                 }
                 let base = id.base_id().to_string();
                 self.last_step = Some(barca_service::time::now_secs_f64());
                 self.touched.insert(base.clone());
-                if id.partition.0.is_empty() {
+                if id.partition.is_empty() {
                     self.finished.insert(base);
                 } else if *ok {
                     self.keys_done.entry(base).or_default().insert(id.display());

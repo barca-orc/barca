@@ -222,7 +222,7 @@ impl PartitionSelection {
             let carriers = || {
                 steps
                     .iter()
-                    .filter(|st| st.partition_keys.iter().any(|k| k.0.contains_key(dim)))
+                    .filter(|st| st.partition_keys.iter().any(|k| k.contains_key(dim)))
             };
             let late = steps
                 .iter()
@@ -232,7 +232,7 @@ impl PartitionSelection {
             }
             let mut found: HashSet<&str> = HashSet::new();
             for key in carriers().flat_map(|st| &st.partition_keys) {
-                if let Some(v) = key.0.get(dim)
+                if let Some(v) = key.get(dim)
                     && values.contains(v)
                 {
                     found.insert(v);
@@ -536,7 +536,7 @@ pub fn partition_outputs(
                 return (!branch).then(|| (suffix.to_string(), oref.clone()));
             }
             let step = barca_model::StepId::parse(id);
-            if step.partition.0.contains_key("_branch") {
+            if step.partition.contains_key("_branch") {
                 return None;
             }
             if selection.is_some_and(|s| !s.matches(&step.partition)) {

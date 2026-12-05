@@ -683,7 +683,7 @@ pub(super) async fn dispatch_phase(
             } = ev
             {
                 let id = barca_model::StepId::parse(node_id);
-                if !id.partition.0.contains_key("_branch") {
+                if !id.partition.contains_key("_branch") {
                     let duration = step_durations.entry(id.base_id().to_string()).or_default();
                     duration.0 += elapsed;
                     duration.1 += import_seconds.unwrap_or(0.0);

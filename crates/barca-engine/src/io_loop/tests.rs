@@ -141,7 +141,7 @@ async fn the_workers_a_wave_needs_start_together_and_no_more() {
             coord.add_item(
                 barca_model::StepId {
                     base: std::sync::Arc::from(format!("p.py:{name}")),
-                    partition: barca_model::model::PartitionKey(Default::default()),
+                    partition: barca_model::model::PartitionKey::empty(),
                 },
                 test_spec(&name),
                 vec![],
@@ -273,7 +273,7 @@ async fn a_step_that_ends_gives_its_weight_back_with_the_next_ask() {
         coord.add_item(
             barca_model::StepId {
                 base: std::sync::Arc::from(format!("p.py:{name}")),
-                partition: barca_model::model::PartitionKey(Default::default()),
+                partition: barca_model::model::PartitionKey::empty(),
             },
             test_spec(name),
             vec![],
@@ -388,8 +388,8 @@ async fn a_plain_lease_does_not_take_keys_of_a_call() {
     for i in 0..3 {
         let step_id = barca_model::StepId::new(
             "p.py:b",
-            barca_model::model::PartitionKey(
-                [("k".to_string(), i.to_string())].into_iter().collect(),
+            barca_model::model::PartitionKey::from_iter(
+                [("k".to_string(), i.to_string())].into_iter(),
             ),
         );
         coord.add_item(step_id, test_spec("b"), vec![]);
@@ -672,8 +672,8 @@ async fn a_batched_call_counts_its_peak_once() {
     for i in 0..3 {
         let step_id = barca_model::StepId::new(
             "p.py:b",
-            barca_model::model::PartitionKey(
-                [("k".to_string(), i.to_string())].into_iter().collect(),
+            barca_model::model::PartitionKey::from_iter(
+                [("k".to_string(), i.to_string())].into_iter(),
             ),
         );
         coord.add_item(step_id, test_spec("b"), vec![]);
