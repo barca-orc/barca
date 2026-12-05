@@ -19,7 +19,13 @@ pub(super) struct Batch<'p> {
     /// What the coordinator holds of that dispatch: each load's tags are released from it
     /// together, when the last of them is read. One load, or the windows of a large dispatch
     /// that are loaded now (`window`, #655).
-    pub(super) loads: Vec<Load>,
+    /// A released load leaves its place empty, so `load_of` stays valid; the list is
+    /// emptied when none is held.
+    loads: Vec<Option<Load>>,
+    /// How many of `loads` the coordinator holds now.
+    held: usize,
+    /// The place in `loads` of each tag not read yet.
+    load_of: HashMap<barca_engine::coordinator::Tag, usize>,
     /// The windows of that dispatch still to load, in order, with the inputs they are given.
     pub(super) windows: VecDeque<window::Window>,
     pub(super) provided: HashMap<String, dispatch::ProvidedInput>,
@@ -31,10 +37,12 @@ pub(super) struct Batch<'p> {
     pub(super) recompute: bool,
 }
 
-/// One hand-over to the coordinator: its tags, and how many of them are not read yet.
+/// One hand-over to the coordinator: its tags, and the nodes of it that are not read yet
+/// with how many tags each has left. Counted, not searched: a load can be 20,000 nodes, and
+/// each of them is read once (#1237).
 pub(super) struct Load {
-    pub(super) tags: Vec<barca_engine::coordinator::Tag>,
-    pub(super) unread: usize,
+    tags: Vec<barca_engine::coordinator::Tag>,
+    unread: HashMap<String, usize>,
 }
 
 impl<'p> Batch<'p> {
@@ -46,6 +54,8 @@ impl<'p> Batch<'p> {
             queue: VecDeque::from([work]),
             open: HashMap::new(),
             loads: Vec::new(),
+            held: 0,
+            load_of: HashMap::new(),
             windows: VecDeque::new(),
             provided: HashMap::new(),
             later: HashMap::new(),
@@ -56,7 +66,23 @@ impl<'p> Batch<'p> {
 
     /// Whether the next window of its dispatch can be handed to the coordinator now.
     pub(super) fn wants_window(&self) -> bool {
-        !self.windows.is_empty() && self.loads.len() < window::LOADED
+        !self.windows.is_empty() && self.held < window::LOADED
+    }
+
+    /// `tags` were handed to the coordinator together, each with its node.
+    pub(super) fn loaded(&mut self, tags: Vec<(barca_engine::coordinator::Tag, String)>) {
+        let at = self.loads.len();
+        let mut unread: HashMap<String, usize> = HashMap::new();
+        for (tag, base) in &tags {
+            *unread.entry(base.clone()).or_default() += 1;
+            self.load_of.insert(*tag, at);
+        }
+        self.loads.push(Some(Load {
+            tags: tags.iter().map(|(tag, _)| *tag).collect(),
+            unread,
+        }));
+        self.held += 1;
+        self.open.extend(tags);
     }
 
     /// Whether `node`, a node of a dispatch loaded in windows, has nothing left to read in
@@ -64,15 +90,10 @@ impl<'p> Batch<'p> {
     pub(super) fn read_in_window(&self, tag: barca_engine::coordinator::Tag, node: &str) -> bool {
         self.windowed.contains(node)
             && self
-                .loads
-                .iter()
-                .find(|load| load.tags.contains(&tag))
-                .is_some_and(|load| {
-                    !load
-                        .tags
-                        .iter()
-                        .any(|t| self.open.get(t).is_some_and(|base| base == node))
-                })
+                .load_of
+                .get(&tag)
+                .and_then(|at| self.loads[*at].as_ref())
+                .is_some_and(|load| !load.unread.contains_key(node))
     }
 
     /// `tag` was read. Returns its load's tags when it was the last of them, to release, and
@@ -84,13 +105,29 @@ impl<'p> Batch<'p> {
     ) -> (Option<Vec<barca_engine::coordinator::Tag>>, bool) {
         self.open.remove(&tag);
         let mut release = None;
-        if let Some(at) = self.loads.iter().position(|load| load.tags.contains(&tag)) {
-            self.loads[at].unread = self.loads[at].unread.saturating_sub(1);
-            if self.loads[at].unread == 0 {
-                release = Some(self.loads.remove(at).tags);
+        if let Some(at) = self.load_of.remove(&tag)
+            && let Some(load) = self.loads[at].as_mut()
+        {
+            if let Some(left) = load.unread.get_mut(base) {
+                *left -= 1;
+                if *left == 0 {
+                    load.unread.remove(base);
+                }
+            }
+            if load.unread.is_empty() {
+                release = self.loads[at].take().map(|load| load.tags);
+                self.held -= 1;
             }
         }
-        let over = !self.later.contains_key(base) && !self.open.values().any(|b| b == base);
+        if self.held == 0 {
+            self.loads.clear();
+        }
+        let over = !self.later.contains_key(base)
+            && !self
+                .loads
+                .iter()
+                .flatten()
+                .any(|load| load.unread.contains_key(base));
         (release, over)
     }
 

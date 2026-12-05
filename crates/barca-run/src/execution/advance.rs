@@ -313,9 +313,5 @@ fn load_window(
     if batch.windows.is_empty() {
         batch.provided = HashMap::new();
     }
-    batch.loads.push(Load {
-        tags: tags.iter().map(|(tag, _)| *tag).collect(),
-        unread: tags.len(),
-    });
-    batch.open.extend(tags);
+    batch.loaded(tags);
 }
