@@ -16,13 +16,84 @@ pub(super) struct Batch<'p> {
     pub(super) queue: VecDeque<Work<'p>>,
     /// The nodes of its dispatch in flight that are not over yet, by tag.
     pub(super) open: HashMap<barca_engine::coordinator::Tag, String>,
-    /// Every tag of that dispatch: released from the coordinator together.
-    pub(super) load: Vec<barca_engine::coordinator::Tag>,
+    /// What the coordinator holds of that dispatch: each load's tags are released from it
+    /// together, when the last of them is read. One load, or the windows of a large dispatch
+    /// that are loaded now (`window`, #655).
+    pub(super) loads: Vec<Load>,
+    /// The windows of that dispatch still to load, in order, with the inputs they are given.
+    pub(super) windows: VecDeque<window::Window>,
+    pub(super) provided: HashMap<String, dispatch::ProvidedInput>,
+    /// The nodes with steps in them, and in how many.
+    pub(super) later: HashMap<String, usize>,
+    /// The nodes of a dispatch loaded in more than one window.
+    pub(super) windowed: std::collections::HashSet<String>,
     /// The dispatch in flight computes cached steps again (`Work::Recompute`), not its own.
     pub(super) recompute: bool,
 }
 
-impl Batch<'_> {
+/// One hand-over to the coordinator: its tags, and how many of them are not read yet.
+pub(super) struct Load {
+    pub(super) tags: Vec<barca_engine::coordinator::Tag>,
+    pub(super) unread: usize,
+}
+
+impl<'p> Batch<'p> {
+    /// A batch of `nodes` of planned phase `planned` with `work` to do.
+    pub(super) fn new(planned: usize, nodes: Vec<&'p str>, work: Work<'p>) -> Self {
+        Self {
+            planned,
+            nodes,
+            queue: VecDeque::from([work]),
+            open: HashMap::new(),
+            loads: Vec::new(),
+            windows: VecDeque::new(),
+            provided: HashMap::new(),
+            later: HashMap::new(),
+            windowed: std::collections::HashSet::new(),
+            recompute: false,
+        }
+    }
+
+    /// Whether the next window of its dispatch can be handed to the coordinator now.
+    pub(super) fn wants_window(&self) -> bool {
+        !self.windows.is_empty() && self.loads.len() < window::LOADED
+    }
+
+    /// Whether `node`, a node of a dispatch loaded in windows, has nothing left to read in
+    /// the window `tag` is of: a step of that window that reads it has what it needs of it.
+    pub(super) fn read_in_window(&self, tag: barca_engine::coordinator::Tag, node: &str) -> bool {
+        self.windowed.contains(node)
+            && self
+                .loads
+                .iter()
+                .find(|load| load.tags.contains(&tag))
+                .is_some_and(|load| {
+                    !load
+                        .tags
+                        .iter()
+                        .any(|t| self.open.get(t).is_some_and(|base| base == node))
+                })
+    }
+
+    /// `tag` was read. Returns its load's tags when it was the last of them, to release, and
+    /// whether its node `base` has no step left in this dispatch.
+    pub(super) fn read(
+        &mut self,
+        tag: barca_engine::coordinator::Tag,
+        base: &str,
+    ) -> (Option<Vec<barca_engine::coordinator::Tag>>, bool) {
+        self.open.remove(&tag);
+        let mut release = None;
+        if let Some(at) = self.loads.iter().position(|load| load.tags.contains(&tag)) {
+            self.loads[at].unread = self.loads[at].unread.saturating_sub(1);
+            if self.loads[at].unread == 0 {
+                release = Some(self.loads.remove(at).tags);
+            }
+        }
+        let over = !self.later.contains_key(base) && !self.open.values().any(|b| b == base);
+        (release, over)
+    }
+
     /// Whether the run, stopping at planned phase `stop_at`, does no more of this batch's work.
     pub(super) fn past(&self, stop_at: Option<usize>) -> bool {
         stop_at.is_some_and(|stop| self.planned > stop)

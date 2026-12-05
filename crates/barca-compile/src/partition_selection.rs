@@ -150,11 +150,11 @@ impl PartitionSelection {
                 .filter(|selected| {
                     selected
                         .iter()
-                        .all(|(dim, value)| key.0.get(dim).is_none_or(|v| v == value))
+                        .all(|(dim, value)| key.get(dim).is_none_or(|v| v == value))
                 })
                 .map(|selected| {
                     let mut selected = selected.clone();
-                    selected.extend(key.0.clone());
+                    selected.extend(key.to_map());
                     selected
                 })
                 .collect();
@@ -163,7 +163,7 @@ impl PartitionSelection {
             );
         }
         let mut narrowed = self.clone();
-        for (dim, value) in &key.0 {
+        for (dim, value) in key {
             narrowed
                 .dimensions
                 .insert(dim.clone(), BTreeSet::from([value.clone()]));
@@ -178,11 +178,11 @@ impl PartitionSelection {
         match &self.exact_keys {
             // Parsed keys are sorted and have identical dimension names. Full keys use a
             // logarithmic lookup, even for thousands of scattered failures.
-            Some(keys) if self.dimensions.keys().all(|d| key.0.contains_key(d)) => keys
+            Some(keys) if self.dimensions.keys().all(|d| key.contains_key(d)) => keys
                 .binary_search_by(|selected| {
                     selected
                         .iter()
-                        .map(|(d, v)| v.cmp(&key.0[d]))
+                        .map(|(d, v)| v.cmp(&key[d]))
                         .find(|order| !order.is_eq())
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
@@ -190,12 +190,12 @@ impl PartitionSelection {
             Some(keys) => keys.iter().any(|selected| {
                 selected
                     .iter()
-                    .all(|(dim, value)| key.0.get(dim).is_none_or(|v| v == value))
+                    .all(|(dim, value)| key.get(dim).is_none_or(|v| v == value))
             }),
             None => self
                 .dimensions
                 .iter()
-                .all(|(dim, values)| key.0.get(dim).is_none_or(|v| values.contains(v))),
+                .all(|(dim, values)| key.get(dim).is_none_or(|v| values.contains(v))),
         }
     }
 

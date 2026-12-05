@@ -8,6 +8,28 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **A cold run over many partition keys holds a third less memory and finishes sooner
+  (#655).** A step of 200,000 keys was handed to the coordinator whole, and every key's item
+  and result were kept until its node was over. A dispatch of more than 10,000 steps is now
+  loaded a window at a time (at least 10,000 steps and twice as many independent groups of
+  steps as the workers take at once; two windows held), and a window's items and results are
+  released when its steps are over. A partition key's dimensions are one shared allocation
+  instead of a map in each place the key is held, and the coordinator reads one weight for
+  the keys of a batched call instead of adding up all of them each time it looks for a step
+  to start. Measured on one machine (release builds, 4 workers, calls of 1,000 keys,
+  `benchmarks/RESULTS.md`): 200,000 keys of a two-step chain from scratch take 43.5-46.5 s
+  and 1,100-1,120 MiB of coordinator memory, against 51.7-55.7 s and 1,689-1,749 MiB; 50,000
+  keys 350-362 MiB against 486-503. Outputs, run hashes, batch grouping, attempts, progress
+  and what is recorded are unchanged, and so are warm runs (one changed key at 200,000 keys:
+  15 ms of coordinator CPU, 15 MiB). Not fixed: memory still grows with the keys, by about
+  2.5 KiB a step instead of 4.2, because each key's decision, result and terminal record are
+  still held to the end of the run. For a dispatch cut into windows, a step of a later phase
+  that reads the windowed node key for key starts when that node is over instead of beside
+  it, and step weights are ordered within the windows loaded. The merge gate now fails when
+  a cold run's peak grows by more than 3.8 KiB a step between 5,000 and 50,000 keys.
+
 ## 0.56.0 (2026-12-04)
 
 ### Performance

@@ -625,6 +625,41 @@ The one-key case stopped at 50,000 keys: the run was started with a 20 ms coordi
 and the second sample was 22.1 ms (the merge gate's limit for this case is 40 ms). One key
 changed at 200,000 was therefore not measured in this pass.
 
+#### Cold runs after #655 (2026-12-04)
+
+The `seed` case again, on 0.56.0 (`22b72c86`) and on the branch of #655, which hands a
+dispatch of more than 10,000 steps to the coordinator a window at a time, keeps a partition
+key's dimensions in one shared allocation and reads one weight for the keys of a batched call.
+`cargo build --release`, 4 workers (`BARCA_POOL_SIZE=4`), calls of 1,000 keys, the two builds
+run in turn, load 4 to 8. Ranges are over two to five runs.
+
+| Keys (steps) | Build | Wall | Coordinator CPU | Coordinator peak |
+|---:|---|---:|---:|---:|
+| 50,000 (100,001) | 0.56.0 | 10.5-10.9 s | 13.4-13.7 s | 486-503 MiB |
+| 50,000 (100,001) | #655 | 9.4-10.3 s | 11.8-12.4 s | 350-362 MiB |
+| 200,000 (400,001) | 0.56.0 | 51.7-55.7 s | 65.3-70.2 s | 1,689-1,749 MiB |
+| 200,000 (400,001) | #655 | 43.5-46.5 s | 57.6-60.9 s | 1,100-1,120 MiB |
+
+From 50,000 to 200,000 keys the peak grows by 4.1-4.3 KiB a step on 0.56.0 and 2.5-2.6 on
+the branch (8.3 and 5.2 KiB a key of this two-step chain). One run of each build at 50,000
+keys taken while another build was compiling (13.6 s and 16.8 s) is left out of the ranges.
+The parts, at 200,000 keys, one or two runs each: keys alone (the windows turned off) 46.8-49.5 s
+and 1,543-1,583 MiB; keys and windows 54.8-57.9 s and 1,109-1,125 MiB, the windows costing
+time because smaller loads made the coordinator add up its workers' leases more often; with
+that sum read from one key of a call, the row above.
+
+Warm runs on the branch, 200,000 keys: one key changed (3 runs) 0.32-0.43 s, 14.9-15.2 ms of
+coordinator CPU, 14.9-15.1 MiB; unchanged 0.30 s, 11.1 ms, 14.9 MiB. On 0.56.0 the same day:
+0.32-0.34 s, 13.3-14.9 ms, 14.9-15.3 MiB; unchanged 0.30 s, 11.5 ms, 15.0 MiB.
+
+What is still held for every key (heap at the end of a cold run of 20,000 keys, 40,001 steps,
+75.7 MB, by `dhat`): 32 MB the results the terminal record is written from (each step's
+output reference, attempts, CPU and memory, clock times and call), 11.6 MB coordinator tables
+that keep their size after their items are released, 10.5 MB run hashes, 9.2 MB the cost
+model's per-key estimates, 4.2 MB the hashes pinned against collection, 4 MB the sensor's
+keys. Writing the terminal record then takes about 0.5 kB a step more (199 MB against 150 MB
+at 100,001 steps).
+
 `benchmarks/partition_scaling/bench.sh` (load 10): 2,000 keys cold 0.94 s / 56 MB, warm 0.05 s /
 23 MB; 20,000 keys cold 7.40 s / 424 MB, warm 0.14 s / 95 MB. With half the keys failing: 2,000
 keys 0.87 s, then 0.48 s; 20,000 keys 5.84 s / 389 MB, then 2.12 s / 315 MB.

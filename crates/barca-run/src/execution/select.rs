@@ -146,12 +146,7 @@ pub(super) async fn seed_fresh_inputs(
         let keys = match incremental.filters.get(step.step_id.base_id()) {
             Some((dim, keys)) if step.partition_keys.is_empty() => keys
                 .iter()
-                .map(|v| {
-                    barca_model::PartitionKey(std::collections::BTreeMap::from([(
-                        dim.clone(),
-                        v.clone(),
-                    )]))
-                })
+                .map(|v| barca_model::PartitionKey::single(dim.clone(), v.clone()))
                 .collect(),
             _ => step.partition_keys.clone(),
         };

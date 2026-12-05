@@ -343,7 +343,7 @@ impl Incremental {
                 }
                 if let Some((dim, values)) = self.filters.get(id) {
                     step.partition_keys
-                        .retain(|k| k.0.get(dim).is_some_and(|v| values.contains(v)));
+                        .retain(|k| k.get(dim).is_some_and(|v| values.contains(v)));
                 }
                 true
             });
@@ -457,7 +457,7 @@ impl Incremental {
         match self.changes.get(base) {
             Some(Change::Fresh) => true,
             Some(Change::Keys(dim, values)) => key
-                .and_then(|k| k.0.get(dim))
+                .and_then(|k| k.get(dim))
                 .is_some_and(|v| !values.contains(v)),
             _ => false,
         }
@@ -482,9 +482,7 @@ impl Incremental {
                     .keys()
                     .ok()?
                     .iter()
-                    .map(|v| {
-                        PartitionKey(std::collections::BTreeMap::from([(dim.clone(), v.clone())]))
-                    })
+                    .map(|v| PartitionKey::single(dim.clone(), v.clone()))
                     .collect(),
             );
         }
@@ -493,13 +491,13 @@ impl Incremental {
                 values
                     .iter()
                     .map(|v| {
-                        PartitionKey(std::collections::BTreeMap::from([(
+                        PartitionKey::single(
                             dim.clone(),
                             match v {
                                 barca_model::model::PartitionValue::Str(v) => v.clone(),
                                 barca_model::model::PartitionValue::Int(v) => v.to_string(),
                             },
-                        )]))
+                        )
                     })
                     .collect(),
             ),
@@ -590,7 +588,7 @@ impl Incremental {
             };
             for dim in self.templates[base].pending_partitions.keys() {
                 if !node.decl.inherited_partitions.contains(dim)
-                    && let Some(value) = key.0.get(dim)
+                    && let Some(value) = key.get(dim)
                 {
                     selected
                         .entry(source_id.to_owned())

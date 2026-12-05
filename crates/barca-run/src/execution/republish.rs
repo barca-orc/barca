@@ -123,7 +123,8 @@ pub(super) async fn republish_sinks<'p>(
         .filter_map(|(id, sinks)| {
             let output = session.state.results.outputs.get(id)?;
             let node = dag.get_node(recover::base_of(id))?;
-            let partition: BTreeMap<String, String> = barca_model::StepId::parse(id).partition.0;
+            let partition: BTreeMap<String, String> =
+                barca_model::StepId::parse(id).partition.to_map();
             Some(serde_json::json!({
                 "node_id": id,
                 "path": output.path,

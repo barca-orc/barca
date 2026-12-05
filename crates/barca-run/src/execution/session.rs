@@ -125,6 +125,11 @@ pub(super) struct RunState {
     pub(super) step_failure_phase: Option<barca_compile::dispatch::ErrorPhase>,
     pub(super) failed_bases: std::collections::HashSet<String>,
     pub(super) skipped_bases: std::collections::HashSet<String>,
+    /// The nodes a key of which ran and was read, and those in `skipped_bases` only because
+    /// the keys read so far were all skipped: a node loaded in windows (`window`) is read a
+    /// window at a time, and is skipped only if no window ran a key of it.
+    pub(super) ran_bases: std::collections::HashSet<String>,
+    pub(super) key_skipped_bases: std::collections::HashSet<String>,
     /// The keys whose step failed, by base (`PartitionKey::suffix`), and whether a step failed
     /// whole (a run with one target stops at that; a failed key stops only what reads it, #764).
     pub(super) failed_keys: blocked::Keys,

@@ -135,33 +135,88 @@ pub enum PartitionValue {
 
 /// A partition coordinate — maps dimension names to values, deterministically ordered.
 /// This is the *runtime* partition identity for a step, not the declaration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PartitionKey(pub BTreeMap<String, String>);
+///
+/// One shared, immutable slice of `(dimension, value)` pairs sorted by dimension: a copy is a
+/// reference count, and a key costs its two strings and one small allocation. A run holds
+/// every key of a partitioned step several times over (the plan, the decided phase, the
+/// coordinator's items); as a `BTreeMap` each copy was a 544-byte tree node of its own (#655).
+/// It reads as a map does (`get`, `iter`, `keys`, `key["dim"]`) and is written as one in JSON.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct PartitionKey(Option<Arc<[(String, String)]>>);
 
 impl PartitionKey {
     pub fn empty() -> Self {
-        Self(BTreeMap::new())
+        Self(None)
+    }
+
+    /// The key of one dimension.
+    pub fn single(dim: impl Into<String>, value: impl Into<String>) -> Self {
+        Self(Some(Arc::from([(dim.into(), value.into())])))
+    }
+
+    fn pairs(&self) -> &[(String, String)] {
+        self.0.as_deref().unwrap_or(&[])
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.is_none()
+    }
+
+    /// How many dimensions the key has.
+    pub fn len(&self) -> usize {
+        self.pairs().len()
+    }
+
+    /// The key's value for `dim`.
+    pub fn get(&self, dim: &str) -> Option<&String> {
+        let pairs = self.pairs();
+        pairs
+            .binary_search_by(|(d, _)| d.as_str().cmp(dim))
+            .ok()
+            .map(|at| &pairs[at].1)
+    }
+
+    pub fn contains_key(&self, dim: &str) -> bool {
+        self.get(dim).is_some()
+    }
+
+    /// The `(dimension, value)` pairs, in dimension order.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&String, &String)> + ExactSizeIterator {
+        self.pairs().iter().map(|(d, v)| (d, v))
+    }
+
+    /// The dimensions, in order.
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &String> + ExactSizeIterator {
+        self.pairs().iter().map(|(d, _)| d)
+    }
+
+    /// The values, in dimension order.
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &String> + ExactSizeIterator {
+        self.pairs().iter().map(|(_, v)| v)
+    }
+
+    /// The key as a map of its own.
+    pub fn to_map(&self) -> BTreeMap<String, String> {
+        self.pairs().iter().cloned().collect()
     }
 
     /// The canonical suffix string: `"k1=v1,k2=v2"`. Empty string if no partitions.
     pub fn suffix(&self) -> String {
-        if self.0.is_empty() {
-            return String::new();
+        let mut out = String::new();
+        for (i, (k, v)) in self.pairs().iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(k);
+            out.push('=');
+            out.push_str(v);
         }
-        self.0
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(",")
+        out
     }
 
     /// Format as `"base[k1=v1,k2=v2]"` or just `"base"` if empty.
     pub fn display_id(&self, base: &str) -> String {
-        if self.0.is_empty() {
+        if self.is_empty() {
             base.to_string()
         } else {
             format!("{base}[{}]", self.suffix())
@@ -203,16 +258,93 @@ impl PartitionKey {
                     ""
                 };
             }
-            (base, PartitionKey(map))
+            (base, PartitionKey::from(map))
         } else {
             (id, PartitionKey::empty())
         }
     }
 }
 
+impl From<BTreeMap<String, String>> for PartitionKey {
+    fn from(map: BTreeMap<String, String>) -> Self {
+        if map.is_empty() {
+            return Self(None);
+        }
+        Self(Some(map.into_iter().collect()))
+    }
+}
+
 impl From<HashMap<String, String>> for PartitionKey {
     fn from(map: HashMap<String, String>) -> Self {
-        Self(map.into_iter().collect())
+        map.into_iter().collect()
+    }
+}
+
+/// As a map collects: sorted by dimension, and the last value of a repeated dimension wins.
+impl FromIterator<(String, String)> for PartitionKey {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(pairs: I) -> Self {
+        let mut pairs: Vec<(String, String)> = pairs.into_iter().collect();
+        match pairs.len() {
+            0 => return Self(None),
+            1 => {}
+            _ => {
+                // Stable, so of two equal dimensions the later one is kept below.
+                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                pairs.reverse();
+                pairs.dedup_by(|later, kept| later.0 == kept.0);
+                pairs.reverse();
+            }
+        }
+        Self(Some(pairs.into()))
+    }
+}
+
+impl<'a> IntoIterator for &'a PartitionKey {
+    type Item = (&'a String, &'a String);
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (String, String)>,
+        fn(&'a (String, String)) -> (&'a String, &'a String),
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.pairs().iter().map(|(d, v)| (d, v))
+    }
+}
+
+/// `key["dim"]`, as a map: panics when the key has no such dimension.
+impl std::ops::Index<&str> for PartitionKey {
+    type Output = String;
+
+    fn index(&self, dim: &str) -> &String {
+        self.get(dim).expect("no such partition dimension")
+    }
+}
+
+impl std::ops::Index<&String> for PartitionKey {
+    type Output = String;
+
+    fn index(&self, dim: &String) -> &String {
+        &self[dim.as_str()]
+    }
+}
+
+impl fmt::Debug for PartitionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PartitionKey(")?;
+        f.debug_map().entries(self.iter()).finish()?;
+        f.write_str(")")
+    }
+}
+
+impl Serialize for PartitionKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for PartitionKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        BTreeMap::<String, String>::deserialize(deserializer).map(Self::from)
     }
 }
 
@@ -436,4 +568,106 @@ pub fn kind_str(kind: Option<NodeKind>) -> String {
         None => "unknown",
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod partition_key_tests {
+    use super::*;
+
+    fn key(pairs: &[(&str, &str)]) -> PartitionKey {
+        pairs
+            .iter()
+            .map(|(d, v)| (d.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_key_is_sorted_by_dimension_however_it_is_made() {
+        let from_pairs = key(&[("tier", "1"), ("region", "us")]);
+        let from_hash = PartitionKey::from(HashMap::from([
+            ("tier".to_string(), "1".to_string()),
+            ("region".to_string(), "us".to_string()),
+        ]));
+        let from_tree = PartitionKey::from(BTreeMap::from([
+            ("region".to_string(), "us".to_string()),
+            ("tier".to_string(), "1".to_string()),
+        ]));
+        assert_eq!(from_pairs, from_hash);
+        assert_eq!(from_pairs, from_tree);
+        assert_eq!(from_pairs.suffix(), "region=us,tier=1");
+        assert_eq!(from_pairs.display_id("f.py:a"), "f.py:a[region=us,tier=1]");
+        assert_eq!(from_pairs.keys().collect::<Vec<_>>(), ["region", "tier"]);
+        assert_eq!(from_pairs.values().collect::<Vec<_>>(), ["us", "1"]);
+        assert_eq!(from_pairs.len(), 2);
+        assert_eq!(from_pairs.to_map(), from_tree.to_map());
+    }
+
+    #[test]
+    fn a_repeated_dimension_keeps_its_last_value_as_a_map_does() {
+        let k = key(&[("a", "1"), ("b", "2"), ("a", "3")]);
+        assert_eq!(k.suffix(), "a=3,b=2");
+    }
+
+    #[test]
+    fn it_reads_as_a_map() {
+        let k = key(&[("region", "us"), ("tier", "1")]);
+        assert_eq!(k.get("region").map(String::as_str), Some("us"));
+        assert_eq!(k.get("zone"), None);
+        assert!(k.contains_key("tier") && !k.contains_key("t"));
+        assert_eq!(k["tier"], "1");
+        let pairs: Vec<(&String, &String)> = (&k).into_iter().collect();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(k.iter().next_back().map(|(d, _)| d.as_str()), Some("tier"));
+    }
+
+    #[test]
+    fn no_dimension_is_the_empty_key_whatever_it_was_made_from() {
+        for empty in [
+            PartitionKey::empty(),
+            PartitionKey::default(),
+            PartitionKey::from(BTreeMap::new()),
+            PartitionKey::from(HashMap::new()),
+            key(&[]),
+            PartitionKey::parse_from_id("f.py:a").1,
+        ] {
+            assert!(empty.is_empty());
+            assert_eq!(empty, PartitionKey::empty());
+            assert_eq!(empty.suffix(), "");
+            assert_eq!(empty.display_id("f.py:a"), "f.py:a");
+            assert_eq!(empty.len(), 0);
+        }
+    }
+
+    #[test]
+    fn it_is_written_and_read_as_a_json_object_in_dimension_order() {
+        let k = key(&[("tier", "1"), ("region", "us")]);
+        let json = serde_json::to_string(&k).unwrap();
+        assert_eq!(json, r#"{"region":"us","tier":"1"}"#);
+        assert_eq!(serde_json::from_str::<PartitionKey>(&json).unwrap(), k);
+        assert_eq!(
+            serde_json::from_str::<PartitionKey>(r#"{"tier":"1","region":"us"}"#).unwrap(),
+            k
+        );
+        assert_eq!(serde_json::to_string(&PartitionKey::empty()).unwrap(), "{}");
+        assert!(
+            serde_json::from_str::<PartitionKey>("{}")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            format!("{k:?}"),
+            r#"PartitionKey({"region": "us", "tier": "1"})"#
+        );
+    }
+
+    #[test]
+    fn a_copy_shares_the_key() {
+        let k = PartitionKey::single("region", "us");
+        let copy = k.clone();
+        assert!(std::ptr::eq(
+            k.get("region").unwrap(),
+            copy.get("region").unwrap()
+        ));
+        assert_eq!(std::mem::size_of::<PartitionKey>(), 16);
+    }
 }

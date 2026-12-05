@@ -52,7 +52,7 @@ pub(crate) fn work_of<'a>(
     }
     if spec.by_partition {
         for (param, path, dim) in &spec.keyed_sources {
-            if let Some(key) = item.step_id.partition.0.get(dim) {
+            if let Some(key) = item.step_id.partition.get(dim) {
                 inputs.push((
                     param.as_str(),
                     Input::Keyed {

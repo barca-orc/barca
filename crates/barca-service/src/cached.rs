@@ -87,7 +87,7 @@ fn keys(
             .first()
             .is_some_and(|k| dims.keys().all(|d| k.contains_key(d)))
     {
-        return Ok(exact.iter().cloned().map(PartitionKey).collect());
+        return Ok(exact.iter().cloned().map(PartitionKey::from).collect());
     }
     if dims.is_empty() {
         return Ok(vec![PartitionKey::empty()]);
@@ -107,7 +107,7 @@ fn keys(
                     .collect(),
                 _ => known
                     .iter()
-                    .filter_map(|k| k.0.get(dim).cloned())
+                    .filter_map(|k| k.get(dim).cloned())
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect(),
@@ -117,7 +117,7 @@ fn keys(
     }
     let mut out: Vec<_> = crate::planner::expand_partition_combos(&domains)
         .into_iter()
-        .map(|k| PartitionKey(k.into_iter().collect()))
+        .map(PartitionKey::from_iter)
         .filter(|k| selection.is_none_or(|s| s.matches(k)))
         .collect();
     // Unknown dimensions must not invent combinations not recorded unless explicitly selected.
@@ -1036,6 +1036,6 @@ mod tests {
             .collect();
         let selected = keys(&dims, Some(&selection), std::iter::empty()).unwrap();
         assert_eq!(selected.len(), 1000);
-        assert!(selected.iter().all(|k| k.0["a"] == k.0["b"]));
+        assert!(selected.iter().all(|k| k["a"] == k["b"]));
     }
 }

@@ -126,6 +126,10 @@ manifests keep this shape and which crates link libsql.
 5. **Execute.** Steps that need to run go on a ready queue. A pool of Python workers, one per
    CPU by default (`BARCA_POOL_SIZE` or `[execution] pool_size` overrides, capped at the
    capacity when `weight=` steps set a smaller one), takes them over a Unix domain socket.
+   A dispatch of more than 10,000 steps is put there a window at a time (at least 10,000
+   steps; two windows held), and a window's items are released when its steps are over, so
+   the coordinator's share of a cold run does not grow with every key; a step of a later
+   phase that reads such a node key for key then starts when the node is over.
 6. **Record.** Each finished step is written to the metadata database as it finishes, and the
    run row is closed at the end. With a remote store, artifacts are uploaded in the background
    by the transfer helper, a step is recorded once its upload is confirmed (when the run

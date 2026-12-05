@@ -228,6 +228,15 @@ async fn collect_failures(
         .filter(|id| coord.output(**id).is_some())
         .map(|id| coord.item(*id).step_id.base_id())
         .collect();
+    // A node is read once for each window it was loaded in (`window`): a key of it that ran
+    // in any of them makes it a node that ran, whichever window is read first.
+    for base in &ran {
+        if session.state.ran_bases.insert(base.to_string())
+            && session.state.key_skipped_bases.remove(*base)
+        {
+            session.state.skipped_bases.remove(*base);
+        }
+    }
     let mut keyed: std::collections::HashSet<String> = std::collections::HashSet::new();
     for &item_id in items.iter().filter(|id| coord.was_skipped(**id)) {
         let item = coord.item(item_id);
@@ -281,8 +290,11 @@ async fn collect_failures(
         keyed.insert(base);
     }
     for base in keyed {
-        if !ran.contains(base.as_str()) && !session.state.failed_bases.contains(&base) {
-            session.state.skipped_bases.insert(base);
+        if !session.state.ran_bases.contains(&base)
+            && !session.state.failed_bases.contains(&base)
+            && session.state.skipped_bases.insert(base.clone())
+        {
+            session.state.key_skipped_bases.insert(base);
         }
     }
 
@@ -393,7 +405,11 @@ pub(super) async fn collect_closed(
         // loaded beside its input can be over before it (its keys are a part of the input's).
         let upstream = dag.upstream(&base);
         open.work += upstream.len() as u64;
-        let unread = upstream.into_iter().any(|up| open.nodes.contains(up));
+        // A node loaded in windows stays open until its last window is read; what reads it
+        // in one window waits for that window's steps of it only (#655).
+        let unread = upstream
+            .into_iter()
+            .any(|up| open.nodes.contains(up) && !batches[at].read_in_window(tag, up));
         if unread {
             held.push(tag);
             continue;
@@ -406,13 +422,13 @@ pub(super) async fn collect_closed(
         }
         open.read += 1;
         let batch = &mut batches[at];
-        batch.open.remove(&tag);
-        if !batch.recompute {
+        let (release, over) = batch.read(tag, &base);
+        if !batch.recompute && over {
             open.nodes.remove(&base);
             frontier.finish(&base);
         }
-        if batch.open.is_empty() {
-            coord.release(&std::mem::take(&mut batch.load));
+        if let Some(tags) = release {
+            coord.release(&tags);
         }
     }
     Ok(failed_in)

@@ -457,9 +457,8 @@ pub fn evaluate_labels_blocking(
             let id = format!("node[{k}]");
             barca_model::model::PartitionKey::parse_from_id(&id)
                 .1
-                .0
-                .into_iter()
-                .map(|(d, v)| (d, serde_json::Value::String(v)))
+                .iter()
+                .map(|(d, v)| (d.clone(), serde_json::Value::String(v.clone())))
                 .collect()
         })
         .collect();
