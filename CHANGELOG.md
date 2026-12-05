@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.57.0 (2026-12-05)
+
 ### Features
 
 - **Opt in: the small results of a partitioned asset are packed into pack files (#1218).** A
