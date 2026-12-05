@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-12-04, after v0.56.0; release milestones reconciled through 0.57.0. The pinned
+Last updated: 2026-12-05, after v0.57.0; release milestones reconciled through 0.57.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -143,12 +143,21 @@ leased to one worker, so one asset is 50 ms where it was 57 (47 on 0.39.4) and 5
 50 ms are 1.76 s where they were 2.18; the merge gate now checks a worker's start and a
 fan-out's balance.
 
-**0.57.0, the core at scale.** barca's first promise is that a command costs almost nothing
-when nothing changed, and that holds at small sizes (seven steps: 8 ms unchanged on 0.56.0) and
-not at large ones. A no-op `get` in a few seconds on a project of 200,000 steps (#1160, not
-measured since 0.48.0), cold work in bounded windows in the coordinator (#655), a cold
-inspection read that does not hold every key (#656), pack files for small results (#1218),
-and the waits left in #1192.
+**0.57.0, the core at scale (shipped 2026-12-05).** barca's first promise is that a command
+costs almost nothing when nothing changed. Measured again on a generated project of 200,000
+steps, a no-op `get` already took 0.15 to 0.2 s on 0.56.0 (#1160: the 20 s were of 0.46.2,
+with an object store and `capacity = 1`, which were not reproduced); a worker now takes at
+most four sensors at a time. A cold status read stays near 30 MiB at any number of keys and
+one missing artifact no longer expands every key (#656). A cold run over 200,000 keys is
+loaded in windows and peaks at 1.1 GiB where it took 1.7 (#655). `barca gc` packs the small
+results of a partitioned asset into pack files, opt in with `[cache] pack_small` (#1218).
+The merge gate checks each. Not done, and each issue stays open: a cold run's memory still
+grows with its keys, about 2.5 KiB a step (#655); status still predicts every key after a
+code edit, a failed key or a change of the key set, and for a graph with an unpartitioned
+asset, a task, a cutoff, a remote store or a server's ledger, and `--dry-run` does the same
+(#656); an environment with a store or a server is never packed, and packing is off by
+default (#1218); the backup still copies and hashes the whole database (#1160); the waits
+left in #1192 were not started.
 
 **0.58.0, working against a cache ([#1220](https://github.com/barca-orc/barca/issues/1220)).**
 A last-known SQL view for a partitioned asset whose key source is stale, `barca try` (one
@@ -158,7 +167,9 @@ design pass first, and has no milestone until that is done.
 **Not scheduled.** The two open gaps of shared in-flight steps (#654: a cancelled owner, the
 durable handoff), one trace per step (#845), the measurements of time outside the steps
 (#951), removing old history while runs that are not the server's are active (#1082),
-a dry run that evaluates sensors (#1160; the rest of that issue is 0.57.0),
+a dry run that evaluates sensors and the backup's local copy (#1160), the waits left in a
+from-scratch run (#1192), memory that grows with the keys of a cold run (#655), the full
+prediction behind status (#656), packs with a remote store (#1218),
 splitting batches by memory and reordering the queue (#1152 items 3 and 4), and the
 scheduler liveness validation (#1087). Each stays open without a milestone, except #1087,
 which keeps 0.46.1's.
@@ -228,7 +239,7 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.55.0 | 2026-12-04 | `barca serve --timezone` on the 2026f zone database, about 1.7 MB less memory in every process and the memory gate back at 19,531 KiB; every benchmark re-measured, with a scale suite | #1231, #1234, #1236 |
 | 0.55.1 | 2026-12-04 | Cleanup inside the crates, no features; the from-scratch regression of 0.54.0 on a large unpartitioned DAG; a size check beside a starting worker | #1239, #1237, #1249 |
 | 0.56.0 | 2026-12-04 | Opaque content: the coordinator, the graph, the plan and the engine loop stop naming Python (structure and content, stages 1 to 3). No surface change. The fixed cost of a run back near 0.39.4's | #1205 (stages 1 to 3), #1253 |
-| 0.57.0 | planned | The core at scale: a no-op command in seconds on a large project, bounded windows in the coordinator, a bounded cold inspection read, pack files, the waits left between steps | #1160, #1218, #655, #656 (the rest), #1192 (the rest) |
+| 0.57.0 | 2026-12-05 | The core at scale: a no-op command measured and gated at 200,000 steps, a cold run loaded in windows, a cold status read that holds no per-key state, opt-in pack files for small results | #1160, #655, #656, #1218 (a part of each) |
 | 0.58.0 | planned, no milestone yet | Working against a cache: a last-known SQL view, `barca try`, `barca status --disk` | #1220 (items 1 and 3) |
 
 The milestone is the authoritative assignment. Tickets that missed an earlier milestone have
