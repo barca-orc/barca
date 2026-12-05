@@ -38,7 +38,7 @@ const FILE_CHECKERS: usize = 16;
 /// Whether every path is a regular file, checked on up to [`FILE_CHECKERS`] threads. The
 /// first missing file stops the others.
 fn all_files(paths: &[String]) -> bool {
-    let is_file = |path: &String| std::path::Path::new(path).is_file();
+    let is_file = |path: &String| barca_model::packs::is_file(path);
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(FILE_CHECKERS);
@@ -75,7 +75,7 @@ fn source_matches(proof: &Proof) -> bool {
     if !source.valid() || !source.matches(&output.path, Some(hash)) {
         return false;
     }
-    let Ok(mut file) = std::fs::File::open(&output.path) else {
+    let Ok(mut file) = barca_model::packs::open(&output.path) else {
         return false;
     };
     let mut digest = Sha256::new();

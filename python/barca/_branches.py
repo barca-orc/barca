@@ -171,6 +171,10 @@ def _read(artifact: dict, source_file: str) -> Any:
         # What `_artifacts.deserialize` gives for a local json artifact (the same parser on
         # the same bytes; `json.dump` writes ASCII), read with as few calls as it takes: a
         # fan-out of thousands of small branches spends its time here, mostly opening files.
+        if ".pack#" in path:
+            from barca._artifacts import deserialize
+
+            return deserialize(path, fmt)
         fd = os.open(path, os.O_RDONLY)
         try:
             chunks = []

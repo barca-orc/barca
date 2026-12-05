@@ -19,6 +19,14 @@ held[].bytes : integer
 held[].evictable : boolean
 held[].what : string
 limit_bytes : integer
+packs : object
+packs.packed_bytes : integer
+packs.packed_results : integer
+packs.packs_deleted : integer
+packs.packs_rewritten : integer
+packs.packs_written : integer
+packs.reclaimed_bytes : integer
+packs.skipped : null
 pressure : object
 pressure.budget_bytes : integer
 pressure.evictable_bytes : integer

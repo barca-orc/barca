@@ -159,7 +159,7 @@ pub async fn versions(
 
 /// Whether the artifact at `path` can be read here: a local file that exists, or a store URI.
 fn readable(path: &str) -> bool {
-    path.contains("://") || std::path::Path::new(path).is_file()
+    path.contains("://") || barca_model::packs::is_file(path)
 }
 
 /// Pin `name` to the materialization `choice` names. `db_path` must exist (initialized).

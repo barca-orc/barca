@@ -207,7 +207,8 @@ fn signed(item: Value) -> Result<Signed, SignFailure> {
 }
 
 fn read_json(path: &str) -> Result<Value, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("could not read {path}: {e}"))?;
+    let text = barca_model::packs::read_to_string(path)
+        .map_err(|e| format!("could not read {path}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("{path} is not valid JSON: {e}"))
 }
 
@@ -236,7 +237,7 @@ pub(crate) fn read_task_output(
 /// Read an artifact for display: a JSON artifact's value inline, metadata for binary formats.
 fn read_final_output(oref: &crate::dispatch::OutputRef) -> serde_json::Value {
     if oref.format == "json" {
-        std::fs::read_to_string(&oref.path)
+        barca_model::packs::read_to_string(&oref.path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| crate::results::artifact_metadata(oref))

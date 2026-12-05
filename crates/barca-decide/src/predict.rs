@@ -236,7 +236,7 @@ pub async fn explain_dag_with_hashes(
         for st in sources {
             let id = st.step_id.base_id();
             if let Some(last) = db::latest_success(cache, id).await
-                && std::path::Path::new(&last.output.path).exists()
+                && barca_model::packs::is_file(&last.output.path)
             {
                 all_outputs.insert(id.to_string(), last.output);
             }

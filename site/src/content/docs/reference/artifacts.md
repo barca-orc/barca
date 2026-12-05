@@ -23,6 +23,11 @@ names), in both the JSON `steps` entry and the `--agent` line (`... env SOURCE_C
 an artifact store, a step whose stored result (or an input it read) is not the copy that was
 recorded carries `artifact_mismatch: true` and a `warning` ([Remote Storage](/reference/remote-storage/)).
 
+The artifact path a result reports is a file you can open. For a small result of a partitioned
+asset that has been packed ([Disk Use: Small results are packed](/reference/disk/#small-results-are-packed)) that file is a copy
+written out under `.barca/sql-cache/unpacked/` when the command asked for it, so the path of one
+result can differ from one command to the next; its bytes do not.
+
 ## Recompute byte checks
 
 A step is meant to be a pure function of its code and inputs, so computing it again under the

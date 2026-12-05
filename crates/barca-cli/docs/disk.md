@@ -296,17 +296,116 @@ The step's `reason` is `evicted`. `barca status` shows the node as `stale` with 
 and `--dry-run` predicts `run` with reason `evicted`. A result the store holds is predicted
 `cached`: it costs a download, not a recompute.
 
+## Small results are packed
+
+A partitioned asset writes one file per key. At 100,000 keys of a few bytes each the cost is the
+number of files, not the bytes: every file takes a filesystem block and an inode, and deleting
+them is one unlink each. So barca packs them, the way git packs loose objects: a worker still
+writes one file per result, and later the results of an asset's keys that are small are copied
+into **pack files** (`.barca/artifacts/<asset>/packs/<id>.pack`), their rows are pointed at
+their place in the pack, and their files are deleted. Nothing is recomputed, and a packed result
+is read like any other (by a step, `barca get`, `barca status`, `barca sql`, `barca.get()`).
+
+What is packed:
+
+- a successful result of **one key of a partitioned asset** (not an unpartitioned asset's
+  result, a sensor's or a task's),
+- stored as **JSON or pickle** (parquet and CSV stay files: lazy readers open them by path),
+- of at most **16 KiB**,
+- whose file still holds the bytes its row records (a file changed by hand is left alone).
+
+When:
+
+- `barca gc` packs every such result, whatever the size limit says and also when `.barca/` is
+  under it. `barca gc --dry-run` counts them and packs nothing.
+- The check at the end of `barca get` and `barca run`, and after every run under `barca serve`,
+  packs an asset once it has gathered **1,000** such results that were recorded at least a
+  minute ago, within the same few seconds the eviction check may take; what is left goes on at
+  the next check. It prints one line on stderr when it packed something:
+  `[barca] packed 100000 small results (2.0 MB) into 25 pack files`. Results that were there
+  before barca first looked are counted by the next full measurement of `.barca/` (at most a
+  day later while under the limit) or packed by `barca gc`.
+
+A pack holds at most 4,096 results and 64 MiB, and is never changed after it is written. Results
+that are current (the newest of their key) and superseded ones go into different packs, so the
+superseded ones can be dropped together.
+
+Evicting a packed result marks its row and deletes nothing by itself; `evicted` lists it by its
+recorded place (`<pack>#<offset>+<length>.json`) and counts the bytes its entry takes in the
+pack. The same pass then gives the space back: a pack none of whose results is still held is
+deleted, and a pack less than half of whose bytes are still held is written again with only
+those (the second not while another process has a run in progress). So the space a packed
+eviction frees can be less than `evicted_bytes` until its pack is more than half dead.
+
+Beside a run: nothing is packed while another process has a run in progress on this `.barca/`
+(`packs.skipped` says `run <id> is in progress`), and the server keeps as files what its own runs
+in flight read or are about to write. A pass first writes the pack (a temporary file, synced,
+renamed), then points the rows at it in one transaction that checks again for a run, then
+deletes the files. Killed at any point, it leaves every result readable: either the rows still
+name the files, or they name a complete pack. What it leaves half done (a pack no row names, a
+`.<id>.pack.tmp`, files whose rows now name the pack) is a leftover of the first tier.
+
+Not packed, and how to turn it off:
+
+- An environment that has an artifact store (`BARCA_REMOTE_URI`) or reads a server's ledger is
+  never packed: its results are uploaded and fetched one file at a time. A result packed before
+  a store was configured stays readable on this machine and is not uploaded.
+- `[cache] pack_small = false` in `barca.toml`, or `BARCA_CACHE_PACK_SMALL=false` (which wins),
+  stops packing. Results already packed stay packed and readable, and are still evicted and
+  their packs reclaimed.
+
+```toml
+# barca.toml
+[cache]
+pack_small = false       # keep one file per result (default: true)
+```
+
+A recorded path is therefore not stable: a result recorded as a file may later be a place in a
+pack. `barca get` prints a file you can open either way: for a packed result it writes the
+bytes out under `.barca/sql-cache/unpacked/` (a leftover, evicted like a `sql-cache` copy once
+unused for five minutes) and prints that path; `-o value` reads the pack directly. `barca
+status`, `barca history` and the `barca.materializations` table show the recorded place. `barca
+sql` writes out the packed results of the views a query names, one file each, into the same
+directory: a query over a view of 100,000 packed keys writes 100,000 small files there until
+they are evicted. Query such an asset through `collect()` into one result when that matters.
+
+An older barca (0.56 and earlier) cannot read a packed result: it sees a cached result whose
+file is missing and computes it again, and its `barca gc` deletes pack files as files no row
+names. Set `pack_small = false` before packing anything if a project must go back.
+
+Measured (btrfs, NVMe, 2 assets of 100,000 keys, a 20-byte JSON result each):
+
+| | one file per result | after `barca gc` |
+|---|---|---|
+| files under `artifacts/` | 200,000 | 50 |
+| disk use of `artifacts/` (`du -sh`) | 782 MB | 31 MB |
+| the bytes themselves (`du --apparent-size`) | 3.8 MB | 31 MB |
+| `barca gc`: the pack pass | | 14.8 s (17.8 s for the whole command) |
+| `barca get` of both assets, everything cached | 0.43 s | 0.38 s |
+| reading one value (`barca get a --partition k=54321 -o value`) | 0.12 s | 0.12 s |
+| `rm -rf` of a copy of `artifacts/` | 6.5 s | under 0.01 s |
+
+A pack is larger than the bytes it holds: each result has a header line of 138 bytes (its run
+hash and digest), which for 20-byte results is most of the pack. The gain is in files and
+filesystem blocks.
+
 ## `barca gc`
 
-`barca gc` runs the same eviction now:
+`barca gc` runs the same eviction now, and packs small results ("Small results are packed"):
 
 ```bash
 barca gc --dry-run              # what would be evicted, per tier, and what it leaves
 barca gc                        # evict now, down to 80% of max_size
 barca gc --max-size 5GB         # a one-off tighter budget
 barca gc --max-size off         # no limit: every leftover and superseded result, nothing else
-barca gc --json                 # {size_bytes, limit_bytes, target_bytes, after_bytes, tiers, evicted, failed, held, ...}
+barca gc --json                 # {size_bytes, limit_bytes, target_bytes, after_bytes, tiers, evicted, failed, held, packs, ...}
 ```
+
+`packs` in the JSON is what the pack pass did: `packed_results` and `packed_bytes` (results
+moved into packs; under `--dry-run`, how many would be), `packs_written` (new packs and packs
+written again), `packs_rewritten`, `packs_deleted`, `reclaimed_bytes` (given back by deleting and
+rewriting packs) and `skipped` (why results were left as files, or `null`). The text output
+says the same in a line: `packed 200000 small results (4.0 MB) into 50 pack files`.
 
 GC JSON keeps `size_bytes` and `after_bytes` as physical totals including backups.
 `budget_before_bytes` and `budget_after_bytes` exclude `backup_bytes`; the limit and 80%

@@ -754,7 +754,15 @@ impl Reader<'_> {
         }
         let absolute = self.local_file(&stored)?;
         let mut source = "disk";
-        if !is_present(&absolute)? {
+        // A packed result (`barca_model::packs`) is a range of its pack, never fetched: with a
+        // separate store nothing is packed.
+        let packed = absolute.to_str().is_some_and(barca_model::packs::is_packed);
+        let present = if packed {
+            absolute.to_str().is_some_and(barca_model::packs::is_file)
+        } else {
+            is_present(&absolute)?
+        };
+        if !present {
             match self.recover(node, &stored, row).await? {
                 Recovered::Fetched => source = "store",
                 Recovered::Miss(reason) => return Ok(miss(reason)),
@@ -895,19 +903,30 @@ impl Reader<'_> {
         let snapshot = tempfile::Builder::new()
             .prefix("cached-")
             .tempdir_in(&staging)?;
-        let path = snapshot.path().join(
-            absolute
+        // A packed result's bytes are in its pack: the pack is what must be inside this
+        // environment, and the range is copied out of it (a pack is never changed, and a result
+        // in one is small) into a file whose name is not a range of a pack.
+        let range = absolute.to_str().and_then(barca_model::packs::packed);
+        let path = snapshot.path().join(match &range {
+            Some(r) => format!("{}+{}{}", r.offset, r.length, r.ext).into(),
+            None => absolute
                 .file_name()
-                .ok_or_else(|| BarcaError::Other("invalid artifact path".into()))?,
-        );
-        if let Ok(real) = absolute.canonicalize()
+                .ok_or_else(|| BarcaError::Other("invalid artifact path".into()))?
+                .to_os_string(),
+        });
+        let holder = range.map_or(absolute, |r| Path::new(r.pack));
+        if let Ok(real) = holder.canonicalize()
             && !real.starts_with(self.local_root)
         {
             return Err(BarcaError::Other(
                 "cached artifact resolves outside this environment".into(),
             ));
         }
-        match retain_inode(absolute, &path) {
+        let retained = match range {
+            Some(range) => range.read().and_then(|bytes| std::fs::write(&path, bytes)),
+            None => retain_inode(absolute, &path),
+        };
+        match retained {
             Ok(()) => Ok(Some((snapshot, path))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),

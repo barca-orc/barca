@@ -3,7 +3,8 @@ title: "barca gc"
 description: "Evict cached results to keep .barca/ under its size limit (experimental)."
 ---
 
-Evict eligible cached results toward `.barca/`'s size target (`[cache].max_size` or
+Pack the small results of partitioned assets into pack files
+([Small results are packed](/reference/disk/#small-results-are-packed)) and evict eligible cached results toward `.barca/`'s size target (`[cache].max_size` or
 `BARCA_CACHE_MAX_SIZE`, default 10% of the filesystem; see
 [Cache size](/reference/config/#cache-size)). barca already does this after every `get` and
 `run` once the limit is passed; `barca gc` does it now. Experimental.
@@ -19,7 +20,7 @@ barca gc --dry-run              # what would be evicted, per tier, and what it l
 barca gc                        # evict now, down to 80% of the limit
 barca gc --max-size 5GB         # a one-off tighter budget
 barca gc --max-size off         # only leftovers and superseded results, all of them
-barca gc --json                 # {size_bytes, limit_bytes, target_bytes, after_bytes, tiers, evicted, failed, restricted, dry_run}
+barca gc --json                 # {size_bytes, limit_bytes, target_bytes, after_bytes, tiers, evicted, failed, restricted, packs, dry_run}
 ```
 
 ```
@@ -29,7 +30,9 @@ would evict 4 files (1.4 MB), leaving 342 KB of 400 KB:
   least recently read        1 file     549 KB
 ```
 
-Each tier that has something to evict gets a line; `leftovers` and `held by the store` appear
+When small results were packed, a line says so first
+(`packed 200000 small results (4.0 MB) into 50 pack files`), and `packs` in the JSON has the
+counts; this happens whatever the limit says. Each tier that has something to evict gets a line; `leftovers` and `held by the store` appear
 the same way. Under the limit it prints one line, such as `nothing to evict: 284 KB of 3.4 GB`.
 
 The order is leftovers, superseded results, local copies the artifact store holds, then the

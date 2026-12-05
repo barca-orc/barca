@@ -2,8 +2,8 @@
 
 import hashlib
 import json
-from pathlib import Path
 
+from barca import _packs
 from barca._wire import same
 
 
@@ -62,7 +62,7 @@ def observe(value, previous):
     if not keyed or not previous or not previous.get("content_hash"):
         return summary
     try:
-        raw = Path(previous["path"]).read_bytes()
+        raw = _packs.read_any(previous["path"])
         if hashlib.sha256(raw).hexdigest() != previous["content_hash"]:
             return summary
         old = json.loads(raw)

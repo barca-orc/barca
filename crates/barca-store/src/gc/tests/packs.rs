@@ -1,0 +1,531 @@
+//! The pack pass on a real `.barca/`: what is packed, that every row still reads, what a pass
+//! leaves alone beside a run, eviction of packed results, and the recount.
+
+use super::*;
+use crate::gc::packs as pass;
+use barca_model::packs as model;
+
+/// A keyed result where a worker writes it (`<asset>/<hh>/<hash><ext>`), with its row.
+async fn keyed(f: &Fixture, node: &str, hash: &str, body: &[u8], created: &str) -> String {
+    keyed_as(f, node, hash, body, created, "json", ".json").await
+}
+
+async fn keyed_as(
+    f: &Fixture,
+    node: &str,
+    hash: &str,
+    body: &[u8],
+    created: &str,
+    format: &str,
+    ext: &str,
+) -> String {
+    let asset = node.split('[').next().unwrap().replace(':', "--");
+    let rel = format!(".barca/artifacts/{asset}/{}/{hash}{ext}", &hash[..2]);
+    let path = f.root().join(&rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, body).unwrap();
+    let _g = barca_db::db::db_guard().await;
+    let (_h, conn) = barca_db::db::open_conn(&f.db).await.unwrap();
+    conn.execute(
+        "INSERT INTO materializations (node_id, run_hash, artifact_path, artifact_format, \
+         artifact_size_bytes, status, created_at, output_hash) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 'success', ?6, ?7)",
+        libsql::params![
+            node,
+            hash,
+            rel.as_str(),
+            format,
+            body.len() as i64,
+            created,
+            barca_model::hash::sha256_hex(body)
+        ],
+    )
+    .await
+    .unwrap();
+    rel
+}
+
+/// (node id, recorded path, evicted) of every successful row, in id order.
+async fn recorded(f: &Fixture) -> Vec<(String, String, bool)> {
+    let _g = barca_db::db::db_guard().await;
+    let (_h, conn) = barca_db::db::open_conn(&f.db).await.unwrap();
+    let mut rows = conn
+        .query(
+            "SELECT node_id, artifact_path, evicted_at IS NOT NULL FROM materializations \
+             WHERE status = 'success' ORDER BY id",
+            (),
+        )
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        out.push((
+            row.get::<String>(0).unwrap(),
+            row.get::<String>(1).unwrap(),
+            row.get::<i64>(2).unwrap() != 0,
+        ));
+    }
+    out
+}
+
+/// The bytes at a recorded path of the fixture, loose or packed.
+fn bytes_at(f: &Fixture, recorded: &str) -> std::io::Result<Vec<u8>> {
+    model::read(&f.root().join(recorded).display().to_string())
+}
+
+fn body(i: usize) -> Vec<u8> {
+    format!("{{\"k\": {i}, \"v\": {}}}", i * 2).into_bytes()
+}
+
+fn pack_files(f: &Fixture, asset: &str) -> Vec<PathBuf> {
+    let dir = f.root().join(".barca/artifacts").join(asset).join("packs");
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+const OLD: &str = "2026-10-01 00:00:00";
+
+fn hash(i: usize) -> String {
+    barca_model::hash::sha256_hex(format!("run-{i}").as_bytes())
+}
+
+#[tokio::test]
+async fn gc_packs_small_keyed_results_and_every_row_still_reads() {
+    let f = Fixture::new().await;
+    let mut loose = Vec::new();
+    for i in 0..30 {
+        loose.push(keyed(&f, &format!("p.py:a[k={i}]"), &hash(i), &body(i), OLD).await);
+    }
+    let h = hash(100);
+    let pickled = keyed_as(
+        &f,
+        "p.py:a[k=p]",
+        &h,
+        b"\x80\x04K\x01.",
+        OLD,
+        "pickle",
+        ".pkl",
+    )
+    .await;
+    // What a pass leaves as files: a large result, a result that is not one key of a
+    // partitioned asset, a parquet one, one whose file is not what its row records, and one
+    // whose row is marked evicted.
+    let large = keyed(&f, "p.py:a[k=large]", &hash(101), &vec![b'1'; 20_000], OLD).await;
+    let whole = keyed(&f, "p.py:whole", &hash(102), b"[1]", OLD).await;
+    let table = keyed_as(
+        &f,
+        "p.py:a[k=t]",
+        &hash(103),
+        b"PAR1",
+        OLD,
+        "parquet",
+        ".parquet",
+    )
+    .await;
+    let changed = keyed(&f, "p.py:a[k=changed]", &hash(104), b"[1, 2]", OLD).await;
+    std::fs::write(f.root().join(&changed), b"[9, 9]").unwrap();
+    let evicted = keyed(&f, "p.py:a[k=evicted]", &hash(105), b"[3]", OLD).await;
+    f.sql(&format!(
+        "UPDATE materializations SET evicted_at = datetime('now') WHERE artifact_path = '{evicted}'"
+    ))
+    .await;
+
+    let predicted = f.gc(MaxSize::Off, true).await;
+    assert!(
+        predicted.packs.packed_results >= 31,
+        "{:?}",
+        predicted.packs
+    );
+    assert!(
+        loose.iter().all(|rel| f.exists(rel)),
+        "a dry run packs nothing"
+    );
+
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packed_results, 31, "{:?}", result.packs);
+    assert_eq!(result.packs.packs_written, 1);
+    assert_eq!(result.packs.skipped, None);
+    assert_eq!(result.evicted_files, 0);
+    for rel in loose.iter().chain([&pickled]) {
+        assert!(!f.exists(rel), "{rel} was packed and its file removed");
+    }
+    for rel in [&large, &whole, &table, &changed, &evicted] {
+        assert!(f.exists(rel), "{rel} stays a file");
+    }
+    let rows = recorded(&f).await;
+    for (i, (node, path, _)) in rows.iter().take(30).enumerate() {
+        assert!(model::is_packed(path), "{node}: {path}");
+        assert!(path.ends_with(".json"), "{path}");
+        assert_eq!(bytes_at(&f, path).unwrap(), body(i), "{node}");
+    }
+    let (_, path, _) = &rows[30];
+    assert!(path.ends_with(".pkl") && model::is_packed(path), "{path}");
+    assert_eq!(bytes_at(&f, path).unwrap(), b"\x80\x04K\x01.");
+    for (_, path, _) in &rows[31..] {
+        assert!(!model::is_packed(path), "{path}");
+    }
+    // The pack describes itself, and nothing but it is in `packs/`.
+    let packs = pack_files(&f, "p.py--a");
+    assert_eq!(packs.len(), 1, "{packs:?}");
+    let listed = model::entries(&packs[0], true).unwrap();
+    assert_eq!(listed.len(), 31);
+    assert!(
+        listed
+            .iter()
+            .any(|(e, _)| e.run_hash == hash(7) && e.format == "json")
+    );
+    // What holds the space counts the pack as results, not as files no row names.
+    assert_eq!(held(&result, "unreferenced"), 0);
+    // Again: nothing is left to pack, and nothing moves.
+    let again = f.gc(MaxSize::Off, false).await;
+    assert_eq!(again.packs, GcPacks::default());
+    assert_eq!(recorded(&f).await, rows);
+    assert_eq!(pack_files(&f, "p.py--a"), packs);
+    assert_eq!(held(&again, "unreferenced"), 0);
+}
+
+#[tokio::test]
+async fn with_packing_off_results_stay_files_and_packed_ones_still_read() {
+    let f = Fixture::new().await;
+    let first = keyed(&f, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
+    assert_eq!(f.gc(MaxSize::Off, false).await.packs.packed_results, 1);
+    let second = keyed(&f, "p.py:a[k=2]", &hash(2), &body(2), OLD).await;
+    let off = Limits {
+        max_size: MaxSize::Off,
+        metadata_max_size: None,
+        pack_small: false,
+    };
+    let result = gc_in(&f.project, MANUAL, off, &GcOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(result.packs.packed_results, 0);
+    assert_eq!(
+        result.packs.skipped.as_deref(),
+        Some("[cache] pack_small is off")
+    );
+    assert!(!f.exists(&first) && f.exists(&second));
+    let rows = recorded(&f).await;
+    assert_eq!(bytes_at(&f, &rows[0].1).unwrap(), body(1));
+    assert_eq!(rows[1].1, second);
+}
+
+#[tokio::test]
+async fn superseded_results_get_packs_of_their_own_and_are_evicted_first() {
+    let f = Fixture::new().await;
+    for i in 0..10 {
+        let node = format!("p.py:a[k={i}]");
+        keyed(&f, &node, &hash(i), &body(i), OLD).await;
+        keyed(
+            &f,
+            &node,
+            &hash(1000 + i),
+            &body(1000 + i),
+            "2026-10-02 00:00:00",
+        )
+        .await;
+    }
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packed_results, 20);
+    assert_eq!(result.packs.packs_written, 2);
+    // With the limit off, `barca gc` evicts every superseded result: their rows are marked,
+    // their pack has no live row left and is deleted. The current results' pack is untouched.
+    assert_eq!(result.evicted_files, 10, "{:?}", paths(&result));
+    assert!(result.evicted.iter().all(|e| e.tier == "superseded"));
+    assert!(result.evicted.iter().all(|e| e.path.contains(".pack#")));
+    assert_eq!(result.packs.packs_deleted, 1);
+    assert!(result.packs.reclaimed_bytes > 0);
+    let left = pack_files(&f, "p.py--a");
+    assert_eq!(left.len(), 1);
+    let rows = recorded(&f).await;
+    for (i, pair) in rows.chunks(2).enumerate() {
+        assert!(pair[0].2, "the superseded row of key {i} is marked evicted");
+        assert!(bytes_at(&f, &pair[0].1).is_err(), "and its bytes are gone");
+        assert!(!pair[1].2);
+        assert_eq!(bytes_at(&f, &pair[1].1).unwrap(), body(1000 + i));
+    }
+    // Under a limit, the current results go too, with their pack.
+    let result = f.gc(MaxSize::Bytes(1), false).await;
+    assert_eq!(result.evicted_files, 10);
+    assert!(result.evicted.iter().all(|e| e.tier == "current"));
+    assert_eq!(result.packs.packs_deleted, 1);
+    assert_eq!(pack_files(&f, "p.py--a"), Vec::<PathBuf>::new());
+    assert!(recorded(&f).await.iter().all(|(_, _, evicted)| *evicted));
+}
+
+#[tokio::test]
+async fn a_pack_more_than_half_dead_is_written_again_with_its_live_results() {
+    let f = Fixture::new().await;
+    for i in 0..10 {
+        keyed(&f, &format!("p.py:a[k={i}]"), &hash(i), &body(i), OLD).await;
+    }
+    f.gc(MaxSize::Off, false).await;
+    let before = pack_files(&f, "p.py--a");
+    let size_before = std::fs::metadata(&before[0]).unwrap().len();
+    // Fewer than half dead: left as it is.
+    f.sql("UPDATE materializations SET evicted_at = datetime('now') WHERE id <= 4")
+        .await;
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs, GcPacks::default());
+    assert_eq!(pack_files(&f, "p.py--a"), before);
+    // More than half: its four live results move to a new pack and the old one is deleted.
+    f.sql("UPDATE materializations SET evicted_at = datetime('now') WHERE id <= 6")
+        .await;
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packs_rewritten, 1, "{:?}", result.packs);
+    assert_eq!(result.packs.packs_written, 1);
+    assert_eq!(result.packs.packs_deleted, 1);
+    let after = pack_files(&f, "p.py--a");
+    assert_eq!(after.len(), 1);
+    assert_ne!(after, before);
+    let size_after = std::fs::metadata(&after[0]).unwrap().len();
+    assert_eq!(result.packs.reclaimed_bytes, size_before - size_after);
+    assert_eq!(model::entries(&after[0], true).unwrap().len(), 4);
+    let rows = recorded(&f).await;
+    for (i, (node, path, evicted)) in rows.iter().enumerate() {
+        assert_eq!(*evicted, i < 6, "{node}");
+        if i < 6 {
+            assert!(bytes_at(&f, path).is_err(), "{node}: its pack is gone");
+        } else {
+            assert_eq!(bytes_at(&f, path).unwrap(), body(i), "{node}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_packed_or_moved_while_another_run_is_in_progress() {
+    let f = Fixture::new().await;
+    let mut loose = Vec::new();
+    for i in 0..5 {
+        loose.push(keyed(&f, &format!("p.py:a[k={i}]"), &hash(i), &body(i), OLD).await);
+    }
+    f.sql(&format!(
+        "INSERT INTO runs (run_id, command, files, status, pid, host) VALUES \
+         ('elsewhere', 'get', '[]', 'running', {}, '{}')",
+        std::process::id(),
+        barca_model::process::local_host()
+    ))
+    .await;
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packed_results, 0);
+    assert_eq!(
+        result.packs.skipped.as_deref(),
+        Some("run elsewhere is in progress")
+    );
+    assert!(loose.iter().all(|rel| f.exists(rel)));
+    assert_eq!(pack_files(&f, "p.py--a"), Vec::<PathBuf>::new());
+    // The transaction itself refuses too, whatever was looked at before it.
+    let pass = pass::Pass {
+        project: &f.project,
+        own_pin: None,
+        settle: Duration::ZERO,
+        deadline: None,
+    };
+    let mut report = GcPacks::default();
+    let left = pass::pack_asset(&pass, &envs(&f.project)[0], "p.py:a", &mut report)
+        .await
+        .unwrap();
+    assert_eq!((left, report.packed_results), (5, 0));
+    assert_eq!(
+        report.skipped.as_deref(),
+        Some("run elsewhere is in progress")
+    );
+    assert!(loose.iter().all(|rel| f.exists(rel)));
+    assert_eq!(
+        pack_files(&f, "p.py--a"),
+        Vec::<PathBuf>::new(),
+        "its pack is removed"
+    );
+    assert!(
+        recorded(&f)
+            .await
+            .iter()
+            .all(|(_, path, _)| !model::is_packed(path))
+    );
+    // Once it has finished, they are packed.
+    f.sql("UPDATE runs SET status = 'success' WHERE run_id = 'elsewhere'")
+        .await;
+    assert_eq!(f.gc(MaxSize::Off, false).await.packs.packed_results, 5);
+}
+
+#[tokio::test]
+async fn a_run_of_this_process_keeps_what_it_holds_as_files() {
+    let f = Fixture::new().await;
+    for i in 0..3 {
+        keyed(&f, &format!("p.py:a[k={i}]"), &hash(i), &body(i), OLD).await;
+        keyed(&f, &format!("p.py:b[k={i}]"), &hash(10 + i), &body(i), OLD).await;
+        keyed(&f, &format!("p.py:c[k={i}]"), &hash(20 + i), &body(i), OLD).await;
+    }
+    let pin = pin_at("serving-run", f.root());
+    // Still planning: it may be about to read any row.
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packed_results, 0);
+    assert_eq!(
+        result.packs.skipped.as_deref(),
+        Some("a run in this process is planning")
+    );
+    // Planned: the node it reads and the run hash it decided on stay files.
+    pin.nodes(["p.py:a".to_string()]);
+    pin.run_hashes([&hash(11)]);
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packed_results, 5, "{:?}", result.packs);
+    let rows = recorded(&f).await;
+    for (node, path, _) in &rows {
+        let held = node.starts_with("p.py:a[") || node == "p.py:b[k=1]";
+        assert_eq!(model::is_packed(path), !held, "{node}");
+        assert!(bytes_at(&f, path).is_ok(), "{node}");
+    }
+    drop(pin);
+    assert_eq!(f.gc(MaxSize::Off, false).await.packs.packed_results, 4);
+}
+
+#[tokio::test]
+async fn a_result_computed_again_since_it_was_packed_keeps_its_new_file() {
+    let f = Fixture::new().await;
+    let rel = keyed(&f, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
+    f.gc(MaxSize::Off, false).await;
+    assert!(!f.exists(&rel));
+    // Computed again (a refresh): the same path, a new row.
+    keyed(&f, "p.py:a[k=1]", &hash(1), &body(2), "2026-10-03 00:00:00").await;
+    let rows = recorded(&f).await;
+    assert!(model::is_packed(&rows[0].1) && rows[1].1 == rel);
+    assert_eq!(bytes_at(&f, &rows[1].1).unwrap(), body(2));
+    // The next pass packs the new one; the old range is superseded and goes with its pack.
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packed_results, 1);
+    let rows = recorded(&f).await;
+    assert!(rows[0].2, "the first result was superseded and evicted");
+    assert_eq!(bytes_at(&f, &rows[1].1).unwrap(), body(2));
+}
+
+#[tokio::test]
+async fn a_pack_no_row_names_and_a_half_written_one_are_leftovers() {
+    let f = Fixture::new().await;
+    let kept = keyed(&f, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
+    // What a pass killed after writing its pack, or while writing it, leaves behind.
+    let orphan = unnamed(&f, ".barca/artifacts/p.py--a/packs/1-aa.pack", 500, 3600);
+    let partial = unnamed(
+        &f,
+        ".barca/artifacts/p.py--a/packs/.2-bb.pack.tmp",
+        300,
+        3600,
+    );
+    f.sql("INSERT INTO runs (run_id, command, files, status) VALUES ('r', 'get', '[]', 'success')")
+        .await;
+    let result = f.gc(MaxSize::Bytes(1), true).await;
+    let mut leftovers: Vec<&str> = result
+        .evicted
+        .iter()
+        .filter(|e| e.tier == "leftovers")
+        .map(|e| e.path.as_str())
+        .collect();
+    leftovers.sort();
+    assert_eq!(leftovers, [partial.as_str(), orphan.as_str()]);
+    f.gc(MaxSize::Off, false).await;
+    assert!(!f.exists(&orphan) && !f.exists(&partial));
+    assert!(!f.exists(&kept), "the result itself was packed");
+    assert_eq!(bytes_at(&f, &recorded(&f).await[0].1).unwrap(), body(1));
+}
+
+#[tokio::test]
+async fn the_check_after_a_command_packs_an_asset_once_it_has_enough_settled_results() {
+    let f = Fixture::new().await;
+    // The first look counts nothing: what is there already waits for a full walk.
+    keyed(&f, "p.py:old[k=1]", &hash(5000), &body(1), OLD).await;
+    let report = pass::pack_due(&f.project, None).await.unwrap();
+    assert_eq!(report, GcPacks::default());
+    let state = read_state(&f.project).unwrap();
+    assert_eq!(state.pack[&f.db].through, 1);
+    assert!(state.pack[&f.db].loose.is_empty());
+    // Below the threshold: counted, not packed.
+    let many = pass::LOOSE_BEFORE_PASS as usize;
+    for i in 0..many - 1 {
+        keyed(&f, &format!("p.py:a[k={i}]"), &hash(i), &body(i), OLD).await;
+    }
+    keyed(&f, "p.py:few[k=1]", &hash(6000), &body(1), OLD).await;
+    let report = pass::pack_due(&f.project, None).await.unwrap();
+    assert_eq!(report.packed_results, 0);
+    let state = read_state(&f.project).unwrap();
+    assert_eq!(state.pack[&f.db].loose["p.py:a"], many as u64 - 1);
+    assert_eq!(state.pack[&f.db].loose["p.py:few"], 1);
+    // Past it, with results recorded just now: those wait until they have settled.
+    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    for i in many..many + 3 {
+        keyed(&f, &format!("p.py:a[k={i}]"), &hash(i), &body(i), &now).await;
+    }
+    let report = pass::pack_due(&f.project, None).await.unwrap();
+    assert_eq!(report.packed_results, many - 1, "{report:?}");
+    assert_eq!(report.packs_written, 1);
+    let state = read_state(&f.project).unwrap();
+    assert_eq!(
+        state.pack[&f.db].loose["p.py:a"], 3,
+        "the unsettled ones are still counted"
+    );
+    assert_eq!(state.pack[&f.db].loose["p.py:few"], 1);
+    let rows = recorded(&f).await;
+    let packed = rows
+        .iter()
+        .filter(|(_, path, _)| model::is_packed(path))
+        .count();
+    assert_eq!(packed, many - 1);
+    for (node, path, _) in &rows {
+        assert!(bytes_at(&f, path).is_ok(), "{node}");
+    }
+    // A full walk recounts from what is on disk: also what was there before the first look.
+    survey(&f.project, &envs(&f.project)).await.unwrap();
+    let state = read_state(&f.project).unwrap();
+    assert_eq!(state.pack[&f.db].loose["p.py:a"], 3);
+    assert_eq!(state.pack[&f.db].loose["p.py:old"], 1);
+}
+
+#[tokio::test]
+async fn an_environment_with_a_separate_store_is_never_packed() {
+    let f = Fixture::new().await;
+    std::fs::write(
+        f.root().join("barca.toml"),
+        format!("[remote]\nuri = \"{}\"\n", f.root().join("store").display()),
+    )
+    .unwrap();
+    std::fs::create_dir_all(f.root().join("store")).unwrap();
+    let rel = keyed(&f, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
+    assert!(!envs(&f.project)[0].local_only);
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs, GcPacks::default());
+    assert!(f.exists(&rel));
+}
+
+#[test]
+fn an_asset_whose_results_have_not_settled_is_not_due_again_until_they_can_have() {
+    let mut count = pass::LooseCount::default();
+    count.loose.insert("p.py:a".into(), pass::LOOSE_BEFORE_PASS);
+    count
+        .loose
+        .insert("p.py:few".into(), pass::LOOSE_BEFORE_PASS - 1);
+    assert_eq!(count.due(100), ["p.py:a"]);
+    count.not_before.insert("p.py:a".into(), 160);
+    assert_eq!(count.due(159), Vec::<String>::new());
+    assert_eq!(count.due(160), ["p.py:a"]);
+}
+
+#[tokio::test]
+async fn the_check_after_a_command_does_not_read_an_unsettled_asset_twice() {
+    let f = Fixture::new().await;
+    assert_eq!(
+        pass::pack_due(&f.project, None).await.unwrap(),
+        GcPacks::default()
+    );
+    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    for i in 0..pass::LOOSE_BEFORE_PASS as usize {
+        keyed(&f, &format!("p.py:a[k={i}]"), &hash(i), &body(i), &now).await;
+    }
+    let report = pass::pack_due(&f.project, None).await.unwrap();
+    assert_eq!(report.packed_results, 0);
+    let state = read_state(&f.project).unwrap();
+    let count = &state.pack[&f.db];
+    assert_eq!(count.loose["p.py:a"], pass::LOOSE_BEFORE_PASS);
+    let at = count.not_before["p.py:a"];
+    assert!(at > now_secs() && at <= now_secs() + 60, "{at}");
+    assert_eq!(count.due(now_secs()), Vec::<String>::new());
+}

@@ -835,14 +835,25 @@ def first_line(exc: BaseException) -> str:
 
 
 def exists(path: "str | Path") -> bool:
-    """Existence check that works for local paths and remote URIs."""
+    """Existence check that works for local paths (a file, or a range of a pack: `_packs`) and
+    remote URIs."""
+    if ".pack#" in str(path):
+        from barca import _packs
+
+        if _packs.parse(path) is not None:
+            return _packs.exists(path)
     if is_remote(path):
         return get_fs(path).exists(str(path))
     return os.path.exists(str(path))
 
 
 def size(path: "str | Path") -> int:
-    """Size in bytes for a local path or remote URI."""
+    """Size in bytes for a local path (a file, or a range of a pack) or remote URI."""
+    if ".pack#" in str(path):
+        from barca import _packs
+
+        if _packs.parse(path) is not None:
+            return _packs.size(path)
     if is_remote(path):
         return int(get_fs(path).size(str(path)))
     return os.stat(str(path)).st_size

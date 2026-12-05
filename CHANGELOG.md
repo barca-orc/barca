@@ -8,6 +8,33 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- **Small results of a partitioned asset are packed into pack files, and 0.56 and earlier
+  cannot read them (#1218).** A partitioned asset writes one file per key; at 100,000 keys of
+  a few bytes the cost is the files, not the bytes. A worker still writes one file per result,
+  and `barca gc`, or the check after a `get` or `run` once an asset has 1,000 of them recorded
+  over a minute ago, now copies the JSON and pickle results of an asset's keys that are at most
+  16 KiB into `.barca/artifacts/<asset>/packs/<id>.pack`, points their rows at their place in
+  the pack and deletes the files (the way git packs loose objects). Measured on 2 assets of
+  100,000 keys with a 20-byte result each (btrfs, NVMe): 200,000 files and 782 MB become 50
+  files and 31 MB in a 14.8 s pass, `rm -rf` of the artifacts goes from 6.5 s to under 0.01 s,
+  and a cached `barca get` of all of them (0.43 s, then 0.38 s) and reading one value (0.12 s)
+  are unchanged. Nothing is recomputed and every command reads a packed result: steps,
+  `barca get` (which writes a packed result out under `.barca/sql-cache/unpacked/` when it
+  prints a path), `barca status`, `barca sql` and `barca.get()`. A pass killed at any point
+  leaves every result readable, and nothing is packed while another process has a run in
+  progress. Evicting a packed result marks its row; its pack is deleted when no result in it is
+  held and written again when less than half of it is. `barca gc --json` has a `packs` object.
+  What breaks: a recorded `artifact_path` may now be `<pack>#<offset>+<length>.json`, which is
+  not a file (shown by `status`, `history` and `barca.materializations`; use the path
+  `barca get` prints), and a barca older than 0.57 on the same `.barca/` computes packed
+  results again and its `barca gc` deletes the pack files. `[cache] pack_small = false` (or
+  `BARCA_CACHE_PACK_SMALL=false`) keeps one file per result. Not packed: an environment with an
+  artifact store or a server's ledger, results of unpartitioned assets, parquet and CSV. Known
+  cost: `barca sql` over a view of packed keys writes one file per key into `sql-cache/`.
+  `barca docs disk`, "Small results are packed".
+
 ## 0.56.0 (2026-12-04)
 
 ### Performance

@@ -15,6 +15,7 @@ what a run records while it goes and after it is killed, and what an upgrade rec
 ```
 .barca/metadata.db                          run history and materialization records (a local libSQL database)
 .barca/artifacts/<asset>/<hh>/<run_hash>.<ext>    one file per result
+.barca/artifacts/<asset>/packs/<id>.pack          small results of the asset's keys, packed (`barca docs disk`, "Small results are packed")
 .barca/envs/<env>/                          the same layout for a named environment (`barca docs cache`, "Environments")
 .barca/backups/                             with a store: the five newest backups of the metadata DB (`barca docs remote`)
 ```
@@ -31,6 +32,13 @@ configuration page points there too. Delete nothing by hand to force a recompute
 of the run hash. Every partition of an asset shares its directory, since the partition key is part
 of the run hash; the 256 `<hh>` directories keep each one small. A pinned upload is under
 `<node>/<run_hash><ext>`, the partition key included ([barca pin and unpin](/reference/cli/pin/)).
+
+A worker writes one file per result. `barca gc`, and the check after a command once an asset has
+1,000 of them, later copies the small JSON and pickle results of a partitioned asset's keys into
+pack files and deletes their files; such a result is recorded as its place in the pack,
+`.barca/artifacts/<asset>/packs/<id>.pack#<offset>+<length><ext>`, which is not a file. Every
+barca command reads it there, and `barca get` gives you a file for it. Do not read
+`artifact_path` from the database and open it yourself.
 
 `<ext>` is `.json`, `.pkl`, `.parquet` or `.csv` (see [Output Formats and Types](/reference/types/)). An artifact's path
 names the computation, not the bytes: the run hash covers the step's code and inputs, so the same

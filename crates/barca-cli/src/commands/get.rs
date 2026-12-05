@@ -190,6 +190,31 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    /// `oref` at a path that is a file: itself, unless it is packed.
+    fn as_file(&self, oref: &OutputRef) -> OutputRef {
+        let mut out = oref.clone();
+        if !barca_service::packs::is_packed(&oref.path) {
+            return out;
+        }
+        let barca = if std::path::Path::new(&oref.path).is_absolute() {
+            self.cfg.project_root.join(".barca")
+        } else {
+            PathBuf::from(".barca")
+        };
+        match barca_service::packs::as_file(
+            &oref.path,
+            &barca.join(barca_service::packs::UNPACKED_DIR),
+        ) {
+            Ok(file) => out.path = file,
+            Err(e) => barca_service::errln!(
+                "[barca] warning: could not write the packed result {} out as a file: {e}; its \
+                 location in the pack is returned instead (-o value reads it)",
+                oref.path
+            ),
+        }
+        out
+    }
+
     /// One target's output: its artifact, or each of a partitioned target's keys. `target` is
     /// the name it was asked for (it names the node in a signed link's file name and errors).
     async fn returned(
@@ -203,6 +228,20 @@ impl Reader<'_> {
         let items: Vec<(Option<&str>, &OutputRef)> = match keys {
             Some(keys) => keys.iter().map(|(k, o)| (Some(k.as_str()), o)).collect(),
             None => single.into_iter().map(|o| (None, o)).collect(),
+        };
+        // A result `barca gc` packed is a range of a pack file, with no file of its own. Where
+        // a path is returned it is written out (once, under `.barca/sql-cache/unpacked/`), so
+        // the path printed is a file that can be opened. A value is read from the pack.
+        let unpacked: Vec<OutputRef>;
+        let items = if self.mode.values || self.mode.url_expires.is_some() {
+            items
+        } else {
+            unpacked = items.iter().map(|(_, o)| self.as_file(o)).collect();
+            items
+                .iter()
+                .zip(&unpacked)
+                .map(|((key, _), o)| (*key, o))
+                .collect()
         };
         let refs: Vec<&OutputRef> = items.iter().map(|(_, o)| *o).collect();
         let signed = match self.mode.url_expires {
@@ -428,7 +467,8 @@ fn preview_of(oref: &OutputRef) -> Option<String> {
     if oref.format != "json" || oref.size_bytes > PREVIEW_MAX_BYTES {
         return None;
     }
-    let value: Value = serde_json::from_str(&std::fs::read_to_string(&oref.path).ok()?).ok()?;
+    let value: Value =
+        serde_json::from_str(&barca_service::packs::read_to_string(&oref.path).ok()?).ok()?;
     let text = serde_json::to_string_pretty(&value).ok()?;
     (text.lines().count() <= PREVIEW_MAX_LINES).then_some(text)
 }
