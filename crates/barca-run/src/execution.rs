@@ -63,6 +63,7 @@ mod select;
 mod session;
 mod sinks;
 mod trace;
+mod window;
 mod workers;
 use advance::*;
 use bookkeeping::{LedgerContext, RunEvidence, RunResults};

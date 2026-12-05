@@ -197,7 +197,7 @@ async fn each_latest_attempt(
 pub fn error_shape(error: Option<&str>, key: &barca_model::model::PartitionKey) -> String {
     let first = error.unwrap_or("").lines().next().unwrap_or("");
     // Longest values first, so that a value inside another is not replaced in it.
-    let mut values: Vec<(&String, &String)> = key.0.iter().collect();
+    let mut values: Vec<(&String, &String)> = key.iter().collect();
     values.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
     values
         .into_iter()

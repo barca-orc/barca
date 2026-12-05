@@ -404,7 +404,7 @@ impl RunResults {
         let mut attempts_by_base: HashMap<String, u32> = HashMap::new();
         for (node, attempts) in &self.attempts {
             let id = barca_model::StepId::parse(node);
-            if id.partition.0.contains_key("_branch") {
+            if id.partition.contains_key("_branch") {
                 continue;
             }
             let base = id.base_id().to_string();
@@ -414,7 +414,7 @@ impl RunResults {
         let mut sinks_by_base: HashMap<String, f64> = HashMap::new();
         for (node, seconds) in &self.sink_seconds {
             let id = barca_model::StepId::parse(node);
-            if !id.partition.0.contains_key("_branch") {
+            if !id.partition.contains_key("_branch") {
                 *sinks_by_base.entry(id.base_id().to_string()).or_default() += seconds;
             }
         }

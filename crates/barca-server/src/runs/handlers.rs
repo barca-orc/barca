@@ -202,7 +202,7 @@ pub async fn replay_run(
         if scope.tick.is_some() {
             scope.tick = Some(step.base_id().to_owned());
         }
-        if !step.partition.0.is_empty() {
+        if !step.partition.is_empty() {
             let original = scope
                 .partition
                 .as_deref()

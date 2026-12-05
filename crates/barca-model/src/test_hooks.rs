@@ -23,6 +23,13 @@ pub fn cache_checkpoint_secs() -> Option<u64> {
     var("BARCA_TEST_CACHE_CHECKPOINT_SECS")?.parse().ok()
 }
 
+/// `BARCA_TEST_LOAD_WINDOW`: how many steps a run hands its coordinator at a time
+/// (`barca_run::execution::window`), so a test of a few keys runs through several windows.
+/// `None` unless a whole number.
+pub fn load_window() -> Option<usize> {
+    var("BARCA_TEST_LOAD_WINDOW")?.parse().ok()
+}
+
 /// `BARCA_TEST_PACK_CRASH`: the step of `barca gc`'s pack pass at which the process aborts
 /// (`after-pack-written`, `after-repoint`, `after-first-unlink`, `after-rewrite-written`,
 /// `after-rewrite-repoint`), so a test can look at what a crash there leaves.

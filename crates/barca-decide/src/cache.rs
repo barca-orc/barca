@@ -376,7 +376,7 @@ impl DecideState {
     pub(crate) fn keyed_tokens(
         &self,
         base: &str,
-        partition: &std::collections::BTreeMap<String, String>,
+        partition: &barca_model::model::PartitionKey,
     ) -> Vec<(String, String)> {
         let Some(sources) = self.keyed.get(base) else {
             return Vec::new();
@@ -695,7 +695,7 @@ pub(crate) fn hash_step(
         let hashed = par_map(&step.partition_keys, |pk| {
             let suffix = pk.suffix();
             let extra = shared
-                .keyed_tokens(base_id, &pk.0)
+                .keyed_tokens(base_id, pk)
                 .into_iter()
                 .map(|(_, token)| token)
                 .collect();
@@ -902,7 +902,7 @@ pub async fn decide_step(
             if !state.expected_steps.get(base_id).is_some_and(|ids| {
                 ids.iter().any(|id| {
                     let (_, key) = barca_model::model::PartitionKey::parse_from_id(id);
-                    selected.0.iter().all(|(d, v)| key.0.get(d) == Some(v))
+                    selected.iter().all(|(d, v)| key.get(d) == Some(v))
                 })
             }) {
                 return Err(barca_model::BarcaError::Usage(format!(
@@ -1207,7 +1207,7 @@ fn refresh_reason(
                     return true;
                 }
                 let (_, selection) = barca_model::model::PartitionKey::parse_from_id(name);
-                !selection.is_empty() && selection.0.iter().all(|(d, v)| key.0.get(d) == Some(v))
+                !selection.is_empty() && selection.iter().all(|(d, v)| key.get(d) == Some(v))
             });
             if selected {
                 return Some(RunReason::Refresh);
@@ -1309,11 +1309,11 @@ pub async fn refresh_scope(
                     continue;
                 }
                 for key in &keys {
-                    if key.0.len() == step.pending_partitions.len()
+                    if key.len() == step.pending_partitions.len()
                         && step
                             .pending_partitions
                             .keys()
-                            .all(|dim| key.0.contains_key(dim))
+                            .all(|dim| key.contains_key(dim))
                     {
                         identities.entry(up).or_default().insert(key.display_id(up));
                     }
@@ -1337,11 +1337,11 @@ pub async fn refresh_scope(
             for up in step.inputs.values() {
                 for id in identities.get(up.as_str()).into_iter().flatten() {
                     let (_, key) = barca_model::model::PartitionKey::parse_from_id(id);
-                    if key.0.len() == step.pending_partitions.len()
+                    if key.len() == step.pending_partitions.len()
                         && step
                             .pending_partitions
                             .keys()
-                            .all(|dim| key.0.contains_key(dim))
+                            .all(|dim| key.contains_key(dim))
                     {
                         inherited.push(key.display_id(base));
                     }

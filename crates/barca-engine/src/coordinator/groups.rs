@@ -28,7 +28,7 @@ impl<W: Schedulable> Coordinator<W> {
 
             let step_id = barca_model::StepId {
                 base,
-                partition: barca_model::model::PartitionKey(BTreeMap::from([(
+                partition: barca_model::model::PartitionKey::from(BTreeMap::from([(
                     "_branch".to_string(),
                     child_id.0.to_string(),
                 )])),

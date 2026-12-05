@@ -71,7 +71,7 @@ fn readers_of_a_partitioned_upstream_name_it_by_base_id_so_one_eager_reader_wins
         let mut step = reader_step(id, "x", "f:up", ranged);
         step.partition_keys = ["a", "b"]
             .iter()
-            .map(|k| PartitionKey([("k".to_string(), k.to_string())].into_iter().collect()))
+            .map(|k| PartitionKey::from_iter([("k".to_string(), k.to_string())]))
             .collect();
         step
     };

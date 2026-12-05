@@ -256,7 +256,7 @@ impl EngineLoop {
     }
 
     /// The capacity as a weight, at least 1.
-    pub(super) fn capacity(&self) -> u32 {
+    pub fn capacity(&self) -> u32 {
         u32::try_from(self.config.capacity.max(1)).unwrap_or(u32::MAX)
     }
 
@@ -274,13 +274,19 @@ impl EngineLoop {
         self.workers
             .values()
             .map(|w| {
-                w.leases
-                    .iter()
-                    .map(|&id| {
-                        crate::coordinator::effective_weight(coord.item(id).spec.weight(), capacity)
-                    })
-                    .max()
-                    .unwrap_or(0)
+                let weight = |&id: &ItemId| {
+                    crate::coordinator::effective_weight(coord.item(id).spec.weight(), capacity)
+                };
+                // The keys of a batched call are one node's and weigh the same: the first
+                // says it for all of them. Looking at each made this a fifth of the
+                // coordinator's time in a run of calls of 1,000 keys (#655).
+                if w.call {
+                    debug_assert!(
+                        w.leases.iter().map(weight).max() == w.leases.front().map(weight)
+                    );
+                    return w.leases.front().map(weight).unwrap_or(0);
+                }
+                w.leases.iter().map(weight).max().unwrap_or(0)
             })
             .sum()
     }

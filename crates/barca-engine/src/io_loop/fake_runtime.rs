@@ -479,7 +479,7 @@ async fn the_keys_of_a_call_are_handed_over_together() {
     let key = |k: usize| {
         barca_model::StepId::new(
             "b",
-            barca_model::model::PartitionKey([("k".to_string(), k.to_string())].into()),
+            barca_model::model::PartitionKey::from_iter([("k".to_string(), k.to_string())]),
         )
     };
     coord.assign_calls(vec![

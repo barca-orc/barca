@@ -37,7 +37,7 @@ pub(crate) fn build_step_json(work: &Work<'_>) -> serde_json::Value {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     if work.by_partition {
-        for (k, v) in &work.step.partition.0 {
+        for (k, v) in &work.step.partition {
             direct_kwargs.insert(k.clone(), serde_json::Value::String(v.clone()));
         }
     }

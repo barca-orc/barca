@@ -160,7 +160,7 @@ fn dimensions(dag: &Dag, id: &str, keys: &[PartitionKey]) -> Vec<GridDimension> 
         .map(|name| {
             let present: BTreeSet<&str> = keys
                 .iter()
-                .filter_map(|k| k.0.get(name).map(String::as_str))
+                .filter_map(|k| k.get(name).map(String::as_str))
                 .collect();
             let mut values: Vec<String> = match specs.get(name) {
                 Some(PartitionSpec::Static { values }) => values
@@ -238,11 +238,10 @@ pub(crate) fn grid_of(dag: &Dag, id: &str, chain: &ChainStates) -> PartitionGrid
     let mut run_index: HashMap<String, u32> = HashMap::new();
     let mut coords = vec![0usize; dims.len()];
     for cell in 0..cells {
-        let key = PartitionKey(
+        let key = PartitionKey::from_iter(
             dims.iter()
                 .zip(&coords)
-                .map(|(d, &i)| (d.name.clone(), d.values[i].clone()))
-                .collect(),
+                .map(|(d, &i)| (d.name.clone(), d.values[i].clone())),
         );
         let suffix = key.suffix();
         let state = own.get(&suffix).copied().unwrap_or(state::NONE);
@@ -647,12 +646,7 @@ mod tests {
     use super::*;
 
     fn key(pairs: &[(&str, &str)]) -> PartitionKey {
-        PartitionKey(
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        )
+        PartitionKey::from_iter(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())))
     }
 
     #[test]

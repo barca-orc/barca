@@ -73,14 +73,14 @@ fn pinnable(dag: &Dag, name: &str) -> Result<(String, bool), BarcaError> {
     let node = dag.get_node(&id).expect("resolved node exists");
     if !step.partition.is_empty() {
         // The same dimension names, whatever order either map holds them in.
-        let named: std::collections::BTreeSet<&String> = step.partition.0.keys().collect();
+        let named: std::collections::BTreeSet<&String> = step.partition.keys().collect();
         let declared: std::collections::BTreeSet<&String> = node.decl.partitions.keys().collect();
         if !name.ends_with(']') || named != declared {
             return Err(BarcaError::Usage(
                 "name exactly one key with every partition dimension".into(),
             ));
         }
-        for (dim, value) in &step.partition.0 {
+        for (dim, value) in &step.partition {
             if let barca_model::PartitionSpec::Static { values } = &node.decl.partitions[dim] {
                 let known = values.iter().any(|v| match v {
                     barca_model::PartitionValue::Str(s) => s == value,
@@ -330,7 +330,7 @@ async fn check_runtime_key(
         return Ok(());
     }
     let node = dag.get_node(step.base_id()).expect("resolved node exists");
-    for (dim, value) in &step.partition.0 {
+    for (dim, value) in &step.partition {
         let barca_model::PartitionSpec::DerivedFrom { source_ref } = &node.decl.partitions[dim]
         else {
             continue;
@@ -567,12 +567,10 @@ pub fn prune_partition_inputs(
                 if dims.is_empty() {
                     wanted.insert(up.to_string());
                 } else if !node.resolved_collected.values().any(|v| v == up)
-                    && dims.keys().all(|dim| key.0.contains_key(dim))
+                    && dims.keys().all(|dim| key.contains_key(dim))
                 {
-                    let projected = barca_model::PartitionKey(
-                        dims.keys()
-                            .map(|dim| (dim.clone(), key.0[dim].clone()))
-                            .collect(),
+                    let projected = barca_model::PartitionKey::from_iter(
+                        dims.keys().map(|dim| (dim.clone(), key[dim].clone())),
                     );
                     let projected = projected.display_id(up);
                     if all.contains(&projected) {
@@ -649,20 +647,14 @@ pub fn prune_expanded_inputs(
                     }
                     let node = self.dag.get_node(down).expect("downstream node exists");
                     // A dimension not carried by this input may fan out to unpinned keys.
-                    if !node
-                        .decl
-                        .partitions
-                        .keys()
-                        .all(|dim| key.0.contains_key(dim))
-                    {
+                    if !node.decl.partitions.keys().all(|dim| key.contains_key(dim)) {
                         return true;
                     }
-                    let projected = barca_model::PartitionKey(
+                    let projected = barca_model::PartitionKey::from_iter(
                         node.decl
                             .partitions
                             .keys()
-                            .map(|dim| (dim.clone(), key.0[dim].clone()))
-                            .collect(),
+                            .map(|dim| (dim.clone(), key[dim].clone())),
                     );
                     !self.held.contains(projected.display_id(down).as_str())
                         && self.needed(down, &projected)

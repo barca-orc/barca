@@ -14,7 +14,7 @@ fn step_id_parse_unpartitioned() {
 fn step_id_parse_partitioned() {
     let sid = StepId::parse("test.py:foo[region=us]");
     assert_eq!(sid.base_id(), "test.py:foo");
-    assert_eq!(sid.partition.0.get("region").unwrap(), "us");
+    assert_eq!(sid.partition.get("region").unwrap(), "us");
     assert_eq!(sid.display(), "test.py:foo[region=us]");
 }
 

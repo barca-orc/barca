@@ -3,7 +3,7 @@
 
     BARCA_BIN=.venv/bin/barca python3 scripts/perf-gate.py     # default: barca on PATH
 
-Seven checks, each a few seconds:
+Nine checks, each a few seconds (`cold` about fifteen):
 
 trivial   benchmarks/trivial/barca/assets.py (one asset, no work), `barca get --refresh-all`,
           TRIVIAL_RUNS runs after three warm-ups. The median wall time must be under
@@ -82,12 +82,21 @@ inspection
           - the process's peak memory under INSPECTION_MAX_KIB, which does not grow with the
             keys: it is below what the expansion holds at this size;
           - timed, a backstop: the wall time under INSPECTION_MAX_MS.
+cold      a cold run over many partition keys (#655): the pipeline of
+          benchmarks/incremental_dag (two keyed steps in batched calls of 1,000 keys and one
+          step that reads them all) run from scratch at COLD_BASE_KEYS keys and at COLD_KEYS,
+          on COLD_POOL workers. What the coordinator's peak memory grows by between the two,
+          over the steps the larger run has more of, must be under COLD_MAX_KIB_PER_STEP.
+          The difference of two runs of one binary, so what a run costs whatever its size is
+          not in it; PERF_GATE_DIR puts the projects somewhere other than the temporary
+          directory (the larger one is some 100,000 small files).
 
 A check that fails is measured once more from scratch and fails the gate only if it fails
 again: a regression fails both times, a burst of load on a shared runner rarely does.
 Exit 0 when every check passes, 1 otherwise.
 """
 
+import importlib.util
 import json
 import os
 import re
@@ -195,6 +204,17 @@ INSPECTION_KEYS = int(os.environ.get("INSPECTION_KEYS", "20000"))
 INSPECTION_POOL = os.environ.get("INSPECTION_POOL", "4")
 INSPECTION_MAX_KIB = int(os.environ.get("INSPECTION_MAX_KIB", "32768"))
 INSPECTION_MAX_MS = float(os.environ.get("INSPECTION_MAX_MS", "3000"))
+# - cold: between 5,000 and 50,000 keys (10,001 and 100,001 steps) the coordinator's peak
+#   grows by 3.03-3.17 KiB a step with the `release` build on the reference machine, and by
+#   4.62-4.76 with 0.56.0, which handed every key of a step to the coordinator at once and
+#   kept each key's dimensions in a map of its own (#655): the limit is 20% above the first
+#   and 18% below the second. Peak memory varies by a few percent between runs and hardly
+#   with the machine's load. Between 5,000 and 30,000 keys the two were 4.15-4.25 and
+#   5.80-5.98, too close: the windows a run holds cost what the small run does in all.
+COLD_BASE_KEYS = int(os.environ.get("COLD_BASE_KEYS", "5000"))
+COLD_KEYS = int(os.environ.get("COLD_KEYS", "50000"))
+COLD_POOL = os.environ.get("COLD_POOL", "4")
+COLD_MAX_KIB_PER_STEP = float(os.environ.get("COLD_MAX_KIB_PER_STEP", "3.8"))
 
 
 def barca_bin() -> str:
@@ -793,6 +813,53 @@ def inspection(binary: str) -> tuple[bool, dict]:
     return ok, row
 
 
+def cold_run(binary: str, root: Path, keys: int) -> tuple[int, int, float]:
+    """A cold run over `keys` keys: (steps executed, coordinator peak KiB, seconds)."""
+    spec = importlib.util.spec_from_file_location(
+        "batched_fixture", ROOT / "benchmarks/batched_partitions/bench.py"
+    )
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    project = root / f"keys-{keys}"
+    project.mkdir()
+    (project / "barca.toml").write_text("")
+    (project / "pipeline.py").write_text(fixture.pipeline("1000"))
+    (project / "versions.json").write_text(json.dumps({f"r{i}": 1 for i in range(keys)}))
+    env = clean_env()
+    env["BARCA_POOL_SIZE"] = COLD_POOL
+    start = time.perf_counter()
+    done = subprocess.run(
+        [binary, "get", "scored", "pipeline.py", "--json"],
+        cwd=project,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    seconds = time.perf_counter() - start
+    assert done.returncode == 0, done.stderr[-2000:]
+    steps = json.loads(done.stdout)["steps_executed"]
+    shutil.rmtree(project)
+    return steps, resources(done.stderr)[0], seconds
+
+
+def cold(binary: str) -> tuple[bool, dict]:
+    with tempfile.TemporaryDirectory(
+        prefix="barca-cold-", dir=os.environ.get("PERF_GATE_DIR")
+    ) as tmp:
+        runs = [cold_run(binary, Path(tmp), keys) for keys in (COLD_BASE_KEYS, COLD_KEYS)]
+    (base_steps, base_kib, _), (steps, kib, seconds) = runs
+    row = {
+        "check": "cold",
+        "keys": [COLD_BASE_KEYS, COLD_KEYS],
+        "steps": [base_steps, steps],
+        "coordinator_peak_kib": [base_kib, kib],
+        "kib_per_step": round((kib - base_kib) / (steps - base_steps), 2),
+        "wall_s": round(seconds, 1),
+        "limits": {"kib_per_step": COLD_MAX_KIB_PER_STEP},
+    }
+    return row["kib_per_step"] < COLD_MAX_KIB_PER_STEP, row
+
+
 def main() -> int:
     binary = barca_bin()
     version = subprocess.run([binary, "--version"], capture_output=True, text=True).stdout
@@ -808,6 +875,7 @@ def main() -> int:
         unpartitioned,
         noop,
         inspection,
+        cold,
     ):
         ok, row = check(binary)
         print(json.dumps(row), flush=True)

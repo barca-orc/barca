@@ -689,7 +689,7 @@ async fn build_post(
     steps.retain(|step| {
         let id = barca_model::StepId::parse(&step.node_id);
         // A `parallel()` branch stays on this machine (it is never uploaded).
-        !id.partition.0.contains_key("_branch")
+        !id.partition.contains_key("_branch")
             && dag
                 .get_node(id.base_id())
                 .is_some_and(|n| n.kind() == barca_model::NodeKind::Asset)

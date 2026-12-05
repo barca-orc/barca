@@ -56,7 +56,7 @@ warm-up/seed treatment, sample count and concurrent load. Preserve failed sample
 `scripts/perf-gate.py` runs in the `perf` job of CI's merge tier, so a merge group over these
 limits does not reach `main`. It runs against the wheel CI builds (the `fast` Cargo profile, no
 whole-program LTO) on a shared runner and takes a few seconds a check, the unpartitioned one
-about half a minute. The reference measurements of the trivial, worker start and fan-out rows are of
+about half a minute and the cold one about a quarter. The reference measurements of the trivial, worker start and fan-out rows are of
 2026-12-04 (Ryzen AI MAX+ 395, the `fast` wheel, Python 3.14, the gate pinned to 8 CPUs, load
 15-30); the others are as dated:
 
@@ -82,6 +82,7 @@ about half a minute. The reference measurements of the trivial, worker start and
 | Inspection (#656): a sensor and two partitioned assets of 20,000 keys each, run, run again unchanged, then `barca status --json` by a new process, as recorded and again with one artifact of the last asset deleted: the read reports every key (the deleted one as missing) without expanding the domain (no `dry run: phase` in `BARCA_TRACE_TIMING`'s output) | counted: both reads | both reads on the change; 0.56.0 expanded every key once an artifact was missing |
 | Same reads, the peak memory of the process and its children | <32,768 KiB | 22,608-24,752 KiB over three runs of the check, `fast` and release wheels (2026-12-04, load 11-40; the same at 200,000 keys: 20,732-22,660 KiB); 0.56.0: 42,384 KiB as recorded and 151,132 KiB with the artifact deleted (1,191,900 KiB at 200,000 keys) |
 | Same reads, the backstop: wall time | <3,000 ms | 196-280 ms; 0.56.0: 280 ms and 729 ms |
+| Cold run over many keys (the `incremental_dag` pipeline: two keyed steps in calls of 1,000 keys and one step that reads them all), 4 workers, from scratch at 5,000 and at 50,000 keys: what the coordinator's peak grows by between the two, per step the larger run has more of | <3.8 KiB a step | 3.03-3.17 KiB (2026-12-04, `release` build, load 7); 4.62-4.76 KiB on 0.56.0 |
 
 The memory limit is the [resources](resources.md) target itself. It was 20,480 KiB for 0.54.0
 alone, when the peak of the warm one-key run on the CI runner had grown from 18,872 KiB at
@@ -232,6 +233,54 @@ their existing scaling limits. `scripts/perf-gate.py` gates the compact read at 
 (Gates, above); the harness at 200,000 keys is measured, not gated, and is not an enforced
 whole-project quota.
 
+### Cold runs over many keys
+
+A cold run is not inside the warm budgets above, and its coordinator memory still grows with
+the number of keys. What bounds part of it (#655):
+
+- **Windows.** A dispatch of more than 10,000 steps is handed to the coordinator a window at
+  a time (`barca_run::execution::window`). A window is closed under everything the coordinator
+  orders: a key with the same key of the steps it reads or is read by, every key of a batched
+  call, and a step with the whole step before it where the plan orders them so. It holds at
+  least 10,000 steps and at least twice as many such groups as the workers take steps at once,
+  so a window of calls of 1,000 keys on four workers is 16,000 steps. The coordinator holds two
+  windows at a time; when every step of one is over, its outputs, failures and skips are read
+  as a whole node's are, its items and results are released, and the next is loaded. A
+  dispatch that cannot be cut (every key reads one unpartitioned step loaded with it), one that
+  computes cached steps again, and one prepared while a node it reads in step is still
+  running are loaded whole, as before.
+- **Keys.** A partition key's dimensions are one shared allocation, not a map of its own for
+  each of the three or more places a step's key is held.
+
+Per-key outputs, run hashes, batch grouping, attempts, progress counts and what the metadata
+database records are those of a run loaded whole (`python/tests/test_load_windows.py` compares
+the two, with a retried key and with a failing one). Three things differ for a dispatch cut
+into windows, and only for one: a step of a later phase that reads a windowed node key for
+key starts when that node is over, not beside it; the capacity and weight ordering of steps
+is kept within the windows loaded, not over every key of the dispatch; and after an
+infrastructure or usage error the windows not yet loaded are not started.
+
+Measured (2026-12-04, Ryzen AI MAX+ 395, `release` build, 4 workers, load 4-8;
+`benchmarks/incremental_dag/bench.py`, case `seed`; [results](../../benchmarks/RESULTS.md)):
+
+| Keys (steps) | 0.56.0: wall, coordinator peak | With windows: wall, coordinator peak |
+| ---: | --- | --- |
+| 50,000 (100,001) | 10.5-10.9 s, 486-503 MiB | 9.4-10.3 s, 350-362 MiB |
+| 200,000 (400,001) | 51.7-55.7 s, 1,689-1,749 MiB | 43.5-46.5 s, 1,100-1,120 MiB |
+
+Between the two sizes the peak grows by 2.5-2.6 KiB a step (4.1-4.3 on 0.56.0). It is not
+bounded: at the end of a run about 1.9 kB of heap is held for each step that ran (0.8 the
+results the terminal record is written from, 0.3 coordinator tables that do not shrink, 0.26
+run hashes, 0.23 the cost model's per-key estimates, 0.1 the artifacts pinned against
+collection), and writing the terminal record takes about 0.5 kB a step more for its
+duration. The merge gate holds the slope (Gates, below), not a ceiling.
+
+The wall time is lower because of a change beside the windows: the coordinator added up the
+weight of every key a worker had leased each time it looked for a step to start, a fifth of
+its time in this run of calls of 1,000 keys; the keys of one call weigh the same, and it now
+reads one. Warm runs are what they were: one changed key at 200,000 keys takes 14.9-15.2 ms
+of coordinator CPU and 14.9-15.1 MiB (13.3-14.9 ms and 14.9-15.3 MiB on 0.56.0).
+
 ## Invariants
 
 - **INV-PERF-01:** A warm one-key update executes only the sensor and the two affected keys;
@@ -257,8 +306,8 @@ measurements establish only their stated workloads.
 
 | Gap | Approved direction | Required evidence before claiming implemented |
 | --- | --- | --- |
-| [#655](https://github.com/barca-orc/barca/issues/655): full bootstrap/validation retains whole-domain state | Bounded admission, completion buffers and persistence; release completed per-key state | Cold and refresh scaling, peak/retained native memory, queue/window sizes, same per-key results and failure recovery |
-| [#656](https://github.com/barca-orc/barca/issues/656): expensive cold/post-run inspection. Bounded for the compact read (above); the full prediction, which answers after a code edit, a failure or a key-set change and for graphs the compact read does not cover, still expands every key | Maintained summaries and explicit checking state | Cold, invalidated and cached requests; unchanged-run invalidation; concurrent responsiveness; long-run retained memory |
+| [#655](https://github.com/barca-orc/barca/issues/655): full bootstrap/validation retains whole-domain state | Bounded admission, completion buffers and persistence; release completed per-key state. Admission is bounded (a dispatch is loaded in windows, "Cold runs over many keys"); the decisions, the finished keys' results and the terminal record are still held for every key | Peak that does not grow with the key count beyond the output references: decisions made a window at a time, finished results written and dropped, a terminal record that reads no whole-run set; refresh scaling |
+| [#656](https://github.com/barca-orc/barca/issues/656): expensive cold/post-run inspection | Maintained summaries and explicit checking state | Cold, invalidated and cached requests; unchanged-run invalidation; concurrent responsiveness; long-run retained memory |
 | [#654](https://github.com/barca-orc/barca/issues/654): duplicate matching work (server runs share in-flight asset steps; cancellation survival and durable handoff remain) | Shared in-flight asset ownership | Real overlapping requests, identical/different hashes, partial key overlap, cancellation, failure and restart |
 
 The published 0.33.0 [audit on PR #658](https://github.com/barca-orc/barca/pull/658)

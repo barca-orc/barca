@@ -25,6 +25,8 @@ pub(super) fn phase_step_count(phase: &Phase) -> usize {
 pub(super) enum Advanced {
     /// Steps were handed to the coordinator: the batch waits for them.
     Loaded,
+    /// The next window of the batch's dispatch was handed to the coordinator (`window`).
+    Window,
     /// The batch has nothing left to do.
     Done,
     /// The batch has more work, which may have to wait for another batch's.
@@ -214,6 +216,10 @@ pub(super) async fn advance<'p>(
     prepared_count: &mut usize,
     running: &std::collections::HashSet<String>,
 ) -> Result<Advanced, BarcaError> {
+    if !batch.windows.is_empty() {
+        load_window(session, coord, batch);
+        return Ok(Advanced::Window);
+    }
     // With nothing loaded there is no worker to keep busy.
     let work = if coord.has_open() {
         prepare_beside(session, coord, batch, requested, prepared_count, running).await?
@@ -238,22 +244,74 @@ pub(super) async fn advance<'p>(
             .flat_map(|(id, keys)| keys.iter().map(move |k| (k.clone(), id.clone()))),
     );
     session.state.steps_executed += phase_step_count(&phase);
+    // A large dispatch is handed over a window at a time (#655). Not one that computes
+    // cached steps again, and not one prepared beside a node it reads in step: its keys wait
+    // for items of that node's load, which is released when the node is over.
+    let beside = phase
+        .streams
+        .iter()
+        .flat_map(|s| &s.steps)
+        .any(|st| st.inputs.values().any(|input| running.contains(input)));
+    let windows = if recompute || beside {
+        window::split(phase, calls, window::Limit::whole())
+    } else {
+        let capacity = session.pool.as_ref().map_or(1, |pool| pool.capacity());
+        window::split(phase, calls, window::Limit::of(capacity as usize))
+    };
+    batch.open.clear();
+    batch.recompute = recompute;
+    batch.later.clear();
+    batch.windowed.clear();
+    for base in windows.iter().flat_map(|w| &w.bases) {
+        *batch.later.entry(base.clone()).or_default() += 1;
+    }
+    if windows.len() > 1 {
+        batch.windowed = batch.later.keys().cloned().collect();
+    }
+    let count = windows.len();
+    batch.windows = windows.into();
+    batch.provided = provided;
+    load_window(session, coord, batch);
+    trace_point!(
+        session.started.trace,
+        "phase{phase_idx}_loaded ({count} window{})",
+        if count == 1 { "" } else { "s" }
+    );
+    Ok(Advanced::Loaded)
+}
+
+/// Hand the next window of `batch`'s dispatch to the coordinator.
+fn load_window(
+    session: &mut RunSession<'_, '_>,
+    coord: &mut barca_engine::coordinator::Coordinator,
+    batch: &mut Batch<'_>,
+) {
+    let Some(window) = batch.windows.pop_front() else {
+        return;
+    };
+    for base in &window.bases {
+        if let Some(left) = batch.later.get_mut(base) {
+            *left -= 1;
+            if *left == 0 {
+                batch.later.remove(base);
+            }
+        }
+    }
     let tags = load_phase(
         coord,
         LoadPhase {
-            filtered_phase: &phase,
-            calls,
+            filtered_phase: &window.phase,
+            calls: window.calls,
             next_call: &mut session.state.next_call,
             batches: &mut session.state.results.batches,
-            provided: &provided,
+            provided: &batch.provided,
             decide_state: &session.state.decide_state,
             dag: &session.prepared.dag,
             pb: &session.pb,
         },
     );
-    trace_point!(session.started.trace, "phase{phase_idx}_loaded");
-    batch.load = tags.iter().map(|(tag, _)| *tag).collect();
-    batch.open = tags.into_iter().collect();
-    batch.recompute = recompute;
-    Ok(Advanced::Loaded)
+    if batch.windows.is_empty() {
+        batch.provided = HashMap::new();
+    }
+    batch.loaded(tags);
 }
