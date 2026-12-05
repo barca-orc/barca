@@ -26,9 +26,12 @@ pub(crate) async fn state_rows_for_targets(
     let snapshot = state.reads.snapshot_db().await?;
     // Read at most once per database state, whatever the scope (`read_cache`).
     let (status, durations) = if targets.is_empty() {
-        // Together: after a change, each waits a moment for its new value (`read_cache`).
-        let (status, durations) = tokio::join!(
+        // Together: after a change, each waits a moment for its new value (`read_cache`). The
+        // ages too, which `gather` then finds kept: on a first read each is a pass over every
+        // key's rows, and one after the other they were the read's time twice over (#656).
+        let (status, _ages, durations) = tokio::join!(
             state.reads.whole_status(&dag, &db_state, &snapshot),
+            state.reads.cached_ages(&db_state, &snapshot.path),
             state.reads.cached_durations(&dag, &db_state, {
                 let (dag, snapshot) = (dag.clone(), snapshot.clone());
                 move || async move {

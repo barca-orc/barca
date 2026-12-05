@@ -60,6 +60,25 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   273 MB), and uploads only the changed pages; `--dry-run` and `status` take about 2 s and
   515 MiB on this project; and no dry run evaluates sensors.
 
+- **The first status read over a large partition domain no longer costs memory in
+  proportion to its keys, and one missing artifact no longer expands every key (#656).** On a
+  sensor and two partitioned assets of 200,000 keys each, the first `GET /state` of a server
+  took 1.5 to 2.5 s and 89 to 145 MiB and now takes 1.0 to 2.1 s and 29 to 31 MiB, the same
+  memory as at 5,000 keys; `barca status --json` went from 47 to 22 MiB. Most of it was
+  SQLite's page cache: a read connection had 32 MiB and several read at once, and now has
+  2 MiB, which changed the time of no read route measured. With one artifact deleted, status
+  fell back to predicting every key: 5 to 6.6 s and 1.2 to 2.5 GiB, most of which the server
+  then kept. It now looks at the files of the nodes whose results the command returns, as a
+  run would, and reports the keys that are gone: 1.0 to 1.8 s and 21 to 29 MiB, with the same
+  JSON as before. `GET /assets/{name}/partitions` counts keys as it reads them instead of
+  holding every key (200 MiB less at 200,000 keys), and a server returns to the operating
+  system what a long read freed. Not changed: after a code edit, a failed key or a change of
+  the key set, and for any graph with an unpartitioned asset, a task, a cutoff, a remote store
+  or a server's ledger, status still predicts every key (5 s and 1.2 GiB at 400,000 partition
+  keys); the server no longer keeps that memory afterwards. The merge gate now fails a
+  status read at 20,000 keys that expands the domain or peaks over 32 MiB. Release builds on
+  one machine, `benchmarks/RESULTS.md`.
+
 ## 0.56.0 (2026-12-04)
 
 ### Performance

@@ -347,6 +347,15 @@ async fn initialize_libsql() -> Result<(), BarcaError> {
         .copied()
 }
 
+/// The page cache of a [`ReadView`]'s connection, in KiB. A read route opens a connection per
+/// read and several run at once, and glibc keeps what each frees in the arena of the thread
+/// that read: with the writer's 32 MiB each, the first `GET /state` over 200,000 partition
+/// keys peaked at 100 to 145 MiB of page cache alone, whatever the answer held (#656). A view's
+/// pages come from the operating system's cache, so a small one costs the reads nothing:
+/// every read route and both status paths took the same time with 2 MiB as with 32
+/// (`benchmarks/RESULTS.md`). The writer keeps 32 MiB ([`connect_write`]).
+const VIEW_CACHE_KIB: u32 = 2048;
+
 /// A read-only connection to a [`ReadView`]'s database.
 async fn connect_view(path: &str) -> Result<(libsql::Database, libsql::Connection), BarcaError> {
     OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -359,7 +368,9 @@ async fn connect_view(path: &str) -> Result<(libsql::Database, libsql::Connectio
     // Before the first query: the first reader after the last writer closed rebuilds the log's
     // index, and a reader that comes then waits for it instead of failing.
     wait_when_busy(&conn)?;
-    let _ = conn.execute("PRAGMA cache_size = -32768", ()).await;
+    let _ = conn
+        .execute(&format!("PRAGMA cache_size = -{VIEW_CACHE_KIB}"), ())
+        .await;
     crate::db::schema::ddl::check(&conn)
         .await
         .map_err(|e| unusable_at(e, path))?;

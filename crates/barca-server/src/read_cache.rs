@@ -975,10 +975,25 @@ where
     T: Send + 'static,
 {
     let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || runtime.block_on(compute()))
-        .await
-        .map_err(|e| BarcaError::Other(format!("status computation failed: {e}")))?
+    let result = tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        (runtime.block_on(compute()), started.elapsed())
+    })
+    .await
+    .map_err(|e| BarcaError::Other(format!("status computation failed: {e}")));
+    let (result, took) = result?;
+    if took >= LARGE_READ {
+        // What it allocated and freed stays in its thread's arena otherwise (#656): after a
+        // read that expanded 200,000 keys the server kept 0.7 to 0.9 GiB it no longer used.
+        tokio::task::spawn_blocking(barca_service::release_free_memory);
+    }
+    result
 }
+
+/// How long a read on the blocking pool takes before the memory it freed is handed back to
+/// the operating system ([`off_the_workers`]): a read this long went over a large domain. A
+/// short one frees little, and is not made to pay for a walk of the allocator's free lists.
+const LARGE_READ: Duration = Duration::from_millis(250);
 
 /// Start `kept` over when it holds results for another key than `key`.
 fn renew(kept: &mut StatusResults, key: &StatusKey) {
