@@ -3,7 +3,7 @@
 
     BARCA_BIN=.venv/bin/barca python3 scripts/perf-gate.py     # default: barca on PATH
 
-Six checks, each a few seconds:
+Seven checks, each a few seconds:
 
 trivial   benchmarks/trivial/barca/assets.py (one asset, no work), `barca get --refresh-all`,
           TRIVIAL_RUNS runs after three warm-ups. The median wall time must be under
@@ -53,6 +53,22 @@ unpartitioned
             most of its nodes are loaded and not over, must be under UNPARTITIONED_MAX_RATIO
             times the CPU per node of the small run. A ratio of two runs of one binary on one
             machine; the limit is far above what a runner's noise gives.
+noop      the project shape of #1160 (benchmarks/scale/generate.py `issue1160`: 40 sensors, 355
+          assets of which 148 are per-key partitions, steps that do no work), materialized at
+          NOOP_BASE_KEYS keys a domain and at NOOP_KEYS, then NOOP_RUNS `get`s of one end output
+          with nothing changed, and one after `touch.py` changed the code of a leaf asset and
+          not its value. A command that has nothing to compute costs the same whatever the
+          plan's size:
+          - counted, the one that decides: each unchanged `get` runs the sensors and nothing
+            else, the one after the edit one step more, and what each decided, key by key
+            (BARCA_TRACE_TIMING's `incremental identities`), must be under NOOP_MAX_IDENTITIES:
+            41 and 42 here at every size, where one decision per key would be the plan's steps;
+          - memory: the coordinator's lowest peak over the unchanged runs at NOOP_KEYS may be
+            at most NOOP_MAX_GROWTH_KIB above the one at NOOP_BASE_KEYS;
+          - timed, a backstop for work nothing counts: the median coordinator CPU of the
+            unchanged runs at NOOP_KEYS over the one at NOOP_BASE_KEYS must be under
+            NOOP_MAX_RATIO (a ratio of runs of one binary on one machine), and the median wall
+            time at NOOP_KEYS under NOOP_MAX_MS.
 
 A check that fails is measured once more from scratch and fails the gate only if it fails
 again: a regression fails both times, a burst of load on a shared runner rarely does.
@@ -133,6 +149,27 @@ UNPARTITIONED_BASE_NODES = int(os.environ.get("UNPARTITIONED_BASE_NODES", "2000"
 UNPARTITIONED_MAX_WORK = float(os.environ.get("UNPARTITIONED_MAX_WORK", "10"))
 UNPARTITIONED_MAX_RATIO = float(os.environ.get("UNPARTITIONED_MAX_RATIO", "4"))
 UNPARTITIONED_POOL = os.environ.get("UNPARTITIONED_POOL", "4")
+# - no-op, counted: 41 identities on an unchanged `get` and 42 after the edit, at 10, 20,
+#   100, 200 and 1,250-1,450 keys a domain (1,727 to 199,763 steps), and 15,047 at 100 keys
+#   with the `freshness_proofs` rows deleted; 501 at 200 keys when 3 keys of
+#   one domain changed, which is what deciding key by key looks like;
+# - no-op, memory: the peak of an unchanged `get` is 22,616 KiB at 3,207 steps, 22,876 at
+#   29,847 and 23,140-23,696 at 199,763 (release build, reference machine): 1 MiB over
+#   200,000 steps, so about 60 KiB between the gate's two sizes. 2 MiB is the spread between
+#   runs of one binary on a runner twice over, and fails 140 bytes kept per step;
+# - no-op, timed: the coordinator's CPU is 54-66 ms at 3,207 steps, 57-79 at 29,847 and
+#   61-90 at 199,763, so the ratio of the gate's sizes is about 1; 1.75 fails 5 us per step,
+#   which is one second on the project of #1160. The wall limit is the issue's "a few
+#   seconds" at a fifteenth of its size, for a slow runner: 0.14-0.19 s is measured at every
+#   size.
+NOOP_KEYS = int(os.environ.get("NOOP_KEYS", "100"))
+NOOP_BASE_KEYS = int(os.environ.get("NOOP_BASE_KEYS", "10"))
+NOOP_RUNS = int(os.environ.get("NOOP_RUNS", "7"))
+NOOP_MAX_IDENTITIES = int(os.environ.get("NOOP_MAX_IDENTITIES", "80"))
+NOOP_MAX_GROWTH_KIB = int(os.environ.get("NOOP_MAX_GROWTH_KIB", "2048"))
+NOOP_MAX_RATIO = float(os.environ.get("NOOP_MAX_RATIO", "1.75"))
+NOOP_MAX_MS = float(os.environ.get("NOOP_MAX_MS", "1000"))
+NOOP_POOL = os.environ.get("NOOP_POOL", "4")
 
 
 def barca_bin() -> str:
@@ -528,13 +565,102 @@ def unpartitioned(binary: str) -> tuple[bool, dict]:
     return ok, row
 
 
+def noop(binary: str) -> tuple[bool, dict]:
+    env = clean_env()
+    env["BARCA_POOL_SIZE"] = NOOP_POOL
+    row: dict = {
+        "check": "noop",
+        "keys": NOOP_KEYS,
+        "base_keys": NOOP_BASE_KEYS,
+        "runs": NOOP_RUNS,
+        "limits": {
+            "identities": NOOP_MAX_IDENTITIES,
+            "peak_growth_kib": NOOP_MAX_GROWTH_KIB,
+            "cpu_ratio": NOOP_MAX_RATIO,
+            "wall_ms_median": NOOP_MAX_MS,
+        },
+    }
+    with tempfile.TemporaryDirectory(prefix="barca-perf-noop-") as directory:
+
+        def measure(keys: int) -> dict:
+            project = Path(directory) / f"keys{keys}"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "benchmarks/scale/generate.py"),
+                    "issue1160",
+                    str(project),
+                    "--keys",
+                    str(keys),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            scale = json.loads((project / "scale.json").read_text())
+            sensors = scale["large"]["sensors"]
+
+            def get(executed: int) -> tuple[float, int, float, int | None]:
+                start = time.perf_counter()
+                done = subprocess.run(
+                    [binary, "get", *scale["target"], "--json"],
+                    cwd=project,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                wall = (time.perf_counter() - start) * 1000
+                assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+                ran = json.loads(done.stdout)["steps_executed"]
+                assert ran == executed, f"{ran} steps ran at {keys} keys, not {executed}"
+                peak, cpu = resources(done.stderr)
+                found = re.search(r"incremental identities (\d+)", done.stderr)
+                return wall, peak, cpu, int(found.group(1)) if found else None
+
+            get(scale["steps"])
+            unchanged = [get(sensors) for _ in range(NOOP_RUNS)]
+            subprocess.run([sys.executable, str(project / "touch.py")], check=True)
+            edited = get(sensors + 1)
+            # The results go before the next size: thousands of small files.
+            shutil.rmtree(project)
+            return {
+                "steps": scale["steps"],
+                "wall_ms": statistics.median(run[0] for run in unchanged),
+                "peak_kib": min(run[1] for run in unchanged),
+                "cpu_ms": statistics.median(run[2] for run in unchanged),
+                "identities": [run[3] for run in [*unchanged, edited]],
+            }
+
+        start = time.perf_counter()
+        base = measure(NOOP_BASE_KEYS)
+        large = measure(NOOP_KEYS)
+        row["seconds"] = round(time.perf_counter() - start, 1)
+    row["steps"] = [base["steps"], large["steps"]]
+    identities = base["identities"] + large["identities"]
+    if None in identities:
+        row["error"] = "no `incremental identities` in BARCA_TRACE_TIMING's output"
+        return False, row
+    row["identities_max"] = max(identities)
+    row["wall_ms_median"] = round(large["wall_ms"], 1)
+    row["coordinator_cpu_ms_median"] = [round(base["cpu_ms"], 1), round(large["cpu_ms"], 1)]
+    row["coordinator_peak_kib_min"] = [base["peak_kib"], large["peak_kib"]]
+    row["peak_growth_kib"] = large["peak_kib"] - base["peak_kib"]
+    row["cpu_ratio"] = round(large["cpu_ms"] / base["cpu_ms"], 2)
+    ok = (
+        row["identities_max"] < NOOP_MAX_IDENTITIES
+        and row["peak_growth_kib"] < NOOP_MAX_GROWTH_KIB
+        and row["cpu_ratio"] < NOOP_MAX_RATIO
+        and row["wall_ms_median"] < NOOP_MAX_MS
+    )
+    return ok, row
+
+
 def main() -> int:
     binary = barca_bin()
     version = subprocess.run([binary, "--version"], capture_output=True, text=True).stdout
     print(f"perf-gate: {version.strip()} at {binary}", file=sys.stderr)
     failed = False
     lines = []
-    for check in (trivial, worker_start, fan_out, incremental, history, unpartitioned):
+    for check in (trivial, worker_start, fan_out, incremental, history, unpartitioned, noop):
         ok, row = check(binary)
         print(json.dumps(row), flush=True)
         if not ok:

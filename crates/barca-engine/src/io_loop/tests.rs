@@ -618,6 +618,40 @@ async fn the_last_steps_of_a_large_phase_are_not_packed_onto_one_worker() {
     pool.shutdown().await;
 }
 
+/// Sensors that are not counted go a few to a worker whatever they cost last time (#1160).
+/// Forty that each took 2 ms are 80 ms of work, a trivial workload that would be packed into
+/// two pulls: the first worker would run twenty in turn, however long each takes now.
+#[cfg(unix)]
+#[tokio::test]
+async fn uncounted_sensors_are_leased_a_few_to_a_worker() {
+    let workers = 4;
+    let mut pool = pool_with_memory("lease-sensors", workers, u64::MAX);
+    let mut coord = Coordinator::new();
+    let mut cost = CostModel::new();
+    for i in 0..40 {
+        let name = format!("s{i:02}");
+        cost.observe(&format!("p.py:{name}"), 0.002, 0.002, None);
+        let mut spec = test_spec(&name);
+        // What `Coordinator::load` gives a sensor that declares no weight above 1.
+        spec.set_weight(0);
+        coord.add_item(
+            barca_model::StepId::unpartitioned(format!("p.py:{name}")),
+            spec,
+            vec![],
+        );
+    }
+    let cancel = CancellationToken::new();
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    let mut held: Vec<usize> = pool.workers.values().map(|w| w.leases.len()).collect();
+    held.sort_unstable();
+    assert_eq!(held, vec![super::leases::SENSORS_PER_LEASE; workers]);
+    assert_eq!(
+        coord.ready_count(),
+        40 - workers * super::leases::SENSORS_PER_LEASE
+    );
+    pool.shutdown().await;
+}
+
 /// A batched call is one call with one peak: its keys count once, the largest of them, not
 /// once per key. Budget 10 with a step of 3 running: a call of three keys estimated at 6
 /// each fits (3 + 6), where counting each key would not.

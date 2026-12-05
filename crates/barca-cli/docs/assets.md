@@ -385,7 +385,9 @@ def embed_c() -> dict:
   size, when `BARCA_POOL_SIZE` or `[execution] pool_size` sets it); the workers over the pool
   size stop when the sensors are done. `@sensor(weight=2)` or more counts as any step does.
   A sensor queued behind a heavy step that is waiting for room waits with it. Before 0.49.0 a
-  sensor counted 1, so `capacity = 1` polled them one at a time.
+  sensor counted 1, so `capacity = 1` polled them one at a time. Sensors that answered in
+  milliseconds last time are sent to a worker several at once, at most four: one that takes
+  far longer this time holds up at most three others (before 0.57.0, up to half of them).
 - `weight=` is a whole number of at least 1; anything else is a parse error (exit 2). It is
   accepted on `@asset`, `@task` and `@sensor`. It is not part of the run hash: changing it
   re-runs nothing and outputs and cache decisions are the same at any weight or capacity.

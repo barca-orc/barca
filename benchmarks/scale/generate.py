@@ -21,6 +21,8 @@ fanin      `--keys N --stages 3 --second 0.01`: a list of N keys, `--stages` unb
            returns `--second` of the keys as a new list, a second round of stages over that
            list and a final `collect()`.
 issue1192  the shape of the run reported in #1192; see `issue1192()` below for its knobs.
+issue1160  the shape of the project reported in #1160 (a no-op `get` of about 200,000 steps);
+           see `issue1160()` below for its knobs.
 
 Nothing here sleeps or computes unless a `--work` option says so: the numbers are what barca
 itself costs at that size.
@@ -50,6 +52,23 @@ BUMP = HELPERS.format(
     body="names = list(keys)\nfor name in names[:: max(1, len(names) // count)][:count]:\n"
     "    keys[name] += 1"
 )
+
+LEAF = """from barca import asset
+
+
+@asset(cutoff=True)
+def leaf() -> int:
+    _ = {rev}
+    return 1
+"""
+TOUCH = """import pathlib
+import re
+
+path = pathlib.Path(__file__).with_name("leaf.py")
+text = path.read_text()
+rev = int(re.search(r"_ = (\\d+)", text)[1]) + 1
+path.write_text(re.sub(r"_ = \\d+", f"_ = {rev}", text))
+"""
 
 KEYED_SENSOR = """import json
 import pathlib
@@ -462,18 +481,263 @@ def issue1192(dest: Path, args: argparse.Namespace) -> dict:
     }
 
 
+def issue1160(dest: Path, args: argparse.Namespace) -> dict:
+    """The shape of #1160's project, with steps that do no work.
+
+    The report: about 200,000 steps in the plan, most of them per-key partitions of roughly
+    1,250 to 1,450 keys; end outputs with about 200 upstream assets and 26 sensors, and others
+    with about 355 and 40; every command a plain `get` straight after a full run.
+
+    Here, in one file per part (a project of this size is not one file):
+
+      sensors.py  `--domains` (default 8) keyed sensors `dom0`..., each a dict of key to
+                  version read from `keys<d>.json`, of 1,250 to 1,450 keys (evenly spaced), and
+                  `--sensors` (default 40) minus that many plain sensors reading `values.json`.
+                  Each returns its value alone, so an unchanged value changes nothing, and
+                  first sleeps the seconds in `work.txt` (`--work`, default 0; edit the file
+                  to change it without changing any code): what a sensor that asks a remote
+                  system costs.
+      chain<d>.py one chain per domain of unbatched per-key assets (`partitions_from` the one
+                  before, each key reading the same key of it), `--partitioned` (default 148)
+                  assets in all, and a `collect()` fan-in over the end of the chain.
+                  `--batch N` makes them `batch=N` steps instead (one call computes N keys).
+      core.py     unpartitioned assets over the fan-ins and the first `--small-sensors`
+                  (default 26) sensors, and `out_small`: its cone is `--small-assets` (default
+                  200) assets, every partitioned one among them, and those sensors.
+      extra.py    unpartitioned assets over the other sensors and `out_small`, and
+                  `out_large`: its cone is `--assets` (default 355) assets and every sensor.
+      outside.py  `--outside` (default 2) more chains of `--outside-depth` (default 18)
+                  per-key assets over `dom0` and `dom1`, in neither cone: what a command on
+                  one end output should not pay for. `everything` reads them and `out_large`.
+      leaf.py     `leaf`, an `@asset(cutoff=True)` that `out_small` reads. `touch.py` changes
+                  its code and not its value, so the next `get` computes one step.
+
+    `bump.py K` changes the version of K keys of `dom0` (K keys of every asset of its chain
+    then run, and what reads its fan-in). `scale.json` has the counts and the three targets.
+    """
+    domains, sensors = args.domains, args.sensors
+    small_sensors, small_assets, assets = args.small_sensors, args.small_assets, args.assets
+    partitioned = args.partitioned
+    plain = sensors - domains
+    small_plain = small_sensors - domains
+    batch = "" if args.batch == "none" else f", batch={args.batch}"
+    # `--keys N` gives every domain N keys (a small copy for a test or a gate).
+    sizes = [
+        args.keys or (1250 + (200 * d) // (domains - 1) if domains > 1 else 1350)
+        for d in range(domains)
+    ]
+    depths = [
+        partitioned // domains + (1 if d < partitioned % domains else 0) for d in range(domains)
+    ]
+    core_plain = small_assets - partitioned - domains - 2  # fan-ins, `leaf`, `out_small`
+    extra_plain = assets - small_assets - 1  # `out_large`
+    if min(plain, small_plain, core_plain - small_plain, extra_plain - (plain - small_plain)) < 1:
+        raise SystemExit("issue1160: the counts leave no room for the unpartitioned assets")
+
+    for d, size in enumerate(sizes):
+        (dest / f"keys{d}.json").write_text(json.dumps({f"k{i:05d}": 0 for i in range(size)}))
+    (dest / "values.json").write_text(json.dumps({f"s{i}": i for i in range(plain)}))
+    (dest / "bump.py").write_text(
+        HELPERS.replace('"keys.json"', '"keys0.json"').format(
+            body="names = list(keys)\nfor name in names[:: max(1, len(names) // count)][:count]:\n"
+            "    keys[name] += 1"
+        )
+    )
+    (dest / "work.txt").write_text(f"{args.work}\n")
+    (dest / "leaf.py").write_text(LEAF.format(rev=0))
+    (dest / "touch.py").write_text(TOUCH)
+
+    out = [
+        "import json",
+        "import pathlib",
+        "import time",
+        "",
+        "from barca import sensor",
+        "",
+        "HERE = pathlib.Path(__file__).parent",
+        "",
+        "",
+        "def work() -> None:",
+        '    time.sleep(float((HERE / "work.txt").read_text()))',
+        "",
+    ]
+    for d in range(domains):
+        out += [
+            "",
+            "@sensor",
+            f"def dom{d}() -> dict:",
+            "    work()",
+            f'    return json.loads((HERE / "keys{d}.json").read_text())',
+            "",
+        ]
+    for i in range(plain):
+        out += [
+            "",
+            "@sensor",
+            f"def s{i}() -> int:",
+            "    work()",
+            f'    return json.loads((HERE / "values.json").read_text())["s{i}"]',
+            "",
+        ]
+    (dest / "sensors.py").write_text("\n".join(out))
+
+    def chain(module: str, prefix: str, domain: int, depth: int) -> str:
+        key = "k: list[str]" if batch else "k: str"
+        out = [
+            "from barca import asset, collect, partitions_from",
+            "",
+            f"from sensors import dom{domain}",
+            "",
+        ]
+        prev = f"dom{domain}"
+        for s in range(depth):
+            name = f"{prefix}_{s}"
+            if batch:
+                kind = "dict" if s == 0 else "dict[str, int]"
+                body = f"    return {{x: {prev}[x] + {1 if s else 0} for x in k}}"
+                returns = "dict"
+            else:
+                kind, returns = "int", "int"
+                body = f"    return {prev} + {1 if s else 0}"
+            out += [
+                "",
+                f'@asset(partitions={{"k": partitions_from({prev})}}{batch})',
+                f"def {name}({key}, {prev}: {kind}) -> {returns}:",
+                body,
+                "",
+            ]
+            prev = name
+        out += [
+            "",
+            f"@asset(inputs={{'values': collect({prev})}})",
+            f"def {prefix}_fan(values: list) -> int:",
+            "    return len(values)",
+            "",
+        ]
+        (dest / f"{module}.py").write_text("\n".join(out))
+        return f"{prefix}_fan"
+
+    def layer(names: list[str], count: int, prefix: str, sources: list[str]) -> list[str]:
+        """`count` unpartitioned assets, each reading two of what exists so far; the lines are
+        appended to `names` (the module's source) and the new names returned."""
+        made: list[str] = []
+        pool = list(sources)
+        for i in range(count):
+            a, b = pool[(i * 7) % len(pool)], pool[(i * 13 + 5) % len(pool)]
+            name = f"{prefix}{i}"
+            if a == b:
+                names += ["", f"@asset(inputs={{'a': {a}}})", f"def {name}(a: int) -> int:"]
+                names += ["    return a + 1", ""]
+            else:
+                names += [
+                    "",
+                    f"@asset(inputs={{'a': {a}, 'b': {b}}})",
+                    f"def {name}(a: int, b: int) -> int:",
+                    "    return (a + b) % 1000003",
+                    "",
+                ]
+            made.append(name)
+            pool.append(name)
+        return made
+
+    def sink(lines: list[str], name: str, sources: list[str]) -> None:
+        inputs = ", ".join(f"'{n}': {n}" for n in sources)
+        lines += [
+            "",
+            f"@asset(inputs={{{inputs}}})",
+            f"def {name}(**values: int) -> int:",
+            "    return sum(values.values()) % 1000003",
+            "",
+        ]
+
+    fans = [chain(f"chain{d}", f"c{d}", d, depths[d]) for d in range(domains)]
+    steps = sum(size * depth for size, depth in zip(sizes, depths, strict=True))
+
+    core = ["from barca import asset", "", "from leaf import leaf"]
+    core += [f"from chain{d} import c{d}_fan" for d in range(domains)]
+    core += ["from sensors import " + ", ".join(f"s{i}" for i in range(small_plain)), ""]
+    readers = []
+    for i in range(small_plain):
+        core += [
+            "",
+            f"@asset(inputs={{'v': s{i}}})",
+            f"def p{i}(v: int) -> int:",
+            "    return v",
+            "",
+        ]
+        readers.append(f"p{i}")
+    mixed = layer(core, core_plain - small_plain, "m", [*fans, *readers])
+    sink(core, "out_small", ["leaf", *fans, *readers, *mixed])
+    (dest / "core.py").write_text("\n".join(core))
+
+    extra = ["from barca import asset", "", "from core import out_small"]
+    extra += [
+        "from sensors import " + ", ".join(f"s{i}" for i in range(small_plain, plain)),
+        "",
+    ]
+    readers = []
+    for i in range(small_plain, plain):
+        extra += [
+            "",
+            f"@asset(inputs={{'v': s{i}}})",
+            f"def xp{i}(v: int) -> int:",
+            "    return v",
+            "",
+        ]
+        readers.append(f"xp{i}")
+    mixed = layer(extra, extra_plain - len(readers), "x", ["out_small", *readers])
+    sink(extra, "out_large", ["out_small", *readers, *mixed])
+    (dest / "extra.py").write_text("\n".join(extra))
+
+    outside_steps = 0
+    lines = ["from barca import asset", "", "from extra import out_large"]
+    outside_fans = []
+    for o in range(args.outside):
+        domain = o % domains
+        outside_fans.append(chain(f"outside{o}", f"o{o}", domain, args.outside_depth))
+        lines.append(f"from outside{o} import o{o}_fan")
+        outside_steps += sizes[domain] * args.outside_depth
+    sink(lines, "everything", ["out_large", *outside_fans])
+    (dest / "outside.py").write_text("\n".join(lines))
+
+    return {
+        "target": ["out_large", "extra.py"],
+        "targets": {
+            "small": ["out_small", "core.py"],
+            "large": ["out_large", "extra.py"],
+            "everything": ["everything", "outside.py"],
+        },
+        "keys": sizes[0],
+        "domain_keys": sizes,
+        "small": {
+            "assets": small_assets,
+            "sensors": small_sensors,
+            "steps": steps + small_sensors + small_assets - partitioned,
+        },
+        "large": {
+            "assets": assets,
+            "sensors": sensors,
+            "steps": steps + sensors + assets - partitioned,
+        },
+        "outside_steps": outside_steps + args.outside + 1,
+        "steps": steps + sensors + assets - partitioned,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("scenario", choices=["dag", "partitions", "batched", "fanin", "issue1192"])
+    parser.add_argument(
+        "scenario", choices=["dag", "partitions", "batched", "fanin", "issue1192", "issue1160"]
+    )
     parser.add_argument("dest", type=Path)
     parser.add_argument("--nodes", type=int, default=2000)
     parser.add_argument("--shape", choices=["deep", "wide", "layered"], default="layered")
     parser.add_argument("--per-file", type=int, default=250)
     parser.add_argument("--width", type=int, default=50)
     parser.add_argument("--keys", type=int, default=None)
-    parser.add_argument("--batch", default="1000")
+    parser.add_argument("--batch", default=None, help="default 1000; none for issue1160")
     parser.add_argument("--collect", action="store_true")
     parser.add_argument("--empty", type=float, default=0.5)
     parser.add_argument("--rows", type=int, default=4)
@@ -487,10 +751,20 @@ def main() -> None:
     parser.add_argument("--late", type=int, default=54)
     parser.add_argument("--late-keys", type=int, default=29)
     parser.add_argument("--work", type=float, default=0.0)
+    parser.add_argument("--domains", type=int, default=8)
+    parser.add_argument("--sensors", type=int, default=40)
+    parser.add_argument("--small-sensors", type=int, default=26)
+    parser.add_argument("--assets", type=int, default=355)
+    parser.add_argument("--small-assets", type=int, default=200)
+    parser.add_argument("--partitioned", type=int, default=148)
+    parser.add_argument("--outside", type=int, default=2)
+    parser.add_argument("--outside-depth", type=int, default=18)
     parser.add_argument("--remote", help="[remote] uri for barca.toml, e.g. file:///scratch/store")
     args = parser.parse_args()
-    if args.keys is None:
+    if args.keys is None and args.scenario != "issue1160":
         args.keys = 1443 if args.scenario == "issue1192" else 10000
+    if args.batch is None:
+        args.batch = "none" if args.scenario == "issue1160" else "1000"
     args.dest.mkdir(parents=True, exist_ok=False)
     toml = '[cache]\nmax_size = "off"\n'
     if args.remote:
@@ -502,6 +776,7 @@ def main() -> None:
         "batched": batched,
         "fanin": fanin,
         "issue1192": issue1192,
+        "issue1160": issue1160,
     }[args.scenario](args.dest, args)
     scale = {"scenario": args.scenario, **scale}
     (args.dest / "scale.json").write_text(json.dumps(scale, indent=1))
