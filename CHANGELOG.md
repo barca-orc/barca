@@ -8,6 +8,28 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **A `get` with nothing to compute is measured again on a 200,000-step project, and held
+  there (#1160).** On a generated project of the reported shape (40 sensors, 355 assets of
+  which 148 are per-key partitions of 1,250 to 1,450 keys, 199,763 steps;
+  `benchmarks/scale/generate.py issue1160`) an unchanged `barca get` of one end output takes
+  0.15 to 0.2 s and 22 to 23 MiB on 0.56.0, with or without a `file://` store and with a
+  1 GB metadata database, where #1160 reported about 20 s on 0.46.2 (with an object store
+  and `capacity = 1`, which were not reproduced); one changed asset is 0.16 s, ten changed
+  keys 0.5 s (release build, one machine, `benchmarks/RESULTS.md`, "The shape of #1160"). The
+  run JSON's `timings` account for all of it but the 12 to 22 ms the process takes to start
+  and exit. One thing changed: a worker now takes at most four sensors at a time. Sensors
+  that had answered in milliseconds were sent to a few workers, up to half of them to one,
+  so when each took half a second the 40 of this project took 10 s once, at any pool size;
+  that run now takes 2.1 s on 32 workers (4.1 s on 8, where running them all takes 2.6 s),
+  and an unchanged run 0.174 s where it took 0.160 s. The merge gate (`scripts/perf-gate.py`,
+  `noop`) now fails when a run with nothing to compute decides, keeps or computes something
+  for each key or step. Not changed: with a store, a run that computed anything still copies
+  and hashes the whole metadata database for its backup, 1.7 to 3 s per GB here (0.75 s for
+  273 MB), and uploads only the changed pages; `--dry-run` and `status` take about 2 s and
+  515 MiB on this project; and no dry run evaluates sensors.
+
 ## 0.56.0 (2026-12-04)
 
 ### Performance

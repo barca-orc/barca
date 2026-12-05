@@ -344,15 +344,18 @@ counts). Nothing in a generated step computes or sleeps, so the numbers are barc
 | `batched` | one batched step returning a DuckDB relation (or a dict) with a few rows per key and no rows for `--empty` of the keys | `--keys N`, `--empty 0.5`, `--rows 4`, `--cols 8`, `--variant relation\|dict` |
 | `fanin` | `--stages` unbatched `partitions_from` stages over a list of N keys (one call per key), a `collect()`, a second round over `--second` of the keys, a final `collect()` | `--keys N`, `--stages 3`, `--second 0.01` |
 | `issue1192` | the shape of the run in #1192: 421 planned steps and 144,761 step executions in 14 rounds of 7 batched steps over 1,443 keys (half relations with empty keys, half dicts), a `collect()` over each, 6 unpartitioned steps and a join, then two chained stages of 54 steps × 29 keys | `--keys`, `--rounds`, `--batched`, `--plain`, `--late`, `--work SECONDS` (one sleeping step per round), `--remote file:///…` |
+| `issue1160` | the shape of the project in #1160: 40 sensors (8 of them key domains of 1,250 to 1,450 keys), 355 assets of which 148 are unbatched per-key partitions in chains, a `collect()` over each chain, unpartitioned assets over the rest; 199,763 steps under `out_large`, 199,594 under `out_small` (200 assets, 26 sensors), 45,507 more in neither; `touch.py` changes the code of one leaf and not its value, `bump.py K` changes K keys of one domain, `work.txt` is the seconds every sensor sleeps | `--keys` (every domain; the default spreads them), `--domains`, `--partitioned`, `--sensors`, `--small-sensors`, `--assets`, `--small-assets`, `--outside`, `--batch N`, `--work SECONDS`, `--remote file:///…` |
 
 `measure.py PROJECT --phases …` runs, in the order given: `cold` (a `get` with no `.barca/`),
 `noop` (the same again), `plan`, `dry` (`get --dry-run`), `status` (the first after the run,
-then warm ones), `incremental` (`grow.py`, `get`), `bump` (`bump.py`, `get`), `gc` (a second
+then warm ones), `incremental` (`grow.py`, `get`), `bump` (`bump.py`, `get`), `touch` (`touch.py`, `get`:
+one step runs; `issue1160`), `gc` (a second
 generation of every key, `gc --max-size off` to evict the superseded one, `gc --max-size 1` to
 evict the current one, a `get` after it) and `disk`. Each JSON line has the wall time, the
 coordinator's own peak resident memory (never the workers), the sampled peak of the whole
 process tree, the run JSON's `timings`, `outside_steps_s` (wall minus `timings.steps_seconds`)
-and the load average. A command that fails, passes `--timeout` (3600 s) or takes the machine
+and the load average. `--target NAME` runs one of the project's other targets (`issue1160`:
+`small`, `large`, `everything`). A command that fails, passes `--timeout` (3600 s) or takes the machine
 under `--min-free-gib` (4) of available memory is stopped and recorded as `failed`.
 
 What the sizes cost on the reference machine (2026-12-03, 0.54.0, pool 8; RESULTS.md has every number):
@@ -370,6 +373,7 @@ What the sizes cost on the reference machine (2026-12-03, 0.54.0, pool 8; RESULT
 | `batched --keys 1000000 --variant dict` | 3.5 min | 3–8 s | 5.3 GiB | 1M files, 1.2 GB |
 | `fanin --keys 100000` | 1 min | under 3 s | 1.5 GiB | 303k files, 0.3 GB |
 | `issue1192` | 40 s | under 5 s | 0.7 GiB | 145k files, 0.2 GB |
+| `issue1160` (0.56.0, 2026-12-04) | 30 s | `get` with nothing changed 0.16 s and 22 MiB; `--dry-run` and `status` 2 s and 0.5 GiB | 0.8 GiB | 200k files, 0.2 GB |
 | `issue1192 --remote file://DIR` | 50 s (8–10 min before 0.54.0) | about a second | 1.0 GiB | 145k files, 0.45 GB with the store |
 
 The `batched` and `issue1192` projects import DuckDB, pyarrow and pandas in their steps: the

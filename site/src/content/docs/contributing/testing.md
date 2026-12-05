@@ -324,7 +324,11 @@ warm one-key and unchanged runs, with that harness's own work-count assertions; 
 generated DAG of unpartitioned assets run from scratch at 2,000 and at 20,000 nodes
 (`benchmarks/scale/generate.py dag`), where what the run loop looks at for each node that ends
 is counted and must stay under 10 per node, and the coordinator's CPU per node early in the
-large run must stay under four times that of the small one. A check over
+large run must stay under four times that of the small one; and a `get` with nothing to
+compute on the project shape of #1160 (`generate.py issue1160`, 40 sensors and 148 per-key
+partitioned assets) at 10 and at 100 keys a domain, where an unchanged run must run the
+sensors and nothing else, decide fewer than 80 things (it decides 41 at any size), and cost
+no more coordinator memory (2 MiB) or CPU (1.75 times) at the larger size. A check over
 budget is measured once more from scratch and fails the job only if it fails again. Run it
 locally with `BARCA_BIN=.venv/bin/barca python3 scripts/perf-gate.py`; on a loaded machine
 the wall-time check can fail without a regression. The modules a worker imports to start are

@@ -14,6 +14,13 @@ pub(super) fn item_memory(coord: &Coordinator, cost: &CostModel, id: ItemId) -> 
     cost.memory_bytes(&item.step_id.display())
 }
 
+/// The most sensors that are not counted against the capacity a worker leases at once: a
+/// sensor that takes far longer than its record says holds up at most three others. One to a
+/// worker would start a worker per sensor up to the pool, which a run whose sensors answer
+/// in a millisecond pays for and does not need (0.23 s against 0.18 s for a run of 40
+/// sensors and nothing else on 32 workers).
+pub(super) const SENSORS_PER_LEASE: usize = 4;
+
 impl EngineLoop {
     /// Close a worker's lease for `node_id`. Workers execute their batch in
     /// order, so this is normally the front of the deque; matching by node id
@@ -400,6 +407,16 @@ impl EngineLoop {
         let k = cost
             .batch_size_with_backlog(&head_node, remaining, backlog, self.config.pool_size.max(1))
             .max(1);
+        // Sensors that are not counted go at most `SENSORS_PER_LEASE` to a worker (#1160).
+        // What one took last time says little about this time: it waits for a system outside
+        // the run. Sized from that record alone, 40 sensors that had answered in milliseconds
+        // were a trivial workload packed into six pulls, and when each then took half a
+        // second one worker ran twenty of them in turn: 10 s for what the pool does in 1.
+        let k = if coord.item(first).spec.weight() == 0 {
+            k.min(SENSORS_PER_LEASE)
+        } else {
+            k
+        };
         let head_est = cost.estimate(&head_node);
         let head_memory = item_memory(coord, cost, first);
         let budget = head_est * k as f64 * 1.5;
