@@ -29,6 +29,7 @@ latest measurement. [Findings](#findings) lists what these numbers show that is 
 anywhere yet, and which of them 0.54.0 already answers.
 [Unpartitioned DAGs after #1237](#unpartitioned-dags-after-1237) was added on 2026-12-04.
 [Fixed cost after #1253](#fixed-cost-after-1253) was added on 2026-12-04.
+[The shape of #1160](#the-shape-of-1160) was added on 2026-12-04, on 0.56.0.
 
 ## 0.54.0 against `815e79b5`
 
@@ -548,6 +549,88 @@ inputs alone, 1 phase; `keys` 14.4 s against 9.0 s, 1 phase (the pool was busy 3
 whole time: the bound is the pool, not a barrier); `hard` 5.43 s against 4.25 s, 4 phases.
 `benchmarks/proof_interference`: 0.14 s in both cases.
 
+### The shape of #1160
+
+Measured on 2026-12-04, same machine, 0.56.0 (`22b72c86`, release profile), pool 8, load 5 to
+19. `generate.py issue1160`: the project of #1160, where a `get` with nothing to compute took
+about 20 s on 0.46.2. 40 sensors (8 of them a dict of 1,250 to 1,450 keys), 355 assets of
+which 148 are per-key partitions over those keys (unbatched, 8 chains of 18 or 19), a
+`collect()` over each chain, and unpartitioned assets over the rest: 199,763 steps under
+`out_large` (355 assets, 40 sensors) and 199,594 under `out_small` (200 assets, 26 sensors),
+with 45,507 more steps in neither. No step does any work. Raw rows:
+[`scale/results/2026-12-04-1160.jsonl`](scale/results/2026-12-04-1160.jsonl).
+
+| Command (`out_large` unless it says otherwise) | Wall | Coordinator CPU | Coordinator peak | Steps run |
+|---|---:|---:|---:|---:|
+| From scratch, local | 29.2 s (33.0 s in an earlier run) | 34.1 s | 831 MiB (1,020 MiB with the workers) | 199,763 |
+| From scratch, `file://` store | 62.2 s | 51.5 s | 1,139 MiB | 199,763 |
+| `get`, nothing changed, local (9 runs) | 0.16-0.20 s, once 0.40 s | 0.07-0.11 s | 22.3-22.9 MiB | 40 (the sensors) |
+| Same, `out_small` | 0.12-0.13 s | 0.05 s | 20.9-21.0 MiB | 26 |
+| Same, `file://` store (273 MB database) | 0.15-0.17 s; 0.38 s straight after the first run | 0.07-0.08 s | 22.5-22.9 MiB | 40 |
+| Same, `file://` store, 1.0 GB database (four generations of every key) | 0.15-0.16 s; 0.23 s the first | 0.06-0.07 s | 23.4-23.9 MiB | 40 |
+| After the code of one leaf asset changed and not its value, local | 0.16 s | 0.06 s | 22.7 MiB | 41 |
+| Same, `file://` store, 273 MB database | 1.10 s, of it the backup 0.75 s | 0.71 s | 27.7 MiB | 41 |
+| Same, `file://` store, 1.0 GB database (3 runs) | 1.8-3.1 s, of it the backup 1.7-3.0 s | 1.7-2.8 s | 27.8-28.0 MiB | 41 |
+| After 10 keys of one domain changed, local | 0.49 s | 0.24 s | 34.5 MiB | 352 |
+| `get --dry-run` | 1.6-2.1 s | | 515 MiB | none |
+| `status extra.py --json` | 2.3-2.5 s | | 515 MiB | none |
+| `plan extra.py` | 0.022 s | | 14-15 MiB | none |
+
+The `timings` of an unchanged `get` (local, medians): `plan` 0.025 s, `start` 0.010 s, `steps`
+0.11 s (in it the 40 sensors, 0.045 s summed over them, and the 50 ms a worker takes to
+connect), `publish` 0.003 s, `record` 0.005 s, `backup` 0. Together they are the wall time less 12 to
+22 ms in every one of the nine runs (the process starting and exiting), so nothing a run of
+this size does is outside them; `elapsed_seconds` ends before `record`. Disk after the first run: 199,766 files in 38,334 directories, a 215 MB database
+(273 MB with a store, and as much again in the store and in `.barca/backups/`).
+
+What this says about #1160:
+
+- **A command with nothing to compute costs 0.15 to 0.2 s at 200,000 steps, and no more with a
+  store or a 1 GB database.** It decides 41 things, not 199,763: each node that has a proof
+  of its last run is not read key by key (`incremental identities 41` in
+  `BARCA_TRACE_TIMING`; with the `freshness_proofs` rows deleted from a 15,047-step copy it
+  is 15,047, 0.36 s of CPU instead of 0.055 and 77 MiB instead of 22). With a store, no helper
+  starts and nothing is read from the store when it was checked in the last five minutes;
+  when it was not, the run is 0.17 to 0.20 s on a `file://` store. An object store adds its
+  own start (importing `adlfs` alone is 0.66 s here) and round trip to that one run in five
+  minutes: not measured, there is no object store on this machine.
+- **What is left of a run that computed little is the backup.** One step computed is 0.16 s
+  without a store, 1.1 s with a 273 MB database and 1.8 to 3.1 s with a 1.0 GB one: the copy
+  through SQLite's backup API (0.98 s for 1.0 GB on its own), its SHA-256 (0.49 s) and the
+  comparison of its pages with the copy before (0.22-0.27 s), for 0.9 MB of changed pages
+  sent. 1.7 to 3 s per GB on this machine, where #1160 reports about 4.
+- **The sensors bound the rest, by their own time.** `work.txt` makes each sensor sleep:
+  at 0.5 s each, an unchanged `get` is 1.1 s on the 32 workers a machine of 32 threads
+  starts for sensors, 2.6 s with `BARCA_POOL_SIZE=8`, 5.1 s with 4, and 1.1 s with
+  `capacity = 1` (sensors are not counted, 0.49.0).
+- **A dry run costs ten times the run it predicts**, and 23 times its memory: 1.6-2.1 s and
+  515 MiB (not profiled). It reports 199,723 cached and 40 `will_run` here, because every
+  sensor has a recorded value; `status --json` is the same work.
+
+One thing was changed. Sensors that had answered in milliseconds were a workload under a
+second, packed into six pulls, one of twenty sensors: when each then took 0.5 s, the first
+run took 10.2 s at every pool size, and the next 1.1 s (the record had caught up). A worker
+now leases at most four sensors. Each cell is after 14 runs with sensors that return at once;
+the two builds alternated for the unchanged runs (15 each, median, with the workers started):
+
+| Workers | Build | Unchanged `get` | First `get` after every sensor takes 0.5 s | The next |
+|---|---|---:|---:|---:|
+| 32 (default) | 0.56.0 | 0.160 s, 6 workers | 10.15 s | 1.14 s |
+| 32 (default) | with the bound | 0.174 s, 12-13 workers | 2.12 s | 1.16 s |
+| 8 | 0.56.0 | 0.165 s, 6 workers | 10.16 s | 2.64 s |
+| 8 | with the bound | 0.167 s, 8 workers | 4.12 s | 2.66 s |
+| 4 | 0.56.0 | 0.161 s, 4 workers | 10.16 s | 5.16 s |
+| 4 | with the bound | 0.165 s, 4 workers | 6.14 s | 5.17 s |
+
+One sensor to a worker was measured too and not kept: 1.14 s for that first run, and 0.23 s
+against 0.18 s for every unchanged run, because it starts the whole pool. These rows were
+taken with a script of their own and are not in the file above.
+
+`scripts/perf-gate.py` `noop` holds the first point at 10 and 100 keys a domain (1,727 and
+15,047 steps), in 4 s: 42 identities at most, 43.5-49.4 ms of coordinator CPU at either size
+(ratio 0.92-1.08), 22,260-23,136 KiB (the larger size 208 KiB under to 552 KiB over the
+smaller), 83-90 ms wall, over four runs of the check, the last with the bound on sensors.
+
 ### `815e79b5` against 0.52.0 at scale
 
 Alternating, two rounds; the first at load 11 to 26, the second at 27 to 34.
@@ -681,6 +764,63 @@ load 3 to 5): seed 444 s, coordinator peak 4,793 MiB and 481 s of coordinator CP
 The 200,000-key run failed the harness's own limit: a peak of 103,088 KiB against
 `INSPECTION_MAX_KIB=97656`. The same case took 90 to 160 s on main before #1217 (HISTORY.md,
 on another machine).
+
+#### After #656 (2026-12-04)
+
+The same harness, release builds of 0.56.0 and of the change on one machine (32 cores, 62 GB,
+Fedora 44, Python 3.14.8, pool 4, load 8 to 40 from other work), each row a new server. The
+change passes the harness's default limits at all three sizes; 0.56.0 fails them at 200,000.
+
+| Keys an asset | Build | Cold `GET /state` | Cold `GET /nodes?sample=0` | Server peak | Kept after the cold read | `/state` after an unchanged `get` (5) | Slowest `GET /health` |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 5,000 | 0.56.0 | 0.057 s | 0.057 s | 26.3 MiB | 20.1 MiB | 7-8 ms | 24 ms |
+| 5,000 | change | 0.047 s | 0.052 s | 26.6 MiB | 26.3 MiB | 5-6 ms | 24 ms |
+| 50,000 | 0.56.0 | 0.54 s | 0.066 s | 66.1 MiB | 31.6 MiB | 19-24 ms | 11 ms |
+| 50,000 | change | 0.26 s | 0.079 s | 30.1 MiB | 18.3 MiB | 10-21 ms | 11 ms |
+| 200,000 | 0.56.0 | 1.59 s | 0.088 s | 111.4 MiB | 77.6 MiB | 43-50 ms | 1.8 ms |
+| 200,000 | change | 1.14 s | 0.091 s | 31.0 MiB | 17.8 MiB | 21-23 ms | 2.7 ms |
+
+The peak is the whole run of the harness (cold reads, five unchanged runs, a run in progress),
+not the cold read alone: after the cold `/state` the change's peak was 28.7 MiB at 200,000
+keys. A cold `/state` of 0.56.0 at 200,000 was measured six more times: 89 to 145 MiB. What grew with the keys
+was SQLite's page cache: each read connection had 32 MiB and several read at once. A read
+connection now has 2 MiB, and the first `/state` reads the ages beside the cache decisions
+instead of after them.
+
+On the 200,000-key project (400,000 partition keys, a 462 MB database), each a new process,
+two to four runs each (the code edit one):
+
+| Case | Build | `barca status --json` | Cold `GET /state` | Then `GET /nodes?sample=0` | Server peak | Server kept |
+|---|---|---:|---:|---:|---:|---:|
+| As recorded | 0.56.0 | 1.7-2.8 s, 47-49 MiB | 1.5-2.5 s | 0.04-0.05 s | 89-97 MiB | 88-97 MiB |
+| As recorded | change | 1.4-2.7 s, 20.2-22.1 MiB | 1.03-2.13 s | 0.05-0.08 s | 29-31 MiB | 18-21 MiB |
+| One artifact of `scored` deleted | 0.56.0 | 5.1-5.8 s, 1,164-1,166 MiB | 4.9-6.6 s | 4.8-7.4 s | 1,262-2,590 MiB | 808-2,204 MiB |
+| One artifact of `scored` deleted | change | 1.6-1.8 s, 20.3-20.7 MiB | 1.03-1.61 s | 0.39-0.52 s | 27-29 MiB | 18 MiB |
+| Code of `scored` edited (the full prediction in both) | 0.56.0 | 6.0 s, 1,185 MiB | 6.4 s | 5.0 s | 2,139 MiB | 1,947 MiB |
+| Code of `scored` edited (the full prediction in both) | change | 5.1 s, 1,153 MiB | 5.0 s | 4.4 s | 1,187 MiB | 61 MiB |
+
+The answers of the two builds are the same JSON in all three cases (`disk_usage` and `as_of`
+aside). With an artifact missing 0.56.0 expanded every key (about 3.4 KB a key: a heap profile
+at 40,000 keys is 136 MB, in the per-key decisions, the expanded steps and the key maps); the
+change looks at the files of the nodes whose results the command returns and marks the keys
+that are gone. Not changed: a code edit, a failed key, a changed key set, and any graph with an
+unpartitioned asset, a task, a cutoff, a remote store or a server's ledger still expand every
+key, in 5 s and 1.2 GiB at this size. The server now gives that memory back after the read
+(61 MiB kept against 1.9 GiB).
+
+The memory of `barca status` is the process and its children. For about 20 seconds after a
+run both builds measure 53 to 54 MiB instead: the Python helper that reads one artifact per
+node for its shape (`barca._inspect`) reads the sensor's value again, which in this project
+is a 200,000-entry object, and peaks at 41 MiB or more itself. Not changed.
+
+`GET /assets/scored/partitions?limit=50` on the same project: 0.30 s and 200 MiB more
+resident on 0.56.0, 0.22 s and no growth with the change (it counts the keys as it reads
+them, and keeps the page it returns).
+
+`scripts/perf-gate.py`'s `inspection` check at 20,000 keys an asset (two `status` reads by new
+processes, as recorded and with one artifact deleted): the change 196-280 ms and 22.1-24.2 MiB
+in both, expanding in neither; 0.56.0 280 ms and 41.4 MiB as recorded, 729 ms and 147.6 MiB
+expanded with the artifact deleted.
 
 ## Server and store
 
@@ -847,5 +987,5 @@ it; `S` is a scratch directory on a real disk, `B` the barca binary, and `G`/`M`
     `RUNS=1 KEYS=200000 MODES=plain benchmarks/asset_cutoff/bench.sh`
 15. **Two budgets are at their edge.** `benchmarks/perf/profile.py` measures 0.998 ms per step
     against its 1.0 ms threshold. `compact_inspection.py` at 200,000 keys peaks at 103,088 KiB
-    against its 97,656 KiB limit and fails. `.venv/bin/python benchmarks/perf/profile.py`;
+    against its 97,656 KiB limit and fails (31,716 KiB after #656, above). `.venv/bin/python benchmarks/perf/profile.py`;
     `KEYS=200000 BARCA_POOL_SIZE=2 PROJECT_DIR=$S/insp .venv/bin/python benchmarks/partition_audit/compact_inspection.py`

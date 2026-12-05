@@ -324,7 +324,14 @@ warm one-key and unchanged runs, with that harness's own work-count assertions; 
 generated DAG of unpartitioned assets run from scratch at 2,000 and at 20,000 nodes
 (`benchmarks/scale/generate.py dag`), where what the run loop looks at for each node that ends
 is counted and must stay under 10 per node, and the coordinator's CPU per node early in the
-large run must stay under four times that of the small one; and the pipeline of
+large run must stay under four times that of the small one; a `get` with nothing to
+compute on the project shape of #1160 (`generate.py issue1160`, 40 sensors and 148 per-key
+partitioned assets) at 10 and at 100 keys a domain, where an unchanged run must run the
+sensors and nothing else, decide fewer than 80 things (it decides 41 at any size), and cost
+no more coordinator memory (2 MiB) or CPU (1.75 times) at the larger size; and the first
+`barca status --json` over a sensor and two partitioned assets of 20,000 keys each, as
+recorded and with one artifact deleted, which must report every key without expanding the
+domain and stay under 32 MiB; and the pipeline of
 `benchmarks/incremental_dag` run from scratch at 5,000 and at 50,000 keys, where the
 coordinator's peak memory must grow by less than 3.8 KiB for each step the larger run has
 more of (#655). A check over

@@ -75,6 +75,13 @@ about half a minute and the cold one about a quarter. The reference measurements
 | Long-lived database: 300 partition keys, each with 200 times its history (60k rows, a seventh of the copies failed), every key missed: median plan-reasons lookup of 3 runs (`BARCA_TRACE_TIMING`'s `plan reasons so far`) | <25 ms | 1.8-2.7 ms (76-87 ms before #1009) |
 | Unpartitioned DAG from scratch (`benchmarks/scale/generate.py dag`, layers of 50 assets that do no work), 4 workers, 2,000 and 20,000 nodes: what the run loop looked at to follow its nodes, per node read (`BARCA_TRACE_TIMING`'s `run_loop_work`) | <10 in both runs | 4.98 and 5.00 in every run (2026-12-04; the count does not depend on the machine); 155 at 300 nodes and 2,505 at 5,000 with one of the walks of #1237 put back |
 | Same runs, the backstop: coordinator CPU per node that ends over the first quarter of the 20,000-node run, against the CPU per node of the 2,000-node run (`run_until_closed_done` marks) | ratio <4 | 1.09-1.79 over eight runs pinned to 4, 8 and 32 CPUs (load 3-9); 0.55.0, the last build with the walks: 5.1 and 6.8 pinned to 4 CPUs |
+| Nothing to compute, on the project shape of #1160 (`benchmarks/scale/generate.py issue1160`: 40 sensors, 355 assets, 148 of them per-key partitions; steps that do no work), 4 workers, at 10 and at 100 keys a domain (1,727 and 15,047 steps): what each of 7 unchanged `get`s, and one after the code of a leaf asset changed and not its value, decided (`BARCA_TRACE_TIMING`'s `incremental identities`), with the steps each ran checked exactly (the 40 sensors; one more after the edit) | <80 in every run | 41 and 42 in every run at 10, 20, 100, 200 and 1,250-1,450 keys (1,727 to 199,763 steps; 2026-12-04, release build; the count does not depend on the machine); 15,047 at 100 keys with the `freshness_proofs` rows deleted |
+| Same runs: the coordinator's lowest peak over the unchanged runs at 100 keys, over that at 10 | <2,048 KiB more | 208 KiB less to 552 KiB more over four runs of the gate; about 54,500 KiB more with the proofs deleted (one run) |
+| Same runs, the backstop: median coordinator CPU of the unchanged runs at 100 keys over that at 10 | ratio <1.75 | 0.92-1.08 over four runs (43.5-49.4 ms at either size); 6.6 with the proofs deleted (361 ms) |
+| Same runs: median wall time of the unchanged runs at 100 keys | <1,000 ms | 83-90 ms; 0.15-0.20 s at 199,763 steps |
+| Inspection (#656): a sensor and two partitioned assets of 20,000 keys each, run, run again unchanged, then `barca status --json` by a new process, as recorded and again with one artifact of the last asset deleted: the read reports every key (the deleted one as missing) without expanding the domain (no `dry run: phase` in `BARCA_TRACE_TIMING`'s output) | counted: both reads | both reads on the change; 0.56.0 expanded every key once an artifact was missing |
+| Same reads, the peak memory of the process and its children | <32,768 KiB | 22,608-24,752 KiB over three runs of the check, `fast` and release wheels (2026-12-04, load 11-40; the same at 200,000 keys: 20,732-22,660 KiB); 0.56.0: 42,384 KiB as recorded and 151,132 KiB with the artifact deleted (1,191,900 KiB at 200,000 keys) |
+| Same reads, the backstop: wall time | <3,000 ms | 196-280 ms; 0.56.0: 280 ms and 729 ms |
 | Cold run over many keys (the `incremental_dag` pipeline: two keyed steps in calls of 1,000 keys and one step that reads them all), 4 workers, from scratch at 5,000 and at 50,000 keys: what the coordinator's peak grows by between the two, per step the larger run has more of | <3.8 KiB a step | 3.03-3.17 KiB (2026-12-04, `release` build, load 7); 4.62-4.76 KiB on 0.56.0 |
 
 The memory limit is the [resources](resources.md) target itself. It was 20,480 KiB for 0.54.0
@@ -132,6 +139,20 @@ where the fixed build measures 1.3 to 4.1 ms and the imbalance cost 19 ms. The C
 2.4 times its measurement, for slower runner cores: it fails a coordinator that spends half a
 millisecond more on each step, and a tenth of a millisecond passes it.
 
+The no-op check holds the promise of #1160: a command that has nothing to compute costs the
+same whatever the plan's size (0.15 to 0.2 s and 22 to 23 MiB at 199,763 steps on the
+reference machine, [results](../../benchmarks/RESULTS.md), "The shape of #1160"). It can be
+that cheap because a node whose last run left a proof is not decided key by key, so the count
+of what a run decided is what gates it: 41 here, the 40 sensors and the target, against one
+per step when the proofs are not used. What it can detect: a change that makes an unchanged
+run decide, read or keep something per key or per step, in a project of this shape (per-key
+`partitions_from` chains over keyed sensors, `collect()` fan-ins, unpartitioned assets). What
+it cannot: a cost per key under about 5 us or 140 bytes that the count does not see (the CPU
+ratio and the memory difference are the backstops, sized for those), a cost that only a store
+adds, the sensors' own time, and the first run after a proof format changes, which decides
+every key once by design. It does not cover `--dry-run` or `status`, which take 1.6 to 2.5 s
+and 515 MiB at that size.
+
 The incremental CPU limit is twice the 20 ms budget above, which this machine still meets with
 the release binary and the `fast` wheel nearly reaches (17.4 ms); slower runner cores would
 fail it without a regression. The 5,000-key
@@ -185,17 +206,32 @@ health responsiveness alongside Linux native RSS/VmHWM. Default executable accep
 in the harness can select other investigative limits; doing so does not change acceptance.
 Seed memory is excluded and remains a #655 gap.
 
-The approved demanding-coordination 100 MB target remains unmet: a 200k sample reached
-102,752 KiB while serving unchanged runs; a later post-run `/nodes` probe reached
-135,024 KiB and also recorded an 11.27-second cold request. Both failed records are retained,
-including the latter's failure of an investigative 128 MiB limit. A subsequent cold-only
-profile took 2.58 seconds with 85,284 KiB peak, demonstrating variability, not erasing the
-failed sample. Cached millisecond responses and the one-second background wait are not
-completed-validation latencies; expired availability still scans every selected file.
-Native history retention for uncounted results is per logical node; counted-key histories,
-failure history, source bytes and unsupported-proof fallback retain their existing scaling
-limits. The harness is an acceptance probe with known failures, not a passed regression gate,
-closure of #656 or an enforced whole-project quota.
+The probe passes its default budgets at 5,000, 50,000 and 200,000 keys since #656
+(2026-12-04, release build, [results](../../benchmarks/RESULTS.md)): server peaks of 27,216,
+30,792 and 31,716 KiB over the whole probe, a cold `/state` of 0.05, 0.26 and 1.14 s, and
+`/health` answered in 24 ms or less throughout. The peak no longer grows with the keys; the
+cold time still does, about 3 microseconds a partition key: one pass over the recorded rows for the
+ages and one file lookup for each key of the nodes whose results the read returns. Earlier
+failed records are retained: 0.56.0 measured 89 to 145 MiB for the same cold read at 200,000
+keys (114,048 KiB in the probe), and before that a 200k sample reached 102,752 KiB while
+serving unchanged runs, a later post-run `/nodes` probe 135,024 KiB with an 11.27-second cold
+request, and a cold-only profile 2.58 seconds with 85,284 KiB.
+
+What the compact read covers is narrower than inspection: a graph of sensors and
+single-dimension partitioned assets on this machine's disk, whose recorded proofs are valid.
+Within it a missing artifact is reported per key without expanding the domain (#656: 1.0 to
+1.6 s and 29 MiB at 200,000 keys, against 4.9 to 6.6 s and 1.2 to 2.5 GiB). Outside it the
+full prediction still holds per-key state for the whole domain, about 3.4 KB a key (5 s and
+1.2 GiB at 400,000 partition keys): after a code edit, a failed key, a change of the key set,
+and for any graph with an unpartitioned asset, a task, a cutoff, a remote store or a server's
+ledger. The server returns that memory to the operating system after such a read; it does not
+bound the peak. Cached millisecond responses and the one-second background wait are not
+completed-validation latencies; expired availability still looks up every file of the
+returned nodes. Native history retention for uncounted results is per logical node;
+counted-key histories, failure history, source bytes and unsupported-proof fallback retain
+their existing scaling limits. `scripts/perf-gate.py` gates the compact read at 20,000 keys
+(Gates, above); the harness at 200,000 keys is measured, not gated, and is not an enforced
+whole-project quota.
 
 ### Cold runs over many keys
 

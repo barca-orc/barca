@@ -10,6 +10,45 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- **A `get` with nothing to compute is measured again on a 200,000-step project, and held
+  there (#1160).** On a generated project of the reported shape (40 sensors, 355 assets of
+  which 148 are per-key partitions of 1,250 to 1,450 keys, 199,763 steps;
+  `benchmarks/scale/generate.py issue1160`) an unchanged `barca get` of one end output takes
+  0.15 to 0.2 s and 22 to 23 MiB on 0.56.0, with or without a `file://` store and with a
+  1 GB metadata database, where #1160 reported about 20 s on 0.46.2 (with an object store
+  and `capacity = 1`, which were not reproduced); one changed asset is 0.16 s, ten changed
+  keys 0.5 s (release build, one machine, `benchmarks/RESULTS.md`, "The shape of #1160"). The
+  run JSON's `timings` account for all of it but the 12 to 22 ms the process takes to start
+  and exit. One thing changed: a worker now takes at most four sensors at a time. Sensors
+  that had answered in milliseconds were sent to a few workers, up to half of them to one,
+  so when each took half a second the 40 of this project took 10 s once, at any pool size;
+  that run now takes 2.1 s on 32 workers (4.1 s on 8, where running them all takes 2.6 s),
+  and an unchanged run 0.174 s where it took 0.160 s. The merge gate (`scripts/perf-gate.py`,
+  `noop`) now fails when a run with nothing to compute decides, keeps or computes something
+  for each key or step. Not changed: with a store, a run that computed anything still copies
+  and hashes the whole metadata database for its backup, 1.7 to 3 s per GB here (0.75 s for
+  273 MB), and uploads only the changed pages; `--dry-run` and `status` take about 2 s and
+  515 MiB on this project; and no dry run evaluates sensors.
+
+- **The first status read over a large partition domain no longer costs memory in
+  proportion to its keys, and one missing artifact no longer expands every key (#656).** On a
+  sensor and two partitioned assets of 200,000 keys each, the first `GET /state` of a server
+  took 1.5 to 2.5 s and 89 to 145 MiB and now takes 1.0 to 2.1 s and 29 to 31 MiB, the same
+  memory as at 5,000 keys; `barca status --json` went from 47 to 22 MiB. Most of it was
+  SQLite's page cache: a read connection had 32 MiB and several read at once, and now has
+  2 MiB, which changed the time of no read route measured. With one artifact deleted, status
+  fell back to predicting every key: 5 to 6.6 s and 1.2 to 2.5 GiB, most of which the server
+  then kept. It now looks at the files of the nodes whose results the command returns, as a
+  run would, and reports the keys that are gone: 1.0 to 1.8 s and 21 to 29 MiB, with the same
+  JSON as before. `GET /assets/{name}/partitions` counts keys as it reads them instead of
+  holding every key (200 MiB less at 200,000 keys), and a server returns to the operating
+  system what a long read freed. Not changed: after a code edit, a failed key or a change of
+  the key set, and for any graph with an unpartitioned asset, a task, a cutoff, a remote store
+  or a server's ledger, status still predicts every key (5 s and 1.2 GiB at 400,000 partition
+  keys); the server no longer keeps that memory afterwards. The merge gate now fails a
+  status read at 20,000 keys that expands the domain or peaks over 32 MiB. Release builds on
+  one machine, `benchmarks/RESULTS.md`.
+
 - **A cold run over many partition keys holds a third less memory and finishes sooner
   (#655).** A step of 200,000 keys was handed to the coordinator whole, and every key's item
   and result were kept until its node was over. A dispatch of more than 10,000 steps is now

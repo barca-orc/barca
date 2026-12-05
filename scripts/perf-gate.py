@@ -3,7 +3,7 @@
 
     BARCA_BIN=.venv/bin/barca python3 scripts/perf-gate.py     # default: barca on PATH
 
-Seven checks, each a few seconds (`cold` about fifteen):
+Nine checks, each a few seconds (`cold` about fifteen):
 
 trivial   benchmarks/trivial/barca/assets.py (one asset, no work), `barca get --refresh-all`,
           TRIVIAL_RUNS runs after three warm-ups. The median wall time must be under
@@ -53,6 +53,35 @@ unpartitioned
             most of its nodes are loaded and not over, must be under UNPARTITIONED_MAX_RATIO
             times the CPU per node of the small run. A ratio of two runs of one binary on one
             machine; the limit is far above what a runner's noise gives.
+noop      the project shape of #1160 (benchmarks/scale/generate.py `issue1160`: 40 sensors, 355
+          assets of which 148 are per-key partitions, steps that do no work), materialized at
+          NOOP_BASE_KEYS keys a domain and at NOOP_KEYS, then NOOP_RUNS `get`s of one end output
+          with nothing changed, and one after `touch.py` changed the code of a leaf asset and
+          not its value. A command that has nothing to compute costs the same whatever the
+          plan's size:
+          - counted, the one that decides: each unchanged `get` runs the sensors and nothing
+            else, the one after the edit one step more, and what each decided, key by key
+            (BARCA_TRACE_TIMING's `incremental identities`), must be under NOOP_MAX_IDENTITIES:
+            41 and 42 here at every size, where one decision per key would be the plan's steps;
+          - memory: the coordinator's lowest peak over the unchanged runs at NOOP_KEYS may be
+            at most NOOP_MAX_GROWTH_KIB above the one at NOOP_BASE_KEYS;
+          - timed, a backstop for work nothing counts: the median coordinator CPU of the
+            unchanged runs at NOOP_KEYS over the one at NOOP_BASE_KEYS must be under
+            NOOP_MAX_RATIO (a ratio of runs of one binary on one machine), and the median wall
+            time at NOOP_KEYS under NOOP_MAX_MS.
+inspection
+          the first `barca status --json` of a process over a large partition domain (#656):
+          a sensor and two partitioned assets of INSPECTION_KEYS keys each, run once, run
+          again unchanged (which records what the compact read uses), then read twice, each
+          by a new process: as recorded, and with one artifact of the last asset deleted.
+          Three limits on both reads:
+          - counted, the one that decides: the read reports every key (cached, and the one
+            deleted artifact as missing) and does not expand the domain: no `dry run: phase`
+            in BARCA_TRACE_TIMING's output, the full prediction's mark, which holds about
+            3.4 KB a key;
+          - the process's peak memory under INSPECTION_MAX_KIB, which does not grow with the
+            keys: it is below what the expansion holds at this size;
+          - timed, a backstop: the wall time under INSPECTION_MAX_MS.
 cold      a cold run over many partition keys (#655): the pipeline of
           benchmarks/incremental_dag (two keyed steps in batched calls of 1,000 keys and one
           step that reads them all) run from scratch at COLD_BASE_KEYS keys and at COLD_KEYS,
@@ -142,6 +171,39 @@ UNPARTITIONED_BASE_NODES = int(os.environ.get("UNPARTITIONED_BASE_NODES", "2000"
 UNPARTITIONED_MAX_WORK = float(os.environ.get("UNPARTITIONED_MAX_WORK", "10"))
 UNPARTITIONED_MAX_RATIO = float(os.environ.get("UNPARTITIONED_MAX_RATIO", "4"))
 UNPARTITIONED_POOL = os.environ.get("UNPARTITIONED_POOL", "4")
+# - no-op, counted: 41 identities on an unchanged `get` and 42 after the edit, at 10, 20,
+#   100, 200 and 1,250-1,450 keys a domain (1,727 to 199,763 steps), and 15,047 at 100 keys
+#   with the `freshness_proofs` rows deleted; 501 at 200 keys when 3 keys of
+#   one domain changed, which is what deciding key by key looks like;
+# - no-op, memory: the peak of an unchanged `get` is 22,616 KiB at 3,207 steps, 22,876 at
+#   29,847 and 23,140-23,696 at 199,763 (release build, reference machine): 1 MiB over
+#   200,000 steps, so about 60 KiB between the gate's two sizes. 2 MiB is the spread between
+#   runs of one binary on a runner twice over, and fails 140 bytes kept per step;
+# - no-op, timed: the coordinator's CPU is 54-66 ms at 3,207 steps, 57-79 at 29,847 and
+#   61-90 at 199,763, so the ratio of the gate's sizes is about 1; 1.75 fails 5 us per step,
+#   which is one second on the project of #1160. The wall limit is the issue's "a few
+#   seconds" at a fifteenth of its size, for a slow runner: 0.14-0.19 s is measured at every
+#   size.
+NOOP_KEYS = int(os.environ.get("NOOP_KEYS", "100"))
+NOOP_BASE_KEYS = int(os.environ.get("NOOP_BASE_KEYS", "10"))
+NOOP_RUNS = int(os.environ.get("NOOP_RUNS", "7"))
+NOOP_MAX_IDENTITIES = int(os.environ.get("NOOP_MAX_IDENTITIES", "80"))
+NOOP_MAX_GROWTH_KIB = int(os.environ.get("NOOP_MAX_GROWTH_KIB", "2048"))
+NOOP_MAX_RATIO = float(os.environ.get("NOOP_MAX_RATIO", "1.75"))
+NOOP_MAX_MS = float(os.environ.get("NOOP_MAX_MS", "1000"))
+NOOP_POOL = os.environ.get("NOOP_POOL", "4")
+# - inspection, counted: the compact read, with or without a missing artifact, never prints
+#   the full prediction's `dry run: phase`; 0.56.0 printed it once an artifact was missing;
+# - inspection, memory: at 20,000 keys an asset (40,000 keys) the reference machine's
+#   release build peaks at 21-22 MiB in both reads, and at the same at 200,000 keys an asset;
+#   0.56.0 peaked at 42 MiB as recorded and 156 MiB with an artifact missing (1.19 GiB at
+#   200,000). The limit is the 32 MiB page cache one read connection had until #656;
+# - inspection, timed: 0.2-0.3 s there for either read; the limit is for a slow runner and
+#   fails a read that is several times slower, not one that is 20% slower.
+INSPECTION_KEYS = int(os.environ.get("INSPECTION_KEYS", "20000"))
+INSPECTION_POOL = os.environ.get("INSPECTION_POOL", "4")
+INSPECTION_MAX_KIB = int(os.environ.get("INSPECTION_MAX_KIB", "32768"))
+INSPECTION_MAX_MS = float(os.environ.get("INSPECTION_MAX_MS", "3000"))
 # - cold: between 5,000 and 50,000 keys (10,001 and 100,001 steps) the coordinator's peak
 #   grows by 3.03-3.17 KiB a step with the `release` build on the reference machine, and by
 #   4.62-4.76 with 0.56.0, which handed every key of a step to the coordinator at once and
@@ -548,6 +610,207 @@ def unpartitioned(binary: str) -> tuple[bool, dict]:
     return ok, row
 
 
+def noop(binary: str) -> tuple[bool, dict]:
+    env = clean_env()
+    env["BARCA_POOL_SIZE"] = NOOP_POOL
+    row: dict = {
+        "check": "noop",
+        "keys": NOOP_KEYS,
+        "base_keys": NOOP_BASE_KEYS,
+        "runs": NOOP_RUNS,
+        "limits": {
+            "identities": NOOP_MAX_IDENTITIES,
+            "peak_growth_kib": NOOP_MAX_GROWTH_KIB,
+            "cpu_ratio": NOOP_MAX_RATIO,
+            "wall_ms_median": NOOP_MAX_MS,
+        },
+    }
+    with tempfile.TemporaryDirectory(prefix="barca-perf-noop-") as directory:
+
+        def measure(keys: int) -> dict:
+            project = Path(directory) / f"keys{keys}"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "benchmarks/scale/generate.py"),
+                    "issue1160",
+                    str(project),
+                    "--keys",
+                    str(keys),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            scale = json.loads((project / "scale.json").read_text())
+            sensors = scale["large"]["sensors"]
+
+            def get(executed: int) -> tuple[float, int, float, int | None]:
+                start = time.perf_counter()
+                done = subprocess.run(
+                    [binary, "get", *scale["target"], "--json"],
+                    cwd=project,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                wall = (time.perf_counter() - start) * 1000
+                assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+                ran = json.loads(done.stdout)["steps_executed"]
+                assert ran == executed, f"{ran} steps ran at {keys} keys, not {executed}"
+                peak, cpu = resources(done.stderr)
+                found = re.search(r"incremental identities (\d+)", done.stderr)
+                return wall, peak, cpu, int(found.group(1)) if found else None
+
+            get(scale["steps"])
+            unchanged = [get(sensors) for _ in range(NOOP_RUNS)]
+            subprocess.run([sys.executable, str(project / "touch.py")], check=True)
+            edited = get(sensors + 1)
+            # The results go before the next size: thousands of small files.
+            shutil.rmtree(project)
+            return {
+                "steps": scale["steps"],
+                "wall_ms": statistics.median(run[0] for run in unchanged),
+                "peak_kib": min(run[1] for run in unchanged),
+                "cpu_ms": statistics.median(run[2] for run in unchanged),
+                "identities": [run[3] for run in [*unchanged, edited]],
+            }
+
+        start = time.perf_counter()
+        base = measure(NOOP_BASE_KEYS)
+        large = measure(NOOP_KEYS)
+        row["seconds"] = round(time.perf_counter() - start, 1)
+    row["steps"] = [base["steps"], large["steps"]]
+    identities = base["identities"] + large["identities"]
+    if None in identities:
+        row["error"] = "no `incremental identities` in BARCA_TRACE_TIMING's output"
+        return False, row
+    row["identities_max"] = max(identities)
+    row["wall_ms_median"] = round(large["wall_ms"], 1)
+    row["coordinator_cpu_ms_median"] = [round(base["cpu_ms"], 1), round(large["cpu_ms"], 1)]
+    row["coordinator_peak_kib_min"] = [base["peak_kib"], large["peak_kib"]]
+    row["peak_growth_kib"] = large["peak_kib"] - base["peak_kib"]
+    row["cpu_ratio"] = round(large["cpu_ms"] / base["cpu_ms"], 2)
+    ok = (
+        row["identities_max"] < NOOP_MAX_IDENTITIES
+        and row["peak_growth_kib"] < NOOP_MAX_GROWTH_KIB
+        and row["cpu_ratio"] < NOOP_MAX_RATIO
+        and row["wall_ms_median"] < NOOP_MAX_MS
+    )
+    return ok, row
+
+
+INSPECTION_SOURCE = """\
+import json
+from pathlib import Path
+
+from barca import asset, partitions_from, sensor
+
+
+@sensor()
+def versions():
+    return True, json.loads(Path("versions.json").read_text())
+
+
+@asset(partitions={"retailer": partitions_from(versions)})
+def cleaned(retailer: str, versions):
+    return {"value": versions}
+
+
+@asset(partitions={"retailer": partitions_from(cleaned)})
+def scored(retailer: str, cleaned):
+    return {"score": cleaned["value"] * 2}
+"""
+
+
+# Runs its arguments as a command and prints the command's peak memory, in KiB, as the last
+# line of stderr. A process started by `subprocess` reports at least the memory of the Python
+# that started it (its `ru_maxrss` starts from the address space it was started in), which
+# for this script is more than a `barca status` uses: this one imports nothing but `os`.
+MEASURED = """\
+import os, sys
+pid = os.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+_, status, used = os.wait4(pid, 0)
+sys.stderr.write(f"\\n{used.ru_maxrss}\\n")
+sys.exit(os.waitstatus_to_exitcode(status))
+"""
+
+
+def inspection(binary: str) -> tuple[bool, dict]:
+    env = clean_env()
+    env["BARCA_POOL_SIZE"] = INSPECTION_POOL
+    keys = INSPECTION_KEYS
+    row = {
+        "check": "inspection",
+        "keys": keys,
+        "limits": {"peak_kib": INSPECTION_MAX_KIB, "wall_ms": INSPECTION_MAX_MS},
+    }
+    with tempfile.TemporaryDirectory(prefix="barca-perf-inspection-") as directory:
+        project = Path(directory)
+        (project / "pipeline.py").write_text(INSPECTION_SOURCE)
+        (project / "barca.toml").write_text("")
+        (project / "versions.json").write_text(json.dumps({f"r{i:06d}": 1 for i in range(keys)}))
+        start = time.perf_counter()
+        # The second run changes nothing and records what the compact read is answered from.
+        for steps in (2 * keys + 1, 1):
+            done = subprocess.run(
+                [binary, "get", "pipeline.py", "--json"],
+                cwd=project,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+            assert json.loads(done.stdout)["steps_executed"] == steps, done.stdout[-2000:]
+        row["seed_seconds"] = round(time.perf_counter() - start, 1)
+
+        def read() -> tuple[dict, str, float, int]:
+            """One `barca status --json` by a new process: its answer, its trace, its wall
+            time in ms and its peak memory in KiB."""
+            start = time.perf_counter()
+            done = subprocess.run(
+                [sys.executable, "-S", "-c", MEASURED, binary, "status", "pipeline.py", "--json"],
+                cwd=project,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            wall = (time.perf_counter() - start) * 1000
+            assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+            *trace, peak = done.stderr.splitlines()
+            return json.loads(done.stdout), "\n".join(trace), wall, int(peak)
+
+        def counts(status: dict) -> dict:
+            by_name = {node["name"]: node.get("partitions") or {} for node in status["nodes"]}
+            return {
+                name: [by_name[name].get(field) for field in ("total", "cached", "missing")]
+                for name in ("cleaned", "scored")
+            }
+
+        recorded = read()
+        # One artifact of the last asset, which is what a status of the whole file reads.
+        artifacts = sorted((project / ".barca/artifacts/pipeline.py--scored").rglob("*.json"))
+        assert len(artifacts) == keys, f"{len(artifacts)} artifacts of `scored`"
+        artifacts[keys // 2].unlink()
+        missing = read()
+    expected = (
+        {"cleaned": [keys, keys, 0], "scored": [keys, keys, 0]},
+        {"cleaned": [keys, keys, 0], "scored": [keys, keys - 1, 1]},
+    )
+    row["wall_ms"] = [round(recorded[2], 1), round(missing[2], 1)]
+    row["peak_kib"] = [recorded[3], missing[3]]
+    row["expanded"] = ["dry run: phase" in recorded[1], "dry run: phase" in missing[1]]
+    found = (counts(recorded[0]), counts(missing[0]))
+    if found != expected:
+        row["error"] = f"[total, cached, missing] {found}, expected {expected}"
+        return False, row
+    ok = (
+        not any(row["expanded"])
+        and max(row["peak_kib"]) < INSPECTION_MAX_KIB
+        and max(row["wall_ms"]) < INSPECTION_MAX_MS
+    )
+    return ok, row
 def cold_run(binary: str, root: Path, keys: int) -> tuple[int, int, float]:
     """A cold run over `keys` keys: (steps executed, coordinator peak KiB, seconds)."""
     spec = importlib.util.spec_from_file_location(
@@ -601,7 +864,17 @@ def main() -> int:
     print(f"perf-gate: {version.strip()} at {binary}", file=sys.stderr)
     failed = False
     lines = []
-    for check in (trivial, worker_start, fan_out, incremental, history, unpartitioned, cold):
+    for check in (
+        trivial,
+        worker_start,
+        fan_out,
+        incremental,
+        history,
+        unpartitioned,
+        noop,
+        inspection,
+        cold,
+    ):
         ok, row = check(binary)
         print(json.dumps(row), flush=True)
         if not ok:

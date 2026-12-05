@@ -142,11 +142,25 @@ pub struct LatestAttempt {
 }
 
 /// The latest attempt of each of `node_id`'s keys, in key order. Reads the node's rows through
-/// `idx_mat_node_run`, so it grows with the node's history, not the database's.
+/// `idx_mat_node_run`, so it grows with the node's history, not the database's. Every key's row
+/// is held at once: a caller that counts them or keeps a page reads them one at a time
+/// ([`each_latest_attempt`]).
 pub async fn latest_attempts(
     db_path: &str,
     node_id: &str,
 ) -> Result<Vec<LatestAttempt>, BarcaError> {
+    let mut out = Vec::new();
+    each_latest_attempt(db_path, node_id, |row| out.push(row)).await?;
+    Ok(out)
+}
+
+/// [`latest_attempts`], one row at a time in key order: `visit` sees each key's latest attempt
+/// and what it does not keep is gone before the next is read (#656).
+async fn each_latest_attempt(
+    db_path: &str,
+    node_id: &str,
+    mut visit: impl FnMut(LatestAttempt),
+) -> Result<(), BarcaError> {
     let _g = db_guard_for(db_path).await;
     let (_db, conn) = open_conn(db_path).await?;
     let failure = |e: libsql::Error| BarcaError::Db(format!("failed to query partition keys: {e}"));
@@ -161,9 +175,8 @@ pub async fn latest_attempts(
         )
         .await
         .map_err(failure)?;
-    let mut out = Vec::new();
     while let Some(row) = rows.next().await.map_err(failure)? {
-        out.push(LatestAttempt {
+        visit(LatestAttempt {
             key: barca_model::StepId::parse(&row.get::<String>(0).unwrap_or_default()).partition,
             status: row.get::<String>(2).unwrap_or_default(),
             created_at: row.get::<String>(3).unwrap_or_default(),
@@ -175,7 +188,7 @@ pub async fn latest_attempts(
             rows: row.get::<i64>(9).ok(),
         });
     }
-    Ok(out)
+    Ok(())
 }
 
 /// An error's first line with the key's own values replaced by their dimension's name:
@@ -223,7 +236,8 @@ pub async fn partition_keys(
     let mut out = PartitionKeys::default();
     let mut errors: HashMap<String, usize> = HashMap::new();
     let needle = filter.query.as_deref().map(str::to_lowercase);
-    for row in latest_attempts(db_path, node_id).await? {
+    // Counted as they are read: the page and the error groups are all that is kept (#656).
+    each_latest_attempt(db_path, node_id, |row| {
         out.recorded += 1;
         if row.status == "failed" {
             out.failed += 1;
@@ -237,7 +251,7 @@ pub async fn partition_keys(
                 .as_deref()
                 .is_some_and(|n| !key.to_lowercase().contains(n))
         {
-            continue;
+            return;
         }
         out.total += 1;
         if out.total > filter.offset && out.keys.len() < filter.limit {
@@ -253,7 +267,8 @@ pub async fn partition_keys(
                 rows: row.rows,
             });
         }
-    }
+    })
+    .await?;
     let mut groups: Vec<PartitionErrorGroup> = errors
         .into_iter()
         .map(|(error, keys)| PartitionErrorGroup { error, keys })
