@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 24. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 25. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -211,9 +211,19 @@ cache pruning. Preparation may arrive in separate loads; a missing future member
 pending until loaded or explicitly decided cached/blocked. Calls consume the known prefix of
 keys that actually run, in domain order, so cached and failed keys cannot change an already
 emitted call. The final partial call waits until every earlier member is decided. Producer
-windows do not impose a whole-input preparation barrier for these readers. Strict groups and
-label grouping retain their existing validation/preparation rules.
-Conformance: [multi-key preparation](../../python/tests/test_multikey_preparation.py) and
+windows do not impose a whole-input preparation barrier for these readers. Explicit groups
+and `batch="all"` coalesce complete potential call membership before preparation, then
+intersect it with the keys left after pruning. Strict keys outside explicit groups are prepared first: cached/blocked keys are valid,
+and a miss fails with usage before any reader call runs. Covered ready keys are held while
+these decisions remain unknown, then released once without rescanning the domain. Label
+grouping waits for its selected domain's cache decisions, labels only actual misses and
+validates every label before any reader call. Unselected producer keys do not hold this
+preparation. Per-key fragments are bounded by pool capacity; count-cut admission follows the
+known domain prefix. Failed/blocked folded keys notify readers without waiting for unrelated
+keys, and settlement notifications are read before their coordinator items are released.
+Conformance: [multi-key preparation](../../python/tests/test_multikey_preparation.py),
+[explicit groups](../../python/tests/test_group_preparation.py),
+[label preparation](../../python/tests/test_label_preparation.py) and
 `count_cut_members_wait_across_loads_and_cached_keys_take_no_place`.
 
 Batch selection groups stale keys without changing their individual result identities.
@@ -548,9 +558,9 @@ Configuration details: [remote manual](../../crates/barca-cli/docs/remote.md).
 
 ## Open questions and gaps
 
-Readiness (#1192, "Phases and readiness"). A batched node whose groups are `strict` waits for
-every key of its input before any call is grouped: a key that runs and is in no group fails the
-step, and whether it runs is known then. A call cut by count waits for every key before its own
+Readiness (#1192, "Phases and readiness"). Readers outside indexed per-key preparation retain
+whole-input strict-group validation. Label validation requires all selected cache decisions
+before any call, because one invalid label fails the node. A call cut by count waits for every key before its own
 in key order, so one slow early key holds the calls after it. One node or
 group of nodes is prepared at a time, so a second slow preparation waits for the first. The
 steps loaded together with a step whose cached input is missing wait while it is computed

@@ -79,8 +79,13 @@ pipeline.py:scored[3 keys]          success  1         0.2s  189 MB    -        
   own. Count-cut readers of settled per-key inputs (including sensors, Manual and cutoff
   assets) register their selected domain before cache decisions and can prepare from the
   producer's first window. Cached and blocked keys take no place in the cut. Other count-cut
-  readers still require the earlier whole-load checks. Strict groups and `max_size=` label
-  grouping retain their whole-input preparation rules (#1192).
+  readers still require the earlier whole-load checks. Explicit groups register all selected
+  members and can prepare independently of other groups. With `strict=True`, keys outside
+  the groups must first prove cached or blocked; a miss is a usage error before any call of
+  the reader runs. Covered groups do not wait for each other's inputs after that validation.
+  For settled per-key inputs, label grouping waits for its selected keys' cache decisions,
+  labels only misses and validates every label before any reader call. Unselected input keys
+  do not hold it. Fixed groups prepare together, preserving one `all` call across windows.
 - **`batches(<expression>)`**: a literal list is read without importing anything; any other
   expression is evaluated when barca loads the pipeline, with the project importable, as for
   `partitions(<expression>)`; one that raises is a load error naming the node (exit 2; under

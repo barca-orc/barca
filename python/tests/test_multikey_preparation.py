@@ -11,7 +11,9 @@ from .helpers import barca, clean_env, key_artifacts
 @pytest.mark.parametrize("kind", ["sensor", "manual", "cutoff"])
 @pytest.mark.parametrize("domain", ["static", "names", "producer"])
 @pytest.mark.parametrize("window", [False, True])
-def test_count_cut_preparation_keeps_cache_misses_in_domain_order(tmp_path, kind, domain, window):
+def test_count_cut_preparation_keeps_cache_misses_in_domain_order(
+    tmp_path, kind, domain, window, grouping="2"
+):
     (tmp_path / "barca.toml").touch()
     (tmp_path / "gate").touch()
     (tmp_path / "versions.json").write_text(json.dumps(dict.fromkeys("abcdef", 1)))
@@ -20,7 +22,7 @@ def test_count_cut_preparation_keeps_cache_misses_in_domain_order(tmp_path, kind
         import json
         import time
         from pathlib import Path
-        from barca import Manual, asset, sensor, partitions, partitions_from
+        from barca import Manual, asset, sensor, partitions, partitions_from, batches
         KEYS = list("abcdef")
 
         @SOURCE(partitions={"k": partitions(KEYS)})
@@ -38,7 +40,7 @@ def test_count_cut_preparation_keeps_cache_misses_in_domain_order(tmp_path, kind
         def names() -> list[str]:
             return KEYS
 
-        @asset(partitions={"k": DOMAIN}, inputs={"value": source}, batch=2)
+        @asset(partitions={"k": DOMAIN}, inputs={"value": source}, batch=GROUPING)
         def reader(k: list[str], value: dict[str, str]) -> dict:
             with Path("calls.jsonl").open("a") as out:
                 out.write(json.dumps(k) + "\\n")
@@ -58,6 +60,7 @@ def test_count_cut_preparation_keeps_cache_misses_in_domain_order(tmp_path, kind
                 "cutoff": "@asset(cutoff=True, ",
             }[kind],
         )
+        .replace("GROUPING", grouping)
         .replace(
             "DOMAIN",
             {
@@ -103,11 +106,13 @@ def test_count_cut_preparation_keeps_cache_misses_in_domain_order(tmp_path, kind
     )
     changed = barca(tmp_path, "get", "reader", "--json", *extra, env=env)
     assert changed.returncode == 0, changed.stderr
-    assert calls() == [["b", "d"], ["e"]]
+    assert calls() == ([["b", "d"], ["e"]] if grouping == "2" else [["b"], ["d"], ["e"]])
     assert json.loads(changed.stdout)["steps_executed"] == 9
 
     (tmp_path / "calls.jsonl").write_text("")
     (tmp_path / "fail").touch()
     failed = barca(tmp_path, "get", "reader", "--json", "--refresh-all", env=env)
     assert failed.returncode == 1, failed.stderr
-    assert calls() == [["a", "c"], ["d", "e"], ["f"]]
+    assert calls() == (
+        [["a", "c"], ["d", "e"], ["f"]] if grouping == "2" else [["a"], ["c", "d"], ["e", "f"]]
+    )

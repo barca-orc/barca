@@ -136,8 +136,13 @@ async fn prepare<'p>(
             batch
                 .fragment
                 .as_ref()
-                .filter(|_| batch.streamed_calls && !recompute)
+                .filter(|_| batch.streamed_calls && !batch.strict_validation && !recompute)
                 .map(|(base, _)| *base),
+            if !recompute && !batch.strict_validation {
+                &batch.closed_groups
+            } else {
+                &[]
+            },
         )
         .await;
         if session.started.cancel.is_cancelled() {

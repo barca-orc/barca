@@ -14,6 +14,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- Prepare explicit batch groups and label-grouped readers from their selected settled input keys, preserving strict and label validation before any reader call starts. Coalesce fixed calls across windows and bound open per-key preparation fragments.
+
 - Prepare count-cut batch readers from their own settled input keys, retaining domain-order call membership across cache hits, failures and dispatch windows.
 
 - Split already grouped native batch tables into views sharing their value buffers; encode absent keys once per call.

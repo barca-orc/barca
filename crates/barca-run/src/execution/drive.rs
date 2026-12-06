@@ -87,13 +87,33 @@ fn finish_queue<'p>(session: &mut RunSession<'_, '_>, queue: impl Iterator<Item 
     }
 }
 
+fn unavailable_key(state: &RunState, base: &str, display: &str) -> bool {
+    let Some(key) = display
+        .strip_prefix(base)
+        .and_then(|key| key.strip_prefix('['))
+        .and_then(|key| key.strip_suffix(']'))
+    else {
+        return false;
+    };
+    state
+        .failed_keys
+        .get(base)
+        .is_some_and(|keys| keys.contains(key))
+        || state
+            .blocked_keys
+            .get(base)
+            .is_some_and(|keys| keys.contains(key))
+}
+
 fn key_ready(
     dependency: &key_prep::Dependency,
     frontier: &frontier::Frontier<'_>,
     coord: &barca_engine::coordinator::Coordinator,
     state: &RunState,
 ) -> bool {
-    if frontier.is_finished(&dependency.node) {
+    if frontier.is_finished(&dependency.node)
+        || unavailable_key(state, &dependency.node, &dependency.display)
+    {
         return true;
     }
     match dependency.kind {
@@ -109,6 +129,47 @@ fn key_ready(
     }
 }
 
+/// A folded key may be skipped before the ordinary input that failed is collected. Walk
+/// only its failed/skipped dependencies so early cache decisions see the original cause.
+fn failed_inputs(
+    state: &mut RunState,
+    coord: &barca_engine::coordinator::Coordinator,
+    item: barca_engine::coordinator::ItemId,
+) {
+    let mut pending = vec![item];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if coord.failure(id).is_some_and(|why| {
+            !why.starts_with("KeyboardInterrupt") && !why.starts_with(BLOCKED_ARTIFACT_PATH)
+        }) {
+            let step = &coord.item(id).step_id;
+            state.failed_bases.insert(step.base_id().to_owned());
+            if !step.partition.is_empty() {
+                state
+                    .failed_keys
+                    .entry(step.base_id().to_owned())
+                    .or_default()
+                    .insert(step.partition.suffix());
+            }
+        } else if coord.was_skipped(id) {
+            let item = coord.item(id);
+            if !item.step_id.partition.is_empty()
+                && !state
+                    .blocked_keys
+                    .entry(item.step_id.base_id().to_owned())
+                    .or_default()
+                    .insert(item.step_id.partition.suffix())
+            {
+                continue;
+            }
+            pending.extend(item.deps.iter().map(|dep| dep.upstream));
+        }
+    }
+}
+
 fn settled_keys(
     session: &mut RunSession<'_, '_>,
     coord: &mut barca_engine::coordinator::Coordinator,
@@ -117,9 +178,31 @@ fn settled_keys(
     let items = coord.take_settled();
     fold_observations(session, coord, &items);
     for item in items {
+        let step = &coord.item(item).step_id;
         if coord.output(item).is_some() {
-            let step = &coord.item(item).step_id;
             keyed.value(step.base_id(), &step.display());
+        } else if !step.partition.is_empty() {
+            if coord.failure(item).is_some_and(|why| {
+                !why.starts_with("KeyboardInterrupt") && !why.starts_with(BLOCKED_ARTIFACT_PATH)
+            }) {
+                session.state.failed_bases.insert(step.base_id().to_owned());
+                session
+                    .state
+                    .failed_keys
+                    .entry(step.base_id().to_owned())
+                    .or_default()
+                    .insert(step.partition.suffix());
+                keyed.value(step.base_id(), &step.display());
+            } else if coord.was_skipped(item) {
+                failed_inputs(&mut session.state, coord, item);
+                session
+                    .state
+                    .blocked_keys
+                    .entry(step.base_id().to_owned())
+                    .or_default()
+                    .insert(step.partition.suffix());
+                keyed.value(step.base_id(), &step.display());
+            }
         }
     }
 }
@@ -139,8 +222,8 @@ fn settled_keys(
 ///   loaded: `alone` says no node of the reader's own
 ///   planned phase is read by it. With one, the calls are made when the phase is loaded, from
 ///   every key decided to run, as they always were for such a reader;
-/// - `strict=True` groups: a key that runs and is in no group fails the step, and whether it
-///   runs is known only once its input is over. Grouped then, as before.
+/// - ordinary `strict=True` groups retain whole-input validation. Key-prepared groups first
+///   decide ungrouped keys and hold covered keys until no ungrouped cache miss is possible.
 fn reads_in_step(
     dag: &Dag,
     over: &barca_engine::batch::BatchOverride,
@@ -164,7 +247,8 @@ fn reads_in_step(
     let cut = if alone { InStep::Whole } else { InStep::No };
     match barca_engine::batch::effective(node, over) {
         None | Some(Grouping::One | Grouping::All | Grouping::Size(0 | 1)) => InStep::Yes,
-        Some(Grouping::Size(_)) if keywise => InStep::Yes,
+        Some(Grouping::Size(_) | Grouping::By { .. }) if keywise => InStep::Yes,
+        Some(Grouping::Groups { .. }) if keywise => InStep::Yes,
         Some(Grouping::Groups { strict, .. }) => (!strict).into(),
         Some(Grouping::By { max_size: None, .. }) => InStep::Yes,
         Some(Grouping::By { .. } | Grouping::Size(_)) => cut,
@@ -190,7 +274,8 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                 .push(step);
         }
     }
-    let mut keyed = key_prep::KeyPrep::new(&prepared.dag, phases, batch_override);
+    let mut keyed =
+        key_prep::KeyPrep::new(&prepared.dag, phases, batch_override, prepared.pool_size);
     let mut frontier = frontier::Frontier::new(&prepared.dag, phases, |up, down| {
         let alone = phase_of.get(down).is_some_and(|mine| {
             prepared
@@ -284,9 +369,12 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                     if let Some((base, keys)) = &batches[at].fragment {
                         if !batches[at].fragment_prepared {
                             for display in keys {
-                                if coord.holds(display)
+                                if unavailable_key(&session.state, base, display)
+                                    || coord.output_for_display(display).is_some()
                                     || session.state.results.outputs.contains_key(display)
                                 {
+                                    keyed.value(base, display);
+                                } else if coord.holds(display) {
                                     keyed.loaded(base, display);
                                 }
                             }
@@ -309,7 +397,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                     )
                     && let Some((base, keys)) = &batches[at].fragment
                 {
-                    if batches[at].streamed_calls {
+                    if batches[at].streamed_calls && batches[at].closed_groups.is_empty() {
                         for display in keys {
                             coord.omit_deferred_member(display);
                         }
@@ -319,6 +407,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                             .batches
                             .extend(formed_calls(&mut coord));
                     }
+                    keyed.prepared(base, keys);
                     if keyed.fragment_loaded(base) {
                         frontier.loaded(base, true);
                     }
@@ -349,11 +438,11 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                             );
                         } else {
                             session.state.decide_state.register_keywise_phase(&phase);
-                            if let Some(calls) =
-                                keyed.counted_calls(node, &phase, &mut session.state.next_call)
-                            {
-                                coord.defer_calls_across_loads(vec![calls]);
-                            }
+                            coord.defer_calls_across_loads(keyed.call_domains(
+                                node,
+                                &phase,
+                                &mut session.state.next_call,
+                            ));
                             keyed.insert(node, batch.planned, phase, &prepared.dag, |dependency| {
                                 key_ready(dependency, &frontier, &coord, &session.state)
                             });
@@ -489,11 +578,11 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                             continue;
                         }
                         session.state.decide_state.register_keywise_phase(&phase);
-                        if let Some(calls) =
-                            keyed.counted_calls(node, &phase, &mut session.state.next_call)
-                        {
-                            coord.defer_calls_across_loads(vec![calls]);
-                        }
+                        coord.defer_calls_across_loads(keyed.call_domains(
+                            node,
+                            &phase,
+                            &mut session.state.next_call,
+                        ));
                         keyed.insert(node, planned, phase, &prepared.dag, |dependency| {
                             key_ready(dependency, &frontier, &coord, &session.state)
                         });
@@ -518,7 +607,9 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                     vec![fragment.base],
                     Work::Planned(std::borrow::Cow::Owned(fragment.phase)),
                 );
-                batch.streamed_calls = keyed.count_cut(fragment.base);
+                batch.streamed_calls = keyed.has_calls(fragment.base);
+                batch.strict_validation = fragment.strict_validation;
+                batch.closed_groups = fragment.closed_groups;
                 batch.fragment = Some((fragment.base, fragment.keys));
                 batch.track_nodes = Some(keyed.watched());
                 batches.push(batch);
@@ -544,6 +635,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
         }
         run_pool(session, &mut coord, true).await;
         trace_point!(session.started.trace, "run_until_closed_done");
+        settled_keys(session, &mut coord, &mut keyed);
         if let Some(phase) = collect_closed(
             session,
             &mut coord,

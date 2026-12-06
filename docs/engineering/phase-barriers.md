@@ -357,8 +357,21 @@ until cache pruning or input failure removes them, or their prepared item arrive
 rescans pending domains. The causal matrix covers sensors, Manual/cutoff inputs, static and
 derived/inherited domains, dispatch windows, warm reuse, sparse invalidation, missing-input
 recovery and failed keys.
-Strict groups and `batches_by` (including `max_size`) remain required before the full 0.59
-readiness scope is complete.
+Explicit groups and `batch="all"` coalesce their potential selected members into one
+preparation fragment per ready set of groups. They preserve membership through cache pruning
+without accumulating one in-flight batch per member. A strict reader first decides selected
+keys outside its declared groups; covered ready keys are held until those prove cached or
+blocked, or a known miss fails before any reader call. `batches_by` (including `max_size`)
+waits for cache decisions for its selected domain, then labels only actual misses and validates
+all labels before any call. It does not wait for unselected producer keys. The causal matrix
+covers warm reuse, sparse invalidation, invalid labels, missing-input recovery, failed members
+and an `all` call larger than a dispatch window.
+
+Per-key preparation bounds open fragments by worker-pool capacity; count-cut preparation
+admits the known domain prefix so later keys cannot occupy every slot while an earlier key
+needed to complete their call is still waiting. Static groups coalesce before admission.
+Terminal failed/blocked folded keys notify their readers before unrelated producer keys end.
+Settlement notifications are consumed before collection releases their coordinator items.
 
 A `partitions_from` declaration over a partitioned producer inherits that producer's domain
 in `barca_python::link::resolve_partitions_from`. It does not require reading every producer

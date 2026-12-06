@@ -38,6 +38,7 @@ pub(super) async fn plan_calls(
     labels: barca_engine::batch::Labels,
     running: &std::collections::HashSet<String>,
     streamed: Option<&str>,
+    closed_groups: &[Vec<String>],
 ) -> PlannedCalls {
     let beside: std::collections::HashSet<&str> = phase
         .streams
@@ -84,7 +85,32 @@ pub(super) async fn plan_calls(
                 (position, key)
             }));
     }
+    let runnable: std::collections::HashSet<String> = if closed_groups.is_empty() {
+        Default::default()
+    } else {
+        phase
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .flat_map(|step| {
+                step.partition_keys
+                    .iter()
+                    .map(|key| key.display_id(step.step_id.base_id()))
+            })
+            .collect()
+    };
     let mut calls = Vec::new();
+    for group in closed_groups {
+        let members = group
+            .iter()
+            .filter(|key| runnable.contains(*key))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !members.is_empty() {
+            *next_call += 1;
+            calls.push((format!("b{next_call}"), members));
+        }
+    }
     let mut errors = Vec::new();
     for BatchKeys { base, mut ordered } in keys_of {
         ordered.sort_by_key(|(position, _)| *position);
