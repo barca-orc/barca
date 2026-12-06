@@ -266,12 +266,15 @@ def test_a_backup_killed_at_any_point_leaves_only_backups_that_restore(machine, 
         stage = root / ".barca" / "backups" / f".barca-backup-stage-{name}"
         stage.mkdir()
         if name == "partial-marker-control":
+            # fs::write creates the marker before it writes the ownership bytes.
             (stage / ".barca-backup-owner").touch()
 
     # The next command records the rest, backs it up, and removes owned staging data.
     again = barca(root, "get", "pipeline.py", "--json", env=env)
     assert again.returncode == 0, again.stderr
     assert "backed up the metadata DB" in again.stderr, again.stderr
+    for name in ("unmarked-control", "partial-marker-control"):
+        assert (root / ".barca" / "backups" / f".barca-backup-stage-{name}").is_dir()
     leftovers = [
         p.name
         for p in (root / ".barca" / "backups").iterdir()

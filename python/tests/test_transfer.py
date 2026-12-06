@@ -307,7 +307,7 @@ class TestLanes:
         monkeypatch.setattr(_transfer_lanes, "_LANE_BACKLOG", 1)
         helper = Helper(concurrency=1, processes=2)
         try:
-            stored = self._puts(helper, tmp_path, 4)
+            stored = self._puts(helper, tmp_path, 2)
             # The lane is at its first upload and stays there.
             wait_until(
                 (hold_dir / f"{point}.started").exists, "the lane to reach its upload", timeout=30
@@ -315,10 +315,10 @@ class TestLanes:
             (lane,) = lanes
             assert int((hold_dir / f"{point}.started").read_text()) == lane.proc.pid
             lane.proc.kill()
-            replies = helper.replies(4)
+            replies = helper.replies(2)
             failed = {i for i, r in replies.items() if r["type"] == "error"}
-            assert failed, replies
-            assert any(stored[i].exists() for i in failed) == (point == "uploaded")
+            (lost,) = failed
+            assert stored[lost].exists() == (point == "uploaded")
             for i, r in replies.items():
                 if i in failed:
                     assert "transfer helper process exited" in r["message"], r
@@ -328,6 +328,7 @@ class TestLanes:
                         assert stored[i].read_bytes() == b"77"
                 else:
                     assert stored[i].read_bytes() == b"77"
+            # Any replacement lane must be free to serve later requests.
             (hold_dir / "release").touch()
             # What comes next is served here: the lane is gone.
             late = tmp_path / "late.json"
