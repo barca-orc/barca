@@ -90,7 +90,7 @@ const BACKUP_STAGE_PREFIX: &str = ".barca-backup-stage-";
 const BACKUP_STAGE_MARKER: &str = ".barca-backup-owner";
 const BACKUP_STAGE_OWNER: &[u8] = b"barca metadata backup staging v1\n";
 
-fn backup_stage(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+pub(super) fn backup_stage(parent: &Path) -> std::io::Result<tempfile::TempDir> {
     let dir = tempfile::Builder::new()
         .prefix(BACKUP_STAGE_PREFIX)
         .tempdir_in(parent)?;
@@ -126,6 +126,35 @@ pub async fn copy_for_backup(
     unless: Option<&str>,
     until: barca_model::process::Until<'_>,
 ) -> Result<Option<String>, BarcaError> {
+    Ok(copy_backup(db_path, copy, unless, until, false)
+        .await?
+        .map(|copy| copy.digest))
+}
+
+/// A full copy and optional evidence for copying only later committed pages next time.
+pub struct BackupCopy {
+    pub digest: String,
+    pub source: Option<super::page_copy::BackupSource>,
+}
+
+/// The same full-copy integrity and publication as [`copy_for_backup`], also attempting to
+/// establish a WAL/main-file baseline while the source snapshot is still pinned.
+pub async fn copy_for_backup_tracked(
+    db_path: &str,
+    copy: &Path,
+    unless: Option<&str>,
+    until: barca_model::process::Until<'_>,
+) -> Result<Option<BackupCopy>, BarcaError> {
+    copy_backup(db_path, copy, unless, until, true).await
+}
+
+async fn copy_backup(
+    db_path: &str,
+    copy: &Path,
+    unless: Option<&str>,
+    until: barca_model::process::Until<'_>,
+    track: bool,
+) -> Result<Option<BackupCopy>, BarcaError> {
     until.check()?;
     let failed = |e| BarcaError::Db(format!("metadata backup staging: {e}"));
     let parent = copy
@@ -136,15 +165,23 @@ pub async fn copy_for_backup(
     let dir = backup_stage(parent).map_err(failed)?;
     let stage = tempfile::NamedTempFile::new_in(dir.path()).map_err(failed)?;
     let copying = Instant::now();
-    let permissions = {
+    let (permissions, source) = {
         let _lock = lock_db_with_until(db_path, until).await?;
         let permissions = fs::metadata(db_path).map_err(failed)?.permissions();
-        let mut backup =
-            super::online_backup::Backup::open(Path::new(db_path), stage.path()).await?;
+        let mut backup = if track {
+            super::online_backup::Backup::open_tracked(Path::new(db_path), stage.path()).await?
+        } else {
+            super::online_backup::Backup::open(Path::new(db_path), stage.path()).await?
+        };
         let first = backup.step()?;
         drop(_lock);
         finish_backup(&mut backup, first, until).await?;
-        permissions
+        let source = if track {
+            backup.source(Path::new(db_path), stage.path())
+        } else {
+            None
+        };
+        (permissions, source)
     };
     // Validate the exact committed image that will be published.
     let stage_path = stage
@@ -188,7 +225,7 @@ pub async fn copy_for_backup(
         .set_permissions(permissions)
         .map_err(failed)?;
     stage.persist(copy).map_err(|e| failed(e.error))?;
-    Ok(Some(digest))
+    Ok(Some(BackupCopy { digest, source }))
 }
 
 pub(super) async fn finish_backup(

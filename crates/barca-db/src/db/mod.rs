@@ -44,6 +44,7 @@ pub mod materializations;
 pub mod notifications;
 mod online_backup;
 pub mod packs;
+mod page_copy;
 mod partition_keys;
 pub(crate) mod pins;
 mod read_activity;
@@ -57,8 +58,8 @@ pub mod schema;
 pub(crate) mod sink_publications;
 mod snapshots;
 mod wal;
-#[cfg(test)]
 mod wal_pages;
+pub use page_copy::{BackupSource, ChangedBackup, PageCopyBase, copy_changed_backup};
 pub use wal::{WAL_THRESHOLD_BYTES, WalCheckpoint, maintain_wal};
 mod stats;
 mod ticks;
@@ -132,8 +133,8 @@ pub use schedule::{
 use schema::{has_column, has_index, initialized};
 pub use schema::{init_db, init_db_as, probe_metadata};
 pub use schema::{init_locked, init_schema};
+pub use snapshots::{BackupCopy, clear_backup_staging, copy_for_backup, copy_for_backup_tracked};
 pub use snapshots::{DbSnapshot, ReadView};
-pub use snapshots::{clear_backup_staging, copy_for_backup};
 pub use stats::{AssetRunEntry, AssetStats, get_asset_stats, recent_durations};
 use stats::{IN_LIST_CHUNK, KEY_ROWS, avg_elapsed_on, partitioned_avg_elapsed_on};
 pub(crate) use ticks::CREATE as CREATE_SCHEDULE_TICKS;

@@ -27,6 +27,7 @@ pub(super) struct Position {
     pub salt: [u8; 8],
     pub checksum: [u32; 2],
     pub big_endian: bool,
+    pub backfilled: u32,
 }
 
 #[derive(Debug)]
@@ -81,9 +82,9 @@ impl Position {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let mut header = [0; 96];
+        let mut header = [0; 100];
         read(&shm, &mut header, 0)?;
-        if header[..48] != header[48..]
+        if header[..48] != header[48..96]
             || native(&header) != VERSION
             || header[12] != 1
             || checksum(&header[..40], cfg!(target_endian = "big"), [0, 0])
@@ -113,14 +114,37 @@ impl Position {
             salt: header[32..40].try_into().expect("salt field"),
             checksum: [native(&header[24..]), native(&header[28..])],
             big_endian: header[13] == 1,
+            backfilled: native(&header[96..]),
         }))
+    }
+
+    pub fn same_commit(&self, other: &Self) -> bool {
+        self.page_size == other.page_size
+            && self.frames == other.frames
+            && self.pages == other.pages
+            && self.salt == other.salt
+            && self.checksum == other.checksum
+            && self.big_endian == other.big_endian
     }
 
     /// Validate and collect only frames after `base`. The caller proves that `base` is the
     /// snapshot in its backup and that intervening main-file changes have not escaped WAL
     /// evidence. For a new WAL generation it must prove the main file still equals the base
     /// snapshot and explicitly pass `None` here.
+    #[cfg(test)]
     pub fn changed(&self, wal: &Path, base: Option<&Self>) -> io::Result<Changed> {
+        self.changed_until(wal, base, barca_model::process::Until::done())
+    }
+
+    pub fn changed_until(
+        &self,
+        wal: &Path,
+        base: Option<&Self>,
+        until: barca_model::process::Until<'_>,
+    ) -> io::Result<Changed> {
+        until
+            .check()
+            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "backup cancelled"))?;
         let file = File::open(wal)?;
         let mut header = [0; 32];
         read(&file, &mut header, 0)?;
@@ -169,6 +193,9 @@ impl Position {
         let mut pages = BTreeMap::new();
         let mut body = vec![0; self.page_size as usize];
         for frame in start..self.frames {
+            until
+                .check()
+                .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "backup cancelled"))?;
             let offset = 32 + u64::from(frame) * frame_size;
             let mut entry = [0; 24];
             read(&file, &mut entry, offset)?;
