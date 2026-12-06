@@ -194,7 +194,8 @@ def test_gc_json_says_what_the_metadata_database_is_made_of(project):
     assert db.read_bytes() == before
     (meta,) = report["metadata"]
     assert meta["env"] == "default" and meta["path"] == ".barca/metadata.db"
-    assert meta["allowance_bytes"] == 1 << 30
+    # A tenth of the limit (by default a share of the filesystem), at most 1 GiB.
+    assert 0 < meta["allowance_bytes"] <= 1 << 30
     tables = {t["table"]: t for t in meta["tables"]}
     with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
         for table in ("materializations", "runs", "logs"):
