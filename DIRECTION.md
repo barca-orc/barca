@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-12-05, after v0.57.0; release milestones reconciled through 0.60.0. The pinned
+Last updated: 2026-12-06, after v0.57.0; release milestones reconciled through 0.60.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -312,14 +312,16 @@ web UI. The first debugging command says how two results of one step differ (#12
 needs a step run again without recording it: `barca try` of #1220. Not built; it follows
 0.60.0.
 
-**barca does not reorder the rows a step returned (2026-12-05, #1272).** An unbatched output
+**barca does not reorder the rows a step returned (2026-12-05, clarified 2026-12-06, #1272).** An unbatched output
 is stored as its step returned it, and a step whose rows come back in another order writes
 other bytes: that is the step's to fix (a final `ORDER BY`), or to declare
 (`@asset(deterministic=False)`). Sorting every such table before it is hashed was proposed
-and not chosen: the data is the user's. What barca orders is its own: the keys of a
-partitioned asset, and the rows of a key that a batched call's writer split. Telling a reorder
+and not chosen: the data is the user's. This also applies to batches: barca groups rows by
+partition key only, without sorting value columns by default. A producer can explicitly
+request `sort_by=` to order rows within each key. Default row order is not canonicalized,
+so the same values in another order may give different artifact bytes. Telling a reorder
 from a change of values is work for a separate tool for debugging a pipeline, not for the
-warning; it is not scheduled. The run JSON already marks the step (`steps[].bytes_changed`).
+warning; it follows 0.60.0. The run JSON already marks the step (`steps[].bytes_changed`).
 
 **The core before the next stages of structure and content (2026-12-04, #1205).** Stages 1 to
 3 shipped in 0.56.0 and cost no surface. What comes after them (a public graph format, a

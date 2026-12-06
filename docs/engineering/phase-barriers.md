@@ -329,3 +329,24 @@ reconsiders full-coverage readers without weakening whole-load call constraints.
 same-phase chains keep their combined dispatch. The causal first-window fixture failed in
 5.57 seconds before this extension; it blocks two initial windows on unrelated keys while a
 reader of one available key completes. Multi-key calls remain unfinished.
+
+
+## Remaining 0.59 work after first-window preparation
+
+The full release scope in `DIRECTION.md` remains open. Key-only sorting removes value-column
+reordering; it does not complete zero-copy splitting. The writer still partitions a table
+into per-key Parquet files. The next split work must avoid copying already partitioned output
+and measure split and installation separately. RFC-0017's shared call artifact changes reader,
+hash, eviction and remote contracts and remains a draft; its implementation is not implied by
+this milestone.
+
+Per-key cache preparation also needs a call-forming stage for multi-key readers. Count-cut
+calls must consume the known prefix of keys that actually miss the cache; cached and failed
+keys cannot silently shift already emitted calls. Explicit groups and strict label validation
+must retain their declared membership and error behavior. The current first-window path
+covers unbatched and `batch=1` readers; it does not establish this per-call preparation.
+
+A `partitions_from` declaration over a partitioned producer inherits that producer's domain
+in `barca_python::link::resolve_partitions_from`. It does not require reading every producer
+value as a new membership source. An unpartitioned membership source still must finish before
+its returned keys can be expanded. Keep that distinction in the readiness regression matrix.
