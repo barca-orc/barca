@@ -260,16 +260,35 @@ def test_a_backup_killed_at_any_point_leaves_only_backups_that_restore(machine, 
     assert proc.returncode == -signal.SIGKILL
     restore_each(root, store, tmp_path)
 
-    # The next command records the rest, backs it up, and removes what the kill left staged.
+    # Exercise both possible interruptions before ownership is fully published, even if
+    # this kill landed during the payload copy instead.
+    for name in ("unmarked-control", "partial-marker-control"):
+        stage = root / ".barca" / "backups" / f".barca-backup-stage-{name}"
+        stage.mkdir()
+        if name == "partial-marker-control":
+            # fs::write creates the marker before it writes the ownership bytes.
+            (stage / ".barca-backup-owner").touch()
+
+    # The next command records the rest, backs it up, and removes owned staging data.
     again = barca(root, "get", "pipeline.py", "--json", env=env)
     assert again.returncode == 0, again.stderr
     assert "backed up the metadata DB" in again.stderr, again.stderr
+    for name in ("unmarked-control", "partial-marker-control"):
+        assert (root / ".barca" / "backups" / f".barca-backup-stage-{name}").is_dir()
     leftovers = [
         p.name
         for p in (root / ".barca" / "backups").iterdir()
         if p.name.startswith(".barca-backup-stage-")
     ]
-    assert not leftovers, leftovers
+    for name in leftovers:
+        stage = root / ".barca" / "backups" / name
+        # SIGKILL can land between mkdir and publishing the ownership marker.
+        # Cleanup deliberately preserves an unmarked directory; it must contain no copy.
+        assert {p.name for p in stage.iterdir()} <= {".barca-backup-owner"}, name
+        marker = stage / ".barca-backup-owner"
+        assert (
+            not marker.exists() or marker.read_bytes() != b"barca metadata backup staging v1\n"
+        ), name
     restored = restore_each(root, store, tmp_path)
     live = of_one_moment(root / ".barca" / "metadata.db")
     assert (restored[0]["runs"], restored[0]["results"]) == (live["runs"], live["results"])

@@ -62,6 +62,27 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   server, polling is a usage error (exit 2); the ordinary dry run reports recorded values.
   `barca status` has no polling flag. `barca docs refresh`, "Evaluating the sensors".
 
+### Performance
+
+- **Aligned readers prepare from their own settled keys (#1192).** Static, derived and
+  inherited reader domains can start from the producer's first window, including readers of
+  partitioned sensors and Manual/cutoff assets and ordinary chains below them. Count-cut
+  calls consume actual cache misses in domain order across loads; fixed groups coalesce
+  their selected members and retain one `all` call across windows. Strict ungrouped keys
+  must prove cached or blocked before any reader call; label grouping validates every
+  selected miss before any call, without waiting for unselected producer keys. Failed keys
+  are excluded before calls form, including failures through folded intermediates. Open
+  per-key preparation fragments are bounded by worker capacity. Whole-result reads retain
+  their completeness checks: a `collect()` waits for all keys it reads and no unrelated
+  step; `partitions_from(<partitioned step>)` inherits the domain and can read key for key.
+  Missing-input recovery, cancellation, progress and artifact reuse retain their contracts.
+
+- Split already grouped native batch tables into views sharing their value buffers; encode absent keys once per call.
+
+## 0.58.1 (2026-12-06)
+
+### Features
+
 - **`barca sql -f queries.sql` runs a file of statements in one call, and a query that fails or
   lists the views no longer opens every file (#1220).** `-f` runs every statement of a SQL
   file (`-` is stdin) in order, in one process and one DuckDB, so a temporary table one
@@ -82,23 +103,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   `export`, `attach`) still opens every file (43 s there). There is no interactive prompt, and
   nothing is kept between two calls (`barca docs sql`, "What a query opens" and "Several
   queries in one call").
-
-### Performance
-
-- **Aligned readers prepare from their own settled keys (#1192).** Static, derived and
-  inherited reader domains can start from the producer's first window, including readers of
-  partitioned sensors and Manual/cutoff assets and ordinary chains below them. Count-cut
-  calls consume actual cache misses in domain order across loads; fixed groups coalesce
-  their selected members and retain one `all` call across windows. Strict ungrouped keys
-  must prove cached or blocked before any reader call; label grouping validates every
-  selected miss before any call, without waiting for unselected producer keys. Failed keys
-  are excluded before calls form, including failures through folded intermediates. Open
-  per-key preparation fragments are bounded by worker capacity. Whole-result reads retain
-  their completeness checks: a `collect()` waits for all keys it reads and no unrelated
-  step; `partitions_from(<partitioned step>)` inherits the domain and can read key for key.
-  Missing-input recovery, cancellation, progress and artifact reuse retain their contracts.
-
-- Split already grouped native batch tables into views sharing their value buffers; encode absent keys once per call.
 
 ### Bug Fixes
 
