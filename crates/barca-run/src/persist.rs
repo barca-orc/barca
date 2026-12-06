@@ -41,8 +41,8 @@ const RECORD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50
 /// Writes finished steps to the local metadata DB while a run is still going (#214), so
 /// `barca status` in another process sees them and a killed run keeps them.
 ///
-/// The run loop only sends rows down a channel; a background task batches whatever has
-/// arrived and writes it with a short-lived connection, at most once per [`RECORD_INTERVAL`].
+/// The run loop hands rows and exact estimates to a shared recorder queue; a background
+/// task batches whatever has arrived and writes it with a short-lived connection, at most once per [`RECORD_INTERVAL`].
 /// The loop therefore never waits on the database (another barca process may be holding it),
 /// and a phase of thousands of quick steps costs a few writes, not thousands.
 ///

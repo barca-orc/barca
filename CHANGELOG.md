@@ -13,7 +13,11 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 - **Store-backed environments now pack local copies by default (#1218).** The existing
   `pack_small = true` default also applies when an artifact store is configured. Set
   `[cache] pack_small = false` or `BARCA_CACHE_PACK_SMALL=0` to keep loose local files.
-  Store objects and recorded store locations are unchanged.
+  Only confirmed local JSON and pickle copies are packed; pending uploads stay loose.
+  Missing or damaged copies fall back to the store, and evicted copies are fetched loose.
+  Restores do not reuse another directory's packs. Rows, backups, signed URLs and the
+  server ledger keep naming one store object per result. Packs as store objects are
+  deferred. `barca docs disk`, "With an artifact store".
 
 - Native Arrow/Polars batch results with string/integer dimensions now use their native Parquet writer; existing cached artifacts remain readable, but recomputed bytes and schema metadata can differ from DuckDB output.
 
@@ -33,8 +37,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   result; what changes is that a result's recorded place (`barca status`, `barca history`,
   `barca.materializations`, the server's `artifact_path`) can be
   `<pack>#<offset>+<length><ext>` instead of a file, and the path `barca get` prints for one
-  is a copy under `.barca/sql-cache/unpacked/`. With a store or a server configured nothing
-  is packed, as before. Going back: 0.57 and 0.58 read a packed project (seen with 0.57.0);
+  is a copy under `.barca/sql-cache/unpacked/`. With a store, the 0.60 rules above apply;
+  an environment with a server URL and no store stays unpacked. Going back: 0.57 and 0.58 read a packed project (seen with 0.57.0);
   0.56 and earlier compute packed results again and their `barca gc --max-size off` deletes
   the packs, and nothing unpacks, so set `pack_small = false` first in a project that may go
   back that far. Measured on 2 assets of 20,000 keys with a 20-byte result each (btrfs,
@@ -53,15 +57,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   declared partition domain after an upstream failure; it describes this run's report.
 
 ### Features
-
-- **Small local copies can be packed when an artifact store is configured (#1218).**
-  `barca gc` and the check after a command pack local JSON and pickle copies whose uploads
-  are confirmed. Pending uploads keep their loose files. The store keeps one object per
-  result; rows, backups, signed URLs and a server's ledger keep naming those objects.
-  Packed bytes are checked against their recorded digest before use; a missing or damaged
-  copy falls back to the store. Evicted copies are fetched as loose files. A database
-  restored elsewhere never uses another directory's packs. Older clients fetch the store
-  objects. Packs as store objects are deferred. `barca docs disk`, "With an artifact store".
 
 - **A dry run can evaluate sensors: `--dry-run --poll-sensors` (#1160, experimental).**
   `barca get|run --dry-run` still assumes recorded sensor values by default. The opt-in runs
@@ -82,7 +77,7 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 - Limit ordinary and count-cut key-preparation fragments to one execution window while preserving complete fixed/label groups and count calls across fragments (#655). Full-domain registration and retained decisions remain unbounded.
 - Prepare cold/new ordinary partitioned domains and full refreshes through those windows before cache decisions. Known ordinary freshness proofs keep the early sparse path; disjoint fragments preserve full-domain proof counts and count only their own cached keys (#655). Retained hashes and output references still grow with the domain.
 
-- **A prediction over many partition keys no longer holds every key (#656).** `barca status` (and the server's `/state` and `/nodes`) after a code edit, a failed key or a change of the key set, in any project with an unpartitioned asset or a task, and every `barca get|run --dry-run` expanded each `partitions_from` node into its keys and kept about 2 to 3.4 KB for each while it ran. They now decide such a node 4,096 keys at a time and keep counts, the 20 least keys that would run and what changed for them; the JSON is the same. On one machine (release build, three runs each): at 200,000 keys an asset (400,000 partition keys) a `status` after a code edit goes from 735 MiB to 45 MiB and a dry run from 766-796 MiB to 75-77 MiB; with an unpartitioned asset, a `collect()` and a task at 100,000 keys an asset, `status` from 373 MiB and 2.3 s to 59 MiB and 1.2 s; on a generated project of 245,270 steps a dry run of one end output from 2.0-2.2 s and 295 MiB to 0.8 s and 55-60 MiB. Still growing with the keys: about 60 bytes a partition key, the run hashes of a node a `collect()` reads while that step is decided, and the time (about 4 microseconds a key). Still holding every key: `--refresh`, `--partition`, `--poll-sensors`, a pin set by a user, a server's ledger, static and multi-dimensional partitions, partitioned cutoff or Manual assets, keys whose display ids cannot be parsed back, the partitions grid and `barca sql`'s membership. `specs/behavior/performance.md`, "Predictions over many keys".
+- **Supported predictions decide expanded keys in windows (#656, partial).** `barca status` (and the server's `/state` and `/nodes`) after a code edit, a failed key or a change of the key set, in any project with an unpartitioned asset or a task, and every `barca get|run --dry-run` expanded each `partitions_from` node into its keys and kept about 2 to 3.4 KB for each while it ran. They now decide such a node 4,096 keys at a time and keep counts, the 20 least keys that would run and what changed for them; the JSON is the same. On one machine (release build, three runs each): at 200,000 keys an asset (400,000 partition keys) a `status` after a code edit goes from 735 MiB to 45 MiB and a dry run from 766-796 MiB to 75-77 MiB; with an unpartitioned asset, a `collect()` and a task at 100,000 keys an asset, `status` from 373 MiB and 2.3 s to 59 MiB and 1.2 s; on a generated project of 245,270 steps a dry run of one end output from 2.0-2.2 s and 295 MiB to 0.8 s and 55-60 MiB. Still growing with the keys: about 60 bytes a partition key, the run hashes of a node a `collect()` reads while that step is decided, and the time (about 4 microseconds a key). Still holding every key: `--refresh`, `--partition`, `--poll-sensors`, a pin set by a user, a server's ledger, static and multi-dimensional partitions, partitioned cutoff or Manual assets, keys whose display ids cannot be parsed back, the partitions grid and `barca sql`'s membership. `specs/behavior/performance.md`, "Predictions over many keys".
 
 - Hash transient result receipts without cloning each receipt into a JSON tree and byte buffer (#655).
 

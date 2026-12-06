@@ -337,6 +337,13 @@ compare three alternating cold pairs at that size; their total peak-RSS and wall
 overlap, and every no-op/one-key follow-up retains the expected step count. It does not establish a scaling slope or an
 improvement; full-domain registration and retained hashes/output references remain a gap.
 
+The [finished-estimate paired measurements](../../benchmarks/scale/results/fedora-stream-estimates-paired-2026-12-06.json)
+record three cold/forced-refresh pairs at 100,000 keys plus warm controls and complete exact
+history-row counts. The cold sample peak-RSS ranges improve in that workload; refresh ranges
+overlap. They are not a scaling budget or fixed/per-in-flight cost measurement. The artifact
+also retains fixed-memory gate failures and an unchanged nine-gate passing recheck after a
+controlled reset of only the owned executable's file cache; no gate limit was changed.
+
 Per-key outputs, run hashes, batch grouping, attempts, progress counts and what the metadata
 database records are those of a run loaded whole (`python/tests/test_load_windows.py` compares
 the two, with a retried key and with a failing one). Three things differ for a dispatch cut
