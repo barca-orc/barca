@@ -47,9 +47,7 @@ pytestmark = pytest.mark.timeout(300)
 
 
 def environment(store: Path) -> dict[str, str]:
-    return clean_env(
-        BARCA_REMOTE_URI=str(store), BARCA_BACKUP_INTERVAL="1s", BARCA_POOL_SIZE="4"
-    )
+    return clean_env(BARCA_REMOTE_URI=str(store), BARCA_BACKUP_INTERVAL="1s", BARCA_POOL_SIZE="4")
 
 
 @pytest.fixture

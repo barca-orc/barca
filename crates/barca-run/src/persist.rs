@@ -541,8 +541,7 @@ impl StepRecorder {
         self.wake.take();
         let task = self.task.take().expect("recorder task owned");
         let abort = self.abort.take().expect("recorder abort owned");
-        let failed =
-            |e| BarcaError::Other(format!("progress recorder stopped unexpectedly: {e}"));
+        let failed = |e| BarcaError::Other(format!("progress recorder stopped unexpectedly: {e}"));
         match self.rows_done.take().expect("recorder signal owned").await {
             Ok(()) => Ok(InFlight {
                 task: Some(task),

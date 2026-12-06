@@ -198,7 +198,11 @@ mod tests {
                 let report = maintain_wal(&path, 1).await.unwrap().unwrap();
                 assert!(report.busy, "the log is held at the copy's snapshot");
                 assert!(
-                    report.blocker.as_deref().unwrap().contains("metadata backup"),
+                    report
+                        .blocker
+                        .as_deref()
+                        .unwrap()
+                        .contains("metadata backup"),
                     "{:?}",
                     report.blocker
                 );
@@ -225,7 +229,12 @@ mod tests {
         let (_db, conn) = connect(&path).await.unwrap();
         let mut mode = conn.query("PRAGMA journal_mode=DELETE", ()).await.unwrap();
         assert_eq!(
-            mode.next().await.unwrap().unwrap().get::<String>(0).unwrap(),
+            mode.next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap(),
             "delete"
         );
         drop(mode);

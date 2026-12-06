@@ -580,7 +580,11 @@ async fn stage_delta(
     ) else {
         return Ok(None);
     };
-    if theirs.delta.as_ref().is_some_and(|d| d.depth >= limits.depth) {
+    if theirs
+        .delta
+        .as_ref()
+        .is_some_and(|d| d.depth >= limits.depth)
+    {
         return Ok(None);
     }
     let staged = StagedPages {

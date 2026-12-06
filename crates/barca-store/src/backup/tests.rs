@@ -927,7 +927,10 @@ async fn the_last_backup_of_a_command_extends_a_chain_a_checkpoint_would_restart
         let _ = std::fs::remove_file(cfg.local_backup_dir().join(&b.name));
     }
     let restored = restore(&python, &cfg, Some("2")).await.unwrap();
-    assert_eq!((restored.from.as_str(), &restored.restored), ("store", &chained.name));
+    assert_eq!(
+        (restored.from.as_str(), &restored.restored),
+        ("store", &chained.name)
+    );
     // Without a checkpoint the chain ends at twice the length.
     let dir = tempfile::tempdir().unwrap();
     let cfg = self::cfg(dir.path());

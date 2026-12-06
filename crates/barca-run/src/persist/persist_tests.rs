@@ -849,7 +849,7 @@ async fn rows_are_written_while_a_checkpoint_uploads_and_the_end_stops_the_uploa
 /// up at the end.
 #[tokio::test]
 async fn a_checkpoint_under_way_at_the_end_of_a_run_is_waited_for_and_the_last_backup_is_its_delta()
- {
+{
     let dir = tempfile::tempdir().unwrap();
     let (cfg, python) = backup_test_config(&dir);
     db::init_db(&cfg.db_path).await.unwrap();
@@ -902,7 +902,11 @@ async fn a_checkpoint_under_way_at_the_end_of_a_run_is_waited_for_and_the_last_b
     tokio::time::timeout(std::time::Duration::from_secs(30), checkpoint.wait())
         .await
         .expect("the checkpoint did not end");
-    assert_eq!(backups_in(&store).len(), 1, "the checkpoint is in the store");
+    assert_eq!(
+        backups_in(&store).len(),
+        1,
+        "the checkpoint is in the store"
+    );
     let taken = barca_store::backup::take(
         &python,
         &cfg,
@@ -918,7 +922,11 @@ async fn a_checkpoint_under_way_at_the_end_of_a_run_is_waited_for_and_the_last_b
         backups_in(&store).first().map(String::as_str),
         "the last backup is the pages that changed since the checkpoint"
     );
-    assert!(sent.bytes < taken.size_bytes / 4, "{sent:?} of {}", taken.size_bytes);
+    assert!(
+        sent.bytes < taken.size_bytes / 4,
+        "{sent:?} of {}",
+        taken.size_bytes
+    );
     // A checkpoint that is stopped instead of waited for sends nothing.
     let objects = || std::fs::read_dir(&store).unwrap().count();
     let held = objects();
