@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-12-05, after v0.57.0; release milestones reconciled through 0.57.0. The pinned
+Last updated: 2026-12-05, after v0.57.0; release milestones reconciled through 0.60.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -159,20 +159,43 @@ asset, a task, a cutoff, a remote store or a server's ledger, and `--dry-run` do
 default (#1218); the backup still copies and hashes the whole database (#1160); the waits
 left in #1192 were not started.
 
-**0.58.0, working against a cache ([#1220](https://github.com/barca-orc/barca/issues/1220)).**
-A last-known SQL view for a partitioned asset whose key source is stale, `barca try` (one
-step with a substituted input, recording nothing) and `barca status --disk`. It needs a
-design pass first, and has no milestone until that is done.
+**0.58.0, the backup at the end of a run ([#1272](https://github.com/barca-orc/barca/issues/1272)).**
+A from-scratch run of 175,000 steps on 0.56.0 with a remote store waited 236 s after its last
+step for the backup of a 7.1 GB metadata database, after three checkpoints were restarted.
+First find why the whole file went up when 0.52.0 and 0.54.0 send changed pages; then a
+restarted checkpoint keeps what it uploaded, the backup stops copying and hashing the whole
+database on this machine (#1160), a command can return once its steps and artifacts are done
+and leave the backup to finish, and barca says what the database's size is made of and what
+can be removed. Also the bug of #1152 (item 1: `requested_first` can leave capacity idle).
+The other half of #1272, row order, is decided below and is not in this release.
+
+**0.58.1 cleanup.** `barca sql -f` for several queries in one call and a failing query that
+does not open every view (#1220 item 2), the two tests that fail on a loaded machine
+(`test_ctrl_c_while_phases_overlap_keeps_what_finished`, the 408 of `sql_query`), and the
+site's dependency update (#1233).
+
+**0.59.0, the waits left in a run.** A `collect()`, a `partitions_from` reader and the reader
+of a sensor start on the keys that are over, calls of `batch=N` are formed as keys end, and a
+split that does not copy (#1192); a dry run that evaluates sensors, so that `--dry-run`
+answers "is this up to date" (#1160); packing on by default, a release after its readers
+shipped (#1218).
+
+**0.60.0, partition scale, second part.** The full prediction behind `status` and
+`--dry-run` no longer holds every key (#656); a cold run decides a window at a time and
+writes finished results out (#655); packs in an environment with a store (#1218). Each is
+large and none is designed.
+
+**After that.** Working against a cache (#1220: a last-known SQL view for a partitioned asset
+whose key source is stale, `barca try`, `barca status --disk`), which needs a design pass
+first and has no number.
 
 **Not scheduled.** The two open gaps of shared in-flight steps (#654: a cancelled owner, the
 durable handoff), one trace per step (#845), the measurements of time outside the steps
 (#951), removing old history while runs that are not the server's are active (#1082),
-a dry run that evaluates sensors and the backup's local copy (#1160), the waits left in a
-from-scratch run (#1192), memory that grows with the keys of a cold run (#655), the full
-prediction behind status (#656), packs with a remote store (#1218),
-splitting batches by memory and reordering the queue (#1152 items 3 and 4), and the
-scheduler liveness validation (#1087). Each stays open without a milestone, except #1087,
-which keeps 0.46.1's.
+splitting batches by memory and reordering the queue (#1152 items 3 and 4), the next stages
+of structure and content (#1205: still being thought through, see "Decided, December 2026"),
+and a tool that says how two results of one step differ (#1272). Each stays open without a
+milestone.
 
 RFC-0014 pipeline fuzzing is deferred, with no action on its working branch. It has no
 scheduled release. DuckDB 1.x and 2.x remain supported (`duckdb>=1.4,<3`), with CI on both.
@@ -240,12 +263,15 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.55.1 | 2026-12-04 | Cleanup inside the crates, no features; the from-scratch regression of 0.54.0 on a large unpartitioned DAG; a size check beside a starting worker | #1239, #1237, #1249 |
 | 0.56.0 | 2026-12-04 | Opaque content: the coordinator, the graph, the plan and the engine loop stop naming Python (structure and content, stages 1 to 3). No surface change. The fixed cost of a run back near 0.39.4's | #1205 (stages 1 to 3), #1253 |
 | 0.57.0 | 2026-12-05 | The core at scale: a no-op command measured and gated at 200,000 steps, a cold run loaded in windows, a cold status read that holds no per-key state, opt-in pack files for small results | #1160, #655, #656, #1218 (a part of each) |
-| 0.58.0 | planned, no milestone yet | Working against a cache: a last-known SQL view, `barca try`, `barca status --disk` | #1220 (items 1 and 3) |
+| 0.58.0 | planned | The backup at the end of a run: why the whole database went up, checkpoints that keep their progress, no whole-file pass on this machine, a command that returns before the backup; `requested_first` leaving capacity idle | #1272 (the backup), #1152 (item 1), #1160 (the backup's local copy) |
+| 0.58.1 | planned | Cleanup: `barca sql -f`, a failing query's time, two tests under load | #1220 (item 2) |
+| 0.59.0 | planned | The waits left in a run: readers that start on finished keys, a dry run that evaluates sensors, packing on by default | #1192, #1160, #1218 |
+| 0.60.0 | planned, not designed | Partition scale, second part: a bounded prediction, a cold run decided in windows, packs with a store | #656, #655, #1218 |
 
 The milestone is the authoritative assignment. Tickets that missed an earlier milestone have
 been moved to the release where their remaining work is scheduled, or have none ("Not
-scheduled" above). #1220 has no milestone until 0.58.0 has one: its items 2 and 4 shipped, and items 1 and 3 are 0.58.0.
-#1087 remains a deployment validation follow-up on shipped 0.46.1. Simple tokens remain the authentication scope; roles
+scheduled" above). #1220 is in 0.58.1 for the rest of its item 2; its item 4 shipped, and items 1 and 3 have no release.
+#1087 was closed on 2026-12-05: nothing was reported against the fixes of 0.46.1. Simple tokens remain the authentication scope; roles
 and SSO (#187) are parked for the future.
 
 ### Cleanup releases
@@ -265,13 +291,22 @@ After every minor, a `0.x.1 cleanup` milestone: one week, no features. The check
 Design questions nobody has answered yet, the issue each blocks, and the release it must be decided by. Proposals in issue status lines are proposals until they appear under "Decided".
 
 - What working against a cache looks like (#1220): how a last-known view is named and marked
-  stale, and what `barca try` may read and write. Blocks 0.58.0.
+  stale, and what `barca try` may read and write. Blocks that work, which has no number.
 - Whether a "check" is a kind the server knows (the web UI infers it from a `check__` name).
   No release yet.
 
 Settled by what shipped, and documented in the manual: schedule times and run-list keys (#943: `GET /schedule`, the `schedule` block and `next_run`, `prev_run` and `late_since` of `GET /state`, and the schedule times of `GET /pauses` are RFC 3339 UTC strings, not Unix seconds; a run in a list has `run_id`, not `id` or `handle`, and `failure: {node, error}`, not `first_failure`; 0.47.0), the metadata backup after a run that computed something (#1160: the store gets the pages that changed, and a whole copy first, after a quarter of the pages changed or after 20 changed-page backups, `barca docs backup`; 0.52.0), drain defaults (#190: `--drain-timeout` and `[server] drain_timeout`, 30 s; the server exits 0 when the runs in flight finish and when the timeout requeues them, and 1 only when a second SIGTERM or SIGINT cancels them, `barca docs scheduling`, "Stopping the server"; 0.27.0), pause persistence (#435: a pause survives a restart; 0.27.0) and the fixture home (#250: `benchmarks/planning_pipeline/`; 0.29.0).
 
 ## Decided, December 2026
+
+**barca does not reorder the rows a step returned (2026-12-05, #1272).** An unbatched output
+is stored as its step returned it, and a step whose rows come back in another order writes
+other bytes: that is the step's to fix (a final `ORDER BY`), or to declare
+(`@asset(deterministic=False)`). Sorting every such table before it is hashed was proposed
+and not chosen: the data is the user's. What barca orders is its own: the keys of a
+partitioned asset, and the rows of a key that a batched call's writer split. Telling a reorder
+from a change of values is work for a separate tool for debugging a pipeline, not for the
+warning; it is not scheduled. The run JSON already marks the step (`steps[].bytes_changed`).
 
 **The core before the next stages of structure and content (2026-12-04, #1205).** Stages 1 to
 3 shipped in 0.56.0 and cost no surface. What comes after them (a public graph format, a
