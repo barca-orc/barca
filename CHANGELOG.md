@@ -22,7 +22,18 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Features
 
-- **A dry run can evaluate the sensors: `--dry-run --poll-sensors` (#1160, experimental).** `barca get|run --dry-run` assumes each sensor's last recorded value, so for an asset below a sensor it could not say whether it is up to date; the only way to know was a real `get`, which also computes. With `--poll-sensors` the dry run runs the plan's sensors (their functions, on workers, as a real run does first), predicts with what they returned and computes no asset or task. Nothing is recorded: the values are held in memory, the sensors write into a scratch directory that is removed, and the metadata database, the artifacts and everything else under `.barca` are left byte for byte as they were (no observation, run, log, estimate, read stamp, upload, ledger post or backup), so a real `get` afterwards behaves as if the dry run had not happened. Every dry run's JSON gains `up_to_date` (no asset or task would run and nothing is unknown; per target in `targets`) and, when the plan has a sensor, `sensors`: `values` is `evaluated` or `recorded`, and each sensor has its `value`, `changed`, `observed_at` (when its recorded value was observed) and `seconds`. A sensor that fails or runs past its timeout is reported (`value: "failed"`, `error`), what reads it is `unknown` with the new reason `sensor_failed`, and the command exits 1 after printing the prediction. With a server the flag is a usage error (exit 2): a server's dry run starts no poll and reads the sensors as it last recorded them, which `sensors.nodes[].observed_at` now dates. The pretty output of a dry run with sensors has one more line saying which it was. On a generated project of 199,763 steps and 40 sensors (release build, one machine) a dry run of one end output takes 2.0 to 2.9 s and 307 MiB, as on 0.57.0, and evaluating the 40 sensors, which do no work there, adds 0.11 s. Known limitations: `barca status` has no such flag; a forced step below a failed sensor is still listed as `run`. `barca docs refresh`, "Evaluating the sensors".
+- **A dry run can evaluate sensors: `--dry-run --poll-sensors` (#1160, experimental).**
+  `barca get|run --dry-run` still assumes recorded sensor values by default. The opt-in runs
+  sensors on workers and predicts from their returned values, without computing assets or
+  tasks. Sensor artifacts use a scratch directory; no observations, runs, logs, estimates,
+  read stamps, transfers or backups are recorded, and `.barca` is left unchanged. A sensor's
+  own side effects remain its own.
+  Dry-run JSON gains `up_to_date` (also per target) and, when sensors exist, `sensors` with
+  evaluated/recorded values, changes, failures, observation times and evaluation cost. A
+  failed or timed-out sensor leaves its readers `unknown` with reason `sensor_failed`,
+  including tasks and forced refreshes; the prediction is printed before exit 1. With a
+  server, polling is a usage error (exit 2); the ordinary dry run reports recorded values.
+  `barca status` has no polling flag. `barca docs refresh`, "Evaluating the sensors".
 
 - **`barca sql -f queries.sql` runs a file of statements in one call, and a query that fails or
   lists the views no longer opens every file (#1220).** `-f` runs every statement of a SQL

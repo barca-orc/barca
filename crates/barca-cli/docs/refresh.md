@@ -288,8 +288,9 @@ barca run deploy pipeline.py --dry-run --poll-sensors --pretty
   with it on, evaluating the 40 sensors added 0.11 s. Those sensors do no work, so a real
   project adds what its sensors take, run together as in a run.
 - **Known limitations**: `barca status` has no such flag and still assumes recorded values.
-  A forced step (a task, `--refresh`) below a failed sensor is still listed as `run`, although
-  a real run would stop at the sensor. With a remote artifact store, a `partitions_from`
+  Tasks and forced refreshes below a failed evaluated sensor are `unknown` with reason
+  `sensor_failed`, because refreshing cannot bypass a failed input. With a remote artifact
+  store, a `partitions_from`
   sensor that reports "no change" (`False`) while its recorded output is not on this disk
   leaves its consumers `partitions_unknown`, as a plain dry run does.
 

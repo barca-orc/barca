@@ -377,3 +377,32 @@ def test_poll_sensors_needs_dry_run_and_this_machine(project):
     envelope = json.loads(served.stderr.strip().splitlines()[-1])
     assert envelope["kind"] == "usage" and "--poll-sensors" in envelope["error"]
     assert "observed_at" in envelope["remediation"]
+
+
+@pytest.mark.parametrize("refresh", [["--refresh-all"], ["--refresh", "below"]])
+def test_refresh_cannot_make_readers_of_a_failed_evaluated_sensor_runnable(tmp_path, refresh):
+    write_module(tmp_path, "pipeline.py", FAILING)
+    result_of(barca(tmp_path, "get", "pipeline.py", "--json"))
+    (tmp_path / "down").touch()
+    before = files_under(tmp_path / ".barca")
+    result = poll(tmp_path, "get", "pipeline.py", *refresh, code=1)
+    steps = by_name(result)
+    for name in ("below", "further"):
+        assert (steps[name]["action"], steps[name]["reason"]) == ("unknown", "sensor_failed")
+    assert files_under(tmp_path / ".barca") == before
+
+
+def test_a_task_waits_on_a_failed_evaluated_sensor_even_when_forced(tmp_path):
+    source = FAILING.replace(
+        "from barca import asset, sensor", "from barca import asset, sensor, task"
+    )
+    source = source.replace('@asset(inputs={"b": below})', '@task(inputs={"b": below})')
+    write_module(tmp_path, "pipeline.py", source)
+    result_of(barca(tmp_path, "run", "further", "pipeline.py", "--json"))
+    (tmp_path / "down").touch()
+    before = files_under(tmp_path / ".barca")
+    result = poll(tmp_path, "run", "further", "pipeline.py", "--refresh-all", code=1)
+    for name in ("below", "further"):
+        step = by_name(result)[name]
+        assert (step["action"], step["reason"]) == ("unknown", "sensor_failed")
+    assert files_under(tmp_path / ".barca") == before

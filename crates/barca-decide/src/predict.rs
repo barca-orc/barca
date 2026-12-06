@@ -737,7 +737,9 @@ async fn predict_steps(
                     ctx.failed_below.insert(base.to_string());
                 }
             }
-            if !forced {
+            // Refresh bypasses the cache, not a failed prerequisite. A failed evaluated
+            // sensor prevents this computation even when it was explicitly requested.
+            if !forced || failed {
                 let detail = match (&missing_sensor, &hash_unknown_dep) {
                     (Some(s), _) if failed => format!(
                         "reads sensor '{}', which failed when it was evaluated: a run would \
