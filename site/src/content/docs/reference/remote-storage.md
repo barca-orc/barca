@@ -481,7 +481,7 @@ file it was writing.
 | `transfer_concurrency` | `BARCA_TRANSFER_CONCURRENCY` | 4 | Downloads, and uploads over 8 MiB, in flight at once. Uploads of up to 8 MiB go 64 at once beside them ("What happens during a run") |
 | `transfer_timeout` | `BARCA_TRANSFER_TIMEOUT` | 600 | Seconds one transfer attempt may run (counted from when it starts) |
 | `backup_interval` | `BARCA_BACKUP_INTERVAL` | `"1m"` | Routine metadata backup cadence; `off` disables routine work, final backups remain |
-| `defer_backup` | `BARCA_DEFER_BACKUP` | `false` | Experimental: a successful local run leaves its final metadata backup to the next local pipeline command; artifacts still upload before return. See `barca docs backup` |
+| `defer_backup` | `BARCA_DEFER_BACKUP` | `false` | Experimental: a successful local run leaves its final metadata backup to the next local pipeline command; artifacts still upload before return. See [Metadata Backups](/reference/backup/) |
 
 ## Failures
 
