@@ -118,6 +118,7 @@ def test_the_first_failing_statement_ends_the_file(proj):
     # stderr carries the same error, as for that query alone.
     failed = envelope(proc)
     assert failed["kind"] == "usage" and failed["code"] == 2
+    assert doc["error"] == failed["error"]
     assert failed["error"] == "no view named 'nowhere'"
     alone = cli(proj, "sql", "select * from nowhere", "--json")
     assert envelope(alone) == failed

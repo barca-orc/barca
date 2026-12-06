@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-12-06, after v0.57.0; release milestones reconciled through 0.60.0. The pinned
+Last updated: 2026-12-06, after v0.58.0; release milestones reconciled through 0.60.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -159,20 +159,18 @@ asset, a task, a cutoff, a remote store or a server's ledger, and `--dry-run` do
 default (#1218); the backup still copies and hashes the whole database (#1160); the waits
 left in #1192 were not started.
 
-**0.58.0, the backup at the end of a run ([#1272](https://github.com/barca-orc/barca/issues/1272)).**
-A from-scratch run of 175,000 steps on 0.56.0 with a remote store waited 236 s after its last
-step for the backup of a 7.1 GB metadata database, after three checkpoints were restarted.
-First find why the whole file went up when 0.52.0 and 0.54.0 send changed pages; then a
-restarted checkpoint keeps what it uploaded, the backup stops copying and hashing the whole
-database on this machine (#1160), a command can return once its steps and artifacts are done
-and leave the backup to finish, and barca says what the database's size is made of and what
-can be removed. Also the bug of #1152 (item 1: `requested_first` can leave capacity idle).
-The other half of #1272, row order, is decided below and is not in this release.
+**0.58.0, the backup at the end of a run ([#1272](https://github.com/barca-orc/barca/issues/1272); shipped 2026-12-06).**
+Busy checkpoints pin one committed WAL snapshot and copy/upload beside the recorder; the
+final backup builds on a checkpoint instead of restarting it. Consecutive backups reuse a
+copy-on-write base and versioned page checksums when the filesystem and committed-page evidence
+allow it, with a full-copy fallback. Experimental final-backup deferral records a durable
+request for the next local pipeline command; it starts no daemon. `barca gc --json` reports
+the metadata database's composition. Also #1152 item 1 (`requested_first` leaving capacity
+idle), and the two loaded-machine test fixes in #1282. Row order is in 0.59.0 below.
 
 **0.58.1 cleanup.** `barca sql -f` for several queries in one call and a failing query that
-does not open every view (#1220 item 2), the two tests that fail on a loaded machine
-(`test_ctrl_c_while_phases_overlap_keeps_what_finished`, the 408 of `sql_query`), and the
-site's dependency update (#1233).
+does not open every view (#1220 item 2), and the site's dependency update (#1233).
+The two loaded-machine test fixes originally scheduled here shipped with 0.58.0 (#1282).
 
 **0.59.0, the waits left in a run.** A `collect()`, a `partitions_from` reader and the reader
 of a sensor start on the keys that are over, calls of `batch=N` are formed as keys end, and a
@@ -264,8 +262,8 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.55.1 | 2026-12-04 | Cleanup inside the crates, no features; the from-scratch regression of 0.54.0 on a large unpartitioned DAG; a size check beside a starting worker | #1239, #1237, #1249 |
 | 0.56.0 | 2026-12-04 | Opaque content: the coordinator, the graph, the plan and the engine loop stop naming Python (structure and content, stages 1 to 3). No surface change. The fixed cost of a run back near 0.39.4's | #1205 (stages 1 to 3), #1253 |
 | 0.57.0 | 2026-12-05 | The core at scale: a no-op command measured and gated at 200,000 steps, a cold run loaded in windows, a cold status read that holds no per-key state, opt-in pack files for small results | #1160, #655, #656, #1218 (a part of each) |
-| 0.58.0 | planned | The backup at the end of a run: why the whole database went up, checkpoints that keep their progress, no whole-file pass on this machine, a command that returns before the backup; `requested_first` leaving capacity idle | #1272 (the backup), #1152 (item 1), #1160 (the backup's local copy) |
-| 0.58.1 | planned | Cleanup: `barca sql -f`, a failing query's time, two tests under load | #1220 (item 2) |
+| 0.58.0 | 2026-12-06 | The backup at the end of a run: why the whole database went up, checkpoints that keep their progress, no whole-file pass on this machine, a command that returns before the backup; `requested_first` leaving capacity idle | #1272 (the backup), #1152 (item 1), #1160 (the backup's local copy) |
+| 0.58.1 | planned | Cleanup: `barca sql -f`, a failing query's time, Starlight update | #1220 (item 2) |
 | 0.59.0 | planned | The waits left in a run: readers that start on finished keys, a dry run that evaluates sensors, packing on by default | #1192, #1160, #1218 |
 | 0.60.0 | planned, not designed | Partition scale, second part: a bounded prediction, a cold run decided in windows, packs with a store | #656, #655, #1218 |
 
@@ -312,16 +310,14 @@ web UI. The first debugging command says how two results of one step differ (#12
 needs a step run again without recording it: `barca try` of #1220. Not built; it follows
 0.60.0.
 
-**barca does not reorder the rows a step returned (2026-12-05, clarified 2026-12-06, #1272).** An unbatched output
+**barca does not reorder the rows a step returned (2026-12-05, #1272).** An unbatched output
 is stored as its step returned it, and a step whose rows come back in another order writes
 other bytes: that is the step's to fix (a final `ORDER BY`), or to declare
 (`@asset(deterministic=False)`). Sorting every such table before it is hashed was proposed
-and not chosen: the data is the user's. This also applies to batches: barca groups rows by
-partition key only, without sorting value columns by default. A producer can explicitly
-request `sort_by=` to order rows within each key. Default row order is not canonicalized,
-so the same values in another order may give different artifact bytes. Telling a reorder
+and not chosen: the data is the user's. What barca orders is its own: the keys of a
+partitioned asset, and the rows of a key that a batched call's writer split. Telling a reorder
 from a change of values is work for a separate tool for debugging a pipeline, not for the
-warning; it follows 0.60.0. The run JSON already marks the step (`steps[].bytes_changed`).
+warning; it is not scheduled. The run JSON already marks the step (`steps[].bytes_changed`).
 
 **The core before the next stages of structure and content (2026-12-04, #1205).** Stages 1 to
 3 shipped in 0.56.0 and cost no surface. What comes after them (a public graph format, a

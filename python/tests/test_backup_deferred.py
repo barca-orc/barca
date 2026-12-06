@@ -78,6 +78,9 @@ def test_artifacts_are_confirmed_before_return_and_the_next_pipeline_retries(pro
             == "success"
         )
         assert conn.execute("SELECT count(*) FROM materializations").fetchone()[0] == 1
+        # A no-op follow-up may skip its own backup (#554), but must not leave a
+        # phantom running run in the earlier deferred snapshot.
+        assert conn.execute("SELECT run_id, status FROM runs").fetchall() == [(run_id, "success")]
 
 
 def test_a_failed_run_still_takes_its_final_backup(project):

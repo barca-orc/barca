@@ -2618,8 +2618,8 @@ after the document on stdout.
 <!-- BEGIN GENERATED schema sql_script -->
 | Key | Type | Present |
 |---|---|---|
-| `error` | string | always |
-| `failed` | integer | always |
+| `error` | null \| string | always |
+| `failed` | integer \| null | always |
 | `statements` | array | always |
 | `statements[]` | object | always |
 | `statements[].columns` | array | sometimes |

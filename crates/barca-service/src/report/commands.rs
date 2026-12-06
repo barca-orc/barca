@@ -1530,7 +1530,12 @@ pub fn render_sql_script(
         let mut failed = serde_json::Value::Null;
         let mut error = serde_json::Value::Null;
         if let Some((statement, why)) = &script.failed {
-            error = why.to_string().into();
+            error = barca_store::envelope::ErrorEnvelope::from_prose(
+                barca_store::envelope::ErrorKind::of(why),
+                why.to_string(),
+            )
+            .error
+            .into();
             if let Some(statement) = statement {
                 failed = statements.len().into();
                 statements.push(serde_json::json!({"statement": statement, "error": error}));

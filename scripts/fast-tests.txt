@@ -10,6 +10,7 @@ test_adaptive_executor.py
 test_artifacts.py
 test_batch_key_order.py
 test_batch_slices.py
+test_backup_deferred.py
 test_csv_outputs.py
 test_ctrl_c_worker.py
 test_decorator_arguments.py
@@ -31,6 +32,7 @@ test_protocol_handshake.py
 test_runs_filters.py
 test_run_loop_work.py
 test_runtime.py
+test_sql_catalog_files.py
 test_sql_query_route.py
 test_static_barca_bindings.py
 test_storage.py

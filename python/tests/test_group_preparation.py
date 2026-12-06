@@ -143,7 +143,8 @@ def test_a_blocked_folded_key_preserves_its_ordinary_upstream_failure(tmp_path):
     from .helpers import barca, clean_env
 
     (tmp_path / "barca.toml").touch()
-    (tmp_path / "pipeline.py").write_text(textwrap.dedent('''
+    (tmp_path / "pipeline.py").write_text(
+        textwrap.dedent("""
         import time
         from pathlib import Path
         from barca import asset, Manual, partitions, batches
@@ -170,7 +171,8 @@ def test_a_blocked_folded_key_preserves_its_ordinary_upstream_failure(tmp_path):
             if k == ["a", "b"]:
                 Path("first-call").touch()
             return value
-    '''))
+    """)
+    )
     result = barca(tmp_path, "get", "reader", "--json", env=clean_env(BARCA_POOL_SIZE="4"))
     assert result.returncode == 1, result.stderr
     assert (tmp_path / "overlap").read_text() == "True", result.stderr

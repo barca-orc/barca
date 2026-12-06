@@ -7,7 +7,8 @@ recorded. Rust gives it the views the query names, or every view when the query 
 with one file, unless the query can read a view it does not name): creating a view opens its
 files, one per key of a partitioned asset.
 
-A view whose artifact is in remote storage is fetched, when the query names it, into
+A view whose artifact is in remote storage is fetched, when the query names it or Rust
+requests its catalog columns, into
 `cache_dir` (`.barca/sql-cache/<scheme>/<bucket>/<path>`, mirroring the object's URI) through
 the fsspec filesystem the workers use, and queried from there. A copy is reused while the
 object's size and version (etag, generation, modified time) are unchanged, so a query costs one
@@ -190,20 +191,23 @@ def fetch(uri: str, cache_dir: str) -> tuple[str, int]:
     return dest, os.path.getsize(dest)
 
 
-def _localize(views: list[dict], query: str, cache_dir: str) -> tuple[list[dict], dict, dict]:
+def _localize(
+    views: list[dict], query: str, cache_dir: str, open_unnamed: bool = False
+) -> tuple[list[dict], dict, dict]:
     """Replace remote artifact paths with local copies, for the views the query names.
 
     Returns (views to register, {view: {"kind", "reason"}} for those that could not be fetched,
     {"files", "bytes"} downloaded). A remote view the query does not name is not fetched
     (fetching every artifact of the project to answer a query over one would defeat the point);
-    it is returned with `"placeholder": True` so it still shows in `show tables`."""
+    it is returned with `"placeholder": True` so it still shows in `show tables`.
+    For catalog reads Rust sets `open_unnamed` and supplies one file per unnamed view."""
     keep: list[dict] = []
     wanted: list[dict] = []
     for view in views:
         remote = any(_storage.is_remote(f["path"]) for f in view["files"])
         if not remote or view["format"] not in _QUERYABLE:
             keep.append(view)
-        elif _names(query, view["name"]):
+        elif open_unnamed or _names(query, view["name"]):
             wanted.append(view)
         else:
             keep.append({**view, "placeholder": True})
@@ -248,6 +252,8 @@ def _localize(views: list[dict], query: str, cache_dir: str) -> tuple[list[dict]
                 elif kind == "fetch":
                     reason = f"{type(got).__name__}: {reason}"
                 unreachable[view["name"]] = {"kind": kind, "reason": reason}
+                if not _names(query, view["name"]):
+                    keep.append({**view, "placeholder": True})
                 break
             files.append({**f, "path": got})
         else:
@@ -255,21 +261,29 @@ def _localize(views: list[dict], query: str, cache_dir: str) -> tuple[list[dict]
     return keep, unreachable, fetched
 
 
-def _unpack(views: list[dict], query: str, cache_dir: str) -> list[dict]:
+def _unpack(
+    views: list[dict], query: str, cache_dir: str, open_unnamed: bool = False
+) -> list[dict]:
     """Write out the packed results (`barca._packs`) of the views the query names: DuckDB reads
     a file by its path. The copies go beside the fetched ones, under `cache_dir`, and `barca gc`
     evicts them the same way. A view the query does not name is left as a placeholder, as an
-    unfetched remote one is."""
+    unfetched remote one is. Catalog reads set `open_unnamed`, as for `_localize`."""
     out = []
     for view in views:
         if view.get("placeholder") or not any(".pack#" in f["path"] for f in view["files"]):
             out.append(view)
         elif view["format"] not in _QUERYABLE:
             out.append(view)
-        elif _names(query, view["name"]):
+        elif open_unnamed or _names(query, view["name"]):
             root = os.path.join(cache_dir, "unpacked")
-            files = [{**f, "path": _packs.as_file(f["path"], root)} for f in view["files"]]
-            out.append({**view, "files": files})
+            try:
+                files = [{**f, "path": _packs.as_file(f["path"], root)} for f in view["files"]]
+            except (OSError, ValueError):
+                if _names(query, view["name"]):
+                    raise
+                out.append({**view, "placeholder": True, "packed": True})
+            else:
+                out.append({**view, "files": files})
         else:
             out.append({**view, "placeholder": True, "packed": True})
     return out
@@ -342,10 +356,10 @@ def run(request: dict) -> dict:
     # What decides the views to fetch and unpack: every statement of a script.
     query = request["query"].strip().rstrip(";") if script is None else script
     limit = request.get("limit")
-    views, unreachable, fetched = _localize(
-        request["views"], query, request.get("cache_dir") or DEFAULT_CACHE_DIR
-    )
-    views = _unpack(views, query, request.get("cache_dir") or DEFAULT_CACHE_DIR)
+    cache_dir = request.get("cache_dir") or DEFAULT_CACHE_DIR
+    open_unnamed = request.get("open_unnamed", False)
+    views, unreachable, fetched = _localize(request["views"], query, cache_dir, open_unnamed)
+    views = _unpack(views, query, cache_dir, open_unnamed)
     con = _sql_tables.connect(duckdb)
     unavailable: dict[str, str] = {}
     for view in views:

@@ -208,6 +208,52 @@ async fn advance(
 mod tests {
     use super::*;
 
+    // Probe the OS independently of the backup path: the runtime must use a full copy
+    // on tmpfs/ext4 while retaining changed-page evidence on clone-capable filesystems.
+    fn clone_supported(source: &Path, dest: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        let result = {
+            use std::os::fd::AsRawFd;
+            let source = std::fs::File::open(source).unwrap();
+            let dest = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest)
+                .unwrap();
+            // Both descriptors are live and refer to private test files.
+            unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) }
+        };
+        #[cfg(target_os = "macos")]
+        let result = {
+            use std::os::unix::ffi::OsStrExt;
+            let source = std::ffi::CString::new(source.as_os_str().as_bytes()).unwrap();
+            let dest = std::ffi::CString::new(dest.as_os_str().as_bytes()).unwrap();
+            // The C strings are live and the private destination does not exist.
+            unsafe { libc::clonefile(source.as_ptr(), dest.as_ptr(), 0) }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (source, dest);
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let error = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(dest);
+            if result == 0 {
+                return true;
+            }
+            assert!(
+                matches!(
+                    error.raw_os_error(),
+                    Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL)
+                ),
+                "{error}"
+            );
+            false
+        }
+    }
+
     #[tokio::test]
     async fn consecutive_store_copies_use_changed_evidence_and_idle_copies_stay_unchanged() {
         for ballast in [1048576, 4 * 1048576, 20 * 1048576] {
@@ -242,6 +288,7 @@ mod tests {
                 .await
                 .unwrap();
             let first = first.unwrap().0;
+            let can_clone = clone_supported(&backups.join(&first), &backups.join("clone-probe"));
             std::fs::remove_file(super::super::unsent_path(&backups, &first)).unwrap();
             conn.execute("INSERT INTO payload VALUES ('changed')", ())
                 .await
@@ -250,19 +297,51 @@ mod tests {
                 .await
                 .unwrap();
             let second = second.unwrap().0;
-            let changes = changes.expect("validated WAL/index path produces changed-page evidence");
-            assert_eq!(changes.base, first);
-            assert!(changes.pages.len() < 8);
+            if can_clone {
+                let changes = changes
+                    .as_ref()
+                    .expect("validated WAL/index and COW clone path");
+                assert_eq!(changes.base, first);
+                assert!(changes.pages.len() < 8);
+            } else {
+                assert!(
+                    changes.is_none(),
+                    "unsupported cloning uses a full snapshot"
+                );
+            }
             let side =
                 super::super::read_sidecar(&super::super::sidecar_path(&backups, &second)).unwrap();
             super::super::checksum::matches(&backups.join(&second), &side.digest).unwrap();
+            let copied = libsql::Builder::new_local(backups.join(&second))
+                .flags(libsql::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .build()
+                .await
+                .unwrap();
+            let copy_conn = copied.connect().unwrap();
+            let mut rows = copy_conn
+                .query("SELECT count(*) FROM payload", ())
+                .await
+                .unwrap();
+            assert_eq!(
+                rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+                2
+            );
+            drop(rows);
+            drop(copy_conn);
+            drop(copied);
             let (idle, retry_changes) = copy(&cfg, &backups, Some(&second), None, Until::done())
                 .await
                 .unwrap();
             assert!(idle.is_none());
-            let retry_changes = retry_changes.expect("idle retry keeps confirmed-base evidence");
-            assert_eq!(retry_changes.base, first);
-            assert_eq!(retry_changes.pages, changes.pages);
+            if can_clone {
+                let retry_changes =
+                    retry_changes.expect("idle retry keeps confirmed-base evidence");
+                let changes = changes.unwrap();
+                assert_eq!(retry_changes.base, first);
+                assert_eq!(retry_changes.pages, changes.pages);
+            } else {
+                assert!(retry_changes.is_none());
+            }
             if ballast == 20 * 1048576 {
                 assert!(
                     std::fs::metadata(format!("{}-wal", cfg.db_path))

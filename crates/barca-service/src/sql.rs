@@ -735,6 +735,7 @@ async fn answer(
         "limit": limit,
         "cache_dir": CACHE_DIR,
         "views": given,
+        "open_unnamed": lists_views(query),
         "tables": tables,
     });
     if let Text::Script(script) = text {

@@ -62,7 +62,9 @@ A query is answered from the views it names, and a call remembers nothing for th
   (`information_schema`, `duckdb_views()`, `pg_catalog`, `sqlite_master`). DuckDB is given
   every view, and of a partitioned view the query does not name one key's file: the view is
   listed, and the columns the catalog shows for it are that key's, which are every key's
-  unless the keys' results differ in their columns. Name the view (`describe weekly`) to see
+  unless the keys' results differ in their columns. Remote and packed results use the same
+  one-file sample; if it cannot be read, the name remains listed with placeholder columns.
+  Name the view (`describe weekly`) to see
   the columns of all its keys. One of those words anywhere in the query is enough, so a
   column called `show` costs the time and changes nothing else. What it costs is deciding
   every node and opening one file per view: about 4 seconds on a project of 840 nodes,

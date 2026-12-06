@@ -12,16 +12,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 - Native Arrow/Polars batch results with string/integer dimensions now use their native Parquet writer; existing cached artifacts remain readable, but recomputed bytes and schema metadata can differ from DuckDB output.
 
-### Performance
-
-- Prepare explicit batch groups and label-grouped readers from their selected settled input keys, preserving strict and label validation before any reader call starts. Coalesce fixed calls across windows and bound open per-key preparation fragments.
-
-- Prepare count-cut batch readers from their own settled input keys, retaining domain-order call membership across cache hits, failures and dispatch windows.
-
-- Split already grouped native batch tables into views sharing their value buffers; encode absent keys once per call.
-
-### Breaking
-
 - **Batched tables sort by partition key only (#1192).** New results no longer sort every
   value column or rewrite each key to impose that order. This matches individual partition
   execution. Row order can affect artifact bytes and content-based invalidation; use
@@ -56,10 +46,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   prepared; failures discovered after loading the reader left them in the count. The count
   now follows the same rule in both cases. Consumers must allow it to be smaller than the
   declared partition domain after an upstream failure; it describes this run's report.
-
-- **New metadata backup digests use `sha256-pages-v1:` (#1272).** Restore new changed-page
-  chains with this version of barca or newer; older versions expect whole-file SHA-256.
-  Existing backups remain readable. The digest field remains a string.
 
 ### Features
 
@@ -97,28 +83,13 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   nothing is kept between two calls (`barca docs sql`, "What a query opens" and "Several
   queries in one call").
 
-- **Opt in: return before the final metadata backup (#1272).** `[remote] defer_backup = true`
-  (`BARCA_DEFER_BACKUP=true`, experimental, off by default) records a durable request after
-  a successful local run has recorded results and uploaded its artifacts. The next local
-  pipeline command retries it before starting workers; no background daemon is started.
-  Failed uploads and cancelled retries retain the request. Reset/restore preserves its
-  source ledger, and an older completion cannot clear a newer request. Failed/cancelled
-  runs and server-owned runs retain their existing backup behavior. `barca docs backup`.
-
-- **`barca gc --json` says what the metadata database is made of (#1272).** A new `metadata`
-  array has one entry per environment: the file, its log and its free pages in bytes, the
-  share the database may use (`allowance_bytes`), and every table, largest first, with the
-  bytes of its rows, the bytes of its indexes and its row count, read from SQLite's own page
-  accounting. `prune` says in words how it is made smaller (`barca gc` trims it to
-  `[cache] metadata_max_size`; there is no command that deletes chosen runs).
-  `barca gc --dry-run --json` reports it and changes nothing. Reading it takes every page of
-  the database once, so only the JSON output computes it, and a pass a server ran answers an
-  empty list. On one asset of 3,000 keys computed twice: 7.0 MB, of which
-  `materializations` is 3.1 MB of rows and 2.5 MB of indexes. Not measured on a database of
-  gigabytes. Experimental, like the rest of `barca gc`'s JSON. `barca docs disk`, "What it is
-  made of".
-
 ### Performance
+
+- Prepare explicit batch groups and label-grouped readers from their selected settled input keys, preserving strict and label validation before any reader call starts. Coalesce fixed calls across windows and bound open per-key preparation fragments.
+
+- Prepare count-cut batch readers from their own settled input keys, retaining domain-order call membership across cache hits, failures and dispatch windows.
+
+- Split already grouped native batch tables into views sharing their value buffers; encode absent keys once per call.
 
 - Aligned unbatched and `batch=1` readers can prepare their own keys from a producer's first
   loaded window, including dynamically supplied reader domains (#1192). Later windows wake
@@ -171,6 +142,49 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   `collect()` waits for every key of what it collects and for nothing else, and a
   `partitions_from(<partitioned step>)` reader already starts key for key.
 
+### Bug Fixes
+
+- SQL catalog queries expose one result's columns for unnamed remote and packed views,
+  as for local loose files. SQL script JSON errors match the stderr error message, and
+  the generated script schema includes nullable success/parse-failure fields (#1279).
+
+### Documentation
+
+- Update the documentation site to Starlight 0.43.2 with Node prerendering and adjusted menu/sidebar styling.
+
+## 0.58.0 (2026-12-06)
+
+### Breaking
+
+- **New metadata backup digests use `sha256-pages-v1:` (#1272).** Restore new changed-page
+  chains with this version of barca or newer; older versions expect whole-file SHA-256.
+  Existing backups remain readable. The digest field remains a string.
+
+### Features
+
+- **Opt in: return before the final metadata backup (#1272).** `[remote] defer_backup = true`
+  (`BARCA_DEFER_BACKUP=true`, experimental, off by default) records a durable request after
+  a successful local run has recorded results and uploaded its artifacts. The next local
+  pipeline command retries it before starting workers; no background daemon is started.
+  Failed uploads and cancelled retries retain the request. Reset/restore preserves its
+  source ledger, and an older completion cannot clear a newer request. Failed/cancelled
+  runs and server-owned runs retain their existing backup behavior. `barca docs backup`.
+
+- **`barca gc --json` says what the metadata database is made of (#1272).** A new `metadata`
+  array has one entry per environment: the file, its log and its free pages in bytes, the
+  share the database may use (`allowance_bytes`), and every table, largest first, with the
+  bytes of its rows, the bytes of its indexes and its row count, read from SQLite's own page
+  accounting. `prune` says in words how it is made smaller (`barca gc` trims it to
+  `[cache] metadata_max_size`; there is no command that deletes chosen runs).
+  `barca gc --dry-run --json` reports it and changes nothing. Reading it takes every page of
+  the database once, so only the JSON output computes it, and a pass a server ran answers an
+  empty list. On one asset of 3,000 keys computed twice: 7.0 MB, of which
+  `materializations` is 3.1 MB of rows and 2.5 MB of indexes. Not measured on a database of
+  gigabytes. Experimental, like the rest of `barca gc`'s JSON. `barca docs disk`, "What it is
+  made of".
+
+### Performance
+
 - **Consecutive metadata backups in one process copy and checksum changed pages (#1272).**
   A validated committed WAL prefix and an immutable copy-on-write base avoid a whole local
   copy, checksum and page comparison on each checkpoint. Missing evidence, a process
@@ -184,6 +198,13 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   fixed; these are not measurements of millions of history rows or object-store latency.
 
 ### Bug Fixes
+
+- Backup integration tests verify the full-copy fallback on filesystems without COW cloning,
+  while retaining changed-page assertions on clone-capable filesystems (#1272).
+
+- Retrying a deferred metadata backup happens before recording the follow-up run. A no-op
+  follow-up that skips its own backup no longer leaves a phantom `running` row in the store
+  snapshot (#1272).
 
 - **Restore verifies versioned metadata backup digests independently (#1272).** Whole copies
   and rebuilt changed-page chains carrying `sha256-pages-v1:` are checked against their
