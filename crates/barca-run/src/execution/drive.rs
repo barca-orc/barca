@@ -42,6 +42,7 @@ pub(super) async fn run_pool(
         event_tx: &session.request.event_tx,
         logs_buffer: &mut session.state.logs_buffer,
         step_durations: &mut session.state.results.durations,
+        handed: &mut session.state.results.handed,
         cancel: &session.started.cancel,
     })
     .await;
@@ -72,6 +73,7 @@ fn finish_queue<'p>(session: &mut RunSession<'_, '_>, queue: impl Iterator<Item 
     }
     // A cached step whose `cached` line was held back and that was not computed again after
     // all is announced now.
+    session.state.results.watched.clear();
     for id in std::mem::take(&mut session.state.held_cached_lines) {
         if session.state.cached_node_ids.contains(&id)
             || (session

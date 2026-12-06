@@ -11,13 +11,6 @@ fn computed_by_other_runs(
     session: &mut RunSession<'_, '_>,
     phase_outputs: &HashMap<String, OutputRef>,
 ) {
-    let Some(pool) = session.pool.as_mut() else {
-        return;
-    };
-    session
-        .state
-        .from_others
-        .extend(pool.take_from_other_runs());
     let (read, waiting): (Vec<String>, Vec<String>) =
         std::mem::take(&mut session.state.from_others)
             .into_iter()
@@ -49,6 +42,22 @@ fn collect_outputs(
     items: &[barca_engine::coordinator::ItemId],
 ) -> HashMap<String, OutputRef> {
     let mut phase_outputs: HashMap<String, dispatch::OutputRef> = HashMap::new();
+    if let Some(pool) = session.pool.as_mut() {
+        session
+            .state
+            .from_others
+            .extend(pool.take_from_other_runs());
+    }
+    let others: std::collections::HashSet<&str> = session
+        .state
+        .from_others
+        .iter()
+        .map(String::as_str)
+        .collect();
+    // A step whose `cached` line is held back keeps its attempts (`finish_queue`).
+    if session.state.results.watched.len() != session.state.held_cached_lines.len() {
+        session.state.results.watched = session.state.held_cached_lines.iter().cloned().collect();
+    }
     for &item_id in items {
         let Some(artifact) = coord.output(item_id) else {
             continue;
@@ -56,10 +65,18 @@ fn collect_outputs(
         let item = coord.item(item_id);
         let node_id = item.step_id.display();
         let artifact_val = &serde_json::to_value(artifact).unwrap_or_default();
-        let oref = session
+        let planned = session
             .state
-            .results
-            .record_output(&node_id, artifact_val, item.attempts);
+            .decide_state
+            .run_hashes()
+            .contains_key(&node_id);
+        let oref = session.state.results.record_output(
+            &node_id,
+            artifact_val,
+            item.attempts,
+            planned,
+            !others.contains(node_id.as_str()),
+        );
         // A sensor's or `Manual` asset's output hash: its consumers, decided once it is over,
         // fold it into their run hashes (#183, #548).
         if barca_decide::cache::folds_output(&session.prepared.dag, item.step_id.base_id())

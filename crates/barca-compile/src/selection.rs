@@ -680,3 +680,90 @@ impl Ord for ByKey<'_> {
         self.0.cmp(other.0)
     }
 }
+
+#[cfg(test)]
+mod returned_keys_tests {
+    use super::*;
+
+    const SRC: &str = r#"
+from barca import asset, partitions
+
+
+@asset(partitions={"k": partitions(["a"])})
+def part(k: str) -> str:
+    return k
+"#;
+
+    fn dag() -> Dag {
+        let nodes = barca_python::parse::extract_nodes(SRC, "p.py").unwrap();
+        barca_python::link::build(&nodes).unwrap()
+    }
+
+    fn oref(path: &str) -> OutputRef {
+        OutputRef {
+            path: path.to_string(),
+            format: "json".to_string(),
+            size_bytes: 1,
+            elapsed_seconds: None,
+            content_hash: None,
+        }
+    }
+
+    /// `n` keys of `p.py:part` and a `parallel()` branch of one of them, which no run
+    /// returns. The keys do not sort as their numbers do (`k=10` is before `k=9`).
+    fn outputs(n: usize) -> HashMap<String, OutputRef> {
+        let mut outputs: HashMap<String, OutputRef> = (0..n)
+            .map(|k| (format!("p.py:part[k={k}]"), oref(&format!("/a/{k}.json"))))
+            .collect();
+        outputs.insert("p.py:part[k=0,_branch=1]".to_string(), oref("/a/branch"));
+        outputs.insert("p.py:other".to_string(), oref("/a/other"));
+        outputs
+    }
+
+    /// The summary of a node with more keys than are listed is the one made from the whole
+    /// sorted listing (`KeySummary::of`), which this replaces (#655): the same count, the
+    /// same computed count and the same first thousand computed keys, in the same order.
+    #[test]
+    fn a_summary_made_without_the_listing_is_the_one_made_from_it() {
+        use barca_model::reports::{KeySummary, LISTED_KEYS};
+        let dag = dag();
+        let n = 3 * LISTED_KEYS + 7;
+        let outputs = outputs(n);
+        for cached in [
+            HashSet::new(),
+            // Every other key was served from cache, the first in key order among them.
+            (0..n)
+                .step_by(2)
+                .map(|k| format!("p.py:part[k={k}]"))
+                .collect::<HashSet<String>>(),
+            // All but a handful: fewer computed keys than are listed.
+            (5..n).map(|k| format!("p.py:part[k={k}]")).collect(),
+        ] {
+            let whole = partition_outputs(&dag, "p.py:part", &outputs, None).unwrap();
+            assert_eq!(whole.len(), n);
+            let expected = KeySummary::of("p.py:part", &whole, false, &cached).unwrap();
+            let got = returned_keys(&dag, "p.py:part", &outputs, None, &cached).unwrap();
+            assert_eq!(got.summary.as_ref(), Some(&expected));
+            assert_eq!(got.keys, expected.listed);
+            assert_eq!(got.first.as_ref(), Some(&whole[0].1));
+        }
+    }
+
+    /// Up to the listed count, and whenever a selection names the keys, every key is
+    /// returned and there is no summary.
+    #[test]
+    fn keys_listed_in_full_are_all_returned() {
+        use barca_model::reports::LISTED_KEYS;
+        let dag = dag();
+        let outputs = outputs(LISTED_KEYS);
+        let whole = partition_outputs(&dag, "p.py:part", &outputs, None).unwrap();
+        let got = returned_keys(&dag, "p.py:part", &outputs, None, &HashSet::new()).unwrap();
+        assert_eq!(got.summary, None);
+        assert_eq!(got.keys, whole);
+        assert_eq!(got.first.as_ref(), Some(&whole[0].1));
+        assert_eq!(
+            returned_keys(&dag, "p.py:other", &outputs, None, &HashSet::new()),
+            None
+        );
+    }
+}

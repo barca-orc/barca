@@ -250,6 +250,7 @@ pub(super) async fn open_run<'a, 'r>(
         &request.cfg.db_path,
         &started.run_id,
     ));
+    state.results.keep_evidence = !started.telemetry.is_empty();
     state.incremental = crate::incremental::Incremental::open(
         &prepared.dag,
         &prepared.exec_plan,

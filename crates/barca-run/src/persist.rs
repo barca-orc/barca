@@ -75,6 +75,7 @@ pub(crate) struct BackupCheckpoints {
 }
 
 /// What the recorder is told as a run goes on.
+#[derive(Clone)]
 pub(crate) enum Note {
     /// A finished step whose row is complete as it is.
     Step(NewMaterialization),
@@ -122,8 +123,41 @@ impl ReceiptLog {
     }
 }
 
+/// What the recorder was told and has not written: the one place a finished step's row is
+/// held until it is in the database (#655). The run thread adds to it; the recorder writes
+/// what it holds and takes out what it wrote, so whatever is here when the recorder stops,
+/// however it stopped, is what the end of the run still has to write
+/// ([`StepRecorder::finish`]). The run itself keeps no second copy of a row it handed over.
+#[derive(Clone, Default)]
+struct Notes {
+    held: Arc<std::sync::Mutex<Vec<Note>>>,
+    arrived: Arc<tokio::sync::Notify>,
+}
+
+impl Notes {
+    fn held(&self) -> std::sync::MutexGuard<'_, Vec<Note>> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn push(&self, note: Note) {
+        self.held().push(note);
+        self.arrived.notify_one();
+    }
+}
+
+/// What the recorder had not written when it stopped ([`StepRecorder::finish`]): the rows of
+/// finished steps, and the pending uploads that go before the rows recorded at a store
+/// location.
+#[derive(Default)]
+pub(crate) struct Unwritten {
+    pub(crate) owed: Vec<barca_db::pending_uploads::PendingUpload>,
+    pub(crate) rows: Vec<NewMaterialization>,
+}
+
 pub(crate) struct StepRecorder {
-    tx: tokio::sync::mpsc::UnboundedSender<Note>,
+    notes: Notes,
     /// Every receipt of the run, and how many the recorder wrote: [`Self::receipt_log`].
     receipts: ReceiptLog,
     /// The run's plan reasons as JSON (#925), written with the next batch.
@@ -234,7 +268,8 @@ impl StepRecorder {
         record_interval: std::time::Duration,
         checkpoint_interval: std::time::Duration,
     ) -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Note>();
+        let notes = Notes::default();
+        let told = notes.clone();
         let (plan, mut plan_rx) = tokio::sync::watch::channel::<Option<String>>(None);
         let checkpoint_interval = backups
             .as_ref()
@@ -262,7 +297,8 @@ impl StepRecorder {
             backups.is_some(),
             async move {
                 let mut next_write = started + record_interval;
-                let mut pending = Vec::new();
+                // Whether `told` may hold a note not written yet.
+                let mut pending = false;
                 let mut plan_pending: Option<String> = None;
                 let mut generation = 0u64;
                 let mut backed_up = 0u64;
@@ -284,12 +320,18 @@ impl StepRecorder {
                     tokio::select! {
                         biased;
                         _ = stopped.cancelled() => break,
-                        _ = tokio::time::sleep_until(next_write), if !pending.is_empty() || plan_pending.is_some() => {
-                            while let Ok(note) = rx.try_recv() { pending.push(note); }
+                        _ = tokio::time::sleep_until(next_write), if pending || plan_pending.is_some() => {
+                            // The notes stay where they are until they are written: a copy
+                            // is written, and exactly those are then taken out.
+                            let batch: Vec<Note> = told.held().clone();
+                            if batch.is_empty() && plan_pending.is_none() {
+                                pending = false;
+                                continue;
+                            }
                             // A successful no-op replay never marks unchanged state dirty.
                             let writing = std::time::Instant::now();
                             let recorded = record_notes(
-                                &db_path, &run_id, &pending, plan_pending.as_deref(),
+                                &db_path, &run_id, &batch, plan_pending.as_deref(),
                                 barca_model::process::Until::cancelled(&stopped),
                             ).await;
                             add_busy(&writes, writing);
@@ -297,7 +339,7 @@ impl StepRecorder {
                                 generation += inserted;
                                 // Counted while every batch before was written, so the count
                                 // is of the first receipts and the end settles the rest.
-                                let confirmed = pending
+                                let confirmed = batch
                                     .iter()
                                     .filter(|n| matches!(n, Note::Confirmed(..)))
                                     .count() as u64;
@@ -306,7 +348,14 @@ impl StepRecorder {
                                 } else if confirmed > 0 {
                                     receipts_in_order = false;
                                 }
-                                pending.clear();
+                                let mut held = told.held();
+                                held.drain(..batch.len());
+                                pending = !held.is_empty();
+                                // A long run's largest batch is not kept as capacity.
+                                if held.capacity() > 4 * held.len().max(1024) {
+                                    held.shrink_to_fit();
+                                }
+                                drop(held);
                                 plan_pending = None;
                             }
                             next_write = tokio::time::Instant::now() + record_interval;
@@ -335,11 +384,8 @@ impl StepRecorder {
                         _ = early_asked.notified(), if backups.is_some() && uploading.is_none() => {
                             request = barca_store::backup::Request::Early;
                         }
-                        row = rx.recv() => {
-                            match row {
-                                Some(row) => pending.push(row),
-                                None => break,
-                            }
+                        _ = told.arrived.notified() => {
+                            pending = true;
                             continue;
                         }
                         Ok(()) = plan_rx.changed() => {
@@ -407,7 +453,7 @@ impl StepRecorder {
             },
         );
         Self {
-            tx,
+            notes,
             wake: Some(wake),
             receipts,
             plan,
@@ -444,7 +490,7 @@ impl StepRecorder {
 
     /// Queue a finished step. Never blocks.
     pub(crate) fn record(&self, row: NewMaterialization) {
-        self.tx.send(Note::Step(row)).ok();
+        self.notes.push(Note::Step(row));
     }
 
     /// Record a computed step whose upload to `pending.store_path` was just queued (#1006):
@@ -459,15 +505,15 @@ impl StepRecorder {
     ) -> impl FnOnce(Option<String>) + Send + 'static {
         let store = pending.store_path.clone();
         row.path = store.clone();
-        self.tx.send(Note::Owed(row, pending)).ok();
-        let tx = self.tx.clone();
+        self.notes.push(Note::Owed(row, pending));
+        let notes = self.notes.clone();
         let receipts = self.receipts.receipts.clone();
         move |hash| {
             receipts
                 .lock()
                 .expect("receipts lock")
                 .push((store.clone(), hash.clone()));
-            tx.send(Note::Confirmed(store, hash)).ok();
+            notes.push(Note::Confirmed(store, hash));
         }
     }
 
@@ -485,7 +531,7 @@ impl StepRecorder {
         mut row: NewMaterialization,
         store: String,
     ) -> impl FnOnce(Option<String>) + Send + 'static {
-        let tx = self.tx.clone();
+        let notes = self.notes.clone();
         move |hash| {
             row.path = store;
             // Match terminal persistence: a sensor already has its worker content hash.
@@ -493,20 +539,56 @@ impl StepRecorder {
             if row.output_hash.is_none() {
                 row.output_hash = hash;
             }
-            tx.send(Note::Step(row)).ok();
+            notes.push(Note::Step(row));
         }
     }
 
-    /// Stop the background task and wait for it, so no connection is left open. Rows it had
-    /// not written yet are left to [`persist_run`].
-    pub(crate) async fn finish(mut self) -> Result<(), BarcaError> {
+    /// Stop the background task and wait for it, so no connection is left open. The rows it
+    /// had not written are returned, with its error if it stopped unexpectedly: they are
+    /// [`persist_run`]'s to write (`RunLedger::unwritten`), in the order the recorder would
+    /// have ([`record_notes`]). A receipt it had not written is settled from
+    /// [`Self::receipt_log`].
+    pub(crate) async fn finish(mut self) -> (Unwritten, Result<(), BarcaError>) {
         self.stop.cancel();
         self.wake.take();
-        self.task
+        let stopped = self
+            .task
             .take()
             .expect("recorder task owned")
             .await
-            .map_err(|e| BarcaError::Other(format!("progress recorder stopped unexpectedly: {e}")))
+            .map_err(|e| BarcaError::Other(format!("progress recorder stopped unexpectedly: {e}")));
+        let held = std::mem::take(&mut *self.notes.held());
+        // A receipt follows its row: one still held belongs to a row still held, or to one
+        // written, which `ReceiptLog::unwritten` settles.
+        let confirmed: HashMap<&str, Option<&str>> = held
+            .iter()
+            .filter_map(|note| match note {
+                Note::Confirmed(store, hash) => Some((store.as_str(), hash.as_deref())),
+                _ => None,
+            })
+            .collect();
+        let mut unwritten = Unwritten::default();
+        for note in &held {
+            match note {
+                Note::Step(row) => unwritten.rows.push(row.clone()),
+                Note::Owed(row, pending) => {
+                    let mut row = row.clone();
+                    match confirmed.get(pending.store_path.as_str()) {
+                        // Uploaded meanwhile: nothing is owed, and the row takes the digest
+                        // as the receipt would have given it.
+                        Some(hash) => {
+                            if row.output_hash.is_none() {
+                                row.output_hash = hash.map(str::to_string);
+                            }
+                        }
+                        None => unwritten.owed.push(pending.clone()),
+                    }
+                    unwritten.rows.push(row);
+                }
+                Note::Confirmed(..) => {}
+            }
+        }
+        (unwritten, stopped)
     }
 }
 

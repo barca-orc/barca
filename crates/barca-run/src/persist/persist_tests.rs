@@ -6,6 +6,7 @@ use std::time::Instant;
 /// A run that executed `a`, `part[k=1]` and `part[k=2]`, found `cached` in the cache, and
 /// saw `bad` fail.
 struct Fixture {
+    unrecorded: HashSet<String>,
     outputs: HashMap<String, OutputRef>,
     failures: Vec<dispatch::StepFailure>,
     cached: HashSet<String>,
@@ -58,6 +59,8 @@ impl Fixture {
             }
         }
         Self {
+            // The terminal writer is handed every step: the recorder wrote none.
+            unrecorded: outputs.keys().cloned().collect(),
             outputs,
             failures: vec![dispatch::StepFailure {
                 node_id: "f.py:bad".to_string(),
@@ -94,6 +97,8 @@ impl Fixture {
             steps_cached: 1,
             elapsed: 1.5,
             all_outputs: &self.outputs,
+            unwritten: &[],
+            unrecorded: &self.unrecorded,
             batches: &self.empty,
             all_failures: &self.failures,
             all_sinks: &self.empty,
@@ -432,9 +437,8 @@ async fn a_failed_failure_row_rolls_back_new_success_rows_and_terminal_status() 
 
 #[tokio::test]
 async fn upload_receipts_preserve_worker_hashes_and_fill_ordinary_outputs() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let recorder = StepRecorder {
-        tx,
+        notes: Notes::default(),
         receipts: ReceiptLog::default(),
         plan: tokio::sync::watch::channel(None).0,
         stop: CancellationToken::new(),
@@ -449,7 +453,7 @@ async fn upload_receipts_preserve_worker_hashes_and_fill_ordinary_outputs() {
     recorder.after_upload(sensor, "s3://store/sensor".to_string())(Some(
         "later-local-file-hash".to_string(),
     ));
-    let Note::Step(saved) = rx.recv().await.unwrap() else {
+    let Note::Step(saved) = recorder.notes.held().remove(0) else {
         panic!("a step with nothing to upload is recorded as it is");
     };
     assert_eq!(saved.path, "s3://store/sensor");
@@ -458,12 +462,12 @@ async fn upload_receipts_preserve_worker_hashes_and_fill_ordinary_outputs() {
     recorder.after_upload(fx.row("f.py:a"), "s3://store/asset".to_string())(Some(
         "confirmed-asset-hash".to_string(),
     ));
-    let Note::Step(saved) = rx.recv().await.unwrap() else {
+    let Note::Step(saved) = recorder.notes.held().remove(0) else {
         panic!("a step with nothing to upload is recorded as it is");
     };
     assert_eq!(saved.path, "s3://store/asset");
     assert_eq!(saved.output_hash.as_deref(), Some("confirmed-asset-hash"));
-    recorder.finish().await.unwrap();
+    recorder.finish().await.1.unwrap();
 }
 
 /// #1006: a step is recorded when it is computed, at its store location and behind a
@@ -683,7 +687,7 @@ async fn skipped_checkpoints_keep_progress_dirty_until_admission_is_due() {
     })
     .await
     .expect("skipped checkpoint incorrectly cleared dirty progress");
-    recorder.finish().await.unwrap();
+    recorder.finish().await.1.unwrap();
 }
 
 /// The minute checkpoint backs the database up when the run recorded something since the
@@ -753,7 +757,7 @@ async fn the_checkpoint_backs_up_new_progress_and_retries_an_outage() {
     // Nothing new recorded: later ticks take nothing.
     let settled = std::fs::read_to_string(dir.path().join("attempts")).unwrap();
     tokio::time::sleep(2 * interval).await;
-    recorder.finish().await.unwrap();
+    recorder.finish().await.1.unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.path().join("attempts")).unwrap(),
         settled
@@ -814,7 +818,7 @@ async fn rows_are_written_while_a_checkpoint_uploads_and_the_end_stops_the_uploa
     assert!(dir.path().join("slow").exists());
     assert!(backups_in(&dir.path().join("store")).is_empty());
     let stopping = std::time::Instant::now();
-    recorder.finish().await.unwrap();
+    recorder.finish().await.1.unwrap();
     assert!(
         stopping.elapsed() < std::time::Duration::from_secs(10),
         "the end of the run waited {:?} for a checkpoint's upload",
@@ -878,7 +882,7 @@ async fn a_checkpoint_asked_for_at_the_end_of_the_steps_does_not_wait_for_the_ti
     let attempts = std::fs::read_to_string(dir.path().join("attempts")).unwrap();
     recorder.checkpoint_now();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    recorder.finish().await.unwrap();
+    recorder.finish().await.1.unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.path().join("attempts")).unwrap(),
         attempts
@@ -933,7 +937,7 @@ async fn the_end_of_a_run_settles_only_the_receipts_the_recorder_did_not_write()
     // Confirmed as the run ends: the recorder is stopped before it writes this one.
     recorder.stop.cancel();
     second(None);
-    recorder.finish().await.unwrap();
+    recorder.finish().await.1.unwrap();
     let left = log.unwritten();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].0, "s3://store/2.json");
@@ -972,6 +976,8 @@ async fn prepares_to_record(keys: usize) -> (u64, u64, u64) {
                 .insert(node.clone(), format!("hash-{step}{k}"));
             fx.outputs.insert(node.clone(), oref(&node));
         }
+        // The recorder is handed `p`; `q` is the terminal ledger's to write.
+        fx.unrecorded.insert(format!("f.py:q[k={k}]"));
         let failed = format!("f.py:r[k={k}]");
         fx.run_hashes.insert(failed.clone(), format!("hash-r{k}"));
         let mut failure = fx.failures[0].clone();
@@ -1041,10 +1047,10 @@ async fn prepares_to_record(keys: usize) -> (u64, u64, u64) {
 /// these counts without a wall-clock threshold.
 #[tokio::test]
 async fn recording_a_run_prepares_each_statement_once_whatever_the_key_count() {
-    // Recorder: the success insert. Ledger: success insert, failure insert and the cost
-    // upsert. Read stamps: the update.
-    assert_eq!(prepares_to_record(2).await, (1, 3, 1));
-    assert_eq!(prepares_to_record(300).await, (1, 3, 1));
+    // Recorder: the success insert. Ledger: success insert, the lookup of a row this run
+    // recorded, failure insert and the cost upsert. Read stamps: the update.
+    assert_eq!(prepares_to_record(2).await, (1, 4, 1));
+    assert_eq!(prepares_to_record(300).await, (1, 4, 1));
 }
 
 #[tokio::test]
@@ -1209,7 +1215,7 @@ async fn failed_progress_is_retried_without_another_worker_result() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    recorder.finish().await.unwrap();
+    recorder.finish().await.1.unwrap();
     assert_eq!(rows(&db_path).await.len(), 2); // unrelated blocker remains intact
 }
 
@@ -1221,6 +1227,7 @@ async fn terminal_retry_records_success_after_failure_and_remains_idempotent() {
     persist_run(&db_path, &fx.ledger("r1")).await.unwrap();
     fx.failures.clear();
     fx.outputs.insert("f.py:bad".to_string(), oref("f.py:bad"));
+    fx.unrecorded.insert("f.py:bad".to_string());
     let mut ledger = fx.ledger("r1");
     ledger.status = "success";
     persist_run(&db_path, &ledger).await.unwrap();
@@ -1276,7 +1283,7 @@ async fn the_recorder_writes_while_the_run_thread_is_busy() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     assert_eq!(written, 1, "the row waited for the run's thread");
-    recorder.finish().await.unwrap();
+    recorder.finish().await.1.unwrap();
 }
 
 /// A run that ends before the recorder's first write (a short `get`) does not wait for
@@ -1299,7 +1306,7 @@ async fn a_recorder_finished_before_its_first_write_ends_at_once() {
     );
     recorder.record(fx.row("f.py:a"));
     let finishing = Instant::now();
-    recorder.finish().await.unwrap();
+    recorder.finish().await.1.unwrap();
     assert!(finishing.elapsed() < std::time::Duration::from_secs(10));
     assert!(rows(&db_path).await.is_empty());
 }
@@ -1310,7 +1317,7 @@ async fn an_aborted_recorder_leaves_the_terminal_ledger_whole() {
     let db_path = fresh_db(&dir, "m.db").await;
     let recorder = StepRecorder::start(db_path.clone(), "r1".into());
     recorder.task.as_ref().unwrap().abort();
-    assert!(recorder.finish().await.is_err());
+    assert!(recorder.finish().await.1.is_err());
     // Mid-run failure must not remove the complete terminal writer's fallback.
     let fx = Fixture::new();
     persist_run(&db_path, &fx.ledger("r1")).await.unwrap();
@@ -1334,6 +1341,7 @@ async fn recorder_stop_cancels_batch_admission_and_leaves_terminal_fallback() {
     tokio::time::timeout(std::time::Duration::from_secs(1), recorder.finish())
         .await
         .expect("recorder stop waited for an unrelated DB owner")
+        .1
         .unwrap();
     drop(held);
     assert_eq!(run_record(&db_path, "r1").await.steps_executed, 0);
@@ -1438,7 +1446,7 @@ async fn the_recorder_writes_during_the_run_and_leaves_the_rest_to_the_ledger() 
     // Queued just before the run ends: finish() does not wait a full interval to write it.
     recorder.record(fx.row("f.py:part[k=2]"));
     let stopping = Instant::now();
-    recorder.finish().await.unwrap();
+    recorder.finish().await.1.unwrap();
     assert!(stopping.elapsed() < RECORD_INTERVAL);
 
     persist_run(&db_path, &fx.ledger("r1")).await.unwrap();
@@ -1564,4 +1572,166 @@ fn a_failed_step_span_lasts_its_recorded_elapsed_time() {
         "{}",
         bad.start_unix_ns
     );
+}
+
+/// A recorder with nothing written when it is stopped: the rows it was handed and the row
+/// columns of `f.py:a` after the end of the run wrote them.
+async fn stopped_before_writing(
+    db_path: &str,
+    tell: impl FnOnce(&StepRecorder),
+) -> (Unwritten, Result<(), BarcaError>) {
+    db::create_run(db_path, "r1", "get", "[]", None, Some(5))
+        .await
+        .unwrap();
+    let recorder = StepRecorder::start_with_intervals(
+        db_path.to_string(),
+        "r1".into(),
+        None,
+        std::time::Duration::from_secs(3600),
+        std::time::Duration::from_secs(3600),
+    );
+    tell(&recorder);
+    recorder.finish().await
+}
+
+/// #655: a finished step's row is held in one place, the recorder's, until it is in the
+/// database. What the recorder had not written when it stopped is returned, and the end of
+/// the run writes those rows as they are: with the attempts, the times and the call the
+/// worker reported, which the run itself no longer keeps for a step it handed over.
+#[tokio::test]
+async fn rows_the_recorder_did_not_write_are_written_by_the_end_of_the_run() {
+    let mut fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = fresh_db(&dir, "m.db").await;
+    let a = NewMaterialization::from_artifact(
+        "f.py:a",
+        &fx.run_hashes["f.py:a"],
+        &serde_json::json!({
+            "path": fx.outputs["f.py:a"].path, "format": "json", "size_bytes": 2,
+            "elapsed_seconds": 0.5, "cpu_seconds": 0.25, "rows": 7, "batch": "call-9",
+        }),
+        3,
+    );
+    let handed = [
+        a.clone(),
+        fx.row("f.py:part[k=1]"),
+        fx.row("f.py:part[k=2]"),
+    ];
+    let (unwritten, stopped) = stopped_before_writing(&db_path, |recorder| {
+        for row in &handed {
+            recorder.record(row.clone());
+        }
+    })
+    .await;
+    stopped.unwrap();
+    assert!(rows(&db_path).await.is_empty());
+    assert!(unwritten.owed.is_empty());
+    let ids = |rows: &[NewMaterialization]| -> Vec<String> {
+        rows.iter().map(|row| row.node_id.clone()).collect()
+    };
+    assert_eq!(ids(&unwritten.rows), ids(&handed));
+
+    // The run kept nothing of these steps but their outputs: no row is made from its maps.
+    fx.unrecorded.clear();
+    let mut ledger = fx.ledger("r1");
+    ledger.unwritten = &unwritten.rows;
+    persist_run(&db_path, &ledger).await.unwrap();
+    assert_eq!(rows(&db_path).await, complete("r1"));
+    {
+        let _g = db::db_guard().await;
+        let (_db, conn) = db::open_conn(&db_path).await.unwrap();
+        let mut found = conn
+            .query(
+                "SELECT attempts, cpu_seconds, rows, batch_id FROM materializations \
+                 WHERE node_id = 'f.py:a'",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = found.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<i64>(0).unwrap(), 3);
+        assert_eq!(row.get::<f64>(1).unwrap(), 0.25);
+        assert_eq!(row.get::<i64>(2).unwrap(), 7);
+        assert_eq!(row.get::<String>(3).unwrap(), "call-9");
+    }
+
+    // Written again (a requeued run's second end): still one row for each step.
+    persist_run(&db_path, &ledger).await.unwrap();
+    assert_eq!(rows(&db_path).await, complete("r1"));
+}
+
+/// A step the recorder was handed and wrote is not written again by the end of the run,
+/// and a step it was never handed (`RunLedger::unrecorded`) is written from what the run
+/// kept of it. A step in neither gets no row: its row is the recorder's.
+#[tokio::test]
+async fn the_end_of_the_run_writes_only_the_rows_the_recorder_was_not_handed() {
+    let mut fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = fresh_db(&dir, "m.db").await;
+    db::create_run(&db_path, "r1", "get", "[]", None, Some(5))
+        .await
+        .unwrap();
+    record_steps(&db_path, "r1", &[fx.row("f.py:a")])
+        .await
+        .unwrap();
+    fx.unrecorded = HashSet::from(["f.py:part[k=1]".to_string()]);
+    persist_run(&db_path, &fx.ledger("r1")).await.unwrap();
+    let want: Vec<_> = complete("r1")
+        .into_iter()
+        .filter(|(_, node, _)| node != "f.py:part[k=2]")
+        .collect();
+    assert_eq!(rows(&db_path).await, want);
+}
+
+/// A row at a store location that the recorder did not write: behind its pending upload
+/// while the upload is unconfirmed, and with the receipt's digest and nothing owed once the
+/// store confirmed it, as the recorder would have left it (#1006).
+#[tokio::test]
+async fn an_unwritten_row_at_a_store_location_keeps_its_upload_state() {
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = fresh_db(&dir, "m.db").await;
+    let owed = |node: &str, store: &str| barca_db::pending_uploads::PendingUpload {
+        store_path: store.to_string(),
+        node_id: node.to_string(),
+        run_hash: Some(fx.run_hashes[node].clone()),
+        run_id: Some("r1".to_string()),
+        local_path: format!("/local/{node}"),
+        error: Some(barca_db::pending_uploads::IN_FLIGHT.to_string()),
+    };
+    let (unwritten, stopped) = stopped_before_writing(&db_path, |recorder| {
+        let confirmed = recorder.computed(fx.row("f.py:a"), owed("f.py:a", "s3://store/a"));
+        confirmed(Some("received".to_string()));
+        // Never confirmed: the run ended first.
+        let _waiting = recorder.computed(
+            fx.row("f.py:part[k=1]"),
+            owed("f.py:part[k=1]", "s3://store/k1"),
+        );
+    })
+    .await;
+    stopped.unwrap();
+    let state: Vec<(&str, &str, Option<&str>)> = unwritten
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                row.node_id.as_str(),
+                row.path.as_str(),
+                row.output_hash.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        state,
+        [
+            ("f.py:a", "s3://store/a", Some("received")),
+            ("f.py:part[k=1]", "s3://store/k1", None),
+        ]
+    );
+    let owed: Vec<&str> = unwritten
+        .owed
+        .iter()
+        .map(|p| p.store_path.as_str())
+        .collect();
+    assert_eq!(owed, ["s3://store/k1"]);
 }

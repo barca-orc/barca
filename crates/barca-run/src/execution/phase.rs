@@ -303,6 +303,8 @@ pub(super) struct DispatchPhase<'a> {
     pub(super) store: &'a mut Option<StoreSync>,
     pub(super) publisher: &'a mut super::publisher::SinkPublisher,
     pub(super) recorder: &'a StepRecorder,
+    /// The steps whose row the recorder was handed (`RunResults::handed`).
+    pub(super) handed: &'a mut std::collections::HashSet<String>,
     pub(super) run_id: &'a str,
     pub(super) store_paths: &'a mut HashMap<String, String>,
     pub(super) dag: &'a Dag,
@@ -471,6 +473,7 @@ pub(super) async fn dispatch_phase(
         store,
         publisher,
         recorder,
+        handed,
         run_id,
         store_paths,
         dag,
@@ -519,6 +522,7 @@ pub(super) async fn dispatch_phase(
                             node_id,
                         )),
                 );
+                handed.insert(node_id.to_string());
             }
             if let Some(warning) = sensor_warning(node_id, artifact) {
                 note(pb, &warning);
@@ -568,6 +572,8 @@ pub(super) async fn dispatch_phase(
                     .map(str::to_string);
                 let source = snapshot.as_deref().unwrap_or(path);
                 let cleanup = snapshot.clone();
+                // Either way below the recorder has the row.
+                handed.insert(node_id.to_string());
                 let digest = artifact.get("content_hash").and_then(|v| v.as_str());
                 if let Some(digest) = digest
                     && s.holds_already(node_id, &at, digest)

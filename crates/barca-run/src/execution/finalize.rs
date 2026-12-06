@@ -359,7 +359,7 @@ pub(super) async fn finalize_run(
             "[barca] still recording this run's results in the metadata DB ({secs}s): {steps_executed} steps"
         )
     });
-    let (recording, recorder_error) = stop_recorder(
+    let (recording, recorder_error, unwritten) = stop_recorder(
         recorder,
         db_path,
         &mut pending,
@@ -420,6 +420,7 @@ pub(super) async fn finalize_run(
             decisions: decide_state,
             store_paths,
             touched,
+            unwritten: &unwritten,
         },
         &evidence,
     );
@@ -624,7 +625,8 @@ fn checkpoint_before_long_drain(
 }
 
 /// Stop the step recorder, then settle the uploads the store confirmed and record the ones
-/// still `pending`. Returns the time the recorder spent recording, and its error if it had one.
+/// still `pending`. Returns the time the recorder spent recording, its error if it had one,
+/// and the rows it had not written, which the run's ledger writes.
 async fn stop_recorder(
     recorder: StepRecorder,
     db_path: &str,
@@ -632,11 +634,22 @@ async fn stop_recorder(
     decide_state: &DecideState,
     run_id: &str,
     trace: &impl Fn(&str),
-) -> Result<(f64, Option<BarcaError>), BarcaError> {
+) -> Result<
+    (
+        f64,
+        Option<BarcaError>,
+        Vec<barca_db::db::materializations::NewMaterialization>,
+    ),
+    BarcaError,
+> {
     let recording = recorder.busy_seconds();
     let receipts = recorder.receipt_log();
-    let recorder_error = recorder.finish().await.err();
+    let (unwritten, stopped) = recorder.finish().await;
+    let recorder_error = stopped.err();
     trace("recorder_stopped");
+    // A row the recorder did not write at its store location is behind its pending upload
+    // all the same.
+    barca_db::pending_uploads::record(db_path, &unwritten.owed).await?;
     // Every upload the store confirmed is settled, whether or not the recorder got to it
     // (#1006): what stays pending is what failed, was abandoned, or was never confirmed.
     // The recorder has written most of them as they came.
@@ -649,7 +662,12 @@ async fn stop_recorder(
         p.run_id = Some(run_id.to_string());
     }
     barca_db::pending_uploads::record(db_path, pending).await?;
-    Ok((recording, recorder_error))
+    // In id order, as the end of the run always wrote them: a run that ends before the
+    // recorder's first write records the same rows in the same order from run to run. (A
+    // step computed twice keeps the order of its two rows.)
+    let mut rows = unwritten.rows;
+    rows.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+    Ok((recording, recorder_error, rows))
 }
 
 /// The status a run is recorded with. `failed`: the pool, a step or a transfer failed.
