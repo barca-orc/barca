@@ -26,6 +26,8 @@ phase, and so does every other barca command on the project). It prints one JSON
 - `restore`: the newest backup restored from the store alone into a copy of the project, its
   `PRAGMA integrity_check`, and its run and result counts against the live database's.
 
+The run's stderr (with `BARCA_TRACE_TIMING`) is kept as `<workdir>/run-<label>.stderr`.
+
 To measure another barca, give its binary and its Python package (`--python-path`), as
 `benchmarks/end_of_run/bench.py` describes. The workdir is left in place: delete it when done
 (ten runs of history are about 20 GB with the store and the local backups).
@@ -143,6 +145,13 @@ def measure(a: argparse.Namespace) -> None:
     copy_tree(pristine / "project", project)
     copy_tree(pristine / "store", store)
     db = project / ".barca" / "metadata.db"
+    # The copy is a new file with nothing of it in memory: read it once, as it would be after
+    # the runs that wrote it. (A run that begins on a cold database of this size spends
+    # seconds reading it under the metadata lock, long enough here, on a loaded machine, for
+    # the transfer helper to give up reaching the coordinator.)
+    with db.open("rb") as f:
+        while f.read(1 << 24):
+            pass
     backups = store / "default" / "state" / "backups"
     before = {f.name for f in backups.iterdir()}
     db_before = db.stat().st_size
@@ -171,6 +180,7 @@ def measure(a: argparse.Namespace) -> None:
         stop.set()
         if a.writer_ms > 0:
             thread.join()
+    (work / f"run-{a.label or 'measure'}.stderr").write_text(proc.stderr)
     assert proc.returncode == 0, proc.stderr[-4000:]
     doc = json.loads(proc.stdout)
     t = doc["timings"]

@@ -196,6 +196,51 @@ fn off_the_run_thread(
     }
 }
 
+/// What a checkpoint did, sent when its thread ends ([`checkpoint_thread`]).
+type CheckpointOutcome =
+    tokio::sync::oneshot::Receiver<Result<barca_store::backup::Taken, BarcaError>>;
+
+/// Take one checkpoint (the copy, its hash, the comparison of its pages, the upload) on a
+/// thread of its own, with a runtime of its own. On the recorder's thread it shared one
+/// thread with the recorder's writes, which are synchronous SQLite work and take most of
+/// that thread in a busy run: a checkpoint of a 1.7 GB database then took 30 s and more of a
+/// run that recorded 2,000 steps a second, where the same work takes 6 s by itself (#1272).
+fn checkpoint_thread(
+    backups: Arc<BackupCheckpoints>,
+    run_id: String,
+    request: barca_store::backup::Request,
+    abort: CancellationToken,
+) -> CheckpointOutcome {
+    let (done, outcome) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("barca-checkpoint".into())
+        .spawn(move || {
+            let taken = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(barca_store::backup::take_requested(
+                    &backups.python,
+                    &backups.cfg,
+                    Some(&run_id),
+                    request,
+                    barca_model::process::Until {
+                        cancel: Some(&abort),
+                        deadline: Some(std::time::Instant::now() + CHECKPOINT_BUDGET),
+                    },
+                )),
+                Err(e) => Err(BarcaError::Other(format!(
+                    "cannot start the checkpoint's runtime: {e}"
+                ))),
+            };
+            let _ = done.send(taken);
+        });
+    // No thread: `done` is dropped with the closure, which the recorder reads as a failed
+    // checkpoint, and the next one tries again.
+    drop(spawned);
+    outcome
+}
+
 /// Count a checkpoint that did not reach the store, and say so once after
 /// [`CHECKPOINT_FAILURES_REPORTED`] in a row.
 fn checkpoint_outcome(failed: Option<String>, failures: &mut u32, warned: &mut bool) {
@@ -286,10 +331,7 @@ impl StepRecorder {
                 checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 // The checkpoint under way (its copy, then its upload), and the generation
                 // its copy holds at least.
-                let mut uploading: Option<(
-                    u64,
-                    tokio::task::JoinHandle<Result<barca_store::backup::Taken, BarcaError>>,
-                )> = None;
+                let mut uploading: Option<(u64, CheckpointOutcome)> = None;
                 loop {
                     // Which backup is due, when one is.
                     let request;
@@ -338,7 +380,7 @@ impl StepRecorder {
                                 }
                                 Ok(Err(_)) if aborted.is_cancelled() => None,
                                 Ok(Err(error)) => Some(error.to_string()),
-                                Err(join) => Some(format!("the checkpoint task stopped: {join}")),
+                                Err(_) => Some("the checkpoint's thread ended early".to_string()),
                             };
                             checkpoint_outcome(failed, &mut failures, &mut warned);
                             continue;
@@ -366,27 +408,18 @@ impl StepRecorder {
                     if generation == backed_up && failures == 0 {
                         continue;
                     }
-                    // The copy and its upload go on beside the writes: the outcome is read
-                    // above. The copy is of one snapshot, so it holds every row written
-                    // before it began, and maybe not the ones written while it reads.
-                    let b = backups.clone().expect("backups enabled");
-                    let aborted = aborted.clone();
-                    let run_id = run_id.clone();
+                    // The copy and its upload go on beside the writes, on a thread of their
+                    // own: the outcome is read above. The copy is of one snapshot, so it holds
+                    // every row written before it began, and maybe not the ones written while
+                    // it reads.
                     uploading = Some((
                         generation,
-                        tokio::spawn(async move {
-                            barca_store::backup::take_requested(
-                                &b.python,
-                                &b.cfg,
-                                Some(&run_id),
-                                request,
-                                barca_model::process::Until {
-                                    cancel: Some(&aborted),
-                                    deadline: Some(std::time::Instant::now() + CHECKPOINT_BUDGET),
-                                },
-                            )
-                            .await
-                        }),
+                        checkpoint_thread(
+                            backups.clone().expect("backups enabled"),
+                            run_id.clone(),
+                            request,
+                            aborted.clone(),
+                        ),
                     ));
                 }
                 // The run is ending and every row this task writes is written. A checkpoint
