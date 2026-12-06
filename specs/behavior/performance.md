@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 8. Status: measured regression budgets and approved targets, separated below.
+Specification version: 9. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -307,6 +307,12 @@ the number of keys. What bounds part of it (#655):
   Deferred count calls
   can span fragments; fixed/all/label groups retain complete potential membership. Known
   ordinary freshness proofs preserve early sparse/fresh pruning before domain expansion.
+  When all inputs are known whole and grouping is ordinary/count-based, registration keeps
+  one owned sequence of key locations and consumes it by cursor. It does not build per-key
+  readiness, waiter or suffix-prefix maps. Count cursors retain declared domain order across
+  worker chunks. Unsettled inputs and fixed/label groups retain indexed preparation.
+  `settled_ordinary_domains_do_not_build_per_key_readiness_indexes` and
+  `settled_count_cursor_retains_declared_order_across_worker_chunks` cover that distinction.
   This bounds each decision fragment, not domain registration, retained hashes or outputs.
   `test_load_windows.py` compares rows, artifacts, retries and failures and asserts the
   preparation bound through `BARCA_TRACE_TIMING`'s `key_preparation N keys` points.

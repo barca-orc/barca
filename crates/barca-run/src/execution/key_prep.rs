@@ -122,6 +122,9 @@ struct Pending<'p> {
     planned: usize,
     phase: Phase,
     keys: HashMap<String, KeyLocation>,
+    /// Already-settled ordinary/count domains need only one owned sequence, not readiness
+    /// maps or another string per key. Consumed locations leave with their fragment.
+    settled: Option<std::vec::IntoIter<KeyLocation>>,
     waiting: HashMap<String, usize>,
     ready: BTreeSet<(usize, String)>,
     /// Covered keys ready to prepare after strict ungrouped keys prove cached/blocked.
@@ -139,7 +142,28 @@ struct Pending<'p> {
 }
 
 impl Pending<'_> {
-    fn take_ready(&mut self) -> HashSet<String> {
+    fn has_ready(&self) -> bool {
+        !self.ready.is_empty() || self.settled.as_ref().is_some_and(|keys| keys.len() > 0)
+    }
+    fn has_keys(&self) -> bool {
+        !self.keys.is_empty() || self.settled.as_ref().is_some_and(|keys| keys.len() > 0)
+    }
+    fn take_ready(&mut self) -> Vec<KeyLocation> {
+        let limit = super::window::Limit::of(1)
+            .steps
+            .min(self.key_limit.saturating_sub(self.active_keys));
+        if let Some(keys) = &mut self.settled {
+            return keys.by_ref().take(limit).collect();
+        }
+        self.take_ready_suffixes()
+            .into_iter()
+            .map(|suffix| {
+                self.waiting.remove(&suffix);
+                self.keys.remove(&suffix).expect("ready pending key")
+            })
+            .collect()
+    }
+    fn take_ready_suffixes(&mut self) -> HashSet<String> {
         // Fixed and label calls need their complete potential membership together.
         // Ordinary keys and count cuts can decide one execution window at a time;
         // the coordinator's deferred call domain carries count cuts across fragments.
@@ -348,6 +372,25 @@ impl<'p> KeyPrep<'p> {
         ready: impl Fn(&Dependency) -> bool,
     ) {
         assert!(!self.nodes.contains_key(base));
+        // Whole readiness proves every key, including aligned inputs that have finished.
+        // Incomplete aligned inputs still use the dependency index below.
+        let settled = self
+            .call_layouts
+            .get(base)
+            .is_none_or(|layout| matches!(layout, Grouping::Size(_)))
+            && phase
+                .streams
+                .iter()
+                .flat_map(|stream| &stream.steps)
+                .all(|step| {
+                    step.inputs.values().all(|up| {
+                        ready(&Dependency {
+                            kind: Need::Whole,
+                            node: up.clone(),
+                            display: up.clone(),
+                        })
+                    })
+                });
         let validation = match self.call_layouts.get(base) {
             Some(Grouping::Groups {
                 groups,
@@ -366,7 +409,7 @@ impl<'p> KeyPrep<'p> {
             _ => HashSet::new(),
         };
         let groups = self.preparation_groups(base, &phase);
-        let prefix = if matches!(self.call_layouts.get(base), Some(Grouping::Size(_))) {
+        let prefix = if !settled && matches!(self.call_layouts.get(base), Some(Grouping::Size(_))) {
             ordered_keys(&phase)
         } else {
             Vec::new()
@@ -376,6 +419,7 @@ impl<'p> KeyPrep<'p> {
             planned,
             phase,
             keys: HashMap::new(),
+            settled: None,
             waiting: HashMap::new(),
             ready: BTreeSet::new(),
             held_ready: HashSet::new(),
@@ -401,6 +445,48 @@ impl<'p> KeyPrep<'p> {
                 }),
             unloaded: 0,
         };
+        if settled {
+            let count = pending
+                .phase
+                .streams
+                .iter()
+                .flat_map(|stream| &stream.steps)
+                .map(|step| step.partition_keys.len())
+                .sum();
+            let mut locations = Vec::with_capacity(count);
+            let count_order = matches!(self.call_layouts.get(base), Some(Grouping::Size(_)));
+            for (stream_at, stream) in pending.phase.streams.iter_mut().enumerate() {
+                for (step_at, step) in stream.steps.iter_mut().enumerate() {
+                    for key in std::mem::take(&mut step.partition_keys) {
+                        let ordinal = if count_order {
+                            step.keyed
+                                .order
+                                .as_ref()
+                                .and_then(|order| order.get(&key.suffix()))
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                        } else {
+                            locations.len()
+                        };
+                        locations.push(KeyLocation {
+                            stream: stream_at,
+                            step: step_at,
+                            ordinal,
+                            key,
+                        });
+                    }
+                }
+            }
+            if count_order && !locations.is_sorted_by_key(|location| location.ordinal) {
+                locations.sort_by_key(|location| location.ordinal);
+            }
+            pending.settled = Some(locations.into_iter());
+            if pending.has_ready() {
+                self.dirty.insert(base);
+            }
+            self.nodes.insert(base, pending);
+            return;
+        }
         let mut initially_ready = Vec::new();
         for step in pending.phase.streams.iter().flat_map(|s| &s.steps) {
             let ups: HashSet<&str> = step.inputs.values().map(String::as_str).collect();
@@ -513,7 +599,7 @@ impl<'p> KeyPrep<'p> {
         let mut out = Vec::new();
         for base in std::mem::take(&mut self.dirty) {
             let pending = self.nodes.get_mut(base).expect("dirty registered node");
-            if pending.ready.is_empty()
+            if !pending.has_ready()
                 || pending.active >= pending.limit
                 || pending.active_keys >= pending.key_limit
             {
@@ -532,14 +618,13 @@ impl<'p> KeyPrep<'p> {
                 (usize, usize),
                 Vec<(usize, barca_model::PartitionKey)>,
             >::new();
-            for suffix in ready {
-                let KeyLocation {
-                    stream,
-                    step,
-                    ordinal,
-                    key,
-                } = pending.keys.remove(&suffix).expect("ready pending key");
-                pending.waiting.remove(&suffix);
+            for KeyLocation {
+                stream,
+                step,
+                ordinal,
+                key,
+            } in ready
+            {
                 groups
                     .entry((stream, step))
                     .or_default()
@@ -571,7 +656,7 @@ impl<'p> KeyPrep<'p> {
             pending.active += 1;
             pending.active_keys += keys.len();
             pending.unloaded += 1;
-            if !pending.ready.is_empty()
+            if pending.has_ready()
                 && pending.active < pending.limit
                 && pending.active_keys < pending.key_limit
             {
@@ -622,7 +707,7 @@ impl<'p> KeyPrep<'p> {
         let node = self.nodes.get_mut(base).expect("active fragment");
         assert!(node.unloaded > 0);
         node.unloaded -= 1;
-        node.keys.is_empty() && node.unloaded == 0
+        !node.has_keys() && node.unloaded == 0
     }
 
     /// A prepared fragment has finished all of its work, including cached/blocked keys.
@@ -630,10 +715,10 @@ impl<'p> KeyPrep<'p> {
         let node = self.nodes.get_mut(base).expect("active fragment");
         node.active -= 1;
         node.active_keys -= keys;
-        let done = node.active == 0 && node.unloaded == 0 && node.keys.is_empty();
+        let done = node.active == 0 && node.unloaded == 0 && !node.has_keys();
         if done {
             self.nodes.remove(base);
-        } else if !node.ready.is_empty() {
+        } else if node.has_ready() {
             self.dirty.insert(node.base);
         }
         done
@@ -710,6 +795,66 @@ def tail(k: str, value: str) -> str:
             }],
         }
     }
+    #[test]
+    fn settled_ordinary_domains_do_not_build_per_key_readiness_indexes() {
+        for batch in [None, Some("3")] {
+            let (dag, phases) = match batch {
+                Some(batch) => batched_fixture(batch),
+                None => fixture(),
+            };
+            let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 2, |_| true);
+            keyed.insert(
+                "t.py:reader",
+                1,
+                phase(&phases, "t.py:reader"),
+                &dag,
+                |_| true,
+            );
+            let pending = &keyed.nodes["t.py:reader"];
+            assert!(pending.keys.is_empty(), "indexed already-settled keys");
+            assert!(pending.waiting.is_empty());
+            assert!(pending.ready.is_empty());
+            assert!(pending.prefix.is_empty());
+            assert!(keyed.waiters.is_empty());
+            assert_eq!(keyed.take_ready()[0].keys.len(), 3);
+            assert!(keyed.fragment_loaded("t.py:reader"));
+            assert!(keyed.complete("t.py:reader", 3));
+        }
+    }
+
+    #[test]
+    fn settled_count_cursor_retains_declared_order_across_worker_chunks() {
+        let (dag, phases) = batched_fixture("2");
+        let mut selected = phase(&phases, "t.py:reader");
+        let template = selected.streams[0].steps[0].clone();
+        let order = Arc::new(HashMap::from([
+            ("k=a".into(), 0),
+            ("k=b".into(), 1),
+            ("k=c".into(), 2),
+        ]));
+        selected.streams[0].steps = vec![
+            template.with_keys(vec![
+                barca_model::PartitionKey::single("k", "a"),
+                barca_model::PartitionKey::single("k", "c"),
+            ]),
+            template.with_keys(vec![barca_model::PartitionKey::single("k", "b")]),
+        ];
+        for step in &mut selected.streams[0].steps {
+            step.keyed.order = Some(order.clone());
+        }
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 2, |_| true);
+        keyed.insert("t.py:reader", 1, selected, &dag, |_| true);
+        let pending = keyed.nodes.get_mut("t.py:reader").unwrap();
+        assert_eq!(
+            pending
+                .take_ready()
+                .iter()
+                .map(|key| key.key.suffix())
+                .collect::<Vec<_>>(),
+            ["k=a", "k=b", "k=c"]
+        );
+    }
+
     #[test]
     fn ordinary_partition_domains_use_preparation_windows_too() {
         let source = SOURCE.replace("@sensor(", "@asset(");
