@@ -159,6 +159,47 @@ share stays over it. It says what it did on stderr:
 [barca] metadata 39.2 GB over its 1.1 GB share of the limit: now 848 MB; cleared 566986 component records and 16826 run reports, removed 0 old results and 0 old runs
 ```
 
+### What it is made of
+
+`barca gc --json` (and `barca gc --dry-run --json`, which changes nothing) says what each
+environment's database holds, table by table, in `metadata`:
+
+```bash
+barca gc --dry-run --json | jq '.metadata[] | {env, file_bytes, free_bytes, tables: .tables[:3]}'
+```
+
+```json
+{
+  "env": "default",
+  "file_bytes": 7045120,
+  "free_bytes": 0,
+  "tables": [
+    { "table": "materializations", "bytes": 3084288, "index_bytes": 2465792, "rows": 6000 },
+    { "table": "logs", "bytes": 729088, "index_bytes": 159744, "rows": 6000 },
+    { "table": "cost_estimates", "bytes": 315392, "index_bytes": 122880, "rows": 3001 }
+  ]
+}
+```
+
+`tables` is every table, largest first: `bytes` is the pages of its rows, `index_bytes` the
+pages of its indexes, `rows` its row count. `materializations` is one row per recorded result
+of a step (one per partition key per run that computed it), `logs` the captured output lines
+of runs, `runs` one row per run with its report, `cost_estimates` the measured cost of each step (what a
+run's sizing reads), `definition_components` the definitions results were computed from, stored once
+each. `free_bytes` is pages of the file that hold
+nothing: deletes freed them, later rows reuse them, and only `barca gc` gives them back to the
+filesystem. `wal_bytes` is the log beside the file, `allowance_bytes` the share above, and
+`prune` says in words how the database is made smaller: `barca gc` trims it to its share in
+the order of the table above, so lowering `metadata_max_size` (or `barca gc --max-size`) is
+how history is removed; there is no command that deletes chosen runs.
+
+(That is one asset of 3,000 keys, each printing a line, computed twice.)
+
+Reading it takes every page of the database once, so only the JSON output computes it, and a
+`barca gc` that a server ran (`--server`, or a `barca serve` running in the project) answers
+an empty `metadata`. Not measured yet on a database of gigabytes: expect it to cost about
+what reading the file costs.
+
 ### Automatic trim keeps the used size under the share; the file shrinks on `barca gc`
 
 Inside `barca serve` (the check after a run and the minute checkpoint), a trim never runs `VACUUM`

@@ -66,6 +66,8 @@ pub async fn gc(
         // The server's log says how far a long metadata pass is; the client waits for it.
         progress: true,
         stop: None,
+        // It reads every page of the database: not inside a server recording runs.
+        metadata_tables: false,
     };
     let result = barca_service::gc::gc(cfg, &opts).await?;
     if !result.dry_run {
