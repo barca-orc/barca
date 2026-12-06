@@ -284,6 +284,9 @@ pub(crate) const ADDED_TABLES: &[(&str, &str)] = &[
             components TEXT NOT NULL
         )",
     ),
+    // Where this machine keeps the packed local copy of a result recorded in an artifact store
+    // (0.60.0, `crate::db::mirror_packs`).
+    ("mirror_packs", crate::db::mirror_packs::CREATE),
 ];
 
 /// Create every table of [`ADDED_TABLES`] that is missing.

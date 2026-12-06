@@ -1560,7 +1560,7 @@ pub fn resolve_cache_hit(oref: OutputRef, layout: Option<&ArtifactLayout>) -> Ca
 }
 
 /// Apply this run's artifact store to a cache row: the output to read, with
-/// a store-backed row registered for fetching.
+/// a store-backed row registered for fetching, unless this machine holds its packed copy.
 pub fn accept_cache_hit(
     store: &mut Option<StoreSync>,
     node_id: &str,
@@ -1570,6 +1570,15 @@ pub fn accept_cache_hit(
         CacheHit::Local(o) => o,
         CacheHit::Store { local, store: at } => {
             if let Some(s) = store.as_mut() {
+                // Packed on this machine with the recorded digest (`barca gc`, `[cache]
+                // pack_small`): read from its pack. It is the recorded bytes, so there is
+                // nothing to check against the store and nothing to fetch.
+                if let Some(place) = s.packed.place(&at, local.content_hash.as_deref()) {
+                    return OutputRef {
+                        path: place,
+                        ..local
+                    };
+                }
                 s.fetchable.insert(
                     local.path.clone(),
                     (node_id.to_string(), at, local.content_hash.clone()),

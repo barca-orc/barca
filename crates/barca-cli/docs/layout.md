@@ -33,7 +33,9 @@ a command once an asset has 1,000 of them, later copies the small JSON
 and pickle results of a partitioned asset's keys into pack files and deletes their files; such a
 result is recorded as its place in the pack,
 `.barca/artifacts/<asset>/packs/<id>.pack#<offset>+<length><ext>`, which is not a file. Every
-barca command reads it there, and `barca get` gives you a file for it. Do not read
+barca command reads it there, and `barca get` gives you a file for it. With an artifact store
+the recorded path stays the object in the store, and it is this machine's copy that moves into
+a pack (`barca docs disk`, "With an artifact store"). Do not read
 `artifact_path` from the database and open it yourself.
 
 `<ext>` is `.json`, `.pkl`, `.parquet` or `.csv` (see `barca docs types`). An artifact's path

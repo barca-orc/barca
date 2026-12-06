@@ -45,6 +45,16 @@ pub fn pack_crash() -> Option<String> {
     var("BARCA_TEST_PACK_CRASH")
 }
 
+/// `BARCA_TEST_PACK_HOLD=<step>:<dir>`: the step of the pack pass (as for
+/// [`pack_crash`]) at which the process writes `<dir>/<step>.started` and waits, for at most a
+/// minute, until `<dir>/release` exists, so a test can change the database between a pack being
+/// written and its places being recorded.
+pub fn pack_hold() -> Option<(String, std::path::PathBuf)> {
+    let spec = var("BARCA_TEST_PACK_HOLD")?;
+    let (step, dir) = spec.split_once(':')?;
+    Some((step.to_string(), dir.into()))
+}
+
 /// `BARCA_TEST_PACK_SETTLE_SECS`: how long a result stays a file before the check after a
 /// command may pack it, in place of the minute it waits. `None` unless a whole number.
 pub fn pack_settle() -> Option<Duration> {

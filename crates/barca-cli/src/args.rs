@@ -376,6 +376,7 @@ Examples:
   barca gc --json                 # {size_bytes, limit_bytes, after_bytes, tiers, evicted, ...}
   barca gc --dry-run --json       # changes nothing; `metadata` is what each metadata DB is made of, by table
   barca gc --env dev              # only the dev environment's results (leftovers are shared)
+  barca gc --env prod --json      # with a configured store: pack confirmed local copies
   barca gc --local                # evict in this process, not in a barca serve running in this project
   barca gc --server http://barca.internal:8274   # a server evicts its own cache (POST /gc)
 

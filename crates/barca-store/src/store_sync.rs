@@ -58,6 +58,10 @@ pub struct StoreSync {
     /// process found it to hold that hash and it has not changed since
     /// ([`crate::verified_copies`]).
     pub fetchable: HashMap<String, (String, String, Option<String>)>,
+    /// The local copies `barca gc` packed ([`crate::mirror_packs`]): a cache hit whose packed
+    /// copy is here, with the recorded digest, is read from its pack and is never in
+    /// `fetchable`.
+    pub packed: crate::mirror_packs::Index,
     /// Base step id -> what was found, for each store copy fetched in this run that does not
     /// have its recorded hash. Put on the step reports when the run ends ([`barca_model::mismatch`]).
     pub mismatched: HashMap<String, String>,
@@ -106,6 +110,7 @@ impl StoreSync {
             layout: client.layout().clone(),
             client,
             fetchable: HashMap::new(),
+            packed: Default::default(),
             mismatched: HashMap::new(),
             adopted: Vec::new(),
             missing: Vec::new(),
@@ -115,6 +120,31 @@ impl StoreSync {
             unchanged_observations: 0,
             check_before_fetching: None,
         }
+    }
+
+    /// With the index of the packed local copies recorded in this machine's metadata database.
+    pub fn with_packed(mut self, packed: crate::mirror_packs::Index) -> Self {
+        self.packed = packed;
+        self
+    }
+
+    /// Read where this machine packed its copies of the results recorded at `recorded`, the
+    /// paths of cache rows about to be accepted ([`crate::mirror_packs::Index::prepare`]),
+    /// through the connection the cache lookups hold. Only locations in the store are asked
+    /// about.
+    pub async fn prepare_packed<'a>(
+        &mut self,
+        conn: &libsql::Connection,
+        recorded: impl Iterator<Item = &'a str>,
+    ) {
+        let root = self.layout.store_root();
+        let stores: Vec<&str> = recorded
+            .filter(|path| {
+                path.strip_prefix(root)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .collect();
+        self.packed.prepare(conn, &stores).await;
     }
 
     /// For a run that skipped the startup check (#593): check the store, within `limit`, before

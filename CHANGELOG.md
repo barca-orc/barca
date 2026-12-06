@@ -10,6 +10,11 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Breaking
 
+- **Store-backed environments now pack local copies by default (#1218).** The existing
+  `pack_small = true` default also applies when an artifact store is configured. Set
+  `[cache] pack_small = false` or `BARCA_CACHE_PACK_SMALL=0` to keep loose local files.
+  Store objects and recorded store locations are unchanged.
+
 - Native Arrow/Polars batch results with string/integer dimensions now use their native Parquet writer; existing cached artifacts remain readable, but recomputed bytes and schema metadata can differ from DuckDB output.
 
 - **Batched tables sort by partition key only (#1192).** New results no longer sort every
@@ -48,6 +53,15 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   declared partition domain after an upstream failure; it describes this run's report.
 
 ### Features
+
+- **Small local copies can be packed when an artifact store is configured (#1218).**
+  `barca gc` and the check after a command pack local JSON and pickle copies whose uploads
+  are confirmed. Pending uploads keep their loose files. The store keeps one object per
+  result; rows, backups, signed URLs and a server's ledger keep naming those objects.
+  Packed bytes are checked against their recorded digest before use; a missing or damaged
+  copy falls back to the store. Evicted copies are fetched as loose files. A database
+  restored elsewhere never uses another directory's packs. Older clients fetch the store
+  objects. Packs as store objects are deferred. `barca docs disk`, "With an artifact store".
 
 - **A dry run can evaluate sensors: `--dry-run --poll-sensors` (#1160, experimental).**
   `barca get|run --dry-run` still assumes recorded sensor values by default. The opt-in runs

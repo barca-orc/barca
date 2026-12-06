@@ -21,7 +21,8 @@ The artifact path a result reports is a file you can open. For a small result of
 asset that has been packed (`[cache] pack_small`, on by default; `barca docs disk`, "Small
 results are packed") that file is a copy
 written out under `.barca/sql-cache/unpacked/` when the command asked for it, so the path of one
-result can differ from one command to the next; its bytes do not.
+result can differ from one command to the next; its bytes do not. That holds with an artifact
+store too, where the packed file is this machine's copy of the result.
 
 ## Recompute byte checks
 

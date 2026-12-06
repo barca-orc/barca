@@ -52,7 +52,7 @@ fn own_env(f: &Fixture) -> EnvDb {
         env: barca_model::config::DEFAULT_ENV.to_string(),
         db_path: f.db.clone(),
         layout: None,
-        local_only: true,
+        packing: Packing::Rows,
     }
 }
 
@@ -330,6 +330,7 @@ async fn nothing_is_packed_or_moved_while_another_run_is_in_progress() {
         own_pin: None,
         settle: Duration::ZERO,
         deadline: None,
+        duplicated: Default::default(),
     };
     let mut report = GcPacks::default();
     let left = pass::pack_asset(&pass, &envs(&f.project)[0], "p.py:a", &mut report)
@@ -494,8 +495,11 @@ async fn the_check_after_a_command_packs_an_asset_once_it_has_enough_settled_res
     assert_eq!(state.pack[&f.db].loose["p.py:old"], 1);
 }
 
+/// A result recorded before the store was configured is a row with a path of this machine. With
+/// a store only the local copies of what the store holds are packed (`with_a_store` below), so
+/// it stays a file, as it is not uploaded either.
 #[tokio::test]
-async fn an_environment_with_a_separate_store_is_never_packed() {
+async fn with_a_store_a_result_recorded_as_a_file_of_this_machine_stays_one() {
     let f = Fixture::new().await;
     std::fs::write(
         f.root().join("barca.toml"),
@@ -504,7 +508,7 @@ async fn an_environment_with_a_separate_store_is_never_packed() {
     .unwrap();
     std::fs::create_dir_all(f.root().join("store")).unwrap();
     let rel = keyed(&f, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
-    assert!(!envs(&f.project)[0].local_only);
+    assert_eq!(envs(&f.project)[0].packing, Packing::Mirror);
     let result = f.gc(MaxSize::Off, false).await;
     assert_eq!(result.packs, GcPacks::default());
     assert!(f.exists(&rel));
@@ -717,8 +721,10 @@ async fn a_copy_written_out_of_a_pack_is_kept_while_a_run_is_in_progress() {
     assert!(!f.exists(&copy), "{:?}", paths(&result));
 }
 
+/// A server without a store: its ledger records paths of the server's own disk, and this
+/// machine's results are not what it holds.
 #[tokio::test]
-async fn an_environment_with_a_server_configured_is_never_packed() {
+async fn an_environment_with_a_server_and_no_store_is_never_packed() {
     let f = Fixture::new().await;
     std::fs::write(
         f.root().join("barca.toml"),
@@ -726,7 +732,7 @@ async fn an_environment_with_a_server_configured_is_never_packed() {
     )
     .unwrap();
     let rel = keyed(&f, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
-    assert!(!envs(&f.project)[0].local_only);
+    assert_eq!(envs(&f.project)[0].packing, Packing::No);
     let result = f.gc(MaxSize::Off, false).await;
     assert_eq!(result.packs, GcPacks::default());
     assert!(f.exists(&rel));
@@ -847,9 +853,9 @@ async fn the_check_after_a_command_rewrites_its_state_only_when_a_count_changed(
         read_state(&f.project).unwrap().pack[&f.db].loose["p.py:a"],
         1
     );
-    // An environment with a store or a server is not looked at.
+    // An environment a pass may move nothing in is not looked at.
     let remote = EnvDb {
-        local_only: false,
+        packing: Packing::No,
         ..own_env(&f)
     };
     keyed(&f, "p.py:a[k=3]", &hash(3), &body(3), OLD).await;
@@ -858,4 +864,365 @@ async fn the_check_after_a_command_rewrites_its_state_only_when_a_count_changed(
         read_state(&f.project).unwrap().pack[&f.db].loose["p.py:a"],
         1
     );
+}
+
+// ─── With a store: the local copies are packed, the rows and the store are not touched ────
+
+/// A project with a directory store beside it.
+async fn with_a_store() -> (Fixture, PathBuf) {
+    let f = Fixture::new().await;
+    let store = f.root().parent().unwrap().join("store");
+    std::fs::create_dir_all(store.join("default/artifacts")).unwrap();
+    std::fs::write(
+        f.root().join("barca.toml"),
+        format!("[remote]\nuri = \"{}\"\n", store.display()),
+    )
+    .unwrap();
+    assert_eq!(envs(&f.project)[0].packing, Packing::Mirror);
+    (f, store.join("default/artifacts"))
+}
+
+/// A keyed result as a run with a store leaves it: its object in the store, this machine's
+/// copy at the same relative path, and a row recording the store location and the digest.
+/// Returns (store location, local copy relative to the project).
+async fn stored(
+    f: &Fixture,
+    store: &Path,
+    node: &str,
+    hash: &str,
+    body: &[u8],
+    created: &str,
+) -> (String, String) {
+    let asset = node.split('[').next().unwrap().replace(':', "--");
+    let rel = format!("{asset}/{}/{hash}.json", &hash[..2]);
+    let at = store.join(&rel);
+    let local = format!(".barca/artifacts/{rel}");
+    for path in [at.clone(), f.root().join(&local)] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+    }
+    let at = at.display().to_string();
+    let _g = barca_db::db::db_guard().await;
+    let (_h, conn) = barca_db::db::open_conn(&f.db).await.unwrap();
+    conn.execute(
+        "INSERT INTO materializations (node_id, run_hash, artifact_path, artifact_format, \
+         artifact_size_bytes, status, created_at, output_hash) \
+         VALUES (?1, ?2, ?3, 'json', ?4, 'success', ?5, ?6)",
+        libsql::params![
+            node,
+            hash,
+            at.as_str(),
+            body.len() as i64,
+            created,
+            barca_model::hash::sha256_hex(body)
+        ],
+    )
+    .await
+    .unwrap();
+    (at, local)
+}
+
+/// The local artifact directory, below which the places of packed copies are recorded.
+fn local_root(f: &Fixture) -> String {
+    envs(&f.project)[0].mirror_root()
+}
+
+/// store location -> (place, digest) of every packed local copy.
+async fn mirrors(f: &Fixture) -> HashMap<String, (String, String)> {
+    barca_db::db::mirror_packs::all_in(&f.db, &local_root(f))
+        .await
+        .into_iter()
+        .map(|m| (m.store_path, (m.place, m.sha256)))
+        .collect()
+}
+
+fn pending(at: &str, local: &Path) -> barca_db::pending_uploads::PendingUpload {
+    barca_db::pending_uploads::PendingUpload {
+        store_path: at.to_string(),
+        node_id: "p.py:a".to_string(),
+        run_hash: None,
+        run_id: None,
+        local_path: local.display().to_string(),
+        error: Some("upload failed".into()),
+    }
+}
+
+#[tokio::test]
+async fn with_a_store_the_local_copies_are_packed_and_the_rows_keep_their_store_locations() {
+    let (f, store) = with_a_store().await;
+    let mut results = Vec::new();
+    for i in 0..20 {
+        let node = format!("p.py:a[k={i}]");
+        results.push(stored(&f, &store, &node, &hash(i), &body(i), OLD).await);
+    }
+    // Its upload is pending: the file is what the upload is made from.
+    let (waiting_at, waiting) = stored(&f, &store, "p.py:a[k=w]", &hash(50), &body(50), OLD).await;
+    barca_db::pending_uploads::record(&f.db, &[pending(&waiting_at, &f.root().join(&waiting))])
+        .await
+        .unwrap();
+    // Recorded without a digest: nothing says which bytes the store holds.
+    let (_, undigested) = stored(&f, &store, "p.py:a[k=u]", &hash(51), &body(51), OLD).await;
+    f.sql(&format!(
+        "UPDATE materializations SET output_hash = NULL WHERE run_hash = '{}'",
+        hash(51)
+    ))
+    .await;
+    // Not one key of a partitioned asset.
+    let (_, whole) = stored(&f, &store, "p.py:whole", &hash(52), &body(52), OLD).await;
+    let before = recorded(&f).await;
+
+    let dry = f.gc(MaxSize::Off, true).await;
+    assert_eq!(dry.packs.packed_results, 21, "the pending one is counted");
+    assert!(results.iter().all(|(_, local)| f.exists(local)));
+
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packed_results, 20, "{:?}", result.packs);
+    assert_eq!(result.packs.packs_written, 1);
+    assert_eq!(result.packs.skipped, None);
+    // The rows are as they were: the store location of one object each.
+    assert_eq!(recorded(&f).await, before);
+    let packed = mirrors(&f).await;
+    assert_eq!(packed.len(), 20);
+    let mut index =
+        crate::mirror_packs::Index::load(&f.db, std::path::Path::new(&local_root(&f))).await;
+    for (i, (at, local)) in results.iter().enumerate() {
+        assert!(!f.exists(local), "{local}");
+        assert!(Path::new(at).is_file(), "the store keeps its object");
+        let (place, sha256) = &packed[at];
+        assert_eq!(model::read(place).unwrap(), body(i));
+        assert_eq!(*sha256, barca_model::hash::sha256_hex(&body(i)));
+        // What a reader is given, and the object a packed copy is a copy of.
+        assert_eq!(
+            index.place(at, Some(sha256)).as_deref(),
+            Some(place.as_str())
+        );
+        let layout = envs(&f.project)[0].layout.clone().unwrap();
+        assert_eq!(layout.store_for(place).as_deref(), Some(at.as_str()));
+    }
+    for kept in [&waiting, &undigested, &whole] {
+        assert!(f.exists(kept), "{kept}");
+    }
+    // The pack is a file a row names (through the table): not a leftover, and counted.
+    let again = f.gc(MaxSize::Off, false).await;
+    assert_eq!(again.packs, GcPacks::default());
+    assert_eq!(pack_files(&f, "p.py--a").len(), 1);
+    assert_eq!(again.evicted_files, 0, "{:?}", paths(&again));
+
+    // Once its upload is confirmed, the pending one is packed too.
+    barca_db::pending_uploads::settle(
+        &f.db,
+        &[(
+            waiting_at.clone(),
+            barca_db::pending_uploads::Settled::Uploaded(None),
+        )],
+    )
+    .await
+    .unwrap();
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packed_results, 1);
+    assert!(!f.exists(&waiting));
+    assert_eq!(
+        model::read(&mirrors(&f).await[&waiting_at].0).unwrap(),
+        body(50)
+    );
+}
+
+#[tokio::test]
+async fn with_a_store_an_upload_that_became_pending_while_the_pack_was_written_keeps_its_file() {
+    let (f, store) = with_a_store().await;
+    let (at, local) = stored(&f, &store, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
+    let (other_at, other) = stored(&f, &store, "p.py:a[k=2]", &hash(2), &body(2), OLD).await;
+    // Between the pack's rename and the transaction that records the places: the result is
+    // computed again by a run that came and went, and its upload failed.
+    let db = f.db.clone();
+    let file = f.root().join(&local);
+    let hooked_at = at.clone();
+    pass::BEFORE_REPOINT.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |_pack| {
+            let (db, at, file) = (db.clone(), hooked_at.clone(), file.clone());
+            std::thread::spawn(move || {
+                barca_db::db::isolate_thread();
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(barca_db::pending_uploads::record(
+                        &db,
+                        &[pending(&at, &file)],
+                    ))
+                    .unwrap();
+            })
+            .join()
+            .unwrap();
+        }))
+    });
+    let result = f.gc(MaxSize::Off, false).await;
+    pass::BEFORE_REPOINT.with(|h| *h.borrow_mut() = None);
+    assert_eq!(result.packs.packed_results, 1, "{:?}", result.packs);
+    assert!(f.exists(&local), "the upload is made from this file");
+    assert!(!f.exists(&other));
+    let packed = mirrors(&f).await;
+    assert!(!packed.contains_key(&at));
+    assert!(packed.contains_key(&other_at));
+}
+
+#[tokio::test]
+async fn with_a_store_evicting_a_packed_copy_forgets_it_and_frees_its_pack() {
+    let (f, store) = with_a_store().await;
+    let big = |i: usize| vec![b'0' + (i % 10) as u8; 8_000];
+    let mut results = Vec::new();
+    for i in 0..40 {
+        let created = format!("2026-10-01 00:00:{i:02}");
+        let node = format!("p.py:a[k={i}]");
+        results.push(stored(&f, &store, &node, &hash(i), &big(i), &created).await);
+    }
+    let packed = f.gc(MaxSize::Off, false).await;
+    assert_eq!(packed.packs.packed_results, 40);
+    let pack = pack_files(&f, "p.py--a").remove(0);
+    let pack_before = std::fs::metadata(&pack).unwrap().len();
+    // Five or six results of 8 kB have to go: the store holds them, so they may.
+    let budget = packed.budget_after_bytes;
+    let result = f.gc(Fixture::limit_for(budget - 40_000), false).await;
+    assert!(
+        (5..=7).contains(&result.evicted_files),
+        "{:?}",
+        paths(&result)
+    );
+    assert_eq!(result.packs.packs_rewritten, 1, "{:?}", result.packs);
+    let after = pack_files(&f, "p.py--a");
+    assert_eq!(after.len(), 1);
+    let pack_after = std::fs::metadata(&after[0]).unwrap().len();
+    assert_eq!(result.packs.reclaimed_bytes, pack_before - pack_after);
+    assert_eq!(result.packs.reclaimed_bytes, result.evicted_bytes);
+    // An evicted result has no local copy: no entry, and its row is marked. The rest read
+    // from the pack that was written again.
+    let left = mirrors(&f).await;
+    assert_eq!(left.len(), 40 - result.evicted_files);
+    let mut evicted = 0;
+    for (i, (at, _)) in results.iter().enumerate() {
+        match left.get(at) {
+            Some((place, _)) => assert_eq!(model::read(place).unwrap(), big(i)),
+            None => {
+                evicted += 1;
+                assert!(f.evicted_at(at).await.is_some(), "{at}");
+            }
+        }
+        assert!(Path::new(at).is_file(), "the store is not touched");
+    }
+    assert_eq!(evicted, result.evicted_files);
+    // Everything evicted: the pack goes, and no entry is left.
+    let result = f.gc(MaxSize::Bytes(1), false).await;
+    assert_eq!(result.packs.packs_deleted, 1, "{:?}", result.packs);
+    assert!(pack_files(&f, "p.py--a").is_empty());
+    assert!(mirrors(&f).await.is_empty());
+}
+
+#[tokio::test]
+async fn with_a_store_a_copy_fetched_or_computed_again_is_a_file_until_the_next_pass() {
+    let (f, store) = with_a_store().await;
+    let (at, local) = stored(&f, &store, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
+    let (kept_at, _) = stored(&f, &store, "p.py:a[k=2]", &hash(2), &body(2), OLD).await;
+    f.gc(MaxSize::Off, false).await;
+    let first = mirrors(&f).await[&at].clone();
+    // Computed again at the same location with other bytes (a refresh of a function that is
+    // not deterministic): a new row, a new file, and the store's object replaced.
+    stored(
+        &f,
+        &store,
+        "p.py:a[k=1]",
+        &hash(1),
+        &body(7),
+        "2026-10-03 00:00:00",
+    )
+    .await;
+    let new_digest = barca_model::hash::sha256_hex(&body(7));
+    // A reader is given the file: the packed copy is not the recorded bytes any more.
+    let mut index =
+        crate::mirror_packs::Index::load(&f.db, std::path::Path::new(&local_root(&f))).await;
+    assert_eq!(index.place(&at, Some(&new_digest)), None);
+    assert!(
+        index
+            .place(&kept_at, Some(&barca_model::hash::sha256_hex(&body(2))))
+            .is_some()
+    );
+    // The check after a command counts the new row, and the next pass packs the new file.
+    let mut count = pass::LooseCount::default();
+    let env = envs(&f.project).remove(0);
+    count.update(&env).await.unwrap();
+    assert_eq!(count.loose["p.py:a"], 1);
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packed_results, 1, "{:?}", result.packs);
+    assert!(!f.exists(&local));
+    let second = mirrors(&f).await[&at].clone();
+    assert_ne!(first.0, second.0);
+    assert_eq!(second.1, new_digest);
+    assert_eq!(model::read(&second.0).unwrap(), body(7));
+    let mut index =
+        crate::mirror_packs::Index::load(&f.db, std::path::Path::new(&local_root(&f))).await;
+    assert_eq!(index.place(&at, Some(&new_digest)), Some(second.0));
+}
+
+#[tokio::test]
+async fn with_a_store_what_a_killed_pass_left_is_finished_by_the_next_gc() {
+    let (f, store) = with_a_store().await;
+    let (at, local) = stored(&f, &store, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
+    f.gc(MaxSize::Off, false).await;
+    let (place, sha256) = mirrors(&f).await[&at].clone();
+    // Killed after the place was recorded and before the file was removed: both are there.
+    std::fs::write(f.root().join(&local), body(1)).unwrap();
+    let mut index =
+        crate::mirror_packs::Index::load(&f.db, std::path::Path::new(&local_root(&f))).await;
+    assert_eq!(index.place(&at, Some(&sha256)), Some(place));
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packed_results, 1, "{:?}", result.packs);
+    assert!(!f.exists(&local));
+    let (place, _) = mirrors(&f).await[&at].clone();
+    assert_eq!(model::read(&place).unwrap(), body(1));
+    // The pack it was in first holds nothing that is read and nothing names it: a leftover,
+    // deleted once it is older than a pass that is still writing could have left it.
+    assert_eq!(pack_files(&f, "p.py--a").len(), 2);
+    for pack in pack_files(&f, "p.py--a") {
+        std::fs::File::options()
+            .write(true)
+            .open(&pack)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(600))
+            .unwrap();
+    }
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(pack_files(&f, "p.py--a").len(), 1, "{:?}", paths(&result));
+    assert_eq!(model::read(&mirrors(&f).await[&at].0).unwrap(), body(1));
+
+    // A pack that is gone (deleted by an older barca, or a database restored on another
+    // machine): no local copy, and the next gc forgets nothing it should not.
+    std::fs::remove_file(&pack_files(&f, "p.py--a")[0]).unwrap();
+    let mut index =
+        crate::mirror_packs::Index::load(&f.db, std::path::Path::new(&local_root(&f))).await;
+    assert_eq!(index.place(&at, Some(&sha256)), None);
+}
+
+#[tokio::test]
+async fn with_a_store_nothing_is_packed_while_another_run_is_in_progress() {
+    let (f, store) = with_a_store().await;
+    let (at, local) = stored(&f, &store, "p.py:a[k=1]", &hash(1), &body(1), OLD).await;
+    f.sql(&format!(
+        "INSERT INTO runs (run_id, command, files, status, pid, host) VALUES \
+         ('elsewhere', 'get', '[]', 'running', {}, '{}')",
+        std::process::id(),
+        barca_model::process::local_host()
+    ))
+    .await;
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packed_results, 0);
+    assert_eq!(
+        result.packs.skipped.as_deref(),
+        Some("run elsewhere is in progress")
+    );
+    assert!(f.exists(&local));
+    assert!(mirrors(&f).await.is_empty());
+    assert!(pack_files(&f, "p.py--a").is_empty());
+    f.sql("UPDATE runs SET status = 'success'").await;
+    let result = f.gc(MaxSize::Off, false).await;
+    assert_eq!(result.packs.packed_results, 1);
+    assert!(mirrors(&f).await.contains_key(&at));
 }

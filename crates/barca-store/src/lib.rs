@@ -23,6 +23,7 @@ pub mod http;
 #[cfg(test)]
 mod layering_tests;
 pub mod ledger;
+pub mod mirror_packs;
 pub mod pauses;
 pub mod pins;
 pub mod results;

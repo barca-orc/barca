@@ -92,6 +92,21 @@ pub(super) async fn decide_phase(ctx: DecidePhase<'_>) -> Result<Phase, BarcaErr
             }
         }
         let (step, decision) = decide_step(dag, policy, Some(&cache), decide_state, step).await?;
+        // With a store: where this machine packed its copies of the cached results
+        // (`[cache] pack_small`), read for the rows this step was decided on.
+        if let Some(s) = store.as_mut() {
+            match &decision {
+                Decision::Cached { oref, .. } => {
+                    s.prepare_packed(cache.conn(), std::iter::once(oref.path.as_str()))
+                        .await;
+                }
+                Decision::Partitioned { cached, .. } => {
+                    s.prepare_packed(cache.conn(), cached.iter().map(|(_, o)| o.path.as_str()))
+                        .await;
+                }
+                Decision::Run(_) => {}
+            }
+        }
         let decision = localize_decision(decision, &step, store);
         step_reports.push(report_for(dag, &step, &decision, false));
         let display_id = step.step_id.display();
