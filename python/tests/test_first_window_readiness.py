@@ -85,14 +85,13 @@ def test_a_dynamic_reader_starts_from_the_first_loaded_window(tmp_path, kind):
     assert json.loads(warm.stdout)["steps_executed"] == (24 if kind in ("sensor", "manual") else 0)
     if kind != "ordinary":
         (tmp_path / "version").write_text("v2")
+        changed_extra = [] if kind == "sensor" else ["--refresh", "source", "--no-cascade"]
         changed = barca(
             tmp_path,
             "get",
             "reader",
             "--json",
-            "--refresh",
-            "source",
-            "--no-cascade",
+            *changed_extra,
             env=clean_env(BARCA_POOL_SIZE="4", BARCA_TEST_LOAD_WINDOW="2"),
         )
         assert changed.returncode == 0, changed.stderr
