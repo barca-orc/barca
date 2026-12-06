@@ -294,34 +294,41 @@ class TestLanes:
             assert all(r["type"] == "done" for r in replies.values()), replies
             assert lanes == []
 
+    @pytest.mark.parametrize("point", ["put", "uploaded"])
     def test_a_lane_that_dies_fails_only_what_it_had_not_answered(
-        self, tmp_path, slow_here, lanes, monkeypatch
+        self, tmp_path, slow_here, lanes, monkeypatch, point
     ):
         """The coordinator keeps such an upload pending, as when the helper itself exits."""
         hold_dir = tmp_path / "hold"
         hold_dir.mkdir()
         monkeypatch.setenv("PYTHONPATH", HOLD_SHIM + os.pathsep + os.environ.get("PYTHONPATH", ""))
-        monkeypatch.setenv("BARCA_TEST_HOLD", f"put:{hold_dir}")
+        monkeypatch.setenv("BARCA_TEST_HOLD", f"{point}:{hold_dir}")
+        monkeypatch.setenv("BARCA_TEST_STALL", "1")
         monkeypatch.setattr(_transfer_lanes, "_LANE_BACKLOG", 1)
         helper = Helper(concurrency=1, processes=2)
         try:
             stored = self._puts(helper, tmp_path, 4)
             # The lane is at its first upload and stays there.
             wait_until(
-                (hold_dir / "put.started").exists, "the lane to reach its upload", timeout=30
+                (hold_dir / f"{point}.started").exists, "the lane to reach its upload", timeout=30
             )
             (lane,) = lanes
-            assert int((hold_dir / "put.started").read_text()) == lane.proc.pid
+            assert int((hold_dir / f"{point}.started").read_text()) == lane.proc.pid
             lane.proc.kill()
             replies = helper.replies(4)
             failed = {i for i, r in replies.items() if r["type"] == "error"}
             assert failed, replies
+            assert any(stored[i].exists() for i in failed) == (point == "uploaded")
             for i, r in replies.items():
                 if i in failed:
                     assert "transfer helper process exited" in r["message"], r
-                    assert not r["missing"] and not stored[i].exists()
+                    assert not r["missing"]
+                    # A lost receipt keeps an upload pending even when its bytes landed.
+                    if stored[i].exists():
+                        assert stored[i].read_bytes() == b"77"
                 else:
                     assert stored[i].read_bytes() == b"77"
+            (hold_dir / "release").touch()
             # What comes next is served here: the lane is gone.
             late = tmp_path / "late.json"
             late.write_text("{}")
