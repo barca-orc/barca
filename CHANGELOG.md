@@ -12,6 +12,20 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 - **A dry run can evaluate the sensors: `--dry-run --poll-sensors` (#1160, experimental).** `barca get|run --dry-run` assumes each sensor's last recorded value, so for an asset below a sensor it could not say whether it is up to date; the only way to know was a real `get`, which also computes. With `--poll-sensors` the dry run runs the plan's sensors (their functions, on workers, as a real run does first), predicts with what they returned and computes no asset or task. Nothing is recorded: the values are held in memory, the sensors write into a scratch directory that is removed, and the metadata database, the artifacts and everything else under `.barca` are left byte for byte as they were (no observation, run, log, estimate, read stamp, upload, ledger post or backup), so a real `get` afterwards behaves as if the dry run had not happened. Every dry run's JSON gains `up_to_date` (no asset or task would run and nothing is unknown; per target in `targets`) and, when the plan has a sensor, `sensors`: `values` is `evaluated` or `recorded`, and each sensor has its `value`, `changed`, `observed_at` (when its recorded value was observed) and `seconds`. A sensor that fails or runs past its timeout is reported (`value: "failed"`, `error`), what reads it is `unknown` with the new reason `sensor_failed`, and the command exits 1 after printing the prediction. With a server the flag is a usage error (exit 2): a server's dry run starts no poll and reads the sensors as it last recorded them, which `sensors.nodes[].observed_at` now dates. The pretty output of a dry run with sensors has one more line saying which it was. On a generated project of 199,763 steps and 40 sensors (release build, one machine) a dry run of one end output takes 2.0 to 2.9 s and 307 MiB, as on 0.57.0, and evaluating the 40 sensors, which do no work there, adds 0.11 s. Known limitations: `barca status` has no such flag; a forced step below a failed sensor is still listed as `run`. `barca docs refresh`, "Evaluating the sensors".
 
+### Bug Fixes
+
+- **A waiting run is told when the moment the line's order changes moves (#1152).** On a server
+  with a shared capacity and a share for scheduled runs (`scheduled_share`, on by default at
+  25%), a run that is refused asks again at the moment the order of the line next changes by
+  time alone. That moment was the one for the weights held when it asked. A step admitted at
+  its first ask (a run starting a second step beside its first) or one taking its weight back
+  after `parallel()` changes how fast each kind of work uses its share, and so that moment,
+  and told nobody: the step then at the front could wait beside capacity it fit until another
+  run released some, or a scheduled step reached `scheduled_max_wait_seconds` (120 s by
+  default) and took the front for good. The waiting runs are now told and ask again. The
+  sequence the issue describes (a scheduled step reaching its limit) was fixed in 0.47.1 and
+  the share's own moment in 0.52.0; their tests still pass.
+
 ## 0.57.0 (2026-12-05)
 
 ### Features
