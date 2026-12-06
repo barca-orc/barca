@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 22. Status: measured regression budgets and approved targets, separated below.
+Specification version: 23. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -295,7 +295,14 @@ records all samples and the reproducer.
 
 A node is decided by window when its dimensions are all literal or all use `partitions_from`, it is an asset or a
 task without `cutoff=True`, `freshness=Manual()` or a folded output, and what it reads and what reads it is either
-unpartitioned or a node over the same dimensions and source snapshots. Multiple source
+unpartitioned or another windowed node. Different domains use exact display-id lookups
+on disk, falling back to the whole-input token cursor when no aligned identity exists.
+Missing-artifact recovery maps positions by those same identities, including recursive
+recovery through several domains; a shared domain retains its ordinal shortcut. Coverage
+of written digest slots uses the shared bitmap arena, so repeated static planner chunks
+cannot hide an unwritten slot or falsely make a complete input look unfinished.
+Conformance: `python/tests/test_predict_domain_windows.py`.
+Multiple source
 dimensions form an ordinal Cartesian view: dimension names are sorted and the last varies
 fastest, preserving expansion order without retaining product keys. The view holds only
 per-dimension descriptors, strides and one current source entry per dimension. Slower axes
@@ -378,9 +385,8 @@ are released at the phase boundary. Conformance:
 
 The prediction holds every key, as before:
 
-- for any other shape (a partitioned node that
-  reads a partitioned node of another dimension or source, a partitioned cutoff or Manual asset), for the whole
-  plan: one such node and every node of the plan is held;
+- for a partitioned cutoff or Manual asset, or a partitioned node whose output is folded,
+  for the whole plan: one such node and every node of the plan is held;
 - with `--partition`, a pin set by a user, or a server's
   ledger (`[server]`);
 - where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`

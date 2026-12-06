@@ -51,6 +51,7 @@ pub(crate) struct Node {
     literal: bool,
     /// Digests committed across windows; complete indexes never read unwritten slots.
     written: usize,
+    written_positions: Bits,
     /// Each key's run hash, once decided.
     digests: barca_store::digest_slots::DigestSlice,
     /// The keys whose cached result a run would compute again: their artifact is gone and
@@ -277,13 +278,13 @@ fn literal_keys(values: &[barca_model::PartitionValue]) -> impl Iterator<Item = 
 }
 
 /// The nodes of `plan` a prediction decides a window at a time: every node whose keys come
-/// from a `partitions_from` source, when each of them
+/// from literal axes or `partitions_from` sources, when each of them
 ///
 /// - takes all dimensions from sources, is an asset or a task, and is neither `cutoff=True` nor one whose
 ///   output is folded into what reads it (what such a node hands its readers depends on
 ///   every key's decision);
-/// - reads only unpartitioned nodes and nodes of the same dimensions and sources, whose same
-///   key it then reads;
+/// - reads only unpartitioned nodes or other windowed nodes; exact display ids take
+///   precedence over whole-input tokens, including across different domains;
 /// - is read only by such nodes and by unpartitioned ones (a `collect()`, which is hashed
 ///   against every key: [`Streamed::hold_all`]).
 ///
@@ -365,8 +366,7 @@ pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
         let own = class.get(base);
         for up in step.inputs.values().map(|up| base_of(up)) {
             match (own, class.get(up)) {
-                (Some(own), Some(other)) if own == other => {}
-                (Some(_), Some(_)) => return None,
+                (Some(_), Some(_)) => {}
                 // A streamed node reads an unpartitioned one whole.
                 (Some(_), None) if plain.contains(up) && !keyed.contains(up) => {}
                 (Some(_), None) => return None,
@@ -399,7 +399,7 @@ impl Item<'_> {
     }
 }
 
-/// The steps a running step of a streamed node reads of another streamed node: the same keys.
+/// The positions a running step reads of another streamed node, mapped by exact ids.
 pub(crate) struct Want {
     /// The node read.
     pub(crate) input: String,
@@ -519,12 +519,100 @@ impl Streamed {
         let runs = Arc::new(runs);
         for up in inputs {
             if self.bases.contains(up) {
+                let keys = self.input_positions(probe.step_id.base_id(), up, runs.clone())?;
                 self.needs.wants.push(Want {
                     input: up.to_string(),
-                    keys: runs.clone(),
+                    keys,
                 });
             } else {
                 self.reads.insert(up.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the ordinal shortcut for shared domains; other domains use exact display ids.
+    fn input_positions(
+        &mut self,
+        base: &str,
+        up: &str,
+        keys: Arc<Bits>,
+    ) -> Result<Arc<Bits>, BarcaError> {
+        let (Some(node), Some(input)) = (self.nodes.get(base), self.nodes.get(up)) else {
+            return Ok(keys);
+        };
+        if node.keys.same_as(&input.keys) {
+            return Ok(keys);
+        }
+        let total = input.len();
+        let index = self.input_index(up)?;
+        let mut mapped = self.positions.allocate(total)?;
+        for position in keys.iter() {
+            let id = self.nodes[base].keys.key(position?)?.display_id(up);
+            if let Some(at) = index.position(&id)? {
+                mapped.set(at)?;
+            }
+        }
+        Ok(Arc::new(mapped))
+    }
+
+    fn input_index(
+        &mut self,
+        up: &str,
+    ) -> Result<Arc<barca_store::sorted_tokens::SortedTokens>, BarcaError> {
+        if let Some(index) = self.indexed_inputs.get(up) {
+            return Ok(index.clone());
+        }
+        let Some(input) = self.nodes.get(up) else {
+            return Err(self.stop("an indexed input has no domain"));
+        };
+        if input.written != input.len() {
+            return Err(self.stop("an indexed input is unfinished"));
+        }
+        let index = barca_store::sorted_tokens::SortedTokens::build(
+            (0..input.len()).map(|at| Ok((input.id(at)?, input.digests.get(at)?))),
+        )?;
+        self.indexed_inputs.insert(up.to_string(), index.clone());
+        Ok(index)
+    }
+
+    fn hold_different_input(
+        &mut self,
+        state: &mut DecideState,
+        base: &str,
+        up: &str,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), BarcaError> {
+        let index = self.input_index(up)?;
+        state.hold_fan_in(up.to_string(), index.clone());
+        let input = &self.nodes[up];
+        if let Some((_, root)) = &input.refreshed.first {
+            state.whole_refresh.insert(up.to_string(), root.clone());
+        }
+        let first = match (&input.refreshed.first, &input.stale.first) {
+            (Some(refresh), Some(stale)) if refresh.0 <= stale.0 => Some(refresh),
+            (_, Some(stale)) => Some(stale),
+            (refresh, None) => refresh.as_ref(),
+        };
+        if let Some((_, root)) = first {
+            state.whole_stale.insert(up.to_string(), root.clone());
+        }
+        self.extra_roots.push(up.to_string());
+        for at in range {
+            let key = self.nodes[base].keys.key(at)?;
+            let parsed = barca_model::StepId::parse(&key.display_id(base));
+            for id in [key.display_id(up), parsed.partition.display_id(up)] {
+                if let Some(position) = index.position(&id)? {
+                    state.hold_hash(id.clone(), input.hash(position)?);
+                    if let Some(root) = input.stale.get(position)? {
+                        state.stale_cached.insert(id.clone(), root);
+                    }
+                    if let Some(root) = input.refreshed.get(position)? {
+                        state.refreshed_ids.insert(id.clone());
+                        state.cascade_roots.insert(id.clone(), root);
+                    }
+                    self.extra_inputs.push(id);
+                }
             }
         }
         Ok(())
@@ -652,13 +740,6 @@ impl Streamed {
         template.inputs = inputs;
         template.pending_partitions = HashMap::new();
         template.run_hashes = step.run_hashes.clone();
-        for up in template.inputs.values() {
-            if let Some(other) = self.nodes.get(base_of(up))
-                && !other.keys.same_as(&keys)
-            {
-                return Err(self.stop("two nodes of one source read different keys"));
-            }
-        }
         self.nodes.insert(
             base,
             Node {
@@ -666,6 +747,7 @@ impl Streamed {
                 bindings,
                 literal,
                 written: 0,
+                written_positions: self.positions.allocate(keys.len())?,
                 digests: self.digests.allocate(keys.len())?,
                 lost: self.positions.allocate(keys.len())?,
                 will_run: self.positions.allocate(keys.len())?,
@@ -839,18 +921,24 @@ impl Streamed {
         Ok(Some(current))
     }
 
-    /// Before `range` of `base` is decided: put the run hashes it is hashed against, the same
-    /// keys of the streamed nodes it reads, in `state`.
+    /// Before a window is decided: hold its exact input identities and use bounded disk
+    /// cursors for any whole-input fallback. Shared domains keep their ordinal shortcut.
     pub(crate) fn hold_inputs(
         &mut self,
         state: &mut DecideState,
         base: &str,
         range: std::ops::Range<usize>,
     ) -> Result<(), BarcaError> {
-        let Some(node) = self.nodes.get(base) else {
-            return Err(self.stop("a node decided before its keys were read"));
-        };
-        for up in node.template.inputs.values().map(|up| base_of(up)) {
+        let inputs: Vec<String> = self
+            .nodes
+            .get(base)
+            .ok_or_else(|| self.stop("a node decided before its keys were read"))?
+            .template
+            .inputs
+            .values()
+            .map(|up| base_of(up).to_string())
+            .collect();
+        for up in inputs.iter().map(String::as_str) {
             if !self.bases.contains(up) {
                 continue;
             }
@@ -858,8 +946,9 @@ impl Streamed {
             let Some(input) = self.nodes.get(up) else {
                 return Err(self.stop("a node reads one whose keys were not read"));
             };
-            if !input.keys.same_as(&node.keys) {
-                return Err(self.stop("two nodes of one source read different keys"));
+            if !input.keys.same_as(&self.nodes[base].keys) {
+                self.hold_different_input(state, base, up, range.clone())?;
+                continue;
             }
             for i in range.clone() {
                 let id = input.id(i)?;
@@ -949,6 +1038,9 @@ impl Streamed {
             }
             for up in node.template.inputs.values().map(|up| base_of(up)) {
                 if let Some(input) = self.nodes.get(up) {
+                    if !input.keys.same_as(&node.keys) {
+                        continue;
+                    }
                     for i in range.clone() {
                         let id = input.id(i)?;
                         state.release_hash(&id);
@@ -969,11 +1061,20 @@ impl Streamed {
             if !self.held.contains(&up) {
                 state.whole_stale.remove(&up);
                 state.whole_refresh.remove(&up);
+                state.release_fan_in(&up);
             }
         }
         let node = self.nodes.get_mut(base).expect("found above");
         node.digests.write(range.start, &digests)?;
-        node.written += range.len();
+        // Unequal static chains can repeat a chunk in the ordinary planner. Count
+        // covered positions, so repeats neither hide gaps nor make a complete input look
+        // unfinished. Coverage shares the globally bounded bitmap page cache.
+        for at in range.clone() {
+            if !node.written_positions.get(at)? {
+                node.written_positions.set(at)?;
+                node.written += 1;
+            }
+        }
         node.stale
             .save(&self.digests, node.len(), range.start, &ids, stale)?;
         node.refreshed
@@ -1237,21 +1338,19 @@ pub(crate) async fn recompute(
             let Some(node) = streamed.nodes.get(&base) else {
                 continue;
             };
-            let mut inputs: Vec<&str> = node
+            let mut inputs: Vec<String> = node
                 .template
                 .inputs
                 .values()
-                .map(|up| base_of(up))
+                .map(|up| base_of(up).to_string())
                 .collect();
             inputs.sort();
             inputs.dedup();
             for up in inputs {
-                if streamed.is_streamed(up) {
-                    next.wants.push(Want {
-                        input: up.to_string(),
-                        keys: bits.clone(),
-                    });
-                } else if let Some(oref) = all_outputs.get(up) {
+                if streamed.is_streamed(&up) {
+                    let keys = streamed.input_positions(&base, &up, bits.clone())?;
+                    next.wants.push(Want { input: up, keys });
+                } else if let Some(oref) = all_outputs.get(&up) {
                     next.paths.push(oref.path.clone());
                 }
             }
