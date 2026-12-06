@@ -1054,6 +1054,19 @@ pub async fn decide_step(
         }
     }
     let step = hash_step(dag, state, step)?;
+    if let Some(ledger) = cache
+        .and_then(|cache| cache.ledger())
+        .filter(|ledger| ledger.is_windowed())
+    {
+        ledger
+            .prefetch(
+                step.run_hashes
+                    .iter()
+                    .map(|(id, hash)| (id.clone(), hash.clone()))
+                    .collect(),
+            )
+            .await?;
+    }
     // Its `partitions_from` source returned no key: nothing to run, nothing cached.
     if step.keyed.no_keys {
         return Ok((

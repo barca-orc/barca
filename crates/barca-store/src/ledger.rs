@@ -11,7 +11,9 @@
 //!    ran before it asks for the rest ([`barca_model::cache::phase_keys`]). Cache decisions then read
 //!    [`Ledger::answer`] instead of this machine's history. A hit is fetched from the store by
 //!    the transfer helper like any store-backed cache hit, and a local copy whose digest differs
-//!    from the server's is replaced by the store's copy.
+//!    from the server's is replaced by the store's copy. Windowed predictions use an
+//!    independent [`Ledger::for_prediction`] scope: each decision/recovery window loads its
+//!    pairs, with earlier answers replayed from private disk instead of retained in RAM.
 //! 3. [`Ledger::record_run`]: after the run's uploads are confirmed, `POST /ledger/runs` with
 //!    the run and its step rows. The server verifies each object before it writes anything. A
 //!    rejected post (`409`) or a server that cannot be reached leaves the run a success here:
@@ -168,11 +170,14 @@ pub trait LedgerTransport: Send + Sync {
 
 // ─── The client ──────────────────────────────────────────────────────────────
 
+mod replay;
+
 type Answers = HashMap<(String, String), Option<OutputRef>>;
 
 struct Inner {
-    transport: Box<dyn LedgerTransport>,
+    transport: Arc<dyn LedgerTransport>,
     answers: Mutex<Answers>,
+    replay: Option<Mutex<replay::Replay>>,
     prepared: tokio::sync::OnceCell<()>,
     /// Where the server's URL came from (`BARCA_SERVER`, `[server] url in barca.toml`), for
     /// the `[barca] server <url> (<source>)` line.
@@ -210,12 +215,31 @@ impl Ledger {
     pub fn with_source(transport: impl LedgerTransport + 'static, source: Option<&str>) -> Self {
         Self {
             inner: Arc::new(Inner {
-                transport: Box::new(transport),
+                transport: Arc::new(transport),
                 answers: Mutex::new(HashMap::new()),
+                replay: None,
                 prepared: tokio::sync::OnceCell::new(),
                 source: source.map(str::to_string),
             }),
         }
+    }
+
+    /// A prediction's independent answer scope: only its current lookup batch stays in
+    /// RAM. First answers remain replayable on private disk across windows and retries.
+    pub fn for_prediction(&self) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                transport: self.inner.transport.clone(),
+                answers: Mutex::new(HashMap::new()),
+                replay: Some(Mutex::new(replay::Replay::default())),
+                prepared: tokio::sync::OnceCell::new(),
+                source: self.inner.source.clone(),
+            }),
+        }
+    }
+
+    pub fn is_windowed(&self) -> bool {
+        self.inner.replay.is_some()
     }
 
     pub fn url(&self) -> &str {
@@ -233,7 +257,7 @@ impl Ledger {
     }
 
     /// What the ledger said about this pair: `Some(Some(_))` a hit, `Some(None)` a miss, `None`
-    /// when it was not asked.
+    /// when the current batch has not loaded it (or it was never asked).
     pub(crate) fn answer(&self, node_id: &str, run_hash: &str) -> Option<Option<OutputRef>> {
         self.inner
             .answers
@@ -320,6 +344,16 @@ impl Ledger {
     /// request. A server that cannot be reached ends the command (exit 3): a run that silently
     /// fell back to this machine's ledger would stop agreeing with everyone else's.
     pub async fn prefetch(&self, keys: Vec<(String, String)>) -> Result<(), BarcaError> {
+        if let Some(replay) = &self.inner.replay {
+            let mut active = self.inner.answers.lock().unwrap();
+            active.clear();
+            let replay = replay.lock().unwrap();
+            for (id, hash) in &keys {
+                if let Some(answer) = replay.get(id, hash)? {
+                    active.insert((id.clone(), hash.clone()), answer);
+                }
+            }
+        }
         let ask: Vec<LedgerKey> = {
             let answers = self.inner.answers.lock().unwrap();
             let mut seen = HashSet::new();
@@ -345,6 +379,11 @@ impl Ledger {
             answers.insert((key.node_id.clone(), key.run_hash.clone()), None);
         }
         for entry in response.results {
+            if self.is_windowed()
+                && !answers.contains_key(&(entry.node_id.clone(), entry.run_hash.clone()))
+            {
+                continue;
+            }
             let hit = match (entry.exists, entry.path, entry.format) {
                 (true, Some(path), Some(format)) => Some(OutputRef {
                     path,
@@ -356,6 +395,9 @@ impl Ledger {
                 _ => None,
             };
             answers.insert((entry.node_id, entry.run_hash), hit);
+        }
+        if let Some(replay) = &self.inner.replay {
+            replay.lock().unwrap().insert(&answers)?;
         }
         Ok(())
     }
@@ -388,6 +430,9 @@ impl Ledger {
         // Existing prefetch answers were taken before invalidation. The caller reloads
         // the cone so unaffected results remain reusable.
         self.inner.answers.lock().unwrap().clear();
+        if let Some(replay) = &self.inner.replay {
+            *replay.lock().unwrap() = replay::Replay::default();
+        }
         Ok(())
     }
 
@@ -481,6 +526,10 @@ impl Ledger {
     /// The steps of an accepted post are hits for the rest of this command: a run whose post
     /// was held for its uploads, posted once the retry uploaded them, is not computed again.
     fn remember(&self, post: &LedgerPost, bytes_changed: &[String]) {
+        // Posting changes the authority; no earlier replay may outlive that change.
+        if let Some(replay) = &self.inner.replay {
+            *replay.lock().unwrap() = replay::Replay::default();
+        }
         let mut answers = self.inner.answers.lock().unwrap();
         for step in &post.steps {
             if step.status != "success" {

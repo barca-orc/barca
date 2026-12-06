@@ -18,6 +18,10 @@ const OWNERS: &[&str] = &["barca-db/src/db/", "sql/"];
 /// Files that still write outside an owner, or whose matches are not SQL, each with why.
 const ALLOWED: &[(&str, &str)] = &[
     (
+        "barca-store/src/ledger/replay.rs",
+        "Private TempDir ledger answers for read-only prediction windows; no project metadata or recoverable state",
+    ),
+    (
         "barca-store/src/poll_replay.rs",
         "Writes only its own disposable observations.db: constructs a private TempDir and accepts no metadata path or connection",
     ),

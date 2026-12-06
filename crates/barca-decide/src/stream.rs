@@ -1170,6 +1170,9 @@ impl Streamed {
             .iter()
             .map(|(id, hash)| (id.as_str(), hash.as_str()))
             .collect();
+        if let Some(ledger) = cache.ledger().filter(|ledger| ledger.is_windowed()) {
+            ledger.prefetch(ids.clone()).await?;
+        }
         let found = match cache.lookup_many(&pairs).await {
             Some(found) => found,
             None => {

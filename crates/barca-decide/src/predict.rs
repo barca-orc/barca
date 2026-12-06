@@ -279,6 +279,13 @@ async fn explain_dag_inner(
         (Keys::Windows(_), Some(window)) => Keys::Windows(window),
         (keys, _) => keys,
     };
+    let mut prediction_cfg = cfg.clone();
+    if matches!(keys, Keys::Windows(_))
+        && let Some(ledger) = barca_store::ledger::attached(cfg)
+    {
+        prediction_cfg.ledger = Some(ledger.for_prediction().attach());
+    }
+    let cfg = &prediction_cfg;
     let replay = poll.map(poll_once::Once::new);
     let poll = replay.as_ref().map(|replay| replay as &dyn PollSensors);
     if let Keys::Windows(window) = keys
@@ -379,7 +386,7 @@ async fn explain_dag_once(
         pool_size,
         concurrency_groups: HashMap::new(),
     };
-    let range_plan = by_window.is_some() && cfg.ledger.is_none();
+    let range_plan = by_window.is_some();
     let mut exec_plan = if range_plan {
         match &cone {
             Some(cone) => filter_plan_to_subgraph(
@@ -442,13 +449,16 @@ async fn explain_dag_once(
     barca_store::text::trace_since("dry run: plan", t0);
 
     // With a server, the dry run is decided against its ledger: check the server (a dry run
-    // posts nothing) and ask once for every run hash known before anything runs. The ledger's
-    // answers are read through a cache reader, so the database is created if there is none.
+    // posts nothing). Held plans prefetch their known cone; windowed plans ask as each
+    // window is hashed. Answers are read through a cache reader, so the database is created
+    // if there is none.
     if let Some(ledger) = barca_store::ledger::attached(cfg) {
         ledger.prepare(cfg, false).await?;
-        ledger
-            .prefetch(crate::cache::cone_keys(dag, &exec_plan.phases))
-            .await?;
+        if by_window.is_none() {
+            ledger
+                .prefetch(crate::cache::cone_keys(dag, &exec_plan.phases))
+                .await?;
+        }
         barca_model::layout::ensure_env_dirs(&cfg.env)?;
         db::init_db(&cfg.db_path).await?;
     }
@@ -533,7 +543,7 @@ async fn explain_dag_once(
         ));
     }
     let mut streamed = match by_window {
-        Some((window, stopped)) if user_pins.is_empty() && cfg.ledger.is_none() => {
+        Some((window, stopped)) if user_pins.is_empty() => {
             stream_bases.map(|bases| Streamed::new(bases, window, stopped))
         }
         _ => None,

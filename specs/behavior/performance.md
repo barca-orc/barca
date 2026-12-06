@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 23. Status: measured regression budgets and approved targets, separated below.
+Specification version: 24. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -383,12 +383,22 @@ are released at the phase boundary. Conformance:
 `parsed_key_lookups_are_byte_exact_and_do_not_replace_the_read_window`,
 `test_keys_a_step_id_does_not_read_back`, and `python/tests/test_predict_opaque_windows.py`.
 
+With a server ledger, supported predictions also use windows. A private prediction ledger
+scope loads the hashes of each decision or recovery window before reading its answers.
+Only that batch remains in the active answer map. First hits and misses are retained in a
+disposable SQLite replay (128 KiB page cache, mmap disabled), including content digests and
+opaque byte keys, so repeated lookups do not ask a changing server again. Scratch and
+network failures fail the command. No run or refresh is posted by prediction. Normal
+execution retains its existing ledger strategy. Conformance:
+`windows_bound_active_answers_and_replay_first_hits_and_misses`,
+`a_later_unreachable_window_is_an_error_and_not_a_replayed_miss`,
+`replay_storage_errors_are_not_cache_misses`, and `python/tests/test_predict_ledger_windows.py`.
+
 The prediction holds every key, as before:
 
 - for a partitioned cutoff or Manual asset, or a partitioned node whose output is folded,
   for the whole plan: one such node and every node of the plan is held;
-- with `--partition`, a pin set by a user, or a server's
-  ledger (`[server]`);
+- with `--partition` or a pin set by a user;
 - where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
   outside the compact read), `barca sql`'s membership, `barca get --cached`;
 - when a window meets an unsupported decision, the prediction starts again holding every
