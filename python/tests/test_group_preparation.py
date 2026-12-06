@@ -150,7 +150,9 @@ def test_a_blocked_folded_key_preserves_its_ordinary_upstream_failure(tmp_path):
         from barca import asset, Manual, partitions, batches
         KEYS = list("abcx")
 
-        @asset(partitions={"k": partitions(KEYS)})
+        # A weight above one leases each key alone: X must be able to fail while C waits,
+        # rather than follow C in the same adaptive transport batch.
+        @asset(weight=2, partitions={"k": partitions(KEYS)})
         def source(k: str) -> str:
             if k == "x":
                 raise ValueError("original failure")
@@ -173,7 +175,7 @@ def test_a_blocked_folded_key_preserves_its_ordinary_upstream_failure(tmp_path):
             return value
     """)
     )
-    result = barca(tmp_path, "get", "reader", "--json", env=clean_env(BARCA_POOL_SIZE="4"))
+    result = barca(tmp_path, "get", "reader", "--json", env=clean_env(BARCA_POOL_SIZE="8"))
     assert result.returncode == 1, result.stderr
     assert (tmp_path / "overlap").read_text() == "True", result.stderr
     assert json.loads(result.stdout)["failed_node"] == "pipeline.py:source[k=x]"

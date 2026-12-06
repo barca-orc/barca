@@ -41,7 +41,7 @@ def test_labels_prepare_selected_keys_and_validate_before_calls(tmp_path, maximu
                 raise ValueError("broken label")
             return "one"
 
-        @asset(partitions={"k": DOMAIN}, inputs={"value": source}, batch=GROUPING)
+        @asset(partitions={"k": partitions(["a", "b"])}, inputs={"value": source}, batch=batches_by(label))
         def reader(k: list[str], value: dict[str, str]) -> dict:
             with Path("calls.jsonl").open("a") as out:
                 out.write(json.dumps(k) + "\\n")
@@ -51,8 +51,9 @@ def test_labels_prepare_selected_keys_and_validate_before_calls(tmp_path, maximu
     grouping = "batches_by(label)" if maximum is None else f"batches_by(label, max_size={maximum})"
     (tmp_path / "pipeline.py").write_text(
         source.replace(
-            "DOMAIN", "partitions_from(names)" if derived else 'partitions(["a", "b"])'
-        ).replace("GROUPING", grouping)
+            'partitions(["a", "b"])',
+            "partitions_from(names)" if derived else 'partitions(["a", "b"])',
+        ).replace("batch=batches_by(label)", f"batch={grouping}")
     )
     env = clean_env(BARCA_POOL_SIZE="4", BARCA_TEST_LOAD_WINDOW="2")
 
