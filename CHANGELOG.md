@@ -53,6 +53,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Bug Fixes
 
+- Backup integration tests verify the full-copy fallback on filesystems without COW cloning,
+  while retaining changed-page assertions on clone-capable filesystems (#1272).
+
 - Retrying a deferred metadata backup happens before recording the follow-up run. A no-op
   follow-up that skips its own backup no longer leaves a phantom `running` row in the store
   snapshot (#1272).
