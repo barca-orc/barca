@@ -114,9 +114,7 @@ SLOW = 4.0
 TIMED = re.compile(r"seconds|elapsed|peak_rss|^run_id$")
 
 
-def run(
-    root: Path, name: str, window: int | None, once=(), always=(), pipeline=PIPELINE
-) -> dict:
+def run(root: Path, name: str, window: int | None, once=(), always=(), pipeline=PIPELINE) -> dict:
     """Run the pipeline in `root/name`; what the run printed, did and recorded."""
     project = root / name
     project.mkdir()
@@ -262,9 +260,7 @@ def test_a_key_that_fails_under_a_step_started_beside_its_windows_fails_what_rea
     # the step is prepared), r37 in one the coordinator still holds (its key is skipped
     # there). Both are reported as the whole load reports them.
     whole = run(tmp_path, "whole", None, once=["r05"], always=["r03", "r37"], pipeline=LATER)
-    windowed = run(
-        tmp_path, "windowed", 8, once=["r05"], always=["r03", "r37"], pipeline=LATER
-    )
+    windowed = run(tmp_path, "windowed", 8, once=["r05"], always=["r03", "r37"], pipeline=LATER)
     same(windowed, whole, beside=True)
     assert windowed["code"] == 1
     statuses = {row[0]: row[2] for row in windowed["rows"]}
