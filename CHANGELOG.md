@@ -10,6 +10,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Breaking
 
+- Native Arrow/Polars batch results with string/integer dimensions now use their native Parquet writer; existing cached artifacts remain readable, but recomputed bytes and schema metadata can differ from DuckDB output.
+
+### Performance
+
+- Split already grouped native batch tables into views sharing their value buffers; encode absent keys once per call.
+
+### Breaking
+
 - **Batched tables sort by partition key only (#1192).** New results no longer sort every
   value column or rewrite each key to impose that order. This matches individual partition
   execution. Row order can affect artifact bytes and content-based invalidation; use

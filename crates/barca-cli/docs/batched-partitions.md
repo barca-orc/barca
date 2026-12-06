@@ -111,8 +111,11 @@ The function returns either:
   rules (`barca docs types`);
 - **a table with the dimension as a column**: a pandas, polars or Arrow table, or a DuckDB
   relation. barca splits it into one table per key; a key with no rows gets an empty table with
-  the schema. DuckDB relations, polars and Arrow tables stream through DuckDB's
-  `COPY ... PARTITION_BY`, so the result is not held in Python memory; pandas is split in memory.
+  the schema. Native tables with string/integer dimensions use their library's writer.
+  Already contiguous key runs share the original value buffers; interleaved Arrow/Polars
+  rows are grouped once before slicing. DuckDB relations, explicit `sort_by=` on Arrow/Polars
+  and other Arrow/Polars dimension types use DuckDB's `COPY ... PARTITION_BY`.
+  Other pandas dimensions retain its in-memory groupby path.
   Rows are grouped by partition key only; value columns are not sorted by default.
   As with individually computed partitions, rows within a key are not canonicalized.
   Different row orders can produce different artifact bytes and invalidate a `cutoff=True`
@@ -233,7 +236,9 @@ def scored(retailer: list[str], cleaned: dict[str, pd.DataFrame]) -> dict:
   known (Linux, as `max_rss_bytes`). A call that fails at the limit reports no figures: its
   error, DuckDB's out-of-memory message with the memory used and the limit, is the reason on
   the `call of N keys failed` line.
-- **The plan of a split** (0.51.1, experimental): `BARCA_BATCH_PROFILE=<step>` writes DuckDB's
+- **The plan of a split** (0.51.1, experimental): native Arrow/Polars splits write JSON
+  metadata (`backend: "native_table_slices"`, `library`, `rows`, `keys`, `empty_keys`,
+  `value_buffers_copied`) and log `split profile: <path>`. For DuckDB splits, `BARCA_BATCH_PROFILE=<step>` writes DuckDB's
   JSON profile of each call's copy for that step (`enable_profiling = 'json'`: the plan as it
   ran, each operator's time and rows, the peak buffer memory) to
   `.barca/profiles/<UTC time>-<function>-<call>-<pid>.json`, and prints `[barca] batch:<node>

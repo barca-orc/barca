@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 22. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 23. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -190,6 +190,19 @@ read and given the next step that is ready. One node or group of nodes is prepar
 reads the node being computed again, or that would compute it again itself, is not prepared
 until it is back; any other step is prepared and started meanwhile. The steps handed to the
 coordinator together with the step that found its input missing wait with it.
+
+### Native batch table splitting
+
+Native pandas, Arrow and Polars results with string/integer dimensions use slices of
+contiguous key runs without copying value buffers. Interleaved Arrow/Polars results group
+by dimension columns before slicing, preserving row order within each key. Their native
+artifact writer is the same for either layout. Explicit Arrow/Polars `sort_by` and unsupported
+Arrow/Polars dimension types retain the DuckDB path; pandas retains its existing groupby
+fallback. DuckDB relations remain streamed through COPY.
+Absent keys in the native-slice path share one empty table and one Parquet encoding per call. Other output
+formats receive the native empty table. Profiling a native Arrow/Polars split records its
+library, row/key counts and whether grouping copied value buffers, without changing its
+writer. Conformance: `test_batch_slices.py`, `test_batch_key_order.py`.
 
 ### Batches and partial failure
 

@@ -333,12 +333,16 @@ reader of one available key completes. Multi-key calls remain unfinished.
 
 ## Remaining 0.59 work after first-window preparation
 
-The full release scope in `DIRECTION.md` remains open. Key-only sorting removes value-column
-reordering; it does not complete zero-copy splitting. The writer still partitions a table
-into per-key Parquet files. The next split work must avoid copying already partitioned output
-and measure split and installation separately. RFC-0017's shared call artifact changes reader,
-hash, eviction and remote contracts and remains a draft; its implementation is not implied by
-this milestone.
+The full release scope in `DIRECTION.md` remains open. Native pandas/Arrow/Polars tables
+with contiguous string/integer key runs now split into shared value-buffer views, with one
+native empty-table encoding per call. Interleaved Arrow/Polars inputs are grouped once and
+use the same native writer, so layout alone does not select a different artifact encoder.
+The benchmark reports split and installation separately: grouped tables benefit, while the
+interleaved Arrow control currently costs more through installation than the DuckDB baseline.
+This is not a claim that every table split is faster. DuckDB relations, explicit Arrow/Polars
+sorting and unsupported Arrow/Polars dimensions still use COPY. RFC-0017's shared call artifact
+changes reader, hash, eviction and remote contracts and remains a draft; its implementation
+is not implied by this milestone.
 
 Per-key cache preparation also needs a call-forming stage for multi-key readers. Count-cut
 calls must consume the known prefix of keys that actually miss the cache; cached and failed

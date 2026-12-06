@@ -1,8 +1,8 @@
-"""Compare the old all-column split with key-only splitting on one wide Arrow table.
+"""Compare a baseline splitter with the current splitter on one wide Arrow table.
 
 Run from a checkout containing the baseline ref, with the test extra installed:
   .venv/bin/python benchmarks/batched_bookkeeping/key_order_ab.py --baseline 8b1abe0d
-The timer covers split only, including DuckDB COPY; artifact installation is excluded.
+Split and split-plus-local-artifact-installation timings are reported separately.
 """
 
 import argparse
@@ -21,6 +21,7 @@ import numpy as np
 import pyarrow as pa
 
 from barca import _batch, _duckdb
+from barca._artifacts import serialize_hashed
 
 
 def main():
@@ -30,6 +31,7 @@ def main():
     parser.add_argument("--columns", type=int, default=40)
     parser.add_argument("--keys", type=int, default=16)
     parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--grouped", action="store_true")
     args = parser.parse_args()
     source = subprocess.check_output(["git", "show", f"{args.baseline}:python/barca/_batch.py"])
     rng = np.random.default_rng(1192)
@@ -40,9 +42,12 @@ def main():
             **{f"v{i}": rng.integers(0, 100, args.rows) for i in range(args.columns)},
         }
     )
+    if args.grouped:
+        table = table.sort_by([("k", "ascending")])
     con = _duckdb.connection()
     con.execute("SET threads=4")
-    samples = {"all_columns": [], "partition_key_only": []}
+    samples = {"baseline": [], "current": []}
+    installed = {name: [] for name in samples}
     with tempfile.TemporaryDirectory(prefix="barca-key-order-") as directory:
         root = Path(directory)
         module_path = root / "baseline.py"
@@ -51,7 +56,7 @@ def main():
         baseline = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(baseline)
         for run in range(args.runs + 1):
-            variants = [("all_columns", baseline), ("partition_key_only", _batch)]
+            variants = [("baseline", baseline), ("current", _batch)]
             if run % 2:
                 variants.reverse()
             for name, module in variants:
@@ -60,16 +65,25 @@ def main():
                 result = module.split(table, keys, ["k"], staging)
                 seconds = time.perf_counter() - start
                 assert len(result) == args.keys
-                assert (
-                    sum(
-                        con.read_parquet(value[1]).count("*").fetchall()[0][0]
-                        for value in result.values()
-                    )
-                    == args.rows
-                )
+                total_rows = 0
+                install_start = time.perf_counter()
+                for key, value in result.items():
+                    native, prewritten = module.key_result(value, None)
+                    path = root / f"{name}-{key}.parquet"
+                    if prewritten is not None:
+                        shutil.copyfile(prewritten, path)
+                    else:
+                        serialize_hashed(native, str(path), "parquet")
+                install_seconds = time.perf_counter() - install_start
+                for key in result:
+                    path = root / f"{name}-{key}.parquet"
+                    total_rows += con.read_parquet(str(path)).count("*").fetchall()[0][0]
+                    path.unlink()
+                assert total_rows == args.rows
                 if run:  # discard one warm-up per variant
                     samples[name].append(seconds)
-                shutil.rmtree(staging)
+                    installed[name].append(seconds + install_seconds)
+                shutil.rmtree(staging, ignore_errors=True)
     print(
         json.dumps(
             {
@@ -83,16 +97,24 @@ def main():
                 "current_source_sha256": hashlib.sha256(
                     Path("python/barca/_batch.py").read_bytes()
                 ).hexdigest(),
+                "native_slices_source_sha256": hashlib.sha256(
+                    Path("python/barca/_batch_slices.py").read_bytes()
+                ).hexdigest(),
                 "duckdb": duckdb.__version__,
                 "threads": 4,
                 "rows": args.rows,
                 "value_columns": args.columns,
                 "keys": args.keys,
+                "grouped": args.grouped,
+                "split_and_install_seconds": installed,
+                "split_and_install_median_seconds": {
+                    name: statistics.median(times) for name, times in installed.items()
+                },
                 "split_seconds": samples,
                 "median_seconds": {
                     name: statistics.median(times) for name, times in samples.items()
                 },
-                "scope": "split only; one shared Fedora host; no artifact installation or remote upload",
+                "scope": "split and local artifact serialization/copy measured separately; excludes remote upload",
             },
             indent=2,
         )

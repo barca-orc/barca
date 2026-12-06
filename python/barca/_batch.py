@@ -300,6 +300,14 @@ def unbind() -> None:
 last_split: dict[str, float] = {}
 
 
+class _EmptyTable:
+    """One native empty table shared by the absent keys of a call."""
+
+    def __init__(self, value: Any, path: Path):
+        self.value = value
+        self.path = path
+
+
 def split(
     result,
     keys: list,
@@ -315,11 +323,13 @@ def split(
     (``extra_keys="drop"``, #668) what was returned for keys outside the call is left out
     instead, with a warning that says how many keys.
 
-    A DuckDB relation (and a polars or Arrow table) is written by DuckDB with
+    Native tables with string/integer dimensions use native per-key views; contiguous
+    runs share value buffers. Other Arrow/Polars tables and a DuckDB relation use DuckDB
+    with
     ``COPY ... PARTITION_BY`` into ``staging``: such a key's value is ``("parquet", [files])``.
     Rows are grouped by partition key only. ``sort_by`` (the step's ``sort_by=``, #1184)
     additionally orders rows within each key when given. ``profile`` is a file DuckDB's
-    JSON profile of that copy is written to (#1183).
+    JSON profile of that copy is written to, or native split metadata (#1183).
     """
     last_split.clear()
     wanted = {_norm(k, dims): k for k in keys}
@@ -351,6 +361,51 @@ def split(
             f"{'s' if len(dims) > 1 else ''} {', '.join(dims)}, and it has no column "
             f"{', '.join(missing)} (its columns: {', '.join(columns)})"
         )
+    if (
+        kind in ("pandas", "polars", "pyarrow")
+        and (kind == "pandas" or not sort_by)
+        and (kind != "pandas" or profile is None)
+    ):
+        from barca._batch_slices import split_table
+
+        if kind == "polars" and type(result).__name__ == "LazyFrame":
+            result = result.collect()
+        sliced = split_table(result, kind, dims)
+        if sliced is not None:
+            extra = [key for key in sliced.values if key not in wanted]
+            _outside(extra, wanted, dims, drop_extra, "rows")
+            out = {key: value for key, value in sliced.values.items() if key in wanted}
+            empty_count = len(wanted) - len(out)
+            if empty_count:
+                staging.mkdir(parents=True, exist_ok=True)
+                empty = _EmptyTable(sliced.empty, staging / "__empty.parquet")
+                for key in wanted:
+                    out.setdefault(key, empty)
+            last_split.update(
+                copy_seconds=0.0,
+                reorder_seconds=0.0,
+                reordered_keys=0,
+                empty_keys=empty_count,
+                query_calls=0,
+            )
+            if profile is not None:
+                import json
+
+                profile.parent.mkdir(parents=True, exist_ok=True)
+                profile.write_text(
+                    json.dumps(
+                        {
+                            "backend": "native_table_slices",
+                            "library": kind,
+                            "rows": len(result),
+                            "keys": len(wanted),
+                            "empty_keys": empty_count,
+                            "value_buffers_copied": sliced.copied,
+                        },
+                        indent=2,
+                    )
+                )
+            return out
     if kind == "pandas":
         return _split_pandas(result, dims, wanted, drop_extra)
     if sort_by:
@@ -673,7 +728,7 @@ def _split_duckdb(
 
 def is_empty_key(value: Any) -> bool:
     """Whether `split` gave this key the call's one empty table (the key had no rows)."""
-    return (
+    return isinstance(value, _EmptyTable) or (
         isinstance(value, tuple)
         and len(value) == 2
         and value[0] == "parquet"
@@ -682,15 +737,18 @@ def is_empty_key(value: Any) -> bool:
     )
 
 
-def _encode_empty(empty: str) -> tuple[str, int, str]:
-    """The call's empty table (`__empty.parquet`, the split's) encoded as an artifact of it
-    is, as `_materialize` would encode the relation over it: (file, size, SHA-256)."""
-    import duckdb
-
+def _encode_empty(empty: str | _EmptyTable) -> tuple[str, int, str]:
+    """Encode the call's empty table once, with its native artifact writer."""
     from barca._artifacts import serialize_hashed
 
-    encoded = str(Path(empty).with_name("__empty-encoded.parquet"))
-    size, digest = serialize_hashed(duckdb.read_parquet([empty]), encoded, "parquet")
+    if isinstance(empty, _EmptyTable):
+        value, path = empty.value, empty.path
+    else:
+        import duckdb
+
+        value, path = duckdb.read_parquet([empty]), Path(empty)
+    encoded = str(path.with_name("__empty-encoded.parquet"))
+    size, digest = serialize_hashed(value, encoded, "parquet")
     return encoded, size, digest
 
 
@@ -698,6 +756,8 @@ def key_result(value: Any, explicit: str | None) -> tuple[Any, str | None]:
     """One key's value as `split` left it: the value itself, or, for a key DuckDB wrote to
     parquet, `(None, file)` when that file can be installed as the artifact as it is, else a
     relation over the files."""
+    if isinstance(value, _EmptyTable):
+        return value.value, None
     if not (isinstance(value, tuple) and len(value) == 2 and value[0] == "parquet"):
         return value, None
     files = value[1]
@@ -747,6 +807,7 @@ def write_keys(
     # first key with no rows.
     empty_encoded: tuple[str, int, str] | None = None
     copies = 0
+    empty_left = sum(is_empty_key(values.get(_norm(key, batch.dims))) for key in batch.keys)
     for k, text, st in zip(batch.keys, batch.texts, steps, strict=True):
         node_id = st["node_id"]
         n_key = _norm(k, batch.dims)
@@ -762,12 +823,22 @@ def write_keys(
             facts = None
             if is_empty_key(value) and explicit in (None, "parquet"):
                 at.phase = _failure.WRITE_OUTPUT
+                empty_path = value.path if isinstance(value, _EmptyTable) else Path(value[1][0])
                 if empty_encoded is None:
-                    empty_encoded = _encode_empty(value[1][0])
+                    empty_encoded = _encode_empty(
+                        value if isinstance(value, _EmptyTable) else str(empty_path)
+                    )
+                    # The native path has no source file. A DuckDB empty file is no longer
+                    # needed once its one artifact encoding has finished.
+                    empty_path.unlink(missing_ok=True)
                 # The encoded bytes, installed as this key's artifact.
                 copies += 1
-                prewritten = str(Path(value[1][0]).with_name(f"__empty-{copies}.parquet"))
+                prewritten = str(empty_path.with_name(f"__empty-{copies}.parquet"))
                 shutil.copyfile(empty_encoded[0], prewritten)
+                empty_left -= 1
+                if empty_left == 0:
+                    # The last report can stop the worker before its call cleanup runs.
+                    Path(empty_encoded[0]).unlink()
                 facts = (empty_encoded[1], empty_encoded[2], 0)
                 value = None
             else:

@@ -72,7 +72,7 @@ def _default_artifact_dir() -> str:
 
 
 def _batch_profile_path(node: str, call_id: str) -> Path | None:
-    """Where DuckDB's profile of this batched call's split is written (#1183), when
+    """Where this batched call's split profile is written (#1183), when
     `BARCA_BATCH_PROFILE` names the node: its id (`file.py:fn`), its function name, or `all`.
     One file per call, under `.barca/profiles/`; barca does not delete them."""
     wanted = [w.strip() for w in os.environ.get("BARCA_BATCH_PROFILE", "").split(",")]
@@ -1038,7 +1038,14 @@ def _run_daemon_call(
         if profile is not None and profile.is_file():
             # On stderr and, recorded by hand (a captured `[barca]` line is not), in the
             # call's log.
-            line = f"[barca] batch:{base} DuckDB profile of the split: {profile}"
+            from barca._artifacts import dataframe_library
+
+            label = (
+                "DuckDB profile of the split"
+                if dataframe_library(result) == "duckdb"
+                else "split profile"
+            )
+            line = f"[barca] batch:{base} {label}: {profile}"
             print(line, file=sys.stderr, flush=True)
             _runtime.emit_log(log_id, line, "stderr")
 

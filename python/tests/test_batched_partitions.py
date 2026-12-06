@@ -1814,3 +1814,50 @@ def test_a_key_whose_input_failed_is_skipped_and_the_rest_of_the_batched_node_ra
     assert fixed.returncode == 0, fixed.stderr
     assert sorted(json.loads(fixed.stdout)["final_output"]) == [f"key=k{i}" for i in range(4)]
     assert (tmp_path / "calls.txt").read_text().splitlines() == ['["k2"]']
+
+
+@pytest.mark.parametrize("library", ["pyarrow", "polars"])
+def test_native_split_profile_and_empty_keys_reach_the_worker(tmp_path, library):
+    import pyarrow.parquet as pq
+
+    constructor = "pa.table" if library == "pyarrow" else "pl.DataFrame"
+    write(
+        tmp_path,
+        f"""
+        import pyarrow as pa
+        import polars as pl
+        from barca import asset, partitions
+
+        @asset(partitions={{"k": partitions(["a", "b", "empty"])}}, batch="all")
+        def rows(k: list[str]):
+            return {constructor}({{"k": ["a", "a", "b"], "value": [9, 2, 7]}})
+    """,
+    )
+    proc = barca(
+        tmp_path,
+        "get",
+        "rows",
+        "pipeline.py",
+        "--json",
+        env=env() | {"BARCA_BATCH_PROFILE": "rows"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    profiles = list((tmp_path / ".barca/profiles").glob("*-rows-*.json"))
+    assert len(profiles) == 1
+    profile = json.loads(profiles[0].read_text())
+    assert profile == {
+        "backend": "native_table_slices",
+        "library": library,
+        "rows": 3,
+        "keys": 3,
+        "empty_keys": 1,
+        "value_buffers_copied": False,
+    }
+    assert f"split profile: {profiles[0]}" in proc.stderr
+    logs = run(tmp_path, "logs", json.loads(proc.stdout)["run_id"]).stdout
+    assert f"split profile: {profiles[0]}" in logs
+    artifacts = key_artifacts(tmp_path, "rows")
+    assert len(artifacts) == 3
+    tables = [pq.read_table(path) for path in artifacts.values()]
+    assert sorted(table.num_rows for table in tables) == [0, 1, 2]
+    assert all(table.column_names == ["k", "value"] for table in tables)
