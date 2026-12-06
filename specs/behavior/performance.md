@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 21. Status: measured regression budgets and approved targets, separated below.
+Specification version: 22. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -364,8 +364,17 @@ observation is recorded in project metadata or artifacts. Conformance:
 `concurrent_requests_and_duplicate_ids_do_not_evaluate_again_or_overwrite_success`,
 `test_polled_sources_are_predicted_in_windows_with_the_same_report`,
 `test_failed_polled_source_preserves_the_same_prediction_and_records_nothing`, and
-`test_polled_source_is_evaluated_once_when_windows_continue_or_retry` (repeated source keys
-continue in windows; keys whose display id cannot be read back retry).
+`test_polled_source_is_evaluated_once_for_repeated_and_opaque_keys`.
+
+A key whose display id parses as a different coordinate still uses windows. Change
+explanations preserve the ordinary predictor's parsed-key behavior: complete disk-backed
+input indexes supply an exact aligned token and refresh/stale evidence when present,
+otherwise the whole-input component and first refresh/stale root; dictionary source value digests have lazy on-disk key lookups. These indexes
+never add all input hashes or source values to the current decision window. Input indexes
+are released at the phase boundary. Conformance:
+`indexed_components_choose_the_exact_id_before_the_whole_input`,
+`parsed_key_lookups_are_byte_exact_and_do_not_replace_the_read_window`,
+`test_keys_a_step_id_does_not_read_back`, and `python/tests/test_predict_opaque_windows.py`.
 
 The prediction holds every key, as before:
 
@@ -376,8 +385,8 @@ The prediction holds every key, as before:
   ledger (`[server]`);
 - where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
   outside the compact read), `barca sql`'s membership, `barca get --cached`;
-- when a window meets something it does not add up (a key whose display id cannot be parsed back to the same key): the
-  prediction starts again holding every key, and reports the same.
+- when a window meets an unsupported decision, the prediction starts again holding every
+  key and reports the same.
 
 With a remote store a `partitions_from` node below a sensor or asset source is reported `partitions_unknown`
 by a local `status` or dry run (the source's recorded value is named by a store URI), so

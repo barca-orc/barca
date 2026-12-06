@@ -188,13 +188,24 @@ pub(crate) async fn since_last_success(
     state: &DecideState,
     display_id: &str,
 ) -> Option<Vec<String>> {
+    since_last_success_components(cache, display_id, || {
+        step_components(dag, state, display_id)
+    })
+    .await
+}
+
+/// Compare a bounded predictor's indexed components with the same recorded row.
+pub(crate) async fn since_last_success_components(
+    cache: Option<&crate::cache::CacheReader>,
+    display_id: &str,
+    current: impl FnOnce() -> Option<BTreeMap<String, String>>,
+) -> Option<Vec<String>> {
     let cache = cache?;
     if cache.ledger().is_some() {
         return None;
     }
     let recorded = barca_db::db::last_success_components(cache, display_id).await?;
-    let current = step_components(dag, state, display_id)?;
-    diff(&recorded, &current)
+    diff(&recorded, &current()?)
 }
 
 /// The words for a list of changed components: the first, and how many more.

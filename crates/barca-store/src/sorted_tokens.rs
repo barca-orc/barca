@@ -37,17 +37,22 @@ impl SortedTokens {
         block_on(connection.execute_batch(
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-128; \
              PRAGMA mmap_size=0; PRAGMA temp_store=FILE; \
-             CREATE TABLE tokens (id BLOB PRIMARY KEY, token BLOB NOT NULL) WITHOUT ROWID; \
+             CREATE TABLE tokens (id BLOB PRIMARY KEY, token BLOB NOT NULL, ordinal INTEGER NOT NULL) WITHOUT ROWID; \
              CREATE INDEX token_order ON tokens(token, id); BEGIN;",
         ))
         .map_err(scratch)?;
-        let insert = block_on(connection.prepare("INSERT OR REPLACE INTO tokens VALUES (?1, ?2)"))
-            .map_err(scratch)?;
-        for entry in entries {
+        let insert =
+            block_on(connection.prepare("INSERT OR REPLACE INTO tokens VALUES (?1, ?2, ?3)"))
+                .map_err(scratch)?;
+        for (ordinal, entry) in entries.into_iter().enumerate() {
             let (id, token) = entry?;
             insert.reset();
-            block_on(insert.execute(libsql::params![id.into_bytes(), token.to_vec()]))
-                .map_err(scratch)?;
+            block_on(insert.execute(libsql::params![
+                id.into_bytes(),
+                token.to_vec(),
+                ordinal as i64
+            ]))
+            .map_err(scratch)?;
         }
         drop(insert);
         block_on(connection.execute_batch("COMMIT")).map_err(scratch)?;
@@ -80,6 +85,40 @@ impl SortedTokens {
     /// The short digest of tokens joined by newlines in display-id order, absent when empty.
     pub fn component(&self) -> Option<&str> {
         self.component.as_deref()
+    }
+
+    /// The last position for an exact display id, matching map replacement semantics.
+    pub fn position(&self, id: &str) -> Result<Option<usize>, BarcaError> {
+        let connection = self.connection.lock().map_err(scratch)?;
+        let mut rows = block_on(connection.query(
+            "SELECT ordinal FROM tokens WHERE id = ?1",
+            [id.as_bytes().to_vec()],
+        ))
+        .map_err(scratch)?;
+        block_on(rows.next())
+            .map_err(scratch)?
+            .map(|row| row.get::<i64>(0).map(|at| at as usize).map_err(scratch))
+            .transpose()
+    }
+
+    /// Explanation precedence matches the held map: an exact aligned id when present,
+    /// otherwise the complete input in display-id order.
+    pub fn component_for(&self, aligned: Option<&str>) -> Result<Option<String>, BarcaError> {
+        if let Some(id) = aligned {
+            let connection = self.connection.lock().map_err(scratch)?;
+            let mut rows = block_on(connection.query(
+                "SELECT token FROM tokens WHERE id = ?1",
+                [id.as_bytes().to_vec()],
+            ))
+            .map_err(scratch)?;
+            if let Some(row) = block_on(rows.next()).map_err(scratch)? {
+                let token: Vec<u8> = row.get(0).map_err(scratch)?;
+                return Ok(Some(barca_model::hash::short_digest(
+                    barca_model::hash::hex(&token).as_bytes(),
+                )));
+            }
+        }
+        Ok(self.component.clone())
     }
 
     /// A separate bounded cursor per reader. Equal tokens are not deduplicated.
@@ -154,6 +193,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn indexed_components_choose_the_exact_id_before_the_whole_input() {
+        let index = SortedTokens::build([
+            Ok(("f:a[k=x]".into(), [1; 32])),
+            Ok(("f:a[k=x\0]".into(), [2; 32])),
+        ])
+        .unwrap();
+        for (id, byte) in [("f:a[k=x]", 1), ("f:a[k=x\0]", 2)] {
+            let expected =
+                barca_model::hash::short_digest(barca_model::hash::hex(&[byte; 32]).as_bytes());
+            assert_eq!(index.component_for(Some(id)).unwrap(), Some(expected));
+        }
+        for id in [None, Some("absent")] {
+            assert_eq!(
+                index.component_for(id).unwrap().as_deref(),
+                index.component()
+            );
+        }
+        let empty = SortedTokens::build([]).unwrap();
+        assert!(empty.component_for(Some("absent")).unwrap().is_none());
+    }
+
+    #[test]
     fn repeated_ids_replace_tokens_while_distinct_ids_keep_equal_tokens() {
         let index = SortedTokens::build([
             Ok(("a".into(), [1; 32])),
@@ -161,6 +222,9 @@ mod tests {
             Ok(("a".into(), [2; 32])),
         ])
         .unwrap();
+        assert_eq!(index.position("a").unwrap(), Some(2));
+        assert_eq!(index.position("b").unwrap(), Some(1));
+        assert_eq!(index.position("absent").unwrap(), None);
         assert_eq!(
             index.iter().collect::<Result<Vec<_>, _>>().unwrap(),
             vec![barca_model::hash::hex(&[2; 32]); 2]

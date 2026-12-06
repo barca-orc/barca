@@ -1540,21 +1540,26 @@ async fn predict_chunk(
                 if !missing.is_empty() && !unknown {
                     // What changed is told from a key's display id read back
                     // ([`crate::changes`]), and a key the id does not read back as itself
-                    // (one ending in `]`, say) is told against every key of its inputs.
+                    // (one ending in `]`, say) may read another aligned key or every input
+                    // key. Indexed components preserve that rule outside the window.
                     let read_back = |pk: &barca_model::PartitionKey| {
                         let id = pk.display_id(&step.step_id.base);
                         let parsed = barca_model::StepId::parse(&id);
                         parsed.base_id() == base && parsed.partition.suffix() == pk.suffix()
                     };
                     if found.first.is_none() {
-                        if !read_back(&missing[0]) {
-                            return Err(streamed.stop("a key its step id does not read back"));
-                        }
                         let id = missing[0].display_id(&step.step_id.base);
-                        found.first = Some(
+                        found.first = Some(if read_back(&missing[0]) {
                             crate::changes::since_last_success(ctx.cache, ctx.dag, ctx.state, &id)
-                                .await,
-                        );
+                                .await
+                        } else {
+                            let current =
+                                streamed.explanation_components(ctx.dag, ctx.state, base, &id)?;
+                            crate::changes::since_last_success_components(ctx.cache, &id, || {
+                                current
+                            })
+                            .await
+                        });
                     }
                     let before = std::mem::take(&mut found.listed);
                     found.listed = barca_store::results::key_preview(
@@ -1565,14 +1570,19 @@ async fn predict_chunk(
                         if !found.listed.contains(&suffix) {
                             continue;
                         }
-                        if !read_back(pk) {
-                            return Err(streamed.stop("a key its step id does not read back"));
-                        }
                         let id = pk.display_id(&step.step_id.base);
-                        if let Some(changed) =
+                        let changed = if read_back(pk) {
                             crate::changes::since_last_success(ctx.cache, ctx.dag, ctx.state, &id)
                                 .await
-                        {
+                        } else {
+                            let current =
+                                streamed.explanation_components(ctx.dag, ctx.state, base, &id)?;
+                            crate::changes::since_last_success_components(ctx.cache, &id, || {
+                                current
+                            })
+                            .await
+                        };
+                        if let Some(changed) = changed {
                             found.changed.insert(suffix, changed);
                         }
                     }

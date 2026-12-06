@@ -408,8 +408,8 @@ def test_a_task_waits_on_a_failed_evaluated_sensor_even_when_forced(tmp_path):
     assert files_under(tmp_path / ".barca") == before
 
 
-@pytest.mark.parametrize(("keys", "retry"), [(["a", "a", "b"], False), (["a]", "b"], True)])
-def test_polled_source_is_evaluated_once_when_windows_continue_or_retry(tmp_path, keys, retry):
+@pytest.mark.parametrize("keys", [["a", "a", "b"], ["a]", "b"]])
+def test_polled_source_is_evaluated_once_for_repeated_and_opaque_keys(tmp_path, keys):
     from .test_predict_windows import scrub
 
     write_module(
@@ -446,5 +446,5 @@ def test_polled_source_is_evaluated_once_when_windows_continue_or_retry(tmp_path
         assert (tmp_path / "calls").read_text().splitlines() == ["source"]
         assert not (tmp_path / ".barca").exists()
         if window != "0":
-            assert ("windows stopped" in proc.stderr) == retry
+            assert "windows stopped" not in proc.stderr
     assert documents[0] == documents[1]

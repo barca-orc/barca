@@ -325,8 +325,8 @@ def second(k: str, first: str) -> str:
 
 def test_keys_a_step_id_does_not_read_back(tmp_path):
     """What changed for a key is told from its step id read back, which a key ending in `]`
-    or holding `,name=` is not: such a key is told against every key of its inputs, so a
-    prediction that meets one holds every key. The answer is the same."""
+    or holding `,name=` is not: such a key can be told against every key of its inputs.
+    Indexed explanations preserve that answer without retaining the full domain."""
     project = tmp_path / "odd"
     project.mkdir()
     (project / "barca.toml").write_text("")
@@ -336,10 +336,10 @@ def test_keys_a_step_id_does_not_read_back(tmp_path):
         ("status", "pipeline.py", "--json"),
         ("get", "pipeline.py", "--dry-run", "--json"),
     )
-    same(project, commands, windowed=False, stops=True)
+    same(project, commands, windowed=True)
     edit(project, 'first + "!"', 'first + "?"')
-    same(project, commands, windowed=False, stops=True)
-    document, _ = read(project, commands[1], "2", "4096", stops=True)
+    same(project, commands, windowed=True)
+    document, _ = read(project, commands[1], "2", "4096")
     second = next(step for step in document["steps"] if step["id"].endswith(":second"))
     assert second["changed"] == ["code"]
     assert all(changed == ["code"] for changed in second["partitions"]["changed"].values())

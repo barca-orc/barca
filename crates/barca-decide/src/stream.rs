@@ -49,6 +49,8 @@ pub(crate) struct Node {
     keys: barca_store::source_domain::SourceDomain,
     bindings: Vec<Option<Binding>>,
     literal: bool,
+    /// Digests committed across windows; complete indexes never read unwritten slots.
+    written: usize,
     /// Each key's run hash, once decided.
     digests: barca_store::digest_slots::DigestSlice,
     /// The keys whose cached result a run would compute again: their artifact is gone and
@@ -439,6 +441,11 @@ pub(crate) struct Streamed {
     /// A source's keys by its artifact's path.
     sources: HashMap<String, Arc<barca_store::source_index::SourceIndex>>,
     literals: HashMap<[u8; 32], Arc<barca_store::source_index::SourceIndex>>,
+    /// Lazy exact-id token/position indexes for parsed keys, released each phase.
+    indexed_inputs: HashMap<String, Arc<barca_store::sorted_tokens::SortedTokens>>,
+    /// Additional parsed identities and whole-input roots held only for the current window.
+    extra_inputs: Vec<String>,
+    extra_roots: Vec<String>,
     /// Set when the prediction cannot go on a window at a time: the caller predicts again,
     /// holding every key.
     stopped: Arc<AtomicBool>,
@@ -466,6 +473,9 @@ impl Streamed {
             positions: Default::default(),
             sources: HashMap::new(),
             literals: HashMap::new(),
+            indexed_inputs: HashMap::new(),
+            extra_inputs: Vec::new(),
+            extra_roots: Vec::new(),
             stopped,
             needs: Needs::default(),
             reads: Default::default(),
@@ -655,6 +665,7 @@ impl Streamed {
                 template,
                 bindings,
                 literal,
+                written: 0,
                 digests: self.digests.allocate(keys.len())?,
                 lost: self.positions.allocate(keys.len())?,
                 will_run: self.positions.allocate(keys.len())?,
@@ -749,10 +760,89 @@ impl Streamed {
         order.into_iter().filter_map(|i| slots[i].take()).collect()
     }
 
+    /// The ordinary explanation parses display ids. Preserve its direct/aligned/whole
+    /// input precedence even when parsing changes the key, using complete disk indexes.
+    pub(crate) fn explanation_components(
+        &mut self,
+        dag: &Dag,
+        state: &DecideState,
+        base: &str,
+        id: &str,
+    ) -> Result<Option<BTreeMap<String, String>>, BarcaError> {
+        let Some(mut current) = crate::changes::step_components(dag, state, id) else {
+            return Ok(None);
+        };
+        let parsed = barca_model::StepId::parse(id);
+        if parsed.base_id() != base {
+            return Ok(Some(current));
+        }
+        let definition = dag.get_node(base).expect("planned node");
+        for up in definition
+            .resolved_inputs
+            .values()
+            .chain(definition.resolved_collected.values())
+        {
+            let Some(input) = self.nodes.get(up) else {
+                continue;
+            };
+            if state.run_hashes().contains_key(up) {
+                continue;
+            }
+            if !self.indexed_inputs.contains_key(up) {
+                if input.written != input.len() {
+                    return Err(self.stop("an explanation reads an unfinished input"));
+                }
+                let index = barca_store::sorted_tokens::SortedTokens::build(
+                    (0..input.len()).map(|at| Ok((input.id(at)?, input.digests.get(at)?))),
+                )?;
+                self.indexed_inputs.insert(up.clone(), index);
+            }
+            let aligned = (!parsed.partition.is_empty()).then(|| parsed.partition.display_id(up));
+            let label = format!("input {up}");
+            current.remove(&label);
+            if let Some(component) = self.indexed_inputs[up].component_for(aligned.as_deref())? {
+                current.insert(label, component);
+            }
+        }
+        if let Some(node) = self.nodes.get(base) {
+            let mut cleared = HashSet::new();
+            for (at, (dim, source)) in node.keys.dimensions().enumerate() {
+                let Some(binding) = node.bindings[at]
+                    .as_ref()
+                    .filter(|binding| binding.param.is_some())
+                else {
+                    continue;
+                };
+                let label = format!("value {}", binding.source_id);
+                if cleared.insert(&binding.source_id) {
+                    current.remove(&label);
+                }
+                let Some(key) = parsed.partition.get(dim) else {
+                    continue;
+                };
+                let Some(digest) = source.digest_for(key)? else {
+                    continue;
+                };
+                let run_hash = if crate::cache::is_cutoff(dag, &binding.source_id) {
+                    "cutoff"
+                } else {
+                    state
+                        .run_hashes()
+                        .get(&binding.source_id)
+                        .map(String::as_str)
+                        .unwrap_or("")
+                };
+                let token = barca_model::keyed::token(run_hash, &barca_model::hash::hex(&digest));
+                current.insert(label, barca_model::hash::short_digest(token.as_bytes()));
+            }
+        }
+        Ok(Some(current))
+    }
+
     /// Before `range` of `base` is decided: put the run hashes it is hashed against, the same
     /// keys of the streamed nodes it reads, in `state`.
     pub(crate) fn hold_inputs(
-        &self,
+        &mut self,
         state: &mut DecideState,
         base: &str,
         range: std::ops::Range<usize>,
@@ -773,6 +863,44 @@ impl Streamed {
             }
             for i in range.clone() {
                 let id = input.id(i)?;
+                let parsed = barca_model::StepId::parse(&id);
+                if parsed.partition.display_id(up) != id {
+                    if !self.indexed_inputs.contains_key(up) {
+                        if input.written != input.len() {
+                            return Err(self.stop("a parsed key reads an unfinished input"));
+                        }
+                        let index = barca_store::sorted_tokens::SortedTokens::build(
+                            (0..input.len()).map(|at| Ok((input.id(at)?, input.digests.get(at)?))),
+                        )?;
+                        self.indexed_inputs.insert(up.to_string(), index);
+                    }
+                    let aligned = parsed.partition.display_id(up);
+                    if let Some(at) = self.indexed_inputs[up].position(&aligned)? {
+                        state.hold_hash(aligned.clone(), input.hash(at)?);
+                        if let Some(root) = input.stale.get(at)? {
+                            state.stale_cached.insert(aligned.clone(), root);
+                        }
+                        if let Some(root) = input.refreshed.get(at)? {
+                            state.refreshed_ids.insert(aligned.clone());
+                            state.cascade_roots.insert(aligned.clone(), root);
+                        }
+                        self.extra_inputs.push(aligned);
+                    }
+                    if !self.extra_roots.iter().any(|known| known == up) {
+                        if let Some((_, root)) = &input.refreshed.first {
+                            state.whole_refresh.insert(up.to_string(), root.clone());
+                        }
+                        let first = match (&input.refreshed.first, &input.stale.first) {
+                            (Some(refresh), Some(stale)) if refresh.0 <= stale.0 => Some(refresh),
+                            (_, Some(stale)) => Some(stale),
+                            (refresh, None) => refresh.as_ref(),
+                        };
+                        if let Some((_, root)) = first {
+                            state.whole_stale.insert(up.to_string(), root.clone());
+                        }
+                        self.extra_roots.push(up.to_string());
+                    }
+                }
                 state.hold_hash(id.clone(), input.hash(i)?);
                 if let Some(root) = input.stale.get(i)? {
                     state.stale_cached.insert(id.clone(), root);
@@ -810,10 +938,14 @@ impl Streamed {
                 };
                 digests.push(digest);
                 state.release_hash(&id);
-                stale.push(state.stale_cached.remove(&id));
-                refreshed.push(state.cascade_roots.remove(&id));
-                state.refreshed_ids.remove(&id);
+                stale.push(state.stale_cached.get(&id).cloned());
+                refreshed.push(state.cascade_roots.get(&id).cloned());
                 ids.push(id);
+            }
+            for id in &ids {
+                state.stale_cached.remove(id);
+                state.cascade_roots.remove(id);
+                state.refreshed_ids.remove(id);
             }
             for up in node.template.inputs.values().map(|up| base_of(up)) {
                 if let Some(input) = self.nodes.get(up) {
@@ -827,8 +959,21 @@ impl Streamed {
                 }
             }
         }
+        for id in std::mem::take(&mut self.extra_inputs) {
+            state.release_hash(&id);
+            state.stale_cached.remove(&id);
+            state.cascade_roots.remove(&id);
+            state.refreshed_ids.remove(&id);
+        }
+        for up in std::mem::take(&mut self.extra_roots) {
+            if !self.held.contains(&up) {
+                state.whole_stale.remove(&up);
+                state.whole_refresh.remove(&up);
+            }
+        }
         let node = self.nodes.get_mut(base).expect("found above");
         node.digests.write(range.start, &digests)?;
+        node.written += range.len();
         node.stale
             .save(&self.digests, node.len(), range.start, &ids, stale)?;
         node.refreshed
@@ -890,6 +1035,7 @@ impl Streamed {
     }
 
     pub(crate) fn release_all(&mut self, state: &mut DecideState) {
+        self.indexed_inputs.clear();
         for base in std::mem::take(&mut self.held) {
             state.release_fan_in(&base);
             state.whole_stale.remove(&base);

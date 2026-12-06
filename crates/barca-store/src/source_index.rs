@@ -23,6 +23,7 @@ struct State {
     connection: libsql::Connection,
     start: usize,
     entries: Vec<Entry>,
+    lookup: bool,
 }
 
 pub struct SourceIndex {
@@ -176,6 +177,7 @@ impl SourceIndex {
                 connection,
                 start: 0,
                 entries: Vec::new(),
+                lookup: false,
             }),
             _directory: directory,
             len,
@@ -198,6 +200,31 @@ impl SourceIndex {
 
     pub fn has_repeated_key(&self) -> bool {
         self.repeated
+    }
+
+    /// An explanation can read a parsed key outside the current window. Build the key
+    /// lookup lazily on disk; this never replaces or expands the sequential read cache.
+    pub fn digest_for(&self, key: &str) -> Result<Option<[u8; 32]>, BarcaError> {
+        let mut state = self.state.lock().map_err(scratch)?;
+        if !state.lookup {
+            block_on(
+                state
+                    .connection
+                    .execute_batch("CREATE INDEX key_lookup ON entries(key)"),
+            )
+            .map_err(scratch)?;
+            state.lookup = true;
+        }
+        let mut rows = block_on(state.connection.query(
+            "SELECT key, digest FROM entries WHERE key = ?1 ORDER BY id LIMIT 1",
+            [key.as_bytes().to_vec()],
+        ))
+        .map_err(scratch)?;
+        block_on(rows.next())
+            .map_err(scratch)?
+            .map(decode)
+            .transpose()
+            .map(|entry| entry.and_then(|entry| entry.digest))
     }
 
     /// Read one entry without replacing the sequential read window. A compound domain
@@ -335,6 +362,25 @@ mod tests {
                 hashes.get(key).cloned()
             );
         }
+    }
+
+    #[test]
+    fn parsed_key_lookups_are_byte_exact_and_do_not_replace_the_read_window() {
+        let index = SourceIndex::read(br#"{"x":1,"x\u0000":2,"x]":3}"#.as_slice())
+            .unwrap()
+            .unwrap();
+        index.entry(0).unwrap();
+        for (at, key) in ["x", "x\0", "x]"].iter().enumerate() {
+            assert_eq!(
+                index.digest_for(key).unwrap(),
+                index.entry(at).unwrap().digest
+            );
+        }
+        assert!(index.digest_for("absent").unwrap().is_none());
+        let state = index.state.lock().unwrap();
+        assert_eq!(state.start, 0);
+        assert_eq!(state.entries.len(), 3);
+        assert!(state.lookup);
     }
 
     #[test]
