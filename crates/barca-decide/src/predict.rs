@@ -377,8 +377,12 @@ async fn explain_dag_once(
     let t0 = std::time::Instant::now();
     let mut targets = resolve_targets(dag, target_names, command_label)?;
     // The `Manual` nodes a real run would read as they are, and the cone it would plan.
-    let Planned { cone, pinned, .. } =
-        pin_manual(dag, &mut targets, cfg, &policy, rules, file_args).await?;
+    let Planned {
+        cone,
+        pinned,
+        user_pins,
+        ..
+    } = pin_manual(dag, &mut targets, cfg, &policy, rules, file_args).await?;
     let target_ids: Vec<&str> = targets.iter().map(|(_, id)| id.as_str()).collect();
     let pool_size = sizing_for(cfg, None).pool_size;
     let config = ResourceConfig {
@@ -485,6 +489,7 @@ async fn explain_dag_once(
 
     let mut state = DecideState::default();
     state.pinned = pinned;
+    state.use_pin_snapshot(user_pins.clone());
     // A dry run executes nothing, so it cannot know what a sensor will return. It predicts with
     // each sensor's last recorded output (#183); a consumer of a sensor with none is unknown.
     // A `Manual` asset it would refresh is predicted the same way (#548).
@@ -544,10 +549,6 @@ async fn explain_dag_once(
     let mut failed_below: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut poll_seconds = 0.0;
 
-    let user_pins: Vec<db::AssetPin> = match &cache {
-        Some(cache) => db::pins_on(cache.conn()).await?.into_values().collect(),
-        None => Vec::new(),
-    };
     if has_ranges && !user_pins.is_empty() {
         if let Some((_, stopped)) = &by_window {
             stopped.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -793,7 +794,7 @@ struct Prediction<'a> {
     /// The nodes decided a window of keys at a time, when the prediction does that.
     stream: Option<&'a mut Streamed>,
     targets: &'a [&'a str],
-    user_pins: &'a [db::AssetPin],
+    user_pins: &'a barca_store::pins::Snapshot,
     dag: &'a Dag,
     policy: &'a CachePolicy,
     cache: Option<&'a crate::cache::CacheReader>,
@@ -901,7 +902,7 @@ async fn predict_steps(
         phase_ref
     } else {
         pruned = phase_ref.clone();
-        barca_store::pins::prune_expanded_inputs(ctx.dag, &mut pruned, ctx.targets, ctx.user_pins);
+        barca_store::pins::prune_expanded_inputs(ctx.dag, &mut pruned, ctx.targets, ctx.user_pins)?;
         &pruned
     };
     ctx.state.register_phase(phase_ref);
@@ -1138,7 +1139,7 @@ async fn predict_step(
                 ctx.state,
                 &step,
                 &decision,
-                ctx.user_pins,
+                ctx.user_pins.get(step.step_id.base_id())?.as_ref(),
             )
             .await;
             if let Some(found) = found {

@@ -73,7 +73,7 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
-- Partition cache decisions keep the command's pin roster in disposable disk storage and read only the current keys, instead of retaining a second complete pin map in memory. Pin pruning and prediction fallbacks remain unchanged (#656, partial).
+- Request preparation, pin pruning and partition cache decisions share one immutable pin roster in disposable disk storage and read only base-node or current-key pins. Pruning retains only the current coordinate's graph walk. Expanded plan membership, decided pin outputs and the user-pin prediction fallback remain unbounded (#656, partial).
 - Record finished partition scheduling estimates with progress and release their exact in-memory histories, while retaining active retry and sibling priors. Unwritten estimates still reach terminal persistence (#655).
 - Avoid per-key readiness maps and copied key suffixes when an ordinary/count domain's inputs are already settled; consume its owned key locations through the same bounded preparation windows (#655).
 - Limit ordinary and count-cut key-preparation fragments to one execution window while preserving complete fixed/label groups and count calls across fragments (#655). Full-domain registration and retained decisions remain unbounded.

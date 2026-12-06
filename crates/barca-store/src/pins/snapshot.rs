@@ -20,6 +20,11 @@ fn scratch(error: impl std::fmt::Display) -> BarcaError {
 }
 
 impl Snapshot {
+    /// Whether the captured roster has no pins.
+    pub fn is_empty(&self) -> bool {
+        self.disk.is_none()
+    }
+
     /// Read pins through their metadata owner, retaining rows only on disposable disk.
     pub async fn read(connection: &libsql::Connection) -> Result<Self, BarcaError> {
         let mut snapshot = Self::default();

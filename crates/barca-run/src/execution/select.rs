@@ -397,7 +397,7 @@ pub(super) async fn expand_and_decide<'p>(
             expanded,
             &targets,
             &session.prepared.user_pins,
-        );
+        )?;
     }
     let phase_ref = expanded_phase.as_ref().unwrap_or(phase);
     // The whole key set of each asset with a dataset sink, before the cache drops the keys

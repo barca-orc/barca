@@ -26,7 +26,7 @@ async fn existing_cache(
 /// error; under a tick it blocks the targets that read it instead, which are moved to the
 /// returned list. Stale ones get a note on stderr (not under a tick).
 pub struct Planned<'a> {
-    pub user_pins: Vec<db::AssetPin>,
+    pub user_pins: std::sync::Arc<barca_store::pins::Snapshot>,
     pub cone: Option<Vec<&'a str>>,
     pub pinned: HashMap<String, crate::freshness::Pin>,
     pub blocked: Vec<(String, TargetOutcome)>,
@@ -54,8 +54,16 @@ pub async fn pin_manual<'a>(
     rules: &crate::freshness::RunRules,
     file_args: &[String],
 ) -> Result<Planned<'a>, BarcaError> {
+    // Do not keep the metadata lock while pause handling opens its own reader below.
+    let user_pins = {
+        let cache = existing_cache(cfg).await?;
+        std::sync::Arc::new(match &cache {
+            Some(cache) => barca_store::pins::Snapshot::read(cache.conn()).await?,
+            None => barca_store::pins::Snapshot::default(),
+        })
+    };
     let mut planned = Planned {
-        user_pins: Vec::new(),
+        user_pins,
         cone: None,
         pinned: HashMap::new(),
         blocked: Vec::new(),
@@ -90,13 +98,15 @@ pub async fn pin_manual<'a>(
         }
     }
     let cache = existing_cache(cfg).await?;
-    // Assets pinned with `barca pin`: read as their pinned materialization by every run.
-    let user = match &cache {
-        Some(cache) => db::pins_on(cache.conn()).await?,
-        None => Default::default(),
-    };
+    // Graph traversal only asks about base node pins. Partition pins remain on disk and
+    // are resolved after expansion; they must not stop traversal of the whole base node.
+    let mut user = std::collections::BTreeMap::new();
+    for id in dag.topo_order() {
+        if let Some(pin) = planned.user_pins.get(id)? {
+            user.insert(id.to_owned(), pin);
+        }
+    }
     let user_ids: HashSet<String> = user.keys().cloned().collect();
-    planned.user_pins = user.values().cloned().collect();
     if !rules.pin_manual && user.is_empty() && planned.paused.is_empty() {
         return Ok(planned);
     }
@@ -227,4 +237,45 @@ pub async fn pin_manual<'a>(
     planned.cone = Some(cone);
     planned.pinned = pins.pinned;
     Ok(planned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capturing_pins_releases_the_metadata_lock_before_pause_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut cfg = barca_model::config::resolve_in(None, directory.path()).unwrap();
+        cfg.db_path = directory.path().join("metadata.db").display().to_string();
+        db::init_db(&cfg.db_path).await.unwrap();
+        let dag = barca_python::link::build(
+            &barca_python::parse::extract_nodes(
+                "from barca import asset\n@asset()\ndef one():\n    return 1\n",
+                "p.py",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut rules = RunRules::request();
+        rules.hold_paused = true;
+        let mut targets = vec![("one".to_owned(), "p.py:one".to_owned())];
+        let planned = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            pin_manual(
+                &dag,
+                &mut targets,
+                &cfg,
+                &CachePolicy::CacheAware,
+                &rules,
+                &[],
+            ),
+        )
+        .await
+        .expect("pin capture must not keep a lock that pause reads need")
+        .unwrap();
+        assert!(planned.user_pins.is_empty());
+        assert!(planned.paused.is_empty());
+        assert_eq!(targets.len(), 1);
+    }
 }

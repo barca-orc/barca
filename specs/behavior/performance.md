@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 26. Status: measured regression budgets and approved targets, separated below.
+Specification version: 27. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -415,6 +415,17 @@ Conformance: `selected_range_plans_preserve_the_prefiltered_chunk_layout`,
 `a_selected_static_product_is_planned_without_materializing_either_domain`,
 `projected_axes_keep_source_order_duplicate_positions_and_value_digests`, and
 `projection_crosses_read_windows_and_propagates_scratch_failures`.
+
+Each preparation attempt copies pin policy once through the metadata owner into disposable SQLite
+storage (128 KiB page cache, mapping disabled), rather than retaining a complete pin roster
+in preparation, pruning and cache-decision maps. Graph traversal loads base-node pins only;
+expanded-key decisions and pruning read exact display IDs from the shared immutable snapshot. A full-held retry captures a new snapshot.
+Pruning memoizes only the current coordinate's graph walk, clearing it before the next key.
+Scratch errors propagate instead of becoming absent pins. This does not yet remove the
+user-pin prediction fallback, expanded plan membership, or retained decided-pin outputs.
+Conformance: `snapshot_retains_chosen_versions_and_removes_its_scratch`,
+`demand_keeps_only_the_current_coordinates_and_respects_other_paths`, and
+`python/tests/test_partition_pins.py`.
 
 The prediction holds every key, as before:
 

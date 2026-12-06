@@ -261,14 +261,13 @@ pub(crate) async fn read_as_held(
     state: &mut DecideState,
     step: &barca_compile::planner::StreamStep,
     decision: &Decision,
-    user_pins: &[db::AssetPin],
+    pin: Option<&db::AssetPin>,
 ) -> Option<ReadAsIs> {
     if !step.partition_keys.is_empty() || !step.step_id.partition.is_empty() {
         return None;
     }
     let cache = cache?;
     let base = step.step_id.base_id();
-    let pin = user_pins.iter().find(|p| p.node_id == base);
     let (run_hash, output) = match pin {
         Some(pin) => (
             pin.run_hash.clone(),
@@ -389,6 +388,11 @@ pub(crate) struct KeyedHashes {
 }
 
 impl DecideState {
+    /// Use the request's immutable pin policy for every expanded window.
+    pub fn use_pin_snapshot(&mut self, pins: std::sync::Arc<barca_store::pins::Snapshot>) {
+        self.partition_pins = Some(pins);
+    }
+
     /// The token a dict source's value adds to the run hash of `partition` (a partition key's
     /// dimensions) of step `base`, by source id. Empty for a step without a dict source.
     pub(crate) fn keyed_tokens(
@@ -1484,7 +1488,7 @@ pub async fn refresh_scope(
     plan: &barca_compile::planner::ExecutionPlan,
     cache: &CacheReader,
     held: &HashMap<String, crate::pin::Pin>,
-    pins: &[db::AssetPin],
+    pins: &barca_store::pins::Snapshot,
     selection: Option<&barca_compile::selection::PartitionSelection>,
 ) -> Result<Vec<String>, barca_model::BarcaError> {
     if matches!(policy, CachePolicy::CacheAware) {
@@ -1605,10 +1609,7 @@ pub async fn refresh_scope(
             continue;
         }
         for (step, id) in candidates {
-            if pins
-                .iter()
-                .any(|pin| pin.node_id == base || pin.node_id == id)
-            {
+            if pins.get(base)?.is_some() || pins.get(&id)?.is_some() {
                 continue;
             }
             if let Some(reason) = refresh_reason(
