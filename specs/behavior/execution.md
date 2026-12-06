@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 21. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 22. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -141,13 +141,16 @@ first. Readers permitted by the existing in-step rule are reconsidered once ever
 held/cached; whole-result reads still wait for completion.
 Dynamic reader domains expand after their membership sources are available, with normal
 artifact recovery, selection and pin rules, before any per-key cache decision. An empty
-domain follows the normal no-keys decision path. Multi-key grouping and first-window loading
-still retain the waits identified below. A reader with static keys of its own can start beside a loaded ordinary
-producer only when its requested keys are covered; an absent key retains the completed
-producer's whole-result fallback. Conformance:
+domain follows the normal no-keys decision path.
+Unbatched and `batch=1` aligned readers can prepare their own keys after the first producer
+window is loaded. Folded inputs still require settled values; ordinary inputs require held
+items and known hashes. Later windows wake coverage checks. Ordinary same-phase chains keep
+their existing combined loads. Multi-key grouping retains the stronger waits described below;
+an absent aligned key retains the completed producer's whole-result fallback. Conformance:
 [`test_what_each_reader_of_a_whole_result_waits_for`](../../python/tests/test_phase_barriers.py),
 [`test_key_readiness.py`](../../python/tests/test_key_readiness.py),
-[`test_folded_key_readiness.py`](../../python/tests/test_folded_key_readiness.py).
+[`test_folded_key_readiness.py`](../../python/tests/test_folded_key_readiness.py) and
+[`test_first_window_readiness.py`](../../python/tests/test_first_window_readiness.py).
 
 A batched node is loaded that way, beside the input it reads key for key, when its calls do not
 depend on which of its other keys run: a call per key (`batch=1`), one call for every key
@@ -169,10 +172,12 @@ in windows, is grouped as before: `strict` once every key of its input is over, 
 every key decided to run when its phase is loaded.
 
 A node loaded in windows ([performance](performance.md), "Cold runs over many keys") has only
-some of its steps with the coordinator until its last window is loaded. What reads it in step
-from a later phase is loaded beside it from then on: a key whose input's key is recorded reads
-the record, and a key whose input's key the coordinator still holds waits for it there. Such a
-reader is itself loaded in windows when it is large, the keys that wait for a held step first.
+some of its steps held until its last window loads. Indexed aligned readers admit keys from
+the first window once each own input is held or settled. Other readers require coverage of
+their complete requested domain, and whole-load call constraints still apply. A recorded
+input is read from the record; a held input is ordered by the coordinator. A reader's own
+large dispatch puts every key waiting for a held input in its first window, since nothing
+loaded after releasing that input could wait on it.
 
 A step's run hash, cache verdict, keys and calls do not depend on which phase it is in, nor on
 what else was running when it was prepared.

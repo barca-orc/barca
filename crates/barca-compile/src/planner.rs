@@ -478,8 +478,8 @@ pub fn reads_loaded_in_step(dag: &Dag, up: &str, down: &str) -> bool {
     !barca_model::dag::folds_output(dag, up) && reads_key_shape(dag, up, down)
 }
 
-/// A partitioned data read that can be resolved by its exact key once that key's folded
-/// value is available. This does not permit hashing before the observation is settled.
+/// A partitioned data read that can be resolved by its exact key once its ordinary input
+/// is held or its folded value settles. This does not permit hashing an unsettled observation.
 pub fn reads_settled_key(dag: &Dag, up: &str, down: &str) -> bool {
     dag.get_node(down)
         .is_some_and(|n| !n.decl.partitions.is_empty())

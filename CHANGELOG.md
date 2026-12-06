@@ -108,13 +108,17 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- Aligned unbatched and `batch=1` readers can prepare their own keys from a producer's first
+  loaded window, including dynamically supplied reader domains (#1192). Later windows wake
+  coverage checks; whole-result reads and call-grouping constraints retain their waits.
+
 - **Aligned readers of partitioned sensors, Manual assets and cutoff assets decide ready keys
   independently (#1192).** Reader keys may be static or supplied by `partitions_from`;
   missing membership artifacts recover before expansion. Unbatched and `batch=1` readers
   fold each completed observation before its cache decision, so an unrelated slow key does not hold the reader or an
   ordinary aligned chain below it. Full-domain registration preserves hash completeness;
   failures block their own keys and cancellation keeps completed keys reusable. Multi-key
-  calls and first-window overlap still retain their existing waits.
+  calls still retain their existing waits.
 
 - **A reader with static keys can start on a completed key of a derived-key input (#1192).**
   Once the producer is loaded and holds every requested key, matching dimension names

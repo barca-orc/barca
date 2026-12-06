@@ -224,6 +224,9 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
     // the returned output is loaded after its batch's steps are read), and a batch computing
     // a lost input again (`recompute`) is left out: its nodes are not results yet.
     let mut open = OpenNodes::default();
+    // Producers whose later windows are not held yet. Ordinary whole-domain readers
+    // must prove coverage; the same-phase fast path assumes a complete load.
+    let mut partial = std::collections::HashSet::new();
     let stop_at_earliest = |stop_at: &mut Option<usize>, phase: usize| {
         *stop_at = Some(stop_at.map_or(phase, |p| p.min(phase)));
     };
@@ -352,16 +355,16 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                                 .chain(batch.later.keys())
                                 .map(String::as_str)
                                 .collect();
-                            // A dispatch loaded in windows has only some of its steps in the
-                            // coordinator: what reads its nodes in step is loaded beside it
-                            // once its last window is in (`Advanced::Window`), or when they
-                            // are over.
+                            // Key preparation gates each reader key against actual held items,
+                            // so it can start from the first window. Other readers still pass
+                            // the full-domain coverage check; count-cut calls require a whole load.
                             let windowed = !batch.windowed.is_empty();
+                            partial.extend(batch.windowed.iter().cloned());
                             for node in &batch.nodes {
                                 if !loaded.contains(node) {
                                     frontier.finish(node);
-                                } else if !windowed {
-                                    frontier.loaded(node, true);
+                                } else {
+                                    frontier.loaded(node, !windowed);
                                 }
                             }
                         }
@@ -375,6 +378,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                         if batch.windows.is_empty() && !batch.recompute && batch.fragment.is_none()
                         {
                             for node in &batch.nodes {
+                                partial.remove(*node);
                                 frontier.loaded(node, false);
                             }
                         }
@@ -415,6 +419,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                     return true;
                 }
                 if !keyed.contains(up)
+                    && !partial.contains(up)
                     && barca_compile::planner::reads_in_step(&prepared.dag, up, down)
                 {
                     return true;

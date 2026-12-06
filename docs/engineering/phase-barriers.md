@@ -258,23 +258,20 @@ once, not the number of nodes.
   leaves: a slow early key holds every later call; `strict` groups still wait for the whole
   input; a step cut by count in one planned phase with its input keeps the calls made at
   load, with a failed key counted off its call rather than moving the later keys.
-- **A reader of a windowed node: from its last window.** #655 loads a dispatch of more than
+- **A reader of a windowed node: from its proven keys.** #655 loads a dispatch of more than
   10,000 steps in windows and releases each when it is read, so for most of the node's run
   the coordinator holds only some of its keys, and a reader loaded then would find nothing to
-  wait for. The frontier is told a windowed node is loaded when its last window is
-  (`Advanced::Window`, `Frontier::loaded(id, whole = false)`): from then on each key of the
-  node is either recorded (`results.outputs`, so the reader is given it as an input of an
+  wait for. The frontier now announces the first window, and indexed key preparation
+  waits for each reader key's held input or settled value. Other readers still prove their
+  full requested coverage. After the last window, each key of the node is either recorded
+  (`results.outputs`, so the reader is given it as an input of an
   earlier phase, or dropped for a failed key when it is prepared) or held (the reader's key
   depends on the item, `Coordinator::holds`). The reader's own load is cut with
   `window::split_beside`: every step that reads a held item goes in the first window, since a
   held item is released with its load and nothing loaded later could wait for it; the other
   windows read records only, and their nodes are read without waiting for the windowed node
-  to be over (`Batch::reads_recorded`). What is left: the reader does not start with the
-  node's *first* window. That needs the reader loaded window by window in step with the
-  node's (its keys of a window loaded with or after that window, before the window is
-  released), which is a second kind of load order in `drive_phases`; not done. A reader whose
-  calls are cut by count is cut over one load (`settle_deferred`), so it still waits for a
-  windowed node to be over (`frontier::InStep::Whole`).
+  to be over (`Batch::reads_recorded`). Multi-key readers still prepare as a whole under
+  their coverage and grouping rules; indexed per-call preparation remains unfinished.
 - **Recovery inside a batch.** The steps prepared together with the step that found its input
   missing wait while it is computed again, also those that do not read it: the recomputation
   is queued in front of the whole batch. Splitting the batch at that point (the readers of the
@@ -323,5 +320,12 @@ Dynamic reader domains use a separate domain-expansion result from `select_work`
 sources retain normal seeding, artifact fetch/recompute, selection, pin pruning, sink membership
 and progress reconciliation. Data inputs are not seeded or hashed during this stage. The full
 resolved domain then enters the same indexed key preparation as static readers. Empty domains
-retain the ordinary no-keys decision path. Multi-key calls and lockstep first-window loading
-are still unfinished.
+retain the ordinary no-keys decision path.
+
+The first producer window now announces held inputs. Aligned readers with a declaration
+that prevents a combined ordinary load enter indexed preparation, as do folded readers and
+their descendants. Each key waits for its own held item or settled value. A later window
+reconsiders full-coverage readers without weakening whole-load call constraints. Ordinary
+same-phase chains keep their combined dispatch. The causal first-window fixture failed in
+5.57 seconds before this extension; it blocks two initial windows on unrelated keys while a
+reader of one available key completes. Multi-key calls remain unfinished.

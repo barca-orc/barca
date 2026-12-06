@@ -14,6 +14,7 @@ test_decorator_arguments.py
 test_decorator_names_not_barcas.py
 test_dry_run_poll_sensors.py
 test_errors.py
+test_first_window_readiness.py
 test_folded_key_readiness.py
 test_get_output_shape.py
 test_helper_hashing.py

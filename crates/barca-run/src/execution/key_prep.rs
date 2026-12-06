@@ -76,7 +76,9 @@ impl<'p> KeyPrep<'p> {
         for down in dag.order_for(eligible_nodes.iter().map(String::as_str)) {
             if dag.upstream(down).into_iter().any(|up| {
                 barca_compile::planner::reads_settled_key(dag, up, down)
-                    && (barca_model::dag::folds_output(dag, up) || candidates.contains(up))
+                    && (barca_model::dag::folds_output(dag, up)
+                        || candidates.contains(up)
+                        || !barca_compile::planner::reads_in_step(dag, up, down))
             }) {
                 candidates.insert(down.to_owned());
             }
