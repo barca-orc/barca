@@ -1,0 +1,424 @@
+{
+  "source_commit": "1ddd30408b83cd1cfa2309abffd5671b9a47c6dc",
+  "binary_sha256": "a5ddfc419edba4d07f39e820da77b580406e3f76c7987c4b2b1bd324eee5c541",
+  "profile": "fast",
+  "date": "2026-12-06",
+  "host": "shared Fedora, 32 logical CPUs, 62 GiB RAM",
+  "load_at_start": [
+    1.50927734375,
+    2.06494140625,
+    2.90234375
+  ],
+  "command": "TMPDIR=/var/tmp PERF_GATE_DIR=OWNED_DIR BARCA_BIN=PRIVATE_BINARY PATH=PRIVATE_VENV_BIN:$PATH python scripts/perf-gate.py",
+  "scope": "All nine existing gates after prediction and store-pack integration. Backend correctness is covered separately by 58 pack tests; these gates are not a remote-pack benchmark or proof of the complete #655 bound.",
+  "initial_run": {
+    "result": "failed: trivial RSS exceeded its unchanged limit on both attempts",
+    "checks": [
+      {
+        "check": "trivial",
+        "runs": 15,
+        "wall_ms_median": 49.5,
+        "wall_ms_range": [
+          44.8,
+          57.1
+        ],
+        "coordinator_cpu_ms_median": 11.6,
+        "coordinator_peak_kib_max": 22508,
+        "limits": {
+          "wall_ms_median": 100.0,
+          "coordinator_cpu_ms_median": 25.0,
+          "coordinator_peak_kib_max": 19531
+        }
+      },
+      {
+        "check": "trivial",
+        "runs": 15,
+        "wall_ms_median": 47.9,
+        "wall_ms_range": [
+          44.8,
+          72.8
+        ],
+        "coordinator_cpu_ms_median": 11.6,
+        "coordinator_peak_kib_max": 22652,
+        "limits": {
+          "wall_ms_median": 100.0,
+          "coordinator_cpu_ms_median": 25.0,
+          "coordinator_peak_kib_max": 19531
+        },
+        "second_attempt": true
+      },
+      {
+        "check": "worker_start",
+        "runs": 25,
+        "worker_cpu_ms_median": 28.0,
+        "python_cpu_ms_median": 10.6,
+        "limits": {
+          "cpu_ratio": 4.7
+        },
+        "cpu_ratio": 2.63
+      },
+      {
+        "check": "fan_out",
+        "steps": 160,
+        "workers": 8,
+        "sleep_ms": 50,
+        "limits": {
+          "busiest_worker": 1.15,
+          "worker_ms_per_step_ratio": 1.25,
+          "coordinator_cpu_us_per_step": 800.0
+        },
+        "busiest_worker_steps": [
+          20,
+          20
+        ],
+        "busiest_worker": 1.0,
+        "worker_ms_per_step": [
+          52.0,
+          51.8
+        ],
+        "worker_ms_per_step_ratio": 1.04,
+        "coordinator_cpu_us_per_step": 396.3
+      },
+      {
+        "check": "incremental",
+        "keys": "5000",
+        "seconds": 1.5,
+        "warm_runs": 4,
+        "coordinator_cpu_ms_max": 17.934,
+        "coordinator_peak_kib_max": 19260,
+        "wall_s_max": 0.065,
+        "limits": {
+          "coordinator_cpu_ms": 40.0,
+          "coordinator_peak_kib": 19531
+        }
+      },
+      {
+        "check": "history",
+        "keys": 300,
+        "rows": 60000,
+        "plan_reasons_ms": [
+          1.4,
+          1.3,
+          1.3
+        ],
+        "limits": {
+          "plan_reasons_ms_median": 25.0
+        },
+        "plan_reasons_ms_median": 1.3
+      },
+      {
+        "check": "unpartitioned",
+        "nodes": 20000,
+        "base_nodes": 2000,
+        "seconds": 24.7,
+        "wall_s": 21.7,
+        "limits": {
+          "work_per_node": 10.0,
+          "cpu_per_node_ratio": 4.0
+        },
+        "work_per_node": [
+          4.98,
+          5.0
+        ],
+        "cpu_us_per_node_base": 63.7,
+        "cpu_us_per_node_first_quarter": 98.1,
+        "cpu_us_per_node": 94.5,
+        "cpu_per_node_ratio": 1.54
+      },
+      {
+        "check": "noop",
+        "keys": 100,
+        "base_keys": 10,
+        "runs": 7,
+        "limits": {
+          "identities": 80,
+          "peak_growth_kib": 2048,
+          "cpu_ratio": 1.75,
+          "wall_ms_median": 1000.0
+        },
+        "seconds": 6.1,
+        "steps": [
+          1727,
+          15047
+        ],
+        "identities_max": 42,
+        "wall_ms_median": 144.6,
+        "coordinator_cpu_ms_median": [
+          70.2,
+          61.8
+        ],
+        "coordinator_peak_kib_min": [
+          25340,
+          25652
+        ],
+        "peak_growth_kib": 312,
+        "cpu_ratio": 0.88
+      },
+      {
+        "check": "inspection",
+        "keys": 20000,
+        "limits": {
+          "peak_kib": 32768,
+          "wall_ms": 3000.0,
+          "keys_held": 16,
+          "predicted_peak_kib": 65536
+        },
+        "seed_seconds": 5.4,
+        "wall_ms": [
+          225.4,
+          196.7
+        ],
+        "peak_kib": [
+          23768,
+          24056
+        ],
+        "expanded": [
+          false,
+          false
+        ],
+        "predicted_wall_ms": [
+          369.4,
+          206.9
+        ],
+        "predicted_peak_kib": [
+          26488,
+          41520
+        ],
+        "keys_held": [
+          1,
+          1
+        ],
+        "windows": [
+          16,
+          16
+        ],
+        "hashes_after_a_window": [
+          1,
+          1
+        ]
+      },
+      {
+        "check": "cold",
+        "keys": [
+          5000,
+          50000
+        ],
+        "steps": [
+          10001,
+          100001
+        ],
+        "coordinator_peak_kib": [
+          86592,
+          338844
+        ],
+        "kib_per_step": 2.8,
+        "wall_s": 10.7,
+        "limits": {
+          "kib_per_step": 3.8
+        }
+      }
+    ]
+  },
+  "unchanged_source_recheck": {
+    "result": "all nine budgets met",
+    "checks": [
+      {
+        "check": "trivial",
+        "runs": 15,
+        "wall_ms_median": 47.5,
+        "wall_ms_range": [
+          44.3,
+          56.6
+        ],
+        "coordinator_cpu_ms_median": 12.0,
+        "coordinator_peak_kib_max": 18196,
+        "limits": {
+          "wall_ms_median": 100.0,
+          "coordinator_cpu_ms_median": 25.0,
+          "coordinator_peak_kib_max": 19531
+        }
+      },
+      {
+        "check": "worker_start",
+        "runs": 25,
+        "worker_cpu_ms_median": 27.4,
+        "python_cpu_ms_median": 11.3,
+        "limits": {
+          "cpu_ratio": 4.7
+        },
+        "cpu_ratio": 2.41
+      },
+      {
+        "check": "fan_out",
+        "steps": 160,
+        "workers": 8,
+        "sleep_ms": 50,
+        "limits": {
+          "busiest_worker": 1.15,
+          "worker_ms_per_step_ratio": 1.25,
+          "coordinator_cpu_us_per_step": 800.0
+        },
+        "busiest_worker_steps": [
+          20,
+          20
+        ],
+        "busiest_worker": 1.0,
+        "worker_ms_per_step": [
+          51.8,
+          51.6
+        ],
+        "worker_ms_per_step_ratio": 1.04,
+        "coordinator_cpu_us_per_step": 383.6
+      },
+      {
+        "check": "incremental",
+        "keys": "5000",
+        "seconds": 1.6,
+        "warm_runs": 4,
+        "coordinator_cpu_ms_max": 14.966,
+        "coordinator_peak_kib_max": 18712,
+        "wall_s_max": 0.064,
+        "limits": {
+          "coordinator_cpu_ms": 40.0,
+          "coordinator_peak_kib": 19531
+        }
+      },
+      {
+        "check": "history",
+        "keys": 300,
+        "rows": 60000,
+        "plan_reasons_ms": [
+          1.4,
+          1.2,
+          1.3
+        ],
+        "limits": {
+          "plan_reasons_ms_median": 25.0
+        },
+        "plan_reasons_ms_median": 1.3
+      },
+      {
+        "check": "unpartitioned",
+        "nodes": 20000,
+        "base_nodes": 2000,
+        "seconds": 34.0,
+        "wall_s": 27.8,
+        "limits": {
+          "work_per_node": 10.0,
+          "cpu_per_node_ratio": 4.0
+        },
+        "work_per_node": [
+          4.98,
+          5.0
+        ],
+        "cpu_us_per_node_base": 56.0,
+        "cpu_us_per_node_first_quarter": 96.9,
+        "cpu_us_per_node": 99.1,
+        "cpu_per_node_ratio": 1.73
+      },
+      {
+        "check": "noop",
+        "keys": 100,
+        "base_keys": 10,
+        "runs": 7,
+        "limits": {
+          "identities": 80,
+          "peak_growth_kib": 2048,
+          "cpu_ratio": 1.75,
+          "wall_ms_median": 1000.0
+        },
+        "seconds": 6.1,
+        "steps": [
+          1727,
+          15047
+        ],
+        "identities_max": 42,
+        "wall_ms_median": 145.9,
+        "coordinator_cpu_ms_median": [
+          73.9,
+          64.9
+        ],
+        "coordinator_peak_kib_min": [
+          24916,
+          25736
+        ],
+        "peak_growth_kib": 820,
+        "cpu_ratio": 0.88
+      },
+      {
+        "check": "inspection",
+        "keys": 20000,
+        "limits": {
+          "peak_kib": 32768,
+          "wall_ms": 3000.0,
+          "keys_held": 16,
+          "predicted_peak_kib": 65536
+        },
+        "seed_seconds": 5.6,
+        "wall_ms": [
+          203.1,
+          234.1
+        ],
+        "peak_kib": [
+          24212,
+          23752
+        ],
+        "expanded": [
+          false,
+          false
+        ],
+        "predicted_wall_ms": [
+          377.2,
+          221.6
+        ],
+        "predicted_peak_kib": [
+          27076,
+          42104
+        ],
+        "keys_held": [
+          1,
+          1
+        ],
+        "windows": [
+          16,
+          16
+        ],
+        "hashes_after_a_window": [
+          1,
+          1
+        ]
+      },
+      {
+        "check": "cold",
+        "keys": [
+          5000,
+          50000
+        ],
+        "steps": [
+          10001,
+          100001
+        ],
+        "coordinator_peak_kib": [
+          88196,
+          326420
+        ],
+        "kib_per_step": 2.65,
+        "wall_s": 11.1,
+        "limits": {
+          "kib_per_step": 3.8
+        }
+      }
+    ]
+  },
+  "diagnosis": {
+    "cause": "not established; do not call the initial overrun fixed",
+    "changes": "No source, binary or limit changes between runs. Isolated full-size trivial probes passed. Launcher ballast, low-priority scheduling and task-owned executable file-cache probes did not reproduce the overrun.",
+    "raw_probe_logs": {
+      "barca-060-trivial-rss-probe.log": "parent current 18264\n{\"label\": \"current\", \"ok\": true, \"row\": {\"check\": \"trivial\", \"runs\": 3, \"wall_ms_median\": 47.8, \"wall_ms_range\": [47.5, 48.1], \"coordinator_cpu_ms_median\": 13.3, \"coordinator_peak_kib_max\": 17920, \"limits\": {\"wall_ms_median\": 100.0, \"coordinator_cpu_ms_median\": 25.0, \"coordinator_peak_kib_max\": 19531}}}\nparent baseline 18536\n{\"label\": \"baseline\", \"ok\": true, \"row\": {\"check\": \"trivial\", \"runs\": 3, \"wall_ms_median\": 50.2, \"wall_ms_range\": [47.4, 52.7], \"coordinator_cpu_ms_median\": 12.9, \"coordinator_peak_kib_max\": 17636, \"limits\": {\"wall_ms_median\": 100.0, \"coordinator_cpu_ms_median\": 25.0, \"coordinator_peak_kib_max\": 19531}}}\nparent with ballast 69480\n{\"label\": \"current-ballast\", \"ok\": true, \"row\": {\"check\": \"trivial\", \"runs\": 3, \"wall_ms_median\": 47.6, \"wall_ms_range\": [47.2, 48.9], \"coordinator_cpu_ms_median\": 11.4, \"coordinator_peak_kib_max\": 18248, \"limits\": {\"wall_ms_median\": 100.0, \"coordinator_cpu_ms_median\": 25.0, \"coordinator_peak_kib_max\": 19531}}}\n",
+      "barca-060-trivial-rss-pairs.log": "{\"label\": \"current\", \"ok\": true, \"row\": {\"check\": \"trivial\", \"runs\": 15, \"wall_ms_median\": 52.5, \"wall_ms_range\": [47.1, 57.7], \"coordinator_cpu_ms_median\": 13.3, \"coordinator_peak_kib_max\": 18244, \"limits\": {\"wall_ms_median\": 100.0, \"coordinator_cpu_ms_median\": 25.0, \"coordinator_peak_kib_max\": 19531}}, \"peaks\": [17920, 17924, 17980, 17792, 18048, 17704, 17836, 17772, 17828, 17936, 18136, 18128, 17796, 18244, 18200]}\n{\"label\": \"baseline\", \"ok\": true, \"row\": {\"check\": \"trivial\", \"runs\": 15, \"wall_ms_median\": 51.8, \"wall_ms_range\": [47.9, 55.0], \"coordinator_cpu_ms_median\": 13.1, \"coordinator_peak_kib_max\": 17788, \"limits\": {\"wall_ms_median\": 100.0, \"coordinator_cpu_ms_median\": 25.0, \"coordinator_peak_kib_max\": 19531}}, \"peaks\": [17432, 17696, 17616, 17784, 17644, 17632, 17460, 17696, 17564, 17680, 17788, 17716, 17644, 17536, 17716]}\n",
+      "barca-060-trivial-priority-probe.log": "{\"label\": \"current\", \"ok\": true, \"row\": {\"check\": \"trivial\", \"runs\": 15, \"wall_ms_median\": 48.1, \"wall_ms_range\": [46.7, 55.7], \"coordinator_cpu_ms_median\": 11.5, \"coordinator_peak_kib_max\": 18316, \"limits\": {\"wall_ms_median\": 100.0, \"coordinator_cpu_ms_median\": 25.0, \"coordinator_peak_kib_max\": 19531}}}\n{\"label\": \"baseline\", \"ok\": true, \"row\": {\"check\": \"trivial\", \"runs\": 15, \"wall_ms_median\": 51.0, \"wall_ms_range\": [45.9, 55.1], \"coordinator_cpu_ms_median\": 12.5, \"coordinator_peak_kib_max\": 17776, \"limits\": {\"wall_ms_median\": 100.0, \"coordinator_cpu_ms_median\": 25.0, \"coordinator_peak_kib_max\": 19531}}}\nsame pinned binary: True\n",
+      "barca-060-trivial-file-cache-probe.log": "{\"label\": \"current\", \"state\": \"warm_file\", \"ok\": true, \"row\": {\"check\": \"trivial\", \"runs\": 15, \"wall_ms_median\": 49.7, \"wall_ms_range\": [44.9, 52.8], \"coordinator_cpu_ms_median\": 13.0, \"coordinator_peak_kib_max\": 18304, \"limits\": {\"wall_ms_median\": 100.0, \"coordinator_cpu_ms_median\": 25.0, \"coordinator_peak_kib_max\": 19531}}}\n{\"label\": \"current\", \"state\": \"discard_file_cache\", \"ok\": true, \"row\": {\"check\": \"trivial\", \"runs\": 15, \"wall_ms_median\": 52.4, \"wall_ms_range\": [46.6, 61.1], \"coordinator_cpu_ms_median\": 12.9, \"coordinator_peak_kib_max\": 18188, \"limits\": {\"wall_ms_median\": 100.0, \"coordinator_cpu_ms_median\": 25.0, \"coordinator_peak_kib_max\": 19531}}}\n{\"label\": \"baseline\", \"state\": \"warm_file\", \"ok\": true, \"row\": {\"check\": \"trivial\", \"runs\": 15, \"wall_ms_median\": 49.4, \"wall_ms_range\": [47.1, 54.7], \"coordinator_cpu_ms_median\": 13.3, \"coordinator_peak_kib_max\": 17900, \"limits\": {\"wall_ms_median\": 100.0, \"coordinator_cpu_ms_median\": 25.0, \"coordinator_peak_kib_max\": 19531}}}\n{\"label\": \"baseline\", \"state\": \"discard_file_cache\", \"ok\": true, \"row\": {\"check\": \"trivial\", \"runs\": 15, \"wall_ms_median\": 53.0, \"wall_ms_range\": [48.0, 66.7], \"coordinator_cpu_ms_median\": 13.3, \"coordinator_peak_kib_max\": 17848, \"limits\": {\"wall_ms_median\": 100.0, \"coordinator_cpu_ms_median\": 25.0, \"coordinator_peak_kib_max\": 19531}}}\n"
+    },
+    "baseline_scope": "The older 0.59 private binary is a diagnostic control, not a paired pack-performance claim."
+  }
+}
