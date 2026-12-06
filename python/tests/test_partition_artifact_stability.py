@@ -1,4 +1,4 @@
-"""Equivalent table partitions keep their bytes and do not invalidate cutoff consumers."""
+"""Explicit sort_by stabilizes partition bytes and preserves cutoff consumers."""
 
 import json
 import os
@@ -31,7 +31,7 @@ def leaf_keys(result: dict) -> int:
 
 @pytest.mark.parametrize("kind", ["duckdb", "arrow", "polars"])
 @pytest.mark.parametrize("serializer", ["parquet", "csv"])
-def test_table_row_order_does_not_invalidate_unchanged_partitions(tmp_path, kind, serializer):
+def test_explicit_row_order_does_not_invalidate_unchanged_partitions(tmp_path, kind, serializer):
     returns = {
         "duckdb": "return rows",
         "arrow": "return rows.to_arrow_table()",
@@ -49,7 +49,7 @@ from barca import asset, partitions, partitions_from
 HERE = Path(__file__).parent
 duckdb.sql("SET threads=4")
 
-@asset(partitions={{"account": partitions(["a", "b", "c"])}}, batch="all", cutoff=True, serializer={serializer!r})
+@asset(partitions={{"account": partitions(["a", "b", "c"])}}, batch="all", sort_by=["item_id"], cutoff=True, serializer={serializer!r})
 def source(account: list[str]):
     direction = "DESC" if (HERE / "reverse.txt").read_text() == "true" else "ASC"
     rows = duckdb.sql("""
@@ -61,7 +61,7 @@ def source(account: list[str]):
     rows = rows.project("account, item_id, CASE WHEN account = 'a' AND item_id = 1 THEN value + " + str(edit) + " ELSE value END AS value")
     {returns[kind]}
 
-@asset(partitions={{"account": partitions_from(source)}}, batch="all")
+@asset(partitions={{"account": partitions_from(source)}}, batch="all", sort_by=["item_id"])
 def leaf(account: list[str], source: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
     assert duckdb.sql("SELECT current_setting('threads')").fetchall()[0][0] == 4
     return source
@@ -84,7 +84,7 @@ def leaf(account: list[str], source: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPy
         ).read_bytes() == before[key]
 
 
-def test_parallel_partition_refresh_keeps_unchanged_consumers_cached(tmp_path):
+def test_explicit_order_keeps_parallel_partition_refresh_cached(tmp_path):
     (tmp_path / "barca.toml").write_text("")
     (tmp_path / "pipeline.py").write_text('''
 import duckdb
@@ -92,7 +92,7 @@ from barca import asset, partitions, partitions_from
 
 duckdb.sql("SET threads=4")
 
-@asset(partitions={"account": partitions([str(i) for i in range(32)])}, batch="all", cutoff=True)
+@asset(partitions={"account": partitions([str(i) for i in range(32)])}, batch="all", sort_by=["item_id"], cutoff=True)
 def source(account: list[str]) -> duckdb.DuckDBPyRelation:
     return duckdb.sql("""
         SELECT CAST(i // 32768 AS VARCHAR) AS account, i % 32768 AS item_id, i AS value
@@ -100,7 +100,7 @@ def source(account: list[str]) -> duckdb.DuckDBPyRelation:
         ORDER BY account, item_id
     """)
 
-@asset(partitions={"account": partitions_from(source)}, batch="all")
+@asset(partitions={"account": partitions_from(source)}, batch="all", sort_by=["item_id"])
 def leaf(account: list[str], source: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
     assert duckdb.sql("SELECT current_setting('threads')").fetchall()[0][0] == 4
     return source
@@ -114,7 +114,7 @@ def leaf(account: list[str], source: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPy
 @pytest.mark.parametrize(
     "expression", ["'101'::BIT", "i::VARINT", "['101'::BIT]", "{'nested': ['101'::BIT]}"]
 )
-def test_ordered_partitions_support_bit_and_bignum_columns(tmp_path, expression):
+def test_explicit_order_supports_bit_and_bignum_columns(tmp_path, expression):
     (tmp_path / "barca.toml").write_text("")
     (tmp_path / "reverse.txt").write_text("false")
     (tmp_path / "pipeline.py").write_text(f'''
@@ -124,7 +124,7 @@ from barca import asset, partitions, partitions_from
 
 HERE = Path(__file__).parent
 
-@asset(partitions={{"account": partitions(["a", "b"])}}, batch="all", cutoff=True)
+@asset(partitions={{"account": partitions(["a", "b"])}}, batch="all", sort_by=["item_id"], cutoff=True)
 def source(account: list[str]) -> duckdb.DuckDBPyRelation:
     direction = "DESC" if (HERE / "reverse.txt").read_text() == "true" else "ASC"
     return duckdb.sql("""
@@ -132,7 +132,7 @@ def source(account: list[str]) -> duckdb.DuckDBPyRelation:
         FROM (VALUES ('a'), ('b')) accounts(account), range(1000) items(i)
         ORDER BY account, item_id """ + direction)
 
-@asset(partitions={{"account": partitions_from(source)}}, batch="all")
+@asset(partitions={{"account": partitions_from(source)}}, batch="all", sort_by=["item_id"])
 def leaf(account: list[str], source: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
     return source
 ''')
@@ -142,7 +142,7 @@ def leaf(account: list[str], source: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPy
     assert leaf_keys(result) == 0, result
 
 
-def test_multifile_partitions_do_not_invalidate_unchanged_consumers(tmp_path):
+def test_explicit_order_keeps_multifile_partitions_cached(tmp_path):
     (tmp_path / "barca.toml").write_text("")
     (tmp_path / "pipeline.py").write_text('''
 import duckdb
@@ -151,7 +151,7 @@ from barca import asset, partitions, partitions_from
 duckdb.sql("SET threads=4")
 duckdb.sql("SET partitioned_write_flush_threshold=2048")
 
-@asset(partitions={"account": partitions(["a", "b"])}, batch="all", cutoff=True)
+@asset(partitions={"account": partitions(["a", "b"])}, batch="all", sort_by=["item_id"], cutoff=True)
 def source(account: list[str]) -> duckdb.DuckDBPyRelation:
     return duckdb.sql("""
         SELECT CASE WHEN i < 131072 THEN 'a' ELSE 'b' END AS account,
@@ -159,7 +159,7 @@ def source(account: list[str]) -> duckdb.DuckDBPyRelation:
         FROM range(132096) items(i)
     """)
 
-@asset(partitions={"account": partitions_from(source)}, batch="all")
+@asset(partitions={"account": partitions_from(source)}, batch="all", sort_by=["item_id"])
 def leaf(account: list[str], source: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
     return source
 ''')
@@ -169,7 +169,7 @@ def leaf(account: list[str], source: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPy
         assert leaf_keys(result) == 0, result
 
 
-def test_partition_bytes_do_not_depend_on_writer_file_count(tmp_path):
+def test_explicit_order_keeps_partition_bytes_independent_of_writer_file_count(tmp_path):
     (tmp_path / "barca.toml").write_text("")
     (tmp_path / "threshold.txt").write_text("1000000000")
     (tmp_path / "pipeline.py").write_text('''
@@ -181,7 +181,7 @@ HERE = Path(__file__).parent
 duckdb.sql("SET threads=4")
 duckdb.sql("SET disabled_optimizers='filter_pushdown'")
 
-@asset(partitions={"account": partitions(["a", "b"])}, batch="all", cutoff=True)
+@asset(partitions={"account": partitions(["a", "b"])}, batch="all", sort_by=["item_id"], cutoff=True)
 def source(account: list[str]) -> duckdb.DuckDBPyRelation:
     threshold = int((HERE / "threshold.txt").read_text())
     duckdb.sql("SET partitioned_write_flush_threshold=" + str(threshold))
@@ -191,7 +191,7 @@ def source(account: list[str]) -> duckdb.DuckDBPyRelation:
         FROM range(400000) items(i)
     """)
 
-@asset(partitions={"account": partitions_from(source)}, batch="all")
+@asset(partitions={"account": partitions_from(source)}, batch="all", sort_by=["item_id"])
 def leaf(account: list[str], source: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
     assert duckdb.sql("SELECT current_setting('disabled_optimizers')").fetchall()[0][0] == 'filter_pushdown'
     return source

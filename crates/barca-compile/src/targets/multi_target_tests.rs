@@ -329,6 +329,7 @@ fn dry_run_json_names_one_target_or_lists_several() {
         capacity: 4,
         memory_budget: None,
         partition_selection: None,
+        sensors: None,
     };
     let one = serde_json::to_value(&r).unwrap();
     assert_eq!(one["target"], "a");
@@ -340,6 +341,7 @@ fn dry_run_json_names_one_target_or_lists_several() {
             cached: 1,
             unknown: 0,
         },
+        up_to_date: Some(false),
     };
     r.targets = vec![
         ("b".to_string(), predicted(2)),
@@ -350,8 +352,8 @@ fn dry_run_json_names_one_target_or_lists_several() {
     assert_eq!(
         many["targets"],
         serde_json::json!({
-            "b": {"summary": {"will_run": 2, "cached": 1, "unknown": 0}},
-            "a": {"summary": {"will_run": 0, "cached": 1, "unknown": 0}},
+            "b": {"summary": {"will_run": 2, "cached": 1, "unknown": 0}, "up_to_date": false},
+            "a": {"summary": {"will_run": 0, "cached": 1, "unknown": 0}, "up_to_date": false},
         })
     );
     assert!(many.get("target").is_none());

@@ -8,6 +8,77 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- Native Arrow/Polars batch results with string/integer dimensions now use their native Parquet writer; existing cached artifacts remain readable, but recomputed bytes and schema metadata can differ from DuckDB output.
+
+- **Batched tables sort by partition key only (#1192).** New results no longer sort every
+  value column or rewrite each key to impose that order. This matches individual partition
+  execution. Row order can affect artifact bytes and content-based invalidation; use
+  `sort_by=["column", ...]` to request a stable total order within each key. Existing cached
+  artifacts remain readable.
+
+- **`barca gc` packs small results by default (#1218).** `[cache] pack_small` is now `true`
+  unless set: in a project with no artifact store and no server, `barca gc`, and the check
+  after a `get` or `run` that computed something (and under `barca serve`) once an asset has
+  1,000 of them recorded for a minute, moves the JSON and pickle results of a partitioned
+  asset's keys that are at most 16 KiB into pack files (0.57.0 shipped this off by default).
+  **To keep one file per result: `pack_small = false` under `[cache]` in `barca.toml`, or
+  `BARCA_CACHE_PACK_SMALL=0`.** Nothing is computed again and every command reads a packed
+  result; what changes is that a result's recorded place (`barca status`, `barca history`,
+  `barca.materializations`, the server's `artifact_path`) can be
+  `<pack>#<offset>+<length><ext>` instead of a file, and the path `barca get` prints for one
+  is a copy under `.barca/sql-cache/unpacked/`. With a store or a server configured nothing
+  is packed, as before. Going back: 0.57 and 0.58 read a packed project (seen with 0.57.0);
+  0.56 and earlier compute packed results again and their `barca gc --max-size off` deletes
+  the packs, and nothing unpacks, so set `pack_small = false` first in a project that may go
+  back that far. Measured on 2 assets of 20,000 keys with a 20-byte result each (btrfs,
+  NVMe): 40,000 files and 157 MB become 10 files and 6.1 MB in a `barca gc` of 5.0 s, with a
+  cached `barca get` (0.1 s) and reading one value (0.06 s) unchanged; without `barca gc`,
+  the first command that computes something a minute after such a run packs them and took
+  3.1 s where it takes 0.85 s with packing off, once. Also fixed, found by running the test
+  suite with the default on: with packing on (opted into on 0.57.0), `barca serve` started
+  in a project with no metadata database left an empty one behind at startup and then
+  refused every run with "the metadata DB ... is empty (0 bytes)".
+
+- **A run excludes keys blocked by failed inputs from `steps[].partitions.total` (#1192).**
+  Previously those keys were excluded only when the failure was known before the reader was
+  prepared; failures discovered after loading the reader left them in the count. The count
+  now follows the same rule in both cases. Consumers must allow it to be smaller than the
+  declared partition domain after an upstream failure; it describes this run's report.
+
+### Features
+
+- **A dry run can evaluate sensors: `--dry-run --poll-sensors` (#1160, experimental).**
+  `barca get|run --dry-run` still assumes recorded sensor values by default. The opt-in runs
+  sensors on workers and predicts from their returned values, without computing assets or
+  tasks. Sensor artifacts use a scratch directory; no observations, runs, logs, estimates,
+  read stamps, transfers or backups are recorded, and `.barca` is left unchanged. A sensor's
+  own side effects remain its own.
+  Dry-run JSON gains `up_to_date` (also per target) and, when sensors exist, `sensors` with
+  evaluated/recorded values, changes, failures, observation times and evaluation cost. A
+  failed or timed-out sensor leaves its readers `unknown` with reason `sensor_failed`,
+  including tasks and forced refreshes; the prediction is printed before exit 1. With a
+  server, polling is a usage error (exit 2); the ordinary dry run reports recorded values.
+  `barca status` has no polling flag. `barca docs refresh`, "Evaluating the sensors".
+
+### Performance
+
+- **Aligned readers prepare from their own settled keys (#1192).** Static, derived and
+  inherited reader domains can start from the producer's first window, including readers of
+  partitioned sensors and Manual/cutoff assets and ordinary chains below them. Count-cut
+  calls consume actual cache misses in domain order across loads; fixed groups coalesce
+  their selected members and retain one `all` call across windows. Strict ungrouped keys
+  must prove cached or blocked before any reader call; label grouping validates every
+  selected miss before any call, without waiting for unselected producer keys. Failed keys
+  are excluded before calls form, including failures through folded intermediates. Open
+  per-key preparation fragments are bounded by worker capacity. Whole-result reads retain
+  their completeness checks: a `collect()` waits for all keys it reads and no unrelated
+  step; `partitions_from(<partitioned step>)` inherits the domain and can read key for key.
+  Missing-input recovery, cancellation, progress and artifact reuse retain their contracts.
+
+- Split already grouped native batch tables into views sharing their value buffers; encode absent keys once per call.
+
 ## 0.58.1 (2026-12-06)
 
 ### Features

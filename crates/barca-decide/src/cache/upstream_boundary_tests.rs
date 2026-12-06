@@ -475,3 +475,48 @@ fn cone_keys_are_the_run_hashes_a_run_computes_except_below_a_sensor() {
         assert_eq!(asked[id], state.run_hashes()[id], "{id}");
     }
 }
+
+#[tokio::test]
+async fn a_registered_keywise_domain_decides_only_complete_aligned_keys() {
+    let (dag, phases) = derived(&["a", "b", "c"], 1);
+    let mut state = registered(&phases);
+    state.run_hashes = partial_hashes();
+    state.run_hashes.insert("t.py:keys".into(), "keys".into());
+    let whole = step(&phases, "t.py:aligned");
+    let phase = Phase {
+        reason: barca_compile::planner::PhaseReason::Initial,
+        streams: vec![barca_compile::planner::WorkerStream {
+            stream_id: "keywise".into(),
+            steps: vec![whole.clone()],
+        }],
+    };
+    state.register_keywise_phase(&phase);
+    let own = whole.with_keys(
+        whole
+            .partition_keys
+            .iter()
+            .filter(|key| key.suffix() == "k=a")
+            .cloned()
+            .collect(),
+    );
+    assert_eq!(own.partition_keys.len(), 1);
+    decide_step(&dag, &CachePolicy::CacheAware, None, &mut state, &own)
+        .await
+        .unwrap();
+    assert!(state.run_hashes.contains_key("t.py:aligned[k=a]"));
+    assert!(!state.complete_upstreams.contains("t.py:part"));
+    let missing = whole.with_keys(
+        whole
+            .partition_keys
+            .iter()
+            .filter(|key| key.suffix() == "k=b")
+            .cloned()
+            .collect(),
+    );
+    assert!(
+        decide_step(&dag, &CachePolicy::CacheAware, None, &mut state, &missing)
+            .await
+            .is_err()
+    );
+    assert!(!state.run_hashes.contains_key("t.py:aligned[k=b]"));
+}

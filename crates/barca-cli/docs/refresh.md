@@ -158,7 +158,9 @@ recompute it:
 
 `barca get` and `barca run` take `--dry-run`. It reports, for exactly that command and flags, which
 steps would be served from cache and which would run, and why. It executes nothing and writes
-nothing: no `.barca` directory is created and no run is recorded.
+nothing: no `.barca` directory is created and no run is recorded. A sensor is not run either:
+its last recorded value is assumed, unless `--poll-sensors` evaluates it ("Evaluating the
+sensors" below).
 
 ```bash
 barca run report pipeline.py --dry-run --json          # JSON on one line
@@ -173,8 +175,15 @@ barca get total pipeline.py --dry-run --refresh-all
             "run_hash": "…", "artifact": ".barca/artifacts/…"},
            {"id": "pipeline.py:report", "kind": "task", "action": "run",
             "reason": "task", "detail": "tasks always re-run"}],
- "summary": {"will_run": 1, "cached": 1, "unknown": 0}}
+ "summary": {"will_run": 1, "cached": 1, "unknown": 0}, "up_to_date": false}
 ```
+
+`up_to_date` is `true` when the command would compute nothing: every asset and task is `cached`
+(a fan-in `--partition` leaves out counts as nothing to compute) and nothing is `unknown`.
+Sensors do not count, since a sensor always runs; a task always runs, so a `run` is never up to
+date. With several targets each entry of `targets` has its own `up_to_date`, over that target's
+cone. It is as true as the sensor values the prediction used: `sensors.values` says which
+those were.
 
 Each step has an `action`:
 
@@ -183,7 +192,7 @@ Each step has an `action`:
 | `cached` | Served from the cache (`artifact` is the file). |
 | `run` | Will execute; `reason` says why (below). |
 | `partial` | A partitioned asset where some keys are cached; `partitions` lists the counts and the keys that will run. |
-| `unknown` | Cannot be known without running: a dynamic partition (`partitions_from`) whose source has to run first to produce its keys (`reason: "partitions_unknown"`), an asset reading a sensor with no recorded output (`reason: "sensor_output_unknown"`), or an asset reading an `@asset(cutoff=True)` that would run first (`reason: "cutoff_pending"`, `barca docs external-data`, "Early cutoff"), and anything that depends on any of them. |
+| `unknown` | Cannot be known without running: a dynamic partition (`partitions_from`) whose source has to run first to produce its keys (`reason: "partitions_unknown"`), an asset reading a sensor with no recorded output (`reason: "sensor_output_unknown"`), an asset reading a sensor that failed under `--poll-sensors` (`reason: "sensor_failed"`), or an asset reading an `@asset(cutoff=True)` that would run first (`reason: "cutoff_pending"`, `barca docs external-data`, "Early cutoff"), and anything that depends on any of them. |
 
 `reason` is one of `task` and `sensor` (always run), `refresh` (named in `--refresh`),
 `refresh_cascade` (downstream of an asset named in `--refresh`), `refresh_all` (`--refresh-all`),
@@ -196,11 +205,94 @@ artifact is gone and something needs to read it) or `evicted` (the same, because
 limit deleted it). A `cached` step of an asset pinned with `barca pin` has `reason` `pinned`
 (`barca docs pins`). Under `--no-cascade`, a cached step downstream of a refreshed asset carries a
 `warning`. A step that reads a sensor is predicted from the sensor's last recorded output, and
-its `detail` says so. `summary` counts steps, one per partition key.
+its `detail` says so (`assumes sensor 'etag' returns the same value as its last run`); under
+`--poll-sensors` it is predicted from what the sensor returned, and says that. `summary` counts
+steps, one per partition key.
 
 A dry run makes the same decisions a real run makes (it calls the same code), and the test suite
 checks that `will_run` equals the real run's `steps_executed` across cold, warm, `--refresh`,
 `--refresh --no-cascade` and `--refresh-all` runs.
+
+### Evaluating the sensors: `--dry-run --poll-sensors`
+
+Experimental. A plain dry run cannot say whether an asset below a sensor is up to date: it
+assumes the sensor's recorded value, and the only way to learn the value was a real `get`,
+which also computes. `--poll-sensors` runs the sensors of the plan (their functions, on
+workers, as a real run does first) and predicts with what they return. No asset or task runs.
+
+```bash
+barca get total pipeline.py --dry-run --poll-sensors --json
+barca get total,orders pipeline.py --dry-run --poll-sensors    # per target: targets.NAME.up_to_date
+barca run deploy pipeline.py --dry-run --poll-sensors --pretty
+```
+
+```json
+{"dry_run": true, "command": "get", "target": "silver", "up_to_date": false,
+ "sensors": {"values": "evaluated", "evaluated": 1, "changed": 1, "failed": 0, "seconds": 0.04,
+             "nodes": [{"id": "pipeline.py:etag", "value": "evaluated", "changed": true,
+                        "observed_at": "2026-12-05 10:00:00.123456789", "seconds": 0.001}]},
+ "steps": [{"id": "pipeline.py:etag", "kind": "sensor", "action": "run", "reason": "sensor"},
+           {"id": "pipeline.py:bronze", "kind": "asset", "action": "run",
+            "reason": "not_materialized", "changed": ["sensor pipeline.py:etag"],
+            "detail": "changed: sensor pipeline.py:etag; sensor 'etag' was evaluated: its value changed since its last run"}],
+ "summary": {"will_run": 3, "cached": 0, "unknown": 0}}
+```
+
+- **`sensors`** is in every dry run whose plan has a sensor, with or without the flag.
+  `values` is `evaluated` under `--poll-sensors` and `recorded` without it. Each entry of
+  `nodes` has the sensor's own `value`: `evaluated`, `recorded` (its last recorded value is
+  assumed), `none` (no recorded run and not evaluated: its readers are `unknown`) or `failed`.
+  `changed` (evaluated sensors) says whether what it returned differs from its last recorded
+  run, `true` also when it has none; for a partitioned sensor, whether any key's does.
+  `observed_at` is when its last recorded run observed it (UTC), which is how old a
+  `recorded` value is; it is absent for a sensor with no recorded run and for a partitioned
+  sensor. `seconds` is the time the sensor's function took, and `sensors.seconds` the time
+  evaluating them took in all, worker start included. `evaluated`, `changed` and `failed`
+  count sensors.
+- **The steps are the plain dry run's**, decided with the new values: a sensor's own line is
+  still `action: "run"`, `reason: "sensor"` (a real run runs it), and what reads a changed
+  sensor is `run` with `changed: ["sensor ID"]`. A dict `partitions_from` source is expanded
+  from what it returned now, so `partitions.will_run_keys` are the keys a real `get` then runs.
+  An explicit `False` keeps the recorded observation, `True` counts as changed, as in a run.
+- **Nothing is recorded.** The values are held in memory for the prediction and dropped. The
+  metadata database, the artifacts and everything else under `.barca` are left byte for byte
+  as they were (the test suite compares them), and a project with no `.barca` directory still
+  has none. In particular the dry run writes no materialization or observation of the sensor,
+  no run, no logs, no cost or memory estimate, no read stamp; it starts no transfer helper,
+  uploads nothing, posts nothing to a server's ledger and takes no backup. The sensors write
+  their output files into a scratch directory under the system's temporary directory, removed
+  when the command ends. So a real `get` afterwards behaves as if the dry run had not
+  happened: it polls the sensors again and finds the same change.
+- **What does happen** is the sensors' own code: a sensor that writes somewhere, or calls a
+  metered API, does so. Workers start (0.04 s for two sensors, 0.11 s for forty, here), a sensor's
+  stdout is printed on stderr as `[ID] line`, and Python may write `__pycache__` beside your
+  modules, as in any run.
+- **A sensor that fails**, or runs past its `timeout_seconds=`, does not stop the prediction:
+  its entry has `value: "failed"` and `error`, the sensors that answered still decide what
+  reads them, and what reads the failed one is `unknown` with `reason: "sensor_failed"`. The
+  JSON is printed on stdout as usual and the command exits 1 with the `step_failed` envelope
+  naming the sensor, which is what a real run of it would end with. Ctrl-C stops the sensors
+  and exits 130. A slow sensor is waited for, up to its `timeout_seconds=` (300 by default);
+  `seconds` shows where the time went. `retries=` apply as in a run.
+- **Which sensors**: the ones a real run of the same command would run. The sensors above an
+  asset pinned with `barca pin` are not planned, so they are not evaluated.
+- **With a server** (`--server`, a configured server, or this project's `barca serve`) the
+  flag is a usage error (exit 2): a server's dry run starts nothing, a poll included. It reads
+  the sensors as the server last recorded them, which under its scheduler is the last tick
+  that polled each one (`barca docs scheduling`, "A request reads what the scheduler polled"),
+  and reports `sensors.values: "recorded"` with each sensor's `observed_at`, so a caller can
+  tell how old the answer is. `--local` evaluates them on this machine instead.
+- **Cost**: the prediction itself is unchanged. On a generated project of 199,763 steps and
+  40 sensors (`benchmarks/scale/generate.py issue1160`, release build, one machine) a dry run
+  of one end output took 2.0 to 2.9 s and 307 MiB on 0.57.0 and the same with this flag off;
+  with it on, evaluating the 40 sensors added 0.11 s. Those sensors do no work, so a real
+  project adds what its sensors take, run together as in a run.
+- **Known limitations**: `barca status` has no such flag and still assumes recorded values.
+  Tasks and forced refreshes below a failed evaluated sensor are `unknown` with reason
+  `sensor_failed`, because refreshing cannot bypass a failed input. With a remote artifact
+  store, a `partitions_from`
+  sensor that reports "no change" (`False`) while its recorded output is not on this disk
+  leaves its consumers `partitions_unknown`, as a plain dry run does.
 
 ## Restarted and queued requests
 

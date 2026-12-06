@@ -27,6 +27,7 @@ partial   17 of 20 keys cached; will run: retailer=r03 (value pipeline.py:retail
 partial   17 of 20 keys cached; will run: retailer=r03 (input pipeline.py:orders changed), retailer=r11 (input pipeline.py:orders changed), retailer=r17 (input pipeline.py:orders changed); 3 keys in 1 call (batch=all)  pipeline.py:scored
 
 7 will run, 34 cached, 0 unknown
+1 sensor not evaluated: its last recorded value is assumed (--poll-sensors evaluates it)
 
 $ barca get scored pipeline.py
 [pipeline.py:orders[batch=b1]] reading orders of 3 retailers
@@ -68,9 +69,23 @@ pipeline.py:scored[3 keys]          success  1         0.2s  189 MB    -        
   for every key of that step when its calls are known without them: with `batch=1`,
   `batch="all"`, `batches([...])` (not `strict`) and `batches_by(f)` (no `max_size`), each call
   starts when its own keys are done in the input, and a key whose input failed is left out of
-  its call (the call runs with the others; no call runs when none is left). With `batch=20`,
-  `max_size=` or `strict=True`, which keys share a call depends on which keys run, so the calls
-  are formed once every key of the input is over (#1192).
+  its call (the call runs with the others; no call runs when none is left). With `batch=20` or
+  `max_size=`, which keys share a call depends on which keys run: the keys that run are cut
+  into calls in key order, and a key whose input failed is left out before the cut, so it
+  moves every later key up. Such a call starts once every key up to its last one is over in
+  the input (done, or failed), not when the whole input is: the calls are the ones a cut made
+  after the whole input gives, and each starts as soon as it is known. A slow first key holds
+  every call of the step (within its label, under `max_size=`); a slow last key holds only its
+  own. Count-cut readers of settled per-key inputs (including sensors, Manual and cutoff
+  assets) register their selected domain before cache decisions and can prepare from the
+  producer's first window. Cached and blocked keys take no place in the cut. Other count-cut
+  readers still require the earlier whole-load checks. Explicit groups register all selected
+  members and can prepare independently of other groups. With `strict=True`, keys outside
+  the groups must first prove cached or blocked; a miss is a usage error before any call of
+  the reader runs. Covered groups do not wait for each other's inputs after that validation.
+  For settled per-key inputs, label grouping waits for its selected keys' cache decisions,
+  labels only misses and validates every label before any reader call. Unselected input keys
+  do not hold it. Fixed groups prepare together, preserving one `all` call across windows.
 - **`batches(<expression>)`**: a literal list is read without importing anything; any other
   expression is evaluated when barca loads the pipeline, with the project importable, as for
   `partitions(<expression>)`; one that raises is a load error naming the node (exit 2; under
@@ -108,30 +123,27 @@ The function returns either:
   rules ([Output Formats and Types](/reference/types/));
 - **a table with the dimension as a column**: a pandas, polars or Arrow table, or a DuckDB
   relation. barca splits it into one table per key; a key with no rows gets an empty table with
-  the schema. DuckDB relations, polars and Arrow tables stream through DuckDB's
-  `COPY ... PARTITION_BY`, so the result is not held in Python memory; pandas is split in memory.
-  Each key's rows are sorted by every column (DuckDB's `ORDER BY ALL`), not kept in the order
-  the step produced them, so the same rows in any order give the same artifact bytes and a
-  `cutoff=True` consumer stays cached. Values that compare equal but differ in representation
-  (`-0.0` and `0.0`, distinct NaNs, strings under a case-insensitive collation) can still
-  change the bytes; normalize them in the step. DuckDB 2 sorts while it writes; DuckDB 1.x, a
-  key written as several files and tables with a BIT or BIGNUM column are read back and
-  rewritten sorted, one extra pass over that key. Either way the sort about doubles the write:
-  one key of a million rows and four columns took 102-112 ms against 53 ms unsorted with 32
-  DuckDB threads, and 154-166 ms against 73 ms with 4; the extra pass took 101-103 ms and
-  136-149 ms (barca 0.39.4, DuckDB 2.0.0, `benchmarks/HISTORY.md`).
+  the schema. Native tables with string/integer dimensions use their library's writer.
+  Already contiguous key runs share the original value buffers; interleaved Arrow/Polars
+  rows are grouped once before slicing. DuckDB relations, explicit `sort_by=` on Arrow/Polars
+  and other Arrow/Polars dimension types use DuckDB's `COPY ... PARTITION_BY`.
+  Other pandas dimensions retain its in-memory groupby path.
+  Rows are grouped by partition key only; value columns are not sorted by default.
+  As with individually computed partitions, rows within a key are not canonicalized.
+  Different row orders can produce different artifact bytes and invalidate a `cutoff=True`
+  consumer. Declare `sort_by=` when the stored rows need a stable order.
 - **`sort_by=["col", ...]`** beside `batch=` (on `@asset` and `@task`, 0.51.1) sorts each key's
-  rows by those columns only, in that order, instead of by every column. It applies to the
+  rows by those columns only, in that order. It applies to the
   tables DuckDB splits (a DuckDB relation, a polars or Arrow table); a dict and a pandas frame
   are not sorted either way. You promise the columns order the rows of one key completely:
   two rows of a key that are equal in every one of them can be stored in either order, so the
   same rows can then give different bytes from one run to the next. The dimension columns need
   not be listed. A column the table does not have fails the call (`sort_by= names the column
   ...`). The argument must be a list of string literals; it is part of the run hash, so
-  changing it runs the keys again. There is no way to skip the sort altogether (an `ordered=True`): a key the
-  writer leaves in several files is put back together by sorting it, and without a declared
-  order nothing fixes the order of its rows.
-  Not measured on a wide table: how much of the sort `sort_by=` saves.
+  changing it runs the keys again. DuckDB 2 sorts during the partitioned write when the
+  column types support it. DuckDB 1.x, unsupported types and keys written to multiple files
+  use an extra read/write pass only when `sort_by=` is specified. Without it, the split keeps
+  the writer's files without that pass.
 
 ```python
 import pandas as pd
@@ -236,7 +248,9 @@ def scored(retailer: list[str], cleaned: dict[str, pd.DataFrame]) -> dict:
   known (Linux, as `max_rss_bytes`). A call that fails at the limit reports no figures: its
   error, DuckDB's out-of-memory message with the memory used and the limit, is the reason on
   the `call of N keys failed` line.
-- **The plan of a split** (0.51.1, experimental): `BARCA_BATCH_PROFILE=<step>` writes DuckDB's
+- **The plan of a split** (0.51.1, experimental): native Arrow/Polars splits write JSON
+  metadata (`backend: "native_table_slices"`, `library`, `rows`, `keys`, `empty_keys`,
+  `value_buffers_copied`) and log `split profile: <path>`. For DuckDB splits, `BARCA_BATCH_PROFILE=<step>` writes DuckDB's
   JSON profile of each call's copy for that step (`enable_profiling = 'json'`: the plan as it
   ran, each operator's time and rows, the peak buffer memory) to
   `.barca/profiles/<UTC time>-<function>-<call>-<pid>.json`, and prints `[barca] batch:<node>

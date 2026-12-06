@@ -4,7 +4,7 @@
 //! step now starts when the steps it reads are done, whatever else its phase or the phases
 //! before it still have running. The plan's phases keep one meaning here: two steps of the
 //! same phase that read each other can be handed to the coordinator together (it orders them,
-//! key for key), and a step in a later phase than an upstream is prepared only once that
+//! key for key), and a whole-result reader in a later phase is prepared only once that
 //! upstream is over, because preparing it reads the upstream's result (its keys for
 //! `partitions_from`, every key for `collect()`, its output for a run hash, its failed keys for
 //! a batched call).
@@ -14,11 +14,33 @@
 //! coordinator orders by itself, key for key (`planner::reads_in_step`), across which nothing of
 //! the upstream's result is needed to prepare the reader. Such a reader is loaded beside its
 //! running upstream and each of its keys waits for its own key of it, not for the whole.
+//!
+//! A node handed to the coordinator in windows (`window`, #655) announces its first load.
+//! Indexed key preparation waits for each own held item or settled value; other readers
+//! still require full coverage. The last load reconsiders that coverage. A reader whose
+//! calls require a whole upstream (`InStep::Whole`) retains that stronger requirement.
 
 use barca_compile::planner::Phase;
 use barca_model::dag::Dag;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+
+/// Whether a reader can be loaded while an upstream it reads is still running.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum InStep {
+    /// No: something of the upstream's result is needed to prepare the reader.
+    No,
+    /// Yes, once the coverage callback proves the inputs the reader needs are available.
+    Yes,
+    /// Only beside an upstream that was loaded whole, not in windows.
+    Whole,
+}
+
+impl From<bool> for InStep {
+    fn from(in_step: bool) -> Self {
+        if in_step { InStep::Yes } else { InStep::No }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
@@ -37,9 +59,11 @@ struct Node<'p> {
     order: usize,
     /// The planned nodes it reads, each with whether it reads it in step, and those that
     /// read it.
-    ups: Vec<(usize, bool)>,
+    ups: Vec<(usize, InStep)>,
     downs: Vec<usize>,
     stage: Stage,
+    /// Loaded in one piece, not in windows.
+    whole: bool,
 }
 
 pub(super) struct Frontier<'p> {
@@ -50,6 +74,7 @@ pub(super) struct Frontier<'p> {
     by_phase: Vec<Vec<usize>>,
     /// How many nodes of each phase have not been started.
     waiting: Vec<usize>,
+    finished: Vec<&'p str>,
     /// Phases where a node may have become startable since they were last looked at.
     dirty: Vec<bool>,
 }
@@ -59,7 +84,7 @@ impl<'p> Frontier<'p> {
     pub(super) fn new(
         dag: &Dag,
         phases: &'p [Phase],
-        in_step: impl Fn(&str, &str) -> bool,
+        in_step: impl Fn(&str, &str) -> InStep,
     ) -> Self {
         let mut index: HashMap<&'p str, usize> = HashMap::new();
         let mut nodes: Vec<Node<'p>> = Vec::new();
@@ -76,6 +101,7 @@ impl<'p> Frontier<'p> {
                         ups: Vec::new(),
                         downs: Vec::new(),
                         stage: Stage::Waiting,
+                        whole: false,
                     });
                 }
             }
@@ -121,13 +147,23 @@ impl<'p> Frontier<'p> {
             index,
             by_phase,
             waiting,
+            finished: Vec::new(),
         }
     }
 
     /// The nodes that can be started now, grouped by the phase they were planned in (those of
     /// one phase are prepared and loaded together), and marked started. `limit` is the last
     /// phase a run that is stopping still starts steps of.
+    #[cfg(test)]
     pub(super) fn take_startable(&mut self, limit: Option<usize>) -> Vec<(usize, Vec<&'p str>)> {
+        self.take_startable_with(limit, |_, _| true)
+    }
+
+    pub(super) fn take_startable_with(
+        &mut self,
+        limit: Option<usize>,
+        loaded_keys: impl Fn(&str, &str) -> bool,
+    ) -> Vec<(usize, Vec<&'p str>)> {
         let mut out = Vec::new();
         for phase in 0..self.by_phase.len() {
             if limit.is_some_and(|limit| phase > limit) {
@@ -144,10 +180,19 @@ impl<'p> Frontier<'p> {
                 if node.stage != Stage::Waiting {
                     continue;
                 }
-                let startable = node.ups.iter().all(|&(up, in_step)| {
-                    self.nodes[up].stage == Stage::Finished
-                        || (self.nodes[up].phase == phase && chosen.contains(&up))
-                        || (in_step && self.nodes[up].stage == Stage::Loaded)
+                let startable = node.ups.iter().all(|&(at, in_step)| {
+                    let up = &self.nodes[at];
+                    up.stage == Stage::Finished
+                        || (up.phase == phase
+                            && chosen.contains(&at)
+                            && loaded_keys(up.id, node.id))
+                        || (up.stage == Stage::Loaded
+                            && match in_step {
+                                InStep::No => false,
+                                InStep::Yes => true,
+                                InStep::Whole => up.whole,
+                            }
+                            && loaded_keys(up.id, node.id))
                 });
                 if startable {
                     chosen.insert(i);
@@ -194,15 +239,18 @@ impl<'p> Frontier<'p> {
         Cow::Owned(part)
     }
 
-    /// The items of `id` are in the coordinator: what reads it in step may be startable now.
-    pub(super) fn loaded(&mut self, id: &str) {
+    /// Items of `id` are held or over. Keywise readers gate their own items; other readers
+    /// require coverage. `whole` says the node was loaded in one piece, not in windows.
+    /// Announcing another window reconsiders coverage even when the stage is already loaded.
+    pub(super) fn loaded(&mut self, id: &str, whole: bool) {
         let Some(&i) = self.index.get(id) else {
             return;
         };
-        if self.nodes[i].stage != Stage::Started {
+        if !matches!(self.nodes[i].stage, Stage::Started | Stage::Loaded) {
             return;
         }
         self.nodes[i].stage = Stage::Loaded;
+        self.nodes[i].whole |= whole;
         for d in 0..self.nodes[i].downs.len() {
             let down = self.nodes[i].downs[d];
             self.dirty[self.nodes[down].phase] = true;
@@ -222,10 +270,21 @@ impl<'p> Frontier<'p> {
             self.waiting[self.nodes[i].phase] -= 1;
         }
         self.nodes[i].stage = Stage::Finished;
+        self.finished.push(self.nodes[i].id);
         for d in 0..self.nodes[i].downs.len() {
             let down = self.nodes[i].downs[d];
             self.dirty[self.nodes[down].phase] = true;
         }
+    }
+
+    pub(super) fn is_finished(&self, id: &str) -> bool {
+        self.index
+            .get(id)
+            .is_some_and(|&at| self.nodes[at].stage == Stage::Finished)
+    }
+
+    pub(super) fn take_finished(&mut self) -> Vec<&'p str> {
+        std::mem::take(&mut self.finished)
     }
 
     /// Whether every node of the plan has been started.
@@ -303,7 +362,7 @@ def last(t, s):
         let dag = dag(FAN_IN);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
-            barca_compile::planner::reads_in_step(&dag, up, down)
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
         });
         let first = frontier.take_startable(None);
         assert_eq!(short(&first), vec![(0, vec!["part", "slow"])]);
@@ -336,7 +395,7 @@ def last(t, s):
         let dag = dag(FAN_IN);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
-            barca_compile::planner::reads_in_step(&dag, up, down)
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
         });
         let first = frontier.take_startable(Some(0));
         for id in &first[0].1 {
@@ -351,7 +410,7 @@ def last(t, s):
         let dag = dag(FAN_IN);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
-            barca_compile::planner::reads_in_step(&dag, up, down)
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
         });
         let first = frontier.take_startable(None);
         assert!(matches!(
@@ -381,7 +440,7 @@ def second(k, x, xs):
         let dag = dag(LATE);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
-            barca_compile::planner::reads_in_step(&dag, up, down)
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
         });
         let first = frontier.take_startable(None);
         let ids: Vec<&str> = first.iter().flat_map(|(_, ids)| ids.clone()).collect();
@@ -392,19 +451,134 @@ def second(k, x, xs):
         frontier.finish(fan);
         assert!(frontier.take_startable(None).is_empty());
         // `first` is loaded and still running: `second` reads it key for key, and starts.
-        frontier.loaded(step);
+        frontier.loaded(step, true);
         let late = frontier.take_startable(None);
         assert_eq!(short(&late).len(), 1);
         assert_eq!(short(&late)[0].1, vec!["second"]);
         // The collected node, read whole, has to be over: loaded is not enough.
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
-            barca_compile::planner::reads_in_step(&dag, up, down)
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
         });
         frontier.take_startable(None);
-        frontier.loaded(step);
-        frontier.loaded(fan);
+        frontier.loaded(step, true);
+        frontier.loaded(fan, true);
         assert!(frontier.take_startable(None).is_empty());
         frontier.finish(fan);
         assert_eq!(short(&frontier.take_startable(None)).len(), 1);
+    }
+
+    #[test]
+    fn a_reader_without_covered_keys_waits_until_the_producer_finishes() {
+        let dag = dag(LATE);
+        let phases = planned(&dag);
+        let mut frontier = Frontier::new(&dag, &phases, |up, down| {
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
+        });
+        let first = frontier.take_startable(None);
+        let ids: Vec<&str> = first.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        let step = ids.iter().find(|id| id.ends_with(":first")).unwrap();
+        let fan = ids.iter().find(|id| id.ends_with(":slow_keys")).unwrap();
+        frontier.finish(fan);
+        frontier.loaded(step, true);
+        assert!(frontier.take_startable_with(None, |_, _| false).is_empty());
+        frontier.finish(step);
+        let ready = frontier.take_startable_with(None, |_, _| false);
+        assert_eq!(short(&ready)[0].1, vec!["second"]);
+    }
+
+    #[test]
+    fn another_window_reconsiders_a_readers_domain_coverage() {
+        let dag = dag(LATE);
+        let phases = planned(&dag);
+        let mut frontier = Frontier::new(&dag, &phases, |up, down| {
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
+        });
+        let first = frontier.take_startable(None);
+        let ids: Vec<&str> = first.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        let step = ids.iter().find(|id| id.ends_with(":first")).unwrap();
+        let fan = ids.iter().find(|id| id.ends_with(":slow_keys")).unwrap();
+        frontier.finish(fan);
+        frontier.loaded(step, false);
+        assert!(frontier.take_startable_with(None, |_, _| false).is_empty());
+        frontier.loaded(step, false);
+        let ready = frontier.take_startable_with(None, |_, _| true);
+        assert_eq!(short(&ready)[0].1, vec!["second"]);
+    }
+
+    #[test]
+    fn a_reader_that_must_be_loaded_whole_waits_for_an_upstream_loaded_in_windows() {
+        let dag = dag(LATE);
+        let phases = planned(&dag);
+        for (edge, windows_start_it) in [(InStep::Yes, true), (InStep::Whole, false)] {
+            let mut frontier = Frontier::new(&dag, &phases, |up, down| {
+                if barca_compile::planner::reads_in_step(&dag, up, down) {
+                    edge
+                } else {
+                    InStep::No
+                }
+            });
+            let first = frontier.take_startable(None);
+            let ids: Vec<&str> = first.iter().flat_map(|(_, ids)| ids.clone()).collect();
+            let step = ids.iter().find(|id| id.ends_with(":first")).unwrap();
+            let fan = ids.iter().find(|id| id.ends_with(":slow_keys")).unwrap();
+            frontier.finish(fan);
+            // The last window of `first` is loaded: its reader starts, unless it needs it whole.
+            frontier.loaded(step, false);
+            assert_eq!(
+                frontier.take_startable(None).len(),
+                usize::from(windows_start_it),
+                "{edge:?}"
+            );
+            frontier.finish(step);
+            assert_eq!(
+                frontier.take_startable(None).len(),
+                usize::from(!windows_start_it)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod fragment_completion_tests {
+    use super::*;
+    #[test]
+    fn a_loaded_domain_can_be_upgraded_once_all_fragments_are_held() {
+        // Reuse the real planner fixture from the neighboring test module through parsing.
+        let source = r#"from barca import asset, collect, partitions
+@asset(partitions={"k": partitions(["a", "b"])})
+def first(k: str) -> str:
+    return k
+@asset()
+def other() -> int:
+    return 1
+@asset(partitions={"k": partitions(["a", "b"])}, inputs={"x": first, "other": other}, batch=2)
+def second(k: list[str], x: dict, other: int) -> dict:
+    return x
+"#;
+        let nodes = barca_python::parse::extract_nodes(source, "t.py").unwrap();
+        let dag = barca_python::link::build(&nodes).unwrap();
+        let phases = barca_compile::planner::plan_from_dag(
+            &dag,
+            &barca_compile::planner::ResourceConfig {
+                pool_size: 2,
+                concurrency_groups: HashMap::new(),
+            },
+        )
+        .phases;
+        let mut frontier = Frontier::new(&dag, &phases, |up, down| {
+            if up == "t.py:first" && down == "t.py:second" {
+                InStep::Whole
+            } else {
+                InStep::No
+            }
+        });
+        frontier.take_startable(None);
+        frontier.finish("t.py:other");
+        frontier.loaded("t.py:first", false);
+        assert!(frontier.take_startable(None).is_empty());
+        frontier.loaded("t.py:first", true);
+        let ready = frontier.take_startable(None);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].1, vec!["t.py:second"]);
     }
 }

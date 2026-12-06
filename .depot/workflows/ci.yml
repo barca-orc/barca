@@ -266,7 +266,18 @@ jobs:
           RUST_FILTER: ${{ needs.changes.outputs.rust_filter }}
         run: |
           echo "filter: ${RUST_FILTER:-every test in the workspace}"
-          cargo nextest run --workspace --no-fail-fast ${RUST_FILTER:+-E "$RUST_FILTER"}
+          set -o pipefail
+          status=0
+          CARGO_TERM_COLOR=never cargo nextest run --workspace --no-fail-fast ${RUST_FILTER:+-E "$RUST_FILTER"} 2>&1 | tee rust-tests.log || status=$?
+          if [ "$status" -ne 0 ]; then
+            {
+              echo '### Rust test failures'
+              echo '```text'
+              tail -n 160 rust-tests.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
 
       # The web UI's wire types are generated from Rust by ts-rs (ui/ARCHITECTURE.md). This is
       # what `pnpm gen:types` runs; any difference from the committed ui/src/lib/generated,

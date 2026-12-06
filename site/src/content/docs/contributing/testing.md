@@ -257,7 +257,7 @@ A pull request labelled `ci-full` runs the full tier too, on its next push.
 | **rust-tests**: `cargo nextest run --workspace`, each test in its own process. The merge tier runs only the tests the diff can affect, and skips the job when there are none (see below) | test | | affected | yes |
 | **rust-tests**, generated types: `ui/scripts/regen-types.sh` (what `pnpm gen:types` runs), then `git diff --exit-code` on `ui/src/lib/generated`, so the UI's wire types cannot drift from Rust. In the merge tier, when a crate with a `ts` feature, the generated files or the script changed | test | | affected | yes |
 | **build**: the wheel, once, with the `fast` Cargo profile (no whole-program LTO, incremental); `ui/dist` is restored from a cache keyed on `ui/`, or built | both | | yes | yes |
-| **python (fast)**: the quick subset in `scripts/fast-tests.txt`, about 20 s of tests | backends | | yes | |
+| **python (fast)**: the regression selection in `scripts/fast-tests.txt` (includes slower server SQL and causal readiness controls; duration depends on the runner) | backends | | yes | |
 | **perf**: the performance budgets, `scripts/perf-gate.py` against that wheel (see below) | test | | yes | yes |
 | **integration**: the shell integration tests and the benchmark examples, against that wheel | test | | | yes |
 | **ui**: the web UI's typecheck, lint and unit tests, then the Playwright suites in `ui/e2e` and `ui/e2e-auth` against that wheel (not gating yet, see below) | backends | | | yes |

@@ -9038,6 +9038,39 @@ components:
             $ref: '#/components/schemas/StepReport'
         summary:
           type: object
+        up_to_date:
+          type: boolean
+          description: Nothing but sensors would run and nothing is unknown, with the sensor values
+            the prediction used (sensors.values). Absent from a server before 0.59.
+        sensors:
+          type: object
+          description: The sensors of the plan and where each one's value came from; absent when
+            the plan has none. A server's dry run starts no poll, so values is recorded and each
+            node's observed_at says when the server last recorded it (its scheduler polls them).
+            evaluated and failed are a local barca get|run --dry-run --poll-sensors only. Experimental.
+          required: [values, evaluated, changed, failed, nodes]
+          properties:
+            values:
+              enum: [evaluated, recorded]
+            evaluated: {type: integer, minimum: 0}
+            changed: {type: integer, minimum: 0}
+            failed: {type: integer, minimum: 0}
+            seconds: {type: number}
+            nodes:
+              type: array
+              items:
+                type: object
+                required: [id, value]
+                properties:
+                  id: {type: string}
+                  value:
+                    enum: [evaluated, recorded, none, failed]
+                  changed: {type: boolean}
+                  observed_at:
+                    type: string
+                    description: When its last recorded run observed it (UTC).
+                  seconds: {type: number}
+                  error: {type: string}
     Outcome:
       description: 'A finished run, tagged by status. success: the exact barca get --json / barca run
         --json body. failed: the failed-run stdout body plus envelope. cancelled and failures before execution: envelope only.'

@@ -48,6 +48,7 @@ fn collect_outputs(
     coord: &barca_engine::coordinator::Coordinator,
     items: &[barca_engine::coordinator::ItemId],
 ) -> HashMap<String, OutputRef> {
+    fold_observations(session, coord, items);
     let mut phase_outputs: HashMap<String, dispatch::OutputRef> = HashMap::new();
     for &item_id in items {
         let Some(artifact) = coord.output(item_id) else {
@@ -60,6 +61,24 @@ fn collect_outputs(
             .state
             .results
             .record_output(&node_id, artifact_val, item.attempts);
+        phase_outputs.insert(node_id, oref);
+    }
+
+    phase_outputs
+}
+/// Publish settled folded values for cache decisions without recording an item twice.
+pub(super) fn fold_observations(
+    session: &mut RunSession<'_, '_>,
+    coord: &barca_engine::coordinator::Coordinator,
+    items: &[barca_engine::coordinator::ItemId],
+) {
+    for &item_id in items {
+        let Some(artifact) = coord.output(item_id) else {
+            continue;
+        };
+        let item = coord.item(item_id);
+        let node_id = item.step_id.display();
+        let artifact_val = &serde_json::to_value(artifact).unwrap_or_default();
         // A sensor's or `Manual` asset's output hash: its consumers, decided once it is over,
         // fold it into their run hashes (#183, #548).
         if barca_decide::cache::folds_output(&session.prepared.dag, item.step_id.base_id())
@@ -83,11 +102,9 @@ fn collect_outputs(
                 .sensor_outputs
                 .insert(node_id.clone(), revision);
         }
-        phase_outputs.insert(node_id, oref);
     }
-
-    phase_outputs
 }
+
 /// Read the failures and skips of `items`. True when a step among them failed whole.
 async fn collect_failures(
     session: &mut RunSession<'_, '_>,
@@ -265,8 +282,10 @@ async fn collect_failures(
         let key = item.step_id.partition.suffix();
         let cause = blocked::cause(&failures(session), &base, &key);
         let report = blocked::report(&session.prepared.dag, &base, &cause);
-        // Its node's report counted the key among those that run: it was decided before
-        // the input's key failed (they were loaded together, or the node beside its input).
+        // Its node's report counted the key among its keys and among those that run: it was
+        // decided before the input's key failed (they were loaded together, or the node
+        // beside its input). A key whose input's failure was known when the node was
+        // prepared is in neither count, so one found out later is taken out of both.
         if let Some(counted) = session
             .state
             .results
@@ -278,6 +297,7 @@ async fn collect_failures(
             .max_by_key(|p| p.will_run_keys.contains(&key))
         {
             counted.will_run -= 1;
+            counted.total = counted.total.saturating_sub(1);
             counted.will_run_keys.retain(|k| *k != key);
         }
         session.state.results.reports.push(report);
@@ -364,6 +384,8 @@ pub(super) async fn collect_closed(
     // (`collect_failures`). Such a node is read when the run is cancelled or nothing else is
     // running, as it was at the end of its phase: reading it now would record a failure.
     let wait_for_cancel = !session.started.cancel.is_cancelled() && coord.has_open();
+    // The calls cut since the last node was read: a key's batch is recorded with its output.
+    session.state.results.batches.extend(formed_calls(coord));
     let mut closed: Vec<(usize, barca_engine::coordinator::Tag, usize, String)> =
         std::mem::take(held)
             .into_iter()
@@ -406,10 +428,20 @@ pub(super) async fn collect_closed(
         let upstream = dag.upstream(&base);
         open.work += upstream.len() as u64;
         // A node loaded in windows stays open until its last window is read; what reads it
-        // in one window waits for that window's steps of it only (#655).
-        let unread = upstream
-            .into_iter()
-            .any(|up| open.nodes.contains(up) && !batches[at].read_in_window(tag, up));
+        // in one window waits for that window's steps of it only (#655). A window loaded
+        // after the one that reads another dispatch's steps reads what is recorded of them.
+        let apart = batches[at].reads_recorded(tag);
+        // A prepared key reads exact-key inputs whose data edges have already settled.
+        // Successful/failed computations can be recorded without unrelated upstream keys.
+        // A skipped item still waits for its input's failure to be read first.
+        let exact_keys = batches[at].fragment.is_some()
+            && coord.items_of(tag).iter().all(|&id| !coord.was_skipped(id));
+        let unread = upstream.into_iter().any(|up| {
+            open.nodes.contains(up)
+                && !exact_keys
+                && !batches[at].read_in_window(tag, up)
+                && !(apart && !batches[at].nodes.contains(&up))
+        });
         if unread {
             held.push(tag);
             continue;
@@ -423,7 +455,7 @@ pub(super) async fn collect_closed(
         open.read += 1;
         let batch = &mut batches[at];
         let (release, over) = batch.read(tag, &base);
-        if !batch.recompute && over {
+        if !batch.recompute && batch.fragment.is_none() && over {
             open.nodes.remove(&base);
             frontier.finish(&base);
         }

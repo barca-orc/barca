@@ -6,8 +6,8 @@ description: "Evict cached results to keep .barca/ under its size limit (experim
 Evict eligible cached results toward `.barca/`'s size target (`[cache].max_size` or
 `BARCA_CACHE_MAX_SIZE`, default 10% of the filesystem; see
 [Cache size](/reference/config/#cache-size)). barca already does this after every `get` and
-`run` once the limit is passed; `barca gc` does it now. With `[cache].pack_small` on (off by
-default) it also packs the small results of partitioned assets into pack files
+`run` once the limit is passed; `barca gc` does it now. It also packs the small results of
+partitioned assets into pack files, unless `[cache].pack_small` is `false` (it is on by default)
 ([Small results are packed](/reference/disk/#small-results-are-packed)). Experimental.
 
 ## Usage

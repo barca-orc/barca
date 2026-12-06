@@ -25,6 +25,8 @@ targets.<name>.summary : object
 targets.<name>.summary.cached : integer
 targets.<name>.summary.unknown : integer
 targets.<name>.summary.will_run : integer
+targets.<name>.up_to_date : boolean
+up_to_date : boolean
 warnings : array
 warnings[] : object
 warnings[].kind : string

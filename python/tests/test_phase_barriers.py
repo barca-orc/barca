@@ -245,6 +245,86 @@ def test_a_source_a_fan_in_and_a_sensor_still_end_before_their_readers_start(tmp
     assert s["done"][0] >= max(s["gathered"][1], s["unrelated"][1])
 
 
+# What each reader of a whole result waits for, beside a slow key `k0` it does not need.
+WHOLE = """
+KEYS = ["k0", "k1", "k2", "k3"]
+
+@asset()
+def names() -> list[str]:
+    span("names", 0.05)
+    return KEYS
+
+@asset(partitions={"key": partitions_from(names)})
+def keyed(key: str) -> int:
+    span(f"keyed[{key}]", 2.5 if key == "k0" else 0.05)
+    return 1
+
+@asset(partitions={"key": partitions_from(names)})
+def other(key: str) -> int:
+    span(f"other[{key}]", 0.05)
+    return 1
+
+# Keys from a partitioned step (and a second input, so a later phase of the plan).
+@asset(partitions={"key": partitions_from(keyed)}, inputs={"o": other})
+def derived(key: str, keyed: int, o: int) -> int:
+    span(f"derived[{key}]", 0.05)
+    return keyed + o
+
+# Keys of its own: the producer domain is known once it is loaded.
+@asset(partitions={"key": partitions(KEYS)}, inputs={"v": keyed})
+def static(key: str, v: int) -> int:
+    span(f"static[{key}]", 0.05)
+    return v
+
+@asset(inputs={"all": collect(other)})
+def gathered(all: list) -> int:
+    span("gathered", 0.05)
+    return sum(all)
+
+@sensor(partitions={"key": partitions(KEYS)})
+def feed(key: str) -> int:
+    span(f"feed[{key}]", 2.5 if key == "k0" else 0.05)
+    return 1
+
+@asset(partitions={"key": partitions(KEYS)}, inputs={"f": feed})
+def fed(key: str, f: int) -> int:
+    span(f"fed[{key}]", 0.05)
+    return f
+"""
+
+
+def test_what_each_reader_of_a_whole_result_waits_for(tmp_path):
+    root = write(tmp_path, WHOLE)
+    get(root, "p.py")
+    s = spans(root)
+    rest = ("k1", "k2", "k3")
+    slow_end = s["keyed[k0]"][1]
+    # A `partitions_from` reader of an unpartitioned source: the source's one step, for its keys.
+    assert all(s[f"keyed[{k}]"][0] >= s["names"][1] for k in KEYS_OF_WHOLE)
+    # A `partitions_from` reader of a partitioned step has that step's keys: each key waits
+    # for its own key of it, in whatever phase of the plan it is.
+    for k in rest:
+        assert s[f"derived[{k}]"][1] < slow_end, f"derived[{k}] waited for keyed[k0]: {s}"
+        assert s[f"derived[{k}]"][0] >= max(s[f"keyed[{k}]"][1], s[f"other[{k}]"][1])
+    assert s["derived[k0]"][0] >= slow_end
+    # A `collect()` needs every key of what it collects, and nothing else: not `keyed`.
+    assert s["gathered"][0] >= max(s[f"other[{k}]"][1] for k in KEYS_OF_WHOLE)
+    assert s["gathered"][1] < slow_end, f"the fan-in waited for a step it does not read: {s}"
+    # Different declarations still read the same dimension key once the domain is loaded.
+    for k in rest:
+        assert s[f"static[{k}]"][0] >= s[f"keyed[{k}]"][1]
+        assert s[f"static[{k}]"][1] < slow_end, s
+    assert s["static[k0]"][0] >= slow_end
+    # Each sensor key's observation is folded before its own reader is decided. The
+    # causal overlap fixture in test_folded_key_readiness avoids assumptions about which
+    # sensor keys the worker pool bundles behind the slow one here.
+    for k in KEYS_OF_WHOLE:
+        assert s[f"fed[{k}]"][0] >= s[f"feed[{k}]"][1], s
+
+
+KEYS_OF_WHOLE = ("k0", "k1", "k2", "k3")
+
+
 def test_a_failed_step_skips_its_dependents_and_only_them(tmp_path):
     root = write(tmp_path, DIAMONDS)
     (root / "fail-d1b").write_text("")
@@ -756,8 +836,8 @@ def test_a_batched_call_starts_when_the_inputs_of_its_own_keys_are_done(tmp_path
     # Calls by label: the call that `k0` is not in does not wait for it.
     assert s["labelled[k2,k3]"][1] < slow_end, s
     assert s["labelled[k0,k1]"][0] >= slow_end
-    # Calls cut by count are grouped from the keys that run, once every key of the input is
-    # over: a key left out would move every key after it into another call.
+    # Calls cut by count are cut from the keys that run, in key order: a key left out would
+    # move every key after it into another call, so no call is known before `k0` is.
     assert s["pairs[k0,k1]"][0] >= slow_end and s["pairs[k2,k3]"][0] >= slow_end, s
     assert s["total"][0] >= max(end for name, (_, end) in s.items() if name != "total")
     # Cached the same way.
@@ -774,7 +854,7 @@ def test_a_key_whose_input_failed_is_left_out_of_a_call_grouped_beside_that_inpu
     assert {n for n in s if n.startswith("single[")} == {"single[k0]", "single[k1]", "single[k3]"}
     assert {n for n in s if n.startswith("labelled[")} == {"labelled[k0,k1]", "labelled[k3]"}
     assert s["labelled[k3]"][1] < s["base[k0]"][1], s
-    # Grouped after `base` was over, from the keys that run, as before.
+    # Cut from the keys that run, as a grouping made after `base` was over would.
     assert {n for n in s if n.startswith("pairs[")} == {"pairs[k0,k1]", "pairs[k3]"}
     assert {n for n in s if n.startswith("below[")} == {"below[k0]", "below[k1]", "below[k3]"}
     skipped = {
@@ -823,6 +903,228 @@ def test_a_key_whose_input_failed_is_left_out_of_a_call_grouped_beside_that_inpu
         "below[k2]",
         "total",
     }
+
+
+# Readers of `base` whose calls are cut by count (with a second input, so the planner puts
+# each a phase after it): `pairs` two keys at a time, `capped` two at a time within a label.
+# A file `slow-<key>` makes that key of `base` slow, `fail-<key>` makes it fail.
+COUNTED = """
+KEYS = ["k0", "k1", "k2", "k3", "k4", "k5"]
+
+@asset(partitions={"key": partitions(KEYS)})
+def base(key: str) -> int:
+    slow = os.path.exists(f"slow-{key}")
+    span(f"base[{key}]", SLOW if slow else 0.05, fail=os.path.exists(f"fail-{key}"))
+    return 1
+
+@asset(partitions={"key": partitions(KEYS)})
+def other(key: str) -> int:
+    span(f"other[{key}]", 0.05)
+    return 1
+
+@asset(inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=2)
+def pairs(key: list[str], v: dict, o: dict) -> dict:
+    span("pairs[" + ",".join(key) + "]", 0.05)
+    return {k: v[k] + o[k] for k in key}
+
+def half(key: str) -> str:
+    return "low" if key in ("k0", "k1", "k2") else "high"
+
+@asset(
+    inputs={"v": base, "o": other},
+    partitions={"key": partitions(KEYS)},
+    batch=batches_by(half, max_size=2),
+)
+def capped(key: list[str], v: dict, o: dict) -> dict:
+    span("capped[" + ",".join(key) + "]", 0.05)
+    return {k: v[k] + o[k] for k in key}
+
+@asset(inputs={"p": pairs}, partitions={"key": partitions(KEYS)})
+def below(key: str, p: int) -> int:
+    span(f"below[{key}]", 0.05)
+    return p + 1
+
+@asset(inputs={"a": collect(below), "b": collect(capped)})
+def total(a: list, b: list) -> int:
+    span("total", 0.05)
+    return sum(a) + sum(b)
+"""
+
+
+def counted(root: Path, slow: float = 3.0, slow_keys=(), fail_keys=()) -> Path:
+    write(root, f"SLOW = {slow}\n" + COUNTED)
+    for key in slow_keys:
+        (root / f"slow-{key}").write_text("")
+    for key in fail_keys:
+        (root / f"fail-{key}").write_text("")
+    return root
+
+
+def calls_of(s: dict, node: str) -> set[str]:
+    return {name for name in s if name.startswith(f"{node}[")}
+
+
+def not_held(s: dict, call: str, slow_end: float) -> bool:
+    """`call` of a reader of `base` and `other` ended before the slow key of `base` did.
+
+    Unless a worker took one of the call's own inputs together with the slow key (it takes
+    several short steps at a time, and runs them in order): then the call could not have,
+    and this returns False.
+    """
+    keys = call[call.index("[") + 1 : -1].split(",")
+    ready = max(max(s[f"base[{k}]"][1], s[f"other[{k}]"][1]) for k in keys)
+    if ready > slow_end - 0.5:
+        return False
+    assert s[call][1] < slow_end, f"{call} waited for the slow key: {s}"
+    return True
+
+
+def batches_recorded(root: Path, node: str) -> list[str]:
+    """The keys of each recorded call of `node`, as `k0,k1`, sorted."""
+    with contextlib.closing(sqlite3.connect(root / ".barca/metadata.db")) as db:
+        rows = db.execute(
+            "SELECT group_concat(node_id, ' ') FROM (SELECT node_id, batch_id FROM "
+            "materializations WHERE batch_id IS NOT NULL AND node_id LIKE ? ORDER BY node_id) "
+            "GROUP BY batch_id",
+            (f"p.py:{node}[%",),
+        ).fetchall()
+    return sorted(
+        ",".join(part.split("key=")[1].rstrip("]") for part in row[0].split()) for row in rows
+    )
+
+
+def test_a_call_cut_by_count_starts_when_the_keys_up_to_its_last_are_done(tmp_path):
+    # The last key of `base` is slow: every call but the one it is in is known before it ends.
+    root = counted(tmp_path, slow_keys=["k5"])
+    doc = get(root, "total", "p.py", "-o", "value")
+    assert doc["final_output"] == 6 * 3 + 6 * 2
+    s = spans(root)
+    slow_end = s["base[k5]"][1]
+    assert calls_of(s, "pairs") == {"pairs[k0,k1]", "pairs[k2,k3]", "pairs[k4,k5]"}
+    early = [call for call in ("pairs[k0,k1]", "pairs[k2,k3]") if not_held(s, call, slow_end)]
+    assert early, s
+    assert s["pairs[k4,k5]"][0] >= slow_end
+    # What reads such a call key for key goes on from it.
+    for call in early:
+        for k in call[call.index("[") + 1 : -1].split(","):
+            assert s[f"below[{k}]"][1] < slow_end, f"below[{k}] waited for base[k5]: {s}"
+    # Two at a time within each label: `low` is k0 to k2, `high` k3 to k5.
+    assert calls_of(s, "capped") == {"capped[k0,k1]", "capped[k2]", "capped[k3,k4]", "capped[k5]"}
+    early = [
+        call
+        for call in ("capped[k0,k1]", "capped[k2]", "capped[k3,k4]")
+        if not_held(s, call, slow_end)
+    ]
+    assert early, s
+    assert s["capped[k5]"][0] >= slow_end
+    for name in calls_of(s, "pairs") | calls_of(s, "capped"):
+        for k in name[name.index("[") + 1 : -1].split(","):
+            assert s[name][0] >= max(s[f"base[{k}]"][1], s[f"other[{k}]"][1]), name
+    assert batches_recorded(root, "pairs") == ["k0,k1", "k2,k3", "k4,k5"]
+    assert batches_recorded(root, "capped") == ["k0,k1", "k2", "k3,k4", "k5"]
+    assert set(statuses(get(root, "total", "p.py")).values()) == {"cached"}
+
+
+def test_a_slow_first_key_holds_every_call_cut_by_count(tmp_path):
+    # Whether `k0` runs decides where every later call begins.
+    root = counted(tmp_path, slow=1.5, slow_keys=["k0"])
+    get(root, "total", "p.py")
+    s = spans(root)
+    slow_end = s["base[k0]"][1]
+    assert calls_of(s, "pairs") == {"pairs[k0,k1]", "pairs[k2,k3]", "pairs[k4,k5]"}
+    assert all(s[call][0] >= slow_end for call in calls_of(s, "pairs")), s
+    # A label's calls wait for that label's keys only.
+    assert [c for c in ("capped[k3,k4]", "capped[k5]") if not_held(s, c, slow_end)], s
+    assert s["capped[k0,k1]"][0] >= slow_end and s["capped[k2]"][0] >= slow_end, s
+
+
+def test_calls_cut_by_count_are_what_they_would_be_after_a_failed_key(tmp_path):
+    # `k1` fails while `k5` is still running: the calls are those of the keys that run, as a
+    # grouping made once `base` was over gives them (here: the run loaded in windows, whose
+    # readers start when the windowed node is over).
+    expected = {
+        "pairs": ["k0,k2", "k3,k4", "k5"],
+        "capped": ["k0,k2", "k3,k4", "k5"],
+    }
+    after = counted(tmp_path / "after", slow=1.5, slow_keys=["k5"], fail_keys=["k1"])
+    after_doc = get(after, "total", "p.py", code=1, BARCA_TEST_LOAD_WINDOW="2")
+    root = counted(tmp_path / "beside", slow=1.5, slow_keys=["k5"], fail_keys=["k1"])
+    doc = get(root, "total", "p.py", code=1)
+    assert doc["failed_node"] == after_doc["failed_node"] == "p.py:base[key=k1]"
+    s = spans(root)
+    slow_end = s["base[k5]"][1]
+    for node, calls in expected.items():
+        assert batches_recorded(root, node) == calls, node
+        assert batches_recorded(after, node) == calls, node
+        assert calls_of(s, node) == {f"{node}[{call}]" for call in calls}
+        assert calls_of(spans(after), node) == calls_of(s, node)
+    # Beside the slow key, the calls it is not in were not held for it.
+    assert [c for c in ("pairs[k0,k2]", "pairs[k3,k4]") if not_held(s, c, slow_end)], s
+    assert s["pairs[k5]"][0] >= slow_end
+    assert [c for c in ("capped[k0,k2]", "capped[k3,k4]") if not_held(s, c, slow_end)], s
+    skipped = {
+        step["id"].split(":", 1)[1]: (step.get("reason"), step.get("detail"))
+        for step in doc["steps"]
+        if step["status"] == "skipped" and "[" in step["id"]
+    }
+    failed = ("upstream_key_failed", "depends on 'base[key=k1]', which failed")
+    assert skipped == {
+        "pairs[key=k1]": failed,
+        "capped[key=k1]": failed,
+        "below[key=k1]": ("upstream_key_failed", "depends on 'pairs[key=k1]', which was skipped"),
+    }, doc["steps"]
+    for document in (doc, after_doc):
+        will_run = {
+            step["id"].split(":", 1)[1]: step["partitions"]["will_run"]
+            for step in document["steps"]
+            if step.get("partitions")
+        }
+        assert will_run == {"base": 6, "other": 6, "pairs": 5, "capped": 5, "below": 5}
+    assert statuses(doc) == statuses(after_doc)
+    assert statuses(doc)["total"] == "skipped" and "total" not in s
+
+    # The key runs once it can, in a call of its own: it and what was skipped, nothing else.
+    (root / "fail-k1").unlink()
+    (root / "slow-k5").unlink()
+    (root / "spans.txt").unlink()
+    again = get(root, "total", "p.py", "-o", "value")
+    assert again["final_output"] == 6 * 3 + 6 * 2
+    assert set(spans(root)) == {"base[k1]", "pairs[k1]", "capped[k1]", "below[k1]", "total"}
+
+
+def test_a_failed_call_cut_by_count_retries_in_halves_as_any_call_does(tmp_path):
+    root = write(
+        tmp_path,
+        """
+        KEYS = ["k0", "k1", "k2", "k3", "k4"]
+
+        @asset(partitions={"key": partitions(KEYS)})
+        def base(key: str) -> int:
+            span(f"base[{key}]", 1.0 if key == "k4" else 0.05)
+            return 1
+
+        @asset(partitions={"key": partitions(KEYS)})
+        def other(key: str) -> int:
+            span(f"other[{key}]", 0.0)
+            return 1
+
+        @asset(inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=4)
+        def four(key: list[str], v: dict, o: dict) -> dict:
+            span("four[" + ",".join(key) + "]", 0.05)
+            if len(key) > 2:
+                raise RuntimeError("too many keys")
+            return {k: v[k] + o[k] for k in key}
+        """,
+    )
+    doc = get(root, "four", "p.py")
+    assert doc["status"] == "success", doc
+    s = spans(root)
+    # The call of four was cut and failed while `base[k4]` ran, and ran again in halves.
+    if not_held(s, "four[k0,k1,k2,k3]", s["base[k4]"][1]):
+        assert s["four[k0,k1]"][1] < s["base[k4]"][1], s
+    assert calls_of(s, "four") == {"four[k0,k1,k2,k3]", "four[k0,k1]", "four[k2,k3]", "four[k4]"}
+    step = next(st for st in doc["steps"] if st["id"] == "p.py:four")
+    assert step["batch_execution"]["retried_calls"] == 1, step
 
 
 # `second` reads `first` key for key and `gate` whole (an unpartitioned producer of a

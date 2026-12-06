@@ -3,7 +3,176 @@
 
 use super::*;
 
+/// The calls of one batched node that are formed as the run goes ([`Coordinator::defer_calls`]):
+/// selected keys in key order, cut into calls of `size` once it is known which run. A
+/// single-load group includes the keys decided to run; a group across loads also includes
+/// undecided members, explicitly omitted later when cached or blocked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredCalls {
+    /// How many keys a call holds (`batch=N`, `max_size=N`); the last call holds the rest.
+    pub size: usize,
+    /// The number the first call's id is made from (`b<n>`); each later call takes the next.
+    pub first_id: u64,
+    /// The display ids of the keys, in key order.
+    pub members: Vec<String>,
+}
+
+/// Where one key of a [`Deferred`] group stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Slot {
+    /// Its inputs are not over (or it is not loaded yet).
+    Waiting,
+    /// It can run: it takes the next place in a call.
+    Ready(ItemId),
+    /// It will never run (cached, blocked, or absent from a single load): it takes no place.
+    Off,
+}
+
+/// One [`DeferredCalls`] in progress. A call is formed from the keys in front of `cursor`
+/// only: every key before it is known to run or not, so the call holds what it would have
+/// held had the calls been cut after every key's inputs were over.
+#[derive(Debug)]
+pub(super) struct Deferred {
+    size: usize,
+    next_id: u64,
+    slots: Vec<Slot>,
+    /// The first key not yet known to run or not.
+    cursor: usize,
+    /// The keys before `cursor` that run and are in no call yet: fewer than `size`.
+    pending: Vec<ItemId>,
+}
+
 impl<W: Schedulable> Coordinator<W> {
+    /// Before [`Self::load_phase`]: the calls of these keys are not known yet. Each group is
+    /// cut into calls of its `size` in key order over the keys that run, which is known for
+    /// a key only when its inputs are over: an input that failed leaves the key out and
+    /// moves every later key up. So a call is formed, and its keys queued together, as soon
+    /// as every key up to its last one is ready or will never run, not when the last key of
+    /// the group is (#1192). The calls are those a grouping made after every input was over
+    /// would have given. They are listed by [`Self::take_formed_calls`].
+    pub fn defer_calls(&mut self, groups: Vec<DeferredCalls>) {
+        self.register_deferred(groups, false);
+    }
+
+    /// Register a complete domain before its cache decisions arrive. Missing members stay
+    /// pending across loads until loaded or explicitly omitted as cached/blocked.
+    pub fn defer_calls_across_loads(&mut self, groups: Vec<DeferredCalls>) {
+        self.register_deferred(groups, true);
+    }
+
+    fn register_deferred(&mut self, groups: Vec<DeferredCalls>, later: bool) {
+        for group in groups {
+            let index = self.deferred.len();
+            self.deferred.push(Deferred {
+                size: group.size.max(1),
+                next_id: group.first_id,
+                slots: vec![Slot::Waiting; group.members.len()],
+                cursor: 0,
+                pending: Vec::new(),
+            });
+            for (position, m) in group.members.into_iter().enumerate() {
+                let pending = if later {
+                    &mut self.deferred_later
+                } else {
+                    &mut self.deferred_assign
+                };
+                assert!(pending.insert(m, (index, position)).is_none());
+            }
+        }
+    }
+
+    /// A prepared member that was cached or blocked takes no place in the count cut.
+    pub fn omit_deferred_member(&mut self, display: &str) {
+        if let Some((group, position)) = self.deferred_later.remove(display) {
+            self.deferred[group].slots[position] = Slot::Off;
+            self.advance_deferred(group);
+        }
+    }
+
+    /// The calls formed for [`Self::defer_calls`] groups since this was last called: (the
+    /// call's id, the display ids of its keys in key order), in the order they were formed.
+    pub fn take_formed_calls(&mut self) -> Vec<(String, Vec<String>)> {
+        std::mem::take(&mut self.formed)
+    }
+
+    /// `id`, a key of a deferred group in no call yet, can run (`ready`) or never will.
+    /// Returns false for any other item.
+    pub(super) fn resolve_deferred(&mut self, id: ItemId, ready: bool) -> bool {
+        if self.call_of.contains_key(&id) {
+            return false;
+        }
+        let Some(&(d, position)) = self.deferred_of.get(&id) else {
+            return false;
+        };
+        let group = &mut self.deferred[d];
+        if group.slots.get(position) == Some(&Slot::Waiting) {
+            group.slots[position] = if ready { Slot::Ready(id) } else { Slot::Off };
+            self.advance_deferred(d);
+        }
+        true
+    }
+
+    /// Form every call of group `d` whose keys are all known now.
+    fn advance_deferred(&mut self, d: usize) {
+        loop {
+            let group = &mut self.deferred[d];
+            while group.pending.len() < group.size && group.cursor < group.slots.len() {
+                match group.slots[group.cursor] {
+                    Slot::Waiting => break,
+                    Slot::Ready(id) => group.pending.push(id),
+                    Slot::Off => {}
+                }
+                group.cursor += 1;
+            }
+            let over = group.cursor == group.slots.len();
+            if group.pending.is_empty() || (group.pending.len() < group.size && !over) {
+                if over {
+                    // Nothing is read of it again.
+                    group.slots = Vec::new();
+                    group.cursor = 0;
+                }
+                return;
+            }
+            let members = std::mem::take(&mut group.pending);
+            let id = format!("b{}", group.next_id);
+            group.next_id += 1;
+            let index = self.calls.len();
+            self.formed.push((
+                id.clone(),
+                members
+                    .iter()
+                    .filter_map(|m| self.items.get(m))
+                    .map(|item| item.step_id.display())
+                    .collect(),
+            ));
+            self.calls.push(Call {
+                id,
+                members: members.iter().copied().map(Some).collect(),
+                counted: members.iter().copied().collect(),
+                ..Default::default()
+            });
+            for m in members {
+                self.call_of.insert(m, index);
+                self.ready.push_back(m);
+            }
+        }
+    }
+
+    /// After loading: a key of a deferred group that was not loaded takes no place.
+    fn settle_deferred(&mut self) {
+        let first = std::mem::replace(&mut self.deferred_settled, self.deferred.len());
+        // Loading removes assigned members. Only this load's missing members are left;
+        // domains spanning future loads live separately and are never rescanned here.
+        for (_, (group, position)) in std::mem::take(&mut self.deferred_assign) {
+            if self.deferred[group].slots.get(position) == Some(&Slot::Waiting) {
+                self.deferred[group].slots[position] = Slot::Off;
+            }
+        }
+        for group in first..self.deferred.len() {
+            self.advance_deferred(group);
+        }
+    }
+
     /// Group the items this phase will load into calls, before [`Self::load_phase`]: each call
     /// is `(its id, the display ids of its keys in key order)`. An item of a call is leased
     /// with the rest of its call, once every one of them is ready.
@@ -49,6 +218,15 @@ impl<W: Schedulable> Coordinator<W> {
         if step_id.partition.is_empty() || !self.batched.contains(step_id.base_id()) {
             return;
         }
+        // Its call is formed when the keys before it are known ([`Self::defer_calls`]).
+        if let Some(place) = self
+            .deferred_assign
+            .remove(&step_id.display())
+            .or_else(|| self.deferred_later.remove(&step_id.display()))
+        {
+            self.deferred_of.insert(id, place);
+            return;
+        }
         let call = format!("u{}", self.next_unassigned);
         self.next_unassigned += 1;
         self.unassigned.push((call.clone(), step_id.display()));
@@ -90,6 +268,7 @@ impl<W: Schedulable> Coordinator<W> {
         }
         // Its table is read only while loading: give its memory back, not just its keys.
         self.call_assign = HashMap::new();
+        self.settle_deferred();
     }
 
     /// The id of the call `item` belongs to, if it is a key of a batched call.
@@ -107,6 +286,9 @@ impl<W: Schedulable> Coordinator<W> {
 
     /// `id` will never run (its upstream failed): its call does not wait for it.
     pub(super) fn count_off_call(&mut self, id: ItemId) {
+        if self.resolve_deferred(id, false) {
+            return;
+        }
         let Some(&c) = self.call_of.get(&id) else {
             return;
         };

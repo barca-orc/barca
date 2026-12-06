@@ -351,11 +351,23 @@ fn warn_unplanned_calls(
     }
 }
 
+/// The calls the coordinator cut since this was last asked, as the batch of each key.
+pub(super) fn formed_calls(
+    coord: &mut barca_engine::coordinator::Coordinator,
+) -> impl Iterator<Item = (String, String)> {
+    coord
+        .take_formed_calls()
+        .into_iter()
+        .flat_map(|(id, keys)| keys.into_iter().map(move |key| (key, id.clone())))
+}
+
 /// What [`load_phase`] needs besides the phase.
 pub(super) struct LoadPhase<'a> {
     pub(super) filtered_phase: &'a Phase,
     /// The batched calls of this phase (RFC-0013), as [`plan_calls`] made them.
     pub(super) calls: Vec<(String, Vec<String>)>,
+    /// The calls the coordinator cuts as the keys' inputs end (`plan_calls`).
+    pub(super) deferred: Vec<barca_engine::coordinator::DeferredCalls>,
     /// The run's call counter and the batch of each key: calls made at load for keys the plan
     /// gave none are numbered from it and added to it.
     pub(super) next_call: &'a mut u64,
@@ -376,6 +388,7 @@ pub(super) fn load_phase(
     let LoadPhase {
         filtered_phase,
         calls,
+        deferred,
         next_call,
         batches,
         provided,
@@ -384,6 +397,7 @@ pub(super) fn load_phase(
         pb,
     } = ctx;
     coord.assign_calls(calls);
+    coord.defer_calls(deferred);
     coord.drop_extra_keys(
         filtered_phase
             .streams
@@ -419,6 +433,8 @@ pub(super) fn load_phase(
         .collect();
     coord.require_calls(batched, *next_call);
     let loaded = coord.load_phase(filtered_phase, provided);
+    // A deferred call whose keys' inputs were all over already was cut by the load.
+    batches.extend(formed_calls(coord));
     warn_unplanned_calls(coord, next_call, batches, pb);
     coord.sensor_previous(&decide_state.sensor_previous);
     let expected: usize = filtered_phase

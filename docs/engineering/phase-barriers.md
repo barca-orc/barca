@@ -249,13 +249,29 @@ once, not the number of nodes.
 
 ## What remains
 
-- **Counted calls.** A batched step with `batch=N` above 1, `max_size` or `strict` groups waits
-  for every key of its input. Starting its calls earlier means forming them as the input
-  settles: a call of N is fixed once its N keys, and every key before them in key order, are
-  over (ran, failed or cached), so the coordinator would form calls from a settled prefix.
-  That keeps the calls a whole wait makes. It needs dynamic items in the coordinator (calls
-  are loaded up front today) and `plan_calls` run incrementally; the reporter's steps of
-  about 1,400 keys with `batch=N` are this case.
+- **Counted calls: done for `batch=N` and `max_size`.** Such a step is loaded beside its
+  input with its calls left open (`plan_calls`, `PlannedCalls::deferred`), and the
+  coordinator cuts them from the settled prefix of its keys (`Coordinator::defer_calls`): a
+  call of N is fixed once its N keys, and every key before them in key order, are known to
+  run or not. That keeps the calls a whole wait makes
+  (`deferred_calls_are_the_calls_of_a_grouping_made_after_every_input_was_over`). What it
+  leaves: a slow early key holds every later call; `strict` groups still wait for the whole
+  input; a step cut by count in one planned phase with its input keeps the calls made at
+  load, with a failed key counted off its call rather than moving the later keys.
+- **A reader of a windowed node: from its proven keys.** #655 loads a dispatch of more than
+  10,000 steps in windows and releases each when it is read, so for most of the node's run
+  the coordinator holds only some of its keys, and a reader loaded then would find nothing to
+  wait for. The frontier now announces the first window, and indexed key preparation
+  waits for each reader key's held input or settled value. Other readers still prove their
+  full requested coverage. After the last window, each key of the node is either recorded
+  (`results.outputs`, so the reader is given it as an input of an
+  earlier phase, or dropped for a failed key when it is prepared) or held (the reader's key
+  depends on the item, `Coordinator::holds`). The reader's own load is cut with
+  `window::split_beside`: every step that reads a held item goes in the first window, since a
+  held item is released with its load and nothing loaded later could wait for it; the other
+  windows read records only, and their nodes are read without waiting for the windowed node
+  to be over (`Batch::reads_recorded`). Multi-key readers still prepare as a whole under
+  their coverage and grouping rules; indexed per-call preparation remains unfinished.
 - **Recovery inside a batch.** The steps prepared together with the step that found its input
   missing wait while it is computed again, also those that do not read it: the recomputation
   is queued in front of the whole batch. Splitting the batch at that point (the readers of the
@@ -263,8 +279,101 @@ once, not the number of nodes.
 - **One preparation at a time.** `run_beside` polls one preparation; a second batch that
   becomes startable during it waits for it. Preparations share the session's results, which is
   what keeps them serial.
+- **Matching dimensions after load.** A static-key reader of a derived-key producer can
+  now prepare after the producer is loaded, even when their declarations differ. The planner
+  retains its phase layout; the runtime uses `planner::reads_loaded_in_step` after the
+  upstream domain is known and covers every static reader key. The coordinator already
+  resolves exact dimension keys. Missing keys still wait for the whole-result fallback, and
+  readers whose own dynamic domain is not yet expanded retain the completion wait. A
+  baseline/candidate comparison caught the absent-key fallback during this change; equal,
+  subset, missing, empty and failed domains now agree on cold/warm reports, hashes and bytes. A
+  two-input fixture failed twice in 5.1 s waiting for an unrelated slow key; it passes in
+  0.11 s after the frontier admits the reader. This is a dependency-order regression fixture,
+  not an end-to-end benchmark.
 - **Hard edges stay whole**: a `collect()` needs every key by definition; a `partitions_from`
-  reader's key set, a folded output (sensor, `Manual`, `cutoff=True`) and a differently
-  partitioned or `_`-prefixed input need the upstream's whole result.
+  reader's key set, a folded output (sensor, `Manual`, `cutoff=True`) and an input with different
+  dimension names or an `_`-prefixed parameter need the upstream's whole result.
 - **One ready queue for the graph** (option d): with the above, phases would only be a way to
   lay out `barca plan`.
+
+
+## Per-key preparation of folded inputs
+
+Unbatched and `batch=1` readers now register a complete domain, then decide ready keys
+independently. `execution::key_prep` indexes dependency waiters and removes each ready key
+from its pending-domain index; it does not scan every remaining key per completion. Sensors,
+Manual assets and cutoff assets publish selected settled-key notifications. Other runs keep
+the coordinator's node-level notifications. Settled values are folded before a reader hash
+is computed, and ordinary aligned descendants wait for their own held input and hash.
+
+The cache accepts partial-key decisions only after explicit full-domain registration. The
+existing whole-phase completeness controls still reject missing upstream chunks. `collect()`
+and absent-key fallback reads retain the full proof. A fragment is not node completion;
+whole-node readers are released only once every fragment is held/cached or finished.
+
+The causal two-key sensor fixture failed in 5.16 seconds before this change and passes with
+warm reuse and one-key invalidation. Equivalent Manual/cutoff chains, failure isolation and
+cancel/resume controls exercise the same interface. These are ordering and correctness
+checks, not throughput measurements.
+
+Dynamic reader domains use a separate domain-expansion result from `select_work`: membership
+sources retain normal seeding, artifact fetch/recompute, selection, pin pruning, sink membership
+and progress reconciliation. Data inputs are not seeded or hashed during this stage. The full
+resolved domain then enters the same indexed key preparation as static readers. Empty domains
+retain the ordinary no-keys decision path.
+
+The first producer window now announces held inputs. Aligned readers with a declaration
+that prevents a combined ordinary load enter indexed preparation, as do folded readers and
+their descendants. Each key waits for its own held item or settled value. A later window
+reconsiders full-coverage readers without weakening whole-load call constraints. Ordinary
+same-phase chains keep their combined dispatch. The causal first-window fixture failed in
+5.57 seconds before this extension; it blocks two initial windows on unrelated keys while a
+reader of one available key completes. Multi-key calls remain unfinished.
+
+
+## Remaining 0.59 work after first-window preparation
+
+The full release scope in `DIRECTION.md` remains open. Native pandas/Arrow/Polars tables
+with contiguous string/integer key runs now split into shared value-buffer views, with one
+native empty-table encoding per call. Interleaved Arrow/Polars inputs are grouped once and
+use the same native writer, so layout alone does not select a different artifact encoder.
+The benchmark reports split and installation separately: grouped tables benefit, while the
+interleaved Arrow control currently costs more through installation than the DuckDB baseline.
+On the shared Fedora host, 100,000 rows, 40 value columns, 16 keys and five measured runs,
+split plus local serialization/copy had medians 92 -> 66 ms grouped and 91 -> 118 ms
+interleaved. [Grouped samples](../../benchmarks/batched_bookkeeping/results/fedora-native-slices-grouped-2026-12-06.json),
+[interleaved samples](../../benchmarks/batched_bookkeeping/results/fedora-native-slices-interleaved-2026-12-06.json).
+This is not a claim that every table split is faster. DuckDB relations, explicit Arrow/Polars
+sorting and unsupported Arrow/Polars dimensions still use COPY. RFC-0017's shared call artifact
+changes reader, hash, eviction and remote contracts and remains a draft; its implementation
+is not implied by this milestone.
+
+Per-key cache preparation also needs a call-forming stage for multi-key readers. Count-cut
+calls must consume the known prefix of keys that actually miss the cache; cached and failed
+keys cannot silently shift already emitted calls. Explicit groups and strict label validation
+must retain their declared membership and error behavior. The first-window path now covers unbatched, `batch=1` and count-cut `batch=N` readers:
+a complete domain is registered once, and the coordinator holds future members across loads
+until cache pruning or input failure removes them, or their prepared item arrives. No load
+rescans pending domains. The causal matrix covers sensors, Manual/cutoff inputs, static and
+derived/inherited domains, dispatch windows, warm reuse, sparse invalidation, missing-input
+recovery and failed keys.
+Explicit groups and `batch="all"` coalesce their potential selected members into one
+preparation fragment per ready set of groups. They preserve membership through cache pruning
+without accumulating one in-flight batch per member. A strict reader first decides selected
+keys outside its declared groups; covered ready keys are held until those prove cached or
+blocked, or a known miss fails before any reader call. `batches_by` (including `max_size`)
+waits for cache decisions for its selected domain, then labels only actual misses and validates
+all labels before any call. It does not wait for unselected producer keys. The causal matrix
+covers warm reuse, sparse invalidation, invalid labels, missing-input recovery, failed members
+and an `all` call larger than a dispatch window.
+
+Per-key preparation bounds open fragments by worker-pool capacity; count-cut preparation
+admits the known domain prefix so later keys cannot occupy every slot while an earlier key
+needed to complete their call is still waiting. Static groups coalesce before admission.
+Terminal failed/blocked folded keys notify their readers before unrelated producer keys end.
+Settlement notifications are consumed before collection releases their coordinator items.
+
+A `partitions_from` declaration over a partitioned producer inherits that producer's domain
+in `barca_python::link::resolve_partitions_from`. It does not require reading every producer
+value as a new membership source. An unpartitioned membership source still must finish before
+its returned keys can be expanded. Keep that distinction in the readiness regression matrix.

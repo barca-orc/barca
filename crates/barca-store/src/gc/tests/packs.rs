@@ -789,6 +789,29 @@ async fn a_file_written_again_just_before_it_is_removed_is_not_the_one_removed()
     assert_eq!(bytes_at(&f, &recorded(&f).await[0].1).unwrap(), body(1));
 }
 
+/// `barca serve` runs the check at its checkpoint before any run has created the database
+/// (`.barca/` holds its socket): the check must not open it, which would leave an empty
+/// `metadata.db` that the server's first run refuses. Seen in the Python suite when packing
+/// became the default.
+#[tokio::test]
+async fn the_check_before_a_database_exists_creates_none() {
+    let f = Fixture::new().await;
+    let absent = f.root().join(".barca/envs/later/metadata.db");
+    std::fs::create_dir_all(absent.parent().unwrap()).unwrap();
+    let env = EnvDb {
+        db_path: absent.display().to_string(),
+        ..own_env(&f)
+    };
+    let report = pass::pack_due(&f.project, &env, None).await.unwrap();
+    assert_eq!(report.packed_results, 0);
+    assert!(!absent.exists(), "the check created {}", absent.display());
+    // A stray empty file is left as it is, too.
+    std::fs::write(&absent, b"").unwrap();
+    pass::pack_due(&f.project, &env, None).await.unwrap();
+    assert_eq!(std::fs::metadata(&absent).unwrap().len(), 0);
+    assert!(!read_state(&f.project).is_some_and(|s| s.pack.contains_key(&env.db_path)));
+}
+
 #[tokio::test]
 async fn the_check_after_a_command_rewrites_its_state_only_when_a_count_changed() {
     let f = Fixture::new().await;

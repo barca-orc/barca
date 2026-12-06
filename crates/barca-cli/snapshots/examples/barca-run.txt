@@ -25,6 +25,9 @@ Options:
       --dry-run
           Preview cached and planned work; execute nothing and record no run
 
+      --poll-sensors
+          With --dry-run: run the sensors and predict with their values; record nothing (experimental)
+
   -o, --output <OUTPUT>
           Choose the result output mode (see possible values)
 
@@ -82,6 +85,7 @@ Examples:
   barca run deploy pipeline.py --refresh fetch --no-cascade   # re-materialize only fetch; downstream stays cached
   barca run deploy pipeline.py --refresh-all           # re-materialize every upstream asset
   barca run deploy pipeline.py --dry-run --refresh fetch   # preview: which steps run, which are cached
+  barca run deploy pipeline.py --dry-run --poll-sensors    # preview with the sensors evaluated now; nothing is recorded
   barca run notify pipeline.py --partition region=emea   # the task's cone, for the emea keys only
   barca run notify pipeline.py --batch all             # override batch= of the cone's batched nodes for this run
   barca run deploy pipeline.py --json                  # JSON even in a terminal (the default when piped)

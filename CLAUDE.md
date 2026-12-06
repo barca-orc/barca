@@ -47,6 +47,7 @@ python/barca/           ← `ls python/barca` is the truth; one line each:
   _runtime.py           ← Socket communication with the coordinator; `PROTOCOL_VERSION` lives here
   _wire.py              ← Compact wire tables: only metadata and artifact references cross the socket
   _batch.py             ← Batched partitions (RFC-0013): one call computes several keys, each written and reported on its own
+  _batch_slices.py      ← Native table views over contiguous partition-key runs
   _branches.py          ← How a `parallel()` branch's return value gets back to its caller
   _artifacts.py         ← Serialization: json, pickle, parquet, CSV format detection + I/O, staging
   _storage.py           ← Storage backends: local filesystem and fsspec object stores

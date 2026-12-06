@@ -25,6 +25,8 @@ pub(super) fn phase_step_count(phase: &Phase) -> usize {
 pub(super) enum Advanced {
     /// Steps were handed to the coordinator: the batch waits for them.
     Loaded,
+    /// The full domain is expanded; key preparation owns the remaining decisions.
+    Domains(Phase),
     /// The next window of the batch's dispatch was handed to the coordinator (`window`).
     Window,
     /// The batch has nothing left to do.
@@ -37,11 +39,13 @@ pub(super) enum Advanced {
 
 /// What preparing the front of a batch came to.
 enum Front {
+    Domains(Phase),
     /// Steps to hand to the coordinator.
     Load {
         phase: Phase,
         provided: HashMap<String, dispatch::ProvidedInput>,
         calls: Vec<(String, Vec<String>)>,
+        deferred: Vec<barca_engine::coordinator::DeferredCalls>,
         recompute: bool,
         phase_idx: usize,
     },
@@ -85,13 +89,17 @@ async fn prepare<'p>(
         if session.state.transfer_error.is_some() {
             return Ok(Front::Stopped);
         }
-        let Some((phase, recompute)) = selected else {
+        let Some(selected) = selected else {
             // An input to compute again was queued in front: whether this batch may do that
             // now is the run loop's to say (`held_by_recovery`).
             if matches!(batch.queue.front(), Some(Work::Recompute(_))) {
                 return Ok(Front::Again);
             }
             continue;
+        };
+        let (phase, recompute) = match selected {
+            select::Selected::Run(phase, recompute) => (phase, recompute),
+            select::Selected::Domains(phase) => return Ok(Front::Domains(phase)),
         };
         let recovered = recover_phase_inputs(
             session,
@@ -114,11 +122,25 @@ async fn prepare<'p>(
         };
         let PlannedCalls {
             calls,
+            deferred,
             errors: ungrouped,
         } = plan_calls(
             &prepared.dag,
             &session.request.options.batch,
-            &phase,
+            CallPreparation {
+                phase: &phase,
+                running,
+                streamed: batch
+                    .fragment
+                    .as_ref()
+                    .filter(|_| batch.streamed_calls && !batch.strict_validation && !recompute)
+                    .map(|(base, _)| *base),
+                closed_groups: if !recompute && !batch.strict_validation {
+                    &batch.closed_groups
+                } else {
+                    &[]
+                },
+            },
             session.request.python,
             &mut session.state.next_call,
             &session.started.cancel,
@@ -140,6 +162,7 @@ async fn prepare<'p>(
             phase,
             provided,
             calls,
+            deferred,
             recompute,
             phase_idx,
         });
@@ -226,14 +249,16 @@ pub(super) async fn advance<'p>(
     } else {
         prepare(session, batch, requested, prepared_count, running).await?
     };
-    let (phase, provided, calls, recompute, phase_idx) = match work {
+    let (phase, provided, calls, deferred, recompute, phase_idx) = match work {
         Front::Load {
             phase,
             provided,
             calls,
+            deferred,
             recompute,
             phase_idx,
-        } => (phase, provided, calls, recompute, phase_idx),
+        } => (phase, provided, calls, deferred, recompute, phase_idx),
+        Front::Domains(phase) => return Ok(Advanced::Domains(phase)),
         Front::Done => return Ok(Advanced::Done),
         Front::Again => return Ok(Advanced::Again),
         Front::Stopped => return Ok(Advanced::Stopped),
@@ -245,21 +270,33 @@ pub(super) async fn advance<'p>(
     );
     session.state.steps_executed += phase_step_count(&phase);
     // A large dispatch is handed over a window at a time (#655). Not one that computes
-    // cached steps again, and not one prepared beside a node it reads in step: its keys wait
-    // for items of that node's load, which is released when the node is over.
+    // cached steps again, and not one whose calls the coordinator cuts, over one load. Of a
+    // dispatch prepared beside a node it reads in step, every step that waits for an item
+    // the coordinator holds of that node is in the first window: such an item is released
+    // when its own load is read, and nothing loaded after that could wait for it.
     let beside = phase
         .streams
         .iter()
         .flat_map(|s| &s.steps)
         .any(|st| st.inputs.values().any(|input| running.contains(input)));
-    let windows = if recompute || beside {
+    debug_assert!(
+        deferred.is_empty() || beside,
+        "deferred calls are of a load made whole"
+    );
+    let windows = if recompute || !deferred.is_empty() {
         window::split(phase, calls, window::Limit::whole())
     } else {
         let capacity = session.pool.as_ref().map_or(1, |pool| pool.capacity());
-        window::split(phase, calls, window::Limit::of(capacity as usize))
+        let limit = window::Limit::of(capacity as usize);
+        if beside {
+            window::split_beside(phase, calls, limit, &|id| coord.holds(id))
+        } else {
+            window::split(phase, calls, limit)
+        }
     };
     batch.open.clear();
     batch.recompute = recompute;
+    batch.apart = false;
     batch.later.clear();
     batch.windowed.clear();
     for base in windows.iter().flat_map(|w| &w.bases) {
@@ -271,7 +308,10 @@ pub(super) async fn advance<'p>(
     let count = windows.len();
     batch.windows = windows.into();
     batch.provided = provided;
+    batch.deferred = deferred;
     load_window(session, coord, batch);
+    // What the later windows read is recorded already.
+    batch.apart = beside && count > 1;
     trace_point!(
         session.started.trace,
         "phase{phase_idx}_loaded ({count} window{})",
@@ -302,6 +342,7 @@ fn load_window(
         LoadPhase {
             filtered_phase: &window.phase,
             calls: window.calls,
+            deferred: std::mem::take(&mut batch.deferred),
             next_call: &mut session.state.next_call,
             batches: &mut session.state.results.batches,
             provided: &batch.provided,
@@ -312,6 +353,17 @@ fn load_window(
     );
     if batch.windows.is_empty() {
         batch.provided = HashMap::new();
+    }
+    if let Some(watched) = &batch.track_nodes {
+        for (tag, base) in &tags {
+            if watched.contains(base) {
+                for &item in coord.items_of(*tag) {
+                    batch
+                        .key_loads
+                        .push((base.clone(), coord.item(item).step_id.display()));
+                }
+            }
+        }
     }
     batch.loaded(tags);
 }

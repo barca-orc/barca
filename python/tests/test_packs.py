@@ -62,8 +62,8 @@ def write(root: Path, *, keys: int = KEYS, factor: int = 1) -> None:
 
 
 def barca(cwd: Path, *args: str, code: int | None = 0, **extra: str) -> subprocess.CompletedProcess:
-    # Packing is opted into (`[cache] pack_small`); these tests run with it on.
-    env = clean_env(**{"BARCA_PROGRESS_SECS": "0", "BARCA_CACHE_PACK_SMALL": "true", **extra})
+    # Packing is on by default (`[cache] pack_small`); nothing here sets it.
+    env = clean_env(**{"BARCA_PROGRESS_SECS": "0", **extra})
     proc = helpers.barca(cwd, *args, env=env)
     if code is not None:
         assert proc.returncode == code, (
@@ -197,7 +197,7 @@ def test_status_sql_and_the_python_api_read_packed_results(packed: Path):
     proc = subprocess.run(
         [sys.executable, "-c", code],
         cwd=packed,
-        env=clean_env(BARCA_PROGRESS_SECS="0", BARCA_CACHE_PACK_SMALL="true"),
+        env=clean_env(BARCA_PROGRESS_SECS="0"),
         capture_output=True,
         text=True,
         timeout=RUN,
@@ -206,34 +206,49 @@ def test_status_sql_and_the_python_api_read_packed_results(packed: Path):
     assert json.loads(proc.stdout.strip().splitlines()[-1]) == {"k=11": {"k": 11, "v": 22}}
 
 
-def test_packing_is_off_unless_asked_for(tmp_path: Path):
+def test_packing_is_on_unless_turned_off(tmp_path: Path):
     write(tmp_path)
-    # Unset (the default) and `false`: one file per result, and gc says nothing of packs.
+    empty = {
+        "packed_results": 0,
+        "packed_bytes": 0,
+        "packs_written": 0,
+        "packs_rewritten": 0,
+        "packs_deleted": 0,
+        "reclaimed_bytes": 0,
+        "skipped": None,
+    }
     proc = helpers.barca(tmp_path, "get", "pipeline.py", "--json", env=clean_env())
     assert proc.returncode == 0, proc.stderr
-    for env in (clean_env(), clean_env(BARCA_CACHE_PACK_SMALL="false")):
+    # `BARCA_CACHE_PACK_SMALL=0` and `pack_small = false` turn it off: one file per result,
+    # and gc says nothing of packs.
+    off = tmp_path / "barca.toml"
+    for env, toml in ((clean_env(BARCA_CACHE_PACK_SMALL="0"), ""), (clean_env(), "false")):
+        off.write_text(f"[cache]\npack_small = {toml}\n" if toml else "")
         proc = helpers.barca(tmp_path, "gc", "--json", env=env)
         assert proc.returncode == 0, proc.stderr
-        report = json.loads(proc.stdout)
-        assert report["packs"] == {
-            "packed_results": 0,
-            "packed_bytes": 0,
-            "packs_written": 0,
-            "packs_rewritten": 0,
-            "packs_deleted": 0,
-            "reclaimed_bytes": 0,
-            "skipped": None,
-        }
+        assert json.loads(proc.stdout)["packs"] == empty
         assert len(loose_files(tmp_path)) == 3 * KEYS + 1
         assert pack_files(tmp_path) == []
-    # `[cache] pack_small = true` in barca.toml opts in.
-    (tmp_path / "barca.toml").write_text("[cache]\npack_small = true\n")
-    proc = helpers.barca(tmp_path, "gc", "--json", env=clean_env())
+    # The variable wins over the file.
+    proc = helpers.barca(
+        tmp_path, "gc", "--json", "--dry-run", env=clean_env(BARCA_CACHE_PACK_SMALL="1")
+    )
     assert json.loads(proc.stdout)["packs"]["packed_results"] == 3 * KEYS
-    # Packed earlier, read with it off again.
-    (tmp_path / "barca.toml").write_text("")
-    proc = helpers.barca(tmp_path, "get", "pipeline.py", "--json", env=clean_env())
+    assert pack_files(tmp_path) == []
+    # Neither set (the default): `barca gc` packs.
+    off.unlink()
+    proc = helpers.barca(tmp_path, "gc", "--json", env=clean_env())
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["packs"]["packed_results"] == 3 * KEYS
+    assert len(loose_files(tmp_path)) == 1
+    # Packed earlier, read with it off.
+    proc = helpers.barca(
+        tmp_path, "get", "pipeline.py", "--json", env=clean_env(BARCA_CACHE_PACK_SMALL="false")
+    )
     assert json.loads(proc.stdout)["steps_executed"] == 0
+    proc = helpers.barca(tmp_path, "gc", "--json", env=clean_env(BARCA_CACHE_PACK_SMALL="false"))
+    assert json.loads(proc.stdout)["packs"] == empty
+    assert len(pack_files(tmp_path)) == 3
 
 
 def test_the_check_after_a_command_packs_an_asset_past_the_threshold(tmp_path: Path):
@@ -358,7 +373,7 @@ def test_a_pass_killed_at_any_moment_loses_nothing(tmp_path: Path):
     write(tmp_path, keys=1500)
     get(tmp_path)
     binary = _find_binary()
-    env = clean_env(BARCA_PROGRESS_SECS="0", BARCA_CACHE_PACK_SMALL="true")
+    env = clean_env(BARCA_PROGRESS_SECS="0")
     killed = 0
     for delay in (0.0, 0.01, 0.02, 0.04, 0.06, 0.09, 0.13, 0.2, 0.3):
         proc = subprocess.Popen(

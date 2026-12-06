@@ -132,6 +132,20 @@ fn whole(phase: Phase, calls: Vec<(String, Vec<String>)>) -> Vec<Window> {
 /// whole step before it in its stream when it reads that node and not key for key; the keys
 /// of a call run together.
 pub(super) fn split(phase: Phase, calls: Vec<(String, Vec<String>)>, limit: Limit) -> Vec<Window> {
+    split_beside(phase, calls, limit, &|_| false)
+}
+
+/// [`split`] for a load made beside steps the coordinator still holds (`held`, by display
+/// id): what reads one of them waits for it there, and it is released when its own load is
+/// read. So every step that reads a held one goes into the first window, whatever its size,
+/// with what must be loaded with it. The steps of the other windows read recorded results
+/// only, and can be loaded at any time.
+pub(super) fn split_beside(
+    phase: Phase,
+    calls: Vec<(String, Vec<String>)>,
+    limit: Limit,
+    held: &dyn Fn(&str) -> bool,
+) -> Vec<Window> {
     let total = phase_step_count(&phase);
     if total <= limit.steps {
         return whole(phase, calls);
@@ -151,6 +165,9 @@ pub(super) fn split(phase: Phase, calls: Vec<(String, Vec<String>)>, limit: Limi
         }
     }
     let mut groups = Groups::new(n as usize);
+    // The items that read a step of another load (`Coordinator::load_phase` looks for the
+    // same ids, in the same order).
+    let mut pinned: Vec<u32> = Vec::new();
     let mut at = 0u32;
     for stream in &phase.streams {
         // The items of the step before this one in its stream, and its node.
@@ -182,6 +199,8 @@ pub(super) fn split(phase: Phase, calls: Vec<(String, Vec<String>)>, limit: Limi
                 for upstream in step.inputs.values() {
                     if let Some(&up) = index.get(upstream) {
                         groups.join(me, up);
+                    } else if held(upstream) {
+                        pinned.push(me);
                     }
                 }
                 after_all(&mut groups, me);
@@ -199,6 +218,8 @@ pub(super) fn split(phase: Phase, calls: Vec<(String, Vec<String>)>, limit: Limi
                                 ordered.as_ref().is_some_and(|(_, node)| node == upstream);
                         } else if let Some(&up) = index.get(upstream) {
                             groups.join(me, up);
+                        } else if held(&pk.display_id(upstream)) || held(upstream) {
+                            pinned.push(me);
                         }
                     }
                     if !reads_prev_key {
@@ -226,6 +247,14 @@ pub(super) fn split(phase: Phase, calls: Vec<(String, Vec<String>)>, limit: Limi
     let mut window_of_group: Vec<u32> = vec![UNSET; n as usize];
     let mut window_of: Vec<u32> = Vec::with_capacity(n as usize);
     let (mut window, mut steps, mut held) = (0u32, 0usize, 0usize);
+    for item in pinned {
+        let group = groups.find(item) as usize;
+        if window_of_group[group] == UNSET {
+            window_of_group[group] = 0;
+            steps += groups.size[group] as usize;
+            held += 1;
+        }
+    }
     for item in 0..n {
         let group = groups.find(item) as usize;
         if window_of_group[group] == UNSET {
@@ -602,5 +631,70 @@ mod tests {
         // `a` follows `config` in its stream and names it: it is ordered after it, whole.
         let windows = split(p, Vec::new(), limit(10, 1));
         assert_eq!(windows.len(), 1);
+    }
+
+    #[test]
+    fn what_reads_a_step_the_coordinator_holds_is_in_the_first_window() {
+        // `b` reads `a` key for key; `a` is of another load, of which the coordinator still
+        // holds keys 3 and 20 to 29. Those keys of `b`, and the calls they are in, are loaded
+        // first; the rest of `b` reads recorded results and is cut as any load.
+        let b = || {
+            phase(vec![vec![step(
+                "b",
+                &[("x", "a")],
+                (0..30).map(key).collect(),
+            )]])
+        };
+        let held = |id: &str| (20..30).chain([3]).any(|k| key(k).display_id("a") == id);
+        let windows = split_beside(b(), Vec::new(), limit(4, 1), &held);
+        let ids = ids(&windows);
+        let first: Vec<String> = [3]
+            .into_iter()
+            .chain(20..30)
+            .map(|k| key(k).display_id("b"))
+            .collect();
+        assert_eq!(ids[0], first, "{ids:?}");
+        assert_eq!(
+            ids[1..].iter().map(Vec::len).collect::<Vec<_>>(),
+            [4, 4, 4, 4, 3],
+            "{ids:?}"
+        );
+        assert!(ids[1..].concat().iter().all(|id| !first.contains(id)));
+        assert_eq!(ids.concat().len(), 30);
+
+        // A call with a key that reads a held step is loaded with it, whole.
+        let windows = split_beside(b(), calls("b", 30, 5, 0), limit(4, 1), &held);
+        let first: Vec<String> = (0..5)
+            .chain(20..30)
+            .map(|k| key(k).display_id("b"))
+            .collect();
+        assert_eq!(super::tests::ids(&windows)[0], first);
+        assert_eq!(
+            windows[0]
+                .calls
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["c0", "c4", "c5"]
+        );
+
+        // Nothing held: the windows of `split`.
+        let windows = split_beside(b(), Vec::new(), limit(10, 1), &|_| false);
+        assert_eq!(
+            super::tests::ids(&windows)
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            [10, 10, 10]
+        );
+
+        // An unpartitioned step that reads a held one is first too.
+        let p = phase(vec![
+            vec![step("b", &[], (0..20).map(key).collect())],
+            vec![step("lone", &[("x", "up")], Vec::new())],
+        ]);
+        let windows = split_beside(p, Vec::new(), limit(10, 1), &|id| id == "up");
+        let ids = super::tests::ids(&windows);
+        assert!(ids[0].contains(&"lone".to_string()), "{ids:?}");
     }
 }

@@ -63,6 +63,27 @@ fn files_are_checked_for_the_side_they_go_to() {
     }
 }
 
+/// `--poll-sensors` runs the sensors on this machine: a server's dry run starts nothing, so
+/// the flag is refused there instead of ignored, and it is a dry run's flag only.
+#[test]
+fn poll_sensors_is_a_dry_run_on_this_machine() {
+    for command in ["get", "run"] {
+        let line = format!("barca {command} total p.py --dry-run --poll-sensors");
+        let (Ok(Request::Get { run, .. }) | Ok(Request::Run { run, .. })) =
+            request(&line, Side::Here)
+        else {
+            panic!("{line}");
+        };
+        assert!(run.dry_run && run.poll_sensors);
+        let refused = usage(&line, Side::Server);
+        assert!(refused.contains("--poll-sensors evaluates the sensors on this machine"));
+        assert!(refused.contains("observed_at"), "{refused}");
+        let argv = ["barca", command, "total", "p.py", "--poll-sensors"];
+        let alone = Cli::try_parse_from(argv).err().expect("needs --dry-run");
+        assert!(alone.to_string().contains("--dry-run"), "{alone}");
+    }
+}
+
 /// What a server refuses, and this machine takes.
 #[test]
 fn two_flags_are_refused_for_a_server() {

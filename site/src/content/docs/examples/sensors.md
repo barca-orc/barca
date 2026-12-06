@@ -233,7 +233,8 @@ with a version value when upgrading.
 ## What `--dry-run` and `barca status` show
 
 Neither executes anything, so neither runs the sensor. They predict from the sensor's last
-recorded value.
+recorded value. `--dry-run --poll-sensors` (experimental, below) runs the sensor and nothing
+else.
 
 After `orders.csv` changes to content it has not had before (here a fifth row appended to the
 three-row file), and before any run, both still report the consumers as cached:
@@ -251,10 +252,35 @@ cached    assumes sensor 'orders_version' returns the same value as its last run
 cached    -                                                                       pipeline.py:total
 
 1 will run, 2 cached, 0 unknown
+1 sensor not evaluated: its last recorded value is assumed (--poll-sensors evaluates it)
 ```
 
 The real run that follows executes all three steps. A dry run that includes a sensor is a
 prediction, and the `WHY` column says what it assumed.
+
+To learn the answer without computing anything, let the dry run evaluate the sensor:
+
+```bash
+barca get total pipeline.py --dry-run --poll-sensors
+```
+
+```
+Dry run: barca get total (sensors evaluated, nothing else executed, nothing written)
+
+STATUS    WHY                                                                     STEP
+will run  sensors always re-run                                                   pipeline.py:orders_version
+will run  changed: sensor pipeline.py:orders_version; sensor 'orders_version' was evaluated: its value changed since its last run  pipeline.py:orders
+will run  changed: input pipeline.py:orders                                       pipeline.py:total
+
+3 will run, 0 cached, 0 unknown
+1 of 1 sensor evaluated in 0.0s (nothing recorded): 1 changed
+```
+
+The sensor's function ran; its new value was used for this prediction and dropped. Nothing
+under `.barca` changed, so a plain `--dry-run` afterwards still assumes the old value and the
+real `get` still runs all three steps. With `--json`, `up_to_date` is the answer and
+`sensors.nodes[]` says, per sensor, whether its value was `evaluated` or `recorded` and whether
+it `changed` ([Forcing a recompute](/reference/refresh/), "Evaluating the sensors").
 
 Running the sensor on its own records a new value without computing anything else. After that,
 `barca status` and `--dry-run` report the consumers as stale:

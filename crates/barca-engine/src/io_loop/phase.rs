@@ -99,7 +99,9 @@ impl EngineLoop {
     /// [`Self::run_phase`] that also returns, `Ok`, as soon as every item of a node is terminal
     /// ([`Coordinator::has_closed`]), with the other steps still running on their workers: the
     /// run reads that node's results and loads what was waiting for it, then calls this again
-    /// (#1192). Nothing is lost between calls: the workers' messages wait in the pool's queue.
+    /// (#1192). With [`Coordinator::watch_settled`], a selected terminal key also returns
+    /// control for per-key preparation; drain [`Coordinator::take_settled`] before waiting
+    /// again. Nothing is lost between calls: workers' messages wait in the pool's queue.
     pub async fn run_until_closed(
         &mut self,
         coord: &mut Coordinator,
@@ -206,7 +208,7 @@ impl EngineLoop {
             self.sync_share(run.coord);
             self.sync_claims(run.coord);
             // A node is over: its results are the run's to read now, the rest goes on.
-            if until_closed && run.coord.has_closed() {
+            if until_closed && (run.coord.has_closed() || run.coord.has_settled()) {
                 break;
             }
             let waiting_for_share = self.share.as_ref().is_some_and(|s| s.waiting);
