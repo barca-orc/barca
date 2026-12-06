@@ -221,6 +221,22 @@ impl<'de> serde::de::Visitor<'de> for DigestSource {
         f.write_str("a dict of partition key to value")
     }
 
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(
+        self,
+        mut sequence: S,
+    ) -> Result<SourceDigests, S::Error> {
+        let mut out = SourceDigests::default();
+        while let Some(value) = sequence.next_element::<Value>()? {
+            let key = match value {
+                Value::String(key) => key,
+                Value::Number(number) => number.to_string(),
+                _ => continue,
+            };
+            out.push_key(&key).map_err(serde::de::Error::custom)?;
+        }
+        Ok(out)
+    }
+
     fn visit_map<M: serde::de::MapAccess<'de>>(
         self,
         mut map: M,
@@ -247,27 +263,54 @@ impl<'de> serde::de::Visitor<'de> for DigestSource {
 /// ([`SourceDigests::has_repeated_key`] tells), where [`read_source`] keeps the first position
 /// and the last value.
 pub fn read_source_digests(text: &str) -> Result<SourceDigests, String> {
-    match text.trim_start().as_bytes().first() {
-        Some(b'{') => {
-            let mut parser = serde_json::Deserializer::from_str(text);
-            let source = serde::Deserializer::deserialize_map(&mut parser, DigestSource)
-                .map_err(|e| format!("its JSON cannot be read: {e}"))?;
+    read_source_digests_from_reader(std::io::Cursor::new(text))
+}
+
+/// Read a source without holding its JSON text or its entire array of values. Each value
+/// is discarded after its key or digest is recorded. The returned compact keys still grow
+/// with the domain; this is not a bounded source index.
+pub fn read_source_digests_from_reader(
+    reader: impl std::io::Read,
+) -> Result<SourceDigests, String> {
+    use std::io::{BufRead, Read};
+    let mut reader = std::io::BufReader::new(reader);
+    let first = loop {
+        let bytes = reader
+            .fill_buf()
+            .map_err(|e| format!("its JSON cannot be read: {e}"))?;
+        let whitespace = bytes
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+            .count();
+        let first = bytes.get(whitespace).copied();
+        let exhausted = bytes.is_empty();
+        reader.consume(whitespace);
+        if first.is_some() || exhausted {
+            break first;
+        }
+    };
+    match first {
+        Some(b'{') | Some(b'[') => {
+            let mut parser = serde_json::Deserializer::from_reader(reader);
+            let source = if first == Some(b'{') {
+                serde::Deserializer::deserialize_map(&mut parser, DigestSource)
+            } else {
+                serde::Deserializer::deserialize_seq(&mut parser, DigestSource)
+            }
+            .map_err(|e| format!("its JSON cannot be read: {e}"))?;
             parser
                 .end()
                 .map_err(|e| format!("its JSON cannot be read: {e}"))?;
             Ok(source)
         }
-        _ => match read_source(text)? {
-            SourceKeys::List(keys) => {
-                let mut out = SourceDigests::default();
-                for key in &keys {
-                    out.push_key(key)?;
-                }
-                Ok(out)
-            }
-            // Not reached: a dict is read above.
-            SourceKeys::Keyed(..) => Err("its JSON cannot be read".to_string()),
-        },
+        _ => {
+            let mut text = String::new();
+            reader
+                .read_to_string(&mut text)
+                .map_err(|e| format!("its JSON cannot be read: {e}"))?;
+            // Keep the established diagnostic for a scalar or malformed source.
+            read_source(&text).map(|_| SourceDigests::default())
+        }
     }
 }
 
@@ -399,6 +442,41 @@ mod tests {
                 err.contains("a list of keys or a dict of key -> value"),
                 "{err}"
             );
+        }
+    }
+
+    #[test]
+    fn compact_reader_handles_fragmented_input_and_ends_at_its_artifact() {
+        struct Fragmented<'a>(&'a [u8]);
+        impl std::io::Read for Fragmented<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if out.is_empty() || self.0.is_empty() {
+                    return Ok(0);
+                }
+                out[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
+        for text in [
+            " \n\t[\"é\", 2, 1.5, null, {\"ignored\": [1, 2]}, \"é\"]",
+            "{\"é\": {\"z\": 1, \"a\": [true, null]}, \"b\": 2}",
+        ] {
+            let expected = read_source_digests(text).unwrap();
+            assert_eq!(
+                read_source_digests_from_reader(Fragmented(text.as_bytes())).unwrap(),
+                expected
+            );
+            let bytes = format!("{text} trailing pack entry");
+            let reader = std::io::Read::take(std::io::Cursor::new(bytes), text.len() as u64);
+            assert_eq!(read_source_digests_from_reader(reader).unwrap(), expected);
+            assert!(read_source_digests_from_reader(Fragmented(bytes_of_truncated(text))).is_err());
+        }
+        for text in ["\u{000b}[1]", "\u{000c}{\"a\": 1}"] {
+            assert!(read_source_digests_from_reader(text.as_bytes()).is_err());
+        }
+        fn bytes_of_truncated(text: &str) -> &[u8] {
+            &text.as_bytes()[..text.len() - 1]
         }
     }
 

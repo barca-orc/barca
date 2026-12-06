@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 11. Status: measured regression budgets and approved targets, separated below.
+Specification version: 12. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -246,7 +246,9 @@ Run-hash digests now occupy an anonymous scratch file shared by all partitioned 
 Its read cache holds at most 4,096 digests (128 KiB) across all nodes; each node reserves
 32 bytes on disk per key. The file closes when the prediction releases its last slice.
 Scratch I/O errors fail the command rather than restarting with a full-memory prediction.
-Source key text, source offsets, source value digests and missing-result bits still scale
+Source JSON is read through a buffered artifact reader, including a packed result's exact
+range. Arrays are consumed one value at a time, so the prediction does not first allocate
+the whole JSON text and array. Source key text, source offsets, source value digests and missing-result bits still scale
 with the key count. Before moving run-hash digests to disk, measurements were about 60 bytes a
 partition key: 45 MiB (`status`) and 77 MiB (dry run) at 400,000 partition keys against 27
 and 59 MiB at 100,000, where 0.57.0 peaked at 735 to 796 MiB and at 193 to 231 MiB. A dry

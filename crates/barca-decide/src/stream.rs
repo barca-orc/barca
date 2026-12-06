@@ -425,11 +425,16 @@ impl Streamed {
         let keys = match self.sources.get(&oref.path) {
             Some(keys) => keys.clone(),
             None => {
-                let text = match dispatch::source_text(oref, source_name) {
-                    Ok(text) => text,
-                    Err(why) => return Ok(Err(why)),
+                let reader = match barca_model::packs::open(&oref.path) {
+                    Ok(reader) => reader,
+                    Err(error) => {
+                        return Ok(Err(format!(
+                            "partitions_from source '{source_name}': cannot read {}: {error}",
+                            oref.path
+                        )));
+                    }
                 };
-                let keys = match barca_model::keyed::read_source_digests(&text) {
+                let keys = match barca_model::keyed::read_source_digests_from_reader(reader) {
                     Ok(keys) => Arc::new(keys),
                     Err(why) => return Ok(Err(dispatch::source_unreadable(source_name, &why))),
                 };
