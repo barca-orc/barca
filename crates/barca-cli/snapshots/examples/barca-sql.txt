@@ -1,15 +1,18 @@
 Query cached results with SQL (DuckDB) — each asset is a named view
 
-Usage: barca sql [OPTIONS] <QUERY> [FILES]...
+Usage: barca sql [OPTIONS] [QUERY] [FILES]...
 
 Arguments:
-  <QUERY>
+  [QUERY]
           The SQL query (DuckDB dialect); quote it as one argument
 
   [FILES]...
           Python files or directories; default: discover the project
 
 Options:
+  -f, --file <SQL_FILE>
+          Run the statements of a SQL file in order (- for stdin); the first failure stops it
+
       --json
           Emit JSON on stdout (the default when stdout is not a terminal)
 
@@ -50,6 +53,10 @@ Examples:
   barca sql "select * from orders" --all                    # every row
   barca sql "select * from orders" --json                   # {columns, rows, total, truncated, hint?}
   barca sql "select * from orders" --env dev                # results cached in another environment
+  barca sql -f queries.sql                                  # every statement of a file, in order, in one DuckDB
+  barca sql -f queries.sql --json                           # {statements: [{statement, columns, rows, ...}], statements_total, failed, error}
+  barca sql -f queries.sql pipeline.py --limit 20           # with -f every positional is a Python file; --limit is per statement
+  barca sql -f - --json < queries.sql                       # the statements from stdin
   barca sql "select target, status, elapsed_seconds from barca.runs where status = 'failed' order by started_at desc limit 10"
   barca sql "select node_id, elapsed_seconds, size_bytes from barca.materializations order by created_at desc"
   barca sql "select name, state, reason from barca.nodes where state <> 'cached'"

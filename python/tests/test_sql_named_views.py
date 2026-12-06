@@ -2,9 +2,11 @@
 
 A query that names its views is answered from the status of those nodes' upstream cones and
 a DuckDB that holds those views alone; a query that can list the views (`show tables`, the
-catalog), reads `barca.nodes`, or fails, is answered over every node as before. Both must
-say the same thing, in every state of the project, and nothing is remembered between two
-calls: each one reads the files, the metadata DB and the artifacts as they are.
+catalog) or reads `barca.nodes` is answered over every node. Both must say the same thing,
+in every state of the project, and nothing is remembered between two calls: each one reads
+the files, the metadata DB and the artifacts as they are. A query that fails is not run
+again: its error is the same on both paths, and what it lists beside it is the project's
+nodes on the first and the views on the second.
 
 `/* show */` in a query forces the every-view path (the word is enough,
 `barca_service::sql::lists_views`), which is how these tests compare the two.
@@ -127,8 +129,15 @@ def sql(root: Path, query: str, *, trace: bool = False):
 
 
 def said(proc) -> tuple[int, str, str]:
-    """What a call answered: its exit code, its document and what stderr said."""
-    return proc.returncode, proc.stdout, proc.stderr
+    """What a call answered: its exit code, its document and what stderr said. Of an error,
+    its first line: the names suggested and listed after it are the nodes for a query over
+    the views it names and the views for one given every view."""
+    stderr = proc.stderr
+    if proc.returncode != 0:
+        *notes, envelope = stderr.strip().splitlines()
+        failed = json.loads(envelope)
+        stderr = "\n".join([*notes, failed["error"], failed["kind"]])
+    return proc.returncode, proc.stdout, stderr
 
 
 def same(root: Path, query: str):
@@ -137,6 +146,13 @@ def same(root: Path, query: str):
     every = sql(root, f"/* show */ {query}")
     assert said(named) == said(every), query
     return named
+
+
+def error(proc) -> str:
+    """The error message of a call that exited 2."""
+    assert proc.returncode == 2, (proc.stdout, proc.stderr)
+    failed = json.loads(proc.stderr.strip().splitlines()[-1])
+    return "\n".join([failed["error"], failed.get("remediation", "")])
 
 
 def rows(proc) -> list:
@@ -270,9 +286,10 @@ def test_a_query_over_named_views_decides_only_those(proj):
     assert every("select table_name from information_schema.tables")
     assert every("select view_name from duckdb_views()")
     assert every("select name, state from barca.nodes")
-    # An error lists the views there are.
-    assert every("select * from nowhere")
-    assert every("select nope from plain")
+    # A query that fails is not run again over every view.
+    assert not every("select * from nowhere")
+    assert not every("select nope from plain")
+    assert not every("selec 1")
 
 
 def test_listing_queries_see_every_view(proj):
@@ -289,6 +306,52 @@ def test_listing_queries_see_every_view(proj):
     assert unknown.returncode == 2
     for name in views:
         assert name in unknown.stderr
+
+
+def test_a_failing_query_lists_the_nodes_and_opens_no_other_view(proj):
+    """The error of a query over the views it names lists the project's nodes by name, with
+    or without a view; one given every view lists the views."""
+    nodes = "below, blob, check, down, held, lit, names, never, part, part2, plain, tick, total"
+    unknown = error(sql(proj, "select * from plian"))
+    assert unknown.splitlines()[:3] == [
+        "no view named 'plian'",
+        "Did you mean 'plain'?",
+        f"Nodes: {nodes}",
+    ], unknown
+    assert '`barca sql "show tables"` lists the views' in unknown
+    assert "barca's tables: barca.runs" in unknown
+    wrong = error(sql(proj, "select nope from plain"))
+    assert '"nope"' in wrong.splitlines()[0], wrong
+    assert f"Nodes: {nodes}" in wrong
+    # Given every view (the word `show`), the error lists the views: `blob` is a pickle and
+    # `never` has no result.
+    listed = error(sql(proj, "/* show */ select * from plian")).splitlines()
+    assert listed[0] == "no view named 'plian'"
+    views = "below, check, down, held, lit, names, part, part2, plain, tick, total"
+    assert f"Views: {views}" in listed, listed
+    # A view that was opened and could not be read is not listed: an artifact gone from the disk.
+    next((proj / ".barca").rglob("*down*/**/*.json")).unlink()
+    gone = error(sql(proj, "/* show */ select * from plian"))
+    assert f"Views: {views.replace('down, ', '')}" in gone, gone
+    # Over the views it names nothing else is opened: the node is listed as before.
+    assert f"Nodes: {nodes}" in error(sql(proj, "select * from plian"))
+
+
+def test_a_listing_opens_one_file_of_a_partitioned_view_it_does_not_name(proj):
+    """`show tables` and the catalog need a view's name and columns, not its rows."""
+    columns = "select table_name, column_name from information_schema.columns order by all"
+    listed = [(r["table_name"], r["column_name"]) for r in rows(sql(proj, columns))]
+    assert ("part2", "partition") in listed and ("part2", "n") in listed, listed
+    assert "part2" in {r["name"] for r in rows(sql(proj, "show tables"))}
+    # A query that names the view, or can read a view it does not name, opens every key.
+    for query in (
+        "select count(*) as n from part2",
+        "select count(*) as n from query_table('part2')",
+        "select count(*) as n from part2 where partition in (select 'k=a' from (show tables))",
+    ):
+        assert rows(sql(proj, query))[0]["n"] in (3, 1), query
+    assert rows(sql(proj, "select count(*) as n from part2"))[0] == {"n": 3}
+    assert rows(sql(proj, "select count(*) as n from query_table('part2')"))[0] == {"n": 3}
 
 
 def test_views_named_by_id_when_two_nodes_share_a_name(tmp_path):

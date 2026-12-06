@@ -309,6 +309,28 @@ pub struct SqlResult {
     pub notes: Vec<String>,
 }
 
+/// One statement of a file of SQL (`barca sql -f`) that ran.
+#[derive(Debug)]
+pub struct SqlStatement {
+    /// Its SQL, without the `;`.
+    pub statement: String,
+    pub result: SqlResult,
+}
+
+/// What `barca sql -f` did: the statements that ran, and the one that ended it.
+#[derive(Debug)]
+pub struct SqlScript {
+    /// The statements that succeeded, in order.
+    pub done: Vec<SqlStatement>,
+    /// The statement that failed (its SQL; `None` when the file is not SQL DuckDB can split
+    /// into statements, and nothing ran) and why. No statement after it ran.
+    pub failed: Option<(Option<String>, barca_model::BarcaError)>,
+    /// How many statements the file holds.
+    pub statements: usize,
+    /// Notes for stderr, of the whole file.
+    pub notes: Vec<String>,
+}
+
 // ─── the JSON form of a result's output ─────────────────────────────────────────
 
 /// The pointer a result gives for an artifact instead of its value.

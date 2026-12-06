@@ -200,7 +200,7 @@ runnable example collection, and `barca docs <topic>` for detailed behavior.
 | `barca resume [<TARGET>]` | Resume paused assets on a barca server (experimental) |
 | `barca list [<FILES>...]` | List all discovered definitions (assets, tasks, sensors) with their deps |
 | `barca status [<ARGS>...]` | Show every node's cache state, last materialization and artifact shape (read-only) |
-| `barca sql <QUERY> [<FILES>...]` | Query cached results with SQL (DuckDB) — each asset is a named view (experimental) |
+| `barca sql [<QUERY>] [<FILES>...]` | Query cached results with SQL (DuckDB) — each asset is a named view (experimental) |
 | `barca state backups` | List the metadata backups, local and in the store, newest first |
 | `barca state restore` | Put a metadata backup in place of the local database (the current one is kept aside) |
 | `barca state reset` | Start the metadata database over: move it aside and create an empty one (experimental) |

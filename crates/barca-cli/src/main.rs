@@ -66,7 +66,7 @@ fn main() {
             Err((first, args.clone()))
         }
     });
-    let cli = match parsed {
+    let mut cli = match parsed {
         Ok(cli) => cli,
         // `--help` / `--version` are not errors: clap prints them to stdout and exits 0.
         Err((e, _)) if !e.use_stderr() => e.exit(),
@@ -120,6 +120,11 @@ fn main() {
                 "BARCA_LOG applies to barca serve only; this command writes its usual lines",
             );
         }
+    }
+
+    // `barca sql -f`: the file is read where it was typed, before the project root is entered.
+    if let Err(msg) = input::read_sql_file(&mut cli) {
+        CliError::from_prose(ErrorKind::Usage, msg).emit(json)
     }
 
     // Hints in errors name files as the user typed them, so take them before rebasing.

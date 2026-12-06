@@ -193,6 +193,7 @@ pub(crate) async fn perform(
         Request::Sql(sql) => sql_cmd(
             sql.env.as_deref(),
             &sql.query,
+            sql.script,
             sql.files,
             sql.limit,
             sql.json,
