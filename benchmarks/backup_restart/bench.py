@@ -137,7 +137,23 @@ def counts(db: Path) -> dict:
         conn.close()
 
 
+HELPER_GAVE_UP = ("transfer helper exited before connecting", "transfer helper connection/protocol")
+
+
 def measure(a: argparse.Namespace) -> None:
+    # A from-scratch run begins with one commit that folds the log into the database and
+    # syncs it, under the metadata lock; on a machine busy with other I/O that took 13 to 47 s
+    # here, and the transfer helper gives up reaching the coordinator after 10 (barca 0.57 and
+    # this one alike). Such a run did not start: put the state back and run again.
+    for attempt in range(1, 7):
+        run = attempt_run(a)
+        if run is not None:
+            report(a, attempt, *run)
+            return
+    raise SystemExit("the run did not start in 6 attempts (the transfer helper gave up)")
+
+
+def attempt_run(a: argparse.Namespace) -> tuple | None:
     work = Path(a.workdir).resolve()
     project, store, pristine = work / "project", work / "store", work / "pristine"
     for tree in (project, store, work / "verify"):
@@ -152,6 +168,9 @@ def measure(a: argparse.Namespace) -> None:
     with db.open("rb") as f:
         while f.read(1 << 24):
             pass
+    # And let the filesystem finish with the copy (several hundred thousand files) before
+    # the run's first sync waits behind it.
+    os.sync()
     backups = store / "default" / "state" / "backups"
     before = {f.name for f in backups.iterdir()}
     db_before = db.stat().st_size
@@ -181,7 +200,26 @@ def measure(a: argparse.Namespace) -> None:
         if a.writer_ms > 0:
             thread.join()
     (work / f"run-{a.label or 'measure'}.stderr").write_text(proc.stderr)
+    if proc.returncode != 0 and any(said in proc.stderr for said in HELPER_GAVE_UP):
+        print("the run did not start (the transfer helper gave up); again", file=sys.stderr)
+        return None
     assert proc.returncode == 0, proc.stderr[-4000:]
+    return proc, wall, before, db_before, commits[0]
+
+
+def report(
+    a: argparse.Namespace,
+    attempt: int,
+    proc,
+    wall: float,
+    before: set,
+    db_before: int,
+    commits: int,
+) -> None:
+    work = Path(a.workdir).resolve()
+    project, store = work / "project", work / "store"
+    db = project / ".barca" / "metadata.db"
+    backups = store / "default" / "state" / "backups"
     doc = json.loads(proc.stdout)
     t = doc["timings"]
     lines = proc.stderr.splitlines()
@@ -226,7 +264,8 @@ def measure(a: argparse.Namespace) -> None:
                 "label": a.label,
                 "interval": a.interval,
                 "writer_ms": a.writer_ms,
-                "writer_commits": commits[0],
+                "writer_commits": commits,
+                "attempts": attempt,
                 "db_bytes_before": db_before,
                 "db_bytes_after": db.stat().st_size,
                 "steps_executed": doc["steps_executed"],

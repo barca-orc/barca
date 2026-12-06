@@ -865,6 +865,53 @@ slowest `/runs/{run_id}` 1.36 s over 43, the slowest `/state` 2.08 s over 19.
 shutdown 0.46 s. `benchmarks/backup_delta` (a 150 MB database): the first backup 0.24 s; after
 one step changed, 0.29 s and 86.2 KB of changed pages sent.
 
+#### Checkpoints of a busy run on a long history (#1272, added 2026-12-05)
+
+`benchmarks/backup_restart`: the project of `scale/generate.py issue1192` (144,761 step
+executions from scratch) with a `file://` store, after ten from-scratch runs (a 1.74 GB
+metadata database that the measured run grows to 1.9 GB), run once more with
+`--refresh-all`, a checkpoint every 10 s, and, in the first two columns, a second connection
+committing a row every 500 ms. "0.57.0" is `8f807dbf`'s parent built the same way (release
+profile); "this change" is the branch of #1272. Same machine as above, shared with other
+agents' builds and a load test while these ran: the 1-minute load average is in the table and
+the wall times move with it (the steps took 65 s at load 20 and 271 s at load 98), so read the
+counts and the bytes, which do not.
+
+| | 0.57.0 | 0.57.0 | this change | this change | 0.57.0, no second writer | this change, no second writer |
+|---|---|---|---|---|---|---|
+| load average at the start | 98 | 19 | 29 | 18 | 37 | 21 |
+| steps | 270.9 s | 156.6 s | 103.1 s | 95.2 s | 65.7 s | 64.9 s |
+| `metadata backup restarted` lines | 21 | 9 | 0 | 0 | 0 | 0 |
+| copies finished "in a single step" | 7 | 3 | 0 | 0 | 0 | 0 |
+| checkpoints the store confirmed during the run | 5 | 1 | 4 | 5 | 1 | 4 |
+| of them sent as changed pages | 4 | 1 | 4 | 5 | 1 | 4 |
+| bytes the checkpoints sent | 2.27 GB | 134 MB | 1.21 GB | 1.25 GB | 224 MB | 1.22 GB |
+| the backup at the end sent | 109 MB (pages) | **1.91 GB (whole)** | 75 MB (pages) | 39 MB (pages) | **1.94 GB (whole)** | 47 MB (pages) |
+| after the last step (publish + record + backup) | 13.2 s | 29.4 s | 14.3 s | 7.8 s | 16.5 s | 14.6 s |
+| of it the backup | 5.3 s | 5.7 s | 4.9 s | 3.0 s | 4.5 s | 9.7 s |
+| the newest backup restored from the store alone | ok, equals the live database | ok, equal | ok, equal | ok, equal | ok, equal | ok, equal |
+
+What it shows: on 0.57.0 a commit beside the copy restarts it (three times, then one step
+that reads the whole database at once), a checkpoint occupies the thread that records steps
+(one took 31 s, another 122 s and 165 s under load, almost all of it "comparing pages", which
+is that thread's time), and the backup at the end is sent whole when no checkpoint is recent
+enough to be within 25% of it. A `file://` store takes 1.9 GB in a second, so the time after
+the last step barely differs here; over an uplink the whole copy is its size over the rate
+(at the 30 MB/s of the report in #1272, about a minute for 1.9 GB and four for its 7.1 GB)
+against two seconds for 39 to 75 MB. That is arithmetic: no object store was used.
+`benchmarks/end_of_run/bench.py --pad-bytes 2000000000 --mbps 25 --call-seconds 6
+--backup-interval 10s` (a padded database that a run barely changes, behind a 25 MB/s
+stand-in) does not separate the two builds: 94.8 s after the last step on 0.57.0 and 120.9 s
+with this change, one run each, both spent waiting for the first whole copy (80 s of uplink)
+that the artifacts queue behind, and both ending with a backup of changed pages.
+
+A run did not always start: with the machine's disks busy, the first commit of a
+`--refresh-all` run (it marks the previous run's 144,761 results as refreshed, folds the log
+into the database and syncs it, under the metadata lock) took 9 to 47 s, and the transfer
+helper gives up reaching the coordinator after 10 (`transfer helper exited before connecting`,
+exit 3, or `transfer helper connection/protocol: Broken pipe`). Both builds did it, several
+times each; the harness runs such a start again. Not fixed here.
+
 ### Auth and reconnect
 
 `benchmarks/server_auth_resume`, loopback, 200 samples: `/health` p50 171 µs, p95 280 µs with
