@@ -30,6 +30,8 @@ pub mod ledger;
 pub mod mirror_packs;
 pub mod pauses;
 pub mod pins;
+#[doc(hidden)]
+pub mod poll_replay;
 pub mod results;
 pub mod run_queue;
 #[doc(hidden)]

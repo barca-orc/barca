@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 17. Status: measured regression budgets and approved targets, separated below.
+Specification version: 18. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -321,12 +321,31 @@ warnings. Conformance:
 `test_coordinate_refresh_errors_match_the_complete_domain`, and
 `test_whole_asset_refresh_uses_windows_with_the_same_complete_report` (warm, edited and
 missing-artifact projects, including `--no-cascade` and several named assets).
+`--poll-sensors` also decides supported asset/task domains by window, expanding from the
+new sensor outputs. A command-local replay stores observation references, freshness
+revisions, errors and elapsed function times in a private SQLite file (128 KiB page cache,
+mapping disabled); it preserves the internal content hash omitted from public artifact JSON.
+A retry with all keys held reuses these observations instead of executing sensor functions
+again. Overlapping and duplicate requests likewise reuse an observation; absent replies are
+replayed as the same failure. Only the current callback batch is loaded into memory. The
+replay opens nothing until its first observation and removes its directory on drop. Scratch
+errors propagate, and the reported total polling time includes work before a retry. No
+observation is recorded in project metadata or artifacts. Conformance:
+`observations_are_disk_backed_and_preserve_failures_and_byte_keys`,
+`replay_corruption_is_not_a_missing_observation`,
+`retries_and_overlapping_keys_reuse_success_failure_and_missing_reply`,
+`concurrent_requests_and_duplicate_ids_do_not_evaluate_again_or_overwrite_success`,
+`test_polled_sources_are_predicted_in_windows_with_the_same_report`,
+`test_failed_polled_source_preserves_the_same_prediction_and_records_nothing`, and
+`test_a_window_retry_reuses_the_observation_without_polling_again` (repeated source keys and
+keys whose display id cannot be read back).
+
 The prediction holds every key, as before:
 
 - for any other shape (a static or multi-dimensional partition, a partitioned node that
   reads a partitioned node of another dimension or source, a partitioned cutoff or Manual asset), for the whole
   plan: one such node and every node of the plan is held;
-- with `--partition`, `--poll-sensors`, a pin set by a user, or a server's
+- with `--partition`, a pin set by a user, or a server's
   ledger (`[server]`);
 - where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
   outside the compact read), `barca sql`'s membership, `barca get --cached`;

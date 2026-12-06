@@ -16,6 +16,7 @@ const ROWS: &[&[&str]] = &[
         "bit_positions",
         "digest_slots",
         "source_index",
+        "poll_replay",
         "sorted_tokens",
         "http",
         "text",

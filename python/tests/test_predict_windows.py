@@ -126,13 +126,13 @@ def scrub(value):
 
 
 def read(
-    project: Path, args: tuple[str, ...], pool: str, window: str, stops: bool = False
+    project: Path, args: tuple[str, ...], pool: str, window: str, stops: bool = False, code: int = 0
 ) -> tuple[dict, int]:
     """One command; its document and the windows it decided keys in. `stops` where the
     windows are expected to give up and the prediction to start again holding every key."""
     env = clean_env(BARCA_POOL_SIZE=pool, BARCA_TRACE_TIMING="1", BARCA_TEST_PREDICT_WINDOW=window)
     proc = barca(project, *args, env=env)
-    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
+    assert proc.returncode == code, proc.stdout[-2000:] + proc.stderr[-4000:]
     if window != "0" and not stops:
         assert "windows stopped" not in proc.stderr, proc.stderr[-4000:]
     windows = re.findall(r"dry run: decided \(\d+ keys held, (\d+) windows,", proc.stderr)
@@ -524,3 +524,54 @@ def test_coordinate_refresh_errors_match_the_complete_domain(project, selector):
             [json.loads(line) for line in proc.stderr.splitlines() if line.startswith("{")]
         )
     assert envelopes[0] and envelopes[0] == envelopes[1] == envelopes[2]
+
+
+@pytest.mark.parametrize("refresh", [(), ("--refresh-all",), ("--refresh=cleaned[retailer=r22]",)])
+@pytest.mark.parametrize("change", ["warm", "values", "keys", "missing"])
+def test_polled_sources_are_predicted_in_windows_with_the_same_report(project, refresh, change):
+    from .test_dry_run_poll_sensors import files_under
+
+    # Content observations are deterministic across separate dry-run commands.
+    edit(project, 'return True, state()["versions"]', 'return state()["versions"]')
+    edit(project, 'return True, state()["names"]', 'return state()["names"]')
+    if change == "values":
+        write(project, versions={**STATE["versions"], "r00": 2})
+    elif change == "keys":
+        write(
+            project,
+            versions={
+                key: value for key, value in {**STATE["versions"], "new": 1}.items() if key != "r03"
+            },
+        )
+    elif change == "missing":
+        assert lose(project, "scored", 3) > 0
+    before = files_under(project / ".barca")
+    commands = (
+        ("get", "pipeline.py", "--dry-run", "--poll-sensors", "--json", *refresh),
+        (
+            "run",
+            "publish",
+            "shipped",
+            "pipeline.py",
+            "--dry-run",
+            "--poll-sensors",
+            "--json",
+            *refresh,
+        ),
+    )
+    same(project, commands)
+    assert files_under(project / ".barca") == before
+
+
+def test_failed_polled_source_preserves_the_same_prediction_and_records_nothing(project):
+    from .test_dry_run_poll_sensors import files_under
+
+    edit(project, 'return True, state()["versions"]', 'raise RuntimeError("source down")')
+    edit(project, 'return True, state()["names"]', 'return state()["names"]')
+    before = files_under(project / ".barca")
+    args = ("get", "pipeline.py", "--dry-run", "--poll-sensors", "--refresh-all", "--json")
+    held, _ = read(project, args, "2", "0", code=1)
+    found, windows = read(project, args, "2", "2", code=1)
+    assert windows > 0
+    assert found == held
+    assert files_under(project / ".barca") == before

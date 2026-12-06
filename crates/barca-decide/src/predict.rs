@@ -105,24 +105,18 @@ pub async fn explain_dag_report(
 /// ([`crate::cache::read_as_held`]). Empty under any other rules.
 pub type HeldNodes = HashMap<String, crate::cache::ReadAsIs>;
 
-/// What one sensor step returned when a dry run evaluated it ([`PollSensors`]).
-pub struct PolledSensor {
-    /// Its freshness revision, as a run would record it: what its readers' run hashes fold in.
-    pub revision: String,
-    /// What it wrote, in the dry run's own scratch directory (or, when it returned "no
-    /// change", its last recorded output).
-    pub output: OutputRef,
-    /// The seconds its function took.
-    pub seconds: f64,
-}
+mod poll_once;
+
+/// What one sensor step returned during this dry run, including its scratch output.
+pub use barca_store::poll_replay::PolledSensor;
 
 /// The sensor steps a dry run evaluated, by display id: what each returned, or its error.
 pub type Polled = HashMap<String, Result<PolledSensor, String>>;
 
 /// Evaluates sensors for a dry run (`--dry-run --poll-sensors`, #1160): runs their functions
-/// as a run does first, and records nothing. The prediction holds what they returned in
-/// memory. Implemented by the run orchestrator, which drives the engine; this crate does not
-/// name it.
+/// as a run does first, and records nothing. The prediction consumes one batch at a time;
+/// a private replay preserves observations on disk if its key strategy has to retry.
+/// Implemented by the run orchestrator, which drives the engine; this crate does not name it.
 pub trait PollSensors: Send + Sync {
     /// Run `steps` (sensor steps a run would run, keys expanded). `previous` is each one's
     /// last recorded observation by display id: its revision and output.
@@ -285,9 +279,10 @@ async fn explain_dag_inner(
         (Keys::Windows(_), Some(window)) => Keys::Windows(window),
         (keys, _) => keys,
     };
+    let replay = poll.map(poll_once::Once::new);
+    let poll = replay.as_ref().map(|replay| replay as &dyn PollSensors);
     if let Keys::Windows(window) = keys
         && partition.is_none()
-        && poll.is_none()
         && hashes.is_none()
     {
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -307,13 +302,13 @@ async fn explain_dag_inner(
         )
         .await;
         if !stopped.load(std::sync::atomic::Ordering::Relaxed) {
-            return result;
+            return poll_timing(result, replay.as_ref());
         }
         // Stopped on the way: decided again below, holding every key.
         let why = result.err().map(|e| e.to_string()).unwrap_or_default();
         barca_store::text::trace_since(&format!("dry run: windows stopped ({why})"), started);
     }
-    explain_dag_once(
+    let result = explain_dag_once(
         dag,
         cfg,
         target_names,
@@ -327,7 +322,27 @@ async fn explain_dag_inner(
         poll,
         None,
     )
-    .await
+    .await;
+    poll_timing(result, replay.as_ref())
+}
+
+type Explanation = (
+    ExplainResult,
+    crate::cache::ExpandedMembership,
+    crate::cache::ExpandedMembership,
+    HeldNodes,
+);
+
+fn poll_timing(
+    result: Result<Explanation, BarcaError>,
+    replay: Option<&poll_once::Once<'_>>,
+) -> Result<Explanation, BarcaError> {
+    result.map(|mut result| {
+        if let (Some(replay), Some(sensors)) = (replay, result.0.sensors.as_mut()) {
+            sensors.seconds = Some(replay.seconds());
+        }
+        result
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
