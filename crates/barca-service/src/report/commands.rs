@@ -1491,24 +1491,110 @@ pub fn render_sql(result: crate::results::SqlResult, json: bool) -> RenderedOutp
     for note in &result.notes {
         note!(rendered, "barca: {note}");
     }
-    let page = Page::new(result.rows.len(), result.total as usize);
     if json {
-        let mut out = page.envelope("rows", result.rows, "rows");
-        if let serde_json::Value::Object(obj) = &mut out {
-            obj.insert(
-                "columns".into(),
-                serde_json::Value::Array(
-                    result
-                        .columns
-                        .into_iter()
-                        .map(serde_json::Value::String)
-                        .collect(),
-                ),
-            );
-        }
+        let out = sql_document(result);
         line!(rendered, "{}", serde_json::to_string_pretty(&out).unwrap());
         return rendered;
     }
+    sql_table(&mut rendered, &result);
+    rendered
+}
+
+/// `barca sql -f`: one document (`--json`) or one table per statement, in the file's order.
+///
+/// The document is `{statements, statements_total, failed, error}`: `statements` has one
+/// entry per statement that ran, each the document of a single query with its SQL as
+/// `statement`, and the failing one last with `error` in place of its rows; `failed` is that
+/// entry's index and `error` its message, both `null` when every statement succeeded.
+///
+/// Returned with the error that ended the file, which is the command's own: what ran is
+/// printed first.
+pub fn render_sql_script(
+    script: crate::results::SqlScript,
+    json: bool,
+) -> (RenderedOutput, Option<crate::BarcaError>) {
+    let mut rendered = RenderedOutput::default();
+    for note in &script.notes {
+        note!(rendered, "barca: {note}");
+    }
+    let total = script.statements;
+    if json {
+        let mut statements = Vec::new();
+        for done in script.done {
+            let mut out = sql_document(done.result);
+            if let serde_json::Value::Object(obj) = &mut out {
+                obj.insert("statement".into(), done.statement.into());
+            }
+            statements.push(out);
+        }
+        let mut failed = serde_json::Value::Null;
+        let mut error = serde_json::Value::Null;
+        if let Some((statement, why)) = &script.failed {
+            error = why.to_string().into();
+            if let Some(statement) = statement {
+                failed = statements.len().into();
+                statements.push(serde_json::json!({"statement": statement, "error": error}));
+            }
+        }
+        let out = serde_json::json!({
+            "statements": statements,
+            "statements_total": total,
+            "failed": failed,
+            "error": error,
+        });
+        line!(rendered, "{}", serde_json::to_string_pretty(&out).unwrap());
+        return (rendered, script.failed.map(|(_, why)| why));
+    }
+    let first_line = |sql: &str| {
+        let line = sql.lines().map(str::trim).find(|l| !l.is_empty());
+        line.unwrap_or_default().to_string()
+    };
+    for (at, done) in script.done.iter().enumerate() {
+        if at > 0 {
+            line!(rendered, "");
+        }
+        line!(
+            rendered,
+            "-- {}/{total}: {}",
+            at + 1,
+            first_line(&done.statement)
+        );
+        sql_table(&mut rendered, &done.result);
+    }
+    if let Some((Some(statement), _)) = &script.failed {
+        let at = script.done.len() + 1;
+        note!(
+            rendered,
+            "barca: statement {at} of {total} failed, and the {} after it did not run: {}",
+            total.saturating_sub(at),
+            first_line(statement)
+        );
+    }
+    (rendered, script.failed.map(|(_, why)| why))
+}
+
+/// A query's JSON document: `{columns, rows, total, truncated, hint?}`.
+fn sql_document(result: crate::results::SqlResult) -> serde_json::Value {
+    let page = Page::new(result.rows.len(), result.total as usize);
+    let mut out = page.envelope("rows", result.rows, "rows");
+    if let serde_json::Value::Object(obj) = &mut out {
+        obj.insert(
+            "columns".into(),
+            serde_json::Value::Array(
+                result
+                    .columns
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+    }
+    out
+}
+
+/// A query's rows as a table, with the note that says rows were cut off.
+fn sql_table(rendered: &mut RenderedOutput, result: &crate::results::SqlResult) {
+    let page = Page::new(result.rows.len(), result.total as usize);
     let cell = |v: &serde_json::Value| match v {
         serde_json::Value::Null => String::new(),
         serde_json::Value::String(s) => s.clone(),
@@ -1550,7 +1636,6 @@ pub fn render_sql(result: crate::results::SqlResult, json: bool) -> RenderedOutp
     if let Some(note) = page.note(grid.len(), "rows") {
         note!(rendered, "{note}");
     }
-    rendered
 }
 
 pub fn render_status(

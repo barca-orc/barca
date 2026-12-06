@@ -57,25 +57,91 @@ A query is answered from the views it names, and a call remembers nothing for th
 - barca decides the state of the nodes the query names and of what is upstream of them (as
   `barca status NODE` does), not of every node, and DuckDB is given those views alone. A view
   counts as named when its name appears in the query as a word, in a string or a comment too.
-- A query that can list the views is answered over every view: `show tables`, a bare
-  `describe`, the catalog (`information_schema`, `duckdb_views()`, `pg_catalog`), a table
-  named at run time (`query(...)`, `query_table(...)`), `pragma`, `call`, `export`, `attach`.
-  One of those words anywhere in the query is enough, so a column called `show` costs the
-  time and changes nothing else.
+- A query that lists the views has every node decided, since which nodes have a view is the
+  state of all of them: `show tables`, `show`, a bare `describe`, the catalog
+  (`information_schema`, `duckdb_views()`, `pg_catalog`, `sqlite_master`). DuckDB is given
+  every view, and of a partitioned view the query does not name one key's file: the view is
+  listed, and the columns the catalog shows for it are that key's, which are every key's
+  unless the keys' results differ in their columns. Name the view (`describe weekly`) to see
+  the columns of all its keys. One of those words anywhere in the query is enough, so a
+  column called `show` costs the time and changes nothing else. What it costs is deciding
+  every node and opening one file per view: about 4 seconds on a project of 840 nodes,
+  200 of them partitioned at 1,400 keys each, where a query over one view takes 0.2 to 1.6
+  (`benchmarks/HISTORY.md`, "`barca sql`: a failing query, a listing, a file of statements").
+- A query that can read a view it does not name is given every view whole, each key's file
+  opened: a table named at run time (`query(...)`, `query_table(...)`), `pragma`, `call`,
+  `export`, `attach`, or the word `database`. On that project it takes 40 to 60 seconds.
 - A query over `barca.nodes` or `barca.schedules` has every node decided, since those tables
   are the status of all of them; DuckDB is still given only the views it names.
-- A query that fails is run again over every view before the error is printed, unless it
-  named a node that has no result yet. The views an error lists are the ones that can be
-  read, which only opening them tells. An error, like a query that lists the views,
-  therefore costs what every call cost before 0.54.0: on a project of 840 nodes, 200 of them
-  partitioned at 1,400 keys each, 40 to 60 seconds where a query over one view takes 0.2 to
-  1.6 (`benchmarks/RESULTS.md`, "`barca sql` start-up on a wide project").
+- A query that fails is not run again, and opens nothing more: the error is DuckDB's, about
+  the views the query names. What it lists is the project's nodes by name, read from the
+  source files, not the views: a node has a view once it has a parquet, CSV or json result,
+  and `barca sql "show tables"` lists those. (A query that lists the views, and one sent
+  with a server, already has every view: its error lists the views whose result is in one
+  of those formats, without opening them.)
 - Every call reads the project's files, the metadata DB and the artifacts as they are. No
   answer is kept between calls, so an edited file, a new result, a changed key list or a
   deleted artifact is what the next call sees.
 - A partitioned view opens one file per current key, each time it is queried, and a view
   below many partitioned assets has all of them decided first: both are most of what is left
   of a call.
+
+## Several queries in one call
+
+`barca sql -f queries.sql` runs every statement of a file, in order, in one process and one
+DuckDB. The project is read once and each view is opened once, so ten queries over the same
+views cost about what one does. `-f -` reads the statements from stdin.
+
+```bash
+barca sql -f queries.sql
+barca sql -f queries.sql --json
+barca sql -f queries.sql pipeline.py --limit 20
+```
+
+```sql
+-- queries.sql
+create temp table big_regions as select region from revenue where amount > 50;
+select count(*) as regions from big_regions;
+select o.region, count(*) as orders from orders o join big_regions using (region) group by 1;
+```
+
+- No query is typed with `-f`: every positional argument is a Python file or directory.
+- DuckDB splits the file into statements, so a `;` in a string or a comment is not a
+  separator. A file DuckDB cannot split (a syntax error anywhere in it) runs nothing and
+  exits 2.
+- The statements share one in-memory database: a table, a macro or a setting one statement
+  makes is there for the next, and gone when the command ends.
+- The views are decided for the file as a whole, by the rules above: the file is given the
+  views any of its statements names, and one `show tables` in it has every node decided.
+- The first statement that fails ends the command: the statements before it are printed, the
+  ones after it do not run, and the exit code is 2 (or 3 for a remote result that cannot be
+  fetched), as for that query alone. Nothing a statement wrote (`COPY ... TO`) is undone.
+- `--limit` and `--all` apply to each statement.
+- With a server the views come from it and every statement runs here, also in a file that
+  names only barca's tables (the server's query route takes one `SELECT`).
+
+In a terminal each result is a table under a line naming its statement
+(`-- 2/3: select count(*) as regions from big_regions`). Piped, or with `--json`, the output
+is one document:
+
+```
+{"statements": [
+   {"statement": "create temp table big_regions as ...", "columns": ["Count"], "rows": [{"Count": 2}], "total": 1, "truncated": false},
+   {"statement": "select count(*) as regions from big_regions", "columns": ["regions"], "rows": [{"regions": 2}], "total": 1, "truncated": false},
+   {"statement": "select * from nowhere", "error": "no view named 'nowhere' ..."}],
+ "statements_total": 4, "failed": 2, "error": "no view named 'nowhere' ..."}
+```
+
+- `statements` has one entry per statement that ran, in order: the document of that query
+  alone (`columns`, `rows`, `total`, `truncated`, `hint` when rows were cut off) with its SQL
+  as `statement`. A statement that returns nothing (`SET`) has no rows.
+- `statements_total` is how many statements the file holds; the ones past the end of
+  `statements` did not run.
+- `failed` is the index in `statements` of the statement that failed, and `error` its
+  message, the one stderr carries in the error envelope. Both are `null` when every statement
+  succeeded. A file that is not SQL has `error` and no statement.
+
+There is no interactive prompt, and nothing is kept between two calls.
 
 ## Remote storage
 
@@ -436,6 +502,8 @@ In a terminal the result is a table; piped, or with `--json`, it is one JSON doc
 At most 100 rows are returned by default. `--limit N` and `--all` change that; when rows are cut
 off, `truncated` is true, `total` counts every row, and `hint` says how to see more.
 
+`-f` prints one document for the whole file: "Several queries in one call".
+
 ## Errors
 
 These exit 2, with the fix as the remediation:
@@ -445,8 +513,9 @@ These exit 2, with the fix as the remediation:
   when querying with `--env`, add the same `--env <name>` to that command (the hint
   currently omits it);
 - a pickled result: says it cannot be queried;
-- an unknown view: lists the views there are;
-- a SQL error: DuckDB's message, and the views;
+- an unknown view: suggests the nearest name and lists the project's nodes ("What a query
+  opens");
+- a SQL error: DuckDB's message, and the same list;
 - a remote result whose driver is not installed: names the extra (`pip install 'barca[s3]'`).
 
 A remote result that cannot be downloaded (rejected credentials, the network, an object that is

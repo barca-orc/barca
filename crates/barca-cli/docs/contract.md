@@ -123,6 +123,7 @@ command is experimental with it):
 | `barca logs --server` | server mode is new (RFC-0007): how the server is chosen and the client's messages may change |
 | `barca logs --local` | server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) |
 | `barca sql --server` | new in 0.29.3: the views and barca's tables resolved from a server (GET /sql/views, GET /materializations) may change after field use; new in 0.44.0: a query naming only barca's tables is answered by the server (POST /sql/query), and which queries are sent there, its limits (5 seconds, 10000 rows and 4MB an answer, four queries at once) and its errors may change |
+| `barca sql --file` | new in 0.58.1 (#1220): the JSON document of a file of statements (statements, statements_total, failed, error), the line that names each statement's table and what a failing statement does to the rest may change after field use |
 | `barca sql --local` | server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) |
 | `barca logs --follow` | new in 0.29.2: how the end of a followed run is reported may change after field use |
 <!-- END GENERATED experimental -->
@@ -270,7 +271,7 @@ as `barca state restore --examples`. Detailed semantics live in `barca docs <top
 | `barca resume` | `[<TARGET>]` | experimental: new in 0.41: resuming paused assets; the JSON shape and the table may change after field use | Resume paused assets on a barca server (experimental) |
 | `barca list` | `[<FILES>...]` | stable | List all discovered definitions (assets, tasks, sensors) with their deps |
 | `barca status` | `[<ARGS>...]` | stable | Show every node's cache state, last materialization and artifact shape (read-only) |
-| `barca sql` | `<QUERY> [<FILES>...]` | experimental: new in 0.13: the view naming and the JSON result shape may change after field use | Query cached results with SQL (DuckDB) — each asset is a named view |
+| `barca sql` | `[<QUERY>] [<FILES>...]` | experimental: new in 0.13: the view naming and the JSON result shape may change after field use | Query cached results with SQL (DuckDB) — each asset is a named view |
 | `barca state` | - | stable | Metadata backups: list them, put one back in place of the local database, or start over |
 | `barca state backups` | - | stable | List the metadata backups, local and in the store, newest first |
 | `barca state restore` | - | stable | Put a metadata backup in place of the local database (the current one is kept aside) |
@@ -628,8 +629,9 @@ default, and any aliases.
 
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
-| `<QUERY>` | - | required | experimental (with the command) | The SQL query (DuckDB dialect); quote it as one argument |
+| `<QUERY>` | - | - | experimental (with the command) | The SQL query (DuckDB dialect); quote it as one argument |
 | `<FILES>...` | - | - | experimental (with the command) | Python files or directories; default: discover the project |
+| `-f, --file` | `SQL_FILE` | - | experimental: new in 0.58.1 (#1220): the JSON document of a file of statements (statements, statements_total, failed, error), the line that names each statement's table and what a failing statement does to the rest may change after field use | Run the statements of a SQL file in order (- for stdin); the first failure stops it |
 | `--json` | - | default `false` | experimental (with the command) | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | experimental (with the command) | Emit human-readable output (the default when stdout is a terminal) |
 | `-l, --limit` | `LIMIT` | default `100` | experimental (with the command) | Maximum number of rows to return |
@@ -2490,6 +2492,35 @@ view. Excluded historical remote artifacts are not fetched for that view.
 | `total` | integer | always |
 | `truncated` | boolean | always |
 <!-- END GENERATED schema sql -->
+
+Experimental: `barca sql -f FILE` prints one document for the statements of a SQL file, which
+run in order in one DuckDB (`barca docs sql`, "Several queries in one call"). `statements` has
+one entry per statement that ran: the document above with the statement's SQL as `statement`
+(and `hint` when its rows were cut off), or, for the statement that failed, `statement` and
+`error`. `statements_total` counts the statements of the file; the ones past the end of
+`statements` did not run. `failed` is the index in `statements` of the failing statement and
+`error` its message, both `null` when every statement succeeded; a file DuckDB cannot split
+into statements runs none and has `error` alone. The exit code is the failing statement's (2,
+or 3 for a remote result that cannot be fetched), with the standard error envelope on stderr
+after the document on stdout.
+
+<!-- BEGIN GENERATED schema sql_script -->
+| Key | Type | Present |
+|---|---|---|
+| `error` | string | always |
+| `failed` | integer | always |
+| `statements` | array | always |
+| `statements[]` | object | always |
+| `statements[].columns` | array | sometimes |
+| `statements[].columns[]` | string | always |
+| `statements[].error` | string | sometimes |
+| `statements[].hint` | string | sometimes |
+| `statements[].rows` | `<user value>` | sometimes |
+| `statements[].statement` | string | always |
+| `statements[].total` | integer | sometimes |
+| `statements[].truncated` | boolean | sometimes |
+| `statements_total` | integer | always |
+<!-- END GENERATED schema sql_script -->
 
 ### status
 

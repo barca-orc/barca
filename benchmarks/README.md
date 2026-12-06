@@ -256,9 +256,10 @@ Not a `hyperfine` run, barca only: `benchmarks/sql_startup/generate.py DEST` wri
 841 nodes, 200 of them partitioned at 1,400 keys each (keys from a cached list asset, one
 parquet or json row per key), plus one 150,000-row parquet table. Fill its cache once with
 `barca get pipeline.py` (280,641 steps, about two minutes), then
-`benchmarks/sql_startup/bench.py DEST --barca <binary>` times eight `barca sql` calls as fresh
-processes: wall, and user and system CPU of the process tree. Results:
-[HISTORY.md](HISTORY.md), "`barca sql` start-up on a wide project".
+`benchmarks/sql_startup/bench.py DEST --barca <binary>` times eleven `barca sql` calls as fresh
+processes (`--file` adds the six fast ones as one `barca sql -f` call): wall, and user and
+system CPU of the process tree. Results: [HISTORY.md](HISTORY.md), "`barca sql` start-up on a
+wide project" and "`barca sql`: a failing query, a listing, a file of statements".
 
 ### Planning pipeline (#250)
 

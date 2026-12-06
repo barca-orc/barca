@@ -36,6 +36,8 @@ UPDATE_HINT = (
     "python/tests/test_cli_contract.py), then review the diff."
 )
 
+SQL_FILE = "queries.sql"
+
 PIPELINE = """
 import os
 
@@ -118,6 +120,8 @@ CASES: list[tuple[str, list[str], str, int]] = [
     ("get_value", ["get", "total", "pipeline.py", "-o", "value", "--json"], "stdout", 0),
     ("get_artifact_pointer", ["get", "frame", "pipeline.py", "--json"], "stdout", 0),
     ("sql", ["sql", "select * from frame order by n", "pipeline.py", "--json"], "stdout", 0),
+    # A file of statements: two that run (the first cut off at one row) and one that fails.
+    ("sql_script", ["sql", "-f", SQL_FILE, "pipeline.py", "--json", "-l", "1"], "stdout", 2),
     ("get_partitioned", ["get", "keys", "pipeline.py", "--json"], "stdout", 0),
     ("get_partition_keys", ["get", "per_key", "pipeline.py", "--json"], "stdout", 0),
     (
@@ -324,6 +328,7 @@ USER_VALUES = {
     "targets.<name>.final_output.<key>",
     "nodes[].shape.sample",
     "rows",
+    "statements[].rows",
 }
 # Objects keyed by user-chosen names (targets, environment variables): keys become `<name>`.
 # `error` of `status --grid`: a failed cell's index to its error group.
@@ -521,6 +526,10 @@ def runs(tmp_path_factory) -> dict:
 
     out: dict = {}
     for case, argv, stream, code in CASES:
+        if case == "sql_script":
+            (cwd / SQL_FILE).write_text(
+                "select * from frame order by n;\nset threads = 2;\nselect * from nowhere;\nselect 1"
+            )
         if case == "gc_dry_run":
             aside = cwd / ".barca/artifacts/pipeline.py--numbers/old.json.moved-aside"
             aside.mkdir(parents=True)

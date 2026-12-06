@@ -566,6 +566,7 @@ fn server_runs(
 pub(crate) async fn sql(
     server: &Server,
     query: &str,
+    script: bool,
     files: &[PathBuf],
     limit: Option<usize>,
     json: bool,
@@ -584,7 +585,9 @@ pub(crate) async fn sql(
     let catalog: barca_service::sql::Catalog = serde_json::from_value(body)
         .map_err(|e| server.unexpected("GET /sql/views", &e.to_string()))?;
 
-    if server_runs(server, query, &catalog, &files, limit)
+    // The server's route takes one statement: the statements of a file run here.
+    if !script
+        && server_runs(server, query, &catalog, &files, limit)
         && let Some(answer) = server.sql_query(query, limit.unwrap_or_default()).await?
     {
         let bad = |e: serde_json::Error| server.unexpected("POST /sql/query", &e.to_string());
@@ -702,12 +705,31 @@ pub(crate) async fn sql(
         url: server.shown_url.clone(),
         pending,
     };
+    let tables = [runs, steps, nodes].into_iter().chain(more).collect();
+    if script {
+        let done = barca_service::sql::run_script(
+            &cfg,
+            query,
+            limit,
+            catalog,
+            tables,
+            Vec::new(),
+            &python,
+            &origin,
+        )
+        .await
+        .map_err(here)?;
+        // What ran is printed, then the statement that failed is the command's error.
+        let (rendered, failed) = barca_service::report::render_sql_script(done, json);
+        crate::print::emit(rendered);
+        return failed.map_or(Ok(()), |why| Err(here(why)));
+    }
     let result = barca_service::sql::run(
         &cfg,
         query,
         limit,
         catalog,
-        [runs, steps, nodes].into_iter().chain(more).collect(),
+        tables,
         Vec::new(),
         &python,
         &origin,
