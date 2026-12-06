@@ -720,6 +720,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_kept_connections_releases_backup_leases_and_folds_the_log() {
+        let (_dir, path, db, conn, _base, evidence) = fixture(1024).await;
+        drop(conn);
+        drop(db);
+        // Like a run finishing beside an older checkpoint: its owner has written to the
+        // current WAL generation before command exit closes that connection.
+        super::super::create_run(&path, "exit-run", "get", "[]", None, Some(1))
+            .await
+            .unwrap();
+        super::super::close_connections();
+        assert!(
+            evidence
+                .source
+                .lease
+                .as_ref()
+                .unwrap()
+                .0
+                .lock()
+                .unwrap()
+                .is_none()
+        );
+        assert!(super::super::wal_is_clean(&path));
+    }
+
+    #[tokio::test]
     async fn explicit_checkpoints_release_only_their_database_backup_readers() {
         let (_a_dir, a, _a_db, a_conn, _a_base, a_evidence) = fixture(1024).await;
         let (_b_dir, b, _b_db, _b_conn, _b_base, b_evidence) = fixture(1024).await;

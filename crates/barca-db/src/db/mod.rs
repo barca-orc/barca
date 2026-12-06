@@ -687,6 +687,9 @@ fn close_kept(which: impl Fn(&str) -> bool) {
         else {
             continue;
         };
+        // A retained backup reader otherwise becomes the last open SQLite connection,
+        // so closing OWNED cannot fold the log at command exit or before GC measures it.
+        page_copy::release_backup_leases(&path);
         let entry = OWNED.lock().unwrap().remove(&path);
         drop(entry);
         release(&lock);
