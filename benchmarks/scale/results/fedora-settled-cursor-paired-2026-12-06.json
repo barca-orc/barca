@@ -1,0 +1,774 @@
+{
+  "date": "2026-12-06",
+  "baseline": {
+    "source_commit": "70a72ec0d0bb93e32c3468d990db134adf8bb4c9",
+    "binary_sha256": "3054a646b459e2c808cb40e780ae03ce6e28356a1bf6998ea8876b093243f339"
+  },
+  "cursor": {
+    "source_commit": "95ee2a81fb118a32db6343ff8bc3718ea9784b71",
+    "binary_sha256": "bfbba1a0613c4d78cdd2fd7265b579bd87431889abc2bba5712d79976ffb7dcb"
+  },
+  "method": {
+    "profile": "fast",
+    "workload": "benchmarks/scale/generate.py partitions --keys 100000 --batch 1000",
+    "keys": 100000,
+    "steps": 200001,
+    "pool": 4,
+    "cache_max_size": "off",
+    "pack_small": false,
+    "remote_store": false,
+    "priority": "ionice -c3 nice -n10",
+    "pair_order": [
+      [
+        "indexed",
+        "cursor"
+      ],
+      [
+        "cursor",
+        "indexed"
+      ],
+      [
+        "indexed",
+        "cursor"
+      ]
+    ],
+    "cold_reset": "The harness removes only its generated project .barca directory before every cold sample. No global OS cache flush. Same generated source and key values across all cold samples.",
+    "concurrency": "All task builds and tests finished before this paired measurement. No other heavy task started by this thread during the samples."
+  },
+  "summary": {
+    "indexed": {
+      "coordinator_peak_mib": {
+        "median": 564.5,
+        "min": 562.7,
+        "max": 577.1
+      },
+      "wall_s": {
+        "median": 27.268,
+        "min": 26.344,
+        "max": 27.98
+      },
+      "coordinator_cpu_s": {
+        "median": 34.402,
+        "min": 33.341,
+        "max": 35.098
+      }
+    },
+    "cursor": {
+      "coordinator_peak_mib": {
+        "median": 564.3,
+        "min": 560.2,
+        "max": 581.8
+      },
+      "wall_s": {
+        "median": 25.97,
+        "min": 25.305,
+        "max": 27.056
+      },
+      "coordinator_cpu_s": {
+        "median": 33.111,
+        "min": 32.115,
+        "max": 34.253
+      }
+    }
+  },
+  "samples": [
+    {
+      "label": "indexed-pair-1",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "cold",
+      "wall_s": 26.344,
+      "coordinator_peak_mib": 577.1,
+      "tree_peak_mib": 770.3,
+      "load": 4.3,
+      "coordinator_cpu_s": 33.341,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 23.271803195,
+      "metadata_seconds": 9.964861904,
+      "timings": {
+        "backup_seconds": 4.341900000071064e-05,
+        "plan_seconds": 0.001433409,
+        "publish_seconds": 0.007175737000000737,
+        "record_seconds": 2.3910194119999986,
+        "sensor_seconds": 0.0771271400153637,
+        "sensors": 1,
+        "start_seconds": 0.017143906,
+        "steps_seconds": 23.245970325
+      },
+      "outside_steps_s": 3.098,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.4,
+        "compute_seconds": 0.142,
+        "split_seconds": 0.044,
+        "write_seconds": 18.262
+      }
+    },
+    {
+      "label": "indexed-pair-1",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "disk_after_cold",
+      "files": 200004,
+      "dirs": 521,
+      "bytes": 246722466,
+      "allocated_bytes": 1063329792,
+      "parts": {
+        ".gitignore": {
+          "files": 1,
+          "bytes": 2
+        },
+        "artifacts": {
+          "files": 200001,
+          "bytes": 4100000
+        },
+        "metadata.db": {
+          "files": 1,
+          "bytes": 242622464
+        },
+        "metadata.db.lock": {
+          "files": 1,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "label": "cursor-pair-1",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "cold",
+      "wall_s": 27.056,
+      "coordinator_peak_mib": 564.3,
+      "tree_peak_mib": 750.0,
+      "load": 4.9,
+      "coordinator_cpu_s": 34.253,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 24.061591087,
+      "metadata_seconds": 10.188437874000002,
+      "timings": {
+        "backup_seconds": 4.5538000001954515e-05,
+        "plan_seconds": 0.000882286,
+        "publish_seconds": 0.006447067999999945,
+        "record_seconds": 2.2949114170000016,
+        "sensor_seconds": 0.07639023195952177,
+        "sensors": 1,
+        "start_seconds": 0.013291174000000001,
+        "steps_seconds": 24.040899561
+      },
+      "outside_steps_s": 3.015,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.416,
+        "compute_seconds": 0.14,
+        "split_seconds": 0.042,
+        "write_seconds": 18.694
+      }
+    },
+    {
+      "label": "cursor-pair-1",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "disk_after_cold",
+      "files": 200004,
+      "dirs": 521,
+      "bytes": 244322210,
+      "allocated_bytes": 1060929536,
+      "parts": {
+        ".gitignore": {
+          "files": 1,
+          "bytes": 2
+        },
+        "artifacts": {
+          "files": 200001,
+          "bytes": 4100000
+        },
+        "metadata.db": {
+          "files": 1,
+          "bytes": 240222208
+        },
+        "metadata.db.lock": {
+          "files": 1,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "label": "cursor-pair-2",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "cold",
+      "wall_s": 25.97,
+      "coordinator_peak_mib": 581.8,
+      "tree_peak_mib": 767.3,
+      "load": 5.2,
+      "coordinator_cpu_s": 33.111,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 22.845802858,
+      "metadata_seconds": 10.107182362,
+      "timings": {
+        "backup_seconds": 4.86189999975295e-05,
+        "plan_seconds": 0.000943663,
+        "publish_seconds": 0.005242682000002219,
+        "record_seconds": 2.4138944460000005,
+        "sensor_seconds": 0.07438716944307089,
+        "sensors": 1,
+        "start_seconds": 0.013950925999999999,
+        "steps_seconds": 22.825590208999998
+      },
+      "outside_steps_s": 3.144,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.44,
+        "compute_seconds": 0.119,
+        "split_seconds": 0.041,
+        "write_seconds": 18.621
+      }
+    },
+    {
+      "label": "cursor-pair-2",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "disk_after_cold",
+      "files": 200004,
+      "dirs": 521,
+      "bytes": 247021474,
+      "allocated_bytes": 1063628800,
+      "parts": {
+        ".gitignore": {
+          "files": 1,
+          "bytes": 2
+        },
+        "artifacts": {
+          "files": 200001,
+          "bytes": 4100000
+        },
+        "metadata.db": {
+          "files": 1,
+          "bytes": 242921472
+        },
+        "metadata.db.lock": {
+          "files": 1,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "label": "indexed-pair-2",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "cold",
+      "wall_s": 27.268,
+      "coordinator_peak_mib": 564.5,
+      "tree_peak_mib": 752.8,
+      "load": 5.5,
+      "coordinator_cpu_s": 34.402,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 24.082227214,
+      "metadata_seconds": 10.287126865,
+      "timings": {
+        "backup_seconds": 4.352800000262391e-05,
+        "plan_seconds": 0.001845788,
+        "publish_seconds": 0.005080326999998164,
+        "record_seconds": 2.4695805130000004,
+        "sensor_seconds": 0.07741308305412531,
+        "sensors": 1,
+        "start_seconds": 0.015303298000000002,
+        "steps_seconds": 24.059931533
+      },
+      "outside_steps_s": 3.208,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.002,
+        "load_seconds": 1.423,
+        "compute_seconds": 0.122,
+        "split_seconds": 0.041,
+        "write_seconds": 18.738
+      }
+    },
+    {
+      "label": "indexed-pair-2",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "disk_after_cold",
+      "files": 200004,
+      "dirs": 521,
+      "bytes": 247152546,
+      "allocated_bytes": 1063759872,
+      "parts": {
+        ".gitignore": {
+          "files": 1,
+          "bytes": 2
+        },
+        "artifacts": {
+          "files": 200001,
+          "bytes": 4100000
+        },
+        "metadata.db": {
+          "files": 1,
+          "bytes": 243052544
+        },
+        "metadata.db.lock": {
+          "files": 1,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "label": "indexed-pair-3",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "cold",
+      "wall_s": 27.98,
+      "coordinator_peak_mib": 562.7,
+      "tree_peak_mib": 749.7,
+      "load": 5.2,
+      "coordinator_cpu_s": 35.098,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 25.046141416,
+      "metadata_seconds": 10.045520986,
+      "timings": {
+        "backup_seconds": 4.227799999867443e-05,
+        "plan_seconds": 0.001692222,
+        "publish_seconds": 0.005017647999999042,
+        "record_seconds": 2.3112544459999995,
+        "sensor_seconds": 0.07515010796487331,
+        "sensors": 1,
+        "start_seconds": 0.014460201999999998,
+        "steps_seconds": 24.966293431
+      },
+      "outside_steps_s": 3.014,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.421,
+        "compute_seconds": 0.138,
+        "split_seconds": 0.041,
+        "write_seconds": 18.788
+      }
+    },
+    {
+      "label": "indexed-pair-3",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "disk_after_cold",
+      "files": 200004,
+      "dirs": 521,
+      "bytes": 245329826,
+      "allocated_bytes": 1061937152,
+      "parts": {
+        ".gitignore": {
+          "files": 1,
+          "bytes": 2
+        },
+        "artifacts": {
+          "files": 200001,
+          "bytes": 4100000
+        },
+        "metadata.db": {
+          "files": 1,
+          "bytes": 241229824
+        },
+        "metadata.db.lock": {
+          "files": 1,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "label": "cursor-pair-3",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "cold",
+      "wall_s": 25.305,
+      "coordinator_peak_mib": 560.2,
+      "tree_peak_mib": 748.8,
+      "load": 4.6,
+      "coordinator_cpu_s": 32.115,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 21.699985023,
+      "metadata_seconds": 10.564348778,
+      "timings": {
+        "backup_seconds": 4.587900000174727e-05,
+        "plan_seconds": 0.00106674,
+        "publish_seconds": 0.003832621000000813,
+        "record_seconds": 2.913365658,
+        "sensor_seconds": 0.07723125722259283,
+        "sensors": 1,
+        "start_seconds": 0.012826738,
+        "steps_seconds": 21.679450893
+      },
+      "outside_steps_s": 3.626,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.002,
+        "load_seconds": 1.411,
+        "compute_seconds": 0.144,
+        "split_seconds": 0.041,
+        "write_seconds": 17.902
+      }
+    },
+    {
+      "label": "cursor-pair-3",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "disk_after_cold",
+      "files": 200004,
+      "dirs": 521,
+      "bytes": 246972322,
+      "allocated_bytes": 1063579648,
+      "parts": {
+        ".gitignore": {
+          "files": 1,
+          "bytes": 2
+        },
+        "artifacts": {
+          "files": 200001,
+          "bytes": 4100000
+        },
+        "metadata.db": {
+          "files": 1,
+          "bytes": 242872320
+        },
+        "metadata.db.lock": {
+          "files": 1,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "label": "indexed-followup",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "noop",
+      "wall_s": 0.16,
+      "coordinator_peak_mib": 18.2,
+      "tree_peak_mib": 16.7,
+      "load": 4.7,
+      "coordinator_cpu_s": 0.012,
+      "steps_executed": 1,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.150041041,
+      "metadata_seconds": null,
+      "timings": {
+        "backup_seconds": 1.4490000000144665e-06,
+        "plan_seconds": 0.001120058,
+        "publish_seconds": 0.00224961600000001,
+        "record_seconds": 0.0023966229999999866,
+        "sensor_seconds": 0.11066398583352566,
+        "sensors": 1,
+        "start_seconds": 0.004420385,
+        "steps_seconds": 0.14161879
+      },
+      "outside_steps_s": 0.018
+    },
+    {
+      "label": "indexed-followup",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "noop",
+      "wall_s": 0.16,
+      "coordinator_peak_mib": 18.4,
+      "tree_peak_mib": 16.5,
+      "load": 4.7,
+      "coordinator_cpu_s": 0.014,
+      "steps_executed": 1,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.150070491,
+      "metadata_seconds": null,
+      "timings": {
+        "backup_seconds": 9.799999999837716e-07,
+        "plan_seconds": 0.001631714,
+        "publish_seconds": 0.002887537999999995,
+        "record_seconds": 0.0016583330000000118,
+        "sensor_seconds": 0.10736237745732069,
+        "sensors": 1,
+        "start_seconds": 0.004012987,
+        "steps_seconds": 0.141331878
+      },
+      "outside_steps_s": 0.019
+    },
+    {
+      "label": "indexed-followup",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "noop",
+      "wall_s": 0.157,
+      "coordinator_peak_mib": 18.5,
+      "tree_peak_mib": 16.6,
+      "load": 4.5,
+      "coordinator_cpu_s": 0.012,
+      "steps_executed": 1,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.146144143,
+      "metadata_seconds": null,
+      "timings": {
+        "backup_seconds": 1.1999999999789956e-06,
+        "plan_seconds": 0.001061491,
+        "publish_seconds": 0.0022906649999999973,
+        "record_seconds": 0.0024222920000000203,
+        "sensor_seconds": 0.1063920147716999,
+        "sensors": 1,
+        "start_seconds": 0.003413553,
+        "steps_seconds": 0.13927621599999998
+      },
+      "outside_steps_s": 0.018
+    },
+    {
+      "label": "indexed-followup",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "incremental_change",
+      "wall_s": 0.177,
+      "coordinator_peak_mib": 18.0,
+      "tree_peak_mib": 16.7,
+      "load": 4.5,
+      "coordinator_cpu_s": 0.016,
+      "steps_executed": 3,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.164188942,
+      "metadata_seconds": 0.001671004,
+      "timings": {
+        "backup_seconds": 1.1600000000000499e-06,
+        "plan_seconds": 0.00177387,
+        "publish_seconds": 0.003426763000000027,
+        "record_seconds": 0.003874230999999978,
+        "sensor_seconds": 0.10606011468917131,
+        "sensors": 1,
+        "start_seconds": 0.003953407999999999,
+        "steps_seconds": 0.15490711499999998
+      },
+      "outside_steps_s": 0.022,
+      "batch_execution": {
+        "calls": 2,
+        "keys": 2,
+        "import_seconds": 0,
+        "load_seconds": 0.012,
+        "compute_seconds": 0.001,
+        "split_seconds": 0.0,
+        "write_seconds": 0.0
+      }
+    },
+    {
+      "label": "cursor-followup",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "noop",
+      "wall_s": 0.153,
+      "coordinator_peak_mib": 20.7,
+      "tree_peak_mib": 18.5,
+      "load": 4.5,
+      "coordinator_cpu_s": 0.01,
+      "steps_executed": 1,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.14482929,
+      "metadata_seconds": null,
+      "timings": {
+        "backup_seconds": 1.0500000000024379e-06,
+        "plan_seconds": 0.001279784,
+        "publish_seconds": 0.0031645510000000154,
+        "record_seconds": 0.0019144749999999988,
+        "sensor_seconds": 0.10601469501852989,
+        "sensors": 1,
+        "start_seconds": 0.002785402,
+        "steps_seconds": 0.137386339
+      },
+      "outside_steps_s": 0.016
+    },
+    {
+      "label": "cursor-followup",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "noop",
+      "wall_s": 0.15,
+      "coordinator_peak_mib": 20.6,
+      "tree_peak_mib": 18.7,
+      "load": 4.5,
+      "coordinator_cpu_s": 0.011,
+      "steps_executed": 1,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.141023437,
+      "metadata_seconds": null,
+      "timings": {
+        "backup_seconds": 9.89999999978508e-07,
+        "plan_seconds": 0.001479369,
+        "publish_seconds": 0.002386292000000012,
+        "record_seconds": 0.002251827000000012,
+        "sensor_seconds": 0.1017581857740879,
+        "sensors": 1,
+        "start_seconds": 0.0027527019999999997,
+        "steps_seconds": 0.13374677199999999
+      },
+      "outside_steps_s": 0.016
+    },
+    {
+      "label": "cursor-followup",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "noop",
+      "wall_s": 0.157,
+      "coordinator_peak_mib": 21.0,
+      "tree_peak_mib": 18.8,
+      "load": 4.5,
+      "coordinator_cpu_s": 0.01,
+      "steps_executed": 1,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.148173365,
+      "metadata_seconds": null,
+      "timings": {
+        "backup_seconds": 1.030000000012965e-06,
+        "plan_seconds": 0.000870116,
+        "publish_seconds": 0.002295264999999991,
+        "record_seconds": 0.002293925000000002,
+        "sensor_seconds": 0.1087342482060194,
+        "sensors": 1,
+        "start_seconds": 0.0029041780000000003,
+        "steps_seconds": 0.141445685
+      },
+      "outside_steps_s": 0.016
+    },
+    {
+      "label": "cursor-followup",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "incremental_change",
+      "wall_s": 0.188,
+      "coordinator_peak_mib": 20.7,
+      "tree_peak_mib": 18.0,
+      "load": 4.5,
+      "coordinator_cpu_s": 0.013,
+      "steps_executed": 3,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.176095556,
+      "metadata_seconds": 0.001638194,
+      "timings": {
+        "backup_seconds": 1.000000000001e-06,
+        "plan_seconds": 0.001168547,
+        "publish_seconds": 0.0023315839999999977,
+        "record_seconds": 0.0037296940000000056,
+        "sensor_seconds": 0.10749943368136883,
+        "sensors": 1,
+        "start_seconds": 0.005835875,
+        "steps_seconds": 0.16659285499999998
+      },
+      "outside_steps_s": 0.021,
+      "batch_execution": {
+        "calls": 2,
+        "keys": 2,
+        "import_seconds": 0,
+        "load_seconds": 0.014,
+        "compute_seconds": 0.001,
+        "split_seconds": 0.0,
+        "write_seconds": 0.001
+      }
+    }
+  ],
+  "harness": "\"\"\"Paired cold samples, then unchanged and one-key follow-ups; task-local harness.\"\"\"\nimport hashlib,json,os,subprocess,sys\nfrom pathlib import Path\nroot=Path.cwd()\nproject=root/'bench-tmp/settled-cursor-100000'\nraw=root/'bench-tmp/settled-cursor-paired.jsonl'\nbinaries={'indexed':root/'.venv/bin/barca-ordinary-preparation-baseline','cursor':root/'.venv/bin/barca'}\nassert hashlib.sha256(binaries['indexed'].read_bytes()).hexdigest()=='3054a646b459e2c808cb40e780ae03ce6e28356a1bf6998ea8876b093243f339'\nassert not raw.exists()\nfor pair,order in enumerate([['indexed','cursor'],['cursor','indexed'],['indexed','cursor']],1):\n for label in order:\n  env=dict(os.environ,BARCA_BIN=str(binaries[label]),TMPDIR='/var/tmp')\n  result=subprocess.run([sys.executable,'benchmarks/scale/measure.py',str(project),'--phases','cold','--pool','4','--label',f'{label}-pair-{pair}','--out',str(raw)],env=env,capture_output=True,text=True)\n  assert result.returncode==0,(result.stdout,result.stderr)\n  cold=next(json.loads(line) for line in result.stdout.splitlines() if json.loads(line).get('phase')=='cold')\n  assert cold.get('steps_executed')==200001,cold\n  print(json.dumps(cold),flush=True)\nfor label,binary in binaries.items():\n env=dict(os.environ,BARCA_BIN=str(binary),TMPDIR='/var/tmp')\n result=subprocess.run([sys.executable,'benchmarks/scale/measure.py',str(project),'--phases','noop,bump','--pool','4','--repeats','3','--add','1','--label',label+'-followup','--out',str(raw)],env=env,capture_output=True,text=True)\n assert result.returncode==0,(result.stdout,result.stderr)\n records=[json.loads(line) for line in result.stdout.splitlines()]\n assert [r['steps_executed'] for r in records if r['phase']=='noop']==[1,1,1],records\n assert records[-1]['steps_executed']==3,records\n for record in records:print(json.dumps(record),flush=True)\n",
+  "interpretation": [
+    "The native regression confirms that settled ordinary/count domains do not allocate per-key readiness indexes. Fixed/label grouping and unsettled domains retain their indexed path.",
+    "The cold peak RSS and wall-time sample ranges overlap. This does not establish a reduction in total peak memory or wall time. It is not a cold-memory-bound completion claim.",
+    "Full selected membership, run hashes, output references and exact cost-model observations remain retained; further lifetime changes are required for #655.",
+    "For each binary, all three no-op follow-ups execute exactly one sensor; the one-key change executes exactly three steps.",
+    "One synthetic size and three pairs do not establish a scaling slope, fixed/per-in-flight-key costs or broad workload bounds."
+  ],
+  "validation": {
+    "barca_run_native": 157,
+    "worker_tests": 229,
+    "clippy": "barca-run --all-targets -D warnings passed",
+    "hooks": "passed",
+    "specs": "passed",
+    "changelog": "passed"
+  },
+  "next_investigation": {
+    "source": "crates/barca-engine/src/cost.rs CostModel.per_node and observed; crates/barca-run/src/execution/bookkeeping.rs RunEvidence::new; crates/barca-run/src/persist.rs upsert_cost_estimates",
+    "finding": "Exact changed scheduling estimates are retained until run-end persistence and copied into the terminal snapshot. Investigate streaming finished exact estimates through the existing recorder and keeping aggregate priors in memory; preserve retry/memory-admission semantics and best-effort persistence behavior. Retained outputs/hashes require separate work."
+  }
+}

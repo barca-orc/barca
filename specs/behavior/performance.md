@@ -321,7 +321,10 @@ the number of keys. What bounds part of it (#655):
 
 The [ordinary-preparation diagnostic](../../benchmarks/scale/results/fedora-ordinary-preparation-2026-12-06.json)
 records one cold sample over 100,000 keys per pool plus fresh-process no-op and one-key
-follow-ups, with source and binary identities. It does not establish a scaling slope or an
+follow-ups, with source and binary identities. The
+[settled-cursor paired measurements](../../benchmarks/scale/results/fedora-settled-cursor-paired-2026-12-06.json)
+compare three alternating cold pairs at that size; their total peak-RSS and wall-time ranges
+overlap, and every no-op/one-key follow-up retains the expected step count. It does not establish a scaling slope or an
 improvement; full-domain registration and retained hashes/output references remain a gap.
 
 Per-key outputs, run hashes, batch grouping, attempts, progress counts and what the metadata
