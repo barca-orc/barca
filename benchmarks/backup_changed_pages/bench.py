@@ -74,6 +74,11 @@ def main() -> None:
     p.add_argument("--keys", type=int, default=2000)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--python-path", default="")
+    p.add_argument(
+        "--require-changed",
+        action="store_true",
+        help="fail if a measured command never exercises a changed-page copy",
+    )
     a = p.parse_args()
     binary = str(Path(a.binary).resolve())
     work = Path(a.workdir).resolve()
@@ -119,6 +124,8 @@ def main() -> None:
             t = json.loads(proc.stdout)["timings"]
             lines = [m for m in map(TIMING.search, proc.stderr.splitlines()) if m]
             kinds = [m[1] for m in lines]
+            if a.require_changed:
+                assert "pages" in kinds, "no changed-page copy exercised: " + proc.stderr[-3000:]
             runs.append(
                 {
                     "wall_seconds": round(wall, 2),
@@ -139,6 +146,9 @@ def main() -> None:
         conn = sqlite3.connect(f"file:{copy}?mode=ro", uri=True)
         check = conn.execute("PRAGMA integrity_check").fetchone()[0]
         conn.close()
+        restored_counts, live_counts = counts(copy), counts(db)
+        assert check == "ok", check
+        assert restored_counts == live_counts, (restored_counts, live_counts)
         out.append(
             {
                 "size_mb": size,
@@ -150,7 +160,7 @@ def main() -> None:
                 "runs": runs,
                 "restore": {
                     "integrity_check": check,
-                    "matches_live": counts(copy) == counts(db),
+                    "matches_live": restored_counts == live_counts,
                 },
             }
         )
