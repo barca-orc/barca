@@ -108,19 +108,23 @@ fn reads_in_step(
     up: &str,
     down: &str,
     alone: bool,
-) -> bool {
+) -> frontier::InStep {
     use barca_engine::batch::Grouping;
+    use frontier::InStep;
     if !barca_compile::planner::reads_in_step(dag, up, down) {
-        return false;
+        return InStep::No;
     }
     let Some(node) = dag.get_node(down) else {
-        return false;
+        return InStep::No;
     };
+    // Calls the coordinator cuts are cut over one load: such a reader is loaded whole, so it
+    // does not start beside an upstream loaded in windows (`window`, #655).
+    let cut = if alone { InStep::Whole } else { InStep::No };
     match barca_engine::batch::effective(node, over) {
-        None | Some(Grouping::One | Grouping::All | Grouping::Size(0 | 1)) => true,
-        Some(Grouping::Groups { strict, .. }) => !strict,
-        Some(Grouping::By { max_size, .. }) => max_size.is_none() || alone,
-        Some(Grouping::Size(_)) => alone,
+        None | Some(Grouping::One | Grouping::All | Grouping::Size(0 | 1)) => InStep::Yes,
+        Some(Grouping::Groups { strict, .. }) => (!strict).into(),
+        Some(Grouping::By { max_size: None, .. }) => InStep::Yes,
+        Some(Grouping::By { .. } | Grouping::Size(_)) => cut,
     }
 }
 
@@ -226,21 +230,32 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                                 .map(String::as_str)
                                 .collect();
                             // A dispatch loaded in windows has only some of its steps in the
-                            // coordinator: nothing is loaded beside it to read them in step,
-                            // and what reads its nodes starts when they are over.
+                            // coordinator: what reads its nodes in step is loaded beside it
+                            // once its last window is in (`Advanced::Window`), or when they
+                            // are over.
                             let windowed = !batch.windowed.is_empty();
                             for node in &batch.nodes {
                                 if !loaded.contains(node) {
                                     frontier.finish(node);
                                 } else if !windowed {
-                                    frontier.loaded(node);
+                                    frontier.loaded(node, true);
                                 }
                             }
                         }
                         at += 1;
                     }
-                    // A later window of a dispatch the frontier was told of.
-                    Advanced::Window => at += 1,
+                    // A later window of a dispatch the frontier was told of. With the last
+                    // one, every step of the dispatch that is not over is in the
+                    // coordinator: a reader's key finds its input there, or its result.
+                    Advanced::Window => {
+                        let batch = &batches[at];
+                        if batch.windows.is_empty() && !batch.recompute {
+                            for node in &batch.nodes {
+                                frontier.loaded(node, false);
+                            }
+                        }
+                        at += 1;
+                    }
                     Advanced::Done => {
                         for node in batches.remove(at).nodes {
                             frontier.finish(node);

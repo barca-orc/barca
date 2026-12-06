@@ -33,6 +33,12 @@ Scenarios (one file each, `barca get <file>` runs one):
   By its inputs a call waits for its own keys of `load`; a call is cut from the keys that run,
   in key order, so it can start once every key up to its last one is over, and only the call
   with the slow key in it has to wait for that key.
+- `late.py`: a step of a later phase beside a step loaded in windows. `load` over LATE_KEYS
+  keys, one of its first keys slow; `join` reads it and `ref` key for key (a call for each key,
+  `batch=1`, which the planner puts a phase after both); `out` reads `join` key for key. Run it
+  with `measure.py ... <window>` (8, say): a dispatch of more than 10,000 steps is loaded in
+  windows, and so is this one with the window set. By its inputs a key of `join` waits for its
+  own key of `load`, whether `load` was loaded whole or in windows.
 """
 
 import json
@@ -52,6 +58,7 @@ PREP_CHAIN = 12
 PREP = 2.0
 COUNT_KEYS = 16
 COUNT_SIZE = 4
+LATE_KEYS = 32
 
 SPAN = f"""import time
 from pathlib import Path
@@ -353,6 +360,40 @@ def counted() -> str:
     return "\n".join(out)
 
 
+def late() -> str:
+    names = [f"k{i:02}" for i in range(LATE_KEYS)]
+    deps = DEPS.setdefault("late", {})
+    for k in names:
+        deps[f"load[{k}]"] = []
+        deps[f"ref[{k}]"] = []
+        deps[f"join[{k}]"] = [f"load[{k}]", f"ref[{k}]"]
+        deps[f"out[{k}]"] = [f"join[{k}]"]
+    out = [SPAN, f"KEYS = {names!r}", ""]
+    out += [
+        "@asset(partitions={'key': partitions(KEYS)})",
+        "def load(key: str) -> int:",
+        '    span(f"load[{key}]", SLOW if key == KEYS[5] else FAST)',
+        "    return 1",
+        "",
+        "@asset(partitions={'key': partitions(KEYS)})",
+        "def ref(key: str) -> int:",
+        '    span(f"ref[{key}]", 0.0)',
+        "    return 1",
+        "",
+        "@asset(inputs={'v': load, 'r': ref}, partitions={'key': partitions(KEYS)}, batch=1)",
+        "def join(key: list[str], v: dict, r: dict) -> dict:",
+        '    span(f"join[{key[0]}]", FAST)',
+        "    return {k: v[k] + r[k] for k in key}",
+        "",
+        "@asset(inputs={'j': join}, partitions={'key': partitions(KEYS)})",
+        "def out(key: str, j: int) -> int:",
+        '    span(f"out[{key}]", FAST)',
+        "    return j + 1",
+        "",
+    ]
+    return "\n".join(out)
+
+
 root.mkdir(parents=True, exist_ok=False)
 (root / "barca.toml").write_text("")
 for name, make in (
@@ -362,6 +403,7 @@ for name, make in (
     ("wide", wide),
     ("prep", prep),
     ("counted", counted),
+    ("late", late),
 ):
     if scenario in ("all", name):
         (root / f"{name}.py").write_text(make())

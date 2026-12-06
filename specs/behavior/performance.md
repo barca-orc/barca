@@ -247,8 +247,12 @@ the number of keys. What bounds part of it (#655):
   windows at a time; when every step of one is over, its outputs, failures and skips are read
   as a whole node's are, its items and results are released, and the next is loaded. A
   dispatch that cannot be cut (every key reads one unpartitioned step loaded with it), one that
-  computes cached steps again, and one prepared while a node it reads in step is still
-  running are loaded whole, as before.
+  computes cached steps again, and one whose batched calls the coordinator cuts as the run
+  goes ([execution](execution.md), "calls are cut by count") are loaded whole, as before. Of a
+  dispatch prepared while a node it reads in step is still running, every step that waits for
+  a step the coordinator holds is in the first window, whatever its size (at most what two
+  windows of that node hold, for a step that reads it key for key); the other windows read
+  recorded results and are cut and loaded as any are.
 - **Keys.** A partition key's dimensions are one shared allocation, not a map of its own for
   each of the three or more places a step's key is held.
 
@@ -256,9 +260,12 @@ Per-key outputs, run hashes, batch grouping, attempts, progress counts and what 
 database records are those of a run loaded whole (`python/tests/test_load_windows.py` compares
 the two, with a retried key and with a failing one). Three things differ for a dispatch cut
 into windows, and only for one: a step of a later phase that reads a windowed node key for
-key starts when that node is over, not beside it; the capacity and weight ordering of steps
-is kept within the windows loaded, not over every key of the dispatch; and after an
-infrastructure or usage error the windows not yet loaded are not started.
+key is loaded beside it once the node's last window is loaded (every key of the node is then
+with the coordinator or recorded), not when the node's first steps are, and a step whose
+calls are cut by count when the node is over; the capacity and weight ordering of steps is
+kept within the windows loaded, not over every key of the dispatch; and after an
+infrastructure or usage error the windows not yet loaded are not started. Steps of two phases
+that ran at once are reported in the order they ended, which a windowed load can change.
 
 Measured (2026-12-04, Ryzen AI MAX+ 395, `release` build, 4 workers, load 4-8;
 `benchmarks/incremental_dag/bench.py`, case `seed`; [results](../../benchmarks/RESULTS.md)):

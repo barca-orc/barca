@@ -961,6 +961,21 @@ def calls_of(s: dict, node: str) -> set[str]:
     return {name for name in s if name.startswith(f"{node}[")}
 
 
+def not_held(s: dict, call: str, slow_end: float) -> bool:
+    """`call` of a reader of `base` and `other` ended before the slow key of `base` did.
+
+    Unless a worker took one of the call's own inputs together with the slow key (it takes
+    several short steps at a time, and runs them in order): then the call could not have,
+    and this returns False.
+    """
+    keys = call[call.index("[") + 1 : -1].split(",")
+    ready = max(max(s[f"base[{k}]"][1], s[f"other[{k}]"][1]) for k in keys)
+    if ready > slow_end - 0.5:
+        return False
+    assert s[call][1] < slow_end, f"{call} waited for the slow key: {s}"
+    return True
+
+
 def batches_recorded(root: Path, node: str) -> list[str]:
     """The keys of each recorded call of `node`, as `k0,k1`, sorted."""
     with contextlib.closing(sqlite3.connect(root / ".barca/metadata.db")) as db:
@@ -983,16 +998,21 @@ def test_a_call_cut_by_count_starts_when_the_keys_up_to_its_last_are_done(tmp_pa
     s = spans(root)
     slow_end = s["base[k5]"][1]
     assert calls_of(s, "pairs") == {"pairs[k0,k1]", "pairs[k2,k3]", "pairs[k4,k5]"}
-    for call in ("pairs[k0,k1]", "pairs[k2,k3]"):
-        assert s[call][1] < slow_end, f"{call} waited for base[k5]: {s}"
+    early = [call for call in ("pairs[k0,k1]", "pairs[k2,k3]") if not_held(s, call, slow_end)]
+    assert early, s
     assert s["pairs[k4,k5]"][0] >= slow_end
     # What reads such a call key for key goes on from it.
-    for k in ("k0", "k1", "k2", "k3"):
-        assert s[f"below[{k}]"][1] < slow_end, f"below[{k}] waited for base[k5]: {s}"
+    for call in early:
+        for k in call[call.index("[") + 1 : -1].split(","):
+            assert s[f"below[{k}]"][1] < slow_end, f"below[{k}] waited for base[k5]: {s}"
     # Two at a time within each label: `low` is k0 to k2, `high` k3 to k5.
     assert calls_of(s, "capped") == {"capped[k0,k1]", "capped[k2]", "capped[k3,k4]", "capped[k5]"}
-    for call in ("capped[k0,k1]", "capped[k2]", "capped[k3,k4]"):
-        assert s[call][1] < slow_end, f"{call} waited for base[k5]: {s}"
+    early = [
+        call
+        for call in ("capped[k0,k1]", "capped[k2]", "capped[k3,k4]")
+        if not_held(s, call, slow_end)
+    ]
+    assert early, s
     assert s["capped[k5]"][0] >= slow_end
     for name in calls_of(s, "pairs") | calls_of(s, "capped"):
         for k in name[name.index("[") + 1 : -1].split(","):
@@ -1011,7 +1031,7 @@ def test_a_slow_first_key_holds_every_call_cut_by_count(tmp_path):
     assert calls_of(s, "pairs") == {"pairs[k0,k1]", "pairs[k2,k3]", "pairs[k4,k5]"}
     assert all(s[call][0] >= slow_end for call in calls_of(s, "pairs")), s
     # A label's calls wait for that label's keys only.
-    assert s["capped[k3,k4]"][1] < slow_end and s["capped[k5]"][1] < slow_end, s
+    assert [c for c in ("capped[k3,k4]", "capped[k5]") if not_held(s, c, slow_end)], s
     assert s["capped[k0,k1]"][0] >= slow_end and s["capped[k2]"][0] >= slow_end, s
 
 
@@ -1036,9 +1056,9 @@ def test_calls_cut_by_count_are_what_they_would_be_after_a_failed_key(tmp_path):
         assert calls_of(s, node) == {f"{node}[{call}]" for call in calls}
         assert calls_of(spans(after), node) == calls_of(s, node)
     # Beside the slow key, the calls it is not in were not held for it.
-    assert s["pairs[k0,k2]"][1] < slow_end and s["pairs[k3,k4]"][1] < slow_end, s
+    assert [c for c in ("pairs[k0,k2]", "pairs[k3,k4]") if not_held(s, c, slow_end)], s
     assert s["pairs[k5]"][0] >= slow_end
-    assert s["capped[k0,k2]"][1] < slow_end and s["capped[k3,k4]"][1] < slow_end, s
+    assert [c for c in ("capped[k0,k2]", "capped[k3,k4]") if not_held(s, c, slow_end)], s
     skipped = {
         step["id"].split(":", 1)[1]: (step.get("reason"), step.get("detail"))
         for step in doc["steps"]
@@ -1082,6 +1102,7 @@ def test_a_failed_call_cut_by_count_retries_in_halves_as_any_call_does(tmp_path)
 
         @asset(partitions={"key": partitions(KEYS)})
         def other(key: str) -> int:
+            span(f"other[{key}]", 0.0)
             return 1
 
         @asset(inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=4)
@@ -1096,8 +1117,8 @@ def test_a_failed_call_cut_by_count_retries_in_halves_as_any_call_does(tmp_path)
     assert doc["status"] == "success", doc
     s = spans(root)
     # The call of four was cut and failed while `base[k4]` ran, and ran again in halves.
-    assert s["four[k0,k1,k2,k3]"][1] < s["base[k4]"][1], s
-    assert s["four[k0,k1]"][1] < s["base[k4]"][1], s
+    if not_held(s, "four[k0,k1,k2,k3]", s["base[k4]"][1]):
+        assert s["four[k0,k1]"][1] < s["base[k4]"][1], s
     assert calls_of(s, "four") == {"four[k0,k1,k2,k3]", "four[k0,k1]", "four[k2,k3]", "four[k4]"}
     step = next(st for st in doc["steps"] if st["id"] == "p.py:four")
     assert step["batch_execution"]["retried_calls"] == 1, step

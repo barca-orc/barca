@@ -265,8 +265,10 @@ async fn collect_failures(
         let key = item.step_id.partition.suffix();
         let cause = blocked::cause(&failures(session), &base, &key);
         let report = blocked::report(&session.prepared.dag, &base, &cause);
-        // Its node's report counted the key among those that run: it was decided before
-        // the input's key failed (they were loaded together, or the node beside its input).
+        // Its node's report counted the key among its keys and among those that run: it was
+        // decided before the input's key failed (they were loaded together, or the node
+        // beside its input). A key whose input's failure was known when the node was
+        // prepared is in neither count, so one found out later is taken out of both.
         if let Some(counted) = session
             .state
             .results
@@ -278,6 +280,7 @@ async fn collect_failures(
             .max_by_key(|p| p.will_run_keys.contains(&key))
         {
             counted.will_run -= 1;
+            counted.total = counted.total.saturating_sub(1);
             counted.will_run_keys.retain(|k| *k != key);
         }
         session.state.results.reports.push(report);
@@ -408,10 +411,14 @@ pub(super) async fn collect_closed(
         let upstream = dag.upstream(&base);
         open.work += upstream.len() as u64;
         // A node loaded in windows stays open until its last window is read; what reads it
-        // in one window waits for that window's steps of it only (#655).
-        let unread = upstream
-            .into_iter()
-            .any(|up| open.nodes.contains(up) && !batches[at].read_in_window(tag, up));
+        // in one window waits for that window's steps of it only (#655). A window loaded
+        // after the one that reads another dispatch's steps reads what is recorded of them.
+        let apart = batches[at].reads_recorded(tag);
+        let unread = upstream.into_iter().any(|up| {
+            open.nodes.contains(up)
+                && !batches[at].read_in_window(tag, up)
+                && !(apart && !batches[at].nodes.contains(&up))
+        });
         if unread {
             held.push(tag);
             continue;

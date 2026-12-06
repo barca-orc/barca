@@ -250,8 +250,10 @@ pub(super) async fn advance<'p>(
     );
     session.state.steps_executed += phase_step_count(&phase);
     // A large dispatch is handed over a window at a time (#655). Not one that computes
-    // cached steps again, and not one prepared beside a node it reads in step: its keys wait
-    // for items of that node's load, which is released when the node is over.
+    // cached steps again, and not one whose calls the coordinator cuts, over one load. Of a
+    // dispatch prepared beside a node it reads in step, every step that waits for an item
+    // the coordinator holds of that node is in the first window: such an item is released
+    // when its own load is read, and nothing loaded after that could wait for it.
     let beside = phase
         .streams
         .iter()
@@ -261,14 +263,20 @@ pub(super) async fn advance<'p>(
         deferred.is_empty() || beside,
         "deferred calls are of a load made whole"
     );
-    let windows = if recompute || beside {
+    let windows = if recompute || !deferred.is_empty() {
         window::split(phase, calls, window::Limit::whole())
     } else {
         let capacity = session.pool.as_ref().map_or(1, |pool| pool.capacity());
-        window::split(phase, calls, window::Limit::of(capacity as usize))
+        let limit = window::Limit::of(capacity as usize);
+        if beside {
+            window::split_beside(phase, calls, limit, &|id| coord.holds(id))
+        } else {
+            window::split(phase, calls, limit)
+        }
     };
     batch.open.clear();
     batch.recompute = recompute;
+    batch.apart = false;
     batch.later.clear();
     batch.windowed.clear();
     for base in windows.iter().flat_map(|w| &w.bases) {
@@ -282,6 +290,8 @@ pub(super) async fn advance<'p>(
     batch.provided = provided;
     batch.deferred = deferred;
     load_window(session, coord, batch);
+    // What the later windows read is recorded already.
+    batch.apart = beside && count > 1;
     trace_point!(
         session.started.trace,
         "phase{phase_idx}_loaded ({count} window{})",

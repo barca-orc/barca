@@ -983,6 +983,12 @@ impl<W: Schedulable> Coordinator<W> {
         }
     }
 
+    /// Whether the step `display` is loaded and not released: an item loaded now that reads
+    /// it waits for it, or takes what it left ([`Self::load_phase`]).
+    pub fn holds(&self, display: &str) -> bool {
+        self.by_display.contains_key(display)
+    }
+
     /// The recorded output of `id`, if it finished.
     pub fn output(&self, id: ItemId) -> Option<&crate::runtime::ArtifactRef> {
         self.outputs.get(&id).map(|artifact| &**artifact)

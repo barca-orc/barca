@@ -111,8 +111,9 @@ when its own key of the upstream is done. So a node of an upstream's phase that 
 after that upstream was loaded (it also reads something else) starts key for key, and so does
 each key of a chain of partitioned steps, without waiting for the other keys of the step
 before it. A key whose own key of the upstream failed is skipped, as it is when both are
-loaded together, and is not among the keys the node reports it runs (`will_run`), whether the
-failure was known before the node was prepared or happened after.
+loaded together, and is not among the keys the node reports (`partitions.total`) nor among those
+it reports it runs (`will_run`), whether the failure was known before the node was prepared or
+happened after.
 
 What a reader of a whole result waits for is that result and nothing else:
 
@@ -149,6 +150,12 @@ for each call its keys make if all run, so an id can be left unused. A node whos
 `strict`, and a node cut by count that reads a node of its own planned phase or a node loaded
 in windows, is grouped as before: `strict` once every key of its input is over, the other from
 every key decided to run when its phase is loaded.
+
+A node loaded in windows ([performance](performance.md), "Cold runs over many keys") has only
+some of its steps with the coordinator until its last window is loaded. What reads it in step
+from a later phase is loaded beside it from then on: a key whose input's key is recorded reads
+the record, and a key whose input's key the coordinator still holds waits for it there. Such a
+reader is itself loaded in windows when it is large, the keys that wait for a held step first.
 
 A step's run hash, cache verdict, keys and calls do not depend on which phase it is in, nor on
 what else was running when it was prepared.
