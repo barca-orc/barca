@@ -194,8 +194,9 @@ durable handoff), one trace per step (#845), the measurements of time outside th
 (#951), removing old history while runs that are not the server's are active (#1082),
 splitting batches by memory and reordering the queue (#1152 items 3 and 4), the next stages
 of structure and content (#1205: still being thought through, see "Decided, December 2026"),
-and a tool that says how two results of one step differ (#1272). Each stays open without a
-milestone.
+and the debugging add-on (#1276: a tool that says how two results of one step differ, #1272;
+then whether a batched call's rows keep the order the step returned). Each stays open
+without a milestone.
 
 RFC-0014 pipeline fuzzing is deferred, with no action on its working branch. It has no
 scheduled release. DuckDB 1.x and 2.x remain supported (`duckdb>=1.4,<3`), with CI on both.
@@ -298,6 +299,18 @@ Design questions nobody has answered yet, the issue each blocks, and the release
 Settled by what shipped, and documented in the manual: schedule times and run-list keys (#943: `GET /schedule`, the `schedule` block and `next_run`, `prev_run` and `late_since` of `GET /state`, and the schedule times of `GET /pauses` are RFC 3339 UTC strings, not Unix seconds; a run in a list has `run_id`, not `id` or `handle`, and `failure: {node, error}`, not `first_failure`; 0.47.0), the metadata backup after a run that computed something (#1160: the store gets the pages that changed, and a whole copy first, after a quarter of the pages changed or after 20 changed-page backups, `barca docs backup`; 0.52.0), drain defaults (#190: `--drain-timeout` and `[server] drain_timeout`, 30 s; the server exits 0 when the runs in flight finish and when the timeout requeues them, and 1 only when a second SIGTERM or SIGINT cancels them, `barca docs scheduling`, "Stopping the server"; 0.27.0), pause persistence (#435: a pause survives a restart; 0.27.0) and the fixture home (#250: `benchmarks/planning_pipeline/`; 0.29.0).
 
 ## Decided, December 2026
+
+**Optional capabilities are second binaries, and the first is debugging (2026-12-05,
+[#1276](https://github.com/barca-orc/barca/issues/1276)).** A capability that is optional and
+heavy is a crate of its own: a cargo feature for someone building one binary from source, and
+for everyone else a second binary (`barca-debug`) from its own package, which `barca debug`
+finds beside itself and an extra installs (`barca[debugging]`, at exactly barca's version, so
+there is no plugin API to keep). The server and `barca sql` stay in `barca`; `barca sql` keeps
+running DuckDB through Python, because the DuckDB pip installs cannot be loaded without a
+Python runtime and linking DuckDB into the core was not chosen. An add-on does not extend the
+web UI. The first debugging command says how two results of one step differ (#1272), which
+needs a step run again without recording it: `barca try` of #1220. Not built, and not in a
+release yet.
 
 **barca does not reorder the rows a step returned (2026-12-05, #1272).** An unbatched output
 is stored as its step returned it, and a step whose rows come back in another order writes
