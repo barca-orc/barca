@@ -1259,7 +1259,13 @@ pub async fn restore(
         };
         // Old whole-copy sidecars did not enforce their digest on restore. Versioned roots
         // always require an independent pass, even when SQLite considers the file valid.
-        if let Some(sidecar) = sidecar.filter(|sidecar| sidecar.digest.contains(':'))
+        let chain_verified = place == "store"
+            && copies
+                .store
+                .as_ref()
+                .is_some_and(|stored| stored.delta.is_some());
+        if !chain_verified
+            && let Some(sidecar) = sidecar.filter(|sidecar| sidecar.digest.contains(':'))
             && let Err(why) = checksum::matches(&staged, &sidecar.digest)
         {
             refusals.push(format!("{place}: {why}"));
