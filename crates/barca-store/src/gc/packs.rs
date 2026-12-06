@@ -3,8 +3,9 @@
 //! back the space of packs whose results are gone (`docs/engineering/artifact-packs.md`).
 //!
 //! **What is packed.** A result that is all of: the result of one key of a partitioned asset
-//! (its node id has a key); recorded as a file under this project's artifact directory, in an
-//! environment with no separate artifact store; JSON or pickle; at most [`MAX_RESULT_BYTES`];
+//! (its node id has a key); a file under this project's artifact directory (in an environment
+//! with a separate artifact store, the local copy of a result whose upload is confirmed: see
+//! "With a store"); JSON or pickle; at most [`MAX_RESULT_BYTES`];
 //! named by a row that is not marked evicted; and, in the check after a command, recorded at
 //! least [`SETTLE`] ago. Current results (the newest of their key) and superseded ones go into
 //! different packs, so a pack of superseded results is evicted as one.
@@ -29,11 +30,20 @@
 //! this process hold ([`super::Pin`]: their run hashes and nodes; a run still planning stops
 //! the batch). A stopped batch removes its pack and leaves the files as they were.
 //!
+//! **With a store** ([`super::Packing::Mirror`]). The row of a result records its object in
+//! the store, which is not touched: the store keeps one object per result. What is packed is
+//! this machine's copy of it (its mirror, a file at the same relative path under the local
+//! artifact directory), and the place is recorded in the `mirror_packs` table by store location
+//! (`barca_db::db::mirror_packs`), not in the row. A result is packed only once the store
+//! holds it: one whose upload is pending keeps its file, which the upload is made from, and the
+//! check is made again inside the transaction that records the place. Evicting a packed mirror
+//! removes its entry; the result is fetched from the store again as a file.
+//!
 //! **Giving space back** ([`reclaim`]). Evicting a packed result marks its row `evicted_at` and
 //! frees nothing by itself. A pack no live row names is deleted; a pack more than half of which
 //! is dead is written again with its live results, under the same three steps.
 
-use super::{EnvDb, Project, pinned_except};
+use super::{EnvDb, Packing, Project, pinned_except};
 use barca_db::db;
 use barca_model::BarcaError;
 use barca_model::packs::{self, Entry, Writer};
@@ -89,6 +99,11 @@ pub(super) struct Pass<'a> {
     /// Results recorded more recently than this stay files.
     pub settle: Duration,
     pub deadline: Option<Instant>,
+    /// With a store, the (environment, asset) pairs where a walk found a local copy that is
+    /// both packed and a file ([`duplicated`]): what a pass that was killed between recording
+    /// a place and removing the file left. Their packed results are looked at again; elsewhere
+    /// only the results recorded since they were packed are read.
+    pub duplicated: BTreeSet<(String, String)>,
 }
 
 impl Pass<'_> {
@@ -106,6 +121,37 @@ struct Move {
     base: String,
     /// The newest row id read at `from`: a row recorded there since keeps its path.
     through: i64,
+    /// For the local copy of a result recorded in an artifact store: its store location and
+    /// the digest of its bytes. The move is then recorded in `mirror_packs`, and `from` is the
+    /// store location itself when the copy was a file.
+    mirror: Option<(String, String)>,
+}
+
+impl Move {
+    /// Record the move; whether anything was changed.
+    async fn apply(&self, conn: &libsql::Connection, root: &str) -> Result<bool, libsql::Error> {
+        match &self.mirror {
+            None => Ok(db::packs::repoint(conn, &self.from, &self.to, self.through).await? > 0),
+            Some((store, _)) if packs::is_packed(&self.from) => {
+                Ok(db::mirror_packs::repoint(conn, root, store, &self.from, &self.to).await? > 0)
+            }
+            Some((store, sha256)) => {
+                db::mirror_packs::put(conn, root, store, &self.to, sha256, self.through).await
+            }
+        }
+    }
+
+    /// Take a recorded move back: what it named before is still there.
+    async fn undo(&self, conn: &libsql::Connection, root: &str) -> Result<(), libsql::Error> {
+        match &self.mirror {
+            None => db::packs::repoint(conn, &self.to, &self.from, i64::MAX).await?,
+            Some((store, _)) if packs::is_packed(&self.from) => {
+                db::mirror_packs::repoint(conn, root, store, &self.to, &self.from).await?
+            }
+            Some((store, _)) => db::mirror_packs::remove_at(conn, root, store, &self.to).await?,
+        };
+        Ok(())
+    }
 }
 
 /// What [`repoint`] did.
@@ -182,6 +228,7 @@ async fn repoint(
     #[cfg(test)]
     hook(&BEFORE_REPOINT, &pack.file);
     let failed = |e| BarcaError::Db(format!("failed to repoint packed results: {e}"));
+    let root = env.mirror_root();
     let _g = db::db_guard().await;
     let (_db, conn) = db::open_conn(&env.db_path).await?;
     let done = db::with_tx(&conn, "BEGIN IMMEDIATE", "pack repoint", async {
@@ -204,13 +251,7 @@ async fn repoint(
                 || m.run_hash
                     .as_ref()
                     .is_some_and(|h| pinned.run_hashes.contains(h));
-            flags.push(
-                !held
-                    && db::packs::repoint(&conn, &m.from, &m.to, m.through)
-                        .await
-                        .map_err(failed)?
-                        > 0,
-            );
+            flags.push(!held && m.apply(&conn, &root).await.map_err(failed)?);
         }
         Ok(Repointed::Done(flags))
     })
@@ -224,9 +265,7 @@ async fn repoint(
         db::with_tx(&conn, "BEGIN IMMEDIATE", "pack repoint undone", async {
             for (m, repointed) in moves.iter().zip(flags) {
                 if *repointed {
-                    db::packs::repoint(&conn, &m.to, &m.from, i64::MAX)
-                        .await
-                        .map_err(failed)?;
+                    m.undo(&conn, &root).await.map_err(failed)?;
                 }
             }
             Ok(())
@@ -302,7 +341,11 @@ fn packable(format: &str, recorded: &str) -> bool {
 
 /// One loose result a pass may pack.
 struct Loose {
+    /// The file's path as its place in a pack is derived from it: the recorded path, or with a
+    /// store the local copy's.
     recorded: String,
+    /// With a store: the store location the rows record.
+    store: Option<String>,
     file: PathBuf,
     asset_dir: String,
     /// Whether some row that names it is the newest of its key.
@@ -316,6 +359,55 @@ struct Loose {
     last_id: i64,
 }
 
+/// The rows of `base` a pass may pack, by the path their results are recorded at, and with a
+/// store the file each is on this machine.
+async fn candidates(
+    pass: &Pass<'_>,
+    env: &EnvDb,
+    base: &str,
+) -> Result<Vec<(db::packs::ResultRow, Option<PathBuf>)>, BarcaError> {
+    let failed = |e| BarcaError::Db(format!("failed to read {}: {e}", env.db_path));
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(&env.db_path).await?;
+    let Some(layout) = env
+        .layout
+        .as_ref()
+        .filter(|_| env.packing == Packing::Mirror)
+    else {
+        return Ok(db::packs::loose_results(&conn, base)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .map(|row| (row, None))
+            .collect());
+    };
+    db::mirror_packs::ensure(&conn).await.map_err(failed)?;
+    let thorough = pass
+        .duplicated
+        .contains(&(env.env.clone(), base.to_string()));
+    let root = env.mirror_root();
+    let rows = db::mirror_packs::store_results(&conn, &root, base, layout.store_root(), !thorough)
+        .await
+        .map_err(failed)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Some(mirror) = layout.local_for(&r.row.path) else {
+            continue;
+        };
+        // Packed since it was last recorded: nothing to do, unless a pass was killed between
+        // recording the place and removing the file.
+        if r.packed
+            .as_ref()
+            .is_some_and(|(_, _, through)| *through >= r.row.id)
+            && !mirror.is_file()
+        {
+            continue;
+        }
+        out.push((r.row, Some(mirror)));
+    }
+    Ok(out)
+}
+
 /// The loose results of `base` that may be packed now, and how many more will be once they
 /// have settled.
 async fn eligible(
@@ -323,17 +415,10 @@ async fn eligible(
     env: &EnvDb,
     base: &str,
 ) -> Result<(Vec<Loose>, usize), BarcaError> {
-    let failed = |e| BarcaError::Db(format!("failed to read {}: {e}", env.db_path));
-    let rows = {
-        let _g = db::db_guard().await;
-        let (_db, conn) = db::open_conn(&env.db_path).await?;
-        db::packs::loose_results(&conn, base)
-            .await
-            .map_err(failed)?
-    };
-    let mut by_path: HashMap<&str, Vec<&db::packs::ResultRow>> = HashMap::new();
+    let rows = candidates(pass, env, base).await?;
+    let mut by_path: HashMap<&str, Vec<&(db::packs::ResultRow, Option<PathBuf>)>> = HashMap::new();
     for row in &rows {
-        by_path.entry(row.path.as_str()).or_default().push(row);
+        by_path.entry(row.0.path.as_str()).or_default().push(row);
     }
     let trees = pass.project.artifact_trees();
     let settled_before = barca_model::time::now_secs_f64() - pass.settle.as_secs_f64();
@@ -341,20 +426,34 @@ async fn eligible(
     let mut unsettled = 0;
     for (path, rows) in by_path {
         // The newest row at the path is what the file holds.
-        let Some(last) = rows.iter().max_by_key(|r| r.id) else {
+        let Some((last, mirror)) = rows.iter().max_by_key(|r| r.0.id) else {
             continue;
         };
-        let (Some(run_hash), Some(asset_dir)) = (&last.run_hash, asset_dir_of(path)) else {
+        let rows = || rows.iter().map(|r| &r.0);
+        // With a store the file is the local copy of the recorded object, and the place in the
+        // pack is derived from the copy's path.
+        let local = match mirror {
+            Some(mirror) => mirror.to_string_lossy().into_owned(),
+            None => path.to_string(),
+        };
+        let (Some(run_hash), Some(asset_dir)) = (&last.run_hash, asset_dir_of(&local)) else {
             continue;
         };
-        if rows.iter().all(|r| r.evicted)
-            || rows.iter().any(|r| r.size_bytes > MAX_RESULT_BYTES)
+        if rows().all(|r| r.evicted)
+            || rows().any(|r| r.size_bytes > MAX_RESULT_BYTES)
             || !packable(&last.format, path)
             || run_hash.contains([' ', '\n'])
         {
             continue;
         }
-        let Some(file) = pass.project.owned(Path::new(path)) else {
+        // A local copy is packed only as the bytes the result is recorded with, under the name
+        // a fetch from the store gives it (so that its pack says which object it is a copy of).
+        if mirror.is_some()
+            && (last.output_hash.is_none() || !named_by_run_hash(Path::new(&local), run_hash))
+        {
+            continue;
+        }
+        let Some(file) = pass.project.owned(Path::new(&local)) else {
             continue;
         };
         if !in_asset_dir(pass.project, &trees, &file) {
@@ -368,10 +467,11 @@ async fn eligible(
             continue;
         }
         out.push(Loose {
-            recorded: path.to_string(),
-            file,
             asset_dir: asset_dir.to_string(),
-            current: rows.iter().any(|r| r.current),
+            store: mirror.as_ref().map(|_| path.to_string()),
+            recorded: local,
+            file,
+            current: rows().any(|r| r.current),
             node_base: base.to_string(),
             run_hash: run_hash.clone(),
             format: last.format.clone(),
@@ -385,6 +485,17 @@ async fn eligible(
         (a.current, &a.asset_dir, &a.recorded).cmp(&(b.current, &b.asset_dir, &b.recorded))
     });
     Ok((out, unsettled))
+}
+
+/// Whether `file` is `<hh>/<run hash><ext>`: where a worker writes a result and where a fetch
+/// from the store puts it (`barca_model::packs::loose_path` gives this name back).
+fn named_by_run_hash(file: &Path, run_hash: &str) -> bool {
+    let stem = file.file_stem().and_then(|s| s.to_str());
+    let hh = file
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|d| d.to_str());
+    stem == Some(run_hash) && hh.is_some() && hh == run_hash.get(..2)
 }
 
 /// A result copied into a pack that is being written.
@@ -404,6 +515,11 @@ fn write_pack(batch: &[Loose]) -> std::io::Result<Option<(PathBuf, Vec<Copied>)>
     let Some(asset_abs) = first.file.parent().and_then(Path::parent) else {
         return Ok(None);
     };
+    // No file of the batch is here (with a store: results this machine never fetched, or a
+    // server's rows of what its clients computed): no pack is started for nothing.
+    if !batch.iter().any(|loose| loose.file.is_file()) {
+        return Ok(None);
+    }
     let mut writer = Writer::create(&asset_abs.join(packs::PACKS_DIR))?;
     let pack_name = writer
         .path()
@@ -438,11 +554,18 @@ fn write_pack(batch: &[Loose]) -> std::io::Result<Option<(PathBuf, Vec<Copied>)>
         let ext = &loose.recorded[loose.recorded.rfind('.').unwrap_or(loose.recorded.len())..];
         copied.push(Copied {
             mv: Move {
-                from: loose.recorded.clone(),
+                from: loose
+                    .store
+                    .clone()
+                    .unwrap_or_else(|| loose.recorded.clone()),
                 to: packs::range_path(&pack_recorded, at, entry.length, ext),
                 run_hash: Some(loose.run_hash.clone()),
                 base: loose.node_base.clone(),
                 through: loose.last_id,
+                mirror: loose
+                    .store
+                    .as_ref()
+                    .map(|store| (store.clone(), entry.sha256.clone())),
             },
             file: loose.file.clone(),
             identity: identity(&meta),
@@ -544,6 +667,17 @@ pub(super) async fn pack_asset(
     Ok(left)
 }
 
+/// The rows whose result a pass may pack in `env`, as a filter of `materializations`: the
+/// files of an environment without a store, the confirmed uploads of one with a store.
+fn loose_small_filter(env: &EnvDb) -> String {
+    match (&env.layout, env.packing) {
+        (Some(layout), Packing::Mirror) => {
+            db::mirror_packs::loose_small_filter(layout.store_root(), MAX_RESULT_BYTES)
+        }
+        _ => db::packs::loose_small_filter(MAX_RESULT_BYTES),
+    }
+}
+
 /// The base node ids with a loose result a pass may pack, and how many each has, read from
 /// every row of `env` (a chunk at a time): the recount `barca gc` packs from, which also finds
 /// results recorded before packing existed.
@@ -552,7 +686,7 @@ pub(super) async fn recount(env: &EnvDb) -> Result<HashMap<String, (u64, u64)>, 
     let rows = super::scan(
         &env.db_path,
         "node_id, COALESCE(artifact_size_bytes, 0)",
-        &db::packs::loose_small_filter(MAX_RESULT_BYTES),
+        &loose_small_filter(env),
         |row| {
             Ok((
                 row.get::<String>(1).map_err(failed)?,
@@ -571,11 +705,31 @@ pub(super) async fn recount(env: &EnvDb) -> Result<HashMap<String, (u64, u64)>, 
     Ok(out)
 }
 
+/// With a store: the (environment, base node id) pairs of the rows whose local copy is both
+/// packed and a file, for [`Pass::duplicated`].
+pub(super) fn duplicated(rows: &[super::plan::Row]) -> BTreeSet<(String, String)> {
+    rows.iter()
+        .filter(|r| {
+            r.present
+                && r.place.is_some()
+                && !packs::is_packed(&r.recorded)
+                && r.file
+                    .as_ref()
+                    .is_some_and(|f| !f.to_str().is_some_and(packs::is_packed))
+        })
+        .map(|r| {
+            let base = r.node_id.split('[').next().unwrap_or(&r.node_id);
+            (r.env.clone(), base.to_string())
+        })
+        .collect()
+}
+
 /// The packs the rows of a survey name, as (environment, pack as recorded).
 pub(super) fn named_packs(rows: &[super::plan::Row]) -> BTreeSet<(String, String)> {
     rows.iter()
         .filter_map(|r| {
-            packs::packed(&r.recorded).map(|range| (r.env.clone(), range.pack.to_string()))
+            let range = packs::packed(r.place.as_deref()?)?;
+            Some((r.env.clone(), range.pack.to_string()))
         })
         .collect()
 }
@@ -649,10 +803,10 @@ pub(super) async fn reclaim(
         }
         let live_bytes: u64 = live
             .iter()
-            .filter_map(|(path, (run_hash, _))| {
+            .filter_map(|(path, holder)| {
                 let range = packs::packed(path)?;
                 Some(packs::entry_bytes(
-                    run_hash.as_deref().unwrap_or(""),
+                    holder.run_hash.as_deref().unwrap_or(""),
                     barca_model::artifact_format::format_of(path),
                     range.length,
                 ))
@@ -684,37 +838,87 @@ pub(super) async fn reclaim(
     Ok(())
 }
 
-/// A live row of a range: its run hash and base node id.
-type Holder = (Option<String>, String);
+/// What reads a live range: its run hash and base node id, and for the local copy of a result
+/// recorded in a store, the store location and digest `mirror_packs` holds for it.
+struct Holder {
+    run_hash: Option<String>,
+    base: String,
+    mirror: Option<(String, String)>,
+}
 
-/// The ranges of `pack` a live row of `env` names, with one such row's run hash and node.
+/// The ranges of `pack` something of `env` reads: a live row that names the range, or the
+/// packed local copy of a result recorded in a store.
 async fn live_ranges(env: &EnvDb, pack: &str) -> Result<HashMap<String, Holder>, BarcaError> {
     let failed = |e| BarcaError::Db(format!("failed to read {}: {e}", env.db_path));
     let _g = db::db_guard().await;
     let (_db, conn) = db::open_conn(&env.db_path).await?;
-    Ok(db::packs::rows_of_pack(&conn, pack)
+    live_in(&conn, &env.mirror_root(), pack)
         .await
-        .map_err(failed)?
+        .map_err(failed)
+}
+
+async fn live_in(
+    conn: &libsql::Connection,
+    root: &str,
+    pack: &str,
+) -> Result<HashMap<String, Holder>, libsql::Error> {
+    let base_of = |node_id: &str| node_id.split('[').next().unwrap_or("").to_string();
+    let mut out: HashMap<String, Holder> = db::packs::rows_of_pack(conn, pack)
+        .await?
         .into_iter()
         .filter(|r| r.live)
         .map(|r| {
-            let base = r.node_id.split('[').next().unwrap_or("").to_string();
-            (r.path, (r.run_hash, base))
+            let holder = Holder {
+                base: base_of(&r.node_id),
+                run_hash: r.run_hash,
+                mirror: None,
+            };
+            (r.path, holder)
         })
-        .collect())
+        .collect();
+    for m in db::mirror_packs::of_pack(conn, root, pack).await? {
+        let Some(node_id) = &m.node_id else {
+            continue;
+        };
+        out.insert(
+            m.place,
+            Holder {
+                base: base_of(node_id),
+                run_hash: m.run_hash,
+                mirror: Some((m.store_path, m.sha256)),
+            },
+        );
+    }
+    Ok(out)
 }
 
-/// Delete `file` if, looked at again under the database lock, still no live row names a range
-/// of `pack`.
+/// Delete `file` if, looked at again under the database lock, still nothing reads a range of
+/// `pack`. The `mirror_packs` entries left at it (dead: their results were recorded again or
+/// are gone) are forgotten with it.
 async fn delete_dead(env: &EnvDb, pack: &str, file: &Path) -> Result<bool, BarcaError> {
     let failed = |e| BarcaError::Db(format!("failed to read {}: {e}", env.db_path));
     let _g = db::db_guard().await;
     let (_db, conn) = db::open_conn(&env.db_path).await?;
-    let rows = db::packs::rows_of_pack(&conn, pack).await.map_err(failed)?;
-    if rows.iter().any(|r| r.live) {
+    let root = env.mirror_root();
+    if !live_in(&conn, &root, pack)
+        .await
+        .map_err(failed)?
+        .is_empty()
+    {
         return Ok(false);
     }
-    Ok(std::fs::remove_file(file).is_ok())
+    if std::fs::remove_file(file).is_err() {
+        return Ok(false);
+    }
+    for dead in db::mirror_packs::of_pack(&conn, &root, pack)
+        .await
+        .map_err(failed)?
+    {
+        db::mirror_packs::remove_at(&conn, &root, &dead.store_path, &dead.place)
+            .await
+            .map_err(failed)?;
+    }
+    Ok(true)
 }
 
 /// Write the live results of `pack` into a new pack, repoint their rows and delete the old
@@ -768,13 +972,11 @@ async fn rewrite_pack(
         moves.push(Move {
             from: (*path).clone(),
             to: packs::range_path(&new_recorded, new_at, entry.length, range.ext),
-            run_hash: live.get(*path).and_then(|(hash, _)| hash.clone()),
-            base: live
-                .get(*path)
-                .map(|(_, base)| base.clone())
-                .unwrap_or_default(),
+            run_hash: live.get(*path).and_then(|h| h.run_hash.clone()),
+            base: live.get(*path).map(|h| h.base.clone()).unwrap_or_default(),
             // Nothing is recorded at a place in a pack but by a pass.
             through: i64::MAX,
+            mirror: live.get(*path).and_then(|h| h.mirror.clone()),
         });
     }
     // A live row naming a range that is not an entry of the pack: not this pass's to guess.
@@ -815,9 +1017,9 @@ pub(super) fn packs_of_evictions<'a>(
 ) -> BTreeSet<(String, String)> {
     evicted
         .into_iter()
-        .flat_map(|e| &e.rows)
-        .filter_map(|(env, recorded)| {
-            packs::packed(recorded).map(|range| (env.clone(), range.pack.to_string()))
+        .flat_map(|e| &e.places)
+        .filter_map(|(env, place)| {
+            packs::packed(place).map(|range| (env.clone(), range.pack.to_string()))
         })
         .collect()
 }
@@ -827,11 +1029,7 @@ pub(super) fn packs_of_evictions<'a>(
 pub(super) fn loose_bytes(evicted: &[super::Eviction]) -> u64 {
     evicted
         .iter()
-        .filter(|e| {
-            !e.rows
-                .iter()
-                .any(|(_, recorded)| packs::is_packed(recorded))
-        })
+        .filter(|e| !e.path.to_str().is_some_and(packs::is_packed))
         .map(|e| e.bytes)
         .sum()
 }
@@ -858,9 +1056,20 @@ impl LooseCount {
         let failed = |e| BarcaError::Db(format!("failed to read {}: {e}", env.db_path));
         let _g = db::db_guard().await;
         let (_db, conn) = db::open_conn(&env.db_path).await?;
-        let (latest, bases) = db::packs::loose_small_since(&conn, self.through, MAX_RESULT_BYTES)
-            .await
-            .map_err(failed)?;
+        let counted = match (&env.layout, env.packing) {
+            (Some(layout), Packing::Mirror) => {
+                db::mirror_packs::ensure(&conn).await.map_err(failed)?;
+                db::mirror_packs::loose_small_since(
+                    &conn,
+                    self.through,
+                    layout.store_root(),
+                    MAX_RESULT_BYTES,
+                )
+                .await
+            }
+            _ => db::packs::loose_small_since(&conn, self.through, MAX_RESULT_BYTES).await,
+        };
+        let (latest, bases) = counted.map_err(failed)?;
         // A database with fewer rows than were counted is another database (`state reset`).
         if latest < self.through {
             self.loose.clear();
@@ -895,18 +1104,23 @@ pub(super) fn count_survey(
     rows: &[super::plan::Row],
 ) -> std::collections::BTreeMap<String, LooseCount> {
     let mut out = std::collections::BTreeMap::new();
-    for env in envs.iter().filter(|e| e.local_only) {
+    for env in envs.iter().filter(|e| e.packing != Packing::No) {
         let mut count = LooseCount::default();
         for row in rows.iter().filter(|r| r.env == env.env) {
             count.through = count.through.max(row.id);
             let ext = row.recorded.rsplit_once('.').map(|(_, ext)| ext);
+            // A file of this machine; with a store, the local copy of a confirmed upload.
+            let packable = match env.packing {
+                Packing::Mirror => row.store_held,
+                _ => !row.recorded.contains("://"),
+            };
             if row.present
                 && row.file.is_some()
                 && row.bytes <= MAX_RESULT_BYTES
                 && row.node_id.contains('[')
                 && matches!(ext, Some("json" | "pkl"))
-                && !row.recorded.contains("://")
-                && !packs::is_packed(&row.recorded)
+                && packable
+                && row.place.is_none()
             {
                 let base = row.node_id.split('[').next().unwrap_or(&row.node_id);
                 *count.loose.entry(base.to_string()).or_default() += 1;
@@ -930,8 +1144,14 @@ pub(super) async fn pack_everything(
     if !enabled {
         return Ok(());
     }
-    for env in envs.iter().filter(|e| e.local_only) {
-        let counts = recount(env).await?;
+    for env in envs.iter().filter(|e| e.packing != Packing::No) {
+        let mut counts = recount(env).await?;
+        // What a killed pass left is packed already by the rows' account: looked at as well.
+        if !dry_run {
+            for (_, base) in pass.duplicated.iter().filter(|(e, _)| *e == env.env) {
+                counts.entry(base.clone()).or_default();
+            }
+        }
         if counts.is_empty() {
             continue;
         }
@@ -986,7 +1206,7 @@ pub(super) async fn pack_due(
     own_pin: Option<u64>,
 ) -> Result<GcPacks, BarcaError> {
     let mut report = GcPacks::default();
-    if !env.local_only {
+    if env.packing == Packing::No {
         return Ok(report);
     }
     let state = super::read_state(project).unwrap_or_default();
@@ -1039,6 +1259,7 @@ pub(super) async fn pack_due(
         own_pin,
         settle: barca_model::test_hooks::pack_settle().unwrap_or(SETTLE),
         deadline: within(super::AFTER_COMMAND_BUDGET),
+        duplicated: BTreeSet::new(),
     };
     for base in due {
         if pass.out_of_time() || report.skipped.is_some() {

@@ -323,7 +323,8 @@ result whether the setting is on or not.
 
 With it on, a worker still writes one file per result, and later the results of an asset's keys
 that are small are copied into **pack files** (`.barca/artifacts/<asset>/packs/<id>.pack`),
-their rows are pointed at their place in the pack, and their files are deleted. Nothing is
+their rows are pointed at their place in the pack (with an artifact store the rows stay as they
+are, see "With an artifact store"), and their files are deleted. Nothing is
 recomputed, and a packed result is read like any other (by a step, `barca get`, `barca status`,
 `barca sql`, `barca.get()`).
 
@@ -334,11 +335,12 @@ What is packed:
 - stored as **JSON or pickle** (parquet and CSV stay files: lazy readers open them by path),
 - of at most **16 KiB**,
 - whose file still holds the bytes its row records (a file changed by hand is left alone),
-- in an environment whose configuration has **no artifact store and no server**: with
-  `BARCA_REMOTE_URI` / `[remote] uri`, or with `BARCA_SERVER` / `[server] url` set (also under
-  `--local`, and in the server's own project when its `barca.toml` has the URL), nothing is
-  packed, because a store and a server's ledger hold one object per result. A result packed
-  before either was configured stays readable on this machine and is not uploaded.
+- with an artifact store (`BARCA_REMOTE_URI` / `[remote] uri`; new in 0.60): **this machine's
+  copy of a result the store already holds** ("With an artifact store" below). A result whose
+  upload has not finished keeps its file,
+- not in an environment with a server (`BARCA_SERVER` / `[server] url`, also under `--local`,
+  and in the server's own project when its `barca.toml` has the URL) **and no artifact store**:
+  the ledger then records paths of the server's own disk, and nothing is packed.
 
 When:
 
@@ -390,6 +392,45 @@ the pack is still there, then deletes the files. Killed at any point, it leaves 
 readable: either the rows still name the files, or they name a complete pack. What it leaves
 half done (a pack no row names, a `.<id>.pack.tmp`, files whose rows now name the pack) is a
 leftover of the first tier.
+
+### With an artifact store
+
+New in 0.60. With a store, what `barca gc` packs is **this machine's copies**. The store is not
+touched: it keeps one object per result, exactly as before, and barca uploads, deletes and
+lists nothing there for packing.
+
+- A result's row keeps recording its object in the store
+  (`s3://bucket/proj/default/artifacts/<asset>/<hh>/<run_hash>.json`). That is what
+  `barca status`, `barca history`, `barca.materializations`, a signed URL, the metadata backup,
+  a server's ledger and every other machine see, so none of them changes. Where this machine
+  packed its copy is kept beside the rows, in the `mirror_packs` table of the metadata
+  database, as a path relative to this environment's artifact directory.
+- **Only a result the store holds is packed.** A result whose upload failed or has not finished
+  (`uploads.pending`, `barca status`) keeps its file, because the upload is made from that file;
+  it is packed by a pass after the upload succeeded. The check is made again in the transaction
+  that records the place.
+- **A packed copy is read where a file was**: a step's input, `barca get`, `-o value`,
+  `--cached-only` and `barca.get(cached_only=True)` read the pack and fetch nothing. It is used
+  only while its pack holds it and the digest it was packed with is the one the result is
+  recorded with; otherwise barca reads the file, and fetches it from the store when it is not
+  there. `barca sql` reads a store's results from the store, as before.
+- **Evicting** a packed copy forgets its place, and the bytes leave the disk when the pack is
+  deleted or written again (above). The object in the store stays, the result remains a cache
+  hit, and the next read **fetches it as a file of its own**, which a later pass can pack again.
+- **Another machine, or `barca state restore`.** A place only ever names a pack under the
+  artifact directory of the `.barca/` that reads it. A database restored on a machine (or into
+  a directory) that does not have the packs reads every result from the store; a database
+  restored from a backup older than a pass does not know the packs, reads from the store what
+  it has no file for, and its `barca gc` deletes those packs as leftovers. Nothing is computed
+  again in either case.
+- **With a server** ([Server Mode: a Shared Ledger and --server](/reference/server-mode/)): a laptop and the server each pack their own
+  copies. The ledger records and answers with the store's objects, so a machine that takes a
+  hit from it fetches one object per result, as before.
+- A result recorded as a file of this machine (computed before the store was configured) is
+  left as it is: it is not packed in an environment with a store, and, as before, not uploaded.
+- A barca older than 0.60 opens the database as before, does not know the table, and finds no
+  file for a packed copy: it fetches the result from the store, and its `barca gc` deletes the
+  packs as leftovers.
 
 A recorded path is therefore not stable: a result recorded as a file may later be a place in a
 pack. `barca get` prints a file you can open either way: for a packed result it writes the

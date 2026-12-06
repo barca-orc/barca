@@ -137,6 +137,16 @@ pub async fn loose_small_since(
     through: i64,
     max_bytes: u64,
 ) -> Result<(i64, Vec<String>), libsql::Error> {
+    small_since(conn, through, &loose_small_filter(max_bytes)).await
+}
+
+/// The base node ids of the rows after `through` that `filter` selects, one per row, and the
+/// highest row id there is (`through` itself when there is none after it).
+pub(crate) async fn small_since(
+    conn: &Connection,
+    through: i64,
+    filter: &str,
+) -> Result<(i64, Vec<String>), libsql::Error> {
     let mut rows = conn
         .query(
             "SELECT COALESCE((SELECT id FROM materializations ORDER BY id DESC LIMIT 1), 0)",
@@ -154,8 +164,7 @@ pub async fn loose_small_since(
     let mut rows = conn
         .query(
             &format!(
-                "SELECT node_id FROM materializations WHERE id > ?1 AND id <= ?2 AND ({})",
-                loose_small_filter(max_bytes)
+                "SELECT node_id FROM materializations WHERE id > ?1 AND id <= ?2 AND ({filter})"
             ),
             [through, latest],
         )

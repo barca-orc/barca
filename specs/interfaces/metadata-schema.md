@@ -389,6 +389,31 @@ of a file that is missing: it computes the result again when something needs it
 only when it evicts leftovers (over its limit, or `--max-size off`; seen with 0.56.0). A
 database in which packing was never turned on has no such value.
 
+### `mirror_packs`: packed local copies with a store (0.60)
+
+In an environment with an artifact store `artifact_path` is the result's object in the store
+and is **not** rewritten when the local copy is packed. The additive format-1 table
+`mirror_packs` (in `ADDED_TABLES`; `crates/barca-db/src/db/mirror_packs.rs`) records where this
+machine keeps the packed copy:
+
+| Column | |
+| --- | --- |
+| `store_path TEXT PRIMARY KEY` | the store location the result's rows record |
+| `place TEXT NOT NULL` | `<asset>/packs/<id>.pack#<offset>+<length><ext>`, relative to the environment's local artifact directory; never absolute, never with a `..` segment |
+| `sha256 TEXT NOT NULL` | of the bytes at `place`, checked when they were copied |
+| `through INTEGER NOT NULL DEFAULT 0` | the newest `materializations.id` at `store_path` when they were copied; a row recorded later is the result computed again, whose new file is not the packed copy |
+
+`WITHOUT ROWID`, no other index. The table describes one machine's disk, like `evicted_at` and
+`last_read_at`: it travels in a metadata backup, and a row is used only when its pack is under
+the reading environment's own artifact directory, holds the range, and `sha256` equals the
+`output_hash` of the row being read (`artifact-formats.md`, "Packed local copies with a
+store"). Marking a result evicted deletes its row here; `barca gc` deletes the rows no live
+result reads, those whose `place` is not a relative path, and those whose pack file is not
+there. A database without the table (written by an earlier release and not opened for writing
+since, opened read-only, a copy being validated) reads as having no packed copy. A barca older
+than 0.60 ignores the table: it finds no file for a packed copy and fetches the result from the
+store; its `barca gc` treats the packs as leftovers.
+
 ## Cache size limit columns (RFC-0012)
 
 Materializations carry `evicted_at TEXT` and `last_read_at TEXT`, additive format-1 columns, and

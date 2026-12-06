@@ -41,6 +41,7 @@ mod history;
 pub mod ledger_posts;
 mod logs;
 pub mod materializations;
+pub mod mirror_packs;
 pub mod notifications;
 mod online_backup;
 pub mod packs;

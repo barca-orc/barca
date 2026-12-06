@@ -1,7 +1,8 @@
 # Packing small results
 
-Status: built for local results (#1218, 0.57), **off by default**: `[cache] pack_small = true`
-turns it on. The readers ship in 0.57 so that the default can change a release later and a
+Status: built for local results (#1218, 0.57) and, from 0.60, for the local copies of an
+environment with an artifact store ("With an artifact store" below); **off by default**:
+`[cache] pack_small = true` turns it on. The readers ship in 0.57 so that the default can change a release later and a
 project can still go back one release. Non-normative: the contracts are
 `specs/interfaces/artifact-formats.md` ("Pack files"), `specs/interfaces/dot-barca-layout.md`
 and `barca docs disk` ("Small results are packed"). This document keeps the reasons, the
@@ -222,8 +223,9 @@ A recorded path is either a file or a place in a pack, and one module per langua
 
 Not converted, because a packed row cannot reach them: the upload and repair paths of a run
 with a store (`barca-run/src/execution/finalize.rs`, `workers.rs`), `barca-decide/src/recover.rs`,
-`_transfer.py`, `_state.py`, signed URLs. An environment with a store is never packed, and a
-result packed before a store was configured is read locally and not uploaded.
+`_transfer.py`, `_state.py`, signed URLs. With a store a row is never repointed: it keeps its
+store location and the packed copy is found beside it ("With an artifact store"). A result
+packed before a store was configured is read locally and not uploaded.
 
 ### `barca get` prints a file
 
@@ -253,8 +255,261 @@ changes) and its modification time is set at each reuse. `-o value` reads the pa
 | Results per pack | at most 4,096 (and 64 MiB) | one repoint transaction per pack stays short beside a server's writes |
 | `-o path` for a packed result | written out on demand | above |
 | On by default | no: `[cache] pack_small = true` (or `BARCA_CACHE_PACK_SMALL`) opts in | the plan's rollout: the readers ship a release before the default flips, so going back one release stays safe. With it off no command does any work for packing (`pack_after` and `pack_everything` return before reading a row) |
-| With a store or a server | never packed, decided from the configuration: no `[remote] uri` and no `[server] url` / `BARCA_SERVER` | the plan's first version. The first build tested whether a ledger was attached, which only `get` and `run` do, so `barca gc --local` in a project with a server URL packed; now the URL decides, for every command |
+| With a store or a server | 0.57: never packed, decided from the configuration: no `[remote] uri` and no `[server] url` / `BARCA_SERVER`. 0.60: with a store, the local copies are packed ("With an artifact store"); a server without a store is still never packed | the plan's first version. The first build tested whether a ledger was attached, which only `get` and `run` do, so `barca gc --local` in a project with a server URL packed; now the URL decides, for every command |
 | The check after a command | looks at the command's own environment only, from the configuration it already resolved; rewrites `gc-state.json` only when a count changed or the rows it has looked past grew by 1,000 | it resolved every environment's configuration again and rewrote the file at every command |
+
+## With an artifact store (#1218, 0.60)
+
+0.57 packed nothing in an environment with `[remote] uri`. This section is the design for that
+environment, what was built (stage 1), and what is left (stage 2).
+
+### What a store environment looks like before packing
+
+- A result's row records its **store location**, `<store>/<asset>/<hh>/<run_hash><ext>`. This
+  machine's copy (its "mirror") is the file at the same relative path under the local artifact
+  directory (`ArtifactLayout::local_for` / `store_for`). The worker writes the mirror; the
+  transfer helper uploads it in the background.
+- `pending_uploads` holds a row from the moment a result is recorded until its upload is
+  confirmed, and the row names the mirror as the file to upload from (`local_path`).
+  `retry_pending_uploads` drops a pending upload whose file is gone.
+- The ledger of a server records the same store locations (`ledger::confirmed`), a metadata
+  backup carries them, `barca.signed_url` signs them, and another machine reads them.
+- A cache hit whose mirror is missing is fetched from the store into the mirror's path.
+
+### The two designs
+
+**A. Packs are local; the store keeps one object per result.** Rows keep store locations.
+A pass packs mirrors, and the place of a packed mirror is recorded on this machine only.
+
+**B. Packs are store objects.** A pass uploads each pack and rows record
+`<store>/<asset>/packs/<id>.pack#<offset>+<length><ext>`; the per-result objects are deleted
+(or never written).
+
+| Path | A (local packs) | B (packs in the store) |
+| --- | --- | --- |
+| Uploads | unchanged: one object per result, made from the loose file soon after the step | every result is uploaded loose first (packing is done later, by gc), then again inside a pack: 2 uploads of the bytes, N+1 requests, plus N deletes to get the object count down. A run that packed before uploading would hold results unpublished until a pass, which no run waits for |
+| Receipts, "computed and published" | unchanged: a receipt names one object | a result is published twice, under two names; a receipt for a range of a pack whose upload is one PUT for 4,096 results |
+| `pending_uploads`, repair of `unsynced` | unchanged, with one rule: a mirror whose upload is pending is not packed | a pending pack upload makes up to 4,096 rows unsynced at once; the repair must find the pack, or the loose files if the pack was never uploaded |
+| Fetching a hit this machine lacks | unchanged: one GET, one file | a ranged GET per result (the range cache does ranged reads for parquet today, not for JSON/pickle), or a whole 64 MiB pack for one key |
+| Signed URLs | unchanged | a URL signs an object, not a range: `barca.signed_url` of a packed result would hand out its whole pack |
+| The server's ledger | unchanged: `confirmed` answers store locations | `confirmed` must answer ranges; a client older than the change computes every packed result again |
+| Deleting in the store | none (barca deletes only old backups today) | new: delete loose objects after the pack is durable, and delete or rewrite packs when results are superseded. Needs delete permission on artifacts, and a rule for two machines repacking the same asset |
+| `barca state restore` of an older backup | rows name objects that are still there | rows name loose objects the pass deleted: the results are gone unless deletion waits for every backup that names them to rotate out |
+| Local files | 200,000 → 50 | 200,000 → 50 |
+| Objects in the store | 200,000 (unchanged) | 50 |
+
+B is the only design that reduces objects in the store, and the only one that needs deletion
+in the store, ranged reads of small formats, and a change to what the ledger, receipts, signed
+URLs and backups name. With **loose first, packed by gc** (the decision of 0.57, kept), B
+cannot reduce uploads at all: every result is uploaded loose before a pass sees it. Fewer
+uploads need packing at write time for uploads (a worker or the transfer helper bundling a
+run's small results into one object), which is a different mechanism from the gc pass and was
+rejected for local results in 0.57.
+
+**Chosen: A, as stage 1.** It is correct and useful alone: the measured problem (#1218) is the
+file count on the machine that computes or serves the keys, and A removes it in a store
+environment with no change to anything another machine, the ledger or the store sees. B is
+stage 2 and is not started.
+
+A variant of A was rejected: repoint the row to the local place, as without a store, and
+derive the store location from the pack's header when something needs it
+(`packs::loose_path` does this for `store_for`). It would put a path of one machine's disk
+into the rows that the ledger answers from and that backups carry to other machines, and every
+one of the paths in the table above would need the derivation.
+
+### What was built
+
+| Part | Where |
+| --- | --- |
+| The table `mirror_packs (store_path PK, place, sha256, through)`, additive to format 1 | `crates/barca-db/src/db/mirror_packs.rs` |
+| The lookup a reader makes | `crates/barca-store/src/mirror_packs.rs` (`Index`) |
+| The pass over mirrors (`Packing::Mirror`) | `crates/barca-store/src/gc/packs.rs`, `gc/mod.rs` |
+| A run's cache hits | `barca-decide/src/cache.rs` (`accept_cache_hit`), prepared in `barca-run` (`execution/phase.rs`, `incremental.rs`) |
+| Cached-only reads | `barca-service/src/cached.rs` |
+
+**The place is relative.** `place` is `<asset>/packs/<id>.pack#<offset>+<length><ext>`
+relative to the environment's local artifact directory, and every function of the table takes
+that directory (`absolute`, `relative`); an absolute place or one with `..` is never read and
+is deleted by the next `barca gc`. The first build recorded an absolute path. The emulator test
+that restores a backup into a second project directory on the same machine then read the first
+directory's packs (correct bytes, by luck of the digest check), and that directory's gc would
+have counted and reclaimed the other's packs. Relative places make the second directory read
+the store, and a moved project directory keeps its packed copies.
+
+**When a packed copy is used.** Only when the place resolves below the artifact directory, the
+pack file is at least `offset + length` long, and the recorded `sha256` equals the
+`output_hash` of the row being read. Anything else is "no packed copy": the reader takes the
+mirror's file, and the existing path fetches it from the store when it is not there. That one
+rule covers a database restored on another machine, a pack an older barca deleted as a
+leftover, a result computed again with other bytes, and a table that could not be read.
+
+**What a pass packs** (`store_results`): a successful row of a key below the store root, JSON
+or pickle, at most 16 KiB, with an `output_hash`, whose mirror is a file with those bytes, and
+with **no `pending_uploads` row**. The pending check is repeated inside the transaction that
+records the place (`put`), with the check that no row was recorded at the location since the
+rows were read: a result computed again between the copy and the commit keeps its new file,
+which is what its upload is made from. A row recorded as a file of this machine (computed
+before the store was configured) is left alone, as it is left un-uploaded today.
+
+**Readers look up what they read.** The first build loaded the whole table at the start of
+every command with a store: at 200,000 packed copies a warm `barca get` went from 0.25 s and
+115 MB to 0.47 s and 228 MB, and one key from 0.12 s to 0.35 s. `Index::prepare` now reads,
+through the connection the cache lookups already hold, the rows for the store locations a step
+was decided on: one by one up to 32 locations of an asset, the asset's primary-key range in one
+pass beyond that, and nothing at all once the table was seen empty. The numbers are back to
+the unpacked ones (below).
+
+### Each path, with a packed mirror
+
+| Path | What happens | Changed? |
+| --- | --- | --- |
+| Upload after a step | from the loose file the worker wrote; a pass does not pack it while the upload is pending | no |
+| A pending or failed upload (`unsynced`, `uploads.pending`) | the mirror stays a file until the upload is confirmed; `retry_pending_uploads` finds it | no; the pass checks |
+| A result computed again after it was packed (`--refresh`, same run hash) | the worker writes the file again and it is uploaded from there; the old entry is used only if its digest still matches, and the next pass packs the file | no |
+| A cache hit in a run | read from the pack: not registered for fetching, not checked against the store | `accept_cache_hit` |
+| A worker reading it as an input | `barca._packs`, as without a store | no |
+| `barca get`, `-o value`, `-o path`, `--cached-only`, `barca.get(cached_only=True)` | read from the pack; a path is a copy under `sql-cache/unpacked/` | `cached.rs` |
+| `barca sql` | reads a store's results from the store (its own download cache), as before | no |
+| `barca status`, `history`, `barca.materializations` | show the store location | no |
+| Signed URL | signs the store object | no |
+| The server's ledger | records and answers store locations; the server and each laptop pack their own mirrors | no |
+| A machine that takes a ledger hit, or fetches after eviction | one GET, one file; a later pass can pack it | no |
+| Eviction (`gc`, the check after a command) | marks the row and deletes the entry; the pack is deleted or written again in the same pass as without a store; the store object stays | `mark_evicted`, `reclaim` |
+| `barca state restore`, older backup | the table has no entry: reads go to the mirror file, then the store; the packs are leftovers | no |
+| `barca state restore` on another machine or in another directory | entries name packs that are not there: reads go to the store; `barca gc` deletes those entries | `gc_in` |
+| A barca older than 0.60 on this database | ignores the table, finds no mirror file, fetches from the store; its gc deletes the packs as leftovers | n/a |
+
+### Was a result packed before it was uploaded then never uploaded?
+
+The question the task asked of 0.57. Found:
+
+- In 0.57 a packed row always has a **local** path: it was recorded without a store (0.57
+  packs nothing once a store is configured). `pending_uploads` rows exist only for rows that
+  record a store location, and those are never packed. So no upload was ever lost to packing.
+- What does exist, with or without packing, is older: a result recorded before a store was
+  configured is never uploaded when one is added. Checked by running it: a project with three
+  cached assets, then `BARCA_REMOTE_URI` set, uploaded nothing for them; only steps that ran
+  afterwards were uploaded. A packed row is one case of that, not a new one, and the manual
+  says so (`barca docs disk`). Uploading history when a store is added is a separate feature
+  and is not part of this change.
+- With this change the hazard would be new (packing a mirror whose upload has not happened
+  and deleting the file the upload is made from). It is closed by the pending check above, and
+  tested: a store made read-only so that every upload fails, a pass that packs nothing, the
+  store made writable, the next command uploading all of them from their files, and only then a
+  pass packing them (`test_a_result_whose_upload_is_pending_keeps_its_file_and_is_uploaded`).
+
+### Going back a release
+
+Run with the released 0.57.0 (`uvx --from barca==0.57.0 barca`) on a project this branch had
+packed (3 assets of 40 keys, a directory store): `barca get` executed 0 steps; reading one key
+fetched 1 object; after an edit, the 41 affected steps ran and their 79 packed inputs were
+fetched from the store as files; `barca gc --max-size off` left the packs while they were new
+and deleted the three of them as leftovers once they were two hours old. Back on this branch:
+`barca get` executed 0 steps and fetched nothing (the files 0.57 fetched are there), and
+`barca gc` dropped the 120 entries whose packs were gone and packed the files again. Nothing
+was computed twice in either direction. Not an automated test: it needs a released wheel.
+
+### Crash safety with a store
+
+The table of "Crash safety" holds with "the row names the file" read as "no entry names a
+pack" and "the row names the pack" as "an entry does". In addition nothing is ever recorded as
+published that the store does not hold, because a pass writes nothing to the store and changes
+no row: `materializations.artifact_path` and `pending_uploads` are the same before and after a
+pass, killed or not.
+
+After the entry commits and before the file is removed, a copy is both packed and a file. A
+later walk sees that (`packs::duplicated`) and the pass looks at that asset's packed results
+again, removing the files.
+
+Tested on the real binary (`python/tests/test_packs_store.py`, a directory store;
+`test_packs_backends.py`, MinIO, fake-gcs-server and Azurite): the three abort points of a
+pack and the two of a rewrite, SIGKILL after nine delays on 4,500 results, each followed by a
+check that every row's store object exists with the row's digest, that every result is on this
+machine with those bytes, that `barca get` computes and fetches nothing, and that the next
+`barca gc` finishes the work.
+
+### Out of scope, and why
+
+- **Stage 2, packs as store objects.** Needs, in order: ranged reads of JSON and pickle from
+  the store; a store location form for a range that the ledger, receipts and `pending_uploads`
+  accept; deletion of superseded objects with a rule tied to backup retention (a restored
+  backup must not name deleted objects); signed URLs for a range (or a refusal); a protocol
+  bump for the ledger so an older client is refused instead of recomputing. To reduce *uploads*
+  it also needs bundling at write time, which the gc model does not give. Each of those changes
+  a public boundary; none is needed for the local file count.
+- **A server without a store.** Its ledger hands its own disk's paths to clients; packing them
+  would hand out places in packs. Unchanged from 0.57: not packed.
+- **Rows with local paths in a store environment** (results from before the store was
+  configured): not packed, not uploaded. Packing them would be the rows-repointing pass in an
+  environment whose other rows are store locations; uploading them is the missing feature.
+- **A packed copy is not re-hashed on its first read in a run.** A loose mirror is checked
+  against the recorded digest before it is trusted (`verified_copies`); a packed copy was
+  hashed when it was packed, its pack is immutable, and the entry's digest is compared with the
+  row's. Damage inside a pack is therefore not noticed on read, as it is not without a store.
+- **A pack that disappears during a run** (deleted by hand after the run decided to read it):
+  the result is not fetched from the store within that run; the existing rule for a cached
+  result whose artifact is missing applies, and a later command finds no packed copy and
+  fetches. Not tested.
+- **`barca status` against a server** does not report per-key local presence for a partitioned
+  node, packed or not (`has_copy` is unchanged).
+
+### Measurements
+
+Linux 7.2, btrfs on NVMe, the `fast` profile, the same pipeline as below (2 assets, a 20-byte
+JSON result per key). "Loose" is `BARCA_CACHE_PACK_SMALL=false`, which with a store is also what
+0.57 does; "packed" is the same project after one `barca gc` with it on. The machine was shared
+with other test runs throughout (load average 50 to 110 on 32 cores), so only the counts and
+sizes of the large run are quoted from it, and the timings come from two runs made to be
+comparable under load.
+
+**Counts and sizes: 2 × 100,000 keys, a directory store.**
+
+| | loose | packed |
+| --- | --- | --- |
+| uploads | 200,000 objects (4.0 MB), in the run that computed them | the same 200,000; the pass uploads nothing |
+| files in the store | 200,000 (782 MB on disk, 3.8 MB of bytes) | 200,000, unchanged |
+| files under this machine's `artifacts/` | 200,000 | 50 |
+| disk use of `artifacts/` | 782 MB | 31 MB |
+| `barca gc` result | | `packed_results: 200000`, `packed_bytes: 3977780`, `packs_written: 50` |
+| a warm `barca get` afterwards | 0 steps, nothing fetched or uploaded | 0 steps, nothing fetched or uploaded |
+| `barca gc --max-size 1MB` (evict every local copy) | 200,007 evicted, 0 files left | 200,007 evicted, `packs_deleted: 50`, `reclaimed_bytes: 31778430`, 0 files left |
+| one evicted key read again | `fetched 1 cached artifact (20 B)`, 1 file | the same: 1 file, not a pack |
+| metadata database | 269 MB | 316 MB (the 200,000 `mirror_packs` rows) |
+
+Timings from that project on a quieter moment (three runs each): a warm `barca get`, loose 0.25,
+0.26 s and 115 MB peak; packed 0.25, 0.23 s and 115 MB. One value
+(`barca get a --partition k=54321 -o value`): loose 0.12 s and 67 MB; packed 0.11 s and 67 MB.
+The pack pass took 24 s for the 200,000 (the whole `barca gc`, with its measurement of
+`.barca/`), against 17.8 s without a store in 0.57: it also records 200,000 table rows.
+
+**Timings: 2 × 20,000 keys, a directory store, loose and packed run alternately, the minimum
+of five.**
+
+| | loose | packed |
+| --- | --- | --- |
+| files under `artifacts/` / in the store | 40,000 / 40,000 | 10 / 40,000 |
+| warm `barca get` | 0.10 s, 57 MB | 0.09 s, 57 MB |
+| one value | 0.07 s, 40 MB | 0.07 s, 38 MB |
+| `barca gc` with nothing to do | 0.61 s, 92 MB | 1.08 s, 96 MB |
+| `barca gc --max-size 1MB`, evicting all 40,000 (once) | 3.2 s | 3.0 s |
+| reading one evicted key (once) | 0.11 s, 1 object fetched | 0.12 s, 1 object fetched |
+| that key again | 0.06 s | 0.05 s |
+
+The one cost: a `barca gc` that packs nothing new is slower (0.61 to 1.08 s at 40,000 keys),
+because its survey reads the place of each row and the pass asks which rows are unpacked.
+
+**MinIO (S3 API), 2 × 5,000 keys**, one run: 10,000 objects (187,780 bytes) uploaded by the
+first `get` (9.2 s); the pass packed 10,000 results into 4 packs in 1.1 s; local files 10,000
+(40 MB on disk) to 4 (1.6 MB); objects in the bucket 10,000 before, after the pass and after
+evicting everything; a warm `get` 0.06 to 0.13 s loose and 0.08 to 0.25 s packed, 0 steps,
+nothing fetched or uploaded; one value 0.04 to 0.06 s loose and 0.05 to 0.10 s packed after its
+first run; one evicted key read again fetched 1 object (16 B) into 1 file.
+
+Not measured: the 2 × 100,000 timings of `barca gc` (packing, evicting) on a quiet machine
+(taken under load they were 37 s for the pass, and 36 s loose against 94 s packed for evicting
+everything, in runs whose first `get` took 54 s and 368 s for the same work, so they say
+nothing); fake-gcs-server and Azurite at benchmark size (they run the tests); a real cloud
+store; upload time as a function of packing, which cannot change in this stage.
 
 ## Measurements
 
@@ -291,18 +546,18 @@ project after one `barca gc`. Timings are the median of three, warm page cache.
 
 ## Not done
 
-- **Packs in a store.** An environment with an artifact store or a ledger is not packed at all,
-  so a server that shares results keeps one object and one file per result. What it needs:
-  upload a pack once written, record rows as the pack's URI plus a range, read entries with
-  ranged GETs (the range cache already does ranged reads), and teach `pending_uploads`, upload
-  receipts, the ledger's `confirmed`, `state restore` and the store check of `barca status`
-  about packs.
+- **Packs as store objects** (stage 2 of "With an artifact store", which says what it needs and
+  why it is not this change). The store holds one object per result, a result is uploaded as
+  one object, and a result fetched from the store arrives as one file.
+- **A server without an artifact store** is not packed: its ledger records paths of its own
+  disk and hands them to clients.
 - **`barca sql` over a packed view** writes one file per packed result of the views a query
   names into `sql-cache/unpacked/`: correct, but it puts the files back for as long as they
   are used. Reading a pack through one DuckDB scan needs a reader for the format.
 - **Re-attaching a pack to rows after `barca state restore`** of an older backup: the pack
   lists its run hashes and digests, so it is possible; a restore today leaves such a pack a
-  leftover and the results are computed again.
+  leftover and the results are computed again (without a store) or fetched from the store
+  (with one).
 - **Power loss** is not tested (see "Crash safety").
 - **The check after a command still opens the metadata database once** when packing is on, to
   count the rows recorded since its last look. It does not use the run's own connection: the

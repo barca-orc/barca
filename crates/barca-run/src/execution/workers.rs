@@ -123,6 +123,15 @@ pub(super) async fn start_workers(
     } else {
         None
     };
+    // Where this machine keeps the local copies `barca gc` packed (`[cache] pack_small`): a
+    // cache hit recorded in the store is read from its pack when it is there.
+    let store = match store {
+        Some(s) => {
+            let packed = barca_store::mirror_packs::Index::new(s.layout.local_root());
+            Some(s.with_packed(packed))
+        }
+        None => None,
+    };
     trace_point!(
         started.trace,
         "store_sync_started (enabled={})",

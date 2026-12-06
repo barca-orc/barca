@@ -176,6 +176,38 @@ pub fn sha256(recorded: &str) -> std::io::Result<String> {
     Ok(crate::hash::hex(&hasher.finalize()))
 }
 
+/// The path the packed result recorded at `recorded` had as a file of its own, and has again
+/// when it is fetched from an artifact store: `<asset>/<hh>/<run hash><ext>` beside its pack's
+/// directory, the layout a worker writes (`barca._artifacts.resolve_artifact_path`). Read from
+/// the entry's header in the pack, which names the run hash. `None` when `recorded` is not a
+/// packed result or its pack cannot be read.
+pub fn loose_path(recorded: &str) -> Option<String> {
+    let range = packed(recorded)?;
+    // The header line ends where the result's bytes start.
+    let mut file = std::fs::File::open(range.pack).ok()?;
+    let back = range.offset.min(512);
+    file.seek(SeekFrom::Start(range.offset - back)).ok()?;
+    let mut before = vec![0u8; back as usize];
+    file.read_exact(&mut before).ok()?;
+    let line = before.strip_suffix(b"\n")?;
+    let start = line
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |at| at + 1);
+    let entry = Entry::parse(&before[start..])?;
+    if entry.length != range.length || entry.run_hash.len() < 2 {
+        return None;
+    }
+    let asset = Path::new(range.pack).parent()?.parent()?;
+    let hh = entry.run_hash.get(..2)?;
+    Some(format!(
+        "{}/{hh}/{}{}",
+        asset.to_str()?,
+        entry.run_hash,
+        range.ext
+    ))
+}
+
 /// Where [`as_file`] writes packed results out, below `.barca/`: beside the copies `barca sql`
 /// fetches, which `barca gc` evicts as leftovers once unused for a few minutes.
 pub const UNPACKED_DIR: &str = "sql-cache/unpacked";
@@ -463,6 +495,38 @@ mod tests {
             assert_eq!(packed(not), None, "{not}");
             assert!(!is_packed(not), "{not}");
         }
+    }
+
+    #[test]
+    fn a_packed_result_names_the_file_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let packs = dir.path().join("asset").join(PACKS_DIR);
+        let mut w = Writer::create(&packs).unwrap();
+        let first = entry("a", b"{}");
+        let second = entry("b", b"[1, 2]");
+        let at_first = w.append(&first, b"{}").unwrap();
+        let at_second = w.append(&second, b"[1, 2]").unwrap();
+        let pack = w.finish().unwrap();
+        let pack = pack.to_str().unwrap();
+        let asset = dir.path().join("asset");
+        for (e, at, len) in [(&first, at_first, 2), (&second, at_second, 6)] {
+            assert_eq!(
+                loose_path(&range_path(pack, at, len, ".json")).unwrap(),
+                format!(
+                    "{}/{}/{}.json",
+                    asset.display(),
+                    &e.run_hash[..2],
+                    e.run_hash
+                )
+            );
+        }
+        // Not where an entry starts, or not the entry's length: no answer.
+        assert_eq!(
+            loose_path(&range_path(pack, at_second + 1, 5, ".json")),
+            None
+        );
+        assert_eq!(loose_path(&range_path(pack, at_second, 5, ".json")), None);
+        assert_eq!(loose_path(&format!("{}/ab/x.json", asset.display())), None);
     }
 
     #[test]

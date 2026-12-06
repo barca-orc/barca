@@ -88,6 +88,10 @@ pub struct Row {
     pub run_hash: Option<String>,
     /// The artifact path as recorded (a local path or a store URI).
     pub recorded: String,
+    /// For a result this machine holds in a pack file (`barca_model::packs`), its place there:
+    /// `recorded` itself, or with a store the place of its packed local copy
+    /// (`barca_db::db::mirror_packs`).
+    pub place: Option<String>,
     /// The file on this disk that is deleted to evict it: the path itself, or the local
     /// mirror of a store URI. `None` when the row has no file barca may delete here (the
     /// artifact is outside `.barca/`, or the row has no artifact).
@@ -198,6 +202,10 @@ pub struct Eviction {
     /// For a result, the run hashes of its rows (a run that starts later may pin them).
     #[serde(skip)]
     pub run_hashes: Vec<String>,
+    /// For a result held in a pack file: (environment, its place in the pack). Evicting it
+    /// frees nothing until its pack is deleted or written again.
+    #[serde(skip)]
+    pub places: Vec<(String, String)>,
 }
 
 /// The ordered eviction list, and what it leaves.
@@ -347,6 +355,7 @@ pub fn plan(
             node: None,
             rows: Vec::new(),
             run_hashes: Vec::new(),
+            places: Vec::new(),
         })
         .chain(candidates.into_iter().map(|c| {
             let mut rows: Vec<(String, String)> = c
@@ -366,6 +375,13 @@ pub fn plan(
                 c.rows.iter().filter_map(|r| r.run_hash.clone()).collect();
             run_hashes.sort();
             run_hashes.dedup();
+            let mut places: Vec<(String, String)> = c
+                .rows
+                .iter()
+                .filter_map(|r| Some((r.env.clone(), r.place.clone()?)))
+                .collect();
+            places.sort();
+            places.dedup();
             Eviction {
                 tier: c.tier,
                 path: c.file.clone(),
@@ -375,6 +391,7 @@ pub fn plan(
                 node,
                 rows,
                 run_hashes,
+                places,
             }
         }));
 
@@ -455,6 +472,7 @@ mod tests {
             node_id: node.into(),
             run_hash: Some(hash.into()),
             recorded: format!(".barca/artifacts/{node}/{hash}.json"),
+            place: None,
             file: Some(PathBuf::from(format!(
                 ".barca/artifacts/{node}/{hash}.json"
             ))),

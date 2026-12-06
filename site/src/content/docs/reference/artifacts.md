@@ -26,7 +26,8 @@ recorded carries `artifact_mismatch: true` and a `warning` ([Remote Storage](/re
 The artifact path a result reports is a file you can open. For a small result of a partitioned
 asset that has been packed (`[cache] pack_small`, off by default; [Disk Use: Small results are packed](/reference/disk/#small-results-are-packed)) that file is a copy
 written out under `.barca/sql-cache/unpacked/` when the command asked for it, so the path of one
-result can differ from one command to the next; its bytes do not.
+result can differ from one command to the next; its bytes do not. That holds with an artifact
+store too, where the packed file is this machine's copy of the result.
 
 ## Recompute byte checks
 

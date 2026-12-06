@@ -8,6 +8,28 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **Packing small results now works with an artifact store: this machine's copies are packed,
+  the store keeps one object per result (#1218).** In 0.57 `[cache] pack_small = true` (still
+  off by default) packed nothing once `[remote] uri` was set. Now `barca gc`, and the check
+  after a command, pack this machine's copies of the small JSON and pickle results of a
+  partitioned asset's keys that the store already holds: on 2 assets of 100,000 keys with a
+  directory store, 200,000 local files and 782 MB become 50 files and 31 MB, while the store
+  still holds its 200,000 objects and a warm `barca get` (0.25 s), reading one key (0.11 s)
+  and fetching an evicted key (one object) cost what they did. Nothing changes in the store or
+  for another machine: rows, `barca status`, signed URLs, backups and a server's ledger keep
+  naming the store's objects, barca uploads no pack and deletes nothing in the bucket, and
+  each machine (a server included) packs only its own copies. A result whose upload is pending
+  keeps its file until the upload succeeded; an evicted packed copy is fetched again as a
+  file; a database restored on another machine or into another directory reads from the
+  store; a pass killed at any point leaves every result readable here and nothing recorded
+  that the store does not hold. A barca older than 0.60 on the same `.barca/` fetches packed
+  copies from the store instead of computing them (run with 0.57.0). The place of a packed
+  copy is in a new table of the metadata database, `mirror_packs`. Not built: pack files as
+  store objects, so uploads and objects in the store are still one per result; a server
+  without an artifact store is still not packed. `barca docs disk`, "With an artifact store".
+
 ## 0.57.0 (2026-12-05)
 
 ### Features

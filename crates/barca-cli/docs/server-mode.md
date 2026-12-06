@@ -122,6 +122,12 @@ scale. Opt-in tokens, bounded event replay and configurable backups address depl
 capabilities; they do not establish those remaining properties. Tokens grant full project
 access, without accounts, roles or tenant isolation.
 
+Packing small results (`[cache] pack_small`, `barca docs disk`) does not change what is shared.
+With a store, each machine, the server included, packs only its own copies of results; the
+ledger records and answers with the store's one object per result, and a machine that takes a
+hit fetches that object as a file. A server configured without an artifact store is never
+packed.
+
 With a server configured, a command does one of three things:
 
 | You type | `get` / `run` | `status` / `history` / `stats` | `sql` |

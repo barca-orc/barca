@@ -154,6 +154,11 @@ backups older than the five newest. In practice that is `s3:GetObject`, `s3:PutO
 `s3:DeleteObject` and `s3:ListBucket` on S3, the Storage Object User role on GCS, and Storage
 Blob Data Contributor on Azure.
 
+The store always holds one object per result, also with `[cache] pack_small = true`: packing
+([Disk Use: With an artifact store](/reference/disk/#with-an-artifact-store)) moves only this machine's copies of results the
+store already holds into pack files under `.barca/artifacts/<asset>/packs/`. Barca uploads no
+pack, and deletes and rewrites nothing in the bucket for it.
+
 A `{uri}/{env}/state/metadata.db` object left by barca 0.25 or earlier (the shared history) is
 ignored: never read, never deleted. Remove it yourself once you no longer need it.
 
@@ -336,6 +341,10 @@ whose file is only in the store, the input's annotation decides how many bytes m
   pickle) is downloaded once into `.barca/artifacts/` and read from there by this run and
   later ones. A Dataset remains a Dataset over those local files; it is not converted to a
   Polars LazyFrame.
+
+A local copy that `barca gc` packed (`[cache] pack_small`, new with a store in 0.60) is read
+from its pack like the file it was, and nothing is fetched. Once it is evicted, or on a machine
+that does not have the pack, the result is downloaded as a file again.
 
 For a large upstream that a step filters, projects or aggregates, annotate the input as lazy.
 DuckDB reads barca's artifacts through a `barca<protocol>://` filesystem registered on its
@@ -654,6 +663,9 @@ resolve the broader cold/per-key planning and inspection gaps (#655 and #656).
   (see "How often the store is checked").
 - `barca status` does not describe a remote json or pickle result larger than 16 MB, and
   `barca sql` downloads a whole artifact before querying it.
+- Packing (`[cache] pack_small`) reduces the files on this machine only: the store still gets
+  one upload and holds one object per result, and a result fetched from it arrives as one file.
+  Pack files as store objects are not built.
 - `.barca/artifacts/` is subject to the project cache budget ([The Cache](/reference/cache/)). Recognized
   local metadata backups are reported outside that budget and retained by their five-copy
   rotation. Physical totals and filesystem free space still include them.

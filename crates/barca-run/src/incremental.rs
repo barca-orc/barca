@@ -573,6 +573,11 @@ impl Incremental {
             }
             None => HashMap::new(),
         };
+        // With a store: where this machine packed its copies of these results.
+        if let (Some(s), Some(cache)) = (store.as_mut(), &cache) {
+            s.prepare_packed(cache.conn(), rows.values().map(|(_, o)| o.path.as_str()))
+                .await;
+        }
         // Recovery needs source fingerprints only for direct keyed inputs. Project all
         // requested values once per source; a per-key scan makes returned refs quadratic.
         let mut selected: HashMap<String, HashSet<String>> = HashMap::new();
