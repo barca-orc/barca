@@ -1,6 +1,7 @@
 """Own-key readiness must not wait for a producer's last dispatch window (#1192)."""
 
 import json
+import re
 import textwrap
 
 import pytest
@@ -64,7 +65,10 @@ def test_a_dynamic_reader_starts_from_the_first_loaded_window(tmp_path, kind):
         ),
     )
     assert result.returncode == 0, result.stderr
-    assert "windows)" in result.stderr, result.stderr
+    # Preparation now cuts the domain before dispatch loading: each fragment may be
+    # one load window. Check the bound at that earlier seam, not the old trace wording.
+    prepared = [int(n) for n in re.findall(r"key_preparation (\d+) keys", result.stderr)]
+    assert prepared and max(prepared) <= 2 and sum(prepared) >= 24, result.stderr
     assert json.loads((tmp_path / "k03.json").read_text()), (
         "the reader waited for windows blocked by unrelated source keys"
     )
