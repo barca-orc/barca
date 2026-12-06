@@ -210,7 +210,9 @@ def test_checkpoints_reach_the_store_beside_commits_and_every_backup_restores(ma
 
 
 def staged_copy(root: Path) -> bool:
-    return any((root / ".barca" / "backups").glob(".tmp*/*"))
+    # The ownership marker exists before the copy. Wait for its actual SQLite staging
+    # file, so killing here exercises a copy rather than directory creation alone.
+    return any((root / ".barca" / "backups").glob(".barca-backup-stage-*/.tmp*"))
 
 
 def unsent_copy(root: Path) -> bool:
@@ -263,7 +265,9 @@ def test_a_backup_killed_at_any_point_leaves_only_backups_that_restore(machine, 
     assert again.returncode == 0, again.stderr
     assert "backed up the metadata DB" in again.stderr, again.stderr
     leftovers = [
-        p.name for p in (root / ".barca" / "backups").iterdir() if p.name.startswith(".tmp")
+        p.name
+        for p in (root / ".barca" / "backups").iterdir()
+        if p.name.startswith(".barca-backup-stage-")
     ]
     assert not leftovers, leftovers
     restored = restore_each(root, store, tmp_path)
