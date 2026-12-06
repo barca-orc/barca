@@ -185,18 +185,18 @@ shipped (#1218).
 writes finished results out (#655); packs in an environment with a store (#1218). Each is
 large and none is designed.
 
-**After that.** Working against a cache (#1220: a last-known SQL view for a partitioned asset
-whose key source is stale, `barca try`, `barca status --disk`), which needs a design pass
-first and has no number.
+**After 0.60.0.** Working against a cache (#1220: a last-known SQL view for a partitioned
+asset whose key source is stale, `barca try`, `barca status --disk`) and the debugging add-on
+(#1276: a tool that says how two results of one step differ, #1272; then whether a batched
+call's rows keep the order the step returned). They share a step run without recording it and
+are designed together. Both need a design pass first and have no number.
 
 **Not scheduled.** The two open gaps of shared in-flight steps (#654: a cancelled owner, the
 durable handoff), one trace per step (#845), the measurements of time outside the steps
 (#951), removing old history while runs that are not the server's are active (#1082),
-splitting batches by memory and reordering the queue (#1152 items 3 and 4), the next stages
-of structure and content (#1205: still being thought through, see "Decided, December 2026"),
-and the debugging add-on (#1276: a tool that says how two results of one step differ, #1272;
-then whether a batched call's rows keep the order the step returned). Each stays open
-without a milestone.
+splitting batches by memory and reordering the queue (#1152 items 3 and 4), and the next
+stages of structure and content (#1205: still being thought through, see "Decided, December
+2026"). Each stays open without a milestone.
 
 RFC-0014 pipeline fuzzing is deferred, with no action on its working branch. It has no
 scheduled release. DuckDB 1.x and 2.x remain supported (`duckdb>=1.4,<3`), with CI on both.
@@ -309,8 +309,8 @@ there is no plugin API to keep). The server and `barca sql` stay in `barca`; `ba
 running DuckDB through Python, because the DuckDB pip installs cannot be loaded without a
 Python runtime and linking DuckDB into the core was not chosen. An add-on does not extend the
 web UI. The first debugging command says how two results of one step differ (#1272), which
-needs a step run again without recording it: `barca try` of #1220. Not built, and not in a
-release yet.
+needs a step run again without recording it: `barca try` of #1220. Not built; it follows
+0.60.0.
 
 **barca does not reorder the rows a step returned (2026-12-05, #1272).** An unbatched output
 is stored as its step returned it, and a step whose rows come back in another order writes
