@@ -364,6 +364,8 @@ pub(super) async fn collect_closed(
     // (`collect_failures`). Such a node is read when the run is cancelled or nothing else is
     // running, as it was at the end of its phase: reading it now would record a failure.
     let wait_for_cancel = !session.started.cancel.is_cancelled() && coord.has_open();
+    // The calls cut since the last node was read: a key's batch is recorded with its output.
+    session.state.results.batches.extend(formed_calls(coord));
     let mut closed: Vec<(usize, barca_engine::coordinator::Tag, usize, String)> =
         std::mem::take(held)
             .into_iter()

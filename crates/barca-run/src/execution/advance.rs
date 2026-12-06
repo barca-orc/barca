@@ -42,6 +42,7 @@ enum Front {
         phase: Phase,
         provided: HashMap<String, dispatch::ProvidedInput>,
         calls: Vec<(String, Vec<String>)>,
+        deferred: Vec<barca_engine::coordinator::DeferredCalls>,
         recompute: bool,
         phase_idx: usize,
     },
@@ -114,6 +115,7 @@ async fn prepare<'p>(
         };
         let PlannedCalls {
             calls,
+            deferred,
             errors: ungrouped,
         } = plan_calls(
             &prepared.dag,
@@ -123,6 +125,7 @@ async fn prepare<'p>(
             &mut session.state.next_call,
             &session.started.cancel,
             session.request.frontend.labels,
+            running,
         )
         .await;
         if session.started.cancel.is_cancelled() {
@@ -140,6 +143,7 @@ async fn prepare<'p>(
             phase,
             provided,
             calls,
+            deferred,
             recompute,
             phase_idx,
         });
@@ -226,14 +230,15 @@ pub(super) async fn advance<'p>(
     } else {
         prepare(session, batch, requested, prepared_count, running).await?
     };
-    let (phase, provided, calls, recompute, phase_idx) = match work {
+    let (phase, provided, calls, deferred, recompute, phase_idx) = match work {
         Front::Load {
             phase,
             provided,
             calls,
+            deferred,
             recompute,
             phase_idx,
-        } => (phase, provided, calls, recompute, phase_idx),
+        } => (phase, provided, calls, deferred, recompute, phase_idx),
         Front::Done => return Ok(Advanced::Done),
         Front::Again => return Ok(Advanced::Again),
         Front::Stopped => return Ok(Advanced::Stopped),
@@ -252,6 +257,10 @@ pub(super) async fn advance<'p>(
         .iter()
         .flat_map(|s| &s.steps)
         .any(|st| st.inputs.values().any(|input| running.contains(input)));
+    debug_assert!(
+        deferred.is_empty() || beside,
+        "deferred calls are of a load made whole"
+    );
     let windows = if recompute || beside {
         window::split(phase, calls, window::Limit::whole())
     } else {
@@ -271,6 +280,7 @@ pub(super) async fn advance<'p>(
     let count = windows.len();
     batch.windows = windows.into();
     batch.provided = provided;
+    batch.deferred = deferred;
     load_window(session, coord, batch);
     trace_point!(
         session.started.trace,
@@ -302,6 +312,7 @@ fn load_window(
         LoadPhase {
             filtered_phase: &window.phase,
             calls: window.calls,
+            deferred: std::mem::take(&mut batch.deferred),
             next_call: &mut session.state.next_call,
             batches: &mut session.state.results.batches,
             provided: &batch.provided,

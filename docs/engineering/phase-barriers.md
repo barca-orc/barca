@@ -249,13 +249,15 @@ once, not the number of nodes.
 
 ## What remains
 
-- **Counted calls.** A batched step with `batch=N` above 1, `max_size` or `strict` groups waits
-  for every key of its input. Starting its calls earlier means forming them as the input
-  settles: a call of N is fixed once its N keys, and every key before them in key order, are
-  over (ran, failed or cached), so the coordinator would form calls from a settled prefix.
-  That keeps the calls a whole wait makes. It needs dynamic items in the coordinator (calls
-  are loaded up front today) and `plan_calls` run incrementally; the reporter's steps of
-  about 1,400 keys with `batch=N` are this case.
+- **Counted calls: done for `batch=N` and `max_size`.** Such a step is loaded beside its
+  input with its calls left open (`plan_calls`, `PlannedCalls::deferred`), and the
+  coordinator cuts them from the settled prefix of its keys (`Coordinator::defer_calls`): a
+  call of N is fixed once its N keys, and every key before them in key order, are known to
+  run or not. That keeps the calls a whole wait makes
+  (`deferred_calls_are_the_calls_of_a_grouping_made_after_every_input_was_over`). What it
+  leaves: a slow early key holds every later call; `strict` groups still wait for the whole
+  input; a step cut by count in one planned phase with its input keeps the calls made at
+  load, with a failed key counted off its call rather than moving the later keys.
 - **Recovery inside a batch.** The steps prepared together with the step that found its input
   missing wait while it is computed again, also those that do not read it: the recomputation
   is queued in front of the whole batch. Splitting the batch at that point (the readers of the

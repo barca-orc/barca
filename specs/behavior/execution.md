@@ -114,13 +114,41 @@ before it. A key whose own key of the upstream failed is skipped, as it is when 
 loaded together, and is not among the keys the node reports it runs (`will_run`), whether the
 failure was known before the node was prepared or happened after.
 
+What a reader of a whole result waits for is that result and nothing else:
+
+| Reader | Waits for | Why it cannot be less |
+|---|---|---|
+| `partitions_from(<unpartitioned source>)` | the source's one step | its keys are the source's output |
+| `partitions_from(<partitioned step>)` | key for key: its own key of the step | it has the step's keys, known when the step is loaded; it is the key-for-key reader below |
+| `collect(<step>)` | every key of the step | it is handed all of them; a partial list would be read as the whole |
+| a reader of a sensor, a `Manual` asset or a `cutoff=True` asset | that node, every key of it when it is partitioned | the node's output is part of the reader's run hash, and a node's keys are decided against the cache together, before any is loaded |
+| a partitioned reader of a step declared with other keys or dimensions | every key of the step | the two are not declared alike, so which keys of the reader have a key of the step to read is known only from the step's keys, and the coordinator orders key for key only steps declared alike |
+
+The last two rows are the ones that could be less and are not. A reader partitioned like a
+partitioned sensor needs only its own key of it, and would start key for key if its keys
+were decided one at a time. A reader with keys of its own (`partitions([...])`) of a step
+that takes its keys from a source needs, for each key, that key of the step where the step
+has it; it is not loaded beside the step.
+([`test_what_each_reader_of_a_whole_result_waits_for`](../../python/tests/test_phase_barriers.py))
+
 A batched node is loaded that way, beside the input it reads key for key, when its calls do not
 depend on which of its other keys run: a call per key (`batch=1`), one call for every key
 (`batch="all"`), calls by name (`batches(...)`, not `strict`) or by label (`batches_by(...)`
 without `max_size`). A call starts when the keys it holds are done in the input. A key whose
 input failed is left out of its call: the call runs with the keys that remain, and no call runs
-when none remains. A node whose calls are cut by count (`batch=N` above 1, `max_size`), or whose
-groups are `strict`, is grouped once every key of its input is over, from the keys that run.
+when none remains.
+
+A node whose calls are cut by count (`batch=N` above 1, or `max_size` within each label) is
+loaded beside its input too, when no node of its own planned phase is among its inputs. Its
+calls are those of the keys that run, cut in key order, where a key whose input failed does not
+run and so moves every later key up: exactly the calls a grouping made once every key of the
+input was over gives. The coordinator cuts them as the run goes: a call exists, and starts, once
+every key up to its last one is known to run or not (its input's key done, failed or skipped),
+and the last call once every key is. A call's id is set aside when the node is prepared, one
+for each call its keys make if all run, so an id can be left unused. A node whose groups are
+`strict`, and a node cut by count that reads a node of its own planned phase or a node loaded
+in windows, is grouped as before: `strict` once every key of its input is over, the other from
+every key decided to run when its phase is loaded.
 
 A step's run hash, cache verdict, keys and calls do not depend on which phase it is in, nor on
 what else was running when it was prepared.
@@ -464,9 +492,10 @@ Configuration details: [remote manual](../../crates/barca-cli/docs/remote.md).
 
 ## Open questions and gaps
 
-Readiness (#1192, "Phases and readiness"). A batched node whose calls are cut by count
-(`batch=N` above 1, `max_size`) or whose groups are `strict` waits for every key of its input
-before any call is grouped: which keys share a call depends on which keys run. One node or
+Readiness (#1192, "Phases and readiness"). A batched node whose groups are `strict` waits for
+every key of its input before any call is grouped: a key that runs and is in no group fails the
+step, and whether it runs is known then. A call cut by count waits for every key before its own
+in key order, so one slow early key holds the calls after it. One node or
 group of nodes is prepared at a time, so a second slow preparation waits for the first. The
 steps loaded together with a step whose cached input is missing wait while it is computed
 again, also those that do not read it.

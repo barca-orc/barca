@@ -29,6 +29,9 @@ pub(super) struct Batch<'p> {
     /// The windows of that dispatch still to load, in order, with the inputs they are given.
     pub(super) windows: VecDeque<window::Window>,
     pub(super) provided: HashMap<String, dispatch::ProvidedInput>,
+    /// The calls of that dispatch the coordinator cuts as the run goes, handed over with its
+    /// first load: such a dispatch is loaded whole (`plan_calls`).
+    pub(super) deferred: Vec<barca_engine::coordinator::DeferredCalls>,
     /// The nodes with steps in them, and in how many.
     pub(super) later: HashMap<String, usize>,
     /// The nodes of a dispatch loaded in more than one window.
@@ -58,6 +61,7 @@ impl<'p> Batch<'p> {
             load_of: HashMap::new(),
             windows: VecDeque::new(),
             provided: HashMap::new(),
+            deferred: Vec::new(),
             later: HashMap::new(),
             windowed: std::collections::HashSet::new(),
             recompute: false,
