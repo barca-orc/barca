@@ -270,8 +270,8 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 
 The milestone is the authoritative assignment. Tickets that missed an earlier milestone have
 been moved to the release where their remaining work is scheduled, or have none ("Not
-scheduled" above). #1220 has no milestone until 0.58.0 has one: its items 2 and 4 shipped, and items 1 and 3 are 0.58.0.
-#1087 remains a deployment validation follow-up on shipped 0.46.1. Simple tokens remain the authentication scope; roles
+scheduled" above). #1220 is in 0.58.1 for the rest of its item 2; its item 4 shipped, and items 1 and 3 have no release.
+#1087 was closed on 2026-12-05: nothing was reported against the fixes of 0.46.1. Simple tokens remain the authentication scope; roles
 and SSO (#187) are parked for the future.
 
 ### Cleanup releases
