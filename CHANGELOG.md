@@ -64,6 +64,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- Reduce duplicate per-key row evidence once the recorder owns it, and avoid loading every recorded row again at shutdown (#655). Output references and whole-domain decisions still grow with the domain; this is a bookkeeping reduction, not the completed cold-window bound.
+
 - **Aligned readers prepare from their own settled keys (#1192).** Static, derived and
   inherited reader domains can start from the producer's first window, including readers of
   partitioned sensors and Manual/cutoff assets and ordinary chains below them. Count-cut

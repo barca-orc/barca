@@ -537,8 +537,11 @@ pub fn partition_refs<'a>(
                 if selection.is_none() {
                     let suffix = id.get(key_at..id.len().saturating_sub(1))?;
                     let branch = suffix.starts_with("_branch=") || suffix.contains(",_branch=");
-                    return (!branch)
-                        .then(|| (std::borrow::Cow::Borrowed(suffix), id.as_str(), oref));
+                    return (!branch).then_some((
+                        std::borrow::Cow::Borrowed(suffix),
+                        id.as_str(),
+                        oref,
+                    ));
                 }
                 let step = barca_model::StepId::parse(id);
                 if step.partition.contains_key("_branch") {
