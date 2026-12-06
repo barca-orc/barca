@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 25. Status: measured regression budgets and approved targets, separated below.
+Specification version: 26. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -398,8 +398,19 @@ The range planner can compute a selection's static rectangular envelope without 
 literal keys or expanding either Cartesian product. It preserves the ordinary pre-filter's
 all-or-nothing handling of absent values, duplicate entries and worker-chunk layout.
 Source indexes can project an axis on disk while preserving source order and value digests.
-These are compiler/storage foundations: `--partition` still uses the full-held predictor
-until its sparse-tuple correlation, counts, skipped fan-ins and error checks are integrated.
+Supported predictions with `--partition` use these indexes too. Sparse tuple correlation
+keeps selected ordinal positions in private SQLite storage (128 KiB cache, mmap disabled),
+not a product-sized in-memory mask. Chunk boundaries map from the rectangular envelope to
+selected ordinal ranges, retaining the ordinary plan's ordering and empty-chunk removal.
+The tuple filter still walks that envelope; its time scales with the pre-filtered product.
+Selected/skipped counts, fan-in skips, warnings and selection errors match the full-held
+predictor. Source projection preserves repeated object-member positions and last value
+digests where the ordinary projection does. No project metadata is written by selection.
+Conformance also includes `sparse_coordinates_preserve_order_and_original_chunk_boundaries`,
+`selected_ordinals_cross_index_pages_without_losing_physical_positions`,
+`direct_source_projection_counts_repeated_object_members_and_uses_last_values`,
+`python/tests/test_predict_selection_windows.py`, and selected/polled server-ledger cases in
+`python/tests/test_predict_ledger_windows.py`.
 Conformance: `selected_range_plans_preserve_the_prefiltered_chunk_layout`,
 `a_selected_static_product_is_planned_without_materializing_either_domain`,
 `projected_axes_keep_source_order_duplicate_positions_and_value_digests`, and
@@ -409,7 +420,7 @@ The prediction holds every key, as before:
 
 - for a partitioned cutoff or Manual asset, or a partitioned node whose output is folded,
   for the whole plan: one such node and every node of the plan is held;
-- with `--partition` or a pin set by a user;
+- with a pin set by a user;
 - where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
   outside the compact read), `barca sql`'s membership, `barca get --cached`;
 - when a window meets an unsupported decision, the prediction starts again holding every

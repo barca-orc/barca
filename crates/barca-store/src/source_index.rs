@@ -64,6 +64,29 @@ impl SourceIndex {
         Self::build(|append| barca_model::keyed::visit_source_entries(reader, append))
     }
 
+    /// Match source projection's physical object-member order while retaining the last
+    /// value digest for repeated keys. Unselected entries count toward the original domain.
+    pub fn read_projected(
+        reader: impl std::io::Read,
+        selected: &std::collections::BTreeSet<String>,
+    ) -> Result<Result<(usize, Self), String>, BarcaError> {
+        let mut count = 0usize;
+        let index = Self::build_with(
+            |append| {
+                barca_model::keyed::visit_source_entries(reader, |key, digest| {
+                    count = count.saturating_add(1);
+                    if selected.contains(key) {
+                        append(key, digest)
+                    } else {
+                        Ok(())
+                    }
+                })
+            },
+            false,
+        )?;
+        Ok(index.map(|index| (count, index)))
+    }
+
     /// Index a literal axis without serializing a second copy of its JSON text.
     pub fn from_keys(keys: impl IntoIterator<Item = String>) -> Result<Self, BarcaError> {
         Self::build(|append| {
@@ -90,6 +113,15 @@ impl SourceIndex {
         load: impl FnOnce(
             &mut dyn FnMut(&str, Option<[u8; 32]>) -> Result<(), String>,
         ) -> Result<bool, String>,
+    ) -> Result<Result<Self, String>, BarcaError> {
+        Self::build_with(load, true)
+    }
+
+    fn build_with(
+        load: impl FnOnce(
+            &mut dyn FnMut(&str, Option<[u8; 32]>) -> Result<(), String>,
+        ) -> Result<bool, String>,
+        normalize_objects: bool,
     ) -> Result<Result<Self, String>, BarcaError> {
         let directory = tempfile::tempdir()?;
         let database =
@@ -152,7 +184,10 @@ impl SourceIndex {
             Ok(keyed) => keyed,
             Err(error) => return Ok(Err(error)),
         };
-        if keyed && repeated {
+        if keyed && repeated && !normalize_objects {
+            block_on(connection.execute_batch("UPDATE entries SET digest = (SELECT last.digest FROM seen JOIN entries AS last ON last.id = seen.last_id WHERE seen.key = entries.key)")).map_err(scratch)?;
+        }
+        if keyed && repeated && normalize_objects {
             // JSON objects keep the first position of a key and the last value, as the
             // ordinary source reader does. Normalize on disk after learning the root kind;
             // arrays must retain their repeated positions instead.
@@ -425,6 +460,28 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("prediction source scratch"));
+    }
+
+    #[test]
+    fn direct_source_projection_counts_repeated_object_members_and_uses_last_values() {
+        let text = br#"{"z":0,"a\u0000":1,"a\u0000":3}"#;
+        let (count, projected) =
+            SourceIndex::read_projected(text.as_slice(), &["a\0".into()].into())
+                .unwrap()
+                .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(projected.len(), 2);
+        assert!(projected.is_keyed());
+        assert_eq!(projected.entry(0).unwrap().key, "a\0");
+        assert_eq!(projected.entry(1).unwrap().key, "a\0");
+        let expected = SourceIndex::read(text.as_slice())
+            .unwrap()
+            .unwrap()
+            .entry(1)
+            .unwrap()
+            .digest;
+        assert_eq!(projected.entry(0).unwrap().digest, expected);
+        assert_eq!(projected.entry(1).unwrap().digest, expected);
     }
 
     #[test]

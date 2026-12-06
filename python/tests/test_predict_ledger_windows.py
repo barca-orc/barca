@@ -23,8 +23,9 @@ def publish(value: int) -> int:
 """
 
 
+@pytest.mark.parametrize("selected", [None, "k=7,299"])
 @pytest.mark.parametrize("change", ["cold", "warm", "edited", "missing", "refresh", "no_cascade"])
-def test_ledger_predictions_match_the_full_predictor_in_windows(tmp_path, change):
+def test_ledger_predictions_match_the_full_predictor_in_windows(tmp_path, change, selected):
     import json
     import re
 
@@ -49,7 +50,14 @@ def test_ledger_predictions_match_the_full_predictor_in_windows(tmp_path, change
         options = ("--refresh=first[k=7]",) if change in ("refresh", "no_cascade") else ()
         if change == "no_cascade":
             options += ("--no-cascade",)
-        for command in (("get", "pipeline.py"), ("run", "publish", "pipeline.py")):
+        if selected:
+            options += ("--partition", selected)
+        commands = (
+            (("get", "pipeline.py"),)
+            if selected
+            else (("get", "pipeline.py"), ("run", "publish", "pipeline.py"))
+        )
+        for command in commands:
             documents = []
             for window in ("0", "1", "7", "4096"):
                 result = barca(
@@ -71,12 +79,13 @@ def test_ledger_predictions_match_the_full_predictor_in_windows(tmp_path, change
                 documents.append(scrub(json.loads(result.stdout)))
             assert all(document == documents[0] for document in documents)
             if change == "warm":
-                assert documents[0]["summary"]["cached"] >= 600
+                assert documents[0]["summary"]["cached"] >= (4 if selected else 600)
     finally:
         team.stop()
 
 
-def test_polled_source_keys_use_ledger_windows(tmp_path):
+@pytest.mark.parametrize("selected", [None, "k=7"])
+def test_polled_source_keys_use_ledger_windows(tmp_path, selected):
     import json
     import re
 
@@ -110,6 +119,7 @@ def total(values: list) -> int:
                 "--dry-run",
                 "--poll-sensors",
                 "--json",
+                *(("--partition", selected) if selected else ()),
                 env=clean_env(BARCA_TEST_PREDICT_WINDOW=window, BARCA_TRACE_TIMING="1"),
             )
             assert result.returncode == 0, result.stderr

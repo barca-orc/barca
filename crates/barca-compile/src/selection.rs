@@ -37,6 +37,25 @@ impl PartitionSelection {
         plan: &mut ExecutionPlan,
         targets: &[&str],
     ) -> Result<Narrowing, BarcaError> {
+        self.apply_ranges(dag, plan, targets, |_, _| {
+            Err(BarcaError::Other(
+                "ordinal selection requires a range resolver".into(),
+            ))
+        })
+    }
+
+    /// Apply selection to an ordinal plan, resolving each static chunk into its selected
+    /// ordinal range without expanding its keys. Ordinary plans use `apply`.
+    pub fn apply_ranges(
+        &self,
+        dag: &Dag,
+        plan: &mut ExecutionPlan,
+        targets: &[&str],
+        mut resolve: impl FnMut(
+            &str,
+            std::ops::Range<usize>,
+        ) -> Result<std::ops::Range<usize>, BarcaError>,
+    ) -> Result<Narrowing, BarcaError> {
         let planned_set: HashSet<&str> = plan.step_ids().collect();
         let planned: Vec<&str> = dag
             .topo_order()
@@ -153,6 +172,24 @@ impl PartitionSelection {
 
         self.check_values(dag, plan, &narrowed)?;
 
+        let mut resolved = HashMap::new();
+        for phase in &plan.phases {
+            for stream in &phase.streams {
+                for step in &stream.steps {
+                    let base = step.step_id.base_id();
+                    if narrowed.contains(base)
+                        && !skipped_ids.contains(base)
+                        && let Some(range) = &step.partition_range
+                    {
+                        resolved.insert(
+                            (base.to_string(), range.start, range.end),
+                            resolve(base, range.clone())?,
+                        );
+                    }
+                }
+            }
+        }
+
         // Narrow: drop the keys that are not selected and the skipped nodes' steps.
         let mut counts: BTreeMap<String, Option<KeyCounts>> = narrowed
             .iter()
@@ -165,6 +202,17 @@ impl PartitionSelection {
                     let base = step.step_id.base_id();
                     if skipped_ids.contains(base) {
                         return false;
+                    }
+                    if narrowed.contains(base)
+                        && let Some(range) = &mut step.partition_range
+                    {
+                        *range = resolved[&(base.to_string(), range.start, range.end)].clone();
+                        let entry = counts
+                            .entry(base.to_string())
+                            .or_default()
+                            .get_or_insert_with(KeyCounts::default);
+                        entry.selected += range.len();
+                        return range.start < range.end;
                     }
                     if !narrowed.contains(base) || step.partition_keys.is_empty() {
                         return true; // not narrowed, or keys known only once its source ran
@@ -193,7 +241,7 @@ impl PartitionSelection {
             .iter()
             .flat_map(|p| &p.streams)
             .flat_map(|s| &s.steps)
-            .map(|st| st.partition_keys.len().max(1))
+            .map(|st| st.partition_count().max(1))
             .sum();
         Ok(Narrowing {
             selection: self.clone(),
@@ -230,18 +278,35 @@ impl PartitionSelection {
             if late {
                 continue;
             }
-            let mut found: HashSet<&str> = HashSet::new();
+            let mut found: HashSet<String> = HashSet::new();
             for key in carriers().flat_map(|st| &st.partition_keys) {
                 if let Some(v) = key.get(dim)
                     && values.contains(v)
                 {
-                    found.insert(v);
+                    found.insert(v.clone());
+                }
+            }
+            for step in &steps {
+                if step
+                    .partition_range
+                    .as_ref()
+                    .is_some_and(|range| !range.is_empty())
+                    && let Some(node) = dag.get_node(step.step_id.base_id())
+                    && let Some(barca_model::PartitionSpec::Static { values: declared }) =
+                        node.decl.partitions.get(dim)
+                {
+                    found.extend(
+                        declared
+                            .iter()
+                            .map(value_string)
+                            .filter(|value| values.contains(value)),
+                    );
                 }
             }
             let missing: Vec<&str> = values
                 .iter()
                 .map(String::as_str)
-                .filter(|v| !found.contains(v))
+                .filter(|v| !found.contains(*v))
                 .collect();
             if missing.is_empty() {
                 continue;
@@ -433,6 +498,23 @@ impl Narrowing {
                 let counts = counts.get_or_insert_with(KeyCounts::default);
                 counts.skipped = total.saturating_sub(counts.selected);
             }
+        }
+    }
+
+    /// Publish a source domain counted without retaining its expanded phase.
+    pub fn counted_domain(&mut self, id: &str, selected: usize, total: usize) {
+        if let Some(counts) = self.nodes.get_mut(id) {
+            if counts.is_none() && selected == 0 && total > 0 {
+                barca_model::run_line!(
+                    Always,
+                    "[barca] warning: --partition: '{}' has none of the selected keys; nothing of it is computed",
+                    short_name(id)
+                );
+            }
+            *counts = Some(KeyCounts {
+                selected,
+                skipped: total.saturating_sub(selected),
+            });
         }
     }
 

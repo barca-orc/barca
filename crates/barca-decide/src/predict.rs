@@ -289,7 +289,6 @@ async fn explain_dag_inner(
     let replay = poll.map(poll_once::Once::new);
     let poll = replay.as_ref().map(|replay| replay as &dyn PollSensors);
     if let Keys::Windows(window) = keys
-        && partition.is_none()
         && hashes.is_none()
     {
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -390,7 +389,7 @@ async fn explain_dag_once(
     let mut exec_plan = if range_plan {
         match &cone {
             Some(cone) => filter_plan_to_subgraph(
-                barca_compile::planner::plan_from_dag_ranges(dag, &config),
+                barca_compile::planner::plan_from_dag_ranges_narrowed(dag, &config, partition),
                 cone,
             ),
             None => barca_compile::targets::plan_for_targets_ranges(
@@ -398,7 +397,7 @@ async fn explain_dag_once(
                 &target_ids,
                 &config,
                 command_label,
-                None,
+                partition,
             ),
         }
     } else {
@@ -416,7 +415,7 @@ async fn explain_dag_once(
         .flat_map(|phase| &phase.streams)
         .flat_map(|stream| &stream.steps)
         .any(|step| step.partition_range.is_some());
-    let stream_bases = range_plan.then(|| stream::plan(dag, &exec_plan)).flatten();
+    let mut stream_bases = range_plan.then(|| stream::plan(dag, &exec_plan)).flatten();
     if has_ranges && stream_bases.is_none() {
         if let Some((_, stopped)) = &by_window {
             stopped.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -425,10 +424,24 @@ async fn explain_dag_once(
             "static ranges require the held predictor for this plan".into(),
         ));
     }
+    let static_domains = match partition {
+        Some(selection) if range_plan => stream::StaticDomains::build(dag, &exec_plan, selection)?,
+        _ => stream::StaticDomains::default(),
+    };
     let mut narrowing = match partition {
+        Some(selection) if range_plan => Some(selection.apply_ranges(
+            dag,
+            &mut exec_plan,
+            &target_ids,
+            |base, range| static_domains.range(base, range),
+        )?),
         Some(selection) => Some(selection.apply(dag, &mut exec_plan, &target_ids)?),
         None => None,
     };
+    if let Some(bases) = &mut stream_bases {
+        let planned: std::collections::HashSet<&str> = exec_plan.step_ids().collect();
+        bases.retain(|base| planned.contains(base.as_str()));
+    }
     if let Some(phases) = phases {
         *phases = exec_plan.phases.len();
     }
@@ -549,6 +562,9 @@ async fn explain_dag_once(
         }
         _ => None,
     };
+    if let Some(streamed) = streamed.as_mut() {
+        streamed.select(partition, static_domains);
+    }
     if let Some(streamed) = &streamed {
         state.streamed = streamed.bases().clone();
         state.uniform_refresh = !matches!(&policy, CachePolicy::RefreshSelective { names, .. }
@@ -1416,7 +1432,17 @@ async fn predict_streamed_with(
             continue;
         }
         match streamed.expand(ctx.dag, step, ctx.all_outputs)? {
-            Ok(()) => expanded.push(base.to_string()),
+            Ok(()) => {
+                if let Some(narrowing) = ctx.narrowing.as_deref_mut()
+                    && let Some((selected, total)) = streamed.counts(base)
+                {
+                    narrowing.counted_domain(base, selected, total);
+                }
+                if streamed.omit_empty_selection(base) {
+                    ctx.state.streamed.remove(base);
+                }
+                expanded.push(base.to_string());
+            }
             Err(message) => {
                 ctx.steps
                     .push(unknown_report(ctx.dag, base, "partitions_unknown", message));
@@ -1426,7 +1452,7 @@ async fn predict_streamed_with(
             }
         }
     }
-    let items = streamed.order(ctx.dag, ready, &expanded, ctx.pool_size);
+    let items = streamed.order(ctx.dag, ready, &expanded, ctx.pool_size)?;
     // The steps planned with their keys are registered as an expanded phase's are.
     let planned: Vec<barca_compile::planner::StreamStep> = items
         .iter()

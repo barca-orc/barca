@@ -8,10 +8,14 @@ use crate::source_index::{Entry, SourceIndex};
 use barca_model::{BarcaError, PartitionKey};
 use std::sync::{Arc, Mutex};
 
+mod selection;
+
 pub struct SourceDomain {
     dimensions: Vec<(String, Arc<SourceIndex>)>,
     strides: Vec<usize>,
     len: usize,
+    physical_len: usize,
+    selection: Option<Arc<selection::Selection>>,
     current: Mutex<Vec<Option<(usize, Entry)>>>,
 }
 
@@ -41,7 +45,64 @@ impl SourceDomain {
             dimensions,
             strides,
             len,
+            physical_len: len,
+            selection: None,
         })
+    }
+
+    /// Filter coordinates on private disk; only one coordinate is constructed at a time.
+    pub fn select(&self, mut keep: impl FnMut(&PartitionKey) -> bool) -> Result<Self, BarcaError> {
+        let selected =
+            selection::Selection::build((0..self.len).filter_map(|at| match self.key(at) {
+                Ok(key) if keep(&key) => Some(self.ordinal(at)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            }))?;
+        Ok(Self {
+            dimensions: self.dimensions.clone(),
+            strides: self.strides.clone(),
+            len: selected.len,
+            physical_len: self.physical_len,
+            selection: Some(Arc::new(selected)),
+            current: Mutex::new(vec![None; self.dimensions.len()]),
+        })
+    }
+
+    /// An empty selection need not enumerate a product whose axes already prove no match.
+    pub fn select_none(&self) -> Result<Self, BarcaError> {
+        Ok(Self {
+            dimensions: self.dimensions.clone(),
+            strides: self.strides.clone(),
+            len: 0,
+            physical_len: self.physical_len,
+            selection: Some(Arc::new(selection::Selection::build(std::iter::empty())?)),
+            current: Mutex::new(vec![None; self.dimensions.len()]),
+        })
+    }
+
+    fn ordinal(&self, at: usize) -> Result<usize, BarcaError> {
+        match &self.selection {
+            Some(selected) => selected.at(at),
+            None => Ok(at),
+        }
+    }
+
+    /// Map a chunk of the unfiltered envelope into selected ordinal space.
+    pub fn projected_range(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Result<std::ops::Range<usize>, BarcaError> {
+        if range.end > self.physical_len || range.start > range.end {
+            return Err(invalid("range outside domain"));
+        }
+        match &self.selection {
+            Some(selected) => Ok(selected.before(range.start)?..selected.before(range.end)?),
+            None => Ok(range),
+        }
+    }
+
+    pub fn envelope_len(&self) -> usize {
+        self.physical_len
     }
 
     pub fn len(&self) -> usize {
@@ -60,7 +121,7 @@ impl SourceDomain {
         else {
             return Err(invalid("dimension outside domain"));
         };
-        let ordinal = position / stride % source.len();
+        let ordinal = self.ordinal(position)? / stride % source.len();
         let mut current = self
             .current
             .lock()
@@ -95,7 +156,11 @@ impl SourceDomain {
 
     /// Equal positions mean equal keys only when names and source snapshots are shared.
     pub fn same_as(&self, other: &Self) -> bool {
-        self.dimensions.len() == other.dimensions.len()
+        (match (&self.selection, &other.selection) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }) && self.dimensions.len() == other.dimensions.len()
             && self.dimensions.iter().zip(&other.dimensions).all(
                 |((name, source), (other_name, other_source))| {
                     name == other_name && Arc::ptr_eq(source, other_source)
@@ -143,6 +208,58 @@ mod tests {
         }
         assert!(domain.key(domain.len()).is_err());
         assert!(domain.entry(2, 0).is_err());
+    }
+
+    #[test]
+    fn sparse_coordinates_preserve_order_and_original_chunk_boundaries() {
+        let domain = SourceDomain::new(vec![
+            ("a".into(), source(&["z", "a", "m"])),
+            ("b".into(), source(&["2", "1", "0"])),
+        ])
+        .unwrap();
+        let selected = domain
+            .select(|key| {
+                (key["a"] == "z" && key["b"] == "1") || (key["a"] == "m" && key["b"] == "2")
+            })
+            .unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected.envelope_len(), 9);
+        assert_eq!(selected.key(0).unwrap().suffix(), "a=z,b=1");
+        assert_eq!(selected.key(1).unwrap().suffix(), "a=m,b=2");
+        assert_eq!(selected.projected_range(0..3).unwrap(), 0..1);
+        assert_eq!(selected.projected_range(3..6).unwrap(), 1..1);
+        assert_eq!(selected.projected_range(6..9).unwrap(), 1..2);
+        assert!(!selected.same_as(&domain));
+        assert!(selected.same_as(&selected));
+        assert!(selected.key(2).is_err());
+        assert!(selected.projected_range(0..10).is_err());
+        let empty = domain.select(|_| false).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.projected_range(0..9).unwrap(), 0..0);
+        let duplicate = SourceDomain::new(vec![("a".into(), source(&["z", "a", "z"]))])
+            .unwrap()
+            .select(|key| key["a"] == "z")
+            .unwrap();
+        assert_eq!(duplicate.len(), 2);
+        assert_eq!(duplicate.key(0).unwrap(), duplicate.key(1).unwrap());
+        assert_eq!(duplicate.projected_range(1..3).unwrap(), 1..2);
+    }
+
+    #[test]
+    fn selected_ordinals_cross_index_pages_without_losing_physical_positions() {
+        let source =
+            Arc::new(SourceIndex::from_keys((0..10_000).map(|at| at.to_string())).unwrap());
+        let domain = SourceDomain::new(vec![("k".into(), source)]).unwrap();
+        let selected = domain
+            .select(|key| key["k"].parse::<usize>().unwrap() % 2 == 0)
+            .unwrap();
+        assert_eq!(selected.len(), 5000);
+        assert_eq!(selected.key(4096).unwrap()["k"], "8192");
+        assert_eq!(selected.key(4999).unwrap()["k"], "9998");
+        assert_eq!(selected.projected_range(4095..8193).unwrap(), 2048..4097);
+        let empty = domain.select_none().unwrap();
+        assert_eq!(empty.envelope_len(), 10_000);
+        assert_eq!(empty.projected_range(0..10_000).unwrap(), 0..0);
     }
 
     #[test]

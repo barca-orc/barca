@@ -46,7 +46,8 @@ pub(crate) struct Node {
     /// source that passes each key its value is no longer an input).
     template: StreamStep,
     /// Sorted dimensions and source snapshots; product keys are read by ordinal.
-    keys: barca_store::source_domain::SourceDomain,
+    keys: Arc<barca_store::source_domain::SourceDomain>,
+    original_count: usize,
     bindings: Vec<Option<Binding>>,
     literal: bool,
     /// Digests committed across windows; complete indexes never read unwritten slots.
@@ -431,9 +432,102 @@ struct Marks {
     first: Option<(usize, String, String)>,
 }
 
+/// Static selected domains are resolved before plan narrowing, so empty chunks/phases and
+/// usage errors keep the ordinary planner's timing and shape.
+#[derive(Default)]
+pub(crate) struct StaticDomains {
+    pub(crate) domains: HashMap<String, Arc<barca_store::source_domain::SourceDomain>>,
+}
+impl StaticDomains {
+    pub(crate) fn build(
+        dag: &Dag,
+        plan: &ExecutionPlan,
+        selection: &barca_compile::selection::PartitionSelection,
+    ) -> Result<Self, BarcaError> {
+        let mut result = Self::default();
+        let mut axes = HashMap::new();
+        for step in plan
+            .phases
+            .iter()
+            .flat_map(|phase| &phase.streams)
+            .flat_map(|stream| &stream.steps)
+        {
+            let base = step.step_id.base_id();
+            if step.partition_range.is_none() || result.domains.contains_key(base) {
+                continue;
+            }
+            let node = dag.get_node(base).expect("planned node");
+            let sizes = selection.static_axis_sizes(&node.decl.partitions);
+            let filter = literal_axes(dag, base)
+                .iter()
+                .any(|(dim, values)| sizes[dim.as_str()] != values.len());
+            let mut sources = Vec::new();
+            for (dim, values) in literal_axes(dag, base) {
+                let digest =
+                    barca_store::source_index::SourceIndex::keys_digest(literal_keys(values));
+                let key = (digest, if filter { dim.clone() } else { String::new() });
+                let source = match axes.get(&key) {
+                    Some(source) => Arc::clone(source),
+                    None => {
+                        let source = barca_store::source_index::SourceIndex::from_keys(
+                            literal_keys(values),
+                        )?;
+                        let source = if filter && let Some(selected) = selection.dimensions.get(dim)
+                        {
+                            source.project_keys(selected)?
+                        } else {
+                            source
+                        };
+                        let source = Arc::new(source);
+                        axes.insert(key, source.clone());
+                        source
+                    }
+                };
+                sources.push((dim.clone(), source));
+            }
+            let domain = barca_store::source_domain::SourceDomain::new(sources)?;
+            let no_match = literal_axes(dag, base).iter().any(|(dim, values)| {
+                selection.dimensions.get(*dim).is_some_and(|selected| {
+                    !literal_keys(values).any(|value| selected.contains(&value))
+                })
+            });
+            let domain = if no_match {
+                domain.select_none()?
+            } else if selection.exact_keys().is_some()
+                && domain
+                    .dimensions()
+                    .any(|(dim, _)| selection.dimensions.contains_key(dim))
+            {
+                domain.select(|key| selection.matches(key))?
+            } else {
+                domain
+            };
+            result.domains.insert(base.to_string(), Arc::new(domain));
+        }
+        Ok(result)
+    }
+    pub(crate) fn range(
+        &self,
+        base: &str,
+        range: std::ops::Range<usize>,
+    ) -> Result<std::ops::Range<usize>, BarcaError> {
+        self.domains[base].projected_range(range)
+    }
+}
+
+struct ProjectedAxis {
+    source: Arc<barca_store::source_index::SourceIndex>,
+    dimension: String,
+    selected: Arc<barca_store::source_index::SourceIndex>,
+    original_count: usize,
+}
+
 /// The streamed nodes of one prediction.
 pub(crate) struct Streamed {
     window: usize,
+    selection: Option<barca_compile::selection::PartitionSelection>,
+    static_domains: StaticDomains,
+    projected: Vec<ProjectedAxis>,
     bases: HashSet<String>,
     nodes: HashMap<String, Node>,
     digests: barca_store::digest_slots::DigestSlots,
@@ -467,6 +561,9 @@ impl Streamed {
     pub(crate) fn new(bases: HashSet<String>, window: usize, stopped: Arc<AtomicBool>) -> Self {
         Self {
             window: window.max(1),
+            selection: None,
+            static_domains: StaticDomains::default(),
+            projected: Vec::new(),
             bases,
             nodes: HashMap::new(),
             digests: Default::default(),
@@ -484,6 +581,37 @@ impl Streamed {
             windows: 0,
             hashes: 0,
         }
+    }
+
+    pub(crate) fn select(
+        &mut self,
+        selection: Option<&barca_compile::selection::PartitionSelection>,
+        domains: StaticDomains,
+    ) {
+        self.selection = selection.cloned();
+        self.static_domains = domains;
+    }
+
+    /// Sparse filtering removes nonempty chunks entirely; an originally empty source
+    /// instead retains the ordinary no-keys placeholder. Only the former loses registration.
+    pub(crate) fn omit_empty_selection(&mut self, base: &str) -> bool {
+        if self
+            .nodes
+            .get(base)
+            .is_some_and(|node| node.len() == 0 && node.keys.envelope_len() > 0)
+        {
+            self.bases.remove(base);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn counts(&self, base: &str) -> Option<(usize, usize)> {
+        self.nodes
+            .get(base)
+            .filter(|node| !node.literal)
+            .map(|node| (node.len(), node.original_count))
     }
 
     pub(crate) fn positions(&self, capacity: usize) -> Result<Bits, BarcaError> {
@@ -659,7 +787,9 @@ impl Streamed {
         let mut sources = Vec::new();
         let mut bindings = Vec::new();
         let mut inputs = step.inputs.clone();
-        if literal {
+        let prebuilt = self.static_domains.domains.get(&base).cloned();
+        let mut original_count = 1usize;
+        if literal && prebuilt.is_none() {
             for (dim, values) in literal_axes(dag, &base) {
                 let digest =
                     barca_store::source_index::SourceIndex::keys_digest(literal_keys(values));
@@ -678,6 +808,9 @@ impl Streamed {
             }
             // Static dimensions take precedence in the existing planner, including when
             // a declaration also contains derived dimensions. Preserve that behavior.
+            dims.clear();
+        }
+        if literal {
             dims.clear();
         }
         for (dim, source_name) in dims {
@@ -710,6 +843,47 @@ impl Streamed {
                     keys
                 }
             };
+            let mut count = keys.len();
+            let keys = if let Some(selected) = self
+                .selection
+                .as_ref()
+                .and_then(|selection| selection.dimensions.get(dim))
+            {
+                if let Some(projected) = self.projected.iter().find(|projected| {
+                    projected.dimension == *dim && Arc::ptr_eq(&projected.source, &keys)
+                }) {
+                    count = projected.original_count;
+                    projected.selected.clone()
+                } else {
+                    let projected = if keys.is_keyed() && keys.has_repeated_key() {
+                        match barca_store::source_index::SourceIndex::read_projected(
+                            barca_model::packs::open(&oref.path)?,
+                            selected,
+                        )? {
+                            Ok((original, projected)) => {
+                                count = original;
+                                projected
+                            }
+                            Err(why) => {
+                                return Ok(Err(dispatch::source_unreadable(source_name, &why)));
+                            }
+                        }
+                    } else {
+                        keys.project_keys(selected)?
+                    };
+                    let projected = Arc::new(projected);
+                    self.projected.push(ProjectedAxis {
+                        source: keys,
+                        dimension: dim.clone(),
+                        selected: projected.clone(),
+                        original_count: count,
+                    });
+                    projected
+                }
+            } else {
+                keys
+            };
+            original_count = original_count.saturating_mul(count);
             let inherited = dag
                 .get_node(&base)
                 .is_some_and(|n| n.decl.inherited_partitions.contains(dim));
@@ -735,7 +909,27 @@ impl Streamed {
                 param,
             }));
         }
-        let keys = barca_store::source_domain::SourceDomain::new(sources)?;
+        let keys = match prebuilt {
+            Some(keys) => keys,
+            None => {
+                let domain = barca_store::source_domain::SourceDomain::new(sources)?;
+                let domain = if self.selection.as_ref().is_some_and(|selection| {
+                    selection.exact_keys().is_some()
+                        && domain
+                            .dimensions()
+                            .any(|(dim, _)| selection.dimensions.contains_key(dim))
+                }) {
+                    domain.select(|key| self.selection.as_ref().unwrap().matches(key))?
+                } else {
+                    domain
+                };
+                Arc::new(domain)
+            }
+        };
+        if literal {
+            bindings = (0..keys.dimensions().count()).map(|_| None).collect();
+        }
+
         let mut template = step.with_keys(Vec::new());
         template.inputs = inputs;
         template.pending_partitions = HashMap::new();
@@ -752,6 +946,7 @@ impl Streamed {
                 lost: self.positions.allocate(keys.len())?,
                 will_run: self.positions.allocate(keys.len())?,
                 keys,
+                original_count,
                 checked: false,
                 stale: RootSlots::default(),
                 refreshed: RootSlots::default(),
@@ -770,7 +965,7 @@ impl Streamed {
         phase: &'p Phase,
         expanded: &[String],
         pool_size: usize,
-    ) -> Vec<Item<'p>> {
+    ) -> Result<Vec<Item<'p>>, BarcaError> {
         let mut units: Vec<(Vec<Item<'p>>, usize)> = Vec::new();
         let passthrough: Vec<Item<'p>> = phase
             .streams
@@ -799,7 +994,10 @@ impl Streamed {
             if self.nodes.get(base).is_some_and(|node| node.literal) {
                 continue;
             }
-            let total = self.nodes.get(base).map_or(0, Node::len);
+            let total = self
+                .nodes
+                .get(base)
+                .map_or(0, |node| node.keys.envelope_len());
             if total == 0 {
                 let chunk = Item::Chunk {
                     base: base.clone(),
@@ -810,11 +1008,16 @@ impl Streamed {
             }
             let mut start = 0;
             for size in dispatch::chunk_sizes(total, pool_size) {
-                let chunk = Item::Chunk {
-                    base: base.clone(),
-                    range: start..start + size,
-                };
-                units.push((vec![chunk], size));
+                let range = self.nodes[base].keys.projected_range(start..start + size)?;
+                if !range.is_empty() {
+                    units.push((
+                        vec![Item::Chunk {
+                            base: base.clone(),
+                            range: range.clone(),
+                        }],
+                        range.len(),
+                    ));
+                }
                 start += size;
             }
         }
@@ -839,7 +1042,7 @@ impl Streamed {
         // Stable: the chunks of one node stay in stream order.
         order.sort_by_key(|&i| ranks[i]);
         let mut slots: Vec<Option<Item<'p>>> = items.drain(..).map(Some).collect();
-        order.into_iter().filter_map(|i| slots[i].take()).collect()
+        Ok(order.into_iter().filter_map(|i| slots[i].take()).collect())
     }
 
     /// The ordinary explanation parses display ids. Preserve its direct/aligned/whole
