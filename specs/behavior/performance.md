@@ -82,7 +82,7 @@ about half a minute and the cold one about a quarter. The reference measurements
 | Inspection (#656): a sensor and two partitioned assets of 20,000 keys each, run, run again unchanged, then `barca status --json` by a new process, as recorded and again with one artifact of the last asset deleted: the read reports every key (the deleted one as missing) without expanding the domain (no `dry run: phase` in `BARCA_TRACE_TIMING`'s output) | counted: both reads | both reads on the change; 0.56.0 expanded every key once an artifact was missing |
 | Same reads, the peak memory of the process and its children | <32,768 KiB | 22,608-24,752 KiB over three runs of the check, `fast` and release wheels (2026-12-04, load 11-40; the same at 200,000 keys: 20,732-22,660 KiB); 0.56.0: 42,384 KiB as recorded and 151,132 KiB with the artifact deleted (1,191,900 KiB at 200,000 keys) |
 | Same reads, the backstop: wall time | <3,000 ms | 196-280 ms; 0.56.0: 280 ms and 729 ms |
-| Prediction over many keys (#656): the same project after the code of the last asset is edited, `barca status --json` and `barca get --dry-run --json` by a new process each: both report every key of the edited asset as one that would run, and neither holds the keys (`dry run: decided (N keys held, W windows)` in `BARCA_TRACE_TIMING`'s output: the steps registered one by one, and the windows the keys were decided in) | counted: at most 16 held, at least 1 window, both reads | 1 held (the sensor) and 16 windows in both; 0.57.0 held 40,001 |
+| Prediction over many keys (#656): the same project after the code of the last asset is edited, `barca status --json` and `barca get --dry-run --json` by a new process each: both report every key of the edited asset as one that would run, and neither holds the keys (`dry run: decided (N keys held, W windows, H run hashes after a window)` in `BARCA_TRACE_TIMING`'s output: the steps registered one by one, and the windows the keys were decided in) | counted: at most 16 held, at least 1 window, both reads | 1 held (the sensor) and 16 windows in both; 0.57.0 held 40,001 |
 | Same two reads, the peak memory of the process and its children | <65,536 KiB | 24,916-27,036 KiB (`status`) and 39,872-42,396 KiB (dry run) over three runs of the check, `fast` and release builds (2026-12-05, load 24-45); 0.57.0: 86,324 and 109,060 KiB |
 | Same two reads, the backstop: wall time | <3,000 ms | 199-454 ms; 0.57.0: 229-384 ms |
 | Cold run over many keys (the `incremental_dag` pipeline: two keyed steps in calls of 1,000 keys and one step that reads them all), 4 workers, from scratch at 5,000 and at 50,000 keys: what the coordinator's peak grows by between the two, per step the larger run has more of | <3.8 KiB a step | 3.03-3.17 KiB (2026-12-04, `release` build, load 7); 4.62-4.76 KiB on 0.56.0 |
@@ -253,23 +253,23 @@ grows with the keys, about 4 microseconds each (one hash and one lookup of the r
 a key): 1.5 to 1.6 s of a 2.1 to 3.3 s command at 400,000 keys.
 
 A node is decided by window when it has one `partitions_from` dimension, is an asset or a
-task without `cutoff=True` or a folded output, and what it reads and what reads it is either
+task without `cutoff=True`, `freshness=Manual()` or a folded output, and what it reads and what reads it is either
 unpartitioned or a node over the same keys. A step that reads such a node whole (`collect()`)
 is hashed against every key of it: the run hashes of that node (about 0.25 KB a key) are held
 while that step's phase is decided, and released. The prediction holds every key, as before:
 
 - for any other shape (a static or multi-dimensional partition, a partitioned node that
-  reads a partitioned node of another dimension or source, a cutoff asset), for the whole
+  reads a partitioned node of another dimension or source, a partitioned cutoff or Manual asset), for the whole
   plan: one such node and every node of the plan is held;
 - with `--refresh`, `--partition`, `--poll-sensors`, a pin set by a user, or a server's
   ledger (`[server]`);
 - where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
   outside the compact read), `barca sql`'s membership, `barca get --cached`;
-- when a window meets something it does not add up (a source that repeats a key): the
+- when a window meets something it does not add up (a source that repeats a key, or a key whose display id cannot be parsed back to the same key): the
   prediction starts again holding every key, and reports the same.
 
-With a remote store a `partitions_from` node below a sensor is reported `partitions_unknown`
-by a local `status` or dry run (the sensor's recorded value is named by a store URI), so
+With a remote store a `partitions_from` node below a sensor or asset source is reported `partitions_unknown`
+by a local `status` or dry run (the source's recorded value is named by a store URI), so
 nothing is expanded there; that is the behavior before this change too.
 
 The two predictions are compared on one project by `python/tests/test_predict_windows.py`

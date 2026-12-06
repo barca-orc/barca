@@ -125,25 +125,30 @@ def scrub(value):
     return value
 
 
-def read(project: Path, args: tuple[str, ...], pool: str, window: str) -> tuple[dict, int]:
-    """One command; its document and the windows it decided keys in."""
+def read(
+    project: Path, args: tuple[str, ...], pool: str, window: str, stops: bool = False
+) -> tuple[dict, int]:
+    """One command; its document and the windows it decided keys in. `stops` where the
+    windows are expected to give up and the prediction to start again holding every key."""
     env = clean_env(BARCA_POOL_SIZE=pool, BARCA_TRACE_TIMING="1", BARCA_TEST_PREDICT_WINDOW=window)
     proc = barca(project, *args, env=env)
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
-    assert "windows stopped" not in proc.stderr, proc.stderr[-4000:]
-    windows = re.findall(r"dry run: decided \(\d+ keys held, (\d+) windows\)", proc.stderr)
+    if window != "0" and not stops:
+        assert "windows stopped" not in proc.stderr, proc.stderr[-4000:]
+    windows = re.findall(r"dry run: decided \(\d+ keys held, (\d+) windows,", proc.stderr)
     return scrub(json.loads(proc.stdout)), sum(int(n) for n in windows)
 
 
-def same(project: Path, commands=COMMANDS, windowed: bool = True) -> None:
+def same(project: Path, commands=COMMANDS, windowed: bool = True, stops: bool = False) -> None:
     """Every command prints by window what it prints holding every key. `windowed` is false
-    where the keys cannot be read at all (a source whose file is gone)."""
+    where the keys cannot be read at all (a source whose file is gone), `stops` where the
+    windows may give up on the way."""
     for args in commands:
         for pool, sizes in WINDOWS.items():
             held, none = read(project, args, pool, "0")
             assert none == 0, args
             for size in sizes:
-                found, windows = read(project, args, pool, size)
+                found, windows = read(project, args, pool, size, stops)
                 assert windows > 0 or not windowed, (args, pool, size)
                 assert found == held, (args, pool, size)
 
@@ -296,3 +301,89 @@ def test_what_runs_reads_results_whose_files_are_gone(project, old, new):
 def test_every_result_file_gone(project):
     shutil.rmtree(project / ".barca" / "artifacts")
     same(project, windowed=False)
+
+
+ODD_KEYS = """
+from barca import asset, collect, partitions_from
+
+
+@asset
+def source() -> list:
+    return ["x]", "k=1,k=2", "a[b", "plain", "p=q"]
+
+
+@asset(partitions={"k": partitions_from(source)})
+def first(k: str) -> str:
+    return k
+
+
+@asset(partitions={"k": partitions_from(first)})
+def second(k: str, first: str) -> str:
+    return first + "!"
+"""
+
+
+def test_keys_a_step_id_does_not_read_back(tmp_path):
+    """What changed for a key is told from its step id read back, which a key ending in `]`
+    or holding `,name=` is not: such a key is told against every key of its inputs, so a
+    prediction that meets one holds every key. The answer is the same."""
+    project = tmp_path / "odd"
+    project.mkdir()
+    (project / "barca.toml").write_text("")
+    (project / "pipeline.py").write_text(ODD_KEYS)
+    get(project, "pipeline.py")
+    commands = (
+        ("status", "pipeline.py", "--json"),
+        ("get", "pipeline.py", "--dry-run", "--json"),
+    )
+    same(project, commands, windowed=False, stops=True)
+    edit(project, 'first + "!"', 'first + "?"')
+    same(project, commands, windowed=False, stops=True)
+    document, _ = read(project, commands[1], "2", "4096", stops=True)
+    second = next(step for step in document["steps"] if step["id"].endswith(":second"))
+    assert second["changed"] == ["code"]
+    assert all(changed == ["code"] for changed in second["partitions"]["changed"].values())
+
+
+TWO_UNKNOWN = """
+from barca import asset, collect, partitions_from, sensor
+
+
+@sensor()
+def keys():
+    return True, ["a", "b"]
+
+
+@asset(partitions={"k": partitions_from(keys)})
+def zeta(k: str) -> str:
+    return k
+
+
+@asset(partitions={"k": partitions_from(keys)})
+def alpha(k: str) -> str:
+    return k
+
+
+@asset(partitions={"k": partitions_from(keys)})
+def mid(k: str) -> str:
+    return k
+
+
+@asset(inputs={"z": collect(zeta), "m": collect(mid), "a": collect(alpha)})
+def below(z: list, m: list, a: list) -> int:
+    return len(z) + len(m) + len(a)
+"""
+
+
+def test_a_step_below_several_unknown_nodes_names_the_least(tmp_path):
+    """Which input a step is said to depend on does not vary from one process to the next."""
+    project = tmp_path / "unknown"
+    project.mkdir()
+    (project / "barca.toml").write_text("")
+    (project / "pipeline.py").write_text(TWO_UNKNOWN)
+    details = set()
+    for _ in range(8):
+        document, _ = read(project, ("get", "pipeline.py", "--dry-run", "--json"), "2", "0")
+        below = next(step for step in document["steps"] if step["id"].endswith(":below"))
+        details.add(below["detail"])
+    assert details == {"depends on 'alpha', whose partitions are not known until it runs"}

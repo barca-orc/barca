@@ -14,8 +14,8 @@
 //! is followed for these nodes by key position: [`recompute`].
 //!
 //! The decisions are the predictor's own ([`crate::cache::decide_step`] of a step holding one
-//! window's keys); only what is held between them differs. `predict`'s tests compare the two
-//! on the same projects.
+//! window's keys); only what is held between them differs.
+//! `python/tests/test_predict_windows.py` compares the two on the same projects.
 
 use crate::cache::{CacheReader, DecideState};
 use crate::recover::{self, CachedSteps, base_of};
@@ -323,6 +323,8 @@ pub(crate) struct Streamed {
     complete: HashSet<String>,
     /// Windows decided, for the trace.
     pub(crate) windows: usize,
+    /// The most run hashes the prediction held once a window was decided and released.
+    pub(crate) hashes: usize,
 }
 
 impl Streamed {
@@ -338,6 +340,7 @@ impl Streamed {
             held: Vec::new(),
             complete: HashSet::new(),
             windows: 0,
+            hashes: 0,
         }
     }
 
@@ -621,6 +624,7 @@ impl Streamed {
         let node = self.nodes.get_mut(base).expect("found above");
         node.digests[range].copy_from_slice(&digests);
         self.windows += 1;
+        self.hashes = self.hashes.max(state.run_hashes().len());
         Ok(())
     }
 

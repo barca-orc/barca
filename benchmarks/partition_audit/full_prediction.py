@@ -138,10 +138,13 @@ def held(trace: str) -> dict:
     """The steps the prediction registered one by one (a key of a partitioned node it holds
     is one) and the windows it decided the other keys in; `None` from a binary that does not
     say (before #656: every key is held)."""
-    found = re.search(r"dry run: decided \((\d+) keys held, (\d+) windows\)", trace)
+    found = re.search(
+        r"dry run: decided \((\d+) keys held, (\d+) windows(?:, (\d+) run hashes)?", trace
+    )
     return {
         "keys_held": int(found[1]) if found else None,
         "windows": int(found[2]) if found else None,
+        "hashes_after_a_window": int(found[3]) if found and found[3] else None,
     }
 
 

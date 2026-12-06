@@ -69,7 +69,8 @@ pub enum Keys {
 /// The prediction of [`explain_dag_with_keys`] without the keys: the report and the
 /// [`HeldNodes`], which is all `barca status` and the server's read routes use. `keys` says
 /// what is held meanwhile ([`Keys::Windows`] of [`stream::WINDOW`] for a command); the report
-/// is the same either way, which this crate's tests compare.
+/// is the same either way, which `python/tests/test_predict_windows.py` compares on one
+/// project (`BARCA_TEST_PREDICT_WINDOW`).
 #[allow(clippy::too_many_arguments)]
 pub async fn explain_dag_report(
     dag: &Dag,
@@ -524,9 +525,10 @@ async fn explain_dag_once(
     // `scripts/perf-gate.py` reads this line.
     barca_store::text::trace_since(
         &format!(
-            "dry run: decided ({} keys held, {} windows)",
+            "dry run: decided ({} keys held, {} windows, {} run hashes after a window)",
             state.registered_steps(),
-            streamed.as_ref().map_or(0, |s| s.windows)
+            streamed.as_ref().map_or(0, |s| s.windows),
+            streamed.as_ref().map_or(0, |s| s.hashes)
         ),
         t0,
     );
@@ -837,6 +839,192 @@ async fn predict_steps(
     Ok(to_run)
 }
 
+/// The base id of an input (`pipeline.py:a[k=x]` is `pipeline.py:a`).
+fn up_base(up: &str) -> String {
+    up.split('[').next().unwrap_or(up).to_string()
+}
+
+/// A step below a node whose partitions are not known is not known either: reported so, and
+/// `true`. The node named is the least such input, so two predictions name the same one.
+fn partitions_unknown_above(
+    ctx: &mut Prediction<'_>,
+    base: &str,
+    step: &barca_compile::planner::StreamStep,
+) -> bool {
+    let unknown_dep = step
+        .inputs
+        .values()
+        .filter(|up| ctx.unknown_ids.get(&up_base(up)) == Some(&"partitions_unknown"))
+        .min();
+    let Some(up) = unknown_dep else {
+        return false;
+    };
+    ctx.steps.push(unknown_report(
+        ctx.dag,
+        base,
+        "partitions_unknown",
+        format!(
+            "depends on '{}', whose partitions are not known until it runs",
+            short_name(up)
+        ),
+    ));
+    ctx.unknown_ids
+        .insert(base.to_string(), "partitions_unknown");
+    ctx.summary.unknown += 1;
+    true
+}
+
+/// What a prediction cannot tell of a step before it is decided: what it reads whose value
+/// is not known. Each names the least input it applies to.
+struct Above {
+    /// A sensor it reads that has no recorded output.
+    missing_sensor: Option<String>,
+    /// An input whose own run hash is not known.
+    hash_unknown_dep: Option<String>,
+    /// An input that is (or depends on) a cutoff asset that would run, and that asset
+    /// (short names).
+    cutoff_dep: Option<(String, String)>,
+}
+
+impl Above {
+    fn of(
+        ctx: &Prediction<'_>,
+        base: &str,
+        step: &barca_compile::planner::StreamStep,
+        read_sensors: &[&str],
+    ) -> Self {
+        // A node read as it is (a `Manual` or pinned one) is not hashed from its sensors: one
+        // with no recorded output leaves nothing unknown. A run does not even plan the
+        // sensors above a pinned asset.
+        let missing_sensor = read_sensors
+            .iter()
+            .filter(|_| !ctx.state.pinned.contains_key(base))
+            .find(|s| !has_sensor_output(ctx.state, s))
+            .map(|s| s.to_string());
+        let hash_unknown_dep = step
+            .inputs
+            .values()
+            .filter(|up| ctx.hash_unknown.contains(&up_base(up)))
+            .min()
+            .cloned();
+        let cutoff_dep = step
+            .inputs
+            .values()
+            .map(|up| up_base(up))
+            .filter(|up| ctx.cutoff_unknown.contains_key(up))
+            .min()
+            .map(|up| {
+                let root = ctx.cutoff_unknown[&up].clone();
+                (short_name(&up).to_string(), root)
+            });
+        Above {
+            missing_sensor,
+            hash_unknown_dep,
+            cutoff_dep,
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.missing_sensor.is_some()
+            || self.hash_unknown_dep.is_some()
+            || self.cutoff_dep.is_some()
+    }
+
+    /// Records what the step passes to its readers (unless it is `read_as_is`), and, unless
+    /// it is `forced` to run whatever the cache holds, reports its `keys` unknown: `true`
+    /// then, and the step is decided no further.
+    fn reported(
+        &self,
+        ctx: &mut Prediction<'_>,
+        base: &str,
+        read_as_is: bool,
+        forced: bool,
+        keys: usize,
+    ) -> bool {
+        let (missing_sensor, hash_unknown_dep) = (&self.missing_sensor, &self.hash_unknown_dep);
+        if missing_sensor.is_some() || hash_unknown_dep.is_some() {
+            // Under `--poll-sensors`: the sensor was evaluated and failed, here or above.
+            let failed = match (missing_sensor, hash_unknown_dep) {
+                (Some(s), _) => ctx.evaluated.get(s).is_some_and(|e| e.error.is_some()),
+                (None, Some(up)) => ctx.failed_below.contains(&up_base(up)),
+                (None, None) => false,
+            };
+            if !read_as_is {
+                ctx.hash_unknown.insert(base.to_string());
+                if failed {
+                    ctx.failed_below.insert(base.to_string());
+                }
+            }
+            if !forced {
+                let detail = match (missing_sensor, hash_unknown_dep) {
+                    (Some(s), _) if failed => format!(
+                        "reads sensor '{}', which failed when it was evaluated: a run would \
+                         stop there",
+                        short_name(s)
+                    ),
+                    (None, Some(up)) if failed => format!(
+                        "depends on '{}', whose inputs include a sensor that failed when it \
+                         was evaluated",
+                        short_name(up)
+                    ),
+                    (Some(s), _) => format!(
+                        "reads sensor '{}', which has no recorded output: its value is \
+                                 not known until it runs",
+                        short_name(s)
+                    ),
+                    (None, Some(up)) => format!(
+                        "depends on '{}', whose inputs include a sensor with no \
+                                 recorded output",
+                        short_name(up)
+                    ),
+                    (None, None) => unreachable!(),
+                };
+                // A partitioned step split across streams is one line.
+                let reason = if failed {
+                    "sensor_failed"
+                } else {
+                    "sensor_output_unknown"
+                };
+                if !ctx.steps.iter().any(|r| r.id == base) {
+                    ctx.steps
+                        .push(unknown_report(ctx.dag, base, reason, detail));
+                }
+                ctx.unknown_ids.insert(base.to_string(), reason);
+                ctx.summary.unknown += keys.max(1);
+                return true;
+            }
+        }
+        // It reads a cutoff asset that would run, or depends on one (#628): whether it runs
+        // depends on the bytes that asset writes, which only running it tells.
+        if let Some((up, root)) = &self.cutoff_dep {
+            if !read_as_is {
+                ctx.cutoff_unknown.insert(base.to_string(), root.clone());
+            }
+            if !forced {
+                let detail = if up == root {
+                    format!(
+                        "reads '{root}' (cutoff=True), which would run first: this step runs \
+                         only if it writes different bytes"
+                    )
+                } else {
+                    format!(
+                        "depends on '{up}', which runs only if '{root}' (cutoff=True) writes \
+                         different bytes"
+                    )
+                };
+                if !ctx.steps.iter().any(|r| r.id == base) {
+                    ctx.steps
+                        .push(unknown_report(ctx.dag, base, "cutoff_pending", detail));
+                }
+                ctx.unknown_ids.insert(base.to_string(), "cutoff_pending");
+                ctx.summary.unknown += keys.max(1);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Decide one step as planned (a node, or a chunk of a partitioned node's keys) and report
 /// it. A step that would run joins `to_run`.
 async fn predict_step(
@@ -845,24 +1033,7 @@ async fn predict_step(
     to_run: &mut Vec<barca_compile::planner::StreamStep>,
 ) -> Result<(), BarcaError> {
     let base = step.step_id.base_id();
-    let up_base = |up: &str| up.split('[').next().unwrap_or(up).to_string();
-    let unknown_dep = step
-        .inputs
-        .values()
-        .find(|up| ctx.unknown_ids.get(&up_base(up)) == Some(&"partitions_unknown"));
-    if let Some(up) = unknown_dep {
-        ctx.steps.push(unknown_report(
-            ctx.dag,
-            base,
-            "partitions_unknown",
-            format!(
-                "depends on '{}', whose partitions are not known until it runs",
-                short_name(up)
-            ),
-        ));
-        ctx.unknown_ids
-            .insert(base.to_string(), "partitions_unknown");
-        ctx.summary.unknown += 1;
+    if partitions_unknown_above(ctx, base, step) {
         return Ok(());
     }
 
@@ -871,24 +1042,7 @@ async fn predict_step(
     // A node read as it is (a `Manual` or pinned one) is not hashed from its sensors: one
     // with no recorded output leaves nothing unknown. A run does not even plan the
     // sensors above a pinned asset.
-    let missing_sensor = read_sensors
-        .iter()
-        .filter(|_| !ctx.state.pinned.contains_key(base))
-        .find(|s| !has_sensor_output(ctx.state, s))
-        .map(|s| s.to_string());
-    let hash_unknown_dep = step
-        .inputs
-        .values()
-        .find(|up| ctx.hash_unknown.contains(&up_base(up)))
-        .cloned();
-    // The first input that is (or depends on) a cutoff asset that would run, and that
-    // asset (short names).
-    let cutoff_dep = step.inputs.values().find_map(|up| {
-        let up = up_base(up);
-        ctx.cutoff_unknown
-            .get(&up)
-            .map(|root| (short_name(&up).to_string(), root.clone()))
-    });
+    let above = Above::of(ctx, base, step, &read_sensors);
 
     let (step, decision) = decide_step(ctx.dag, ctx.policy, ctx.cache, ctx.state, step).await?;
     // The status prediction: a `Manual` or pinned node is decided on its own, and what
@@ -924,84 +1078,8 @@ async fn predict_step(
             ..
         }
     );
-    if missing_sensor.is_some() || hash_unknown_dep.is_some() {
-        // Under `--poll-sensors`: the sensor was evaluated and failed, here or above.
-        let failed = match (&missing_sensor, &hash_unknown_dep) {
-            (Some(s), _) => ctx.evaluated.get(s).is_some_and(|e| e.error.is_some()),
-            (None, Some(up)) => ctx.failed_below.contains(&up_base(up)),
-            (None, None) => false,
-        };
-        if !read_as_is {
-            ctx.hash_unknown.insert(base.to_string());
-            if failed {
-                ctx.failed_below.insert(base.to_string());
-            }
-        }
-        if !forced {
-            let detail = match (&missing_sensor, &hash_unknown_dep) {
-                (Some(s), _) if failed => format!(
-                    "reads sensor '{}', which failed when it was evaluated: a run would \
-                     stop there",
-                    short_name(s)
-                ),
-                (None, Some(up)) if failed => format!(
-                    "depends on '{}', whose inputs include a sensor that failed when it \
-                     was evaluated",
-                    short_name(up)
-                ),
-                (Some(s), _) => format!(
-                    "reads sensor '{}', which has no recorded output: its value is \
-                             not known until it runs",
-                    short_name(s)
-                ),
-                (None, Some(up)) => format!(
-                    "depends on '{}', whose inputs include a sensor with no \
-                             recorded output",
-                    short_name(up)
-                ),
-                (None, None) => unreachable!(),
-            };
-            // A partitioned step split across streams is one line.
-            let reason = if failed {
-                "sensor_failed"
-            } else {
-                "sensor_output_unknown"
-            };
-            if !ctx.steps.iter().any(|r| r.id == base) {
-                ctx.steps
-                    .push(unknown_report(ctx.dag, base, reason, detail));
-            }
-            ctx.unknown_ids.insert(base.to_string(), reason);
-            ctx.summary.unknown += step.partition_keys.len().max(1);
-            return Ok(());
-        }
-    }
-    // It reads a cutoff asset that would run, or depends on one (#628): whether it runs
-    // depends on the bytes that asset writes, which only running it tells.
-    if let Some((up, root)) = cutoff_dep {
-        if !read_as_is {
-            ctx.cutoff_unknown.insert(base.to_string(), root.clone());
-        }
-        if !forced {
-            let detail = if up == root {
-                format!(
-                    "reads '{root}' (cutoff=True), which would run first: this step runs \
-                     only if it writes different bytes"
-                )
-            } else {
-                format!(
-                    "depends on '{up}', which runs only if '{root}' (cutoff=True) writes \
-                     different bytes"
-                )
-            };
-            if !ctx.steps.iter().any(|r| r.id == base) {
-                ctx.steps
-                    .push(unknown_report(ctx.dag, base, "cutoff_pending", detail));
-            }
-            ctx.unknown_ids.insert(base.to_string(), "cutoff_pending");
-            ctx.summary.unknown += step.partition_keys.len().max(1);
-            return Ok(());
-        }
+    if above.reported(ctx, base, read_as_is, forced, step.partition_keys.len()) {
+        return Ok(());
     }
     // A cutoff asset that would run: what reads it is unknown until it has (#628).
     let runs_any = match &decision {
@@ -1346,45 +1424,13 @@ async fn predict_chunk(
     };
     // The node's step with no key: what does not depend on the keys reads this.
     let probe = node.window_step(range.start..range.start);
-    let up_base = |up: &str| up.split('[').next().unwrap_or(up).to_string();
-    let unknown_dep = probe
-        .inputs
-        .values()
-        .find(|up| ctx.unknown_ids.get(&up_base(up)) == Some(&"partitions_unknown"));
-    if let Some(up) = unknown_dep {
-        ctx.steps.push(unknown_report(
-            ctx.dag,
-            base,
-            "partitions_unknown",
-            format!(
-                "depends on '{}', whose partitions are not known until it runs",
-                short_name(up)
-            ),
-        ));
-        ctx.unknown_ids
-            .insert(base.to_string(), "partitions_unknown");
-        ctx.summary.unknown += 1;
+    if partitions_unknown_above(ctx, base, &probe) {
         return Ok(());
     }
     let read_sensors = sensor_inputs(ctx.dag, &probe);
-    let missing_sensor = read_sensors
-        .iter()
-        .filter(|_| !ctx.state.pinned.contains_key(base))
-        .find(|s| !has_sensor_output(ctx.state, s))
-        .map(|s| s.to_string());
-    let hash_unknown_dep = probe
-        .inputs
-        .values()
-        .find(|up| ctx.hash_unknown.contains(&up_base(up)))
-        .cloned();
-    let cutoff_dep = probe.inputs.values().find_map(|up| {
-        let up = up_base(up);
-        ctx.cutoff_unknown
-            .get(&up)
-            .map(|root| (short_name(&up).to_string(), root.clone()))
-    });
+    let above = Above::of(ctx, base, &probe, &read_sensors);
     // A chunk reported unknown below says nothing of its keys: what changed is not asked.
-    let unknown = missing_sensor.is_some() || hash_unknown_dep.is_some() || cutoff_dep.is_some();
+    let unknown = above.any();
 
     let mut found = ChunkDecision::default();
     let mut start = range.start;
@@ -1422,7 +1468,18 @@ async fn predict_chunk(
                 found.cached += cached.len();
                 found.missing += missing.len();
                 if !missing.is_empty() && !unknown {
+                    // What changed is told from a key's display id read back
+                    // ([`crate::changes`]), and a key the id does not read back as itself
+                    // (one ending in `]`, say) is told against every key of its inputs.
+                    let read_back = |pk: &barca_model::PartitionKey| {
+                        let id = pk.display_id(&step.step_id.base);
+                        let parsed = barca_model::StepId::parse(&id);
+                        parsed.base_id() == base && parsed.partition.suffix() == pk.suffix()
+                    };
                     if found.first.is_none() {
+                        if !read_back(&missing[0]) {
+                            return Err(streamed.stop("a key its step id does not read back"));
+                        }
                         let id = missing[0].display_id(&step.step_id.base);
                         found.first = Some(
                             crate::changes::since_last_success(ctx.cache, ctx.dag, ctx.state, &id)
@@ -1437,6 +1494,9 @@ async fn predict_chunk(
                         let suffix = pk.suffix();
                         if !found.listed.contains(&suffix) {
                             continue;
+                        }
+                        if !read_back(pk) {
+                            return Err(streamed.stop("a key its step id does not read back"));
                         }
                         let id = pk.display_id(&step.step_id.base);
                         if let Some(changed) =
@@ -1475,76 +1535,8 @@ async fn predict_chunk(
     let keys = range.len();
     // Forced to run whatever the cache holds (a task).
     let forced = matches!(&found.run, Some(reason) if *reason != RunReason::NotMaterialized);
-    if missing_sensor.is_some() || hash_unknown_dep.is_some() {
-        let failed = match (&missing_sensor, &hash_unknown_dep) {
-            (Some(s), _) => ctx.evaluated.get(s).is_some_and(|e| e.error.is_some()),
-            (None, Some(up)) => ctx.failed_below.contains(&up_base(up)),
-            (None, None) => false,
-        };
-        ctx.hash_unknown.insert(base.to_string());
-        if failed {
-            ctx.failed_below.insert(base.to_string());
-        }
-        if !forced {
-            let detail = match (&missing_sensor, &hash_unknown_dep) {
-                (Some(s), _) if failed => format!(
-                    "reads sensor '{}', which failed when it was evaluated: a run would \
-                     stop there",
-                    short_name(s)
-                ),
-                (None, Some(up)) if failed => format!(
-                    "depends on '{}', whose inputs include a sensor that failed when it \
-                     was evaluated",
-                    short_name(up)
-                ),
-                (Some(s), _) => format!(
-                    "reads sensor '{}', which has no recorded output: its value is \
-                             not known until it runs",
-                    short_name(s)
-                ),
-                (None, Some(up)) => format!(
-                    "depends on '{}', whose inputs include a sensor with no \
-                             recorded output",
-                    short_name(up)
-                ),
-                (None, None) => unreachable!(),
-            };
-            let reason = if failed {
-                "sensor_failed"
-            } else {
-                "sensor_output_unknown"
-            };
-            if !ctx.steps.iter().any(|r| r.id == base) {
-                ctx.steps
-                    .push(unknown_report(ctx.dag, base, reason, detail));
-            }
-            ctx.unknown_ids.insert(base.to_string(), reason);
-            ctx.summary.unknown += keys.max(1);
-            return Ok(());
-        }
-    }
-    if let Some((up, root)) = cutoff_dep {
-        ctx.cutoff_unknown.insert(base.to_string(), root.clone());
-        if !forced {
-            let detail = if up == root {
-                format!(
-                    "reads '{root}' (cutoff=True), which would run first: this step runs \
-                     only if it writes different bytes"
-                )
-            } else {
-                format!(
-                    "depends on '{up}', which runs only if '{root}' (cutoff=True) writes \
-                     different bytes"
-                )
-            };
-            if !ctx.steps.iter().any(|r| r.id == base) {
-                ctx.steps
-                    .push(unknown_report(ctx.dag, base, "cutoff_pending", detail));
-            }
-            ctx.unknown_ids.insert(base.to_string(), "cutoff_pending");
-            ctx.summary.unknown += keys.max(1);
-            return Ok(());
-        }
+    if above.reported(ctx, base, false, forced, keys) {
+        return Ok(());
     }
 
     let mut report = crate::cache::report_for_keys(

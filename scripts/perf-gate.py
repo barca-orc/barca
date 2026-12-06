@@ -87,7 +87,7 @@ inspection
           process. Both must report every key of the edited asset as one that would run, and:
           - counted, the one that decides: the prediction held at most INSPECTION_MAX_HELD
             steps one by one (the sensor here) and decided the keys in windows
-            (`dry run: decided (N keys held, W windows)` in BARCA_TRACE_TIMING's output);
+            (`dry run: decided (N keys held, W windows, H run hashes after a window)` in BARCA_TRACE_TIMING's output);
             holding every key, as before #656, is 40,001;
           - the process's peak memory under INSPECTION_MAX_PREDICTED_KIB;
           - timed, the same backstop.
@@ -838,13 +838,17 @@ def inspection(binary: str) -> tuple[bool, dict]:
     row["predicted_wall_ms"] = [round(r[2], 1) for r in predicted]
     row["predicted_peak_kib"] = [r[3] for r in predicted]
     held = [
-        re.search(r"dry run: decided \((\d+) keys held, (\d+) windows\)", r[1]) for r in predicted
+        re.search(
+            r"dry run: decided \((\d+) keys held, (\d+) windows, (\d+) run hashes after", r[1]
+        )
+        for r in predicted
     ]
     if not all(held):
         row["error"] = "a prediction after a code edit did not say what it held"
         return False, row
     row["keys_held"] = [int(found[1]) for found in held]
     row["windows"] = [int(found[2]) for found in held]
+    row["hashes_after_a_window"] = [int(found[3]) for found in held]
     by_name = {node["name"]: node.get("partitions") or {} for node in edited[0]["nodes"]}
     steps = {
         step["id"].rsplit(":", 1)[-1]: step.get("partitions") or {} for step in dry_run[0]["steps"]
@@ -862,6 +866,7 @@ def inspection(binary: str) -> tuple[bool, dict]:
         and max(row["wall_ms"]) < INSPECTION_MAX_MS
         and max(row["keys_held"]) <= INSPECTION_MAX_HELD
         and min(row["windows"]) > 0
+        and max(row["hashes_after_a_window"]) <= INSPECTION_MAX_HELD
         and max(row["predicted_peak_kib"]) < INSPECTION_MAX_PREDICTED_KIB
         and max(row["predicted_wall_ms"]) < INSPECTION_MAX_MS
     )
