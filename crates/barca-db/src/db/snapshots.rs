@@ -86,6 +86,38 @@ async fn view_usable(conn: &libsql::Connection) -> bool {
     mode.is_some_and(|mode| mode.eq_ignore_ascii_case("wal"))
 }
 
+const BACKUP_STAGE_PREFIX: &str = ".barca-backup-stage-";
+const BACKUP_STAGE_MARKER: &str = ".barca-backup-owner";
+const BACKUP_STAGE_OWNER: &[u8] = b"barca metadata backup staging v1\n";
+
+fn backup_stage(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new()
+        .prefix(BACKUP_STAGE_PREFIX)
+        .tempdir_in(parent)?;
+    // Publish ownership before any large copy is written. A crash before this write leaves
+    // only an empty directory, which is deliberately not inferred to be ours from its name.
+    fs::write(dir.path().join(BACKUP_STAGE_MARKER), BACKUP_STAGE_OWNER)?;
+    Ok(dir)
+}
+
+/// Remove abandoned backup-copy directories bearing our ownership marker. The caller must
+/// hold the database's backup admission so no copy in this directory is still running.
+/// Old unmarked `.tmp*` directories and unrelated files are left alone.
+pub fn clear_backup_staging(parent: &Path) {
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(BACKUP_STAGE_PREFIX))
+            && fs::read(entry.path().join(BACKUP_STAGE_MARKER))
+                .is_ok_and(|owner| owner == BACKUP_STAGE_OWNER)
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Copy a consistent committed database in small page batches. Only the private
 /// destination is held across yields and while calculating its digest.
 pub async fn copy_for_backup(
@@ -101,7 +133,7 @@ pub async fn copy_for_backup(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     // Contain any SQLite sidecars as well, including on cancellation.
-    let dir = tempfile::tempdir_in(parent).map_err(failed)?;
+    let dir = backup_stage(parent).map_err(failed)?;
     let stage = tempfile::NamedTempFile::new_in(dir.path()).map_err(failed)?;
     let permissions = {
         let _lock = lock_db_with_until(db_path, until).await?;
@@ -279,6 +311,37 @@ impl Drop for DbSnapshot {
 #[cfg(test)]
 mod read_view_tests {
     use super::*;
+
+    #[test]
+    fn staging_cleanup_requires_our_marker_and_leaves_unrelated_directories() {
+        let parent = tempfile::tempdir().unwrap();
+        let staged = backup_stage(parent.path()).unwrap().keep();
+        fs::write(staged.join("large-copy"), b"staged database").unwrap();
+        let kept = [
+            ".tmp-personal",
+            ".barca-backup-stage-unmarked",
+            ".barca-backup-stage-wrong",
+        ];
+        for name in kept {
+            fs::create_dir(parent.path().join(name)).unwrap();
+        }
+        fs::write(
+            parent
+                .path()
+                .join(".barca-backup-stage-wrong")
+                .join(BACKUP_STAGE_MARKER),
+            b"not a barca staging directory",
+        )
+        .unwrap();
+        let link = parent.path().join(".barca-backup-stage-link");
+        std::os::unix::fs::symlink(&staged, &link).unwrap();
+        clear_backup_staging(parent.path());
+        assert!(!staged.exists());
+        for name in kept {
+            assert!(parent.path().join(name).is_dir(), "{name} was removed");
+        }
+        assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+    }
 
     fn db_in(dir: &tempfile::TempDir) -> String {
         dir.path().join("metadata.db").display().to_string()

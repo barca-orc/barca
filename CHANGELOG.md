@@ -22,7 +22,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   sequence the issue describes (a scheduled step reaching its limit) was fixed in 0.47.1 and
   the share's own moment in 0.52.0; their tests still pass.
 - **A metadata checkpoint during a busy run finishes, and the backup at the end of the run
-  sends the pages that changed instead of the whole database (#1272).** Three causes, each
+  sends the pages that changed instead of the whole database (#1272).** Staging cleanup
+  removes only recognized backup files and directories carrying its ownership marker,
+  preserving unrelated temporary files and unmarked directories. Three causes, each
   measured on a 1.9 GB metadata database (ten from-scratch runs of 144,761 steps) with a
   `file://` store. A checkpoint's copy was started again at page one by every commit beside
   it (the run's own main thread commits at each phase; any other barca command on the project

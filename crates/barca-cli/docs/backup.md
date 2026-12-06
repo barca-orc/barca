@@ -106,7 +106,9 @@ wrote; such a backup is still listed and restored, with no host). Then both file
 uploaded to `<uri>/<env>/state/backups/` (one `python -m barca._state backup` per backup), the
 database either whole as `<name>.db` or as its changed pages, `<name>.pages`. Each
 place keeps the five newest backups, pruned after a successful write; only files named like a
-backup are ever removed. In the store, a kept backup stored as changed pages also keeps the
+backup are ever removed by pruning. Before a local copy, barca also removes its named
+staging files and staging directories carrying its ownership marker. Unmarked legacy
+`.tmp*` directories and unrelated temporary files are left alone. In the store, a kept backup stored as changed pages also keeps the
 backup it was taken against, and that one's, down to a whole copy. In the store, the newest backup of every *other* host and project
 directory taken in the last week is kept as well (at most five of those), so a second machine
 writing to the prefix cannot rotate out the first one's last backup. At the end of a run stderr says
@@ -150,7 +152,8 @@ The backup a command ends with is the one the command waits for, so its limits a
 the whole copy that starts a new chain is left to a checkpoint, which uploads beside a run: it
 sends changed pages up to nine tenths of the database's pages, on a chain of up to 40, whose
 changed pages may add up to twice the database. Restore therefore applies at most 40
-changed-page backups and downloads at most three times the database.
+changed-page backups and downloads the whole base plus at most twice the restored database's size in changed pages. If the database has shrunk, that base can be larger than the
+restored database.
 
 Comparing pages reads the new local copy and the one it is compared with once more, on top of the whole copy
 and its hash.

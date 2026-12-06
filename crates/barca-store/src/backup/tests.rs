@@ -184,8 +184,9 @@ async fn a_backup_is_written_both_places_and_skipped_when_nothing_changed() {
 }
 
 /// A backup killed at its copy left the directory the copy was staged in, as large as the
-/// database, and nothing ever removed it. The next backup of the database does, with the
-/// other staged files of a killed backup; what the layout keeps stays.
+/// database, and nothing ever removed it. Marked staging directories are cleaned by the
+/// database module; the next backup removes its named staging files, preserving unrelated
+/// temporary files and legacy unmarked directories.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_next_backup_removes_what_a_killed_one_left_staged() {
@@ -207,17 +208,28 @@ async fn the_next_backup_removes_what_a_killed_one_left_staged() {
     for name in left {
         std::fs::write(local.join(name), b"left").unwrap();
     }
-    std::fs::write(local.join("notes.txt"), b"not barca's").unwrap();
+    let unrelated = [
+        "notes.txt",
+        ".notes.tmp",
+        ".backup-personal.pages.tmp",
+        ".unknown.tmp-wal",
+    ];
+    for name in unrelated {
+        std::fs::write(local.join(name), b"not barca's").unwrap();
+    }
     barca_db::db::create_run(&cfg.db_path, "next", "get", "[]", None, Some(1))
         .await
         .unwrap();
     let second = take(&python, &cfg, None, Until::done()).await.unwrap();
     assert!(matches!(second.upload, Some(Ok(_))), "{second:?}");
-    assert!(!local.join(".tmpAb12Cd").exists());
+    assert!(local.join(".tmpAb12Cd").join(".tmpXyZ").exists());
     for name in left {
         assert!(!local.join(name).exists(), "{name} is still there");
     }
-    for kept in [".admission.lock", ".last-attempt", "notes.txt"] {
+    for kept in [".admission.lock", ".last-attempt"]
+        .into_iter()
+        .chain(unrelated)
+    {
         assert!(local.join(kept).exists(), "{kept} was removed");
     }
     assert_eq!(

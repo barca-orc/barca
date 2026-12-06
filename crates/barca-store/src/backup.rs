@@ -471,24 +471,24 @@ pub async fn copy_requested(
 }
 
 /// Remove what a backup that was killed left staged in `dir`: the directory its copy was
-/// written in (`.tmp*`, as large as the database), its changed pages and their sidecar
+/// written in (marked by the database module, as large as the database), its changed pages and their sidecar
 /// (`.backup-<pid>.*.tmp`), a sidecar on its way to its name (`.<name>.json.tmp`). The caller
 /// holds the database's backup admission, and every backup stages under it, so nothing here
 /// belongs to a backup still running. Nothing removed them before: each kill of a backup at
 /// its copy left one more copy of the database on disk.
 fn clear_leftovers(dir: &Path) {
+    barca_db::db::clear_backup_staging(dir);
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
         let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        if is_dir && name.starts_with(".tmp") {
-            let _ = std::fs::remove_dir_all(entry.path());
-        } else if !is_dir
+        if !is_dir
             && name.starts_with('.')
             && name != ".last-attempt.tmp"
             && (name.ends_with(".tmp") || name.ends_with(".tmp-wal") || name.ends_with(".tmp-shm"))
+            && owned_local_file(&Path::new("backups").join(name))
         {
             let _ = std::fs::remove_file(entry.path());
         }
