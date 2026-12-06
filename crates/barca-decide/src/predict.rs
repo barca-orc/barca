@@ -1273,7 +1273,7 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
         }
         let to_run = predict_steps(ctx, phase_ref).await?;
         if let Some(streamed) = ctx.stream.as_deref_mut() {
-            streamed.release_all(ctx.state);
+            streamed.release_all(ctx.state)?;
         }
         to_run
     };
@@ -1389,7 +1389,7 @@ async fn predict_streamed_with(
             }
         }
     }
-    streamed.release_all(ctx.state);
+    streamed.release_all(ctx.state)?;
     streamed.decided(expanded);
     Ok(to_run)
 }
@@ -1425,7 +1425,7 @@ async fn predict_chunk(
         return Err(streamed.stop("a chunk of a node whose keys were not read"));
     };
     // The node's step with no key: what does not depend on the keys reads this.
-    let probe = node.window_step(range.start..range.start);
+    let probe = node.window_step(range.start..range.start)?;
     if partitions_unknown_above(ctx, base, &probe) {
         return Ok(());
     }
@@ -1441,7 +1441,7 @@ async fn predict_chunk(
         start = window.end;
         streamed.hold_inputs(ctx.state, base, window.clone())?;
         let step = match streamed.node(base) {
-            Some(node) => node.window_step(window.clone()),
+            Some(node) => node.window_step(window.clone())?,
             None => return Err(streamed.stop("a chunk of a node whose keys were not read")),
         };
         let (step, decision) =
@@ -1516,7 +1516,16 @@ async fn predict_chunk(
                 for pk in &missing {
                     let suffix = pk.suffix();
                     let node = streamed.node(base);
-                    match at.find(|i| node.is_some_and(|n| n.suffix(*i) == suffix)) {
+                    let mut position = None;
+                    for i in at.by_ref() {
+                        if let Some(node) = node
+                            && node.suffix(i)? == suffix
+                        {
+                            position = Some(i);
+                            break;
+                        }
+                    }
+                    match position {
                         Some(i) => {
                             found.runs.set(i);
                         }

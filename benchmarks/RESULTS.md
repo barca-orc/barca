@@ -1137,3 +1137,27 @@ it; `S` is a scratch directory on a real disk, `B` the barca binary, and `G`/`M`
     against its 1.0 ms threshold. `compact_inspection.py` at 200,000 keys peaks at 103,088 KiB
     against its 97,656 KiB limit and fails (31,716 KiB after #656, above). `.venv/bin/python benchmarks/perf/profile.py`;
     `KEYS=200000 BARCA_POOL_SIZE=2 PROJECT_DIR=$S/insp .venv/bin/python benchmarks/partition_audit/compact_inspection.py`
+
+
+## Source index prediction scaling (2026-12-06)
+
+The supported windowed predictor now stores source keys/value digests in a disposable
+SQLite index and run-hash digests in a scratch file. On a source-only seed followed by a
+full dry run of two uncomputed keyed nodes, pool 4, `fast` profile, three samples per size:
+
+| Source keys | Logical partition keys | Native peak RSS, median (range) | Wall time, median (range) |
+|---:|---:|---:|---:|
+| 100,000 | 200,000 | 26.2 MiB (25.7–26.8) | 1.062 s (1.034–1.170) |
+| 400,000 | 800,000 | 28.5 MiB (28.2–28.8) | 4.267 s (4.226–4.318) |
+
+Fedora load 2.5–2.6; no task builds/tests overlapped these samples. Every command reported
+the expected two keyed domains plus the sensor, zero unknowns, no full-hold retry and one
+run hash retained after each window. These are current-build scaling observations, not an
+interleaved regression comparison or a bound on arbitrary prediction shapes. Missing-result
+bits, whole-reader fan-in, unsupported shapes and cold execution remain outside this result.
+The earlier per-key prediction measurements predate both scratch-storage changes.
+
+[Raw samples, source patch, binary identity and reproducer](scale/results/fedora-source-index-scaling-2026-12-06.json)
+include the initial harness correction: its first count assertion omitted the sensor.
+No production change was made for that correction. Temporary databases and generated
+projects were removed after the samples.

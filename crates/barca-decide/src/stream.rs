@@ -7,8 +7,9 @@
 //! the keys' decision. Here a node's keys are decided [`WINDOW`] at a time and folded into
 //! the counts. Run-hash digests ([`Node::digests`]) live in one anonymous scratch file,
 //! with a shared read cache capped at 4,096 digests. Each node still holds one bit per key
-//! once its artifact was found missing ([`Node::lost`]). The keys themselves are held once for a source
-//! ([`barca_model::keyed::SourceDigests`]), not once for each node that reads it.
+//! once its artifact was found missing ([`Node::lost`]). Source keys and value digests
+//! are indexed on disposable disk storage, with at most one window cached per source
+//! ([`barca_store::source_index::SourceIndex`]), shared by the nodes that read it.
 //!
 //! Which nodes: [`plan`]. What a step computed again would read ([`crate::recover`]'s rule)
 //! is followed for these nodes by key position: [`recompute`].
@@ -22,7 +23,7 @@ use crate::recover::{self, CachedSteps, base_of};
 use barca_compile::dispatch;
 use barca_compile::planner::{ExecutionPlan, Phase, StreamStep};
 use barca_model::dag::Dag;
-use barca_model::keyed::{KeyedSource, SourceDigests, StepKeyed};
+use barca_model::keyed::{KeyedSource, StepKeyed};
 use barca_model::step_result::OutputRef;
 use barca_model::{BarcaError, NodeKind, PartitionKey};
 use barca_store::results::{ExplainSummary, StepReport};
@@ -93,7 +94,7 @@ pub(crate) struct Node {
     param: Option<String>,
     /// The keys, in the source's order: position `i` is the same key in every node that
     /// shares them.
-    keys: Arc<SourceDigests>,
+    keys: Arc<barca_store::source_index::SourceIndex>,
     /// Each key's run hash, once decided.
     digests: barca_store::digest_slots::DigestSlice,
     /// The keys whose cached result a run would compute again: their artifact is gone and
@@ -113,25 +114,40 @@ impl Node {
     }
 
     /// `dim=key` of position `i`: what a report lists.
-    pub(crate) fn suffix(&self, i: usize) -> String {
-        format!("{}={}", self.dim, self.keys.key(i))
+    pub(crate) fn suffix(&self, i: usize) -> Result<String, BarcaError> {
+        Ok(format!("{}={}", self.dim, self.keys.entry(i)?.key))
     }
 
-    pub(crate) fn id(&self, i: usize) -> String {
-        format!("{}[{}={}]", self.base(), self.dim, self.keys.key(i))
+    pub(crate) fn id(&self, i: usize) -> Result<String, BarcaError> {
+        Ok(format!(
+            "{}[{}={}]",
+            self.base(),
+            self.dim,
+            self.keys.entry(i)?.key
+        ))
     }
 
     /// The node's step holding the keys at `range`, as an expansion makes it.
-    pub(crate) fn window_step(&self, range: std::ops::Range<usize>) -> StreamStep {
-        let hashes: HashMap<String, String> = match (&self.param, self.keys.is_keyed()) {
-            (Some(_), true) => range
-                .clone()
-                .filter_map(|i| Some((self.keys.key(i).to_string(), self.keys.value_hash(i)?)))
-                .collect(),
-            _ => HashMap::new(),
+    pub(crate) fn window_step(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Result<StreamStep, BarcaError> {
+        let entries = range
+            .map(|i| self.keys.entry(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        let hashes = if self.param.is_some() && self.keys.is_keyed() {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    Some((entry.key.clone(), barca_model::hash::hex(&entry.digest?)))
+                })
+                .collect()
+        } else {
+            HashMap::new()
         };
-        let keys = range
-            .map(|i| PartitionKey::from_iter([(self.dim.clone(), self.keys.key(i).to_string())]))
+        let keys = entries
+            .into_iter()
+            .map(|entry| PartitionKey::from_iter([(self.dim.clone(), entry.key)]))
             .collect();
         let mut step = self.template.with_keys(keys);
         step.keyed = StepKeyed {
@@ -148,7 +164,7 @@ impl Node {
             is_source: self.template.keyed.is_source,
             no_keys: self.keys.is_empty(),
         };
-        step
+        Ok(step)
     }
 
     /// The run hash of position `i`, as it was decided.
@@ -310,7 +326,7 @@ pub(crate) struct Streamed {
     nodes: HashMap<String, Node>,
     digests: barca_store::digest_slots::DigestSlots,
     /// A source's keys by its artifact's path.
-    sources: HashMap<String, Arc<SourceDigests>>,
+    sources: HashMap<String, Arc<barca_store::source_index::SourceIndex>>,
     /// Set when the prediction cannot go on a window at a time: the caller predicts again,
     /// holding every key.
     stopped: Arc<AtomicBool>,
@@ -434,7 +450,7 @@ impl Streamed {
                         )));
                     }
                 };
-                let keys = match barca_model::keyed::read_source_digests_from_reader(reader) {
+                let keys = match barca_store::source_index::SourceIndex::read(reader)? {
                     Ok(keys) => Arc::new(keys),
                     Err(why) => return Ok(Err(dispatch::source_unreadable(source_name, &why))),
                 };
@@ -588,7 +604,7 @@ impl Streamed {
                 return Err(self.stop("two nodes of one source read different keys"));
             }
             for i in range.clone() {
-                state.hold_hash(input.id(i), input.hash(i)?);
+                state.hold_hash(input.id(i)?, input.hash(i)?);
             }
         }
         Ok(())
@@ -609,7 +625,7 @@ impl Streamed {
                 return Err(self.stop("a node decided before its keys were read"));
             };
             for i in range.clone() {
-                let id = node.id(i);
+                let id = node.id(i)?;
                 let Some(digest) = step.run_hashes.get(&id).and_then(|h| digest_of(h)) else {
                     return Err(self.stop("a run hash that is not a SHA-256"));
                 };
@@ -623,7 +639,7 @@ impl Streamed {
                 }
                 if let Some(input) = self.nodes.get(up) {
                     for i in range.clone() {
-                        state.release_hash(&input.id(i));
+                        state.release_hash(&input.id(i)?);
                     }
                 }
             }
@@ -659,7 +675,7 @@ impl Streamed {
                     return Err(self.stop("a node is read whole in the phase that decides it"));
                 }
                 for i in 0..node.len() {
-                    state.hold_hash(node.id(i), node.hash(i)?);
+                    state.hold_hash(node.id(i)?, node.hash(i)?);
                 }
                 self.held.push(up.to_string());
             }
@@ -672,14 +688,15 @@ impl Streamed {
         self.complete.extend(bases);
     }
 
-    pub(crate) fn release_all(&mut self, state: &mut DecideState) {
+    pub(crate) fn release_all(&mut self, state: &mut DecideState) -> Result<(), BarcaError> {
         for base in std::mem::take(&mut self.held) {
             if let Some(node) = self.nodes.get(&base) {
                 for i in 0..node.len() {
-                    state.release_hash(&node.id(i));
+                    state.release_hash(&node.id(i)?);
                 }
             }
         }
+        Ok(())
     }
 
     /// The cached results of the keys `at` of `base` that are not lost, as a decision finds
@@ -696,7 +713,7 @@ impl Streamed {
         let at: Vec<usize> = at.iter().copied().filter(|i| !node.lost.get(*i)).collect();
         let ids: Vec<(String, String)> = at
             .iter()
-            .map(|&i| Ok((node.id(i), node.hash(i)?)))
+            .map(|&i| Ok((node.id(i)?, node.hash(i)?)))
             .collect::<Result<_, BarcaError>>()?;
         let pairs: Vec<(&str, &str)> = ids
             .iter()
@@ -785,7 +802,7 @@ pub(crate) async fn recompute(
                     &found,
                     gone,
                     layer_no,
-                );
+                )?;
             }
             if !any && !needs.in_phase.contains(&want.input) {
                 whole.push(want.input);
@@ -815,7 +832,7 @@ pub(crate) async fn recompute(
                     &found,
                     gone,
                     layer_no,
-                );
+                )?;
             }
             if let Some(node) = streamed.nodes.get_mut(&base) {
                 node.checked = true;
@@ -941,9 +958,9 @@ fn note_gone(
     found: &[(usize, OutputRef)],
     gone: impl Fn(&&OutputRef) -> bool + Sync,
     layer: usize,
-) {
+) -> Result<(), BarcaError> {
     let Some(node) = streamed.nodes.get(base) else {
-        return;
+        return Ok(());
     };
     let refs: Vec<&OutputRef> = found.iter().map(|(_, o)| o).collect();
     for ((i, oref), gone) in found.iter().zip(recover::flags(&refs, gone)) {
@@ -956,9 +973,9 @@ fn note_gone(
         mark.keys = barca_store::results::key_preview(
             std::mem::take(&mut mark.keys)
                 .into_iter()
-                .chain([node.suffix(*i)]),
+                .chain([node.suffix(*i)?]),
         );
-        let id = node.id(*i);
+        let id = node.id(*i)?;
         if mark
             .first
             .as_ref()
@@ -967,6 +984,7 @@ fn note_gone(
             mark.first = Some((layer, id, oref.path.clone()));
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -31,6 +31,8 @@ pub mod pins;
 pub mod results;
 pub mod run_queue;
 #[doc(hidden)]
+pub mod source_index;
+#[doc(hidden)]
 pub mod store_inspect;
 #[doc(hidden)]
 pub mod store_sync;

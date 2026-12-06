@@ -213,36 +213,30 @@ impl SourceDigests {
     }
 }
 
-struct DigestSource;
-impl<'de> serde::de::Visitor<'de> for DigestSource {
-    type Value = SourceDigests;
+struct DigestSource<'a, F>(&'a mut F);
+impl<'de, F> serde::de::Visitor<'de> for DigestSource<'_, F>
+where
+    F: FnMut(&str, Option<[u8; 32]>) -> Result<(), String>,
+{
+    type Value = bool;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a dict of partition key to value")
+        f.write_str("a list of keys or a dict of partition key to value")
     }
 
-    fn visit_seq<S: serde::de::SeqAccess<'de>>(
-        self,
-        mut sequence: S,
-    ) -> Result<SourceDigests, S::Error> {
-        let mut out = SourceDigests::default();
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut sequence: S) -> Result<bool, S::Error> {
         while let Some(value) = sequence.next_element::<Value>()? {
             let key = match value {
                 Value::String(key) => key,
                 Value::Number(number) => number.to_string(),
                 _ => continue,
             };
-            out.push_key(&key).map_err(serde::de::Error::custom)?;
+            (self.0)(&key, None).map_err(serde::de::Error::custom)?;
         }
-        Ok(out)
+        Ok(false)
     }
 
-    fn visit_map<M: serde::de::MapAccess<'de>>(
-        self,
-        mut map: M,
-    ) -> Result<SourceDigests, M::Error> {
-        let mut out = SourceDigests::default();
-        let mut values = Vec::new();
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<bool, M::Error> {
         while let Some((key, raw)) =
             map.next_entry::<std::borrow::Cow<'de, str>, Box<RawValue>>()?
         {
@@ -250,11 +244,10 @@ impl<'de> serde::de::Visitor<'de> for DigestSource {
                 .map_err(|e| serde::de::Error::custom(format!("its JSON cannot be read: {e}")))?;
             let mut text = String::new();
             canonical_json(&value, &mut text);
-            out.push_key(&key).map_err(serde::de::Error::custom)?;
-            values.push(<[u8; 32]>::from(Sha256::digest(text.as_bytes())));
+            (self.0)(&key, Some(Sha256::digest(text.as_bytes()).into()))
+                .map_err(serde::de::Error::custom)?;
         }
-        out.values = Some(values);
-        Ok(out)
+        Ok(true)
     }
 }
 
@@ -272,6 +265,26 @@ pub fn read_source_digests(text: &str) -> Result<SourceDigests, String> {
 pub fn read_source_digests_from_reader(
     reader: impl std::io::Read,
 ) -> Result<SourceDigests, String> {
+    let mut out = SourceDigests::default();
+    let mut values = Vec::new();
+    let keyed = visit_source_entries(reader, |key, digest| {
+        out.push_key(key)?;
+        if let Some(digest) = digest {
+            values.push(digest);
+        }
+        Ok(())
+    })?;
+    out.values = keyed.then_some(values);
+    Ok(out)
+}
+
+/// Visit source keys in artifact order, with their canonical value digests for a dict.
+/// Only one JSON value is held at once. Returns whether the source is a dict, including
+/// an empty dict. A callback error stops parsing; consumers may discard partial writes.
+pub fn visit_source_entries(
+    reader: impl std::io::Read,
+    mut entry: impl FnMut(&str, Option<[u8; 32]>) -> Result<(), String>,
+) -> Result<bool, String> {
     use std::io::{BufRead, Read};
     let mut reader = std::io::BufReader::new(reader);
     let first = loop {
@@ -293,9 +306,9 @@ pub fn read_source_digests_from_reader(
         Some(b'{') | Some(b'[') => {
             let mut parser = serde_json::Deserializer::from_reader(reader);
             let source = if first == Some(b'{') {
-                serde::Deserializer::deserialize_map(&mut parser, DigestSource)
+                serde::Deserializer::deserialize_map(&mut parser, DigestSource(&mut entry))
             } else {
-                serde::Deserializer::deserialize_seq(&mut parser, DigestSource)
+                serde::Deserializer::deserialize_seq(&mut parser, DigestSource(&mut entry))
             }
             .map_err(|e| format!("its JSON cannot be read: {e}"))?;
             parser
@@ -309,7 +322,7 @@ pub fn read_source_digests_from_reader(
                 .read_to_string(&mut text)
                 .map_err(|e| format!("its JSON cannot be read: {e}"))?;
             // Keep the established diagnostic for a scalar or malformed source.
-            read_source(&text).map(|_| SourceDigests::default())
+            read_source(&text).map(|_| false)
         }
     }
 }

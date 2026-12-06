@@ -1,0 +1,241 @@
+//! A prediction's source keys and value digests, indexed on disposable disk storage.
+//!
+//! Parsing writes one entry at a time. SQLite's page cache is 128 KiB, mapping is disabled,
+//! and at most one window of 4,096 entries is retained for reads. The key uniqueness tree
+//! is maintained during insertion, so repeated-key detection needs no domain-sized sort.
+//! This database is local scratch state, never project metadata or a recoverable snapshot.
+
+use barca_model::BarcaError;
+use futures::executor::block_on;
+use std::sync::Mutex;
+
+const WINDOW: usize = 4096;
+
+#[derive(Clone)]
+pub struct Entry {
+    pub key: String,
+    pub digest: Option<[u8; 32]>,
+}
+
+struct State {
+    connection: libsql::Connection,
+    start: usize,
+    entries: Vec<Entry>,
+}
+
+pub struct SourceIndex {
+    // Close the connection before deleting its directory.
+    state: Mutex<State>,
+    _directory: tempfile::TempDir,
+    len: usize,
+    keyed: bool,
+    repeated: bool,
+}
+
+fn scratch(error: impl std::fmt::Display) -> BarcaError {
+    BarcaError::Other(format!("prediction source scratch: {error}"))
+}
+
+impl SourceIndex {
+    /// A source error is the inner result; scratch storage errors are infrastructure errors.
+    /// All libSQL operations here use the local core backend. Its futures perform local
+    /// SQLite calls, without Tokio I/O or runtime scheduling; they can be driven from a
+    /// synchronous parser callback even when the caller is already inside a Tokio runtime.
+    pub fn read(reader: impl std::io::Read) -> Result<Result<Self, String>, BarcaError> {
+        let directory = tempfile::tempdir()?;
+        let database =
+            block_on(libsql::Builder::new_local(directory.path().join("keys.db")).build())
+                .map_err(scratch)?;
+        let connection = database.connect().map_err(scratch)?;
+        block_on(connection.execute_batch(
+            "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-128; \
+             PRAGMA mmap_size=0; PRAGMA temp_store=FILE; \
+             CREATE TABLE entries (id INTEGER PRIMARY KEY, key TEXT NOT NULL, digest BLOB); \
+             CREATE TABLE seen (key TEXT PRIMARY KEY) WITHOUT ROWID; BEGIN;",
+        ))
+        .map_err(scratch)?;
+        let insert = block_on(connection.prepare("INSERT INTO entries VALUES (?1, ?2, ?3)"))
+            .map_err(scratch)?;
+        let seen = block_on(connection.prepare("INSERT OR IGNORE INTO seen VALUES (?1)"))
+            .map_err(scratch)?;
+        let mut len = 0usize;
+        let mut repeated = false;
+        let mut failed = None;
+        let parsed = barca_model::keyed::visit_source_entries(reader, |key, digest| {
+            let result = (|| {
+                let id = i64::try_from(len).map_err(scratch)?;
+                seen.reset();
+                repeated |= block_on(seen.execute([key])).map_err(scratch)? == 0;
+                insert.reset();
+                block_on(insert.execute(libsql::params![
+                    id,
+                    key,
+                    digest.map(|digest| digest.to_vec())
+                ]))
+                .map_err(scratch)?;
+                len += 1;
+                Ok::<_, BarcaError>(())
+            })();
+            if let Err(error) = result {
+                failed = Some(error);
+                return Err("scratch write failed".to_string());
+            }
+            Ok(())
+        });
+        drop(insert);
+        drop(seen);
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        let keyed = match parsed {
+            Ok(keyed) => keyed,
+            Err(error) => return Ok(Err(error)),
+        };
+        block_on(connection.execute_batch("COMMIT; DROP TABLE seen;")).map_err(scratch)?;
+        Ok(Ok(Self {
+            state: Mutex::new(State {
+                connection,
+                start: 0,
+                entries: Vec::new(),
+            }),
+            _directory: directory,
+            len,
+            keyed,
+            repeated,
+        }))
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn is_keyed(&self) -> bool {
+        self.keyed
+    }
+
+    pub fn has_repeated_key(&self) -> bool {
+        self.repeated
+    }
+
+    /// One entry in artifact order. The cache is replaced, never accumulated by node/window.
+    pub fn entry(&self, at: usize) -> Result<Entry, BarcaError> {
+        if at >= self.len {
+            return Err(scratch("entry outside source"));
+        }
+        let mut state = self.state.lock().map_err(scratch)?;
+        if at < state.start || at - state.start >= state.entries.len() {
+            let start = at / WINDOW * WINDOW;
+            state.entries = Vec::new();
+            let entries = block_on(async {
+                let mut rows = state
+                    .connection
+                    .query(
+                        "SELECT key, digest FROM entries WHERE id >= ?1 ORDER BY id LIMIT ?2",
+                        libsql::params![start as i64, WINDOW as i64],
+                    )
+                    .await
+                    .map_err(scratch)?;
+                let mut entries = Vec::new();
+                while let Some(row) = rows.next().await.map_err(scratch)? {
+                    let digest = match row.get_value(1).map_err(scratch)? {
+                        libsql::Value::Null => None,
+                        libsql::Value::Blob(bytes) => Some(
+                            bytes
+                                .try_into()
+                                .map_err(|_| scratch("invalid value digest"))?,
+                        ),
+                        _ => return Err(scratch("invalid value digest type")),
+                    };
+                    entries.push(Entry {
+                        key: row.get(0).map_err(scratch)?,
+                        digest,
+                    });
+                }
+                Ok::<_, BarcaError>(entries)
+            })?;
+            state.entries = entries;
+            state.start = start;
+        }
+        state
+            .entries
+            .get(at - state.start)
+            .cloned()
+            .ok_or_else(|| scratch("source index entry absent"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_large_source_is_indexed_in_order_with_bounded_read_windows() {
+        let text = format!(
+            "{{{}}}",
+            (0..20_000)
+                .map(|i| format!("\"k{i}\":{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let index = SourceIndex::read(text.as_bytes()).unwrap().unwrap();
+        assert!(index.is_keyed());
+        assert!(!index.has_repeated_key());
+        assert_eq!(index.len(), 20_000);
+        let expected = barca_model::keyed::read_source_digests(&text).unwrap();
+        for at in [19_999, 0, 4095, 4096, 10_000, 1] {
+            let entry = index.entry(at).unwrap();
+            assert_eq!(entry.key, expected.key(at));
+            assert_eq!(
+                entry.digest.map(|d| barca_model::hash::hex(&d)),
+                expected.value_hash(at)
+            );
+            assert!(index.state.lock().unwrap().entries.capacity() <= WINDOW);
+        }
+        assert!(index.entry(index.len()).is_err());
+        let path = index._directory.path().to_owned();
+        drop(index);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn scratch_read_failure_is_an_error_instead_of_a_missing_entry() {
+        let index = SourceIndex::read(b"[1]".as_slice()).unwrap().unwrap();
+        block_on(
+            index
+                .state
+                .lock()
+                .unwrap()
+                .connection
+                .execute_batch("DROP TABLE entries"),
+        )
+        .unwrap();
+        let error = match index.entry(0) {
+            Ok(_) => panic!("a lost scratch table must not produce a key"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("prediction source scratch"));
+    }
+
+    #[test]
+    fn empty_sources_duplicates_and_invalid_json_keep_their_meaning() {
+        for (text, keyed, repeated, count) in [
+            ("{}", true, false, 0),
+            ("[]", false, false, 0),
+            (r#"["a", 2, null, "a"]"#, false, true, 3),
+            (r#"{"a":1,"b":2,"a":3}"#, true, true, 3),
+        ] {
+            let index = SourceIndex::read(text.as_bytes()).unwrap().unwrap();
+            assert_eq!(index.is_keyed(), keyed);
+            assert_eq!(index.has_repeated_key(), repeated);
+            assert_eq!(index.len(), count);
+            assert_eq!(index.is_empty(), count == 0);
+        }
+        for text in ["null", "{\"a\":", "[1,", "[1] trailing"] {
+            assert!(SourceIndex::read(text.as_bytes()).unwrap().is_err());
+        }
+    }
+}

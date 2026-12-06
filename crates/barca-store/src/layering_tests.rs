@@ -12,7 +12,7 @@ use std::path::Path;
 const ROWS: &[&[&str]] = &[
     // Plain data and helpers with no module of this crate below them: text every layer formats
     // the same way, the HTTPS client.
-    &["digest_slots", "http", "text"],
+    &["digest_slots", "source_index", "http", "text"],
     // The error envelope and the API version a client and a server share; the result types a
     // run and a plan return.
     &["envelope", "results"],

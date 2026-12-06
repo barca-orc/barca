@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 12. Status: measured regression budgets and approved targets, separated below.
+Specification version: 13. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -248,13 +248,27 @@ Its read cache holds at most 4,096 digests (128 KiB) across all nodes; each node
 Scratch I/O errors fail the command rather than restarting with a full-memory prediction.
 Source JSON is read through a buffered artifact reader, including a packed result's exact
 range. Arrays are consumed one value at a time, so the prediction does not first allocate
-the whole JSON text and array. Source key text, source offsets, source value digests and missing-result bits still scale
-with the key count. Before moving run-hash digests to disk, measurements were about 60 bytes a
+the whole JSON text and array. Each source's keys and value digests are inserted into a
+disposable local SQLite index, shared by all nodes using that artifact. The index requests a
+128 KiB SQLite page cache, disables memory mapping, and retains at most 4,096 entries in
+its read window. A uniqueness tree maintained during insertion detects repeated keys without
+a whole-domain in-memory sort. Its directory is removed when the last source owner drops.
+Index errors propagate as infrastructure failures. Missing-result bits still grow with the
+domain, and a whole-reader phase still holds all run hashes as described below. Before
+moving source entries and run-hash digests to disk, measurements were about 60 bytes a
 partition key: 45 MiB (`status`) and 77 MiB (dry run) at 400,000 partition keys against 27
 and 59 MiB at 100,000, where 0.57.0 peaked at 735 to 796 MiB and at 193 to 231 MiB. A dry
-run's peak includes a 32 MiB page cache that does not grow with the keys. The time still
-grows with the keys, about 4 microseconds each (one hash and one lookup of the recorded rows
+run's peak includes a 32 MiB page cache that does not grow with the keys. In that earlier implementation, time grew
+with the keys, about 4 microseconds each (one hash and one lookup of the recorded rows
 a key): 1.5 to 1.6 s of a 2.1 to 3.3 s command at 400,000 keys.
+
+After both scratch-storage changes, a source-only seed and two uncomputed keyed nodes
+measured 26.2 MiB median native peak at 100,000 source keys and 28.5 MiB at 400,000, with
+1.062 s and 4.267 s median wall time (`fast`, pool 4, three samples each). Every prediction
+reported the complete domains, zero unknowns and no full-hold retry. These observations do
+not establish a bound for other shapes or a regression ratio against a previous build.
+[Source index prediction scaling](../../benchmarks/RESULTS.md#source-index-prediction-scaling-2026-12-06)
+records all samples and the reproducer.
 
 A node is decided by window when it has one `partitions_from` dimension, is an asset or a
 task without `cutoff=True`, `freshness=Manual()` or a folded output, and what it reads and what reads it is either
