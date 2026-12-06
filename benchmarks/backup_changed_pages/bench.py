@@ -14,6 +14,8 @@ sleep per key keep each run alive for multiple one-second checkpoints. Each comm
 with fresh process-local evidence, then reuses it during that command; this does not measure
 persistent reuse across commands. The random ballast isolates database-size effects at a
 fixed number of recorded rows; it is not a benchmark of millions of history rows.
+Metadata trimming is disabled in the fixture: a VACUUM above the default 1 GiB allowance
+rewrites the padding and would change the workload being measured.
 
 - `backup_seconds`, `record_seconds`: the run JSON's own timings after the last step;
 - `path`: `pages` when the backup was built from the pages the log says changed, `copy` when
@@ -105,7 +107,9 @@ def main() -> None:
         root.mkdir()
         store.mkdir()
         (root / "pipeline.py").write_text(PIPELINE.format(keys=a.keys))
-        (root / "barca.toml").write_text(f'[remote]\nuri = "file://{store}"\n')
+        (root / "barca.toml").write_text(
+            f'[remote]\nuri = "file://{store}"\n[cache]\nmetadata_max_size = "off"\n'
+        )
         barca(["get", "pipeline.py", "--json"], root)
         db = root / ".barca" / "metadata.db"
         conn = sqlite3.connect(db, timeout=60)

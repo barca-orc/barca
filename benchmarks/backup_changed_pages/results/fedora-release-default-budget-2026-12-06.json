@@ -1,0 +1,120 @@
+{
+  "profile": "release",
+  "host": "Fedora Linux, 32 logical CPUs, 62 GiB RAM",
+  "store": "local file://, not an object-store latency measurement",
+  "keys": 2000,
+  "workers": 4,
+  "sleep_per_key_seconds": 0.02,
+  "backup_interval_seconds": 1,
+  "metadata_trimming": true,
+  "scope": "Random ballast isolates database size at fixed history-row counts; each command begins with fresh process-local evidence. Two measured runs per size; no claim about millions of history rows.",
+  "results": [
+    {
+      "size_mb": 500,
+      "db_bytes": 507445248,
+      "wal_bytes": 0,
+      "keys": 2000,
+      "runs": [
+        {
+          "wall_seconds": 10.71,
+          "steps_seconds": 10.54,
+          "record_seconds": 0.02,
+          "backup_seconds": 0.067,
+          "path": "pages",
+          "changed_copies": 6,
+          "timing": [
+            "copy: 503066624 bytes copied in 445.059 ms, hashed in 393.058 ms",
+            "upload: 503066624-byte copy, 1945324 bytes sent as changed pages in 156.794 ms (132.215 ms comparing pages; confirmed=true)",
+            "pages: 3147736 WAL bytes, 1646592 page bytes, 1646592 checksum database bytes, 110976 checksum index bytes in 15.014 ms",
+            "upload: 503414784-byte copy, 1649836 bytes sent as changed pages in 28.304 ms (2.761 ms comparing pages; confirmed=true)",
+            "pages: 3209536 WAL bytes, 1675264 page bytes, 1675264 checksum database bytes, 115104 checksum index bytes in 15.842 ms",
+            "upload: 503762944-byte copy, 1678564 bytes sent as changed pages in 32.531 ms (2.756 ms comparing pages; confirmed=true)",
+            "pages: 4256016 WAL bytes, 1912832 page bytes, 1912832 checksum database bytes, 119200 checksum index bytes in 19.927 ms",
+            "upload: 504180736-byte copy, 1916596 bytes sent as changed pages in 30.812 ms (3.042 ms comparing pages; confirmed=true)",
+            "pages: 4342568 WAL bytes, 1961984 page bytes, 1957888 checksum database bytes, 127424 checksum index bytes in 64.041 ms",
+            "upload: 504598528-byte copy, 1961740 bytes sent as changed pages in 28.939 ms (4.090 ms comparing pages; confirmed=true)",
+            "pages: 2216616 WAL bytes, 1486848 page bytes, 1486848 checksum database bytes, 131552 checksum index bytes in 29.491 ms",
+            "upload: 504823808-byte copy, 1489780 bytes sent as changed pages in 34.096 ms (4.383 ms comparing pages; confirmed=true)",
+            "pages: 4214816 WAL bytes, 2260992 page bytes, 2260992 checksum database bytes, 152096 checksum index bytes in 20.644 ms",
+            "upload: 505188352-byte copy, 2265436 bytes sent as changed pages in 40.344 ms (3.633 ms comparing pages; confirmed=true)"
+          ]
+        },
+        {
+          "wall_seconds": 10.71,
+          "steps_seconds": 10.54,
+          "record_seconds": 0.021,
+          "backup_seconds": 0.064,
+          "path": "pages",
+          "changed_copies": 6,
+          "timing": [
+            "copy: 505356288 bytes copied in 424.975 ms, hashed in 386.927 ms",
+            "upload: 505356288-byte copy, 2056132 bytes sent as changed pages in 167.547 ms (142.864 ms comparing pages; confirmed=true)",
+            "pages: 3333136 WAL bytes, 1908736 page bytes, 1908736 checksum database bytes, 143872 checksum index bytes in 11.991 ms",
+            "upload: 505700352-byte copy, 1912492 bytes sent as changed pages in 28.368 ms (2.726 ms comparing pages; confirmed=true)",
+            "pages: 3345496 WAL bytes, 1957888 page bytes, 1957888 checksum database bytes, 152096 checksum index bytes in 14.810 ms",
+            "upload: 506015744-byte copy, 1961740 bytes sent as changed pages in 31.940 ms (2.740 ms comparing pages; confirmed=true)",
+            "pages: 2389656 WAL bytes, 1638400 page bytes, 1638400 checksum database bytes, 156224 checksum index bytes in 18.499 ms",
+            "upload: 506224640-byte copy, 1641628 bytes sent as changed pages in 28.061 ms (2.760 ms comparing pages; confirmed=true)",
+            "pages: 4618576 WAL bytes, 2392064 page bytes, 2392064 checksum database bytes, 160320 checksum index bytes in 24.485 ms",
+            "upload: 506662912-byte copy, 2396764 bytes sent as changed pages in 30.726 ms (2.970 ms comparing pages; confirmed=true)",
+            "pages: 4598008 WAL bytes, 2404352 page bytes, 2400256 checksum database bytes, 168544 checksum index bytes in 55.052 ms",
+            "upload: 507097088-byte copy, 2404972 bytes sent as changed pages in 31.335 ms (4.222 ms comparing pages; confirmed=true)",
+            "pages: 4338416 WAL bytes, 2498560 page bytes, 2498560 checksum database bytes, 189120 checksum index bytes in 19.147 ms",
+            "upload: 507445248-byte copy, 2503468 bytes sent as changed pages in 34.755 ms (3.283 ms comparing pages; confirmed=true)"
+          ]
+        }
+      ],
+      "restore": {
+        "integrity_check": "ok",
+        "matches_live": true
+      }
+    },
+    {
+      "size_mb": 2000,
+      "db_bytes": 2008518656,
+      "wal_bytes": 0,
+      "keys": 2000,
+      "runs": [
+        {
+          "wall_seconds": 16.89,
+          "steps_seconds": 10.56,
+          "record_seconds": 0.032,
+          "backup_seconds": 0.064,
+          "path": "pages",
+          "changed_copies": 3,
+          "timing": [
+            "copy: 2004848640 bytes copied in 1400.171 ms, hashed in 1095.280 ms",
+            "upload: 2004848640-byte copy, 2004848640 bytes sent in 2361.596 ms (943.484 ms comparing pages; confirmed=true)",
+            "pages: 13340616 WAL bytes, 3317760 page bytes, 3317760 checksum database bytes, 94496 checksum index bytes in 24.369 ms",
+            "upload: 2006331392-byte copy, 3324268 bytes sent as changed pages in 30.435 ms (5.883 ms comparing pages; confirmed=true)",
+            "pages: 3411448 WAL bytes, 1884160 page bytes, 1880064 checksum database bytes, 110976 checksum index bytes in 34.400 ms",
+            "upload: 2006634496-byte copy, 1883764 bytes sent as changed pages in 32.330 ms (4.070 ms comparing pages; confirmed=true)",
+            "pages: 4363136 WAL bytes, 2265088 page bytes, 2265088 checksum database bytes, 119200 checksum index bytes in 17.086 ms",
+            "upload: 2006994944-byte copy, 2269540 bytes sent as changed pages in 40.641 ms (4.457 ms comparing pages; confirmed=true)"
+          ]
+        },
+        {
+          "wall_seconds": 20.04,
+          "steps_seconds": 10.6,
+          "record_seconds": 1.567,
+          "backup_seconds": 0.877,
+          "path": "pages",
+          "changed_copies": 1,
+          "timing": [
+            "copy: 2006876160 bytes copied in 4242.478 ms, hashed in 1228.420 ms",
+            "upload: 2006876160-byte copy, 2006876160 bytes sent in 4769.104 ms (1282.223 ms comparing pages; confirmed=true)",
+            "pages: 21341688 WAL bytes, 5505024 page bytes, 5500928 checksum database bytes, 127360 checksum index bytes in 158.833 ms",
+            "upload: 2009231360-byte copy, 5511700 bytes sent as changed pages in 38.624 ms (8.085 ms comparing pages; confirmed=true)"
+          ]
+        }
+      ],
+      "restore": {
+        "integrity_check": "ok",
+        "matches_live": true
+      }
+    }
+  ],
+  "confound": "The 2 GB fixture exceeds the default 1 GiB metadata allowance. GC records vacuumed=true, rewriting ballast. Retained for transparency; not the fixed-change measurement.",
+  "rust_source_commit": "cbe018e1",
+  "reproduce": ".venv/bin/python benchmarks/backup_changed_pages/bench.py --binary .venv/bin/barca --workdir target-local/backup-measurement --sizes 500,2000 --keys 2000 --runs 2 --python-path python --require-changed"
+}

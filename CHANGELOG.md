@@ -37,6 +37,11 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   restart or unsupported clone filesystem takes a full online copy. Whole-copy uploads
   independently verify the advertised root before publication, including a transport
   fallback when the store no longer holds a delta's base.
+  In two release-profile commands each on 500 MB and 2 GB fixtures (2,000 keys, random
+  ballast, four workers, one-second checkpoints), the final backup took 58–83 ms and sent
+  1.5–1.9 MB of changed pages to a local `file://` store. Every store-only restore passed
+  integrity and row-count checks. Metadata trimming was disabled to hold the workload
+  fixed; these are not measurements of millions of history rows or object-store latency.
 
 ### Bug Fixes
 
