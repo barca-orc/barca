@@ -768,6 +768,7 @@ value of its first key only.
 | `BARCA_REMOTE` | `off` disables remote artifacts and history backups for this process; unset/empty retains normal config; other values are usage errors | stable |
 | `BARCA_REMOTE_URI` | remote root for artifacts and metadata backups (`[remote].uri`) | stable |
 | `BARCA_BACKUP_INTERVAL` | overrides `[remote].backup_interval`: positive whole duration in seconds or with s/m/h/d suffix, or off; default 1m; routine requests share the interval before copy/hash/upload, final backups remain; invalid values exit 2 | experimental |
+| `BARCA_DEFER_BACKUP` | overrides `[remote].defer_backup`: boolean, default false; successful local runs durably defer their final metadata backup until the next local pipeline command; failed/cancelled runs and server-owned runs retain their existing final-backup behavior; invalid values exit 2 | experimental |
 | `BARCA_TRANSFER_CONCURRENCY` | positive integer: concurrent artifact transfers (`[remote].transfer_concurrency`, default 4); invalid values exit 3 | stable |
 | `BARCA_TRANSFER_TIMEOUT` | positive integer seconds per transfer attempt (`[remote].transfer_timeout`, default 600); invalid values exit 3 | stable |
 | `BARCA_TRANSFER_PROCESSES` | whole number: the most processes the transfer helper uses for a backlog of small uploads (default a quarter of the cores, at most 4; `1` never starts another). Read by the Python helper as written, not checked by barca | experimental |
@@ -3697,6 +3698,21 @@ project directory), all `null` for a backup whose sidecar predates them, and, ad
 its changed pages. No backups is an empty
 array, exit 0. A backup another host or project directory took after this one's newest adds a
 `[barca] warning: ...` line on stderr (not contract); the exit code is unchanged.
+
+With experimental `[remote] defer_backup = true` (`BARCA_DEFER_BACKUP=true`), a successful
+local pipeline command returns after recording results, confirming artifact uploads and
+persisting its backup request. It does not confirm a metadata backup. The next local
+pipeline command retries pending requests before its workers start; inspection and dry-run
+commands do not. A failed/cancelled retry preserves its request. Defaults, cancelled/failed
+runs and server-owned runs keep their existing backup behavior. [Metadata Backups](/reference/backup/) owns
+the durable request and reset/restore behavior.
+
+A backup `digest` is either an unprefixed whole-file SHA-256 or
+`sha256-pages-v1:<64 lowercase hex digits>`, a versioned SHA-256 page-tree root. Both identify
+the whole resulting database, including when the store holds changed pages. Tagged digests
+are independently verified before restore; unknown tagged algorithms are refused. Older
+barca versions cannot restore new page-root changed-page chains; existing backups remain
+readable by this version. The field's JSON type remains string or `null`.
 
 `barca state restore [--from N|NAME|PATH]` puts a backup (or, with a path, any barca database
 file, such as one `barca state reset` moved aside) in place of the metadata DB and moves the

@@ -231,6 +231,22 @@ fn backup_interval_defaults_overrides_and_rejects_invalid_values() {
 }
 
 #[test]
+fn deferred_backup_is_opt_in_and_environment_overrides_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!resolve_none(None, dir.path()).unwrap().defer_backup);
+    write_toml(dir.path(), "[remote]\ndefer_backup = true\n");
+    assert!(resolve_none(None, dir.path()).unwrap().defer_backup);
+    assert!(
+        !resolve_vars(None, dir.path(), &[("BARCA_DEFER_BACKUP", "false")])
+            .unwrap()
+            .defer_backup
+    );
+    assert!(resolve_vars(None, dir.path(), &[("BARCA_DEFER_BACKUP", "maybe")]).is_err());
+    write_toml(dir.path(), "[remote]\ndefer_backup = \"true\"\n");
+    assert!(resolve_none(None, dir.path()).is_err());
+}
+
+#[test]
 fn remote_off_overrides_uris_state_and_remote_options() {
     let dir = tempfile::tempdir().unwrap();
     write_toml(

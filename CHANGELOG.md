@@ -8,7 +8,21 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- **New metadata backup digests use `sha256-pages-v1:` (#1272).** Restore new changed-page
+  chains with this version of barca or newer; older versions expect whole-file SHA-256.
+  Existing backups remain readable. The digest field remains a string.
+
 ### Features
+
+- **Opt in: return before the final metadata backup (#1272).** `[remote] defer_backup = true`
+  (`BARCA_DEFER_BACKUP=true`, experimental, off by default) records a durable request after
+  a successful local run has recorded results and uploaded its artifacts. The next local
+  pipeline command retries it before starting workers; no background daemon is started.
+  Failed uploads and cancelled retries retain the request. Reset/restore preserves its
+  source ledger, and an older completion cannot clear a newer request. Failed/cancelled
+  runs and server-owned runs retain their existing backup behavior. `barca docs backup`.
 
 - **`barca gc --json` says what the metadata database is made of (#1272).** A new `metadata`
   array has one entry per environment: the file, its log and its free pages in bytes, the
@@ -23,7 +37,33 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   gigabytes. Experimental, like the rest of `barca gc`'s JSON. `barca docs disk`, "What it is
   made of".
 
+### Performance
+
+- **Consecutive metadata backups in one process copy and checksum changed pages (#1272).**
+  A validated committed WAL prefix and an immutable copy-on-write base avoid a whole local
+  copy, checksum and page comparison on each checkpoint. Missing evidence, a process
+  restart or unsupported clone filesystem takes a full online copy. Whole-copy uploads
+  independently verify the advertised root before publication, including a transport
+  fallback when the store no longer holds a delta's base.
+  In two release-profile commands each on 500 MB and 2 GB fixtures (2,000 keys, random
+  ballast, four workers, one-second checkpoints), the final backup took 58–83 ms and sent
+  1.5–1.9 MB of changed pages to a local `file://` store. Every store-only restore passed
+  integrity and row-count checks. Metadata trimming was disabled to hold the workload
+  fixed; these are not measurements of millions of history rows or object-store latency.
+
 ### Bug Fixes
+
+- Backup integration tests verify the full-copy fallback on filesystems without COW cloning,
+  while retaining changed-page assertions on clone-capable filesystems (#1272).
+
+- Retrying a deferred metadata backup happens before recording the follow-up run. A no-op
+  follow-up that skips its own backup no longer leaves a phantom `running` row in the store
+  snapshot (#1272).
+
+- **Restore verifies versioned metadata backup digests independently (#1272).** Whole copies
+  and rebuilt changed-page chains carrying `sha256-pages-v1:` are checked against their
+  actual pages before replacing the current database. Unknown tagged algorithms are refused.
+  Existing unprefixed SHA-256 sidecars remain readable.
 
 - **A waiting run is told when the moment the line's order changes moves (#1152).** On a server
   with a shared capacity and a share for scheduled runs (`scheduled_share`, on by default at

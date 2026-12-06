@@ -337,3 +337,25 @@ every release since 0.52 restores what 0.58 writes and the reverse):
 
 Not changed: a backup still copies and hashes the whole database on this machine and compares
 it with the previous copy (section "Implementation notes (#1160, 0.52)").
+
+### Versioned page-root verification
+
+Restore also accepts `digest` and `delta.base_digest` values of the form
+`sha256-pages-v1:<64 lowercase hex digits>`. This identifies a SHA-256 tree rather than
+the SHA-256 of the file. Existing unprefixed SHA-256 digests retain their meaning.
+The writer emits this format when its page checksum index is available, and otherwise
+retains whole-file SHA-256. Losing optimization evidence always permits a full online copy.
+
+Pages are numbered from zero. A leaf hashes `barca backup checksum page v1\0`, its
+8-byte little-endian page number, then the complete page bytes. Groups of 128 hashes are
+zero-padded to 4096 bytes. A group hashes `barca backup checksum node v1\0`, its 4-byte
+little-endian level (zero for leaf groups), its 8-byte little-endian group number at that
+level, then those 4096 bytes. Repeat groups until one group remains. The advertised root
+hashes `barca backup checksum root v1\0`, the 8-byte little-endian page count, the 4-byte
+little-endian page size, then the final group hash. Each `\0` denotes one zero byte.
+
+Restore rebuilds the root from the actual whole or reconstructed file, in one sequential
+pass with memory bounded by the tree height; it never accepts a local checksum index as
+proof. Invalid geometry, an unknown tagged algorithm or a mismatching root refuses the
+copy before swapping the database. Conformance lives in `backup/checksum.rs` and the
+local/store whole-copy and store-only chain restore tests.

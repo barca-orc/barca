@@ -383,6 +383,8 @@ pub struct RemoteToml {
     pub artifacts_uri: Option<String>,
     /// Routine metadata backup cadence; final process backups remain enabled.
     pub backup_interval: Option<String>,
+    /// Defer a successful standalone run's final backup to the next pipeline command.
+    pub defer_backup: Option<bool>,
     /// Removed in 0.26.0 with the shared history (RFC-0009); read only to refuse it by name.
     pub state_uri: Option<toml::Value>,
     /// Removed in 0.26.0 with `optimistic` mode (RFC-0009); read only to refuse it by name.
@@ -562,6 +564,7 @@ pub struct ResolvedConfig {
     /// Backups are taken only when this is set.
     pub backup_uri: Option<String>,
     pub backup_interval: BackupInterval,
+    pub defer_backup: bool,
     /// Merged storage options (toml ⊕ env, env keys win), serialized as the
     /// JSON that `BARCA_STORAGE_OPTIONS` carries to child processes.
     pub storage_options_json: Option<String>,
@@ -1095,6 +1098,19 @@ pub fn resolve_with(
     let pool_size = pool_setting_with(vars, file.execution.as_ref())?;
     let memory_budget = execution_memory_budget(vars, file.execution.as_ref())?;
     removed_settings(vars, &remote)?;
+    let defer_backup = match vars.var("BARCA_DEFER_BACKUP") {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => {
+                return Err(BarcaError::Usage(
+                    "BARCA_DEFER_BACKUP: expected true or false".into(),
+                ));
+            }
+        },
+        Err(std::env::VarError::NotPresent) => remote.defer_backup.unwrap_or(false),
+        Err(_) => return Err(BarcaError::Usage("BARCA_DEFER_BACKUP must be UTF-8".into())),
+    };
     let backup_interval = match vars.var("BARCA_BACKUP_INTERVAL") {
         Ok(raw) => BackupInterval::parse(&raw)
             .map_err(|e| BarcaError::Usage(format!("BARCA_BACKUP_INTERVAL: {e}")))?,
@@ -1123,6 +1139,7 @@ pub fn resolve_with(
                 transfer_timeout_secs: 600,
                 backup_uri: None,
                 backup_interval,
+                defer_backup,
                 storage_options_json: None,
                 cache_max_size,
                 cache_max_size_source,
@@ -1243,6 +1260,7 @@ pub fn resolve_with(
         transfer_timeout_secs,
         backup_uri,
         backup_interval,
+        defer_backup,
         storage_options_json,
         cache_max_size,
         cache_max_size_source,

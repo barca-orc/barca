@@ -18,7 +18,10 @@ use libsql::ffi;
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 
-struct Connection(*mut ffi::sqlite3);
+pub(super) struct Connection(*mut ffi::sqlite3);
+
+// FULLMUTEX connections have one owner; a backup lease can move that owner into a mutex.
+unsafe impl Send for Connection {}
 
 impl Connection {
     fn open(path: &Path, flags: i32) -> Result<Self, BarcaError> {
@@ -116,12 +119,13 @@ impl Drop for Connection {
 pub(super) struct Backup {
     handle: *mut ffi::sqlite3_backup,
     dest: Connection,
-    _source: Connection,
+    _source: Option<Connection>,
     copied_pages: i32,
     restarts: u32,
     /// The source connection holds one snapshot for the whole copy ([`Connection::pin`]).
     pinned: bool,
     activity: super::read_activity::BackupReader,
+    origin: Option<super::page_copy::Origin>,
 }
 
 /// Pages per step under a snapshot: 4 MiB of 4 KiB pages. Nothing can restart the copy, so a
@@ -136,10 +140,25 @@ unsafe impl Send for Backup {}
 
 impl Backup {
     pub(super) async fn open(source: &Path, dest: &Path) -> Result<Self, BarcaError> {
+        Self::open_inner(source, dest, false).await
+    }
+
+    pub(super) async fn open_tracked(source: &Path, dest: &Path) -> Result<Self, BarcaError> {
+        Self::open_inner(source, dest, true).await
+    }
+
+    async fn open_inner(source: &Path, dest: &Path, track: bool) -> Result<Self, BarcaError> {
         initialize_libsql().await?;
         let activity = super::read_activity::BackupReader::new(source);
+        let before = track
+            .then(|| super::page_copy::Origin::before(source))
+            .flatten();
+        let source_path = source;
         let source = Connection::open(source, ffi::SQLITE_OPEN_READONLY)?;
         let pinned = source.pin()?;
+        let origin = before
+            .filter(|_| pinned)
+            .and_then(|origin| origin.pinned(source_path));
         if pinned {
             activity.hold();
         }
@@ -153,12 +172,33 @@ impl Backup {
         Ok(Self {
             handle,
             dest,
-            _source: source,
+            _source: Some(source),
             copied_pages: 0,
             restarts: 0,
             pinned,
             activity,
+            origin,
         })
+    }
+
+    /// Transfer the exact pinned reader into a lease; do not infer coverage after a reset.
+    pub(super) fn source(
+        &mut self,
+        path: &Path,
+        copy: &Path,
+    ) -> Option<super::page_copy::BackupSource> {
+        let (page_size, pages) = super::page_copy::geometry(copy).ok()?;
+        let source = self.origin.as_ref()?.finish(path, page_size, pages)?;
+        if self.handle.is_null() {
+            return None;
+        }
+        // Finish the backup before transferring its source connection. A live backup
+        // handle would otherwise keep sqlite3_close busy when the lease is released.
+        let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
+        if unsafe { ffi::sqlite3_backup_finish(handle) } != ffi::SQLITE_OK {
+            return None;
+        }
+        Some(source.with_raw_lease(self._source.take()?, path))
     }
 
     pub(super) fn step(&mut self) -> Result<i32, BarcaError> {
@@ -205,7 +245,9 @@ impl Drop for Backup {
     fn drop(&mut self) {
         // Exactly once, before either of the owned connections closes.
         unsafe {
-            ffi::sqlite3_backup_finish(self.handle);
+            if !self.handle.is_null() {
+                ffi::sqlite3_backup_finish(self.handle);
+            }
         }
     }
 }
