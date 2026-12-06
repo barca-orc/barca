@@ -8,6 +8,20 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **A waiting run is told when the moment the line's order changes moves (#1152).** On a server
+  with a shared capacity and a share for scheduled runs (`scheduled_share`, on by default at
+  25%), a run that is refused asks again at the moment the order of the line next changes by
+  time alone. That moment was the one for the weights held when it asked. A step admitted at
+  its first ask (a run starting a second step beside its first) or one taking its weight back
+  after `parallel()` changes how fast each kind of work uses its share, and so that moment,
+  and told nobody: the step then at the front could wait beside capacity it fit until another
+  run released some, or a scheduled step reached `scheduled_max_wait_seconds` (120 s by
+  default) and took the front for good. The waiting runs are now told and ask again. The
+  sequence the issue describes (a scheduled step reaching its limit) was fixed in 0.47.1 and
+  the share's own moment in 0.52.0; their tests still pass.
+
 ## 0.57.0 (2026-12-05)
 
 ### Features

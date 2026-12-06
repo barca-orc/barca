@@ -39,6 +39,10 @@
 //! scheduled step reaching `max_wait` changes the order with none of that happening, so a
 //! refusal also names the next moment one does ([`Admit::Refused`]), and the run asks again
 //! then: otherwise the step now at the front could wait beside capacity that is free (#1152).
+//! That moment is right for the line and the weights as they were when the run asked, so
+//! whatever moves it tells the runs that wait as well ([`SharedCapacity::moved`]): a
+//! step admitted at its first ask, or one that takes its weight back after `parallel()`, changes
+//! how fast each kind of work uses its share, and a run that joins the line can start the tally.
 //!
 //! A run gives back the weight of a step that ended and asks for its next step in one call
 //! ([`SharedCapacity::release_and_try_acquire`]), so no other run can take the weight in between:
@@ -146,7 +150,8 @@ pub struct SharedCapacity {
     /// #1152). `None`: memory is not counted.
     memory_budget: Option<(u64, &'static str)>,
     inner: Mutex<Inner>,
-    /// Bumped whenever weight is given back or the line moves: the runs waiting try again.
+    /// Bumped whenever weight is given back, the line moves, or the moment its order next
+    /// changes by time alone does: the runs waiting try again.
     changed: tokio::sync::watch::Sender<u64>,
 }
 
@@ -529,6 +534,14 @@ impl SharedCapacity {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    /// Whether a run other than `run_id` waits in the line and the moment its order next
+    /// changes by time alone ([`Self::next_change`]) is no longer `before`, what it was at
+    /// `now` before the caller changed who holds or waits. Such a run was refused with the old
+    /// moment and has to ask again to learn the new one (#1152).
+    fn moved(&self, inner: &Inner, run_id: &str, before: Option<Instant>, now: Instant) -> bool {
+        inner.line.iter().any(|t| t.run_id != run_id) && self.next_change(inner, now) != before
+    }
+
     /// Ask for `weight` (already [`Self::weight_of`]) for `run_id`'s head step `node`, as a
     /// requested run: see [`Self::try_acquire_as`].
     pub fn try_acquire(&self, run_id: &str, node: &str, weight: u32) -> bool {
@@ -596,6 +609,7 @@ impl SharedCapacity {
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
         inner.accrue(now);
+        let next_change = self.next_change(inner, now);
         inner.origin.insert(run_id.to_string(), origin);
         let released = Self::give_back(inner, run_id, release);
         // A step that takes nothing does not wait in the line: it is admitted at once, and
@@ -657,8 +671,10 @@ impl SharedCapacity {
             );
         }
         // Weight came back that this run did not take, or the line moved: the next in line may
-        // fit what is left.
-        if released || (admitted && was_in_line) {
+        // fit what is left. Or neither, and the order of the line now changes at another
+        // moment than the runs waiting were told (a step admitted at its first ask changes how
+        // fast its kind of work uses its share; a run that joins can start the tally).
+        if released || (admitted && was_in_line) || self.moved(inner, run_id, next_change, now) {
             self.notify();
         }
         if admitted {
@@ -745,16 +761,25 @@ impl SharedCapacity {
     /// moment before, so this goes over the capacity only when another run was admitted in
     /// between, and only until that step or this one ends. Also how a step stopped in
     /// `parallel()` parks its memory (`load.parked`): what running steps hold falls, which can
-    /// let the step at the front in, so the waiting runs are told.
+    /// let the step at the front in, so the waiting runs are told. They are told too when the
+    /// weight taken moves the moment the order of the line next changes ([`Self::moved`]).
     pub fn force_load(&self, run_id: &str, load: Load) {
+        self.force_load_at(run_id, load, Instant::now());
+    }
+
+    fn force_load_at(&self, run_id: &str, load: Load, now: Instant) {
         if load.is_zero() {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
-        inner.accrue(Instant::now());
+        inner.accrue(now);
+        let next_change = self.next_change(&inner, now);
         Self::take(&mut inner, run_id, load);
+        // The weight taken changes how fast its kind of work uses its share: the order of the
+        // line may change at another moment than the runs waiting were told.
+        let moved = self.moved(&inner, "", next_change, now);
         drop(inner);
-        if load.parked > 0 {
+        if load.parked > 0 || moved {
             self.notify();
         }
     }

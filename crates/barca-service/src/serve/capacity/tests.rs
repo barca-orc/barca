@@ -1068,3 +1068,89 @@ fn without_a_memory_budget_memory_is_not_counted() {
     let json = serde_json::to_value(&s).unwrap();
     assert!(!json.to_string().contains("memory"), "{json}");
 }
+
+// #1152 item 1, what was left of it: the moment a refusal names is right for the line as it was
+// when the run asked. Something that moves that moment has to tell the runs that wait, or they
+// keep the old one.
+
+/// Capacity 10, a quarter for scheduled runs. A request holds 4 and a scheduled run 1; a
+/// scheduled step of weight 6 is at the front (schedules are behind their share) and does not
+/// fit, and a request of weight 2 that fits waits behind it. At the rate the weights are held,
+/// schedules stay behind for good, so the request is told only of the scheduled step's limit.
+fn a_request_waiting_behind_an_owed_scheduled_step(base: Instant) -> SharedCapacity {
+    let cap =
+        SharedCapacity::with_admission(10, "[server] capacity", AGING).with_scheduled_share(250);
+    assert!(cap.acquire_at("a", "x", 4, Requested, base));
+    assert!(cap.acquire_at("s1", "one", 1, Scheduled, base));
+    assert!(!cap.acquire_at("s2", "big", 6, Scheduled, base));
+    assert_eq!(
+        cap.ask_again_at("r", "small", 2, Requested, at(base, 1.0)),
+        Some(at(base, 120.0))
+    );
+    cap
+}
+
+/// The scheduled run that holds 1 starts a second step of weight 3 beside its first. It asked
+/// before the waiting scheduled run, so it is at the front, fits and is admitted at its first
+/// ask. Schedules now hold half the weight in use and have had their share a quarter of a second
+/// later: from then on the request is at the front beside 2 free units. The runs that wait are
+/// told, and the request, asking again, is given that moment.
+#[test]
+fn an_admission_that_moves_the_moment_the_order_changes_tells_the_waiting_runs() {
+    let base = Instant::now();
+    let cap = a_request_waiting_behind_an_owed_scheduled_step(base);
+    let mut told = cap.subscribe();
+    told.borrow_and_update();
+
+    assert!(cap.acquire_at("s1", "two", 3, Scheduled, at(base, 2.0)));
+    assert!(
+        told.has_changed().unwrap(),
+        "the order now changes at 2.25 s and nobody waiting was told"
+    );
+    // 0.25 * (10 + 8t) = 2 + 4t at t = 0.25.
+    let again = cap
+        .ask_again_at("r", "small", 2, Requested, at(base, 2.0))
+        .expect("scheduled work catches up with its share");
+    let after = (again - base).as_secs_f64();
+    assert!((2.25..2.26).contains(&after), "{after}");
+    assert!(cap.acquire_at("r", "small", 2, Requested, again));
+}
+
+/// The same when the weight is taken without asking: the scheduled run's step comes back from
+/// `parallel()` and takes its weight again (`force`).
+#[test]
+fn a_forced_take_that_moves_the_moment_the_order_changes_tells_the_waiting_runs() {
+    let base = Instant::now();
+    let cap = a_request_waiting_behind_an_owed_scheduled_step(base);
+    let mut told = cap.subscribe();
+    told.borrow_and_update();
+
+    cap.force_load_at("s1", Load::weight(3), at(base, 2.0));
+    assert!(
+        told.has_changed().unwrap(),
+        "the order now changes at 2.25 s and nobody waiting was told"
+    );
+    let again = cap
+        .ask_again_at("r", "small", 2, Requested, at(base, 2.0))
+        .expect("scheduled work catches up with its share");
+    let after = (again - base).as_secs_f64();
+    assert!((2.25..2.26).contains(&after), "{after}");
+    assert!(cap.acquire_at("r", "small", 2, Requested, again));
+}
+
+/// What changes no such moment tells nobody: a run that joins the line under first come, first
+/// served, or a request that joins behind another, wakes no one.
+#[test]
+fn a_run_that_joins_the_line_without_moving_that_moment_tells_nobody() {
+    let base = Instant::now();
+    for admission in [Admission::FirstCome, AGING] {
+        let cap = SharedCapacity::with_admission(1, "[server] capacity", admission);
+        assert!(cap.acquire_at("a", "x", 1, Requested, base));
+        assert!(!cap.acquire_at("r1", "y", 1, Requested, base));
+        let mut told = cap.subscribe();
+        told.borrow_and_update();
+        assert!(!cap.acquire_at("r2", "z", 1, Requested, at(base, 1.0)));
+        assert!(!cap.acquire_at("r1", "y", 1, Requested, at(base, 2.0)));
+        assert!(!told.has_changed().unwrap(), "{admission:?}");
+    }
+}
