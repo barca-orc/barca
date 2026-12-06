@@ -135,6 +135,7 @@ pub async fn copy_for_backup(
     // Contain any SQLite sidecars as well, including on cancellation.
     let dir = backup_stage(parent).map_err(failed)?;
     let stage = tempfile::NamedTempFile::new_in(dir.path()).map_err(failed)?;
+    let copying = Instant::now();
     let permissions = {
         let _lock = lock_db_with_until(db_path, until).await?;
         let permissions = fs::metadata(db_path).map_err(failed)?.permissions();
@@ -155,6 +156,8 @@ pub async fn copy_for_backup(
             .await
             .map_err(|e| named(e, db_path))?,
     );
+    let copy_ms = copying.elapsed().as_secs_f64() * 1000.0;
+    let hashing = Instant::now();
     let mut reader = std::io::BufReader::new(stage.reopen().map_err(failed)?);
     let mut buf = vec![0; 64 * 1024];
     use sha2::{Digest, Sha256};
@@ -170,6 +173,13 @@ pub async fn copy_for_backup(
         tokio::task::yield_now().await;
     }
     let digest = barca_model::hash::hex(&hash.finalize());
+    if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
+        barca_model::errln!(
+            "[timing] metadata backup copy: {} bytes copied in {copy_ms:.3} ms, hashed in {:.3} ms",
+            fs::metadata(stage.path()).map_or(0, |m| m.len()),
+            hashing.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     if unless == Some(&digest) {
         return Ok(None);
     }
