@@ -1405,6 +1405,11 @@ A parquet or pickle artifact has the same pointer as a json one:
 | `warnings` | array | always |
 <!-- END GENERATED schema get_artifact_pointer -->
 
+For a real run, `steps[].partitions.total` excludes keys skipped because their input key
+failed, whether the failure was known before preparation or discovered after loading the
+reader. It describes the keys included in that run's partition report, so consumers must
+allow it to be smaller than the declared partition domain after an upstream failure.
+
 A partitioned step carries `partitions` (counted in keys; `will_run_keys` lists the first 20 keys in lexical order):
 
 <!-- BEGIN GENERATED schema get_partitioned -->

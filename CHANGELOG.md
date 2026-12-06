@@ -8,6 +8,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- **A run excludes keys blocked by failed inputs from `steps[].partitions.total` (#1192).**
+  Previously those keys were excluded only when the failure was known before the reader was
+  prepared; failures discovered after loading the reader left them in the count. The count
+  now follows the same rule in both cases. Consumers must allow it to be smaller than the
+  declared partition domain after an upstream failure; it describes this run's report.
+
 ### Performance
 
 - **A batched call cut by count starts when the keys up to its last one are done, not when
