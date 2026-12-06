@@ -309,6 +309,28 @@ impl CostModel {
         k.min(remaining_tasks)
     }
 
+    /// Hand finished partition-key observations to the recorder. In-flight keys retain
+    /// exact priors for retries; aggregate sibling priors remain available for new keys.
+    /// A later recompute seeds its exact history from storage before admission.
+    pub fn take_finished<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(String, NodeEstimate)> {
+        let mut out = Vec::new();
+        for id in ids {
+            if barca_model::StepId::parse(id).partition.is_empty() {
+                continue;
+            }
+            let changed = self.observed.remove(id);
+            if let Some((id, estimate)) = self.per_node.remove_entry(id)
+                && changed
+            {
+                out.push((id, estimate));
+            }
+        }
+        out
+    }
+
     /// Keep exact histories on disk, with one aggregate prior per changed logical node.
     pub fn persistence_snapshot(&self) -> impl Iterator<Item = (&String, &NodeEstimate)> {
         self.snapshot()
@@ -363,6 +385,25 @@ mod tests {
             observed: Default::default(),
             observed_bases: Default::default(),
         }
+    }
+
+    #[test]
+    fn finished_exact_estimates_leave_the_model_but_keep_sibling_priors() {
+        let mut m = model();
+        m.observe("f.py:p[k=a]", 2.0, 1.0, Some(900));
+        m.observe("f.py:p[k=b]", 1.0, 0.5, Some(800));
+        let prior = m.memory_estimate("f.py:p[k=new]").unwrap();
+        let finished = m.take_finished(["f.py:p[k=a]"]);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].0, "f.py:p[k=a]");
+        assert_eq!(finished[0].1.memory_bytes, 900);
+        assert!(!m.per_node.contains_key("f.py:p[k=a]"));
+        assert!(m.per_node.contains_key("f.py:p[k=b]"));
+        assert_eq!(m.memory_estimate("f.py:p[k=new]").unwrap(), prior);
+        assert_eq!(m.snapshot().count(), 1);
+        // A later recovery restores exact history before admitting the key again.
+        m.seed_exact(finished);
+        assert_eq!(m.memory_estimate("f.py:p[k=a]").unwrap().bytes, 900);
     }
 
     #[test]

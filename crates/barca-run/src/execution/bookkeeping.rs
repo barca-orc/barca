@@ -75,6 +75,15 @@ pub(super) struct RunEvidence {
 }
 
 impl RunEvidence {
+    pub(super) fn with_unwritten_estimates(
+        mut self,
+        estimates: Vec<(String, barca_model::node_estimate::NodeEstimate)>,
+    ) -> Self {
+        // Base priors in the terminal snapshot follow exact key estimates.
+        self.cost_snapshot.splice(0..0, estimates);
+        self
+    }
+
     pub(super) fn new(
         results: &RunResults,
         dag: &Dag,

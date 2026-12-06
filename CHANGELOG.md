@@ -77,6 +77,7 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   `barca status` has no polling flag. `barca docs refresh`, "Evaluating the sensors".
 
 ### Performance
+- Record finished partition scheduling estimates with progress and release their exact in-memory histories, while retaining active retry and sibling priors. Unwritten estimates still reach terminal persistence (#655).
 - Avoid per-key readiness maps and copied key suffixes when an ordinary/count domain's inputs are already settled; consume its owned key locations through the same bounded preparation windows (#655).
 - Limit ordinary and count-cut key-preparation fragments to one execution window while preserving complete fixed/label groups and count calls across fragments (#655). Full-domain registration and retained decisions remain unbounded.
 - Prepare cold/new ordinary partitioned domains and full refreshes through those windows before cache decisions. Known ordinary freshness proofs keep the early sparse path; disjoint fragments preserve full-domain proof counts and count only their own cached keys (#655). Retained hashes and output references still grow with the domain.

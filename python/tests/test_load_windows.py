@@ -346,6 +346,19 @@ def test_a_target_of_more_keys_than_are_listed_is_reported_and_recorded_the_same
     assert steps["pipeline.py:first"]["attempts"] == 2
     assert steps["pipeline.py:second"]["attempts"] == 1
 
+    # Finished exact estimates are recorded while their in-memory entries leave the model.
+    # Every key still has history for the next admission, including the retried key.
+    for name in ("whole", "windowed"):
+        with closing(sqlite3.connect(tmp_path / name / ".barca/metadata.db")) as db:
+            for base in ("pipeline.py:first", "pipeline.py:second"):
+                count, minimum = db.execute(
+                    "SELECT COUNT(*), MIN(samples) FROM cost_estimates "
+                    "WHERE base_id = ? AND node_id != ?",
+                    (base, base),
+                ).fetchone()
+                assert count == MANY
+                assert minimum >= 1
+
     # Again: every key is cached, and the summary says so.
     for name, window in (("whole", None), ("windowed", 64)):
         again = run(tmp_path, name, window, pipeline=LISTED, target="second")

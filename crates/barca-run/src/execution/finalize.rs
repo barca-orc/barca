@@ -359,7 +359,13 @@ pub(super) async fn finalize_run(
             "[barca] still recording this run's results in the metadata DB ({secs}s): {steps_executed} steps"
         )
     });
-    let (recording, recorder_error, unwritten, checkpoint) = stop_recorder(
+    let StoppedRecorder {
+        recording,
+        recorder_error,
+        unwritten,
+        estimates,
+        checkpoint,
+    } = stop_recorder(
         recorder,
         db_path,
         &mut pending,
@@ -398,7 +404,8 @@ pub(super) async fn finalize_run(
     touched.dedup();
     let touched = &touched[..];
     // Build the immutable terminal projection only after uploads and recorder shutdown.
-    let evidence = RunEvidence::new(results, dag, decide_state, cached_node_ids, cost_model);
+    let evidence = RunEvidence::new(results, dag, decide_state, cached_node_ids, cost_model)
+        .with_unwritten_estimates(estimates);
     let mut ledger = results.ledger(
         LedgerContext {
             run_id,
@@ -665,6 +672,15 @@ fn checkpoint_before_long_drain(
     }
 }
 
+/// Recorder shutdown evidence for terminal persistence and the continuing checkpoint.
+struct StoppedRecorder {
+    recording: f64,
+    recorder_error: Option<BarcaError>,
+    unwritten: Vec<barca_db::db::materializations::NewMaterialization>,
+    estimates: Vec<(String, barca_model::node_estimate::NodeEstimate)>,
+    checkpoint: Option<crate::persist::InFlight>,
+}
+
 /// Stop the step recorder, then settle the uploads the store confirmed and record the ones
 /// still `pending`. Returns the time the recorder spent recording, its error if it had one,
 /// the rows it had not written, and the checkpoint that continues beside terminal recording.
@@ -675,15 +691,7 @@ async fn stop_recorder(
     decide_state: &DecideState,
     run_id: &str,
     trace: &impl Fn(&str),
-) -> Result<
-    (
-        f64,
-        Option<BarcaError>,
-        Vec<barca_db::db::materializations::NewMaterialization>,
-        Option<crate::persist::InFlight>,
-    ),
-    BarcaError,
-> {
+) -> Result<StoppedRecorder, BarcaError> {
     let recording = recorder.busy_seconds();
     let receipts = recorder.receipt_log();
     let (unwritten, stopped) = recorder.finish_keeping_checkpoint().await;
@@ -712,7 +720,13 @@ async fn stop_recorder(
     // step computed twice keeps the order of its two rows.)
     let mut rows = unwritten.rows;
     rows.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-    Ok((recording, recorder_error, rows, checkpoint))
+    Ok(StoppedRecorder {
+        recording,
+        recorder_error,
+        unwritten: rows,
+        estimates: unwritten.estimates,
+        checkpoint,
+    })
 }
 
 /// The status a run is recorded with. `failed`: the pool, a step or a transfer failed.

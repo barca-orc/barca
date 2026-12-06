@@ -1,5 +1,6 @@
-//! Reads and writes of `cost_estimates`, the measured-cost EWMA per node (`barca_service::persist`
-//! writes it inside the terminal ledger's transaction; a run reads it as it starts).
+//! Reads and writes of `cost_estimates`, the measured-cost EWMA per node. `barca_run::persist`
+//! writes finished exact estimates with progress and remaining/base estimates with the
+//! terminal ledger. Exact history is read as each key is admitted.
 
 use super::*;
 use crate::db;

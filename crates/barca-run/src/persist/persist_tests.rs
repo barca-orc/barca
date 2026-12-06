@@ -1856,3 +1856,125 @@ async fn an_unwritten_row_at_a_store_location_keeps_its_upload_state() {
         .collect();
     assert_eq!(owed, ["s3://store/k1"]);
 }
+
+#[tokio::test]
+async fn finished_estimates_share_progress_and_the_unwritten_tail_reaches_the_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = fresh_db(&dir, "m.db").await;
+    let fx = Fixture::new();
+    let estimate = barca_model::node_estimate::NodeEstimate {
+        estimate_seconds: 0.25,
+        samples: 2,
+        memory_bytes: 900,
+        memory_samples: 2,
+        ..Default::default()
+    };
+    let notes = [
+        Note::Step(fx.row("f.py:a")),
+        Note::Estimates(vec![("f.py:p[k=a]".into(), estimate)]),
+    ];
+    assert!(
+        record_notes(
+            &db_path,
+            "missing",
+            &notes,
+            None,
+            barca_model::process::Until::done()
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        count(&db_path, "SELECT COUNT(*) FROM cost_estimates").await,
+        0
+    );
+    db::create_run(&db_path, "r1", "get", "[]", None, Some(5))
+        .await
+        .unwrap();
+    record_notes(
+        &db_path,
+        "r1",
+        &notes,
+        None,
+        barca_model::process::Until::done(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        count(
+            &db_path,
+            "SELECT memory_bytes FROM cost_estimates WHERE node_id='f.py:p[k=a]'"
+        )
+        .await,
+        900
+    );
+    let recorder = StepRecorder::start(db_path.clone(), "r1".into());
+    recorder.estimates(vec![("f.py:p[k=b]".into(), estimate)]);
+    let (tail, stopped) = recorder.finish().await;
+    stopped.unwrap();
+    assert_eq!(tail.estimates.len(), 1);
+    assert_eq!(tail.estimates[0].0, "f.py:p[k=b]");
+    let mut ledger = fx.ledger("r1");
+    ledger.cost_snapshot = &tail.estimates;
+    persist_run(&db_path, &ledger).await.unwrap();
+    assert_eq!(
+        count(
+            &db_path,
+            "SELECT COUNT(*) FROM cost_estimates WHERE memory_bytes=900"
+        )
+        .await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_best_effort_estimate_failure_does_not_rollback_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = fresh_db(&dir, "m.db").await;
+    let fx = Fixture::new();
+    db::create_run(&db_path, "r1", "get", "[]", None, Some(5))
+        .await
+        .unwrap();
+    {
+        let _guard = db::db_guard().await;
+        let (_db, conn) = db::open_conn(&db_path).await.unwrap();
+        conn.execute("CREATE TRIGGER reject_estimate BEFORE INSERT ON cost_estimates BEGIN SELECT RAISE(ABORT, 'test estimate failure'); END", ()).await.unwrap();
+    }
+    let notes = [
+        Note::Step(fx.row("f.py:a")),
+        Note::Estimates(vec![("f.py:p[k=a]".into(), Default::default())]),
+    ];
+    assert_eq!(
+        record_notes(
+            &db_path,
+            "r1",
+            &notes,
+            None,
+            barca_model::process::Until::done()
+        )
+        .await
+        .unwrap()
+        .0,
+        1
+    );
+    assert_eq!(
+        count(
+            &db_path,
+            "SELECT COUNT(*) FROM materializations WHERE run_id='r1'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db_path,
+            "SELECT steps_executed FROM runs WHERE run_id='r1'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&db_path, "SELECT COUNT(*) FROM cost_estimates").await,
+        0
+    );
+}

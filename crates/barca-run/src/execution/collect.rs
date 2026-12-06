@@ -352,6 +352,18 @@ pub(super) async fn collect_items(
     bases: &[&str],
 ) -> Result<bool, BarcaError> {
     let phase_outputs = collect_outputs(session, coord, items);
+    let ids: Vec<_> = items
+        .iter()
+        .map(|id| coord.item(*id).step_id.display())
+        .collect();
+    let estimates = session
+        .cost_model
+        .take_finished(ids.iter().map(String::as_str));
+    session
+        .recorder
+        .as_ref()
+        .expect("recorder started")
+        .estimates(estimates);
     for attempt in &coord.call_attempts()[session.state.call_attempts_read..] {
         session.state.results.record_call_attempt(attempt);
         if let Some(line) = attempt.line() {

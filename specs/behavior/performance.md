@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 9. Status: measured regression budgets and approved targets, separated below.
+Specification version: 10. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -316,6 +316,16 @@ the number of keys. What bounds part of it (#655):
   This bounds each decision fragment, not domain registration, retained hashes or outputs.
   `test_load_windows.py` compares rows, artifacts, retries and failures and asserts the
   preparation bound through `BARCA_TRACE_TIMING`'s `key_preparation N keys` points.
+- **Finished scheduling estimates.** Once a partition key's coordinator item is read,
+  its changed exact cost estimate goes to the recorder with progress, and leaves the
+  cost model's exact and observed maps. Active keys keep exact retry priors; sibling/base
+  priors stay in the model. Recorder estimates use the progress transaction with best-effort
+  upserts, matching terminal persistence. Pending estimates return with the recorder tail
+  and join the terminal snapshot before aggregate priors. A failed estimate statement does
+  not roll back step results. This is not a bound on a recorder queue under a write outage.
+  Conformance: `finished_exact_estimates_leave_the_model_but_keep_sibling_priors`,
+  `finished_estimates_share_progress_and_the_unwritten_tail_reaches_the_ledger`, and
+  `a_best_effort_estimate_failure_does_not_rollback_progress`.
 - **Keys.** A partition key's dimensions are one shared allocation, not a map of its own for
   each of the three or more places a step's key is held.
 

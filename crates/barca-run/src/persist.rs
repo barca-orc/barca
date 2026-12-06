@@ -80,6 +80,8 @@ pub(crate) struct BackupCheckpoints {
 pub(crate) enum Note {
     /// A finished step whose row is complete as it is.
     Step(NewMaterialization),
+    /// Exact scheduling observations of keys whose coordinator items are finished.
+    Estimates(Vec<(String, barca_model::node_estimate::NodeEstimate)>),
     /// A step that is computed and whose upload to the store was just queued (#1006): its row
     /// is written now, at its store location, after the pending upload that says the object
     /// is not known to be there yet.
@@ -149,12 +151,13 @@ impl Notes {
 }
 
 /// What the recorder had not written when it stopped ([`StepRecorder::finish`]): the rows of
-/// finished steps, and the pending uploads that go before the rows recorded at a store
-/// location.
+/// finished steps, their exact scheduling estimates, and pending uploads that go before
+/// the rows recorded at a store location.
 #[derive(Default)]
 pub(crate) struct Unwritten {
     pub(crate) owed: Vec<barca_db::pending_uploads::PendingUpload>,
     pub(crate) rows: Vec<NewMaterialization>,
+    pub(crate) estimates: Vec<(String, barca_model::node_estimate::NodeEstimate)>,
 }
 
 pub(crate) struct StepRecorder {
@@ -521,6 +524,17 @@ impl StepRecorder {
         self.notes.push(Note::Step(row));
     }
 
+    /// Hand off changed exact estimates with finished rows, without another connection or
+    /// commit on the run thread. Pending estimates return with the recorder's unwritten tail.
+    pub(crate) fn estimates(
+        &self,
+        estimates: Vec<(String, barca_model::node_estimate::NodeEstimate)>,
+    ) {
+        if !estimates.is_empty() {
+            self.notes.push(Note::Estimates(estimates));
+        }
+    }
+
     /// Record a computed step whose upload to `pending.store_path` was just queued (#1006):
     /// its row is written at the store location with the producer's digest, behind a pending
     /// upload, so a run that is killed has not lost the step. Returns the receipt handler,
@@ -621,6 +635,7 @@ impl StepRecorder {
         for note in &held {
             match note {
                 Note::Step(row) => unwritten.rows.push(row.clone()),
+                Note::Estimates(estimates) => unwritten.estimates.extend(estimates.iter().cloned()),
                 Note::Owed(row, pending) => {
                     let mut row = row.clone();
                     match confirmed.get(pending.store_path.as_str()) {
@@ -700,6 +715,7 @@ async fn record_steps(
         db_path,
         run_id,
         rows,
+        &[],
         None,
         barca_model::process::Until::done(),
     )
@@ -720,9 +736,11 @@ async fn record_notes(
     let mut owed = Vec::new();
     let mut rows = Vec::new();
     let mut confirmed = Vec::new();
+    let mut estimates = Vec::new();
     for note in notes {
         match note {
             Note::Step(row) => rows.push(row.clone()),
+            Note::Estimates(values) => estimates.extend(values.iter().cloned()),
             Note::Owed(row, pending) => {
                 owed.push(pending.clone());
                 rows.push(row.clone());
@@ -734,7 +752,7 @@ async fn record_notes(
         }
     }
     barca_db::pending_uploads::record(db_path, &owed).await?;
-    let written = record_steps_with_until(db_path, run_id, &rows, plan, until).await?;
+    let written = record_steps_with_until(db_path, run_id, &rows, &estimates, plan, until).await?;
     let settled = barca_db::pending_uploads::settle(db_path, &confirmed)
         .await
         .is_ok();
@@ -745,6 +763,7 @@ async fn record_steps_with_until(
     db_path: &str,
     run_id: &str,
     rows: &[NewMaterialization],
+    estimates: &[(String, barca_model::node_estimate::NodeEstimate)],
     plan: Option<&str>,
     until: barca_model::process::Until<'_>,
 ) -> Result<u64, BarcaError> {
@@ -773,6 +792,9 @@ async fn record_steps_with_until(
                 .await
                 .map_err(|e| BarcaError::Db(format!("failed to record plan reasons: {e}")))?;
         }
+        // Scheduling estimates are best effort, as in terminal persistence. Their failure
+        // must not roll back correctly recorded results or progress counters.
+        upsert_cost_estimates(&conn, estimates).await;
         Ok(written)
     })
     .await
