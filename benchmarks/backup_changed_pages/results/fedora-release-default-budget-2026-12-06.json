@@ -116,5 +116,5 @@
   ],
   "confound": "The 2 GB fixture exceeds the default 1 GiB metadata allowance. GC records vacuumed=true, rewriting ballast. Retained for transparency; not the fixed-change measurement.",
   "rust_source_commit": "cbe018e1",
-  "reproduce": ".venv/bin/python benchmarks/backup_changed_pages/bench.py --binary .venv/bin/barca --workdir target-local/backup-measurement --sizes 500,2000 --keys 2000 --runs 2 --python-path python --require-changed"
+  "reproduce": "Use the benchmark script from commit 8802fa8b (before disabling trimming), with the release binary from cbe018e1: .venv/bin/python benchmarks/backup_changed_pages/bench.py --binary .venv/bin/barca --workdir target-local/backup-measurement --sizes 500,2000 --keys 2000 --runs 2 --python-path python --require-changed"
 }
