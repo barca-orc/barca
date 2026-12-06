@@ -980,8 +980,9 @@ pub(crate) enum Cli {
     /// Evict cached results to keep .barca/ under its size limit, and pack small ones
     ///
     /// The same eviction barca runs after every get and run once .barca/ is over
-    /// `[cache] max_size` (default 10% of the filesystem), on demand. With `[cache] pack_small`
-    /// on, also packs the small results of partitioned assets into pack files (`barca docs disk`).
+    /// `[cache] max_size` (default 10% of the filesystem), on demand. Also packs the small
+    /// results of partitioned assets into pack files, unless `[cache] pack_small = false`
+    /// (`barca docs disk`).
     #[command(after_help = quick_help("gc", GC_HELP), after_long_help = GC_HELP, long_about = None)]
     Gc {
         /// A limit for this run in place of the configured one: 20GB, 500MB, 20GiB, bytes,

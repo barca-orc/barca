@@ -956,6 +956,34 @@ pass; the idle-memory part needs a writable cgroup and printed nothing.
   42 tasks 16.2 s, 114 steps, process tree peak 16.4 GB (largest process 8.7 GB); `get` of 2
   leaf assets 2.1 s; warm run 1.8 s, 42 steps.
 
+- Packing by default (#1218), measured on 2026-12-05 on the same machine with the `fast`
+  profile (release without LTO, not the wheel's build) at a load average of 22 to 26, one run
+  each unless a range is given: 2 assets of 20,000 keys, a 20-byte JSON result each, computed
+  by one `barca get` (7.4 s). #1270 measured `barca gc` on 100,000 keys
+  (`docs/engineering/artifact-packs.md`); what is new here is the smaller project and the pass
+  a user gets without typing `barca gc`.
+
+  | | one file per result | after the pack pass |
+  | --- | --- | --- |
+  | files under `artifacts/` | 40,000 | 10 |
+  | disk use of `artifacts/` (`du -sh`) | 157 MB | 6.1 MB |
+  | the bytes themselves (`du --apparent-size`) | 760 KB | 6.1 MB |
+  | `.barca/` (`du -sh`, with the metadata database) | 198 MB | 47 MB |
+  | `barca gc`, the whole command | | 5.0 s (0.58 s when run again) |
+  | `barca get` of both assets, everything cached (three runs) | 0.09 to 0.11 s | 0.08 to 0.13 s |
+  | reading one value (`barca get a --partition k=12345 -o value`) | 0.06 s | 0.06 to 0.08 s |
+  | a path for one result (`-o path`, written out of the pack) | | 0.06 to 0.08 s |
+  | `rm -rf` of a copy of `artifacts/` | 0.57 s | under 0.01 s |
+
+  The automatic pass (the check after a command that wrote something, once an asset has 1,000
+  small results recorded for a minute; at most 5 s a command):
+
+  | the command, on a project that had 10 keys and has just computed 2 x 20,000 | packing on (the default) | `pack_small = false` |
+  | --- | --- | --- |
+  | a `barca get` that computes nothing, over a minute later | 0.15 s, packs nothing | 0.33 s |
+  | the first `barca get` after that which computes something (one new key, 2 steps) | 3.09 s, of which the pack pass 2.43 s: `packed 40000 small results (778 KB) into 10 pack files` | 0.85 s |
+  | the next one (one more key) | 0.64 s, of which the pack check 1.4 ms | 0.72 s |
+
 ## Not re-run in this pass
 
 These sections of [HISTORY.md](HISTORY.md) remain the latest measurement of what they cover:

@@ -75,8 +75,8 @@ A dataset sink writes JSON as `.jsonl` files, which are sink files, not artifact
 
 ## Pack files
 
-A worker writes one file per result. With `[cache] pack_small` on (off by default; every barca
-from 0.57 reads a packed result whatever the setting), Rust (`barca_store::gc::packs`, the only
+A worker writes one file per result. With `[cache] pack_small` on (the default from 0.59; off
+by default in 0.57 and 0.58; every barca from 0.57 reads a packed result whatever the setting), Rust (`barca_store::gc::packs`, the only
 writer) later copies small results into pack files and records each as a place in its pack. A recorded local
 artifact path is therefore one of:
 

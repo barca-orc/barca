@@ -1,8 +1,9 @@
 # Packing small results
 
-Status: built for local results (#1218, 0.57), **off by default**: `[cache] pack_small = true`
-turns it on. The readers ship in 0.57 so that the default can change a release later and a
-project can still go back one release. Non-normative: the contracts are
+Status: built for local results (#1218, 0.57), **on by default from 0.59**: `[cache] pack_small
+= false` (or `BARCA_CACHE_PACK_SMALL=0`) turns it off. It was off by default in 0.57 and 0.58,
+which shipped the readers, so a project packed by the default can go back to either ("The
+default", below). Non-normative: the contracts are
 `specs/interfaces/artifact-formats.md` ("Pack files"), `specs/interfaces/dot-barca-layout.md`
 and `barca docs disk` ("Small results are packed"). This document keeps the reasons, the
 decisions taken where the plan left a question open or did not survive the code, the
@@ -65,9 +66,9 @@ What an older barca does with a database in which packing was turned on (seen wi
 a project packed by this branch): `barca get` reads the value as the path of a file that is
 missing and computes each packed result again (`artifact_missing`); `barca gc` under its limit
 leaves the pack files and counts them as `unreferenced`; `barca gc --max-size off`, or a gc
-over its limit, deletes them as leftovers. Nothing is corrupted; cached work is lost. Since
-packing is opt-in in 0.57, nothing changes for a project that does not set it, and the release
-note is under Features, not Breaking.
+over its limit, deletes them as leftovers. Nothing is corrupted; cached work is lost. Packing was opt-in in 0.57 and 0.58, so
+nothing changed there for a project that did not set it; the 0.59 release note for the default
+is under Breaking for this reason.
 
 ### The pass, for one asset
 
@@ -252,9 +253,89 @@ changes) and its modification time is set at each reuse. `-o value` reads the pa
 | An asset past the count whose results have not settled | not looked at again until they can have (`not_before` beside the count) | without it every command after a large run read the asset's rows again: `scripts/perf-gate.py`'s `incremental` check went from 12.9 to 40 ms of coordinator CPU and from 18.3 to 27.4 MB peak; with it, 14.2 ms and 19.3 MB (the budget is 19.5 MB) |
 | Results per pack | at most 4,096 (and 64 MiB) | one repoint transaction per pack stays short beside a server's writes |
 | `-o path` for a packed result | written out on demand | above |
-| On by default | no: `[cache] pack_small = true` (or `BARCA_CACHE_PACK_SMALL`) opts in | the plan's rollout: the readers ship a release before the default flips, so going back one release stays safe. With it off no command does any work for packing (`pack_after` and `pack_everything` return before reading a row) |
+| On by default | from 0.59; `[cache] pack_small = false` (or `BARCA_CACHE_PACK_SMALL=0`) opts out. Off by default in 0.57 and 0.58 | the plan's rollout: the readers shipped two releases before the default changed, so going back to 0.57 or 0.58 is safe ("The default"). With it off no command does any work for packing (`pack_after` and `pack_everything` return before reading a row) |
 | With a store or a server | never packed, decided from the configuration: no `[remote] uri` and no `[server] url` / `BARCA_SERVER` | the plan's first version. The first build tested whether a ledger was attached, which only `get` and `run` do, so `barca gc --local` in a project with a server URL packed; now the URL decides, for every command |
 | The check after a command | looks at the command's own environment only, from the configuration it already resolved; rewrites `gc-state.json` only when a count changed or the rows it has looked past grew by 1,000 | it resolved every environment's configuration again and rewrote the file at every command |
+
+## The default (0.59)
+
+`cache_pack_small` resolves `BARCA_CACHE_PACK_SMALL` > `[cache] pack_small` > `true`. What was
+checked before the default changed, each on the real binary:
+
+**When a pass runs for someone who never types `barca gc`.** There is an automatic pass: the
+check at the end of a `get` or `run` that wrote something, and `barca serve`'s check after
+each run and once a minute, pack an asset once 1,000 small results of it have been recorded
+for a minute. So the default changes more than what `barca gc` does. A project whose
+partitioned assets stay under 1,000 small results each is packed only by an explicit
+`barca gc`; a command that wrote nothing does no work for packing.
+
+**The Python suite with the default on** (3,800 tests collected; before, only `test_packs.py` set the
+variable). No test asserted a layout that packing changes. It found one defect, in the code
+and not in a test: `barca serve` runs the check at startup, before any run has created the
+database, and `pack_due` opened the database to count rows, which created an empty
+`metadata.db`. The check printed `packing small results failed ... no such table:
+materializations` and the server's first run was refused with "it is empty (0 bytes)": 143
+failures and 69 errors, every one a test that starts a server on a fresh project. With
+packing off the check returned before the open, which is why 0.57's suite did not see it;
+`BARCA_CACHE_PACK_SMALL=true` on 0.57.0 has the defect (seen with the PyPI build). Fixed: `pack_due` returns
+when the environment has no database or an empty one
+(`the_check_before_a_database_exists_creates_none`).
+
+**Every surface that shows a path**, on a project packed by `barca gc` with nothing set:
+
+| Surface | What it does |
+| --- | --- |
+| `barca get -o path`, `artifact.path` in `barca get --json` | a file: the copy under `.barca/sql-cache/unpacked/` |
+| `barca get -o value`, `barca.get()`, `barca.get(cached_only=True)` | the value, read from the pack |
+| a step reading a packed input, per key and through `collect()` | reads the pack; nothing is computed again |
+| `barca sql` over a view of packed keys | correct rows; writes one file per key under `sql-cache/unpacked/` |
+| `barca status --json` (`last_materialization.artifact`), `barca history`, `barca.materializations` | the recorded place, `<pack>#<offset>+<length><ext>`, which is not a file (documented: `barca docs layout`) |
+| `barca serve` started later on the packed project: `/assets/{name}/partitions` (`artifact_path`), `/materializations` | the recorded place |
+| the same server: `/runs/{id}/output`, `POST /cached` (through `barca get --cached-only` with `BARCA_SERVER`), `POST /gc` | the bytes from the pack; its `/gc` packs (a server with no `[server] url` in its own `barca.toml` is a local project) |
+| a store configured later (`BARCA_REMOTE_URI`) | packed results stay readable on this machine, nothing more is packed, and the packed results are not uploaded. Results recorded before a store was configured are not uploaded when they are files either (run with packing off: 0 objects), so packing does not change what the store holds |
+
+Sinks and `barca status` shapes over packed inputs are covered by tests that already ran with
+packing on (`_sinks.republish`, `_inspect.shape` in `test_packs.py` and the Rust tests), not
+probed again by hand.
+
+**Going back.** 0.57.0 from PyPI on a project packed by the default: `barca get` computes
+nothing; `-o path`, `-o value`, `barca status`, `barca sql`, `barca.get(cached_only=True)`
+read the packs; `barca gc` and `barca gc --max-size off` keep them (and pack nothing more,
+its default being off). 0.56.0 from PyPI: as described under "The row" above (computed again
+when needed, `CacheMiss` for a cached-only read, packs deleted by `gc --max-size off`), and
+coming back to this version afterwards computes the missing keys again. There is no command
+that unpacks; a project that may go back to 0.56 sets `pack_small = false` before its first
+`barca gc`.
+
+**What a user sees with the default**, measured on 2026-12-05 (btrfs on NVMe, the `fast`
+profile, load average 22 to 26, one run each unless a range is given): 2 assets of 20,000
+keys, a 20-byte JSON result each, computed by one `barca get` (7.4 s).
+
+| | one file per result | after the pack pass |
+| --- | --- | --- |
+| files under `artifacts/` | 40,000 | 10 |
+| disk use of `artifacts/` (`du -sh`) | 157 MB | 6.1 MB |
+| the bytes themselves (`du --apparent-size`) | 760 KB | 6.1 MB |
+| `.barca/` (`du -sh`, with the metadata database) | 198 MB | 47 MB |
+| `barca gc`, the whole command | | 5.0 s (0.58 s when run again) |
+| `barca get` of both assets, everything cached (three runs) | 0.09 to 0.11 s | 0.08 to 0.13 s |
+| reading one value (`barca get a --partition k=12345 -o value`) | 0.06 s | 0.06 to 0.08 s |
+| a path for one result (`-o path`, written out of the pack) | | 0.06 to 0.08 s |
+| `rm -rf` of a copy of `artifacts/` | 0.57 s | under 0.01 s |
+
+Without `barca gc`: a project's first results are not counted (the first look at a database
+counts nothing; the next full measurement of `.barca/`, at most a day later, or `barca gc`
+does), so the project above was started with 10 keys and then grown to 20,000.
+
+| the command, on a project that had 10 keys and has just computed 2 x 20,000 | packing on (the default) | `pack_small = false` |
+| --- | --- | --- |
+| a `barca get` that computes nothing, over a minute later | 0.15 s, packs nothing | 0.33 s |
+| the first `barca get` after that which computes something (one new key, 2 steps) | 3.09 s, of which the pack pass 2.43 s: `packed 40000 small results (778 KB) into 10 pack files` | 0.85 s |
+| the next one (one more key) | 0.64 s, of which the pack check 1.4 ms | 0.72 s |
+
+So one command after a large run pays for the pass, 2.4 s for 40,000 results here and at most
+the 5 s budget (what is left goes on at the next command that writes something), and prints
+one line. A command that computes nothing never packs.
 
 ## Measurements
 
@@ -291,6 +372,8 @@ project after one `barca gc`. Timings are the median of three, warm page cache.
 
 ## Not done
 
+- **Unpacking.** Turning `pack_small` off stops packing; nothing writes a packed result back
+  as a file of its own, so there is no way to prepare a packed project for 0.56 or earlier.
 - **Packs in a store.** An environment with an artifact store or a ledger is not packed at all,
   so a server that shares results keeps one object and one file per result. What it needs:
   upload a pack once written, record rows as the pack's URI plus a range, read entries with
