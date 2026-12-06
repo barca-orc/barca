@@ -108,8 +108,10 @@ def summary(all_sales: list[dict]) -> dict:
   is done, whatever the other keys are doing and whichever phase of `barca plan` the two steps
   are in. A batched step does too when its calls do not depend on which keys run (`batch=1`,
   `batch="all"`, `batches(...)` that is not `strict`, `batches_by(...)` without `max_size`): a
-  call starts when its own keys are done in the input. With `batch=N` above 1, `max_size` or
-  `strict` groups, the calls are formed once every key of the input is over (#1192).
+  call starts when its own keys are done in the input. With `batch=N` above 1 or `max_size`,
+  the keys that run are cut into calls in key order, and a call starts once every key up to
+  its last one is over in the input; with `strict` groups the calls are formed once every key
+  of the input is over (`barca docs batched-partitions`, "When a call starts"; #1192).
 - Which keys run, and each key's run hash, do not depend on the number of workers
   (`BARCA_POOL_SIZE`, else `[execution] pool_size`, else the machine's core count, capped at
   the capacity; `barca docs assets`, "Heavy steps"). Up to 0.18.1 they could: with a

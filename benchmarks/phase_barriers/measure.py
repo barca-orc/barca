@@ -1,9 +1,12 @@
 """Run a scenario of generate.py from scratch and compare its wall time with the longest chain
 of steps by declared inputs alone (#1192).
 
-usage: measure.py <barca binary> <project dir> <scenario> [repeats=3] [pool=4]
+usage: measure.py <barca binary> <project dir> <scenario> [repeats=3] [pool=4] [window]
 
-Each repeat deletes `.barca/` and `spans.txt` first, so every step runs. Prints, per run:
+Each repeat deletes `.barca/` and `spans.txt` first, so every step runs. `window` loads each
+dispatch of more steps than that in windows (`BARCA_TEST_LOAD_WINDOW`; 10,000 steps without
+it, more than any scenario here has), to measure what a windowed load costs a small project.
+Prints, per run:
 
 - `wall`: the `barca get` process;
 - `steps`: first step start to last step end, from the spans the steps wrote;
@@ -32,6 +35,8 @@ deps = graph.get(scenario, {})
 watch = graph.get("_watch", {}).get(scenario)
 env = {k: v for k, v in os.environ.items() if not k.startswith(("BARCA_", "DD_"))}
 env.update(BARCA_POOL_SIZE=pool, BARCA_REMOTE="off")
+if len(sys.argv) > 6:
+    env["BARCA_TEST_LOAD_WINDOW"] = sys.argv[6]
 
 
 def spans():

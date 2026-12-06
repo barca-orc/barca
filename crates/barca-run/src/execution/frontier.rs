@@ -14,11 +14,34 @@
 //! coordinator orders by itself, key for key (`planner::reads_in_step`), across which nothing of
 //! the upstream's result is needed to prepare the reader. Such a reader is loaded beside its
 //! running upstream and each of its keys waits for its own key of it, not for the whole.
+//!
+//! An upstream whose load is handed to the coordinator in windows (`window`, #655) counts as
+//! loaded once its last window is: until then some of its keys are not in the coordinator, and
+//! a reader's key would find nothing to wait for. A reader that must be loaded whole itself
+//! (its calls are cut by the coordinator, [`InStep::Whole`]) starts beside an upstream loaded
+//! whole only.
 
 use barca_compile::planner::Phase;
 use barca_model::dag::Dag;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+
+/// Whether a reader can be loaded while an upstream it reads is still running.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum InStep {
+    /// No: something of the upstream's result is needed to prepare the reader.
+    No,
+    /// Yes, once every step of the upstream is in the coordinator.
+    Yes,
+    /// Only beside an upstream that was loaded whole, not in windows.
+    Whole,
+}
+
+impl From<bool> for InStep {
+    fn from(in_step: bool) -> Self {
+        if in_step { InStep::Yes } else { InStep::No }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
@@ -37,9 +60,11 @@ struct Node<'p> {
     order: usize,
     /// The planned nodes it reads, each with whether it reads it in step, and those that
     /// read it.
-    ups: Vec<(usize, bool)>,
+    ups: Vec<(usize, InStep)>,
     downs: Vec<usize>,
     stage: Stage,
+    /// Loaded in one piece, not in windows.
+    whole: bool,
 }
 
 pub(super) struct Frontier<'p> {
@@ -59,7 +84,7 @@ impl<'p> Frontier<'p> {
     pub(super) fn new(
         dag: &Dag,
         phases: &'p [Phase],
-        in_step: impl Fn(&str, &str) -> bool,
+        in_step: impl Fn(&str, &str) -> InStep,
     ) -> Self {
         let mut index: HashMap<&'p str, usize> = HashMap::new();
         let mut nodes: Vec<Node<'p>> = Vec::new();
@@ -76,6 +101,7 @@ impl<'p> Frontier<'p> {
                         ups: Vec::new(),
                         downs: Vec::new(),
                         stage: Stage::Waiting,
+                        whole: false,
                     });
                 }
             }
@@ -144,10 +170,16 @@ impl<'p> Frontier<'p> {
                 if node.stage != Stage::Waiting {
                     continue;
                 }
-                let startable = node.ups.iter().all(|&(up, in_step)| {
-                    self.nodes[up].stage == Stage::Finished
-                        || (self.nodes[up].phase == phase && chosen.contains(&up))
-                        || (in_step && self.nodes[up].stage == Stage::Loaded)
+                let startable = node.ups.iter().all(|&(at, in_step)| {
+                    let up = &self.nodes[at];
+                    up.stage == Stage::Finished
+                        || (up.phase == phase && chosen.contains(&at))
+                        || (up.stage == Stage::Loaded
+                            && match in_step {
+                                InStep::No => false,
+                                InStep::Yes => true,
+                                InStep::Whole => up.whole,
+                            })
                 });
                 if startable {
                     chosen.insert(i);
@@ -194,8 +226,9 @@ impl<'p> Frontier<'p> {
         Cow::Owned(part)
     }
 
-    /// The items of `id` are in the coordinator: what reads it in step may be startable now.
-    pub(super) fn loaded(&mut self, id: &str) {
+    /// Every item of `id` that runs is in the coordinator, or over: what reads it in step may
+    /// be startable now. `whole`: they were loaded in one piece, not in windows.
+    pub(super) fn loaded(&mut self, id: &str, whole: bool) {
         let Some(&i) = self.index.get(id) else {
             return;
         };
@@ -203,6 +236,7 @@ impl<'p> Frontier<'p> {
             return;
         }
         self.nodes[i].stage = Stage::Loaded;
+        self.nodes[i].whole = whole;
         for d in 0..self.nodes[i].downs.len() {
             let down = self.nodes[i].downs[d];
             self.dirty[self.nodes[down].phase] = true;
@@ -303,7 +337,7 @@ def last(t, s):
         let dag = dag(FAN_IN);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
-            barca_compile::planner::reads_in_step(&dag, up, down)
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
         });
         let first = frontier.take_startable(None);
         assert_eq!(short(&first), vec![(0, vec!["part", "slow"])]);
@@ -336,7 +370,7 @@ def last(t, s):
         let dag = dag(FAN_IN);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
-            barca_compile::planner::reads_in_step(&dag, up, down)
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
         });
         let first = frontier.take_startable(Some(0));
         for id in &first[0].1 {
@@ -351,7 +385,7 @@ def last(t, s):
         let dag = dag(FAN_IN);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
-            barca_compile::planner::reads_in_step(&dag, up, down)
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
         });
         let first = frontier.take_startable(None);
         assert!(matches!(
@@ -381,7 +415,7 @@ def second(k, x, xs):
         let dag = dag(LATE);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
-            barca_compile::planner::reads_in_step(&dag, up, down)
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
         });
         let first = frontier.take_startable(None);
         let ids: Vec<&str> = first.iter().flat_map(|(_, ids)| ids.clone()).collect();
@@ -392,19 +426,51 @@ def second(k, x, xs):
         frontier.finish(fan);
         assert!(frontier.take_startable(None).is_empty());
         // `first` is loaded and still running: `second` reads it key for key, and starts.
-        frontier.loaded(step);
+        frontier.loaded(step, true);
         let late = frontier.take_startable(None);
         assert_eq!(short(&late).len(), 1);
         assert_eq!(short(&late)[0].1, vec!["second"]);
         // The collected node, read whole, has to be over: loaded is not enough.
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
-            barca_compile::planner::reads_in_step(&dag, up, down)
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
         });
         frontier.take_startable(None);
-        frontier.loaded(step);
-        frontier.loaded(fan);
+        frontier.loaded(step, true);
+        frontier.loaded(fan, true);
         assert!(frontier.take_startable(None).is_empty());
         frontier.finish(fan);
         assert_eq!(short(&frontier.take_startable(None)).len(), 1);
+    }
+
+    #[test]
+    fn a_reader_that_must_be_loaded_whole_waits_for_an_upstream_loaded_in_windows() {
+        let dag = dag(LATE);
+        let phases = planned(&dag);
+        for (edge, windows_start_it) in [(InStep::Yes, true), (InStep::Whole, false)] {
+            let mut frontier = Frontier::new(&dag, &phases, |up, down| {
+                if barca_compile::planner::reads_in_step(&dag, up, down) {
+                    edge
+                } else {
+                    InStep::No
+                }
+            });
+            let first = frontier.take_startable(None);
+            let ids: Vec<&str> = first.iter().flat_map(|(_, ids)| ids.clone()).collect();
+            let step = ids.iter().find(|id| id.ends_with(":first")).unwrap();
+            let fan = ids.iter().find(|id| id.ends_with(":slow_keys")).unwrap();
+            frontier.finish(fan);
+            // The last window of `first` is loaded: its reader starts, unless it needs it whole.
+            frontier.loaded(step, false);
+            assert_eq!(
+                frontier.take_startable(None).len(),
+                usize::from(windows_start_it),
+                "{edge:?}"
+            );
+            frontier.finish(step);
+            assert_eq!(
+                frontier.take_startable(None).len(),
+                usize::from(!windows_start_it)
+            );
+        }
     }
 }

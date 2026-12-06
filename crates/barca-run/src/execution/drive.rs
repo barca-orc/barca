@@ -89,29 +89,42 @@ fn finish_queue<'p>(session: &mut RunSession<'_, '_>, queue: impl Iterator<Item 
 
 /// Whether `down` can be loaded while `up`, which it reads, is still running: the coordinator
 /// then starts each of its keys after its own key of `up`. True for an edge the planner would
-/// keep in one phase (`planner::reads_in_step`), and for a batched reader only when its calls
-/// do not depend on which of its other keys run: a call of its own per key, one call for all,
-/// or groups given by name or by label. `batch=N` and a `max_size` cut the keys that run into
-/// calls by count, so a key left out (its input failed) moves every later key: those are
-/// grouped once every key of the input is over, as before.
+/// keep in one phase (`planner::reads_in_step`), and for a batched reader when its calls can
+/// be what they would have been had it waited:
+///
+/// - a call of its own per key, one call for all, or groups given by name or by label: the
+///   calls do not depend on which of its other keys run;
+/// - `batch=N` and a `max_size`: the keys that run are cut into calls by count, so a key left
+///   out (its input failed) moves every later key. The coordinator cuts those calls as the
+///   keys before them become known (`Coordinator::defer_calls`), which it can only do for a
+///   reader whose inputs were all loaded before it: `alone` says no node of the reader's own
+///   planned phase is read by it. With one, the calls are made when the phase is loaded, from
+///   every key decided to run, as they always were for such a reader;
+/// - `strict=True` groups: a key that runs and is in no group fails the step, and whether it
+///   runs is known only once its input is over. Grouped then, as before.
 fn reads_in_step(
     dag: &Dag,
     over: &barca_engine::batch::BatchOverride,
     up: &str,
     down: &str,
-) -> bool {
+    alone: bool,
+) -> frontier::InStep {
     use barca_engine::batch::Grouping;
+    use frontier::InStep;
     if !barca_compile::planner::reads_in_step(dag, up, down) {
-        return false;
+        return InStep::No;
     }
     let Some(node) = dag.get_node(down) else {
-        return false;
+        return InStep::No;
     };
+    // Calls the coordinator cuts are cut over one load: such a reader is loaded whole, so it
+    // does not start beside an upstream loaded in windows (`window`, #655).
+    let cut = if alone { InStep::Whole } else { InStep::No };
     match barca_engine::batch::effective(node, over) {
-        None | Some(Grouping::One | Grouping::All | Grouping::Size(0 | 1)) => true,
-        Some(Grouping::Groups { strict, .. }) => !strict,
-        Some(Grouping::By { max_size, .. }) => max_size.is_none(),
-        Some(Grouping::Size(_)) => false,
+        None | Some(Grouping::One | Grouping::All | Grouping::Size(0 | 1)) => InStep::Yes,
+        Some(Grouping::Groups { strict, .. }) => (!strict).into(),
+        Some(Grouping::By { max_size: None, .. }) => InStep::Yes,
+        Some(Grouping::By { .. } | Grouping::Size(_)) => cut,
     }
 }
 
@@ -121,8 +134,23 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
     let requested = recover::requested(&prepared.exec_plan, &target_ids);
     let phases = &prepared.exec_plan.phases;
     let batch_override = &session.request.options.batch;
+    // The planned phase of each node: a reader with an input in its own phase is loaded
+    // with that input, not beside it.
+    let mut phase_of: HashMap<&str, usize> = HashMap::new();
+    for (at, phase) in phases.iter().enumerate() {
+        for step in phase.streams.iter().flat_map(|s| &s.steps) {
+            phase_of.entry(step.step_id.base_id()).or_insert(at);
+        }
+    }
     let mut frontier = frontier::Frontier::new(&prepared.dag, phases, |up, down| {
-        reads_in_step(&prepared.dag, batch_override, up, down)
+        let alone = phase_of.get(down).is_some_and(|mine| {
+            prepared
+                .dag
+                .upstream(down)
+                .into_iter()
+                .all(|other| other == down || phase_of.get(other) != Some(mine))
+        });
+        reads_in_step(&prepared.dag, batch_override, up, down, alone)
     });
     // One coordinator for the run: steps are loaded into it as their inputs are done, beside
     // the steps still running (#1192).
@@ -202,21 +230,32 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                                 .map(String::as_str)
                                 .collect();
                             // A dispatch loaded in windows has only some of its steps in the
-                            // coordinator: nothing is loaded beside it to read them in step,
-                            // and what reads its nodes starts when they are over.
+                            // coordinator: what reads its nodes in step is loaded beside it
+                            // once its last window is in (`Advanced::Window`), or when they
+                            // are over.
                             let windowed = !batch.windowed.is_empty();
                             for node in &batch.nodes {
                                 if !loaded.contains(node) {
                                     frontier.finish(node);
                                 } else if !windowed {
-                                    frontier.loaded(node);
+                                    frontier.loaded(node, true);
                                 }
                             }
                         }
                         at += 1;
                     }
-                    // A later window of a dispatch the frontier was told of.
-                    Advanced::Window => at += 1,
+                    // A later window of a dispatch the frontier was told of. With the last
+                    // one, every step of the dispatch that is not over is in the
+                    // coordinator: a reader's key finds its input there, or its result.
+                    Advanced::Window => {
+                        let batch = &batches[at];
+                        if batch.windows.is_empty() && !batch.recompute {
+                            for node in &batch.nodes {
+                                frontier.loaded(node, false);
+                            }
+                        }
+                        at += 1;
+                    }
                     Advanced::Done => {
                         for node in batches.remove(at).nodes {
                             frontier.finish(node);
@@ -293,6 +332,11 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
         .chain(coord.take_closed())
         .chain(coord.open_tags())
         .collect();
+    session
+        .state
+        .results
+        .batches
+        .extend(formed_calls(&mut coord));
     if !open.is_empty() {
         let items: Vec<barca_engine::coordinator::ItemId> = open
             .iter()

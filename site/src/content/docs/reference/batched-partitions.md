@@ -68,9 +68,16 @@ pipeline.py:scored[3 keys]          success  1         0.2s  189 MB    -        
   for every key of that step when its calls are known without them: with `batch=1`,
   `batch="all"`, `batches([...])` (not `strict`) and `batches_by(f)` (no `max_size`), each call
   starts when its own keys are done in the input, and a key whose input failed is left out of
-  its call (the call runs with the others; no call runs when none is left). With `batch=20`,
-  `max_size=` or `strict=True`, which keys share a call depends on which keys run, so the calls
-  are formed once every key of the input is over (#1192).
+  its call (the call runs with the others; no call runs when none is left). With `batch=20` or
+  `max_size=`, which keys share a call depends on which keys run: the keys that run are cut
+  into calls in key order, and a key whose input failed is left out before the cut, so it
+  moves every later key up. Such a call starts once every key up to its last one is over in
+  the input (done, or failed), not when the whole input is: the calls are the ones a cut made
+  after the whole input gives, and each starts as soon as it is known. A slow first key holds
+  every call of the step (within its label, under `max_size=`); a slow last key holds only its
+  own. With `strict=True` the calls are formed once every key of the input is over, and so
+  are those of a step that the plan puts in one phase with its input and those of an input
+  loaded in windows (more than 10,000 steps), as before (#1192).
 - **`batches(<expression>)`**: a literal list is read without importing anything; any other
   expression is evaluated when barca loads the pipeline, with the project importable, as for
   `partitions(<expression>)`; one that raises is a load error naming the node (exit 2; under

@@ -249,13 +249,32 @@ once, not the number of nodes.
 
 ## What remains
 
-- **Counted calls.** A batched step with `batch=N` above 1, `max_size` or `strict` groups waits
-  for every key of its input. Starting its calls earlier means forming them as the input
-  settles: a call of N is fixed once its N keys, and every key before them in key order, are
-  over (ran, failed or cached), so the coordinator would form calls from a settled prefix.
-  That keeps the calls a whole wait makes. It needs dynamic items in the coordinator (calls
-  are loaded up front today) and `plan_calls` run incrementally; the reporter's steps of
-  about 1,400 keys with `batch=N` are this case.
+- **Counted calls: done for `batch=N` and `max_size`.** Such a step is loaded beside its
+  input with its calls left open (`plan_calls`, `PlannedCalls::deferred`), and the
+  coordinator cuts them from the settled prefix of its keys (`Coordinator::defer_calls`): a
+  call of N is fixed once its N keys, and every key before them in key order, are known to
+  run or not. That keeps the calls a whole wait makes
+  (`deferred_calls_are_the_calls_of_a_grouping_made_after_every_input_was_over`). What it
+  leaves: a slow early key holds every later call; `strict` groups still wait for the whole
+  input; a step cut by count in one planned phase with its input keeps the calls made at
+  load, with a failed key counted off its call rather than moving the later keys.
+- **A reader of a windowed node: from its last window.** #655 loads a dispatch of more than
+  10,000 steps in windows and releases each when it is read, so for most of the node's run
+  the coordinator holds only some of its keys, and a reader loaded then would find nothing to
+  wait for. The frontier is told a windowed node is loaded when its last window is
+  (`Advanced::Window`, `Frontier::loaded(id, whole = false)`): from then on each key of the
+  node is either recorded (`results.outputs`, so the reader is given it as an input of an
+  earlier phase, or dropped for a failed key when it is prepared) or held (the reader's key
+  depends on the item, `Coordinator::holds`). The reader's own load is cut with
+  `window::split_beside`: every step that reads a held item goes in the first window, since a
+  held item is released with its load and nothing loaded later could wait for it; the other
+  windows read records only, and their nodes are read without waiting for the windowed node
+  to be over (`Batch::reads_recorded`). What is left: the reader does not start with the
+  node's *first* window. That needs the reader loaded window by window in step with the
+  node's (its keys of a window loaded with or after that window, before the window is
+  released), which is a second kind of load order in `drive_phases`; not done. A reader whose
+  calls are cut by count is cut over one load (`settle_deferred`), so it still waits for a
+  windowed node to be over (`frontier::InStep::Whole`).
 - **Recovery inside a batch.** The steps prepared together with the step that found its input
   missing wait while it is computed again, also those that do not read it: the recomputation
   is queued in front of the whole batch. Splitting the batch at that point (the readers of the
