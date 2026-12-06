@@ -17,4 +17,5 @@ summary.cached : integer
 summary.unknown : integer
 summary.will_run : integer
 target : string
+up_to_date : boolean
 warnings : array

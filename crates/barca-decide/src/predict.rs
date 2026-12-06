@@ -84,6 +84,42 @@ pub(crate) async fn explain_dag_with_membership(
 /// ([`crate::cache::read_as_held`]). Empty under any other rules.
 pub type HeldNodes = HashMap<String, crate::cache::ReadAsIs>;
 
+/// What one sensor step returned when a dry run evaluated it ([`PollSensors`]).
+pub struct PolledSensor {
+    /// Its freshness revision, as a run would record it: what its readers' run hashes fold in.
+    pub revision: String,
+    /// What it wrote, in the dry run's own scratch directory (or, when it returned "no
+    /// change", its last recorded output).
+    pub output: OutputRef,
+    /// The seconds its function took.
+    pub seconds: f64,
+}
+
+/// The sensor steps a dry run evaluated, by display id: what each returned, or its error.
+pub type Polled = HashMap<String, Result<PolledSensor, String>>;
+
+/// Evaluates sensors for a dry run (`--dry-run --poll-sensors`, #1160): runs their functions
+/// as a run does first, and records nothing. The prediction holds what they returned in
+/// memory. Implemented by the run orchestrator, which drives the engine; this crate does not
+/// name it.
+pub trait PollSensors: Send + Sync {
+    /// Run `steps` (sensor steps a run would run, keys expanded). `previous` is each one's
+    /// last recorded observation by display id: its revision and output.
+    fn poll<'a>(
+        &'a self,
+        steps: &'a [barca_compile::planner::StreamStep],
+        previous: &'a HashMap<String, (String, OutputRef)>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Polled, BarcaError>> + Send + 'a>>;
+}
+
+/// What a dry run found out about one sensor (base id) it evaluated.
+#[derive(Default)]
+struct Evaluated {
+    changed: bool,
+    seconds: f64,
+    error: Option<String>,
+}
+
 /// [`explain_dag_with_membership`], the keys of each partitioned node the dry run predicts
 /// would run (every one, where the report previews a few), and the [`HeldNodes`].
 #[allow(clippy::too_many_arguments)]
@@ -120,6 +156,37 @@ pub async fn explain_dag_with_keys(
     .await
 }
 
+/// [`explain_dag_with_keys`] of a dry run that evaluates the plan's sensors first
+/// (`--poll-sensors`): `poll` runs them and the prediction decides with what they returned.
+#[allow(clippy::too_many_arguments)]
+pub async fn explain_dag_polled(
+    dag: &Dag,
+    cfg: &barca_model::config::ResolvedConfig,
+    target_names: &[String],
+    policy: CachePolicy,
+    command_label: &str,
+    partition: Option<&barca_compile::selection::PartitionSelection>,
+    rules: &crate::freshness::RunRules,
+    file_args: &[String],
+    poll: Option<&dyn PollSensors>,
+) -> Result<ExplainResult, BarcaError> {
+    Ok(explain_dag_inner(
+        dag,
+        cfg,
+        target_names,
+        policy,
+        command_label,
+        partition,
+        rules,
+        file_args,
+        None,
+        None,
+        poll,
+    )
+    .await?
+    .0)
+}
+
 /// The same prediction, optionally retaining each selected step's expected hash and the
 /// planned phase count for an ordinary cache-hit result.
 /// A latest-success reader compares its row with this evidence: an older matching result
@@ -136,6 +203,44 @@ pub async fn explain_dag_with_hashes(
     file_args: &[String],
     hashes: Option<&mut HashMap<String, String>>,
     phases: Option<&mut usize>,
+) -> Result<
+    (
+        ExplainResult,
+        crate::cache::ExpandedMembership,
+        crate::cache::ExpandedMembership,
+        HeldNodes,
+    ),
+    BarcaError,
+> {
+    explain_dag_inner(
+        dag,
+        cfg,
+        target_names,
+        policy,
+        command_label,
+        partition,
+        rules,
+        file_args,
+        hashes,
+        phases,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn explain_dag_inner(
+    dag: &Dag,
+    cfg: &barca_model::config::ResolvedConfig,
+    target_names: &[String],
+    policy: CachePolicy,
+    command_label: &str,
+    partition: Option<&barca_compile::selection::PartitionSelection>,
+    rules: &crate::freshness::RunRules,
+    file_args: &[String],
+    hashes: Option<&mut HashMap<String, String>>,
+    phases: Option<&mut usize>,
+    poll: Option<&dyn PollSensors>,
 ) -> Result<
     (
         ExplainResult,
@@ -260,6 +365,11 @@ pub async fn explain_dag_with_hashes(
     let mut steps: Vec<StepReport> = Vec::new();
     let mut summary = ExplainSummary::default();
     let mut held = HeldNodes::new();
+    // Under `--poll-sensors`: the sensors evaluated so far, and the steps that cannot be
+    // decided because a sensor above them failed.
+    let mut evaluated: HashMap<String, Evaluated> = HashMap::new();
+    let mut failed_below: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut poll_seconds = 0.0;
 
     let user_pins: Vec<db::AssetPin> = match &cache {
         Some(cache) => db::pins_on(cache.conn()).await?.into_values().collect(),
@@ -283,6 +393,10 @@ pub async fn explain_dag_with_hashes(
         summary: &mut summary,
         narrowing: narrowing.as_mut(),
         held: rules.status.then_some(&mut held),
+        poll,
+        evaluated: &mut evaluated,
+        failed_below: &mut failed_below,
+        poll_seconds: &mut poll_seconds,
     };
     barca_store::text::trace_since("dry run: sensor outputs and evictions", t0);
     for (i, phase) in exec_plan.phases.iter().enumerate() {
@@ -330,9 +444,17 @@ pub async fn explain_dag_with_hashes(
         }
         None => HashMap::new(),
     };
+    let mut steps = merge_partition_reports(steps);
+    let sensors = sensors_report(
+        &steps,
+        &state,
+        cache.as_ref(),
+        poll.map(|_| poll_seconds),
+        &evaluated,
+    )
+    .await?;
     drop(cache);
 
-    let mut steps = merge_partition_reports(steps);
     if let Some(n) = &narrowing {
         steps.extend(n.skipped_reports(dag, true));
     }
@@ -363,7 +485,16 @@ pub async fn explain_dag_with_hashes(
                 for r in steps.iter().filter(|r| cone.contains(r.id.as_str())) {
                     s.add(r);
                 }
-                (name.clone(), TargetPrediction { summary: s })
+                let up_to_date = barca_store::results::up_to_date(
+                    steps.iter().filter(|r| cone.contains(r.id.as_str())),
+                );
+                (
+                    name.clone(),
+                    TargetPrediction {
+                        summary: s,
+                        up_to_date: Some(up_to_date),
+                    },
+                )
             })
             .collect()
     } else {
@@ -389,6 +520,7 @@ pub async fn explain_dag_with_hashes(
             capacity,
             memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
             partition_selection: narrowing.as_ref().map(|n| n.report()),
+            sensors,
         },
         members,
         will_run,
@@ -415,6 +547,14 @@ struct Prediction<'a> {
     narrowing: Option<&'a mut barca_compile::selection::Narrowing>,
     /// The status prediction: the nodes read as they are, filled as each is decided.
     held: Option<&'a mut HeldNodes>,
+    /// `--poll-sensors`: what evaluates the sensors of each phase.
+    poll: Option<&'a dyn PollSensors>,
+    /// The sensors evaluated so far, by base id.
+    evaluated: &'a mut HashMap<String, Evaluated>,
+    /// Steps (base ids) not decided because a sensor above them failed when evaluated.
+    failed_below: &'a mut std::collections::HashSet<String>,
+    /// The wall-clock seconds spent evaluating sensors, worker start included.
+    poll_seconds: &'a mut f64,
 }
 
 fn unknown_report(dag: &Dag, base_id: &str, reason: &str, detail: String) -> StepReport {
@@ -585,11 +725,30 @@ async fn predict_steps(
             }
         );
         if missing_sensor.is_some() || hash_unknown_dep.is_some() {
+            // Under `--poll-sensors`: the sensor was evaluated and failed, here or above.
+            let failed = match (&missing_sensor, &hash_unknown_dep) {
+                (Some(s), _) => ctx.evaluated.get(s).is_some_and(|e| e.error.is_some()),
+                (None, Some(up)) => ctx.failed_below.contains(&up_base(up)),
+                (None, None) => false,
+            };
             if !read_as_is {
                 ctx.hash_unknown.insert(base.to_string());
+                if failed {
+                    ctx.failed_below.insert(base.to_string());
+                }
             }
             if !forced {
                 let detail = match (&missing_sensor, &hash_unknown_dep) {
+                    (Some(s), _) if failed => format!(
+                        "reads sensor '{}', which failed when it was evaluated: a run would \
+                         stop there",
+                        short_name(s)
+                    ),
+                    (None, Some(up)) if failed => format!(
+                        "depends on '{}', whose inputs include a sensor that failed when it \
+                         was evaluated",
+                        short_name(up)
+                    ),
                     (Some(s), _) => format!(
                         "reads sensor '{}', which has no recorded output: its value is \
                                  not known until it runs",
@@ -603,16 +762,16 @@ async fn predict_steps(
                     (None, None) => unreachable!(),
                 };
                 // A partitioned step split across streams is one line.
+                let reason = if failed {
+                    "sensor_failed"
+                } else {
+                    "sensor_output_unknown"
+                };
                 if !ctx.steps.iter().any(|r| r.id == base) {
-                    ctx.steps.push(unknown_report(
-                        ctx.dag,
-                        base,
-                        "sensor_output_unknown",
-                        detail,
-                    ));
+                    ctx.steps
+                        .push(unknown_report(ctx.dag, base, reason, detail));
                 }
-                ctx.unknown_ids
-                    .insert(base.to_string(), "sensor_output_unknown");
+                ctx.unknown_ids.insert(base.to_string(), reason);
                 ctx.summary.unknown += step.partition_keys.len().max(1);
                 continue;
             }
@@ -713,11 +872,19 @@ async fn predict_steps(
         if !forced && !read_sensors.is_empty() && !user_pinned {
             let note = read_sensors
                 .iter()
-                .map(|s| {
-                    format!(
+                .map(|s| match ctx.evaluated.get(*s) {
+                    Some(e) if e.changed => format!(
+                        "sensor '{}' was evaluated: its value changed since its last run",
+                        short_name(s)
+                    ),
+                    Some(_) => format!(
+                        "sensor '{}' was evaluated: the same value as its last run",
+                        short_name(s)
+                    ),
+                    None => format!(
                         "assumes sensor '{}' returns the same value as its last run",
                         short_name(s)
-                    )
+                    ),
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
@@ -833,6 +1000,9 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
     // The steps of this phase that would execute: what they read has to be there.
 
     let to_run = predict_steps(ctx, phase_ref).await?;
+    if let Some(poll) = ctx.poll {
+        evaluate_sensors(ctx, poll, &to_run).await?;
+    }
     let running = Phase {
         reason: phase_ref.reason.clone(),
         streams: vec![barca_compile::planner::WorkerStream {
@@ -853,6 +1023,134 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
     )
     .await?;
     Ok(())
+}
+
+/// `--poll-sensors`: run the sensors among `to_run` (the steps of a phase a run would run) and
+/// decide what is below them with what they returned. A sensor's readers are in a later
+/// phase, so this is before any of them is decided. Nothing is recorded: the values live in
+/// `ctx.state` for this prediction only.
+async fn evaluate_sensors(
+    ctx: &mut Prediction<'_>,
+    poll: &dyn PollSensors,
+    to_run: &[barca_compile::planner::StreamStep],
+) -> Result<(), BarcaError> {
+    let sensors: Vec<barca_compile::planner::StreamStep> = to_run
+        .iter()
+        .filter(|st| st.kind == barca_model::NodeKind::Sensor)
+        .cloned()
+        .collect();
+    if sensors.is_empty() {
+        return Ok(());
+    }
+    let ids = |st: &barca_compile::planner::StreamStep| -> Vec<String> {
+        if st.partition_keys.is_empty() {
+            vec![st.step_id.display()]
+        } else {
+            st.partition_keys
+                .iter()
+                .map(|k| k.display_id(&st.step_id.base))
+                .collect()
+        }
+    };
+    let mut previous: HashMap<String, (String, OutputRef)> = HashMap::new();
+    if let Some(cache) = ctx.cache {
+        for id in sensors.iter().flat_map(&ids) {
+            if let Some(found) = cache.previous_observation(&id).await? {
+                previous.insert(id, found);
+            }
+        }
+    }
+    let started = std::time::Instant::now();
+    let mut polled = poll.poll(&sensors, &previous).await?;
+    *ctx.poll_seconds += started.elapsed().as_secs_f64();
+    for st in &sensors {
+        let base = st.step_id.base_id();
+        let entry = ctx.evaluated.entry(base.to_string()).or_default();
+        for id in ids(st) {
+            match polled.remove(&id) {
+                Some(Ok(found)) => {
+                    entry.seconds += found.seconds;
+                    entry.changed |= previous.get(&id).map(|(rev, _)| rev) != Some(&found.revision);
+                    ctx.state.sensor_outputs.insert(id.clone(), found.revision);
+                    // A `partitions_from` source: its consumers are expanded from what it
+                    // returned now.
+                    if st.keyed.is_source && barca_model::packs::is_file(&found.output.path) {
+                        ctx.all_outputs.insert(id, found.output);
+                    }
+                }
+                Some(Err(error)) => {
+                    entry.error.get_or_insert(error);
+                }
+                None => {
+                    entry
+                        .error
+                        .get_or_insert_with(|| "it was not evaluated".to_string());
+                }
+            }
+        }
+        // A sensor that failed has no value: what reads it cannot be decided, and the keys a
+        // `partitions_from` takes from it are not known.
+        if entry.error.is_some() {
+            let prefix = format!("{base}[");
+            ctx.state
+                .sensor_outputs
+                .retain(|k, _| k != base && !k.starts_with(&prefix));
+            ctx.all_outputs
+                .retain(|k, _| k != base && !k.starts_with(&prefix));
+        }
+    }
+    Ok(())
+}
+
+/// The `sensors` block of a dry run: each sensor of the plan and where its value came from.
+async fn sensors_report(
+    steps: &[StepReport],
+    state: &DecideState,
+    cache: Option<&crate::cache::CacheReader>,
+    poll_seconds: Option<f64>,
+    evaluated: &HashMap<String, Evaluated>,
+) -> Result<Option<barca_store::results::SensorsReport>, BarcaError> {
+    use barca_store::results::{SensorReport, SensorValue, SensorsReport};
+    let mut nodes = Vec::new();
+    for step in steps.iter().filter(|r| r.kind == "sensor") {
+        let partitioned = step.partitions.is_some();
+        let observed_at = match cache {
+            // Informational: a database an earlier release wrote, read without being
+            // migrated (`barca status`), has no index for this read and reports no time.
+            Some(cache) if !partitioned => cache.last_observed_at(&step.id).await.ok().flatten(),
+            _ => None,
+        };
+        let found = evaluated.get(&step.id);
+        nodes.push(SensorReport {
+            id: step.id.clone(),
+            value: match found {
+                Some(e) if e.error.is_some() => SensorValue::Failed,
+                Some(_) => SensorValue::Evaluated,
+                None if has_sensor_output(state, &step.id) => SensorValue::Recorded,
+                None => SensorValue::None,
+            },
+            changed: found.filter(|e| e.error.is_none()).map(|e| e.changed),
+            observed_at,
+            seconds: found.map(|e| e.seconds),
+            error: found.and_then(|e| e.error.clone()),
+        });
+    }
+    if nodes.is_empty() {
+        return Ok(None);
+    }
+    let count = |value| nodes.iter().filter(|n| n.value == value).count();
+    Ok(Some(SensorsReport {
+        values: if poll_seconds.is_some() {
+            SensorValue::Evaluated
+        } else {
+            SensorValue::Recorded
+        },
+        evaluated: count(SensorValue::Evaluated),
+        changed: nodes.iter().filter(|n| n.changed == Some(true)).count(),
+        failed: count(SensorValue::Failed),
+        seconds: poll_seconds,
+        nodes,
+    }))
 }
 
 /// `plan` without the steps outside `subgraph_ids` (a target's cone), and without the streams

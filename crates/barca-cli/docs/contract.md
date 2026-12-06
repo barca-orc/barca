@@ -56,6 +56,8 @@ command is experimental with it):
 <!-- BEGIN GENERATED experimental -->
 | Command or argument | Why it is experimental |
 |---|---|
+| `barca get --poll-sensors` | new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use |
+| `barca run --poll-sensors` | new in 0.59 (#1160): as `get --poll-sensors` |
 | `barca get --cached-only` | new in 0.47: completed-result reads and per-key outcome shapes may evolve |
 | `barca tokens` | new in 0.36 (RFC-0016): local bootstrap for opt-in project token access |
 | `barca tokens bootstrap` | prints a one-use bootstrap credential; token formats may evolve |
@@ -348,6 +350,7 @@ default, and any aliases.
 | `--no-cascade` | - | default `false` | stable | Refresh only named assets; cached downstream results may be outdated |
 | `--refresh-all` | - | default `false` | stable | Recompute every asset needed by the target |
 | `--dry-run` | - | default `false` | stable | Preview cached and planned work; execute nothing and record no run |
+| `--poll-sensors` | - | default `false` | experimental: new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use | With --dry-run: run the sensors and predict with their values; record nothing (experimental) |
 | `--agent` | - | default `false` | stable | Print plain structured progress on stderr |
 | `--fields` | comma-separated: `id`, `kind`, `action`, `status`, `reason`, `detail`, `changed`, `run_hash`, `artifact`, `warning`, `artifact_mismatch`, `bytes_changed`, `elapsed_seconds`, `attempts`, `import_seconds`, `sink_seconds`, `partitions`, `env`, `undeclared_env`, `weight`, `batch`, `batch_execution` | - | stable | Select JSON fields as a comma-separated list; implies --json |
 | `--env` | `ENV` | - | stable | Use a separate cache and history for this environment |
@@ -368,6 +371,7 @@ default, and any aliases.
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | stable | Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped |
 | `--batch` | `[NODE=]none\|all\|N` | - | experimental: new in 0.32.0 (RFC-0013): batched partitions; the override's forms may change after field use | Override declared batching: none, all, N or NODE=N (experimental) |
 | `--dry-run` | - | default `false` | stable | Preview cached and planned work; execute nothing and record no run |
+| `--poll-sensors` | - | default `false` | experimental: new in 0.59 (#1160): as `get --poll-sensors` | With --dry-run: run the sensors and predict with their values; record nothing (experimental) |
 | `-o, --output` | `json\|value\|pretty` | - | deprecated: -o json\|pretty are the older spellings of --json / --pretty; -o value has no replacement yet and keeps working | Choose the result output mode (see possible values) |
 | `--json` | - | default `false` | stable | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | stable | Emit human-readable output (the default when stdout is a terminal) |
@@ -1625,6 +1629,7 @@ and the skipped fan-in in `steps` and `skipped_nodes` (the dry run has the same 
 | `summary.unknown` | integer | always |
 | `summary.will_run` | integer | always |
 | `target` | null | always |
+| `up_to_date` | boolean | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_partition_selection_dry_run -->
 
@@ -2177,6 +2182,7 @@ be prepared still does (`barca docs sinks`).
 | `summary.unknown` | integer | always |
 | `summary.will_run` | integer | always |
 | `target` | string | always |
+| `up_to_date` | boolean | always |
 | `uploads` | object | always |
 | `uploads.error` | string | always |
 | `uploads.nodes` | array | always |
@@ -2298,7 +2304,9 @@ would happen. `partitions(<expression>)` may evaluate Python while resolving key
 or a step upstream of it, reads a sensor with no recorded output) or `cutoff_pending` (it, or a
 step upstream of it, reads an `@asset(cutoff=True)` that would run, so whether it runs depends on
 the bytes that asset writes; experimental). A step that reads a sensor is
-predicted from the sensor's last recorded output, and `detail` says so. `capacity` is the most the
+predicted from the sensor's last recorded output, and `detail` says so. `up_to_date` is `true`
+when no asset or task would run and nothing is `unknown` (sensors, which always run, do not
+count; a fan-in `--partition` leaves out does not either). `capacity` is the most the
 `weight=` of the steps running at once may add up to, and a step whose node has a `weight=` above
 1 carries `weight` (both experimental, #436). With one target the
 document has `target` (a name, or `null` for a whole file):
@@ -2324,12 +2332,13 @@ document has `target` (a name, or `null` for a whole file):
 | `summary.unknown` | integer | always |
 | `summary.will_run` | integer | always |
 | `target` | string | always |
+| `up_to_date` | boolean | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_dry_run -->
 
 With several targets, `targets` replaces `target`: an object keyed by target name in the order
-given (like a real multi-target run), each `{"summary": {...}}` counted over that target's cone.
-The top-level `summary` counts the union once.
+given (like a real multi-target run), each `{"summary": {...}, "up_to_date": bool}` counted over
+that target's cone. The top-level `summary` and `up_to_date` count the union once.
 
 <!-- BEGIN GENERATED schema run_dry_run_multi_target -->
 | Key | Type | Present |
@@ -2360,6 +2369,8 @@ The top-level `summary` counts the union once.
 | `targets.<name>.summary.cached` | integer | always |
 | `targets.<name>.summary.unknown` | integer | always |
 | `targets.<name>.summary.will_run` | integer | always |
+| `targets.<name>.up_to_date` | boolean | always |
+| `up_to_date` | boolean | always |
 | `warnings` | array | always |
 | `warnings[]` | object | always |
 | `warnings[].kind` | string | always |
@@ -2367,6 +2378,95 @@ The top-level `summary` counts the union once.
 | `warnings[].node` | string | always |
 | `warnings[].param` | string | always |
 <!-- END GENERATED schema run_dry_run_multi_target -->
+
+A dry run whose plan has a sensor carries `sensors` (experimental, new in 0.59, #1160): where
+the value the prediction used for each sensor came from. `sensors.values` is `recorded`
+(each sensor's last recorded value is assumed) or, under `--poll-sensors`, `evaluated`. Each
+entry of `sensors.nodes` has `value`: `evaluated`, `recorded`, `none` (no recorded run and
+not evaluated) or `failed`; `observed_at` is when its last recorded run observed it (UTC,
+`YYYY-MM-DD HH:MM:SS` with a fraction; absent with no recorded run and for a partitioned
+sensor). A dry run answered by a server has `values: "recorded"`: it starts no poll.
+
+<!-- BEGIN GENERATED schema get_dry_run_sensors -->
+| Key | Type | Present |
+|---|---|---|
+| `capacity` | integer | always |
+| `command` | string | always |
+| `dry_run` | boolean | always |
+| `sensors` | object | always |
+| `sensors.changed` | integer | always |
+| `sensors.evaluated` | integer | always |
+| `sensors.failed` | integer | always |
+| `sensors.nodes` | array | always |
+| `sensors.nodes[]` | object | always |
+| `sensors.nodes[].id` | string | always |
+| `sensors.nodes[].observed_at` | string | always |
+| `sensors.nodes[].value` | string | always |
+| `sensors.values` | string | always |
+| `steps` | array | always |
+| `steps[]` | object | always |
+| `steps[].action` | string | always |
+| `steps[].artifact` | string | sometimes |
+| `steps[].detail` | string | always |
+| `steps[].id` | string | always |
+| `steps[].kind` | string | always |
+| `steps[].reason` | string | sometimes |
+| `steps[].run_hash` | string | always |
+| `summary` | object | always |
+| `summary.cached` | integer | always |
+| `summary.unknown` | integer | always |
+| `summary.will_run` | integer | always |
+| `target` | null | always |
+| `up_to_date` | boolean | always |
+| `warnings` | array | always |
+<!-- END GENERATED schema get_dry_run_sensors -->
+
+`--dry-run --poll-sensors` (experimental; `barca docs refresh`, "Evaluating the sensors") runs
+the plan's sensors on this machine, records nothing and predicts with what they returned:
+`changed` says whether a sensor's value differs from its last recorded run, `seconds` what
+its function took, and `sensors.seconds` the whole evaluation. A sensor that failed has
+`value: "failed"` and `error`; what reads it is `unknown` with `reason: "sensor_failed"`,
+the document is still printed on stdout, and the command exits 1 with the `step_failed`
+envelope naming the sensor. With a server the flag is a usage error (exit 2).
+
+<!-- BEGIN GENERATED schema get_dry_run_poll_sensors -->
+| Key | Type | Present |
+|---|---|---|
+| `capacity` | integer | always |
+| `command` | string | always |
+| `dry_run` | boolean | always |
+| `sensors` | object | always |
+| `sensors.changed` | integer | always |
+| `sensors.evaluated` | integer | always |
+| `sensors.failed` | integer | always |
+| `sensors.nodes` | array | always |
+| `sensors.nodes[]` | object | always |
+| `sensors.nodes[].changed` | boolean | sometimes |
+| `sensors.nodes[].error` | string | sometimes |
+| `sensors.nodes[].id` | string | always |
+| `sensors.nodes[].observed_at` | string | always |
+| `sensors.nodes[].seconds` | number | always |
+| `sensors.nodes[].value` | string | always |
+| `sensors.seconds` | number | always |
+| `sensors.values` | string | always |
+| `steps` | array | always |
+| `steps[]` | object | always |
+| `steps[].action` | string | always |
+| `steps[].changed` | array | sometimes |
+| `steps[].changed[]` | string | always |
+| `steps[].detail` | string | always |
+| `steps[].id` | string | always |
+| `steps[].kind` | string | always |
+| `steps[].reason` | string | always |
+| `steps[].run_hash` | string | sometimes |
+| `summary` | object | always |
+| `summary.cached` | integer | always |
+| `summary.unknown` | integer | always |
+| `summary.will_run` | integer | always |
+| `target` | null | always |
+| `up_to_date` | boolean | always |
+| `warnings` | array | always |
+<!-- END GENERATED schema get_dry_run_poll_sensors -->
 
 ### list
 
@@ -3671,6 +3771,7 @@ and `barca get total pipeline.py --dry-run --json`:
 | `summary.unknown` | integer | always |
 | `summary.will_run` | integer | always |
 | `target` | string | always |
+| `up_to_date` | boolean | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_dry_run_changed -->
 
