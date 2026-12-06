@@ -253,6 +253,74 @@ impl Differ {
     }
 }
 
+/// Write a delta from the complete changed-page set supplied by a validated snapshot copy.
+/// The caller proves coverage against its base; this function never re-compares unchanged
+/// pages. Conservative extra pages are allowed. Allocation pages must be included too.
+/// The output is private staging: cancellation or I/O failure removes it.
+pub fn from_changed(
+    new: &Path,
+    out: &Path,
+    changed: &std::collections::BTreeSet<u64>,
+    percent: u64,
+    until: barca_model::process::Until<'_>,
+) -> Result<Option<Written>, BarcaError> {
+    use std::os::unix::fs::FileExt;
+    until.check()?;
+    let Some(ps) = page_size(new) else {
+        return Ok(None);
+    };
+    let size = std::fs::metadata(new).map_err(failed)?.len();
+    let page = u64::from(ps);
+    if size == 0 || !size.is_multiple_of(page) {
+        return Ok(None);
+    }
+    let page_count = size / page;
+    if page_count >= u64::from(u32::MAX) || changed.iter().any(|&p| p >= page_count) {
+        return Ok(None);
+    }
+    let count = changed.len() as u64;
+    if count > page_count.saturating_mul(percent.min(100)) / 100 {
+        return Ok(None);
+    }
+    let source = std::fs::File::open(new).map_err(failed)?;
+    let output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out)
+        .map_err(failed)?;
+    let result = (|| {
+        let mut writer = std::io::BufWriter::new(output);
+        writer.write_all(MAGIC).map_err(failed)?;
+        writer.write_all(&ps.to_le_bytes()).map_err(failed)?;
+        writer
+            .write_all(&page_count.to_le_bytes())
+            .map_err(failed)?;
+        writer.write_all(&count.to_le_bytes()).map_err(failed)?;
+        let mut bytes = vec![0; ps as usize];
+        for &index in changed {
+            until.check()?;
+            source
+                .read_exact_at(&mut bytes, index * page)
+                .map_err(failed)?;
+            writer.write_all(&index.to_le_bytes()).map_err(failed)?;
+            writer.write_all(&bytes).map_err(failed)?;
+        }
+        writer.flush().map_err(failed)?;
+        writer.get_ref().sync_all().map_err(failed)?;
+        until.check()?;
+        Ok(Some(Written {
+            page_size: ps,
+            pages: count,
+            size_bytes: size,
+            bytes: HEADER + count * (8 + page),
+        }))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(out);
+    }
+    result
+}
+
 /// [`Differ`] in one call, under a checkpoint's limit.
 pub fn diff(base: &Path, new: &Path, out: &Path) -> Result<Option<Written>, BarcaError> {
     match Differ::open(base, new, out, MAX_DELTA_PERCENT)? {
@@ -340,6 +408,75 @@ mod tests {
             depth: 1,
             chain_bytes: w.bytes,
         }
+    }
+
+    #[test]
+    fn proven_changed_pages_rebuild_growth_shrink_and_conservative_extra_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let new = dir.path().join("new");
+        let out = dir.path().join("out");
+        let target = dir.path().join("target");
+        db(&base, &[0, 1, 2, 3, 4, 5, 6, 7], 512);
+        for (pages, changed) in [
+            (vec![0, 1, 22, 3, 4, 5, 6, 7, 8], vec![1, 2, 8]),
+            (vec![0, 1, 2, 3], vec![]),
+        ] {
+            db(&new, &pages, 512);
+            let written = from_changed(
+                &new,
+                &out,
+                &changed.into_iter().collect(),
+                100,
+                barca_model::process::Until::done(),
+            )
+            .unwrap()
+            .unwrap();
+            std::fs::copy(&base, &target).unwrap();
+            apply(&out, &target, &delta_for(&written)).unwrap();
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                std::fs::read(&new).unwrap()
+            );
+            std::fs::remove_file(&out).unwrap();
+        }
+        assert!(
+            from_changed(
+                &new,
+                &out,
+                &[4].into(),
+                100,
+                barca_model::process::Until::done()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!out.exists());
+        assert!(
+            from_changed(
+                &new,
+                &out,
+                &[0, 1, 2].into(),
+                50,
+                barca_model::process::Until::done()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!out.exists());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            from_changed(
+                &new,
+                &out,
+                &[0].into(),
+                100,
+                barca_model::process::Until::cancelled(&cancel)
+            ),
+            Err(BarcaError::Cancelled)
+        ));
+        assert!(!out.exists());
     }
 
     #[test]
