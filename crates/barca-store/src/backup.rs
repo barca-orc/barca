@@ -393,6 +393,8 @@ pub struct Copied {
     name: String,
     dir: PathBuf,
     store_dir: String,
+    /// When its changed pages are sent and when the whole copy ([`delta::Limits`]).
+    limits: delta::Limits,
     _admission: cadence::Admission,
 }
 
@@ -429,6 +431,7 @@ pub async fn copy_requested(
             dir.display()
         ))
     })?;
+    clear_leftovers(&dir);
     let newest = local_names(&dir).into_iter().next();
     let newest_digest = newest
         .as_deref()
@@ -459,8 +462,37 @@ pub async fn copy_requested(
         name,
         dir,
         store_dir: store_dir.to_string(),
+        limits: match request {
+            Request::Final => delta::Limits::LAST,
+            Request::Routine | Request::Early => delta::Limits::ROUTINE,
+        },
         _admission: admission,
     }))
+}
+
+/// Remove what a backup that was killed left staged in `dir`: the directory its copy was
+/// written in (`.tmp*`, as large as the database), its changed pages and their sidecar
+/// (`.backup-<pid>.*.tmp`), a sidecar on its way to its name (`.<name>.json.tmp`). The caller
+/// holds the database's backup admission, and every backup stages under it, so nothing here
+/// belongs to a backup still running. Nothing removed them before: each kill of a backup at
+/// its copy left one more copy of the database on disk.
+fn clear_leftovers(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir && name.starts_with(".tmp") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        } else if !is_dir
+            && name.starts_with('.')
+            && name != ".last-attempt.tmp"
+            && (name.ends_with(".tmp") || name.ends_with(".tmp-wal") || name.ends_with(".tmp-shm"))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The newest local backup older than `name` that the store has confirmed: the base its
@@ -492,11 +524,12 @@ impl Copied {
             name,
             dir,
             store_dir,
+            limits,
             _admission,
         } = self;
         let uploading = std::time::Instant::now();
         let pages = match confirmed_base(&dir, &name) {
-            Some(base) => stage_delta(&dir, &name, &base, until).await?,
+            Some(base) => stage_delta(&dir, &name, &base, limits, until).await?,
             None => None,
         };
         let delta_seconds = uploading.elapsed().as_secs_f64();
@@ -538,6 +571,7 @@ async fn stage_delta(
     dir: &Path,
     name: &str,
     base: &str,
+    limits: delta::Limits,
     until: Until<'_>,
 ) -> Result<Option<StagedPages>, BarcaError> {
     let (Some(mine), Some(theirs)) = (
@@ -546,19 +580,19 @@ async fn stage_delta(
     ) else {
         return Ok(None);
     };
-    if theirs
-        .delta
-        .as_ref()
-        .is_some_and(|d| d.depth >= delta::FULL_EVERY)
-    {
+    if theirs.delta.as_ref().is_some_and(|d| d.depth >= limits.depth) {
         return Ok(None);
     }
     let staged = StagedPages {
         pages: dir.join(format!(".backup-{}.pages.tmp", std::process::id())),
         sidecar: dir.join(format!(".backup-{}.pages-json.tmp", std::process::id())),
     };
-    let Ok(Some(mut differ)) = delta::Differ::open(&dir.join(base), &dir.join(name), &staged.pages)
-    else {
+    let Ok(Some(mut differ)) = delta::Differ::open(
+        &dir.join(base),
+        &dir.join(name),
+        &staged.pages,
+        limits.percent,
+    ) else {
         staged.discard();
         return Ok(None);
     };
@@ -582,7 +616,7 @@ async fn stage_delta(
         staged.discard();
         return Ok(None);
     };
-    if delta::full_needed(theirs.delta.as_ref(), written.bytes, written.size_bytes) {
+    if limits.full_needed(theirs.delta.as_ref(), written.bytes, written.size_bytes) {
         staged.discard();
         return Ok(None);
     }
@@ -1340,6 +1374,7 @@ async fn stage_chain(
     let local_base = loop {
         let after = deltas.last().map(|(n, _)| n.clone());
         if deltas.len() > 4 * delta::FULL_EVERY as usize {
+            // Twice the longest chain barca writes ([`delta::Limits::LAST`]).
             return Err(format!(
                 "the chain of changed pages from {name} is longer than barca writes; it is \
                  damaged"

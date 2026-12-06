@@ -54,15 +54,16 @@ const RECORD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50
 /// With a store, the recorder also backs the database up on a minute checkpoint
 /// ([`barca_store::backup::take`]) when it has recorded something since the last one.
 const CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-/// How long a checkpoint's local copy may take. The recorder waits for it (the copy reads the
-/// database, and a write beside it would start the copy again), so no row is written meanwhile.
-const CHECKPOINT_COPY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
-/// How long the upload of a checkpoint's copy may take. It runs beside the recorder's writes
-/// and the next checkpoint waits for it. One limit of 10 s for the copy and the upload
-/// together stopped every checkpoint of a database too large to upload in that time, each
-/// leaving a copy the store did not have, so the backup at the end of the run sent the whole
-/// database (#1192).
-const CHECKPOINT_UPLOAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long one checkpoint may take, its local copy and its upload together. Both run beside
+/// the recorder's writes: the copy reads one snapshot of the database
+/// (`barca_db::db::copy_for_backup`), so a row written meanwhile neither waits for it nor
+/// starts it again, and the next checkpoint waits for this one. Up to 0.57 the recorder wrote
+/// nothing during the copy, which had 60 s: on a database of gigabytes each commit by the
+/// run's main thread started the copy again, no copy ended within the 60 s, and no checkpoint
+/// of the run reached the store (#1272). Before that, one limit of 10 s for the copy and the
+/// upload together stopped every checkpoint of a database too large to upload in that time
+/// (#1192).
+const CHECKPOINT_BUDGET: std::time::Duration = std::time::Duration::from_secs(660);
 
 /// How many checkpoints in a row may fail before the run says so, once (RFC-0009 section 4.5).
 const CHECKPOINT_FAILURES_REPORTED: u32 = 3;
@@ -129,6 +130,11 @@ pub(crate) struct StepRecorder {
     /// The run's plan reasons as JSON (#925), written with the next batch.
     plan: tokio::sync::watch::Sender<Option<String>>,
     stop: CancellationToken,
+    /// Stops the checkpoint under way. Not cancelled by [`Self::finish_keeping_checkpoint`],
+    /// which hands it on ([`InFlight`]).
+    abort: Option<CancellationToken>,
+    /// Sent when the task has written its last row; the checkpoint under way may go on.
+    rows_done: Option<tokio::sync::oneshot::Receiver<()>>,
     /// Asks for a checkpoint now ([`Self::checkpoint_now`]).
     early: Arc<tokio::sync::Notify>,
     /// Dropped to tell a recorder thread that has not built its runtime yet to end now.
@@ -246,6 +252,11 @@ impl StepRecorder {
             .as_ref()
             .map_or_else(CancellationToken::new, |p| p.cancel.child_token());
         let stopped = stop.clone();
+        let abort = backups
+            .as_ref()
+            .map_or_else(CancellationToken::new, |p| p.cancel.child_token());
+        let aborted = abort.clone();
+        let (rows_done_tx, rows_done) = tokio::sync::oneshot::channel::<()>();
         let busy = Arc::new(AtomicU64::new(0));
         let writes = busy.clone();
         let receipts = ReceiptLog::default();
@@ -273,7 +284,8 @@ impl StepRecorder {
                 let mut checkpoint =
                     tokio::time::interval_at(started + checkpoint_interval, checkpoint_interval);
                 checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                // The upload of the last checkpoint's copy, and the generation it holds.
+                // The checkpoint under way (its copy, then its upload), and the generation
+                // its copy holds at least.
                 let mut uploading: Option<(
                     u64,
                     tokio::task::JoinHandle<Result<barca_store::backup::Taken, BarcaError>>,
@@ -315,6 +327,8 @@ impl StepRecorder {
                         done = async { (&mut uploading.as_mut().expect("an upload").1).await }, if uploading.is_some() => {
                             let (snapshot_generation, _) = uploading.take().expect("an upload");
                             let failed = match done {
+                                // Not due, or another backup of the database is under way.
+                                Ok(Ok(taken)) if taken.skipped => continue,
                                 Ok(Ok(taken)) => {
                                     backed_up = snapshot_generation;
                                     match taken.upload {
@@ -322,9 +336,9 @@ impl StepRecorder {
                                         _ => None,
                                     }
                                 }
-                                Ok(Err(_)) if stopped.is_cancelled() => None,
+                                Ok(Err(_)) if aborted.is_cancelled() => None,
                                 Ok(Err(error)) => Some(error.to_string()),
-                                Err(join) => Some(format!("the upload task stopped: {join}")),
+                                Err(join) => Some(format!("the checkpoint task stopped: {join}")),
                             };
                             checkpoint_outcome(failed, &mut failures, &mut warned);
                             continue;
@@ -352,57 +366,36 @@ impl StepRecorder {
                     if generation == backed_up && failures == 0 {
                         continue;
                     }
-                    let snapshot_generation = generation;
+                    // The copy and its upload go on beside the writes: the outcome is read
+                    // above. The copy is of one snapshot, so it holds every row written
+                    // before it began, and maybe not the ones written while it reads.
                     let b = backups.clone().expect("backups enabled");
-                    let copied = barca_store::backup::copy_requested(
-                        &b.cfg,
-                        Some(&run_id),
-                        request,
-                        barca_model::process::Until {
-                            cancel: Some(&stopped),
-                            deadline: Some(std::time::Instant::now() + CHECKPOINT_COPY_BUDGET),
-                        },
-                    )
-                    .await;
-                    let failed = match copied {
-                        Ok(barca_store::backup::Copy::Done(taken)) if taken.skipped => continue,
-                        Ok(barca_store::backup::Copy::Done(_)) => {
-                            backed_up = snapshot_generation;
-                            None
-                        }
-                        // The upload goes on beside the writes: its outcome is read above.
-                        Ok(barca_store::backup::Copy::Unsent(copy)) => {
-                            let stopped = stopped.clone();
-                            uploading = Some((
-                                snapshot_generation,
-                                tokio::spawn(async move {
-                                    copy.upload(
-                                        &b.python,
-                                        &b.cfg,
-                                        barca_model::process::Until {
-                                            cancel: Some(&stopped),
-                                            deadline: Some(
-                                                std::time::Instant::now()
-                                                    + CHECKPOINT_UPLOAD_BUDGET,
-                                            ),
-                                        },
-                                    )
-                                    .await
-                                }),
-                            ));
-                            continue;
-                        }
-                        Err(_) if stopped.is_cancelled() => None,
-                        Err(error) => Some(error.to_string()),
-                    };
-                    checkpoint_outcome(failed, &mut failures, &mut warned);
+                    let aborted = aborted.clone();
+                    let run_id = run_id.clone();
+                    uploading = Some((
+                        generation,
+                        tokio::spawn(async move {
+                            barca_store::backup::take_requested(
+                                &b.python,
+                                &b.cfg,
+                                Some(&run_id),
+                                request,
+                                barca_model::process::Until {
+                                    cancel: Some(&aborted),
+                                    deadline: Some(std::time::Instant::now() + CHECKPOINT_BUDGET),
+                                },
+                            )
+                            .await
+                        }),
+                    ));
                 }
-                // The run is ending: the upload is told to stop (its `Until`), and is waited
-                // for, so its helper is gone and its staged pages are removed before the
-                // final backup takes the database's admission.
-                if let Some((_, upload)) = uploading {
-                    stopped.cancel();
-                    let _ = upload.await;
+                // The run is ending and every row this task writes is written. A checkpoint
+                // under way goes on, to its end or until it is told to stop ([`InFlight`]):
+                // stopping it here threw away what it had uploaded, and the backup at the end
+                // of the run then sent the same pages again, or the whole database (#1272).
+                let _ = rows_done_tx.send(());
+                if let Some((_, checkpoint)) = uploading {
+                    let _ = checkpoint.await;
                 }
             },
         );
@@ -412,6 +405,8 @@ impl StepRecorder {
             receipts,
             plan,
             stop,
+            abort: Some(abort),
+            rows_done: Some(rows_done),
             early,
             task: Some(task),
             busy,
@@ -498,15 +493,75 @@ impl StepRecorder {
     }
 
     /// Stop the background task and wait for it, so no connection is left open. Rows it had
-    /// not written yet are left to [`persist_run`].
-    pub(crate) async fn finish(mut self) -> Result<(), BarcaError> {
+    /// not written yet are left to [`persist_run`]. A checkpoint under way is stopped.
+    #[cfg(test)]
+    pub(crate) async fn finish(self) -> Result<(), BarcaError> {
+        self.finish_keeping_checkpoint().await?.stop().await;
+        Ok(())
+    }
+
+    /// Stop recording and wait until the task has written its last row. Rows it had not
+    /// written yet are left to [`persist_run`]. A checkpoint under way goes on: the caller
+    /// waits for it or stops it ([`InFlight`]).
+    pub(crate) async fn finish_keeping_checkpoint(mut self) -> Result<InFlight, BarcaError> {
         self.stop.cancel();
         self.wake.take();
-        self.task
-            .take()
-            .expect("recorder task owned")
-            .await
-            .map_err(|e| BarcaError::Other(format!("progress recorder stopped unexpectedly: {e}")))
+        let task = self.task.take().expect("recorder task owned");
+        let abort = self.abort.take().expect("recorder abort owned");
+        let failed =
+            |e| BarcaError::Other(format!("progress recorder stopped unexpectedly: {e}"));
+        match self.rows_done.take().expect("recorder signal owned").await {
+            Ok(()) => Ok(InFlight {
+                task: Some(task),
+                abort,
+            }),
+            // The task never ran (the run ended before its first write) or its thread
+            // ended some other way: the thread's end says which.
+            Err(_) => {
+                abort.cancel();
+                task.await.map_err(failed)?;
+                Ok(InFlight { task: None, abort })
+            }
+        }
+    }
+}
+
+/// The checkpoint that was under way when a run stopped recording
+/// ([`StepRecorder::finish_keeping_checkpoint`]), on the recorder's thread. Dropped without
+/// [`Self::wait`], it is told to stop.
+pub(crate) struct InFlight {
+    /// The recorder's thread, which ends with the checkpoint; `None` when it has ended.
+    task: Option<tokio::task::JoinHandle<()>>,
+    abort: CancellationToken,
+}
+
+impl InFlight {
+    /// Wait for the checkpoint to end: confirmed by the store, failed, or stopped by the
+    /// run's own cancellation. Returns at once when none was under way.
+    pub(crate) async fn wait(mut self) {
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+
+    /// Stop the checkpoint and wait for its helper to be gone and its staged files removed.
+    pub(crate) async fn stop(mut self) {
+        self.abort.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+
+    /// Whether the recorder's thread is still going: a checkpoint is under way, or was a
+    /// moment ago.
+    pub(crate) fn under_way(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| !t.is_finished())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.abort.cancel();
     }
 }
 
@@ -514,6 +569,9 @@ impl Drop for StepRecorder {
     fn drop(&mut self) {
         // Cancellation lets an in-flight backup helper clean its staged copy.
         self.stop.cancel();
+        if let Some(abort) = &self.abort {
+            abort.cancel();
+        }
     }
 }
 

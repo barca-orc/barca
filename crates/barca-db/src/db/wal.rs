@@ -155,12 +155,80 @@ mod tests {
         assert_eq!(clear.wal_bytes, 0);
     }
 
+    async fn count(path: &Path) -> i64 {
+        let db = Builder::new_local(path).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        let mut rows = conn
+            .query("SELECT count(*) FROM payload", ())
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+    }
+
+    /// #1272: a commit beside the copy started it again at page one, so on a database whose
+    /// copy takes longer than the time between two commits no copy ended. The copy reads one
+    /// snapshot: commits go on beside it, none restarts it, and it holds the database as it
+    /// was when it began. The log is folded after it, not during.
     #[tokio::test]
-    async fn checkpoint_can_truncate_between_backup_steps() {
+    async fn a_copy_reads_one_snapshot_and_no_commit_restarts_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("metadata.db").display().to_string();
         init_db(&path).await.unwrap();
         let (_db, conn) = connect(&path).await.unwrap();
+        conn.execute(
+            "CREATE TABLE payload AS SELECT zeroblob(8388608) AS bytes",
+            (),
+        )
+        .await
+        .unwrap();
+        let stage = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let mut backup = super::super::online_backup::Backup::open(Path::new(&path), stage.path())
+            .await
+            .unwrap();
+        let mut steps = 0;
+        let mut status = backup.step().unwrap();
+        while status != libsql::ffi::SQLITE_DONE {
+            assert_eq!(status, libsql::ffi::SQLITE_OK);
+            steps += 1;
+            // A commit between every two steps.
+            conn.execute("INSERT INTO payload VALUES (?1)", [steps])
+                .await
+                .unwrap();
+            if steps == 1 {
+                let report = maintain_wal(&path, 1).await.unwrap().unwrap();
+                assert!(report.busy, "the log is held at the copy's snapshot");
+                assert!(
+                    report.blocker.as_deref().unwrap().contains("metadata backup"),
+                    "{:?}",
+                    report.blocker
+                );
+            }
+            assert!(steps < 100, "the copy does not end: it is restarted");
+            status = backup.step().unwrap();
+        }
+        assert!(steps >= 2, "the database is copied in more than one step");
+        drop(backup);
+        assert_eq!(count(stage.path()).await, 1, "the snapshot, not later rows");
+        let report = maintain_wal(&path, 1).await.unwrap().unwrap();
+        assert!(!report.busy && report.over_threshold);
+        assert_eq!(report.wal_bytes, 0);
+        assert_eq!(count(Path::new(&path)).await, 1 + i64::from(steps));
+    }
+
+    /// A database that is not in WAL mode has no snapshot to hold: its copy is restarted by a
+    /// commit, and after three restarts it is taken in one step.
+    #[tokio::test]
+    async fn a_copy_of_a_database_without_a_log_restarts_and_then_takes_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.db").display().to_string();
+        init_db(&path).await.unwrap();
+        let (_db, conn) = connect(&path).await.unwrap();
+        let mut mode = conn.query("PRAGMA journal_mode=DELETE", ()).await.unwrap();
+        assert_eq!(
+            mode.next().await.unwrap().unwrap().get::<String>(0).unwrap(),
+            "delete"
+        );
+        drop(mode);
         conn.execute(
             "CREATE TABLE payload AS SELECT zeroblob(4194304) AS bytes",
             (),
@@ -172,37 +240,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(backup.step().unwrap(), libsql::ffi::SQLITE_OK);
-        conn.execute("INSERT INTO payload VALUES (123)", ())
-            .await
-            .unwrap();
-        let report = maintain_wal(&path, 1).await.unwrap().unwrap();
-        assert!(!report.busy && report.over_threshold);
-        assert_eq!(report.wal_bytes, 0);
         // Restart at page one three times, even on a database that grows.
         for revision in 0..3 {
-            if revision != 0 {
-                conn.execute("INSERT INTO payload VALUES (234)", ())
-                    .await
-                    .unwrap();
-            }
+            conn.execute("INSERT INTO payload VALUES (?1)", [revision])
+                .await
+                .unwrap();
             assert_eq!(backup.step().unwrap(), libsql::ffi::SQLITE_OK);
         }
-        // Another write cannot restart this final, single-step copy.
+        // The single step that follows reads the whole database at once.
         conn.execute("INSERT INTO payload VALUES (345)", ())
             .await
             .unwrap();
         assert_eq!(backup.step().unwrap(), libsql::ffi::SQLITE_DONE);
         drop(backup);
-        let db = Builder::new_local(stage.path()).build().await.unwrap();
-        let conn = db.connect().unwrap();
-        let mut rows = conn
-            .query("SELECT count(*) FROM payload", ())
-            .await
-            .unwrap();
-        assert_eq!(
-            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            5
-        );
+        assert_eq!(count(stage.path()).await, 5);
     }
 
     #[tokio::test]

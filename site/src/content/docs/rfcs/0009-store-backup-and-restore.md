@@ -300,3 +300,40 @@ large: 604 MB uploaded in 23.7 s after a run that changed one 4-byte artifact.
   can remove a base; the dependent backups are then refused on restore.
 - The whole local copy and its hash remain, so a backup still reads the database about three
   times (copy, hash, page comparison) before uploading.
+
+## Implementation notes (#1272, 0.58)
+
+A from-scratch run of about 175,000 steps on a 7.1 GB database logged `metadata backup
+restarted 1 time(s)` to `3 time(s); finishing in a single step`, completed no checkpoint and
+spent 236 s after its last step uploading the whole database. Three causes, each measured on
+a 1.9 GB database of ten such runs (`benchmarks/backup_restart`, `benchmarks/RESULTS.md`):
+
+- **The copy restarted at every commit beside it.** SQLite's online backup, stepped without
+  an enclosing transaction, starts again at page one when another connection commits. The
+  recorder wrote nothing during a copy, but the run's main thread commits when it prepares a
+  phase (its cached progress) and so does every other process. The copy is now taken inside
+  one read transaction of the source connection: one WAL snapshot, which no commit restarts.
+  The single-step fallback is kept only for a database that is not in WAL mode. The log cannot
+  be folded past the snapshot while the copy reads; it is folded after.
+- **The recorder waited for the copy, which had 60 s.** The copy and the upload now both run
+  beside the recorder's writes, under one limit of 11 minutes.
+- **A checkpoint still uploading at the end of the run was stopped**, and the final backup
+  started over against the last backup the store had confirmed. It is now waited for (a
+  cancelled run and a server's run still stop it), and the final backup sends the pages that
+  changed since it.
+
+The limits on changed pages changed with it (the file format and the sidecar did not, so
+every release since 0.52 restores what 0.58 writes and the reverse):
+
+- A checkpoint sends changed pages when at most 50 % of the pages changed (`MAX_DELTA_PERCENT`,
+  25 before), after at most 20 changed-page backups in a row, while the chain's `.pages` files
+  together do not exceed the database.
+- The backup a command ends with (`Limits::LAST`) sends changed pages up to 90 % of the pages,
+  on a chain of up to 40, whose `.pages` files may add up to twice the database. The whole
+  copy that starts a new chain is left to a checkpoint, which uploads beside the run. A
+  release from 0.52 to 0.57 restores such a chain: its restore follows up to 80 links.
+- The next backup of a database removes what a killed one left staged in the local backup
+  directory. Nothing did before.
+
+Not changed: a backup still copies and hashes the whole database on this machine and compares
+it with the previous copy (section "Implementation notes (#1160, 0.52)").

@@ -183,6 +183,49 @@ async fn a_backup_is_written_both_places_and_skipped_when_nothing_changed() {
     assert_eq!(local_names(&local), vec![name]);
 }
 
+/// A backup killed at its copy left the directory the copy was staged in, as large as the
+/// database, and nothing ever removed it. The next backup of the database does, with the
+/// other staged files of a killed backup; what the layout keeps stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_next_backup_removes_what_a_killed_one_left_staged() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    let python = python(dir.path());
+    with_runs(&cfg, 1).await;
+    let first = take(&python, &cfg, None, Until::done()).await.unwrap();
+    let local = cfg.local_backup_dir();
+    std::fs::create_dir(local.join(".tmpAb12Cd")).unwrap();
+    std::fs::write(local.join(".tmpAb12Cd").join(".tmpXyZ"), b"a staged copy").unwrap();
+    let left = [
+        ".backup-123.tmp",
+        ".backup-123.tmp-wal",
+        ".backup-123.pages.tmp",
+        ".backup-123.pages-json.tmp",
+        ".2026-10-14T18-02-11.123Z-1a2b3c4d.json.tmp",
+    ];
+    for name in left {
+        std::fs::write(local.join(name), b"left").unwrap();
+    }
+    std::fs::write(local.join("notes.txt"), b"not barca's").unwrap();
+    barca_db::db::create_run(&cfg.db_path, "next", "get", "[]", None, Some(1))
+        .await
+        .unwrap();
+    let second = take(&python, &cfg, None, Until::done()).await.unwrap();
+    assert!(matches!(second.upload, Some(Ok(_))), "{second:?}");
+    assert!(!local.join(".tmpAb12Cd").exists());
+    for name in left {
+        assert!(!local.join(name).exists(), "{name} is still there");
+    }
+    for kept in [".admission.lock", ".last-attempt", "notes.txt"] {
+        assert!(local.join(kept).exists(), "{kept} was removed");
+    }
+    assert_eq!(
+        local_names(&local),
+        vec![second.name.unwrap(), first.name.unwrap()]
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn five_copies_are_kept_in_each_place() {
@@ -784,7 +827,12 @@ async fn pruning_keeps_every_base_a_kept_delta_needs_and_the_chain_restarts_whol
         barca_db::db::create_run(&cfg.db_path, &format!("p{i}"), "get", "[]", None, Some(1))
             .await
             .unwrap();
-        taken.push(take(&python, &cfg, None, Until::done()).await.unwrap());
+        // A checkpoint: the backup a command ends with goes on for twice as long (below).
+        taken.push(
+            take_requested(&python, &cfg, None, Request::Early, Until::done())
+                .await
+                .unwrap(),
+        );
     }
     let bases: Vec<Option<String>> = taken
         .iter()
@@ -836,6 +884,65 @@ async fn pruning_keeps_every_base_a_kept_delta_needs_and_the_chain_restarts_whol
     let root = taken[delta::FULL_EVERY as usize + 1].name.clone().unwrap();
     assert_eq!(left.last().unwrap().name, root);
     assert!(store.join(&root).is_file());
+}
+
+/// #1272: the backup a command ends with is the one the command waits for, so it sends
+/// changed pages where a checkpoint would start a new chain with a whole copy: past
+/// [`delta::FULL_EVERY`] deltas, up to twice as many. The chain still restores.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_last_backup_of_a_command_extends_a_chain_a_checkpoint_would_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    let python = python(dir.path());
+    with_history(&cfg, 1).await;
+    let mut whole = Vec::new();
+    let last = 2 * delta::FULL_EVERY as usize + 2;
+    for i in 0..last {
+        barca_db::db::create_run(&cfg.db_path, &format!("f{i}"), "get", "[]", None, Some(1))
+            .await
+            .unwrap();
+        let taken = take(&python, &cfg, None, Until::done()).await.unwrap();
+        if taken.sent.as_ref().unwrap().base.is_none() {
+            whole.push(i);
+        }
+        // A checkpoint taken on the long chain is whole: it starts the next one.
+        if i == delta::FULL_EVERY as usize + 5 {
+            barca_db::db::create_run(&cfg.db_path, "c", "get", "[]", None, Some(1))
+                .await
+                .unwrap();
+            let checkpoint = take_requested(&python, &cfg, None, Request::Early, Until::done())
+                .await
+                .unwrap();
+            assert_eq!(checkpoint.sent.unwrap().base, None);
+            break;
+        }
+    }
+    assert_eq!(whole, vec![0]);
+    // The end of the long chain, rebuilt from the store alone.
+    let listed = list(&python, &cfg).await.unwrap();
+    let chained = &listed.backups[1];
+    assert!(chained.base.is_some());
+    for b in &listed.backups {
+        let _ = std::fs::remove_file(cfg.local_backup_dir().join(&b.name));
+    }
+    let restored = restore(&python, &cfg, Some("2")).await.unwrap();
+    assert_eq!((restored.from.as_str(), &restored.restored), ("store", &chained.name));
+    // Without a checkpoint the chain ends at twice the length.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = self::cfg(dir.path());
+    with_history(&cfg, 1).await;
+    let mut whole = Vec::new();
+    for i in 0..last {
+        barca_db::db::create_run(&cfg.db_path, &format!("g{i}"), "get", "[]", None, Some(1))
+            .await
+            .unwrap();
+        let taken = take(&python, &cfg, None, Until::done()).await.unwrap();
+        if taken.sent.as_ref().unwrap().base.is_none() {
+            whole.push(i);
+        }
+    }
+    assert_eq!(whole, vec![0, 2 * delta::FULL_EVERY as usize + 1]);
 }
 
 #[cfg(unix)]
