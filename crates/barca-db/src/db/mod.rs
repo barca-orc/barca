@@ -107,7 +107,7 @@ pub use pins::{
     AssetPin, Upload, UploadedArtifact, Version, clear_pin, get_pins, get_versions, record_upload,
     set_pin,
 };
-pub use pins::{pins_on, success_at};
+pub use pins::{pins_on, success_at, visit_pins};
 pub use run_liveness::{AliveRun, alive_running_runs, alive_running_runs_in};
 use run_liveness::{interrupted_runs, mark_interrupted_runs};
 pub use run_liveness::{live_runs, running_run_ids, runs_alive_here};

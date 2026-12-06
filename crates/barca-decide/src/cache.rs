@@ -355,7 +355,7 @@ pub struct DecideState {
     pub read_sensors: HashMap<String, OutputRef>,
     /// `Manual` nodes read as they are in this run (RFC-0008), by base id.
     pub pinned: HashMap<String, crate::pin::Pin>,
-    partition_pins: Option<BTreeMap<String, db::AssetPin>>,
+    partition_pins: Option<std::sync::Arc<barca_store::pins::Snapshot>>,
     /// Under a tick: the scheduled node. Every other task fires only when it is out of date.
     pub tick: Option<String>,
     /// Under a tick: the tasks decided to run in this run (base ids). A task reading one fires.
@@ -1027,14 +1027,19 @@ pub async fn decide_step(
     // A missing pinned artifact must never silently fall back to computation.
     if !step.partition_keys.is_empty() {
         if state.partition_pins.is_none() {
-            state.partition_pins = Some(match cache {
-                Some(cache) => db::pins_on(cache.conn()).await?,
-                None => BTreeMap::new(),
-            });
+            state.partition_pins = Some(std::sync::Arc::new(match cache {
+                Some(cache) => barca_store::pins::Snapshot::read(cache.conn()).await?,
+                None => barca_store::pins::Snapshot::default(),
+            }));
         }
         for key in &step.partition_keys {
             let id = key.display_id(step.step_id.base_id());
-            if let Some(pin) = state.partition_pins.as_ref().and_then(|pins| pins.get(&id)) {
+            if let Some(pin) = state
+                .partition_pins
+                .as_ref()
+                .expect("initialized above")
+                .get(&id)?
+            {
                 let output = match cache {
                     Some(cache) => db::success_at(cache, &id, &pin.run_hash).await,
                     None => None,

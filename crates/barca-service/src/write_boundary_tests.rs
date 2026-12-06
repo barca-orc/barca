@@ -18,6 +18,10 @@ const OWNERS: &[&str] = &["barca-db/src/db/", "sql/"];
 /// Files that still write outside an owner, or whose matches are not SQL, each with why.
 const ALLOWED: &[(&str, &str)] = &[
     (
+        "barca-store/src/pins/snapshot.rs",
+        "Reads metadata through db::visit_pins; SQL writes only its own private TempDir pin roster",
+    ),
+    (
         "barca-store/src/source_domain/selection.rs",
         "Private TempDir selected ordinal positions only; accepts no metadata path or connection",
     ),

@@ -114,8 +114,23 @@ pub async fn pins_on(
     conn: &libsql::Connection,
 ) -> Result<std::collections::BTreeMap<String, AssetPin>, BarcaError> {
     let mut out = std::collections::BTreeMap::new();
+    visit_pins(conn, |pin| {
+        out.insert(pin.node_id.clone(), pin);
+        Ok(())
+    })
+    .await?;
+    Ok(out)
+}
+
+/// Visit the command's pin roster without retaining it in memory. The query stays open
+/// across visits, so every row comes from the same SQLite read snapshot. A visitor failure
+/// stops the read and is returned unchanged; callers must not interpret it as a missing pin.
+pub async fn visit_pins(
+    conn: &libsql::Connection,
+    mut visit: impl FnMut(AssetPin) -> Result<(), BarcaError>,
+) -> Result<(), BarcaError> {
     if !has_table(conn).await? {
-        return Ok(out);
+        return Ok(());
     }
     let mut rows = conn
         .query(SELECT, ())
@@ -126,10 +141,9 @@ pub async fn pins_on(
         .await
         .map_err(|e| BarcaError::Db(format!("failed to read an asset pin: {e}")))?
     {
-        let pin = pin_from(&row);
-        out.insert(pin.node_id.clone(), pin);
+        visit(pin_from(&row))?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Every pin in the database at `db_path`, ordered by node id.
@@ -514,5 +528,52 @@ mod tests {
         assert!(get_pins(&path).await.unwrap().is_empty());
         let (_db, conn) = open_conn(&path).await.unwrap();
         assert!(pins_on(&conn).await.unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn visits_without_a_table_and_propagates_a_stopped_consumer() {
+        let database = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .unwrap();
+        let connection = database.connect().unwrap();
+        visit_pins(&connection, |_| panic!("no pins table"))
+            .await
+            .unwrap();
+        connection.execute_batch(CREATE).await.unwrap();
+        for id in ["first", "second", "third"] {
+            connection
+                .execute(
+                    "INSERT INTO asset_pins VALUES (?1, 'chosen-hash', 'when', NULL, 'reason')",
+                    [id],
+                )
+                .await
+                .unwrap();
+        }
+        let mut count = 0;
+        let error = visit_pins(&connection, |pin| {
+            count += 1;
+            assert_eq!(pin.run_hash, "chosen-hash");
+            assert_eq!(pin.reason.as_deref(), Some("reason"));
+            Err(BarcaError::Other("consumer stopped".into()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(count, 1);
+        assert!(error.to_string().contains("consumer stopped"));
+        let mut visited = std::collections::BTreeMap::new();
+        visit_pins(&connection, |pin| {
+            visited.insert(pin.node_id.clone(), pin);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(visited.len(), 3);
+        assert_eq!(visited, pins_on(&connection).await.unwrap());
     }
 }

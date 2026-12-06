@@ -5,6 +5,9 @@
 //! run hash, so it is computed again (or served from an earlier cache hit) against the pinned
 //! data. `barca unpin` removes the pin; the next run decides the asset as before.
 
+mod snapshot;
+pub use snapshot::Snapshot;
+
 use barca_compile::targets::{find_target_id, short_name};
 use barca_db::db::{self, AssetPin, Version};
 use barca_model::BarcaError;
