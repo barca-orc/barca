@@ -114,24 +114,34 @@ SLOW = 4.0
 TIMED = re.compile(r"seconds|elapsed|peak_rss|^run_id$")
 
 
-def run(root: Path, name: str, window: int | None, once=(), always=(), pipeline=PIPELINE) -> dict:
+def run(
+    root: Path,
+    name: str,
+    window: int | None,
+    once=(),
+    always=(),
+    pipeline=PIPELINE,
+    target="total",
+) -> dict:
     """Run the pipeline in `root/name`; what the run printed, did and recorded."""
     project = root / name
-    project.mkdir()
+    project.mkdir(exist_ok=True)
     (project / "barca.toml").write_text("")
     (project / "pipeline.py").write_text(pipeline.replace("SLOW", str(SLOW)))
     (project / "fails.json").write_text(json.dumps({"once": list(once), "always": list(always)}))
     env = clean_env(BARCA_POOL_SIZE="2", BARCA_TRACE_TIMING="1")
     if window:
         env["BARCA_TEST_LOAD_WINDOW"] = str(window)
-    proc = barca(project, "get", "total", "pipeline.py", "--json", env=env)
+    proc = barca(project, "get", target, "pipeline.py", "--json", env=env)
     calls = project / "calls.txt"
     spans = project / "spans.txt"
     with closing(sqlite3.connect(project / ".barca/metadata.db")) as db:
         rows = db.execute(
             "SELECT node_id, run_hash, status, attempts, artifact_path, artifact_format, "
             "artifact_size_bytes, output_hash, error_message, error_type, skip_reason, "
-            "batch_id IS NOT NULL FROM materializations ORDER BY node_id, id"
+            "batch_id IS NOT NULL, components, rows, observation_hash, sinks_json, "
+            "cpu_seconds IS NOT NULL, max_rss_bytes IS NOT NULL, run_id IS NOT NULL "
+            "FROM materializations ORDER BY node_id, id"
         ).fetchall()
         rows = [tuple(here(project, field) for field in row) for row in rows]
         batches = db.execute(
@@ -271,3 +281,64 @@ def test_a_key_that_fails_under_a_step_started_beside_its_windows_fails_what_rea
     assert sum(node.startswith("pipeline.py:joined[") for node in done) == KEYS - 2
     assert sum(node.startswith("pipeline.py:counted[") for node in done) == KEYS - 2
     assert "pipeline.py:total" not in done
+
+
+# More keys than a run lists (1,000): what the run returns of `second` is a count, how many
+# it computed and the first thousand of those.
+MANY = 1100
+LISTED = """
+import json
+import pathlib
+
+from barca import asset, partitions
+
+HERE = pathlib.Path(__file__).parent
+FAILS = json.loads((HERE / "fails.json").read_text())
+KEYS = [f"k{i:04}" for i in range(MANY)]
+
+
+@asset(partitions={"k": partitions(KEYS)}, retries=2)
+def first(k: str) -> int:
+    tried = HERE / f"tried-{k}"
+    if k in FAILS["once"] and not tried.exists():
+        tried.write_text("")
+        raise RuntimeError("once")
+    return int(k[1:]) + FAILS.get("add", 0)
+
+
+@asset(partitions={"k": partitions(KEYS)}, inputs={"a": first})
+def second(k: str, a: int) -> int:
+    return a + 1
+""".replace("MANY", str(MANY))
+
+
+def test_a_target_of_more_keys_than_are_listed_is_reported_and_recorded_the_same(tmp_path):
+    # What a run keeps of a finished step is its output and nothing else, and the keys it
+    # returns are summarized without being listed (#655). The document, the rows (with their
+    # attempts, components and whether the worker's times are there) and the artifacts are
+    # those of the run loaded whole, for a run that computes every key, one that finds every
+    # key cached, and one that computes some of them again.
+    whole = run(tmp_path, "whole", None, once=["k0700"], pipeline=LISTED, target="second")
+    windowed = run(tmp_path, "windowed", 64, once=["k0700"], pipeline=LISTED, target="second")
+    same(windowed, whole)
+    assert windowed["code"] == 0, windowed["document"]
+    returned = windowed["document"]["final_output"]["_barca_partitions"]
+    assert (returned["keys"], returned["computed"], returned["cached"]) == (MANY, MANY, 0)
+    assert list(returned["outputs"]) == [f"k=k{i:04}" for i in range(1000)]
+    rows = {row[0]: row for row in windowed["rows"]}
+    assert len(windowed["rows"]) == len(rows) == 2 * MANY
+    assert rows["pipeline.py:first[k=k0700]"][3] == 2
+    # Every row was written by whoever had it, with what the worker reported.
+    assert all(row[2] == "success" and row[12] and row[16] and row[18] for row in rows.values())
+    steps = {step["id"]: step for step in windowed["document"]["steps"]}
+    assert steps["pipeline.py:first"]["attempts"] == 2
+    assert steps["pipeline.py:second"]["attempts"] == 1
+
+    # Again: every key is cached, and the summary says so.
+    for name, window in (("whole", None), ("windowed", 64)):
+        again = run(tmp_path, name, window, pipeline=LISTED, target="second")
+        assert again["code"] == 0, again["document"]
+        returned = again["document"]["final_output"]["_barca_partitions"]
+        assert (returned["keys"], returned["computed"], returned["cached"]) == (MANY, 0, MANY)
+        assert again["document"]["steps_executed"] == 0
+        assert len(again["rows"]) == 2 * MANY
