@@ -1,0 +1,32 @@
+{
+  "source_commit": "9933a729b291fe9b94a034b51823c92c41e4f8c3",
+  "baseline_commit": "8b1abe0ddf16f8ca71e68812929f50d306723623",
+  "baseline_source_sha256": "f08ae07069b62003d3eaded8897485626908f95101a5df1813124974700e6bfb",
+  "current_source_sha256": "7186f0b9a1890c7bad9ea394fd085fd4464938cf2462c9f4bea72bea9974cd12",
+  "duckdb": "1.5.6",
+  "threads": 4,
+  "rows": 200000,
+  "value_columns": 40,
+  "keys": 16,
+  "split_seconds": {
+    "all_columns": [
+      0.26178070716559887,
+      0.25413248501718044,
+      0.27518985513597727,
+      0.2682478725910187,
+      0.2688123770058155
+    ],
+    "partition_key_only": [
+      0.09983294922858477,
+      0.1013299971818924,
+      0.10185891296714544,
+      0.10538148134946823,
+      0.11037907935678959
+    ]
+  },
+  "median_seconds": {
+    "all_columns": 0.2682478725910187,
+    "partition_key_only": 0.10185891296714544
+  },
+  "scope": "split only; one shared Fedora host; no artifact installation or remote upload"
+}
