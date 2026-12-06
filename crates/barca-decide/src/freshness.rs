@@ -22,6 +22,7 @@ mod planned;
 pub(crate) use crate::pin::pins_itself;
 pub use crate::pin::{Pin, pin_lost};
 pub use planned::{Planned, pin_manual};
+pub(crate) use planned::{capture_pins, pin_manual_with_snapshot};
 
 /// `Schedule(cron)` without `max_failures=`: consecutive failed ticks before the schedule is
 /// skipped and reported `failing`.
@@ -361,14 +362,12 @@ pub(crate) async fn load_pins(
     dag: &Dag,
     stops: &[String],
     user: &std::collections::BTreeMap<String, db::AssetPin>,
-) -> Pins {
+    snapshot: &barca_store::pins::Snapshot,
+) -> Result<Pins, barca_model::BarcaError> {
     let mut pins = Pins::default();
     for id in stops {
         if let Some(pin) = user.get(id) {
-            let found = match cache {
-                Some(cache) => db::success_at(cache, id, &pin.run_hash).await,
-                None => None,
-            };
+            let found = crate::pin::materialization(cache, snapshot, pin).await?;
             match found {
                 Some(output) => {
                     pins.pinned.insert(
@@ -408,7 +407,7 @@ pub(crate) async fn load_pins(
             _ => pins.never.push(id.clone()),
         }
     }
-    pins
+    Ok(pins)
 }
 
 /// Whether the `Manual` node `id`, last computed with `run_hash`, would hash differently against

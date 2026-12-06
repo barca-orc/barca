@@ -261,33 +261,37 @@ pub(crate) async fn read_as_held(
     state: &mut DecideState,
     step: &barca_compile::planner::StreamStep,
     decision: &Decision,
-    pin: Option<&db::AssetPin>,
-) -> Option<ReadAsIs> {
+    pins: &barca_store::pins::Snapshot,
+) -> Result<Option<ReadAsIs>, barca_model::BarcaError> {
     if !step.partition_keys.is_empty() || !step.step_id.partition.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let cache = cache?;
+    let Some(cache) = cache else {
+        return Ok(None);
+    };
     let base = step.step_id.base_id();
-    let (run_hash, output) = match pin {
-        Some(pin) => (
-            pin.run_hash.clone(),
-            db::success_at(cache, base, &pin.run_hash).await?,
-        ),
-        None if crate::pin::pins_itself(dag, base) => {
-            let latest = db::latest_success(cache, base).await?;
-            (latest.run_hash, latest.output)
-        }
-        None => return None,
+    let pin = pins.get(base)?;
+    let found = match pin.as_ref() {
+        Some(pin) => crate::pin::materialization(Some(cache), pins, pin)
+            .await?
+            .map(|output| (pin.run_hash.clone(), output)),
+        None if crate::pin::pins_itself(dag, base) => db::latest_success(cache, base)
+            .await
+            .map(|latest| (latest.run_hash, latest.output)),
+        None => None,
+    };
+    let Some((run_hash, output)) = found else {
+        return Ok(None);
     };
     let display_id = step.step_id.display();
     let stale = !matches!(decision, Decision::Cached { .. })
         || step.run_hashes.get(&display_id) != Some(&run_hash);
     state.run_hashes.insert(display_id.clone(), run_hash);
     record_output(dag, state, &display_id, output.content_hash.as_ref());
-    Some(ReadAsIs {
+    Ok(Some(ReadAsIs {
         pinned: pin.is_some(),
         stale,
-    })
+    }))
 }
 
 pub enum Decision {
@@ -1044,11 +1048,10 @@ pub async fn decide_step(
                 .expect("initialized above")
                 .get(&id)?
             {
-                let output = match cache {
-                    Some(cache) => db::success_at(cache, &id, &pin.run_hash).await,
-                    None => None,
-                }
-                .ok_or_else(|| barca_model::BarcaError::Usage(crate::pin::pin_lost(&id)))?;
+                let pins = state.partition_pins.as_ref().expect("initialized above");
+                let output = crate::pin::materialization(cache, pins, &pin)
+                    .await?
+                    .ok_or_else(|| barca_model::BarcaError::Usage(crate::pin::pin_lost(&id)))?;
                 state.pinned.insert(
                     id,
                     crate::pin::Pin {

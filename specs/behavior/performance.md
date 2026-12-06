@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 27. Status: measured regression budgets and approved targets, separated below.
+Specification version: 28. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -416,22 +416,32 @@ Conformance: `selected_range_plans_preserve_the_prefiltered_chunk_layout`,
 `projected_axes_keep_source_order_duplicate_positions_and_value_digests`, and
 `projection_crosses_read_windows_and_propagates_scratch_failures`.
 
-Each preparation attempt copies pin policy once through the metadata owner into disposable SQLite
-storage (128 KiB page cache, mapping disabled), rather than retaining a complete pin roster
-in preparation, pruning and cache-decision maps. Graph traversal loads base-node pins only;
-expanded-key decisions and pruning read exact display IDs from the shared immutable snapshot. A full-held retry captures a new snapshot.
-Pruning memoizes only the current coordinate's graph walk, clearing it before the next key.
-Scratch errors propagate instead of becoming absent pins. This does not yet remove the
-user-pin prediction fallback, expanded plan membership, or retained decided-pin outputs.
+A request copies pin policy once through the metadata owner into disposable
+SQLite storage (128 KiB page cache, mapping disabled). Graph traversal loads base-node pins
+only; expanded decisions and pruning read exact display IDs from the shared snapshot.
+Pruning memoizes only the current coordinate's graph walk. Supported predictions with user
+pins filter ordinal domains on disk, composing pin demand with partition selections while
+preserving original chunk boundaries and pre-pruning selection counts. Dynamic packing keeps
+the weights from before pin pruning. A chunk clears its inputs only when all its retained
+keys are pinned. Status still inspects every node without pruning. Unknown-source diagnostics name the first
+missing dimension by name, matching expansion order. Each chosen pin hash and
+the first observed artifact reference (including its internal digest) are written to indexed evidence before the output reference leaves the decision window. Recovery replays that reference even if later metadata or ordinary ledger answers
+differ. Missing pinned artifacts remain usage errors when needed by subsequent windows; they are never
+silently recomputed. Scratch errors propagate. A full-held retry shares the captured policy
+and observed references.
+This does not bound ordinary execution's expanded membership or decided-pin outputs.
 Conformance: `snapshot_retains_chosen_versions_and_removes_its_scratch`,
-`demand_keeps_only_the_current_coordinates_and_respects_other_paths`, and
-`python/tests/test_partition_pins.py`.
+`demand_keeps_only_the_current_coordinates_and_respects_other_paths`,
+`repeated_filtering_preserves_parent_chunks_and_propagates_policy_errors`,
+`stale_roots_survive_window_release_without_marking_fresh_siblings`,
+`a_released_pin_keeps_its_first_reference_even_when_the_ledger_answers_missing`,
+`a_prediction_retry_keeps_its_captured_pin_policy`,
+`python/tests/test_predict_pin_windows.py`, and `python/tests/test_partition_pins.py`.
 
 The prediction holds every key, as before:
 
 - for a partitioned cutoff or Manual asset, or a partitioned node whose output is folded,
   for the whole plan: one such node and every node of the plan is held;
-- with a pin set by a user;
 - where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
   outside the compact read), `barca sql`'s membership, `barca get --cached`;
 - when a window meets an unsupported decision, the prediction starts again holding every

@@ -52,12 +52,22 @@ impl SourceDomain {
 
     /// Filter coordinates on private disk; only one coordinate is constructed at a time.
     pub fn select(&self, mut keep: impl FnMut(&PartitionKey) -> bool) -> Result<Self, BarcaError> {
-        let selected =
-            selection::Selection::build((0..self.len).filter_map(|at| match self.key(at) {
-                Ok(key) if keep(&key) => Some(self.ordinal(at)),
-                Ok(_) => None,
+        self.select_result(|key| Ok(keep(key)))
+    }
+
+    /// Filter using fallible policy evidence. A failed lookup aborts the view instead of
+    /// silently removing a key. The predicate visits only this view's selected coordinates.
+    pub fn select_result(
+        &self,
+        mut keep: impl FnMut(&PartitionKey) -> Result<bool, BarcaError>,
+    ) -> Result<Self, BarcaError> {
+        let selected = selection::Selection::build((0..self.len).filter_map(|at| {
+            match self.key(at).and_then(|key| keep(&key)) {
+                Ok(true) => Some(self.ordinal(at)),
+                Ok(false) => None,
                 Err(error) => Some(Err(error)),
-            }))?;
+            }
+        }))?;
         Ok(Self {
             dimensions: self.dimensions.clone(),
             strides: self.strides.clone(),
@@ -99,6 +109,38 @@ impl SourceDomain {
             Some(selected) => Ok(selected.before(range.start)?..selected.before(range.end)?),
             None => Ok(range),
         }
+    }
+
+    /// Map the physical span of a logical range in `parent` into this view. When this
+    /// view filters `parent`, this preserves its chunk boundaries without holding a map
+    /// for every key. Both views must refer to the same underlying Cartesian envelope.
+    pub fn projected_from(
+        &self,
+        parent: &Self,
+        range: std::ops::Range<usize>,
+    ) -> Result<std::ops::Range<usize>, BarcaError> {
+        if self.physical_len != parent.physical_len
+            || self.strides != parent.strides
+            || self.dimensions.len() != parent.dimensions.len()
+            || !self.dimensions.iter().zip(&parent.dimensions).all(
+                |((dimension, source), (other, other_source))| {
+                    dimension == other && Arc::ptr_eq(source, other_source)
+                },
+            )
+        {
+            return Err(invalid("range views have different source envelopes"));
+        }
+        if range.start > range.end || range.end > parent.len {
+            return Err(invalid("range outside parent view"));
+        }
+        let boundary = |at| {
+            if at == parent.len {
+                Ok(parent.physical_len)
+            } else {
+                parent.ordinal(at)
+            }
+        };
+        self.projected_range(boundary(range.start)?..boundary(range.end)?)
     }
 
     pub fn envelope_len(&self) -> usize {
@@ -260,6 +302,66 @@ mod tests {
         let empty = domain.select_none().unwrap();
         assert_eq!(empty.envelope_len(), 10_000);
         assert_eq!(empty.projected_range(0..10_000).unwrap(), 0..0);
+    }
+
+    #[test]
+    fn repeated_filtering_preserves_parent_chunks_and_propagates_policy_errors() {
+        let domain = SourceDomain::new(vec![(
+            "k".into(),
+            Arc::new(SourceIndex::from_keys((0..10_000).map(|at| at.to_string())).unwrap()),
+        )])
+        .unwrap();
+        let selected = domain
+            .select(|key| key["k"].parse::<usize>().unwrap() % 3 == 0)
+            .unwrap();
+        let pruned = selected
+            .select_result(|key| Ok(key["k"].parse::<usize>().unwrap() % 2 != 0))
+            .unwrap();
+        assert_eq!(selected.len(), 3334);
+        assert_eq!(pruned.len(), 1667);
+        assert_eq!(pruned.key(0).unwrap()["k"], "3");
+        assert_eq!(pruned.key(1666).unwrap()["k"], "9999");
+        assert_eq!(pruned.projected_from(&selected, 0..4).unwrap(), 0..2);
+        assert_eq!(
+            pruned.projected_from(&selected, 1365..2731).unwrap(),
+            682..1365
+        );
+        assert_eq!(
+            pruned.projected_from(&selected, 3333..3334).unwrap(),
+            1666..1667
+        );
+        assert_eq!(
+            pruned.projected_from(&selected, 3334..3334).unwrap(),
+            1667..1667
+        );
+        assert!(pruned.projected_from(&selected, 3334..3335).is_err());
+        assert!(
+            pruned
+                .projected_from(&selected, std::ops::Range { start: 4, end: 3 })
+                .is_err()
+        );
+        let unrelated = SourceDomain::new(vec![("k".into(), source(&["a"]))]).unwrap();
+        assert!(pruned.projected_from(&unrelated, 0..1).is_err());
+        let empty = selected.select_none().unwrap();
+        assert_eq!(
+            empty.projected_from(&selected, 0..selected.len()).unwrap(),
+            0..0
+        );
+        let mut visits = 0;
+        let error = selected
+            .select_result(|_| {
+                visits += 1;
+                if visits == 5 {
+                    Err(BarcaError::Other("policy unavailable".into()))
+                } else {
+                    Ok(true)
+                }
+            })
+            .err()
+            .expect("a failed policy read cannot produce a partial domain");
+        assert_eq!(visits, 5);
+        assert!(error.to_string().contains("policy unavailable"));
+        assert_eq!(selected.len(), 3334);
     }
 
     #[test]

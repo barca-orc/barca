@@ -19,7 +19,7 @@ const OWNERS: &[&str] = &["barca-db/src/db/", "sql/"];
 const ALLOWED: &[(&str, &str)] = &[
     (
         "barca-store/src/pins/snapshot.rs",
-        "Reads metadata through db::visit_pins; SQL writes only its own private TempDir pin roster",
+        "Reads metadata through db::visit_pins; SQL writes only its own private TempDir pin roster and first chosen artifact references",
     ),
     (
         "barca-store/src/source_domain/selection.rs",

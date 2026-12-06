@@ -11,7 +11,7 @@ use crate::cache::{
     CachePolicy, DecideState, Decision, RunReason, decide_step, has_sensor_output,
     in_dependency_order, merge_partition_reports, report_for, sensor_inputs,
 };
-use crate::freshness::{Planned, pin_manual};
+use crate::freshness::{Planned, pin_manual_with_snapshot};
 use crate::recover;
 use crate::sizing::{planned_weights, sizing_for, warn_over_capacity};
 use crate::stream::{self, Item, Needs, Streamed};
@@ -286,6 +286,7 @@ async fn explain_dag_inner(
         prediction_cfg.ledger = Some(ledger.for_prediction().attach());
     }
     let cfg = &prediction_cfg;
+    let user_pins = crate::freshness::capture_pins(cfg).await?;
     let replay = poll.map(poll_once::Once::new);
     let poll = replay.as_ref().map(|replay| replay as &dyn PollSensors);
     if let Keys::Windows(window) = keys
@@ -305,6 +306,7 @@ async fn explain_dag_inner(
             phases.as_deref_mut(),
             poll,
             Some((window, stopped.clone())),
+            user_pins.clone(),
         )
         .await;
         if !stopped.load(std::sync::atomic::Ordering::Relaxed) {
@@ -327,6 +329,7 @@ async fn explain_dag_inner(
         phases,
         poll,
         None,
+        user_pins,
     )
     .await;
     poll_timing(result, replay.as_ref())
@@ -365,6 +368,7 @@ async fn explain_dag_once(
     phases: Option<&mut usize>,
     poll: Option<&dyn PollSensors>,
     by_window: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    user_pins: std::sync::Arc<barca_store::pins::Snapshot>,
 ) -> Result<
     (
         ExplainResult,
@@ -382,7 +386,8 @@ async fn explain_dag_once(
         pinned,
         user_pins,
         ..
-    } = pin_manual(dag, &mut targets, cfg, &policy, rules, file_args).await?;
+    } = pin_manual_with_snapshot(dag, &mut targets, cfg, &policy, rules, file_args, user_pins)
+        .await?;
     let target_ids: Vec<&str> = targets.iter().map(|(_, id)| id.as_str()).collect();
     let pool_size = sizing_for(cfg, None).pool_size;
     let config = ResourceConfig {
@@ -549,22 +554,15 @@ async fn explain_dag_once(
     let mut failed_below: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut poll_seconds = 0.0;
 
-    if has_ranges && !user_pins.is_empty() {
-        if let Some((_, stopped)) = &by_window {
-            stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        return Err(BarcaError::Other(
-            "static ranges with user pins require the held predictor".into(),
-        ));
-    }
     let mut streamed = match by_window {
-        Some((window, stopped)) if user_pins.is_empty() => {
-            stream_bases.map(|bases| Streamed::new(bases, window, stopped))
-        }
+        Some((window, stopped)) => stream_bases.map(|bases| Streamed::new(bases, window, stopped)),
         _ => None,
     };
     if let Some(streamed) = streamed.as_mut() {
         streamed.select(partition, static_domains);
+        if !rules.status {
+            streamed.prune_pins(&target_ids, user_pins.clone());
+        }
     }
     if let Some(streamed) = &streamed {
         state.streamed = streamed.bases().clone();
@@ -638,6 +636,7 @@ async fn explain_dag_once(
         &mut steps,
         &mut summary,
         &state.pinned,
+        &user_pins,
     )
     .await?;
     // The memory estimates a run would admit its steps by (#1152), per node: the persisted
@@ -758,6 +757,7 @@ async fn predict_lost(
     steps: &mut [StepReport],
     summary: &mut ExplainSummary,
     pins: &HashMap<String, crate::freshness::Pin>,
+    user_pins: &barca_store::pins::Snapshot,
 ) -> Result<(), BarcaError> {
     match streamed {
         Some(streamed) => {
@@ -771,6 +771,7 @@ async fn predict_lost(
                 steps,
                 summary,
                 pins,
+                user_pins,
             )
             .await
         }
@@ -853,6 +854,7 @@ async fn expand_prediction(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<Ph
         ctx.steps,
         ctx.summary,
         &ctx.state.pinned,
+        ctx.user_pins,
     )
     .await?;
 
@@ -861,11 +863,18 @@ async fn expand_prediction(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<Ph
     let mut ready = phase.clone();
     for stream in &mut ready.streams {
         stream.steps.retain(|st| {
-            let missing_source = st.pending_partitions.values().find(|src| {
-                !ctx.all_outputs
-                    .keys()
-                    .any(|k| k.ends_with(&format!(":{src}")) || k.as_str() == src.as_str())
-            });
+            // Expansion visits dimensions by name too. Hash-map order must not choose a
+            // different diagnostic between the held and windowed predictions.
+            let missing_source = st
+                .pending_partitions
+                .iter()
+                .filter(|(_, src)| {
+                    !ctx.all_outputs
+                        .keys()
+                        .any(|k| k.ends_with(&format!(":{src}")) || k.as_str() == src.as_str())
+                })
+                .min_by_key(|(dimension, _)| *dimension)
+                .map(|(_, source)| source);
             match missing_source {
                 Some(src) => {
                     let base = st.step_id.base_id();
@@ -1139,9 +1148,9 @@ async fn predict_step(
                 ctx.state,
                 &step,
                 &decision,
-                ctx.user_pins.get(step.step_id.base_id())?.as_ref(),
+                ctx.user_pins,
             )
-            .await;
+            .await?;
             if let Some(found) = found {
                 held.insert(base.to_string(), found);
             }
@@ -1401,6 +1410,7 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
         ctx.steps,
         ctx.summary,
         &ctx.state.pinned,
+        ctx.user_pins,
     )
     .await?;
     Ok(())
@@ -1474,9 +1484,11 @@ async fn predict_streamed_with(
     for item in &items {
         match item {
             Item::Step(step) => predict_step(ctx, step, &mut to_run).await?,
-            Item::Chunk { base, range } => {
-                predict_chunk(ctx, streamed, base, range.clone()).await?
-            }
+            Item::Chunk {
+                base,
+                range,
+                pinned,
+            } => predict_chunk(ctx, streamed, base, range.clone(), *pinned).await?,
         }
     }
     streamed.release_all(ctx.state);
@@ -1509,12 +1521,16 @@ async fn predict_chunk(
     streamed: &mut Streamed,
     base: &str,
     range: std::ops::Range<usize>,
+    pinned: bool,
 ) -> Result<(), BarcaError> {
     let Some(node) = streamed.node(base) else {
         return Err(streamed.stop("a chunk of a node whose keys were not read"));
     };
     // The node's step with no key: what does not depend on the keys reads this.
-    let probe = node.window_step(range.start..range.start)?;
+    let mut probe = node.window_step(range.start..range.start)?;
+    if pinned {
+        probe.inputs.clear();
+    }
     if partitions_unknown_above(ctx, base, &probe) {
         return Ok(());
     }
@@ -1538,11 +1554,16 @@ async fn predict_chunk(
     loop {
         let window = start..(start + streamed.window()).min(range.end);
         start = window.end;
-        streamed.hold_inputs(ctx.state, base, window.clone())?;
-        let step = match streamed.node(base) {
+        if !pinned {
+            streamed.hold_inputs(ctx.state, base, window.clone())?;
+        }
+        let mut step = match streamed.node(base) {
             Some(node) => node.window_step(window.clone())?,
             None => return Err(streamed.stop("a chunk of a node whose keys were not read")),
         };
+        if pinned {
+            step.inputs.clear();
+        }
         let (step, decision) =
             decide_step(ctx.dag, ctx.policy, ctx.cache, ctx.state, &step).await?;
         match decision {

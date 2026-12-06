@@ -47,6 +47,7 @@ pub(crate) struct Node {
     template: StreamStep,
     /// Sorted dimensions and source snapshots; product keys are read by ordinal.
     keys: Arc<barca_store::source_domain::SourceDomain>,
+    selected: Arc<barca_store::source_domain::SourceDomain>,
     original_count: usize,
     bindings: Vec<Option<Binding>>,
     literal: bool,
@@ -388,6 +389,7 @@ pub(crate) enum Item<'p> {
     Chunk {
         base: String,
         range: std::ops::Range<usize>,
+        pinned: bool,
     },
 }
 
@@ -527,6 +529,7 @@ pub(crate) struct Streamed {
     window: usize,
     selection: Option<barca_compile::selection::PartitionSelection>,
     static_domains: StaticDomains,
+    pruning: Option<(Vec<String>, Arc<barca_store::pins::Snapshot>)>,
     projected: Vec<ProjectedAxis>,
     bases: HashSet<String>,
     nodes: HashMap<String, Node>,
@@ -563,6 +566,7 @@ impl Streamed {
             window: window.max(1),
             selection: None,
             static_domains: StaticDomains::default(),
+            pruning: None,
             projected: Vec::new(),
             bases,
             nodes: HashMap::new(),
@@ -592,6 +596,27 @@ impl Streamed {
         self.static_domains = domains;
     }
 
+    pub(crate) fn prune_pins(&mut self, targets: &[&str], pins: Arc<barca_store::pins::Snapshot>) {
+        if !targets.is_empty() && !pins.is_empty() {
+            self.pruning = Some((targets.iter().map(|id| id.to_string()).collect(), pins));
+        }
+    }
+
+    fn pinned_chunk(&self, base: &str, range: std::ops::Range<usize>) -> Result<bool, BarcaError> {
+        if range.is_empty() {
+            return Ok(false);
+        }
+        let Some((_, pins)) = &self.pruning else {
+            return Ok(false);
+        };
+        for at in range {
+            if pins.get(&self.nodes[base].id(at)?)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Sparse filtering removes nonempty chunks entirely; an originally empty source
     /// instead retains the ordinary no-keys placeholder. Only the former loses registration.
     pub(crate) fn omit_empty_selection(&mut self, base: &str) -> bool {
@@ -611,7 +636,7 @@ impl Streamed {
         self.nodes
             .get(base)
             .filter(|node| !node.literal)
-            .map(|node| (node.len(), node.original_count))
+            .map(|node| (node.selected.len(), node.original_count))
     }
 
     pub(crate) fn positions(&self, capacity: usize) -> Result<Bits, BarcaError> {
@@ -926,6 +951,14 @@ impl Streamed {
                 Arc::new(domain)
             }
         };
+        let selected = keys;
+        let keys = if let Some((targets, pins)) = &self.pruning {
+            let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+            let mut demand = barca_store::pins::Demand::new(dag, &targets, pins);
+            Arc::new(selected.select_result(|key| demand.needed(&base, key))?)
+        } else {
+            selected.clone()
+        };
         if literal {
             bindings = (0..keys.dimensions().count()).map(|_| None).collect();
         }
@@ -946,6 +979,7 @@ impl Streamed {
                 lost: self.positions.allocate(keys.len())?,
                 will_run: self.positions.allocate(keys.len())?,
                 keys,
+                selected,
                 original_count,
                 checked: false,
                 stale: RootSlots::default(),
@@ -973,12 +1007,25 @@ impl Streamed {
             .flat_map(|stream| &stream.steps)
             .filter(|step| step.pending_partitions.is_empty())
             .map(|step| match &step.partition_range {
-                Some(range) => Item::Chunk {
-                    base: step.step_id.base.to_string(),
-                    range: range.clone(),
-                },
-                None => Item::Step(step),
+                Some(range) => {
+                    let base = step.step_id.base_id();
+                    let node = &self.nodes[base];
+                    let range = node.keys.projected_from(&node.selected, range.clone())?;
+                    if range.is_empty() && !node.selected.is_empty() {
+                        return Ok(None);
+                    }
+                    let pinned = self.pinned_chunk(base, range.clone())?;
+                    Ok(Some(Item::Chunk {
+                        base: base.to_string(),
+                        range,
+                        pinned,
+                    }))
+                }
+                None => Ok(Some(Item::Step(step))),
             })
+            .collect::<Result<Vec<_>, BarcaError>>()?
+            .into_iter()
+            .flatten()
             .collect();
         if !passthrough.is_empty() {
             let weight = passthrough
@@ -1002,21 +1049,29 @@ impl Streamed {
                 let chunk = Item::Chunk {
                     base: base.clone(),
                     range: 0..0,
+                    pinned: false,
                 };
                 units.push((vec![chunk], 1));
                 continue;
             }
             let mut start = 0;
             for size in dispatch::chunk_sizes(total, pool_size) {
-                let range = self.nodes[base].keys.projected_range(start..start + size)?;
-                if !range.is_empty() {
-                    units.push((
+                let node = &self.nodes[base];
+                let selected = node.selected.projected_range(start..start + size)?;
+                let range = node.keys.projected_range(start..start + size)?;
+                if !selected.is_empty() {
+                    let items = if range.is_empty() {
+                        Vec::new()
+                    } else {
                         vec![Item::Chunk {
                             base: base.clone(),
-                            range: range.clone(),
-                        }],
-                        range.len(),
-                    ));
+                            pinned: self.pinned_chunk(base, range.clone())?,
+                            range,
+                        }]
+                    };
+                    // Ordinary expansion packs before pin pruning. Empty pruned units still
+                    // participate in that layout, then disappear when items are flattened.
+                    units.push((items, selected.len()));
                 }
                 start += size;
             }
@@ -1230,6 +1285,7 @@ impl Streamed {
                 };
                 digests.push(digest);
                 state.release_hash(&id);
+                state.pinned.remove(&id);
                 stale.push(state.stale_cached.get(&id).cloned());
                 refreshed.push(state.cascade_roots.get(&id).cloned());
                 ids.push(id);
@@ -1354,6 +1410,7 @@ impl Streamed {
         cache: Option<&CacheReader>,
         base: &str,
         at: &[usize],
+        pins: &barca_store::pins::Snapshot,
     ) -> Result<Vec<(usize, OutputRef)>, BarcaError> {
         let (Some(cache), Some(node)) = (cache, self.nodes.get(base)) else {
             return Ok(Vec::new());
@@ -1386,11 +1443,19 @@ impl Streamed {
                 found
             }
         };
-        Ok(at
-            .into_iter()
-            .zip(found)
-            .filter_map(|(i, oref)| Some((i, oref?)))
-            .collect())
+        let mut outputs = Vec::with_capacity(at.len());
+        for ((position, (id, _)), ordinary) in at.into_iter().zip(&ids).zip(found) {
+            let output = match pins.get(id)? {
+                Some(pin) => Some(pins.materialization(&pin)?.ok_or_else(|| {
+                    BarcaError::Other(format!("prediction pin evidence missing for {id}"))
+                })?),
+                None => ordinary,
+            };
+            if let Some(output) = output {
+                outputs.push((position, output));
+            }
+        }
+        Ok(outputs)
     }
 }
 
@@ -1411,6 +1476,7 @@ pub(crate) async fn recompute(
     steps: &mut [StepReport],
     summary: &mut ExplainSummary,
     pins: &HashMap<String, crate::freshness::Pin>,
+    user_pins: &barca_store::pins::Snapshot,
 ) -> Result<(), BarcaError> {
     let gone = |oref: &&OutputRef| recover::predicted_gone(oref, layout);
     // The lost outputs of nodes held whole, in the order found, and of streamed nodes.
@@ -1456,7 +1522,9 @@ pub(crate) async fn recompute(
                 if part.is_empty() {
                     break;
                 }
-                let found = streamed.cached(cache, &want.input, &part).await?;
+                let found = streamed
+                    .cached(cache, &want.input, &part, user_pins)
+                    .await?;
                 any |= !found.is_empty();
                 note_gone(
                     streamed,
@@ -1487,7 +1555,7 @@ pub(crate) async fn recompute(
             while start < total {
                 let at: Vec<usize> = (start..(start + window).min(total)).collect();
                 start += window;
-                let found = streamed.cached(cache, &base, &at).await?;
+                let found = streamed.cached(cache, &base, &at, user_pins).await?;
                 note_gone(
                     streamed,
                     &mut marks,
@@ -1506,7 +1574,12 @@ pub(crate) async fn recompute(
         for (base, bits) in &found_gone {
             if let Some(node) = streamed.nodes.get_mut(base) {
                 for i in bits.iter() {
-                    node.lost.set(i?)?;
+                    let at = i?;
+                    let id = node.id(at)?;
+                    if user_pins.get(&id)?.is_some() {
+                        return Err(BarcaError::Usage(crate::freshness::pin_lost(&id)));
+                    }
+                    node.lost.set(at)?;
                 }
             }
         }
@@ -1746,6 +1819,24 @@ def total(values: list): return len(values)
             let id = streamed.node("t.py:part").unwrap().id(i).unwrap();
             part.run_hashes.insert(id.clone(), "a".repeat(64));
             state.hold_hash(id.clone(), "a".repeat(64));
+            state.pinned.insert(
+                id.clone(),
+                crate::pin::Pin {
+                    run_hash: "a".repeat(64),
+                    output: outputs["t.py:source"].clone(),
+                    stale: false,
+                    paused: false,
+                    user: Some(barca_db::db::AssetPin {
+                        node_id: id.clone(),
+                        run_hash: "a".repeat(64),
+                        pinned_at: "when".into(),
+                        pinned_by: None,
+                        reason: None,
+                        run_id: None,
+                        upload: None,
+                    }),
+                },
+            );
             if i == 0 {
                 state
                     .cascade_roots
@@ -1759,6 +1850,10 @@ def total(values: list): return len(values)
         streamed
             .release(&mut state, "t.py:part", 0..3, &part)
             .unwrap();
+        assert!(
+            state.pinned.is_empty(),
+            "decided pin outputs must leave with their window"
+        );
         assert!(state.stale_cached.is_empty());
         assert!(state.cascade_roots.is_empty());
         assert!(state.refreshed_ids.is_empty());
@@ -1766,6 +1861,10 @@ def total(values: list): return len(values)
         streamed
             .hold_inputs(&mut state, "t.py:aligned", 0..3)
             .unwrap();
+        assert_eq!(
+            state.run_hashes().get("t.py:part[k=z]"),
+            Some(&"a".repeat(64))
+        );
         assert_eq!(
             state.stale_cached.get("t.py:part[k=z]").map(String::as_str),
             Some("root-0")
@@ -1847,3 +1946,6 @@ def total(values: list): return len(values)
         assert_eq!(digest_of(&"g".repeat(64)), None);
     }
 }
+
+#[cfg(test)]
+mod pin_tests;

@@ -126,6 +126,23 @@ def other(zone: str, raw: dict) -> int:
             // A pinned key is itself needed when it supplies the target: only its inputs stop.
             assert!(demand.needed("p.py:mid", &key).unwrap());
         }
+        let domain = crate::source_domain::SourceDomain::new(vec![(
+            "k".into(),
+            std::sync::Arc::new(
+                crate::source_index::SourceIndex::from_keys((0..10_000).map(|at| at.to_string()))
+                    .unwrap(),
+            ),
+        )])
+        .unwrap();
+        let selected = domain
+            .select(|key| key["k"].parse::<usize>().unwrap() % 3 == 0)
+            .unwrap();
+        let needed = selected
+            .select_result(|key| demand.needed("p.py:raw", key))
+            .unwrap();
+        assert_eq!(needed.len(), 1667);
+        assert_eq!(needed.projected_from(&selected, 0..4).unwrap(), 0..2);
+        assert_eq!(needed.key(1666).unwrap()["k"], "9999");
         let key = barca_model::StepId::parse("p.py:raw[k=0]").partition;
         let mut multiple = Demand::new(&dag, &["p.py:end", "p.py:other"], &pins);
         assert!(multiple.needed("p.py:raw", &key).unwrap());
