@@ -282,8 +282,19 @@ once, not the number of nodes.
 - **One preparation at a time.** `run_beside` polls one preparation; a second batch that
   becomes startable during it waits for it. Preparations share the session's results, which is
   what keeps them serial.
+- **Matching dimensions after load.** A static-key reader of a derived-key producer can
+  now prepare after the producer is loaded, even when their declarations differ. The planner
+  retains its phase layout; the runtime uses `planner::reads_loaded_in_step` after the
+  upstream domain is known and covers every static reader key. The coordinator already
+  resolves exact dimension keys. Missing keys still wait for the whole-result fallback, and
+  readers whose own dynamic domain is not yet expanded retain the completion wait. A
+  baseline/candidate comparison caught the absent-key fallback during this change; equal,
+  subset, missing, empty and failed domains now agree on cold/warm reports, hashes and bytes. A
+  two-input fixture failed twice in 5.1 s waiting for an unrelated slow key; it passes in
+  0.11 s after the frontier admits the reader. This is a dependency-order regression fixture,
+  not an end-to-end benchmark.
 - **Hard edges stay whole**: a `collect()` needs every key by definition; a `partitions_from`
-  reader's key set, a folded output (sensor, `Manual`, `cutoff=True`) and a differently
-  partitioned or `_`-prefixed input need the upstream's whole result.
+  reader's key set, a folded output (sensor, `Manual`, `cutoff=True`) and an input with different
+  dimension names or an `_`-prefixed parameter need the upstream's whole result.
 - **One ready queue for the graph** (option d): with the above, phases would only be a way to
   lay out `barca plan`.

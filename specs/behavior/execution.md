@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 17. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 18. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -100,7 +100,8 @@ in a later phase than its upstream when preparing the node reads that upstream's
 - it is batched (`batch=`): its keys are grouped into calls from the keys that run.
 
 Such a node is prepared (expanded, decided against the cache, its missing inputs recovered, its
-batched calls grouped) and loaded once every node it reads through such an edge is over: ran,
+batched calls grouped) and loaded once every node it reads through such an edge is over,
+except static-key reads whose upstream domain is already loaded and covers the reader (below): ran,
 failed, served from cache or not going to run. It does not wait for any other step, of its
 upstream's phase or of its own.
 
@@ -123,14 +124,19 @@ What a reader of a whole result waits for is that result and nothing else:
 | `partitions_from(<partitioned step>)` | key for key: its own key of the step | it has the step's keys, known when the step is loaded; it is the key-for-key reader below |
 | `collect(<step>)` | every key of the step | it is handed all of them; a partial list would be read as the whole |
 | a reader of a sensor, a `Manual` asset or a `cutoff=True` asset | that node, every key of it when it is partitioned | the node's output is part of the reader's run hash, and a node's keys are decided against the cache together, before any is loaded |
-| a partitioned reader of a step declared with other keys or dimensions | every key of the step | the two are not declared alike, so which keys of the reader have a key of the step to read is known only from the step's keys, and the coordinator orders key for key only steps declared alike |
+| a static-key reader with matching dimension names and every requested key present in the loaded upstream domain | its own key of the loaded upstream | loading fixes the domain; the coordinator resolves exact keys independently of their declarations |
+| a reader with different dimension names, or a partitioned reader of an unpartitioned input | the whole upstream | it does not read the same dimension key |
 
-The last two rows are the ones that could be less and are not. A reader partitioned like a
-partitioned sensor needs only its own key of it, and would start key for key if its keys
-were decided one at a time. A reader with keys of its own (`partitions([...])`) of a step
-that takes its keys from a source needs, for each key, that key of the step where the step
-has it; it is not loaded beside the step.
-([`test_what_each_reader_of_a_whole_result_waits_for`](../../python/tests/test_phase_barriers.py))
+A reader partitioned like a partitioned sensor still waits for the sensor's whole output:
+its keys would have to be decided one at a time to fold observations independently. A reader
+with keys of its own (`partitions([...])`) can start beside a loaded ordinary producer whose
+keys come from another source, when every requested key is held or recorded in that producer. An absent key retains the
+completed producer's whole-result fallback; a reader whose own dynamic domain is not yet
+resolved retains the completion wait. These waits remain candidates for per-key preparation.
+Per-key failures
+and cached results retain their existing behavior. Conformance:
+[`test_what_each_reader_of_a_whole_result_waits_for`](../../python/tests/test_phase_barriers.py),
+[`test_key_readiness.py`](../../python/tests/test_key_readiness.py).
 
 A batched node is loaded that way, beside the input it reads key for key, when its calls do not
 depend on which of its other keys run: a call per key (`batch=1`), one call for every key

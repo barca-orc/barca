@@ -66,6 +66,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- **A reader with static keys can start on a completed key of a derived-key input (#1192).**
+  Once the producer is loaded and holds every requested key, matching dimension names
+  allow per-key ordering even when declarations differ. Missing keys keep their existing
+  whole-result fallback, and unresolved dynamic reader domains still wait. Other inputs and the reader's partition sources
+  must be ready; folded outputs, collected inputs and different dimensions still wait.
+  The regression fixture failed twice waiting five seconds for an unrelated slow key and
+  passes in 0.11 s after the change. This is an ordering check, not a pipeline benchmark.
+
 - **A batched call cut by count starts when the keys up to its last one are done, not when
   its whole input is (#1192).** With `batch=N` above 1, or `batches_by(f, max_size=N)`, the
   keys that run are cut into calls in key order, and a key whose input failed is left out

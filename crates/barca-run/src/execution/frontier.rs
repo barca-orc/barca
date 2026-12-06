@@ -153,7 +153,16 @@ impl<'p> Frontier<'p> {
     /// The nodes that can be started now, grouped by the phase they were planned in (those of
     /// one phase are prepared and loaded together), and marked started. `limit` is the last
     /// phase a run that is stopping still starts steps of.
+    #[cfg(test)]
     pub(super) fn take_startable(&mut self, limit: Option<usize>) -> Vec<(usize, Vec<&'p str>)> {
+        self.take_startable_with(limit, |_, _| true)
+    }
+
+    pub(super) fn take_startable_with(
+        &mut self,
+        limit: Option<usize>,
+        loaded_keys: impl Fn(&str, &str) -> bool,
+    ) -> Vec<(usize, Vec<&'p str>)> {
         let mut out = Vec::new();
         for phase in 0..self.by_phase.len() {
             if limit.is_some_and(|limit| phase > limit) {
@@ -179,7 +188,8 @@ impl<'p> Frontier<'p> {
                                 InStep::No => false,
                                 InStep::Yes => true,
                                 InStep::Whole => up.whole,
-                            })
+                            }
+                            && loaded_keys(up.id, node.id))
                 });
                 if startable {
                     chosen.insert(i);
@@ -440,6 +450,25 @@ def second(k, x, xs):
         assert!(frontier.take_startable(None).is_empty());
         frontier.finish(fan);
         assert_eq!(short(&frontier.take_startable(None)).len(), 1);
+    }
+
+    #[test]
+    fn a_reader_without_covered_keys_waits_until_the_producer_finishes() {
+        let dag = dag(LATE);
+        let phases = planned(&dag);
+        let mut frontier = Frontier::new(&dag, &phases, |up, down| {
+            barca_compile::planner::reads_in_step(&dag, up, down).into()
+        });
+        let first = frontier.take_startable(None);
+        let ids: Vec<&str> = first.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        let step = ids.iter().find(|id| id.ends_with(":first")).unwrap();
+        let fan = ids.iter().find(|id| id.ends_with(":slow_keys")).unwrap();
+        frontier.finish(fan);
+        frontier.loaded(step, true);
+        assert!(frontier.take_startable_with(None, |_, _| false).is_empty());
+        frontier.finish(step);
+        let ready = frontier.take_startable_with(None, |_, _| false);
+        assert_eq!(short(&ready)[0].1, vec!["second"]);
     }
 
     #[test]

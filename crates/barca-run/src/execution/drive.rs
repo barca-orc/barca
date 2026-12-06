@@ -88,8 +88,9 @@ fn finish_queue<'p>(session: &mut RunSession<'_, '_>, queue: impl Iterator<Item 
 }
 
 /// Whether `down` can be loaded while `up`, which it reads, is still running: the coordinator
-/// then starts each of its keys after its own key of `up`. True for an edge the planner would
-/// keep in one phase (`planner::reads_in_step`), and for a batched reader when its calls can
+/// then starts each of its keys after its own key of `up`. An already loaded upstream has a
+/// known domain, so declarations may differ when dimension names match
+/// (`planner::reads_loaded_in_step`). A batched reader is allowed when its calls can
 /// be what they would have been had it waited:
 ///
 /// - a call of its own per key, one call for all, or groups given by name or by label: the
@@ -111,7 +112,7 @@ fn reads_in_step(
 ) -> frontier::InStep {
     use barca_engine::batch::Grouping;
     use frontier::InStep;
-    if !barca_compile::planner::reads_in_step(dag, up, down) {
+    if !barca_compile::planner::reads_loaded_in_step(dag, up, down) {
         return InStep::No;
     }
     let Some(node) = dag.get_node(down) else {
@@ -137,9 +138,14 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
     // The planned phase of each node: a reader with an input in its own phase is loaded
     // with that input, not beside it.
     let mut phase_of: HashMap<&str, usize> = HashMap::new();
+    let mut planned_steps: HashMap<&str, Vec<&barca_compile::planner::StreamStep>> = HashMap::new();
     for (at, phase) in phases.iter().enumerate() {
         for step in phase.streams.iter().flat_map(|s| &s.steps) {
             phase_of.entry(step.step_id.base_id()).or_insert(at);
+            planned_steps
+                .entry(step.step_id.base_id())
+                .or_default()
+                .push(step);
         }
     }
     let mut frontier = frontier::Frontier::new(&prepared.dag, phases, |up, down| {
@@ -272,7 +278,37 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             if stopped {
                 break;
             }
-            for (planned, nodes) in frontier.take_startable(stop_at) {
+            let covered = |up: &str, down: &str| {
+                if barca_compile::planner::reads_in_step(&prepared.dag, up, down) {
+                    return true;
+                }
+                // A missing aligned key takes the upstream's whole-result fallback. It
+                // cannot be supplied from a producer that is still running. Dynamic reader
+                // domains are not in the original plan yet, so wait for those too.
+                let Some(steps) = planned_steps.get(down) else {
+                    return false;
+                };
+                steps.iter().all(|step| {
+                    step.pending_partitions.is_empty()
+                        && !step.partition_keys.is_empty()
+                        && step.partition_keys.iter().all(|key| {
+                            let id = key.display_id(up);
+                            coord.holds(&id)
+                                || session.state.results.outputs.contains_key(&id)
+                                || session
+                                    .state
+                                    .failed_keys
+                                    .get(up)
+                                    .is_some_and(|keys| keys.contains(&key.suffix()))
+                                || session
+                                    .state
+                                    .blocked_keys
+                                    .get(up)
+                                    .is_some_and(|keys| keys.contains(&key.suffix()))
+                        })
+                })
+            };
+            for (planned, nodes) in frontier.take_startable_with(stop_at, covered) {
                 progressed = true;
                 let work = Work::Planned(frontier.steps(planned, &nodes));
                 batches.push(Batch::new(planned, nodes, work));
