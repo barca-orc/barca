@@ -59,7 +59,9 @@ pub(crate) mod sink_publications;
 mod snapshots;
 mod wal;
 mod wal_pages;
-pub use page_copy::{BackupSource, ChangedBackup, PageCopyBase, copy_changed_backup};
+pub use page_copy::{
+    BackupSource, ChangedBackup, PageCopyBase, copy_changed_backup, rollover_backup,
+};
 pub use wal::{WAL_THRESHOLD_BYTES, WalCheckpoint, maintain_wal};
 mod stats;
 mod ticks;

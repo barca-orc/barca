@@ -2,8 +2,9 @@
 //!
 //! No file-stat comparison is used as proof of which WAL frames committed. SQLite's writer
 //! transaction holds that boundary while `wal_pages` validates the committed frame chain.
-//! The same WAL generation and validated prefix prove coverage; a generation reset forces
-//! the ordinary online backup. Identity and timestamps only invalidate local base candidates.
+//! The same WAL generation and validated prefix prove coverage. A controlled rollover can
+//! bind a new generation only while the base is current and no foreign commit intervenes;
+//! any other reset forces the ordinary online backup. File stats only invalidate candidates.
 
 use super::wal_pages::Position;
 use barca_model::{BarcaError, process::Until};
@@ -78,6 +79,9 @@ impl Stamp {
 pub struct BackupSource {
     main: Stamp,
     wal: Option<Position>,
+    // A controlled rollover starts from the checkpointed base: include its header write.
+    #[serde(default)]
+    from_wal_start: bool,
     page_size: u32,
     pages: u64,
     #[serde(skip)]
@@ -230,10 +234,121 @@ fn coverage(
     Some(BackupSource {
         main,
         wal: Some(wal.clone()),
+        from_wal_start: false,
         page_size,
         pages,
         lease: None,
     })
+}
+
+/// Reset a retained WAL only when the local base is still the current committed snapshot.
+/// A competing commit or busy reader refuses rollover evidence; the caller uses a full copy
+/// if that loses the old generation. The initialization transaction writes only the existing
+/// user_version, and its WAL frames are included in the next changed-page copy.
+pub async fn rollover_backup(
+    db_path: &str,
+    base: &PageCopyBase,
+    until: Until<'_>,
+) -> Result<Option<PageCopyBase>, BarcaError> {
+    rollover_with_gap(db_path, base, until, std::future::ready(())).await
+}
+
+// The gap future lets the race test schedule a foreign commit at the point where SQLite
+// requires us to release its writer lock. Production introduces no work in this interval.
+async fn rollover_with_gap(
+    db_path: &str,
+    base: &PageCopyBase,
+    until: Until<'_>,
+    gap: impl std::future::Future<Output = ()>,
+) -> Result<Option<PageCopyBase>, BarcaError> {
+    until.check()?;
+    let path = Path::new(db_path);
+    let _file_lock = super::lock_db_with_until(db_path, until).await?;
+    if base.source.from_wal_start
+        || !Stamp::read(path)
+            .ok()
+            .is_some_and(|m| m.same_file(&base.source.main))
+    {
+        return Ok(None);
+    }
+    let Some(prefix) = &base.source.wal else {
+        return Ok(None);
+    };
+    let Ok((db, conn)) = open(path).await else {
+        return Ok(None);
+    };
+    if conn.execute("BEGIN IMMEDIATE", ()).await.is_err() {
+        return Ok(None);
+    }
+    if !Position::read(path)
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.same_commit(prefix))
+    {
+        return Ok(None);
+    }
+    let version = scalar(&conn, "PRAGMA user_version").await.map_err(failed)?;
+    let before = scalar(&conn, "PRAGMA data_version").await.map_err(failed)?;
+    base.release_lease();
+    conn.execute("ROLLBACK", ()).await.map_err(failed)?;
+    // Checkpoint cannot run inside a writer transaction. data_version on this same
+    // connection detects a foreign commit anywhere in the unlocked interval.
+    // https://www.sqlite.org/pragma.html#pragma_data_version
+    until.check()?;
+    if super::checkpoint(&conn).await.is_err() {
+        return Ok(None);
+    }
+    gap.await;
+    until.check()?;
+    scalar(&conn, "PRAGMA wal_autocheckpoint=0")
+        .await
+        .map_err(failed)?;
+    if conn.execute("BEGIN IMMEDIATE", ()).await.is_err() {
+        return Ok(None);
+    }
+    if scalar(&conn, "PRAGMA data_version").await.map_err(failed)? != before
+        || !Stamp::read(path)
+            .ok()
+            .is_some_and(|m| m.same_file(&base.source.main))
+    {
+        return Ok(None);
+    }
+    conn.execute(&format!("PRAGMA user_version={version}"), ())
+        .await
+        .map_err(failed)?;
+    conn.execute("COMMIT", ()).await.map_err(failed)?;
+    let Some(before_pin) = Position::read(path).ok().flatten() else {
+        return Ok(None);
+    };
+    conn.execute("BEGIN", ()).await.map_err(failed)?;
+    scalar(&conn, "SELECT count(*) FROM sqlite_schema")
+        .await
+        .map_err(failed)?;
+    let Some(after_pin) = Position::read(path).ok().flatten() else {
+        return Ok(None);
+    };
+    if !before_pin.same_commit(&after_pin)
+        || before_pin.backfilled >= before_pin.frames
+        || after_pin.backfilled >= after_pin.frames
+        || scalar(&conn, "PRAGMA data_version").await.map_err(failed)? != before
+        || before_pin.pages as u64 != base.source.pages
+        || before_pin.page_size != base.source.page_size
+    {
+        return Ok(None);
+    }
+    let mut source = base.source.clone();
+    source.wal = Some(after_pin);
+    source.from_wal_start = true;
+    source.lease = Some(Arc::new(ReadLease(Mutex::new(Some(HeldReader::Local {
+        _database: db,
+        _connection: conn,
+        _activity: activity(path),
+    })))));
+    until.check()?;
+    Ok(Some(PageCopyBase {
+        source,
+        file: base.file.clone(),
+    }))
 }
 
 fn clone_file(source: &Path, dest: &Path) -> io::Result<bool> {
@@ -354,7 +469,11 @@ async fn changed_copy(
         path.file_name().unwrap().to_string_lossy()
     ));
     let (changed_pages, wal_bytes_read) = {
-        match current.changed_until(&wal, Some(prefix), until) {
+        match current.changed_until(
+            &wal,
+            (!evidence.source.from_wal_start).then_some(prefix),
+            until,
+        ) {
             Ok(changed) => (changed.pages, changed.read_bytes),
             Err(_) => {
                 until.check()?;
@@ -557,6 +676,100 @@ mod tests {
             fs::remove_file(probe).unwrap();
         }
         supported
+    }
+
+    #[tokio::test]
+    async fn rollover_keeps_only_new_generation_frames_and_preserves_the_snapshot() {
+        let (dir, path, _db, conn, mut base, mut evidence) = fixture(1048576).await;
+        for n in 0..3 {
+            let old_salt = evidence.source.wal.as_ref().unwrap().salt;
+            let rolled = rollover_backup(&path, &evidence, Until::done())
+                .await
+                .unwrap()
+                .expect("uncontended rollover");
+            assert_ne!(rolled.source.wal.as_ref().unwrap().salt, old_salt);
+            assert!(rolled.source.from_wal_start);
+            let wal = dir.path().join("metadata.db-wal");
+            assert!(fs::metadata(&wal).unwrap().len() < 65536);
+            pairs(&conn, n, n + 1).await;
+            let next = dir.path().join(format!("rolled-{n}.db"));
+            let Some(changed) = copy_changed_backup(&path, &base, &next, &rolled, Until::done())
+                .await
+                .unwrap()
+            else {
+                return;
+            };
+            assert!(
+                changed.changed.contains(&0),
+                "include the rollover header transaction"
+            );
+            assert!(changed.wal_bytes_read < 65536);
+            valid_pairs(&next, (n + 1) as u64).await;
+            evidence = changed.source.unwrap().bind(&next).unwrap();
+            base = next;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_commit_in_the_checkpoint_gap_invalidates_rollover_evidence() {
+        let (dir, path, _db, conn, base, evidence) = fixture(1024).await;
+        let result = rollover_with_gap(&path, &evidence, Until::done(), async {
+            pairs(&conn, 0, 1).await;
+        })
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        let out = dir.path().join("after-gap.db");
+        assert!(
+            copy_changed_backup(&path, &base, &out, &evidence, Until::done())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        super::super::copy_for_backup(&path, &out, None, Until::done())
+            .await
+            .unwrap();
+        valid_pairs(&out, 1).await;
+    }
+
+    #[tokio::test]
+    async fn an_external_reader_refuses_rollover_without_waiting() {
+        let (_dir, path, _db, _conn, _base, evidence) = fixture(1024).await;
+        let (_reader_db, reader) = open(Path::new(&path)).await.unwrap();
+        reader.execute("BEGIN", ()).await.unwrap();
+        scalar(&reader, "SELECT count(*) FROM sqlite_schema")
+            .await
+            .unwrap();
+        assert!(
+            rollover_backup(&path, &evidence, Until::done())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        reader.execute("ROLLBACK", ()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rollover_refuses_a_base_behind_the_current_commit() {
+        let (_dir, path, _db, conn, _base, evidence) = fixture(1024).await;
+        pairs(&conn, 0, 1).await;
+        assert!(
+            rollover_backup(&path, &evidence, Until::done())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            evidence
+                .source
+                .lease
+                .as_ref()
+                .unwrap()
+                .0
+                .lock()
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
