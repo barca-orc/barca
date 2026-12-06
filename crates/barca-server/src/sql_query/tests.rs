@@ -311,11 +311,25 @@ async fn a_query_past_its_time_is_a_408_and_stops() {
     ask(&state, "select 1").await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(state.sql.starts.load(Ordering::Relaxed), 1);
-    // A query that waits for the helper longer than its time is a 408 as well.
+    // A query that waits for the helper longer than its time is a 408 as well. The helper is
+    // held here as a running query holds it, for the whole of the wait. (Behind a query that
+    // itself runs out of time the waiting one has a little time left when that one lets go,
+    // because its own time began a moment later: answering then is right, and on a loaded
+    // machine it did.)
     state.sql.set_timeout(Duration::from_millis(300));
+    let held = state.sql.process.lock().await;
+    let (status, body) = ask(&state, "select 1").await.unwrap_err();
+    assert_eq!(status, 408, "{body}");
+    drop(held);
+    // Behind a query that runs out of time, the one waiting gets the 408 or, with the time
+    // it has left once the helper is free, its answer. Either way the helper is the same one.
     let (first, second) = tokio::join!(ask(&state, RUNAWAY), ask(&state, "select 1"));
     assert_eq!(first.unwrap_err().0, 408);
-    assert_eq!(second.unwrap_err().0, 408);
+    match second {
+        Ok(answer) => assert_eq!(answer.rows, [json!({"1": 1})]),
+        Err((status, body)) => assert_eq!(status, 408, "{body}"),
+    }
+    assert_eq!(state.sql.starts.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
