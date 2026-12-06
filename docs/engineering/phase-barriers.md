@@ -339,6 +339,10 @@ native empty-table encoding per call. Interleaved Arrow/Polars inputs are groupe
 use the same native writer, so layout alone does not select a different artifact encoder.
 The benchmark reports split and installation separately: grouped tables benefit, while the
 interleaved Arrow control currently costs more through installation than the DuckDB baseline.
+On the shared Fedora host, 100,000 rows, 40 value columns, 16 keys and five measured runs,
+split plus local serialization/copy had medians 92 -> 66 ms grouped and 91 -> 118 ms
+interleaved. [Grouped samples](../../benchmarks/batched_bookkeeping/results/fedora-native-slices-grouped-2026-12-06.json),
+[interleaved samples](../../benchmarks/batched_bookkeeping/results/fedora-native-slices-interleaved-2026-12-06.json).
 This is not a claim that every table split is faster. DuckDB relations, explicit Arrow/Polars
 sorting and unsupported Arrow/Polars dimensions still use COPY. RFC-0017's shared call artifact
 changes reader, hash, eviction and remote contracts and remains a draft; its implementation
