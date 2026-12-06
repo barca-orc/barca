@@ -32,12 +32,14 @@ pub enum Request {
     /// way, but it does not wait for the interval: the run is about to end.
     Early,
     Final,
+    /// Retry a durable deferred request, including an unchanged local copy.
+    Deferred,
 }
 
 impl Request {
     /// Not the backup a command ends with: skipped rather than waited for.
     fn optional(self) -> bool {
-        self != Request::Final
+        !matches!(self, Request::Final | Request::Deferred)
     }
 }
 

@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 
 mod cadence;
 mod checksum;
+pub mod deferred;
 pub mod delta;
 mod integrity;
 mod local;
@@ -243,9 +244,16 @@ pub(crate) fn owned_local_file(rel: &Path) -> bool {
         }
         _ => return false,
     };
+    if deferred::owned_name(name) || deferred::staging_name(name) {
+        return true;
+    }
     if matches!(
         name,
-        ".covered-run" | ".admission.lock" | ".last-attempt" | ".last-attempt.tmp"
+        ".covered-run"
+            | ".admission.lock"
+            | ".last-attempt"
+            | ".last-attempt.tmp"
+            | ".deferred.lock"
     ) {
         return true;
     }
@@ -466,7 +474,7 @@ pub async fn copy_requested(
             name
         }
         None => match newest {
-            Some(name) if unsent_path(&dir, &name).exists() => name,
+            Some(name) if unsent_path(&dir, &name).exists() || request == Request::Deferred => name,
             _ => return Ok(Copy::Done(taken)),
         },
     };
@@ -477,7 +485,7 @@ pub async fn copy_requested(
         store_dir: store_dir.to_string(),
         changes,
         limits: match request {
-            Request::Final => delta::Limits::LAST,
+            Request::Final | Request::Deferred => delta::Limits::LAST,
             Request::Routine | Request::Early => delta::Limits::ROUTINE,
         },
         _admission: admission,
@@ -1583,7 +1591,10 @@ fn discard(staged: &Path) {
 async fn swap(db_path: &str, staged: &Path) -> Result<Option<String>, BarcaError> {
     let io = |what: String, e: std::io::Error| BarcaError::Db(format!("failed to {what}: {e}"));
     let _lock = barca_db::db::lock_db(db_path).await?;
-    let pre = format!("{db_path}.pre-restore");
+    let mut pre = format!("{db_path}.pre-restore");
+    if deferred::references(db_path, Path::new(&pre))? {
+        pre = format!("{pre}-{}", barca_db::db::generate_run_id());
+    }
     let had = Path::new(db_path).exists();
     if had {
         // A database that cannot be opened is moved aside as it is, with its log beside it.
@@ -1596,6 +1607,7 @@ async fn swap(db_path: &str, staged: &Path) -> Result<Option<String>, BarcaError
                 Err(e) => return Err(io(format!("remove {old}"), e)),
             }
         }
+        deferred::relocating(db_path, Path::new(&pre))?;
         // The database keeps its name until the restored copy takes it in one rename below: a
         // command that reads without the lock never finds no database (it failed with
         // "unable to open" in the moment between two renames). The old file gets its second
@@ -1693,6 +1705,7 @@ pub async fn reset<E: From<BarcaError>>(
                 .into());
             }
         }
+        deferred::relocating(db_path, Path::new(&aside))?;
         for suffix in ["", "-wal", "-shm"] {
             let from = format!("{db_path}{suffix}");
             let to = format!("{aside}{suffix}");

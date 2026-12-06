@@ -456,8 +456,20 @@ pub(super) async fn finalize_run(
     // The checkpoint under way when the run stopped recording. A command of its own waits for
     // it below and then sends what changed since. A server's run does not: its backups are
     // the server's, on the server's interval.
+    let deferred = cfg.defer_backup
+        && !server_owned
+        && !was_cancelled
+        && results.failures.is_empty()
+        && step_failure.is_none()
+        && phase_error.is_none()
+        && transfer_error.is_none()
+        && upload_error.is_none()
+        && pending.is_empty()
+        && !interrupt.cancel.is_cancelled();
     let checkpoint = match checkpoint {
-        Some(checkpoint) if cfg.backup_uri.is_some() && !nothing_new && !server_owned => {
+        Some(checkpoint)
+            if cfg.backup_uri.is_some() && !nothing_new && !server_owned && !deferred =>
+        {
             Some(checkpoint)
         }
         Some(checkpoint) => {
@@ -466,7 +478,22 @@ pub(super) async fn finalize_run(
         }
         None => None,
     };
-    let publish_error = if cfg.backup_uri.is_some() && !nothing_new {
+    let publish_error = if cfg.backup_uri.is_some()
+        && !nothing_new
+        && deferred
+        && !interrupt.cancel.is_cancelled()
+    {
+        barca_store::backup::deferred::enqueue(cfg, run_id).await?;
+        if interrupt.cancel.is_cancelled() {
+            was_cancelled = true;
+            crate::persist::cancel_recorded_run(db_path, &ledger).await?;
+        }
+        barca_model::errln!(
+            "[barca] metadata backup deferred; the next local pipeline command retries it before its steps (steps and artifact publication finished)"
+        );
+        trace_point!("backup_deferred");
+        None
+    } else if cfg.backup_uri.is_some() && !nothing_new {
         backup_or_warn(
             FinalBackup {
                 python,

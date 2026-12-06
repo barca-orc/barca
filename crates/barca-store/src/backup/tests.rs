@@ -44,7 +44,7 @@ fn names_sort_by_age_and_only_backup_names_count() {
     }
 }
 
-fn cfg(dir: &Path) -> ResolvedConfig {
+pub(super) fn cfg(dir: &Path) -> ResolvedConfig {
     // Alone with its database: another test's `gc` walk would close this one's kept
     // connection, folding the log into a file a test here compares byte for byte.
     barca_db::db::isolate_thread();
@@ -65,7 +65,7 @@ fn cfg(dir: &Path) -> ResolvedConfig {
 }
 
 /// The real `barca._state` helper from this checkout, through the test's python3.
-fn python(dir: &Path) -> PathBuf {
+pub(super) fn python(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../python")
@@ -84,7 +84,7 @@ fn python(dir: &Path) -> PathBuf {
     path
 }
 
-async fn with_runs(cfg: &ResolvedConfig, n: usize) {
+pub(super) async fn with_runs(cfg: &ResolvedConfig, n: usize) {
     std::fs::create_dir_all(Path::new(&cfg.db_path).parent().unwrap()).unwrap();
     barca_db::db::init_db(&cfg.db_path).await.unwrap();
     for i in 0..n {

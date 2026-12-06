@@ -16,6 +16,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Features
 
+- **Opt in: return before the final metadata backup (#1272).** `[remote] defer_backup = true`
+  (`BARCA_DEFER_BACKUP=true`, experimental, off by default) records a durable request after
+  a successful local run has recorded results and uploaded its artifacts. The next local
+  pipeline command retries it before starting workers; no background daemon is started.
+  Failed uploads and cancelled retries retain the request. Reset/restore preserves its
+  source ledger, and an older completion cannot clear a newer request. Failed/cancelled
+  runs and server-owned runs retain their existing backup behavior. `barca docs backup`.
+
 - **`barca gc --json` says what the metadata database is made of (#1272).** A new `metadata`
   array has one entry per environment: the file, its log and its free pages in bytes, the
   share the database may use (`allowance_bytes`), and every table, largest first, with the

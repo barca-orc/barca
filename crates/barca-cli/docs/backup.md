@@ -26,6 +26,34 @@ variable overrides TOML. Values are positive whole seconds, optionally suffixed 
 compound, overflowing or unknown durations, and non-string TOML values, are usage errors
 (exit 2). Restart the server after changing the setting.
 
+### Return before the final backup
+
+Opt in with `[remote] defer_backup = true` or `BARCA_DEFER_BACKUP=true` (experimental,
+default `false`). After a successful local `get` or `run` has recorded its result and
+confirmed its artifact uploads, it writes a durable backup request and returns without
+taking or uploading the final metadata copy. An in-flight checkpoint is stopped; completed
+local copies remain retryable. The request is retried before the next local pipeline
+command starts its workers, even if that command disables deferral. That next command may
+wait for the earlier backup. There is no background daemon: if no later pipeline command
+runs, the deferred backup stays on this machine. Inspection commands and dry runs do not
+retry it. Server-owned runs retain their existing cadence and shutdown backup.
+
+Failures and cancelled runs use the usual final backup. A failed/cancelled retry keeps its
+request. Requests coalesce per source ledger; completing an older request cannot clear a
+newer one. Reset/restore records the moved ledger's alternate name before moving it, so a
+request cannot be acknowledged against its replacement. A pre-restore file with a pending
+request is preserved under a unique name rather than overwritten by another restore.
+Deleting the source ledger manually can make its request impossible to complete.
+
+The environment variable overrides TOML and accepts `true`/`false`, `yes`/`no`, `on`/`off`
+or `1`/`0`, case-insensitively. Other values and non-boolean TOML values are usage errors
+(exit 2). The successful command prints a deferral notice on stderr; its existing JSON
+result describes the completed computation and artifact publication, not a confirmed
+metadata backup. Requests contain source paths and run ids, not credentials, in
+`.barca/backups/.deferred-db-<device>-<inode>.json` (inside the named environment when used).
+
+### Checkpoint copies
+
 A checkpoint of a run is a copy of the database and its upload. Both run beside the run,
 which goes on recording steps; together they may take 11 minutes, and no other checkpoint
 starts while one is under way. The copy is of the database as it was at one moment (see "What
@@ -57,12 +85,14 @@ a final backup, and graceful shutdown retains its bounded backup budget.
 A completed served run can be recorded locally without yet being in the remote metadata
 backup. Standalone final backups retain the behavior described above.
 
-Each backup still copies and hashes the whole database on this machine, but from 0.52 it
-uploads only the pages that changed since the newest backup the store holds
-("Changed pages" below): a run that changed a few rows uploads kilobytes, not the database. A
-whole copy is still uploaded for the first backup, after many changes, and at the end of a
-long chain of changed-page backups.
-Five local copies, each the whole database, occupy five times its size in addition to the live
+From 0.58, consecutive checkpoints in one process can clone the last local snapshot and
+copy and checksum only committed changed pages. The first checkpoint after a restart, lost
+WAL evidence, or an unsupported filesystem retains the full-copy fallback. From 0.52,
+uploads send only pages changed since the newest backup the store holds ("Changed pages"
+below). A whole copy is still uploaded for the first backup, after many changes, and at the
+end of a long chain of changed-page backups.
+Five local copies each represent the whole database; filesystem clones may share unchanged
+blocks. Without that sharing they occupy five times its size, in addition to the live
 database, WAL and temporary copy (a sixth is kept while none of the five newest has been
 uploaded: the newest one the store holds). A longer interval increases the recovery window.
 

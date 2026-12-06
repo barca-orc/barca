@@ -197,6 +197,42 @@ pub(super) async fn open_run<'a, 'r>(
     }
     let (cost_model, avg_times, partitioned_avg_times) =
         open_state(request, prepared, &mut started).await?;
+    if !request.options.host.server_owned() {
+        let heartbeat = barca_store::backup::deferred::has_pending(request.cfg).then(|| {
+            barca_model::errln!(
+                "[barca] retrying deferred metadata backups before starting this run's steps"
+            );
+            super::progress::Heartbeat::start(|secs| {
+                format!("[barca] still retrying deferred metadata backups ({secs}s)")
+            })
+        });
+        let resumed = barca_store::backup::deferred::resume(
+            request.python,
+            request.cfg,
+            barca_model::process::Until::cancelled(&started.cancel),
+        )
+        .await;
+        drop(heartbeat);
+        match resumed {
+            Ok(report) => {
+                for why in report.failed {
+                    barca_model::errln!(
+                        "[barca] warning: deferred metadata backup remains pending: {why}"
+                    );
+                }
+                for taken in report.completed {
+                    if let Some(Err(why)) = taken.upload {
+                        barca_model::errln!(
+                            "[barca] warning: deferred metadata backup remains pending: {why}"
+                        );
+                    }
+                }
+            }
+            Err(error) => barca_model::errln!(
+                "[barca] warning: deferred metadata backup remains pending: {error}"
+            ),
+        }
+    }
     let (pb, total_estimated) = prepare_progress(
         &prepared.exec_plan,
         &avg_times,
