@@ -1,0 +1,70 @@
+{
+  "base_commit": "dd3e9eed4b82920042ba42dbb9b6b89148da7fa2",
+  "probe_patch": "diff --git a/crates/barca-engine/src/result_journal.rs b/crates/barca-engine/src/result_journal.rs\nindex 036034b4..0d9d2078 100644\n--- a/crates/barca-engine/src/result_journal.rs\n+++ b/crates/barca-engine/src/result_journal.rs\n@@ -16,12 +16,23 @@ pub(crate) struct ResultJournal {\n     seen: HashMap<String, [u8; 32]>,\n }\n \n-/// SHA-256 of the receipt's JSON value, written out. A value's objects are sorted maps, so two\n-/// receipts that are equal as JSON values have the same digest.\n+/// Hash a typed receipt without first cloning it into a JSON tree and byte buffer.\n+/// Struct fields have a fixed order, and dynamic observation objects are sorted JSON maps.\n+/// The digest is transient: only receipts of this journal are compared with it.\n fn receipt_digest(message: &WorkerMessage) -> Result<[u8; 32], String> {\n-    let value = serde_json::to_value(message).map_err(|e| e.to_string())?;\n-    let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;\n-    Ok(Sha256::digest(bytes).into())\n+    struct HashWriter(Sha256);\n+    impl std::io::Write for HashWriter {\n+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {\n+            self.0.update(bytes);\n+            Ok(bytes.len())\n+        }\n+        fn flush(&mut self) -> std::io::Result<()> {\n+            Ok(())\n+        }\n+    }\n+    let mut writer = HashWriter(Sha256::new());\n+    serde_json::to_writer(&mut writer, message).map_err(|e| e.to_string())?;\n+    Ok(writer.0.finalize().into())\n }\n \n impl ResultJournal {\n@@ -177,6 +188,49 @@ mod tests {\n         assert!(!path.exists());\n     }\n \n+    #[test]\n+    fn duplicate_receipts_ignore_json_field_order_but_detect_changed_observations() {\n+        crate::leave_source_tree();\n+        let mut command = crate::wire::encode_steps(&[json!({\"node_id\":\"a\"})]);\n+        let mut journal = ResultJournal::new(&mut command).unwrap();\n+        let receipt = |text: &str| serde_json::from_str::<WorkerMessage>(text).unwrap();\n+        let first = receipt(r#\"{\"type\":\"step_completed\",\"node_id\":\"a\",\"artifact\":{\"path\":\"a.json\",\"format\":\"json\",\"size_bytes\":1,\"source_observation\":{\"revision\":1,\"changed\":false}}}\"#);\n+        let reordered = receipt(r#\"{\"artifact\":{\"source_observation\":{\"changed\":false,\"revision\":1},\"size_bytes\":1,\"format\":\"json\",\"path\":\"a.json\"},\"node_id\":\"a\",\"type\":\"step_completed\"}\"#);\n+        assert!(journal.accept(&first).unwrap());\n+        assert!(!journal.accept(&reordered).unwrap());\n+        let changed = receipt(r#\"{\"type\":\"step_completed\",\"node_id\":\"a\",\"artifact\":{\"path\":\"a.json\",\"format\":\"json\",\"size_bytes\":1,\"source_observation\":{\"revision\":2,\"changed\":false}}}\"#);\n+        assert!(journal.accept(&changed).is_err());\n+    }\n+\n+    #[test]\n+    #[ignore]\n+    fn receipt_digest_perf_probe() {\n+        let receipt: WorkerMessage = serde_json::from_value(json!({\n+            \"type\":\"step_completed\", \"node_id\":\"pipeline.py:first[k=k0000123]\",\n+            \"artifact\":{\"path\":\".barca/artifacts/pipeline.py--first/ab/abcdef0123456789.json\",\n+                \"format\":\"json\", \"size_bytes\":41, \"elapsed_seconds\":0.0001,\n+                \"cpu_seconds\":0.00008, \"max_rss_bytes\":23456789, \"finished_at\":1800000000.5,\n+                \"wall_seconds\":0.0002, \"batch\":\"call-12\", \"batch_keys\":1000,\n+                \"write_seconds\":0.00001}\n+        })).unwrap();\n+        for trial in 0..5 {\n+            for old in if trial % 2 == 0 { [true, false] } else { [false, true] } {\n+                let started = std::time::Instant::now();\n+                for _ in 0..50_000 {\n+                    let digest: [u8;32] = if old {\n+                        let value=serde_json::to_value(std::hint::black_box(&receipt)).unwrap();\n+                        let bytes=serde_json::to_vec(&value).unwrap();\n+                        Sha256::digest(bytes).into()\n+                    } else {\n+                        receipt_digest(std::hint::black_box(&receipt)).unwrap()\n+                    };\n+                    std::hint::black_box(digest);\n+                }\n+                barca_model::errln!(\"receipt_digest_probe trial={} old={} iterations=50000 seconds={:.6}\", trial, old, started.elapsed().as_secs_f64());\n+            }\n+        }\n+    }\n+\n     #[test]\n     fn malformed_metadata_and_unleased_receipts_are_errors() {\n         crate::leave_source_tree();\n",
+  "probe_patch_sha256": "0d98b793951e512d7e882ac69322ff5532ef4028bf66ab93c0fbe1b8215caa2d",
+  "command": "cargo test --profile fast -p barca-engine --lib receipt_digest_perf_probe -- --ignored --nocapture",
+  "scope": "50,000 identical typed completion receipts per sample; five alternating pairs; black_box input and digest. Isolates hashing, not an end-to-end run benchmark. Shared Fedora, existing fast profile.",
+  "samples": [
+    {
+      "trial": 0,
+      "implementation": "previous",
+      "iterations": 50000,
+      "seconds": 0.130062
+    },
+    {
+      "trial": 0,
+      "implementation": "streamed",
+      "iterations": 50000,
+      "seconds": 0.043626
+    },
+    {
+      "trial": 1,
+      "implementation": "streamed",
+      "iterations": 50000,
+      "seconds": 0.043136
+    },
+    {
+      "trial": 1,
+      "implementation": "previous",
+      "iterations": 50000,
+      "seconds": 0.099245
+    },
+    {
+      "trial": 2,
+      "implementation": "previous",
+      "iterations": 50000,
+      "seconds": 0.098966
+    },
+    {
+      "trial": 2,
+      "implementation": "streamed",
+      "iterations": 50000,
+      "seconds": 0.043078
+    },
+    {
+      "trial": 3,
+      "implementation": "streamed",
+      "iterations": 50000,
+      "seconds": 0.043356
+    },
+    {
+      "trial": 3,
+      "implementation": "previous",
+      "iterations": 50000,
+      "seconds": 0.099868
+    },
+    {
+      "trial": 4,
+      "implementation": "previous",
+      "iterations": 50000,
+      "seconds": 0.098975
+    },
+    {
+      "trial": 4,
+      "implementation": "streamed",
+      "iterations": 50000,
+      "seconds": 0.04322
+    }
+  ],
+  "patch_reproduction": "Write the embedded patch to a file, apply it to base_commit (source_commit for the heap profile), then run the recorded build/command. Patches include temporary profiling only; they are not part of shipped source."
+}

@@ -16,12 +16,23 @@ pub(crate) struct ResultJournal {
     seen: HashMap<String, [u8; 32]>,
 }
 
-/// SHA-256 of the receipt's JSON value, written out. A value's objects are sorted maps, so two
-/// receipts that are equal as JSON values have the same digest.
+/// Hash a typed receipt without first cloning it into a JSON tree and byte buffer.
+/// Struct fields have a fixed order, and dynamic observation objects are sorted JSON maps.
+/// The digest is transient: only receipts of this journal are compared with it.
 fn receipt_digest(message: &WorkerMessage) -> Result<[u8; 32], String> {
-    let value = serde_json::to_value(message).map_err(|e| e.to_string())?;
-    let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
-    Ok(Sha256::digest(bytes).into())
+    struct HashWriter(Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, message).map_err(|e| e.to_string())?;
+    Ok(writer.0.finalize().into())
 }
 
 impl ResultJournal {
@@ -175,6 +186,26 @@ mod tests {
         drop(writer);
         drop(journal);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn duplicate_receipts_ignore_json_field_order_but_detect_changed_observations() {
+        crate::leave_source_tree();
+        let mut command = crate::wire::encode_steps(&[json!({"node_id":"a"})]);
+        let mut journal = ResultJournal::new(&mut command).unwrap();
+        let receipt = |text: &str| serde_json::from_str::<WorkerMessage>(text).unwrap();
+        let first = receipt(
+            r#"{"type":"step_completed","node_id":"a","artifact":{"path":"a.json","format":"json","size_bytes":1,"source_observation":{"revision":1,"changed":false}}}"#,
+        );
+        let reordered = receipt(
+            r#"{"artifact":{"source_observation":{"changed":false,"revision":1},"size_bytes":1,"format":"json","path":"a.json"},"node_id":"a","type":"step_completed"}"#,
+        );
+        assert!(journal.accept(&first).unwrap());
+        assert!(!journal.accept(&reordered).unwrap());
+        let changed = receipt(
+            r#"{"type":"step_completed","node_id":"a","artifact":{"path":"a.json","format":"json","size_bytes":1,"source_observation":{"revision":2,"changed":false}}}"#,
+        );
+        assert!(journal.accept(&changed).is_err());
     }
 
     #[test]
