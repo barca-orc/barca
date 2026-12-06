@@ -9,7 +9,11 @@ is run once, its metadata database is padded to the size with a table of random 
 nothing reads (a second connection's write, as any other program's), and it is run from
 scratch (`get --refresh-all --json`) `1 + --runs` times. The first of those sends the padding;
 each of the others changes the same number of pages (the `--keys` results and their run) in a
-database of that size, and is what is reported, per run:
+database of that size, and is what is reported, per run. Four workers and a 20 ms
+sleep per key keep each run alive for multiple one-second checkpoints. Each command starts
+with fresh process-local evidence, then reuses it during that command; this does not measure
+persistent reuse across commands. The random ballast isolates database-size effects at a
+fixed number of recorded rows; it is not a benchmark of millions of history rows.
 
 - `backup_seconds`, `record_seconds`: the run JSON's own timings after the last step;
 - `path`: `pages` when the backup was built from the pages the log says changed, `copy` when
@@ -35,14 +39,17 @@ import time
 from pathlib import Path
 
 PIPELINE = """
+import time
+
 from barca import asset, partitions
 
 KEYS = [f"k{{i:06d}}" for i in range({keys})]
 
 
-@asset(partitions={{"k": partitions(KEYS)}}, batch=500)
-def part(k: list[str]) -> dict:
-    return {{key: {{"k": key}} for key in k}}
+@asset(partitions={{"k": partitions(KEYS)}})
+def part(k: str) -> dict:
+    time.sleep(0.02)
+    return {{"k": k}}
 """
 
 TIMING = re.compile(r"\[timing\] metadata backup (\w+): (.*)")
@@ -73,6 +80,8 @@ def main() -> None:
     work.mkdir(parents=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("BARCA_", "DD_"))}
     env["BARCA_TRACE_TIMING"] = "1"
+    env["BARCA_BACKUP_INTERVAL"] = "1s"
+    env["BARCA_POOL_SIZE"] = "4"
     if a.python_path:
         env["PYTHONPATH"] = str(Path(a.python_path).resolve())
         env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env.get('PATH', '')}"
@@ -117,6 +126,7 @@ def main() -> None:
                     "record_seconds": round(t["record_seconds"], 3),
                     "backup_seconds": round(t["backup_seconds"], 3),
                     "path": "pages" if "pages" in kinds else "copy",
+                    "changed_copies": kinds.count("pages"),
                     "timing": [f"{m[1]}: {m[2]}" for m in lines],
                 }
             )

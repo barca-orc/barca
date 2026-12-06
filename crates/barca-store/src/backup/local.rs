@@ -54,6 +54,7 @@ pub(super) async fn copy(
     run_id: Option<&str>,
     until: Until<'_>,
 ) -> Result<(Option<(String, u64)>, Option<Changes>), BarcaError> {
+    let started = std::time::Instant::now();
     let key = std::fs::canonicalize(&cfg.db_path)
         .unwrap_or_else(|_| PathBuf::from(&cfg.db_path))
         .display()
@@ -93,7 +94,7 @@ pub(super) async fn copy(
             match old.index.update_until(&staged, index_path, &copied.changed, until) {
                 Ok(work) => {
                     if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
-                        barca_model::errln!("[timing] metadata changed copy: {} WAL bytes, {} page bytes, {} checksum database bytes, {} checksum index bytes", copied.wal_bytes_read, copied.page_bytes_read, work.database_bytes, work.index_bytes);
+                        barca_model::errln!("[timing] metadata backup pages: {} WAL bytes, {} page bytes, {} checksum database bytes, {} checksum index bytes in {:.3} ms", copied.wal_bytes_read, copied.page_bytes_read, work.database_bytes, work.index_bytes, started.elapsed().as_secs_f64() * 1000.0);
                     }
                     let mut accumulated = if confirmed.as_deref() == Some(&old.name) {
                         Some(Changes { base: old.name.clone(), pages: BTreeSet::new() })
