@@ -8548,9 +8548,36 @@ components:
       type: object
       additionalProperties: false
       required: [dry_run, size_bytes, budget_before_bytes, budget_after_bytes, backup_bytes, limit_bytes,
-        target_bytes, after_bytes, evicted_files, evicted_bytes, tiers, restricted, evicted, failed, held, pressure, packs]
+        target_bytes, after_bytes, evicted_files, evicted_bytes, tiers, restricted, evicted, failed, held, pressure, packs, metadata]
       properties:
         pressure: {$ref: '#/components/schemas/GcPressure'}
+        metadata:
+          description: What each environment's metadata DB is made of, table by table (#1272). Filled by barca gc --json on the machine that owns the database; a pass that ran inside the server answers an empty list, because reading it takes every page of the database
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [env, path, allowance_bytes, file_bytes, wal_bytes, free_bytes, tables, prune]
+            properties:
+              env: {type: string}
+              path: {type: string, description: The database, relative to the project}
+              allowance_bytes: {type: integer, minimum: 0, description: The share of the limit the database may use}
+              file_bytes: {type: integer, minimum: 0}
+              wal_bytes: {type: integer, minimum: 0, description: The log beside the file}
+              free_bytes: {type: integer, minimum: 0, description: Pages of the file that hold nothing until barca gc gives them back}
+              tables:
+                description: Every table, largest first
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [table, bytes, index_bytes, rows]
+                  properties:
+                    table: {type: string}
+                    bytes: {type: integer, minimum: 0, description: The pages of the table's rows}
+                    index_bytes: {type: integer, minimum: 0, description: The pages of its indexes}
+                    rows: {type: integer, minimum: 0}
+              prune: {type: string, description: How to make the database smaller, in words}
         packs:
           description: What the pack pass did (#1218). Small results of a partitioned asset's keys are moved from a file each into pack files
           type: object
