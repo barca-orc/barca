@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.58.0 (2026-12-06)
+
 ### Breaking
 
 - **New metadata backup digests use `sha256-pages-v1:` (#1272).** Restore new changed-page
