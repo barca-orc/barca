@@ -248,3 +248,56 @@ def test_local_refresh_check_requires_evidence_for_reused_steps(reason, errors):
     harness.cli = lambda *args: SimpleNamespace(stdout=json.dumps(done), stderr="")
     harness.local_gets(random.Random(1))  # selects the whole 15-step pipeline
     assert len(problems) == errors, problems
+
+
+@pytest.mark.parametrize("versioned", [True, False])
+def test_backup_collector_keeps_versioned_whole_and_changed_page_chains(tmp_path, versioned):
+    """Collection preserves opaque payloads; the real restore checks every digest later."""
+    import hashlib
+    import runpy
+
+    harness_type = runpy.run_path(str(SCRIPT))["Harness"]
+    harness = object.__new__(harness_type)
+    harness.store = tmp_path / "store"
+    harness.kept = tmp_path / "kept"
+    harness.kept.mkdir()
+    harness.lock = threading.Lock()
+    harness.backups = {}
+    store = harness.store / "default/state/backups"
+    store.mkdir(parents=True)
+    base = "2026-12-06T10-00-00.000Z-00000001"
+    delta = "2026-12-06T10-00-01.000Z-00000002"
+    digest = (
+        "sha256-pages-v1:" + "1" * 64
+        if versioned
+        else hashlib.sha256(b"whole database").hexdigest()
+    )
+    (store / f"{base}.db").write_bytes(b"whole database")
+    (store / f"{base}.json").write_text(json.dumps({"digest": digest}))
+    (store / f"{delta}.pages").write_bytes(b"changed pages")
+    (store / f"{delta}.json").write_text(
+        json.dumps(
+            {
+                "digest": "sha256-pages-v1:" + "2" * 64
+                if versioned
+                else hashlib.sha256(b"reconstructed database").hexdigest(),
+                "delta": {"base": f"{base}.db", "base_digest": digest},
+            }
+        )
+    )
+    sidecar = store / f"{delta}.json"
+    metadata = json.loads(sidecar.read_text())
+    metadata["delta"]["base_digest"] = "wrong base"
+    sidecar.write_text(json.dumps(metadata))
+    harness.collect_backups()
+    assert set(harness.backups) == {base}
+    metadata["delta"]["base_digest"] = digest
+    sidecar.write_text(json.dumps(metadata))
+    harness.collect_backups()
+    assert set(harness.backups) == {base, delta}
+    # The store may rotate them immediately after collection.
+    for path in store.iterdir():
+        path.unlink()
+    assert (harness.kept / f"{base}.db").read_bytes() == b"whole database"
+    assert (harness.kept / f"{delta}.pages").read_bytes() == b"changed pages"
+    assert json.loads((harness.kept / f"{delta}.json").read_text())["delta"]["base"] == f"{base}.db"
