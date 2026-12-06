@@ -57,6 +57,8 @@ pub mod schema;
 pub(crate) mod sink_publications;
 mod snapshots;
 mod wal;
+#[cfg(test)]
+mod wal_pages;
 pub use wal::{WAL_THRESHOLD_BYTES, WalCheckpoint, maintain_wal};
 mod stats;
 mod ticks;

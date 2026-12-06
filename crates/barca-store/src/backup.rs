@@ -33,6 +33,9 @@ use std::path::{Path, PathBuf};
 
 mod cadence;
 pub mod delta;
+// The incremental copy path is being built separately from the checkpoint repair.
+#[cfg(test)]
+mod integrity;
 pub use cadence::{BUDGET, Request, SLACK, interval};
 use delta::Delta;
 
