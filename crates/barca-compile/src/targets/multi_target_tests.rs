@@ -271,7 +271,7 @@ fn each_target_reports_its_own_outcome() {
     ];
     let outputs: HashMap<String, OutputRef> = [("p.py:check_a".to_string(), oref("a.json"))].into();
     let failures = vec![failure("p.py:left", "boom")];
-    let out = target_outcomes(&dag, &targets, &outputs, &failures, None);
+    let out = target_outcomes(&dag, &targets, &outputs, &failures, None, &Default::default());
     assert_eq!(out[0].0, "check_a");
     assert_eq!(out[0].1.status, "success");
     assert_eq!(out[0].1.final_output.as_ref().unwrap().path, "a.json");

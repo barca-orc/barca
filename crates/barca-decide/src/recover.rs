@@ -309,10 +309,10 @@ impl CachedSteps {
 /// anything is recomputed the store is confirmed to be there and listable (once per run). A
 /// store that is gone, misnamed or unreachable is an error, as is any fetch that fails for
 /// another reason; the run then fails without computing or uploading anything on its account.
-pub async fn lost(
+pub async fn lost<S: AsRef<str>>(
     store: &mut Option<StoreSync>,
-    check: &[String],
-    fetch: &[String],
+    check: &[S],
+    fetch: &[S],
     pb: Option<&indicatif::ProgressBar>,
     all_outputs: &HashMap<String, OutputRef>,
     cached_ids: &HashSet<String>,
@@ -322,7 +322,7 @@ pub async fn lost(
     let in_store = |path: &str| store.as_ref().is_some_and(|s| s.holds(path));
     let local: Vec<&str> = check
         .iter()
-        .map(String::as_str)
+        .map(AsRef::as_ref)
         .filter(|path| !in_store(path))
         .collect();
     let here = flags(&local, |path| on_disk(path, separate_store));
@@ -334,7 +334,7 @@ pub async fn lost(
         .collect();
     let missing_from_store = match store.as_mut() {
         Some(s) => {
-            s.ensure_local(fetch.iter().map(String::as_str), pb).await?;
+            s.ensure_local(fetch.iter().map(AsRef::as_ref), pb).await?;
             s.take_missing()
         }
         None => Vec::new(),

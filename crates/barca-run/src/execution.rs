@@ -335,33 +335,13 @@ async fn execute_started(
     // the run is recorded, so that the run's backup carries it and nothing is written locally
     // after it (RFC-0012).
     // A tick returns its targets to nobody, so it reads none of them by returning them (#1129).
-    let returned: Vec<String> = if request.rules.tick.is_some() {
-        Vec::new()
-    } else {
-        let ids: Vec<&str> = prepared.targets.iter().map(|(_, id)| id.as_str()).collect();
-        let requested = recover::requested(&prepared.exec_plan, &ids);
-        session
-            .state
-            .results
-            .outputs
-            .iter()
-            .filter(|(id, _)| requested.contains(recover::base_of(id)))
-            .map(|(_, o)| o.path.clone())
-            .collect()
-    };
-    session.state.read_paths.extend(returned);
-    // A result read within the last hour keeps its stamp (`cache::READ_STAMP_REFRESH`).
-    let recent = &session.state.decide_state.recently_read;
-    let mut read: Vec<String> = session
-        .state
-        .read_paths
-        .iter()
-        .filter(|p| !recent.contains(*p))
-        .cloned()
-        .collect();
-    read.sort();
+    let returned: Option<std::collections::HashSet<String>> =
+        request.rules.tick.is_none().then(|| {
+            let ids: Vec<&str> = prepared.targets.iter().map(|(_, id)| id.as_str()).collect();
+            recover::requested(&prepared.exec_plan, &ids)
+        });
     // Their `last_read_at` is written with the run's ledger, on its connection.
-    let elapsed = record_and_publish(&mut session, &read).await?;
+    let elapsed = record_and_publish(&mut session, returned.as_ref()).await?;
     if let Some(error) = session.state.usage_error.take() {
         return Err(BarcaError::Usage(error));
     }
@@ -386,7 +366,7 @@ async fn execute_started(
             )
             .await?;
     }
-    let own = cache_check_inputs(&session, &executed);
+    let own = cache_check_inputs(&mut session);
     let pin = session.state.pin.take();
     let cfg = request.cfg;
     drop(session);

@@ -510,6 +510,52 @@ impl Narrowing {
     }
 }
 
+/// The keys of a partitioned node that a run returns, with their artifacts, in no order:
+/// (the key as `dim=value,...`, the step id, the artifact). `None` when the node is not
+/// partitioned. Keys outside `selection` are left out, and so are keys with no output (a
+/// failed or skipped key). Nothing is copied but a selected key's text, so a caller that
+/// wants one path of each of 400,000 keys holds none of them (#655).
+pub fn partition_refs<'a>(
+    dag: &Dag,
+    node_id: &str,
+    all_outputs: &'a HashMap<String, OutputRef>,
+    selection: Option<&'a PartitionSelection>,
+) -> Option<impl Iterator<Item = (std::borrow::Cow<'a, str>, &'a str, &'a OutputRef)> + 'a> {
+    let node = dag.get_node(node_id)?;
+    if node.decl.partitions.is_empty() {
+        return None;
+    }
+    let prefix = format!("{node_id}[");
+    let key_at = prefix.len();
+    Some(
+        all_outputs
+            .iter()
+            .filter(move |(id, _)| id.starts_with(&prefix))
+            .filter_map(move |(id, oref)| {
+                // Without a selection the key is the id's bracketed suffix as it is: no parse
+                // for each of (say) 200k keys.
+                if selection.is_none() {
+                    let suffix = id.get(key_at..id.len().saturating_sub(1))?;
+                    let branch = suffix.starts_with("_branch=") || suffix.contains(",_branch=");
+                    return (!branch)
+                        .then(|| (std::borrow::Cow::Borrowed(suffix), id.as_str(), oref));
+                }
+                let step = barca_model::StepId::parse(id);
+                if step.partition.contains_key("_branch") {
+                    return None;
+                }
+                if selection.is_some_and(|s| !s.matches(&step.partition)) {
+                    return None;
+                }
+                Some((
+                    std::borrow::Cow::Owned(step.partition.suffix()),
+                    id.as_str(),
+                    oref,
+                ))
+            }),
+    )
+}
+
 /// The keys of a partitioned node that a run returns, sorted by key (`dim=value,...`), with
 /// their artifacts. `None` when the node is not partitioned. Keys outside `selection` are
 /// left out, and so are keys with no output (a failed or skipped key).
@@ -519,32 +565,118 @@ pub fn partition_outputs(
     all_outputs: &HashMap<String, OutputRef>,
     selection: Option<&PartitionSelection>,
 ) -> Option<Vec<(String, OutputRef)>> {
-    let node = dag.get_node(node_id)?;
-    if node.decl.partitions.is_empty() {
-        return None;
-    }
-    let prefix = format!("{node_id}[");
-    let mut keyed: Vec<(String, OutputRef)> = all_outputs
-        .iter()
-        .filter(|(id, _)| id.starts_with(&prefix))
-        .filter_map(|(id, oref)| {
-            // Without a selection the key is the id's bracketed suffix as it is: no parse
-            // for each of (say) 200k keys.
-            if selection.is_none() {
-                let suffix = id.get(prefix.len()..id.len().saturating_sub(1))?;
-                let branch = suffix.starts_with("_branch=") || suffix.contains(",_branch=");
-                return (!branch).then(|| (suffix.to_string(), oref.clone()));
-            }
-            let step = barca_model::StepId::parse(id);
-            if step.partition.contains_key("_branch") {
-                return None;
-            }
-            if selection.is_some_and(|s| !s.matches(&step.partition)) {
-                return None;
-            }
-            Some((step.partition.suffix(), oref.clone()))
-        })
+    let mut keyed: Vec<(String, OutputRef)> = partition_refs(dag, node_id, all_outputs, selection)?
+        .map(|(key, _, oref)| (key.into_owned(), oref.clone()))
         .collect();
     keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Some(keyed)
+}
+
+/// What a run returns of a partitioned node ([`returned_keys`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReturnedKeys {
+    /// The artifact of the first key in key order, whether or not the run computed it.
+    pub first: Option<OutputRef>,
+    /// Every returned key and its artifact, sorted by key; with `summary`, the keys it lists
+    /// and no other.
+    pub keys: Vec<(String, OutputRef)>,
+    /// Set when the node returned more than [`barca_model::reports::LISTED_KEYS`] keys and no
+    /// selection named them.
+    pub summary: Option<barca_model::reports::KeySummary>,
+}
+
+/// The keys of the partitioned node `node_id` that a run returns: every one of them
+/// ([`partition_outputs`]) while they are listed in full, and otherwise their count, how many
+/// the run computed and the first [`barca_model::reports::LISTED_KEYS`] of those
+/// ([`barca_model::reports::KeySummary`]). `cached` holds the step ids served from cache.
+///
+/// The summary is made without listing the keys: a target of 400,000 keys was copied whole,
+/// key and artifact, to report a thousand of them, once for the run and once for each target
+/// that named it (#655). What is held here is the thousand.
+pub fn returned_keys(
+    dag: &Dag,
+    node_id: &str,
+    all_outputs: &HashMap<String, OutputRef>,
+    selection: Option<&PartitionSelection>,
+    cached: &HashSet<String>,
+) -> Option<ReturnedKeys> {
+    use barca_model::reports::{KeySummary, LISTED_KEYS};
+    let total = partition_refs(dag, node_id, all_outputs, selection)?.count();
+    if selection.is_some() || total <= LISTED_KEYS {
+        let keys = partition_outputs(dag, node_id, all_outputs, selection)?;
+        return Some(ReturnedKeys {
+            first: keys.first().map(|(_, oref)| oref.clone()),
+            keys,
+            summary: None,
+        });
+    }
+    // The first key of all, and the first `LISTED_KEYS` computed ones: a heap whose top is
+    // the largest key kept.
+    let mut first: Option<(&str, &OutputRef)> = None;
+    let mut computed = 0;
+    let mut kept: std::collections::BinaryHeap<ByKey<'_>> =
+        std::collections::BinaryHeap::with_capacity(LISTED_KEYS + 1);
+    for (id, oref) in all_outputs {
+        let Some(key) = unselected_key(node_id, id) else {
+            continue;
+        };
+        if first.is_none_or(|(least, _)| key < least) {
+            first = Some((key, oref));
+        }
+        if cached.contains(id) {
+            continue;
+        }
+        computed += 1;
+        if kept.len() < LISTED_KEYS {
+            kept.push(ByKey(key, oref));
+        } else if kept.peek().is_some_and(|top| key < top.0) {
+            kept.pop();
+            kept.push(ByKey(key, oref));
+        }
+    }
+    let listed: Vec<(String, OutputRef)> = kept
+        .into_sorted_vec()
+        .into_iter()
+        .map(|ByKey(key, oref)| (key.to_string(), oref.clone()))
+        .collect();
+    Some(ReturnedKeys {
+        first: first.map(|(_, oref)| oref.clone()),
+        keys: listed.clone(),
+        summary: Some(KeySummary {
+            keys: total,
+            computed,
+            listed,
+        }),
+    })
+}
+
+/// The key of step `id` when it is a key of `node_id` that a run with no selection returns
+/// (not a `parallel()` branch).
+fn unselected_key<'a>(node_id: &str, id: &'a str) -> Option<&'a str> {
+    let suffix = id
+        .strip_prefix(node_id)?
+        .strip_prefix('[')?
+        .strip_suffix(']')?;
+    let branch = suffix.starts_with("_branch=") || suffix.contains(",_branch=");
+    (!branch).then_some(suffix)
+}
+
+/// A key and its artifact, ordered by the key.
+struct ByKey<'a>(&'a str, &'a OutputRef);
+
+impl PartialEq for ByKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for ByKey<'_> {}
+impl PartialOrd for ByKey<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ByKey<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(other.0)
+    }
 }

@@ -48,50 +48,47 @@ pub(super) async fn select_work<'p>(
             }
             // The output this command hands back is read by whoever ran it: what it
             // prints is made local, and every part of it must be on disk or in the store.
-            let mut returned_refs: Vec<OutputRef> = final_output_of(
+            let singles: Vec<OutputRef> = final_output_of(
                 &session.prepared.exec_plan,
                 &target_ids,
                 session.prepared.keep_going,
                 &session.state.results.outputs,
             )
             .into_iter()
-            .collect();
-            for (_, outcome) in target_outcomes(
-                &session.prepared.dag,
-                &session.prepared.targets,
-                &session.state.results.outputs,
-                &session.state.results.failures,
-                session.request.partition.as_ref(),
-            ) {
-                returned_refs.extend(outcome.final_output);
-                returned_refs.extend(outcome.partitions.into_iter().flatten().map(|(_, o)| o));
-            }
-            returned_refs.extend(
-                returned_partitions(
+            .chain(
+                target_outcomes(
                     &session.prepared.dag,
-                    &session.prepared.exec_plan,
-                    &target_ids,
-                    session.prepared.keep_going,
+                    &session.prepared.targets,
                     &session.state.results.outputs,
+                    &session.state.results.failures,
                     session.request.partition.as_ref(),
+                    &session.state.cached_node_ids,
                 )
                 .into_iter()
-                .flatten()
-                .map(|(_, o)| o),
+                .filter_map(|(_, outcome)| outcome.final_output),
+            )
+            .collect();
+            // A partitioned target's keys are looked at once each, where they are recorded:
+            // 400,000 of them were copied three times over to be checked (#655).
+            let mut returned: Vec<&str> = returned_paths(
+                &session.prepared.dag,
+                &session.prepared.exec_plan,
+                &session.prepared.targets,
+                session.prepared.keep_going,
+                &session.state.results.outputs,
+                session.request.partition.as_ref(),
             );
-            let mut returned: Vec<String> = returned_refs.into_iter().map(|o| o.path).collect();
-            // A partitioned target's keys arrive through more than one of the lists above:
-            // each file is looked at once (200k keys: 600k lookups otherwise).
+            returned.extend(singles.iter().map(|o| o.path.as_str()));
             returned.sort_unstable();
             returned.dedup();
-            let mut check: Vec<String> = session
+            let mut check: Vec<&str> = session
                 .state
                 .cached_node_ids
                 .iter()
                 .filter(|id| requested.contains(recover::base_of(id)))
                 .filter_map(|id| session.state.results.outputs.get(id))
-                .map(|o| o.path.clone())
-                .chain(returned.iter().cloned())
+                .map(|o| o.path.as_str())
+                .chain(returned.iter().copied())
                 .collect();
             check.sort_unstable();
             check.dedup();

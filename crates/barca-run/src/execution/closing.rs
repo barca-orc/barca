@@ -5,33 +5,16 @@ use super::*;
 
 /// What a run protects from the cache size limit: everything it produced, read or returns (as
 /// recorded paths), its run hashes, and the `Manual` nodes of its DAG.
-pub(super) fn cache_check_inputs(
-    session: &RunSession<'_, '_>,
-    executed: &Executed,
-) -> barca_store::gc::Own {
-    // Every path `get` prints or returns, including each partition key of a partitioned target.
-    let returned = executed
-        .result
-        .final_output
-        .iter()
-        .chain(executed.result.partitions.iter().flatten().map(|(_, o)| o))
-        .chain(executed.targets.iter().flat_map(|(_, t)| {
-            t.final_output
-                .iter()
-                .chain(t.partitions.iter().flatten().map(|(_, o)| o))
-        }))
-        .map(|o| o.path.clone())
-        // A tick's targets are handed to nobody: only what it produced or read is its own.
-        .filter(|_| session.request.rules.tick.is_none());
-    let mut read: Vec<String> = session
-        .state
-        .read_paths
-        .iter()
-        .cloned()
-        .chain(returned)
-        .collect();
-    read.sort();
-    read.dedup();
+///
+/// The paths and run hashes are taken from the session, which is over, and listed only if
+/// the check finds `.barca/` over its limit (`gc::OwnResults`): they were copied here for
+/// every run, a second copy of each at the run's peak (#655). What the command returns is
+/// among what it produced or read from cache, so it is in the outputs.
+pub(super) fn cache_check_inputs(session: &mut RunSession<'_, '_>) -> barca_store::gc::Own {
+    let outputs = std::mem::take(&mut session.state.results.outputs);
+    let store_paths = std::mem::take(&mut session.state.store_paths);
+    let read_paths = std::mem::take(&mut session.state.read_paths);
+    let decisions = std::mem::take(&mut session.state.decide_state);
     barca_store::gc::Own {
         nodes: session
             .state
@@ -39,25 +22,19 @@ pub(super) fn cache_check_inputs(
             .as_ref()
             .map(|i| i.cached.keys().cloned().collect())
             .unwrap_or_default(),
-        recorded: read
-            .into_iter()
-            .chain(
-                session
-                    .state
-                    .results
-                    .outputs
-                    .values()
-                    .map(|o| o.path.clone()),
-            )
-            .chain(session.state.store_paths.values().cloned())
-            .collect(),
-        run_hashes: session
-            .state
-            .decide_state
-            .run_hashes()
-            .values()
-            .cloned()
-            .collect(),
+        recorded: Default::default(),
+        run_hashes: Default::default(),
+        results: Some(barca_store::gc::OwnResults::new(move || {
+            barca_store::gc::OwnListed {
+                recorded: read_paths
+                    .iter()
+                    .cloned()
+                    .chain(outputs.values().map(|o| o.path.clone()))
+                    .chain(store_paths.values().cloned())
+                    .collect(),
+                run_hashes: decisions.run_hashes().values().cloned().collect(),
+            }
+        })),
         manual: session
             .prepared
             .dag
@@ -126,13 +103,14 @@ pub(super) async fn note_stale_pins(session: &mut RunSession<'_, '_>) -> Result<
 
 pub(super) async fn record_and_publish(
     session: &mut RunSession<'_, '_>,
-    touched: &[String],
+    returned: Option<&std::collections::HashSet<String>>,
 ) -> Result<f64, BarcaError> {
     let cached = cached_count(&session.state);
     let elapsed = finalize_run(
         FinalizeRun {
             results: &mut session.state.results,
-            touched,
+            read_paths: &session.state.read_paths,
+            returned,
             pool: session.pool.take().expect("workers started"),
             recorder: session.recorder.take().expect("recorder started"),
             pb: &session.pb,

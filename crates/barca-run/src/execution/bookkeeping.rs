@@ -97,7 +97,7 @@ pub(super) struct LedgerContext<'a> {
     pub(super) cached_node_ids: &'a HashSet<String>,
     pub(super) decisions: &'a DecideState,
     pub(super) store_paths: &'a HashMap<String, String>,
-    pub(super) touched: &'a [String],
+    pub(super) touched: &'a [&'a str],
 }
 
 impl RunResults {

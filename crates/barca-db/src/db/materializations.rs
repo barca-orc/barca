@@ -910,7 +910,7 @@ pub async fn adopt_store_digests(db_path: &str, adopted: &[(String, String)]) {
 }
 
 /// [`touch_read`] on an open connection, in a transaction of its own. Best effort.
-pub async fn touch_read_on(conn: &libsql::Connection, paths: &[String]) {
+pub async fn touch_read_on<S: AsRef<str>>(conn: &libsql::Connection, paths: &[S]) {
     if paths.is_empty() {
         return;
     }
@@ -926,7 +926,7 @@ pub async fn touch_read_on(conn: &libsql::Connection, paths: &[String]) {
 
 /// Set `last_read_at` of `paths` inside the caller's transaction. Returns whether every update
 /// went through; it stops at the first that does not (the earlier ones stay in the transaction).
-pub async fn touch_read_in(conn: &libsql::Connection, paths: &[String]) -> bool {
+pub async fn touch_read_in<S: AsRef<str>>(conn: &libsql::Connection, paths: &[S]) -> bool {
     if paths.is_empty() {
         return true;
     }
@@ -940,7 +940,7 @@ pub async fn touch_read_in(conn: &libsql::Connection, paths: &[String]) -> bool 
     {
         Ok(mut touch) => {
             for path in paths {
-                ok &= touch.execute([path.as_str()]).await.is_ok();
+                ok &= touch.execute([path.as_ref()]).await.is_ok();
                 if !ok {
                     break;
                 }

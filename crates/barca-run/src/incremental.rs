@@ -709,10 +709,14 @@ impl Incremental {
             .is_none_or(|old| old.membership_hash != source.membership_hash)
     }
 
+    /// `keys` are the keys the run returned of `id`, or, when they were summarized already
+    /// (`summarized`: more than [`LISTED_KEYS`] of them were read), the ones that summary
+    /// lists.
     pub(crate) fn summary(
         &self,
         id: &str,
         keys: Option<&[(String, OutputRef)]>,
+        summarized: Option<&KeySummary>,
         cached: &HashSet<String>,
     ) -> Option<KeySummary> {
         let total = self.next.nodes.get(id)?.count;
@@ -721,6 +725,15 @@ impl Incremental {
             || !self.cached.contains_key(id)
         {
             return None;
+        }
+        if let Some(read) = summarized {
+            // Its computed keys are this node's: the first of them in key order, and their
+            // count.
+            return Some(KeySummary {
+                keys: total,
+                computed: read.computed,
+                listed: read.listed.clone(),
+            });
         }
         let mut computed: Vec<_> = keys
             .unwrap_or_default()

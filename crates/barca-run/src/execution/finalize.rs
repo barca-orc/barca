@@ -79,46 +79,44 @@ pub(super) async fn finalize_outputs(
         }
     }
 
-    let mut outcomes = target_outcomes(dag, targets, all_outputs, all_failures, selection);
-    // Many keys: `final_output` lists the computed ones and counts the rest (#623).
-    for ((_, tid), (_, outcome)) in targets.iter().zip(outcomes.iter_mut()) {
-        outcome.key_summary = outcome.partitions.as_deref().and_then(|keys| {
-            barca_store::results::KeySummary::of(tid, keys, selection.is_some(), cached)
-        });
-    }
+    // Many keys: `final_output` lists the computed ones and counts the rest (#623). The
+    // summary is made from the outputs as they are, not from a list of every key (#655).
+    let outcomes = target_outcomes(dag, targets, all_outputs, all_failures, selection, cached);
 
     let returned_node = returned_node(exec_plan, &target_ids, keep_going);
-    let partitions = returned_node.as_deref().and_then(|node| {
-        barca_compile::selection::partition_outputs(dag, node, all_outputs, selection)
+    let returned = returned_node.as_deref().and_then(|node| {
+        barca_compile::selection::returned_keys(dag, node, all_outputs, selection, cached)
     });
-    let key_summary = match (&returned_node, &partitions) {
-        (Some(node), Some(keys)) => {
-            barca_store::results::KeySummary::of(node, keys, selection.is_some(), cached)
-        }
-        _ => None,
-    };
-    let final_output = match &partitions {
-        Some(keys) => keys.first().map(|(_, o)| o.clone()),
-        None => final_output_of(exec_plan, &target_ids, keep_going, all_outputs),
+    let (final_output, partitions, key_summary) = match returned {
+        Some(keys) => (keys.first, Some(keys.keys), keys.summary),
+        None => (
+            final_output_of(exec_plan, &target_ids, keep_going, all_outputs),
+            None,
+            None,
+        ),
     };
 
     // The outputs this command returns were made readable here when the last phase finished
     // (`Work::Returned`). A run that stopped at a failed step did not get that far and may still
     // return an earlier output, so make sure of it. Then stop the transfer helper.
     if let Some(mut s) = store.take() {
-        let paths: Vec<String> = final_output
+        // Every key the command returns, listed in its output or not.
+        let paths: Vec<&str> = final_output
             .iter()
-            .chain(partitions.iter().flatten().map(|(_, o)| o))
-            .chain(outcomes.iter().flat_map(|(_, o)| {
-                o.final_output
-                    .iter()
-                    .chain(o.partitions.iter().flatten().map(|(_, r)| r))
-            }))
-            .map(|o| o.path.clone())
+            .chain(outcomes.iter().flat_map(|(_, o)| o.final_output.iter()))
+            .map(|o| o.path.as_str())
+            .chain(returned_paths(
+                dag,
+                exec_plan,
+                targets,
+                keep_going,
+                all_outputs,
+                selection,
+            ))
             // A tick's targets are returned to nobody: none is fetched for it (#1129).
             .filter(|_| returned_to_a_caller)
             .collect();
-        let fetched = s.ensure_local(paths.iter().map(String::as_str), None).await;
+        let fetched = s.ensure_local(paths.iter().copied(), None).await;
         if fetched.is_err() && cancel.is_cancelled() {
             // Ctrl-C while the returned output was being fetched. The run itself is over:
             // its record is written (and, with a store, backed up), and it stays as it is.
@@ -165,26 +163,45 @@ pub(super) fn returned_node(
     }
 }
 
-/// The keys a single-target run (or a run with no target) returns when the node it returns
-/// is partitioned; see [`barca_compile::selection::partition_outputs`].
-pub(super) fn returned_partitions(
+/// The recorded path of every key of the partitioned nodes the command returns: its targets
+/// and, for a run with one target or none, the node it returns. Each path once, sorted. They
+/// are borrowed from `all_outputs`: a target of 400,000 keys is not copied to be checked
+/// (#655). Unpartitioned outputs are not here ([`final_output_of`], `target_outcomes`).
+pub(super) fn returned_paths<'a>(
     dag: &Dag,
     exec_plan: &ExecutionPlan,
-    target_ids: &[&str],
+    targets: &[(String, String)],
     several_targets: bool,
-    all_outputs: &HashMap<String, OutputRef>,
-    selection: Option<&barca_compile::selection::PartitionSelection>,
-) -> Option<Vec<(String, OutputRef)>> {
-    let node = returned_node(exec_plan, target_ids, several_targets)?;
-    barca_compile::selection::partition_outputs(dag, &node, all_outputs, selection)
+    all_outputs: &'a HashMap<String, OutputRef>,
+    selection: Option<&'a barca_compile::selection::PartitionSelection>,
+) -> Vec<&'a str> {
+    let target_ids: Vec<&str> = targets.iter().map(|(_, id)| id.as_str()).collect();
+    let mut nodes: Vec<String> = target_ids.iter().map(|id| id.to_string()).collect();
+    nodes.extend(returned_node(exec_plan, &target_ids, several_targets));
+    nodes.sort_unstable();
+    nodes.dedup();
+    let mut paths: Vec<&str> = Vec::new();
+    for node in &nodes {
+        if let Some(keys) =
+            barca_compile::selection::partition_refs(dag, node, all_outputs, selection)
+        {
+            paths.extend(keys.map(|(_, _, oref)| oref.path.as_str()));
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    paths
 }
 
 pub(super) struct FinalizeRun<'a> {
     pub(super) results: &'a mut RunResults,
     pub(super) incremental: Option<&'a crate::incremental::Incremental>,
     pub(super) proven_cached: usize,
-    /// What the run read ([`crate::persist::RunLedger::touched`]).
-    pub(super) touched: &'a [String],
+    /// What the run read ([`crate::persist::RunLedger::touched`]): the artifacts handed to
+    /// its steps as inputs, and every output of the nodes it returns (`returned`, their base
+    /// ids; `None` under a tick, which returns its targets to nobody).
+    pub(super) read_paths: &'a std::collections::HashSet<String>,
+    pub(super) returned: Option<&'a std::collections::HashSet<String>>,
     pub(super) pool: barca_engine::io_loop::EngineLoop,
     pub(super) recorder: StepRecorder,
     pub(super) pb: &'a Option<indicatif::ProgressBar>,
@@ -236,7 +253,8 @@ pub(super) async fn finalize_run(
         results,
         incremental,
         proven_cached,
-        touched,
+        read_paths,
+        returned,
         pool,
         recorder,
         pb,
@@ -360,6 +378,25 @@ pub(super) async fn finalize_run(
 
     // Each sink a step wrote holds its run hash (`barca_db::sink_publications`).
     results.note_written_sinks(dag, decide_state.run_hashes());
+    // What the run read gets its `last_read_at` with the ledger. A result read within the
+    // last hour keeps its stamp (`cache::READ_STAMP_REFRESH`). The paths are borrowed: a run
+    // that returns 400,000 keys made three copies of them for this (#655).
+    let recent = &decide_state.recently_read;
+    let mut touched: Vec<&str> = read_paths
+        .iter()
+        .map(String::as_str)
+        .chain(
+            results
+                .outputs
+                .iter()
+                .filter(|(id, _)| returned.is_some_and(|r| r.contains(recover::base_of(id))))
+                .map(|(_, o)| o.path.as_str()),
+        )
+        .filter(|path| !recent.contains(*path))
+        .collect();
+    touched.sort_unstable();
+    touched.dedup();
+    let touched = &touched[..];
     // Build the immutable terminal projection only after uploads and recorder shutdown.
     let evidence = RunEvidence::new(results, dag, decide_state, cached_node_ids, cost_model);
     let mut ledger = results.ledger(

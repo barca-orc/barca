@@ -1575,6 +1575,9 @@ async fn survey(project: &Project, envs: &[EnvDb]) -> Result<Survey, BarcaError>
 pub struct Own {
     pub recorded: HashSet<String>,
     pub run_hashes: HashSet<String>,
+    /// More of both, listed only by a check that finds `.barca/` over its limit and is about
+    /// to choose what to evict ([`OwnResults`]).
+    pub results: Option<OwnResults>,
     /// Current results proven fresh without materializing each key's cache state.
     pub nodes: HashSet<String>,
     pub manual: HashSet<String>,
@@ -1582,6 +1585,35 @@ pub struct Own {
     /// store. Its check is skipped when the last check, under the same limit, found the cache
     /// under it (`State::checked_size`).
     pub wrote_nothing: bool,
+}
+
+/// The recorded paths and the run hashes of a command's results, listed when asked: a run of
+/// 400,000 keys made a second copy of every path and run hash it held, at its end, for a check
+/// that reads them only when `.barca/` is over its limit (#655).
+#[derive(Clone)]
+pub struct OwnResults(std::sync::Arc<dyn Fn() -> OwnListed + Send + Sync>);
+
+/// What [`OwnResults`] lists: recorded paths, and run hashes.
+#[derive(Debug, Default)]
+pub struct OwnListed {
+    pub recorded: Vec<String>,
+    pub run_hashes: Vec<String>,
+}
+
+impl OwnResults {
+    pub fn new(list: impl Fn() -> OwnListed + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(list))
+    }
+
+    fn list(&self) -> OwnListed {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for OwnResults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnResults(..)")
+    }
 }
 
 /// How gc reads the `freshness=Manual` nodes of a project: from the project root and the
@@ -1708,7 +1740,18 @@ async fn protections(
     };
     let manual = manual(&project.root, &named_files(rows));
     let paused = paused_nodes(envs).await;
-    let recorded: HashSet<String> = own.recorded.iter().cloned().chain(pending).collect();
+    let listed = own
+        .results
+        .as_ref()
+        .map(OwnResults::list)
+        .unwrap_or_default();
+    let recorded: HashSet<String> = own
+        .recorded
+        .iter()
+        .cloned()
+        .chain(listed.recorded)
+        .chain(pending)
+        .collect();
     // The same, as files: a file this command read may be one no row of this machine names (a
     // server ledger hit fetched from the store).
     let mut paths = HashSet::new();
@@ -1734,6 +1777,7 @@ async fn protections(
         run_hashes: own
             .run_hashes
             .iter()
+            .chain(&listed.run_hashes)
             .chain(&pinned.run_hashes)
             .chain(&user_pins)
             .cloned()

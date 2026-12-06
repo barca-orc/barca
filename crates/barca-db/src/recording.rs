@@ -54,8 +54,9 @@ pub struct RunLedger<'a> {
     pub cost_snapshot: &'a [(String, barca_model::node_estimate::NodeEstimate)],
     /// Recorded artifact paths the run read (its inputs, and the outputs it returns): their
     /// `last_read_at` is set first, on the ledger's connection, so the run's backup carries it
-    /// (RFC-0012). It was a connection of its own (#560).
-    pub touched: &'a [String],
+    /// (RFC-0012). It was a connection of its own (#560). Borrowed where the run holds them:
+    /// a run that returns 400,000 keys makes no copy of their paths for this (#655).
+    pub touched: &'a [&'a str],
     /// Why the run executed what it did (`barca_model::run_explain::PlanReasons` as JSON, #925),
     /// `None` when it executed nothing.
     pub plan_reasons: Option<String>,

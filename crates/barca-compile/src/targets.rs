@@ -288,6 +288,7 @@ pub fn target_outcomes(
     all_outputs: &HashMap<String, OutputRef>,
     failures: &[step_result::StepFailure],
     selection: Option<&crate::selection::PartitionSelection>,
+    cached: &std::collections::HashSet<String>,
 ) -> Vec<(String, TargetOutcome)> {
     let base =
         |f: &step_result::StepFailure| barca_model::StepId::parse(&f.node_id).base_id().to_string();
@@ -300,10 +301,13 @@ pub fn target_outcomes(
                     .into_iter()
                     .find_map(|id| failures.iter().find(|f| base(f) == id))
             });
-            let partitions = crate::selection::partition_outputs(dag, tid, all_outputs, selection);
-            let output = match &partitions {
-                Some(keys) => keys.first().map(|(_, o)| o.clone()),
-                None => output_for(tid, all_outputs),
+            // Many keys: `final_output` lists the computed ones and counts the rest (#623),
+            // and `partitions` holds the listed ones only.
+            let returned =
+                crate::selection::returned_keys(dag, tid, all_outputs, selection, cached);
+            let (output, partitions, key_summary) = match returned {
+                Some(keys) => (keys.first, Some(keys.keys), keys.summary),
+                None => (output_for(tid, all_outputs), None, None),
             };
             let outcome = match (failure, output) {
                 (Some(f), _) => TargetOutcome {
@@ -313,7 +317,7 @@ pub fn target_outcomes(
                     failed_node: Some(f.node_id.clone()),
                     failed_phase: f.error.phase,
                     partitions,
-                    key_summary: None,
+                    key_summary,
                 },
                 (None, Some(out)) => TargetOutcome {
                     status: "success".to_string(),
@@ -322,7 +326,7 @@ pub fn target_outcomes(
                     failed_node: None,
                     failed_phase: None,
                     partitions,
-                    key_summary: None,
+                    key_summary,
                 },
                 (None, None) => TargetOutcome {
                     status: "failed".to_string(),
@@ -331,7 +335,7 @@ pub fn target_outcomes(
                     failed_node: None,
                     failed_phase: None,
                     partitions,
-                    key_summary: None,
+                    key_summary,
                 },
             };
             (name.clone(), outcome)
