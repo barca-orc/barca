@@ -130,8 +130,8 @@ pub use schedule::{
 use schema::{has_column, has_index, initialized};
 pub use schema::{init_db, init_db_as, probe_metadata};
 pub use schema::{init_locked, init_schema};
-pub use snapshots::copy_for_backup;
 pub use snapshots::{DbSnapshot, ReadView};
+pub use snapshots::{clear_backup_staging, copy_for_backup};
 pub use stats::{AssetRunEntry, AssetStats, get_asset_stats, recent_durations};
 use stats::{IN_LIST_CHUNK, KEY_ROWS, avg_elapsed_on, partitioned_avg_elapsed_on};
 pub(crate) use ticks::CREATE as CREATE_SCHEDULE_TICKS;

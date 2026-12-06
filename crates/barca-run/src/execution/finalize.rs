@@ -341,7 +341,7 @@ pub(super) async fn finalize_run(
             "[barca] still recording this run's results in the metadata DB ({secs}s): {steps_executed} steps"
         )
     });
-    let (recording, recorder_error) = stop_recorder(
+    let (recording, recorder_error, checkpoint) = stop_recorder(
         recorder,
         db_path,
         &mut pending,
@@ -453,6 +453,19 @@ pub(super) async fn finalize_run(
         barca_store::backup::mark_covered(cfg, run_id);
         trace_point!("backup_skipped (no new result)");
     }
+    // The checkpoint under way when the run stopped recording. A command of its own waits for
+    // it below and then sends what changed since. A server's run does not: its backups are
+    // the server's, on the server's interval.
+    let checkpoint = match checkpoint {
+        Some(checkpoint) if cfg.backup_uri.is_some() && !nothing_new && !server_owned => {
+            Some(checkpoint)
+        }
+        Some(checkpoint) => {
+            checkpoint.stop().await;
+            None
+        }
+        None => None,
+    };
     let publish_error = if cfg.backup_uri.is_some() && !nothing_new {
         backup_or_warn(
             FinalBackup {
@@ -463,6 +476,7 @@ pub(super) async fn finalize_run(
                 } else {
                     barca_store::backup::Request::Final
                 },
+                checkpoint,
                 run_id,
                 ledger: &mut ledger,
                 interrupt,
@@ -587,7 +601,8 @@ fn checkpoint_before_long_drain(
 }
 
 /// Stop the step recorder, then settle the uploads the store confirmed and record the ones
-/// still `pending`. Returns the time the recorder spent recording, and its error if it had one.
+/// still `pending`. Returns the time the recorder spent recording, its error if it had one,
+/// and the checkpoint that was under way, which goes on (`None` when the recorder failed).
 async fn stop_recorder(
     recorder: StepRecorder,
     db_path: &str,
@@ -595,10 +610,13 @@ async fn stop_recorder(
     decide_state: &DecideState,
     run_id: &str,
     trace: &impl Fn(&str),
-) -> Result<(f64, Option<BarcaError>), BarcaError> {
+) -> Result<(f64, Option<BarcaError>, Option<crate::persist::InFlight>), BarcaError> {
     let recording = recorder.busy_seconds();
     let receipts = recorder.receipt_log();
-    let recorder_error = recorder.finish().await.err();
+    let (checkpoint, recorder_error) = match recorder.finish_keeping_checkpoint().await {
+        Ok(checkpoint) => (Some(checkpoint), None),
+        Err(e) => (None, Some(e)),
+    };
     trace("recorder_stopped");
     // Every upload the store confirmed is settled, whether or not the recorder got to it
     // (#1006): what stays pending is what failed, was abandoned, or was never confirmed.
@@ -612,7 +630,7 @@ async fn stop_recorder(
         p.run_id = Some(run_id.to_string());
     }
     barca_db::pending_uploads::record(db_path, pending).await?;
-    Ok((recording, recorder_error))
+    Ok((recording, recorder_error, checkpoint))
 }
 
 /// The status a run is recorded with. `failed`: the pool, a step or a transfer failed.
@@ -1132,6 +1150,9 @@ pub(super) struct FinalBackup<'a, 'run> {
     pub(super) python: &'a std::path::Path,
     pub(super) cfg: &'a barca_model::config::ResolvedConfig,
     pub(super) request: barca_store::backup::Request,
+    /// The run's checkpoint still under way, which the backup waits for: its copy is then
+    /// in the store, and this backup sends the pages that changed since.
+    pub(super) checkpoint: Option<crate::persist::InFlight>,
     pub(super) run_id: &'a str,
     pub(super) ledger: &'a mut RunLedger<'run>,
     pub(super) interrupt: &'a barca_engine::interrupt::Interrupt,
@@ -1146,6 +1167,7 @@ pub(super) async fn final_backup(
         python,
         cfg,
         request,
+        checkpoint,
         run_id,
         ledger,
         interrupt,
@@ -1186,6 +1208,21 @@ pub(super) async fn final_backup(
             )
         })
     };
+    // A checkpoint under way holds the database's backup admission and is uploading a copy
+    // taken moments ago. Stopping it threw away what it had sent, and this backup then sent
+    // those pages again, or the whole database when no earlier copy was close enough (#1272).
+    // It ends by itself: confirmed, failed, out of its own time, or stopped by the
+    // interrupt that also stops this backup (its token is a child of the run's).
+    if let Some(checkpoint) = checkpoint {
+        if checkpoint.under_way() {
+            trace_point!("backup_waits_for_checkpoint");
+        }
+        if *cancelled {
+            checkpoint.stop().await;
+        } else {
+            checkpoint.wait().await;
+        }
+    }
     let taken =
         barca_store::backup::take_requested(python, cfg, Some(run_id), request, until).await;
     drop(heartbeat);

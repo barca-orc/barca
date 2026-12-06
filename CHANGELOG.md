@@ -36,6 +36,32 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   default) and took the front for good. The waiting runs are now told and ask again. The
   sequence the issue describes (a scheduled step reaching its limit) was fixed in 0.47.1 and
   the share's own moment in 0.52.0; their tests still pass.
+- **A metadata checkpoint during a busy run finishes, and the backup at the end of the run
+  sends the pages that changed instead of the whole database (#1272).** Staging cleanup
+  removes only recognized backup files and directories carrying its ownership marker,
+  preserving unrelated temporary files and unmarked directories. Three causes, each
+  measured on a 1.9 GB metadata database (ten from-scratch runs of 144,761 steps) with a
+  `file://` store. A checkpoint's copy was started again at page one by every commit beside
+  it (the run's own main thread commits at each phase; any other barca command on the project
+  does too) and, after three restarts, taken in one step: `metadata backup restarted 1
+  time(s)` up to `3 time(s); finishing in a single step`. It is now copied inside one read
+  transaction, which is one snapshot of the database that no commit restarts. A checkpoint
+  was copied and compared on the thread that records steps, so one that took 30 s was the
+  only one a 65 s run finished; it now runs on its own thread, and one still uploading when
+  the last step ends is waited for and built on instead of cancelled and started over. And a
+  backup was sent whole when more than 25% of the pages had changed, which one from-scratch
+  run over a long history does (4 to 32% between two checkpoints, 52% over the run): the
+  limit is 50% for a checkpoint and 90% for the backup at the end of a command, which also
+  extends a chain a checkpoint would restart (40 backups or twice the whole copy, against 20
+  and once). Before, with another connection committing twice a second: 9 to 21 restarts, 1 to
+  5 checkpoints confirmed during the run, and in two of three runs the backup at the end sent
+  all 1.9 GB. After: no restart, 4 or 5 checkpoints, all as changed pages, and 39 to 75 MB at
+  the end. On a `file://` store that last upload costs a second either way; at the 30 MB/s of the
+  report it is the difference between a minute and two seconds (arithmetic, not measured: no
+  object store was used). Every backup the store lists restores to the database as it was at
+  one moment, after a `kill -9` of the run while it copies, between any two objects of an
+  upload, or in a later checkpoint; the copy a killed backup left staged in
+  `.barca/backups/` is removed by the next one. `barca docs backup`.
 
 ## 0.57.0 (2026-12-05)
 
