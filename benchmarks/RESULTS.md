@@ -549,6 +549,28 @@ inputs alone, 1 phase; `keys` 14.4 s against 9.0 s, 1 phase (the pool was busy 3
 whole time: the bound is the pool, not a barrier); `hard` 5.43 s against 4.25 s, 4 phases.
 `benchmarks/proof_interference`: 0.14 s in both cases.
 
+Calls cut by count (2026-12-05, `benchmarks/phase_barriers` `counted`: `load` over 16 keys
+whose last one takes 4 s, `score` reading it in calls of 4 (`batch=4`), `out` reading `score`
+key for key; steps of 0.25 s, pool 4, `fast` build, Ryzen AI MAX+ 395 at load 20 to 27, 3 runs
+then 3 more of each build): on 0.57.0 (`49c49479`) first step start to last step end took 6.03
+to 6.47 s, of which 1.53 to 1.97 s above the 4.50 s longest chain by declared inputs; with the
+calls cut as their keys' inputs end, 5.27 to 5.38 s and 0.77 to 0.88 s. What is left is the
+pool: the slow key is the last of 16 and starts 0.77 s in, behind the 12 keys before it. The
+other scenarios are unchanged (`chains` 4.25 s, `keys` 14.28 s, `hard` 4.25 s, `wide` 18.9 to
+19.0 s on both builds run in turn, `prep` 3.04 to 3.06 s).
+
+A later phase beside a windowed load (2026-12-05, `late`: `load` over 32 keys whose sixth
+takes 4 s, `join` reading it and `ref` key for key from a later phase, `out` reading `join`;
+steps of 0.25 s, pool 4, `fast` build, same machine at load 60 to 100, `measure.py ... late 3 4
+[8]`, first step start to last step end). Loaded whole, 0.57.0 takes 7.77 to 8.03 s and this
+build 7.67 to 7.98 s. In windows of 8 steps (`BARCA_TEST_LOAD_WINDOW=8`, standing in for a
+dispatch of more than 10,000 steps), 0.57.0 takes 8.62 to 9.17 s over five runs, and 19.99 s in
+a sixth, taken as the machine's (`busy` 1.39): `join` waits for the whole of `load`. This build
+takes 7.28 to 8.24 s over five runs: `join` is loaded when the last window of `load` is, and
+only its key of the slow key waits. The pool bounds both (27.75 s of steps on 4
+workers is 6.9 s). `wide` and `keys` in windows of 4 are the same on both builds (18.9 to
+20.2 s and 14.5 to 14.7 s): their workers are busy either way.
+
 ### The shape of #1160
 
 Measured on 2026-12-04, same machine, 0.56.0 (`22b72c86`, release profile), pool 8, load 5 to

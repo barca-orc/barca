@@ -22,6 +22,39 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   sequence the issue describes (a scheduled step reaching its limit) was fixed in 0.47.1 and
   the share's own moment in 0.52.0; their tests still pass.
 
+### Performance
+
+- **A batched call cut by count starts when the keys up to its last one are done, not when
+  its whole input is (#1192).** With `batch=N` above 1, or `batches_by(f, max_size=N)`, the
+  keys that run are cut into calls in key order, and a key whose input failed is left out
+  first, so it moves every later key up: the calls were therefore formed only once every key
+  of the step's input was over. They are now cut as the run goes. A step that reads its input
+  key for key from a later phase of the plan is loaded beside that input, and each call is
+  formed, and starts, once every key up to its last one is over in the input (within its
+  label, under `max_size`). The calls are the ones a cut made after the whole input gives,
+  with a failed key and with a retried call alike, and so are the keys' run hashes, attempts
+  and reports. `benchmarks/phase_barriers` gains `counted` (16 keys whose last is slow, a step
+  in calls of 4, a step reading it; pool 4, `fast` build, 3 runs each): 6.07 to 6.47 s of
+  steps before and 5.27 to 5.32 s after, against 4.50 s by declared inputs alone; what is left
+  is the pool (the slow key starts behind 12 others). Not changed: a slow *early* key still
+  holds every later call of its step (which call a key is in depends on it); `strict=True`
+  groups still wait for the whole input; and a step that the plan puts in one phase with its
+  input keeps the calls made when it is loaded. A call's id (`b<n>`) is set aside when the
+  step is prepared, so after a failed key an id can be left unused. Also for a step loaded in
+  windows (more than 10,000 steps, #655): a step of a later phase that reads it key for key
+  waited for the whole of it since 0.57.0, and is now loaded beside it once its last window
+  is loaded, in windows of its own, so the coordinator holds no more of the run than before
+  (`late` in windows of 8 steps: 8.6 to 9.2 s of steps before, 7.3 to 8.2 s after, 7.7 to
+  8.0 s loaded whole); a step whose calls are cut by count still waits for a windowed input
+  to be over. And one number is now the same however a run went: a key skipped because its
+  input's key failed is not counted in its step's `partitions.total` in `--json`, whether
+  the failure was known when the step was prepared (it was not counted) or happened while
+  the step was loaded (it was).
+  What each reader of a whole result waits for, and why (`collect()`, `partitions_from`, a
+  sensor's reader), is now a table in `specs/behavior/execution.md`, with a test: a
+  `collect()` waits for every key of what it collects and for nothing else, and a
+  `partitions_from(<partitioned step>)` reader already starts key for key.
+
 ## 0.57.0 (2026-12-05)
 
 ### Features

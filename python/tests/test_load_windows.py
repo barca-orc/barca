@@ -56,22 +56,77 @@ def total(scores: list) -> int:
     return sum(scores)
 """.replace("KEYS", str(KEYS))
 
+# Two steps in chains of their own and one that reads both key for key, so in a later phase
+# than either (#1192): it is loaded beside them, a key starting when its own two inputs are
+# done. `joined` is a call for each key; `counted` is cut by count, by the coordinator.
+LATER = """
+import json
+import pathlib
+import time
+
+from barca import asset, collect, partitions
+
+HERE = pathlib.Path(__file__).parent
+FAILS = json.loads((HERE / "fails.json").read_text())
+RETAILERS = [f"r{i:02}" for i in range(KEYS)]
+
+
+def span(name):
+    with (HERE / "spans.txt").open("a") as f:
+        f.write(f"{name} {time.time()}\\n")
+
+
+@asset(partitions={"retailer": partitions(RETAILERS)})
+def left(retailer: str) -> int:
+    if retailer in FAILS["always"]:
+        raise ValueError("never")
+    if retailer in FAILS["once"]:
+        time.sleep(SLOW)
+    span(f"left[{retailer}]")
+    return int(retailer[1:])
+
+
+@asset(partitions={"retailer": partitions(RETAILERS)})
+def right(retailer: str) -> int:
+    return 100
+
+
+@asset(partitions={"retailer": partitions(RETAILERS)}, inputs={"a": left, "b": right}, batch=1)
+def joined(retailer: list[str], a: dict[str, int], b: dict[str, int]) -> dict:
+    span(f"joined[{retailer[0]}]")
+    return {r: a[r] + b[r] for r in retailer}
+
+
+@asset(partitions={"retailer": partitions(RETAILERS)}, inputs={"a": left, "b": right}, batch=4)
+def counted(retailer: list[str], a: dict[str, int], b: dict[str, int]) -> dict:
+    with (HERE / "calls.txt").open("a") as f:
+        f.write(json.dumps(sorted(retailer)) + "\\n")
+    return {r: a[r] - b[r] for r in retailer}
+
+
+@asset(inputs={"sums": collect(joined), "differences": collect(counted)})
+def total(sums: list, differences: list) -> int:
+    return sum(sums) + sum(differences)
+""".replace("KEYS", str(KEYS))
+SLOW = 4.0
+
 # What differs between two runs of one pipeline whatever they do.
 TIMED = re.compile(r"seconds|elapsed|peak_rss|^run_id$")
 
 
-def run(root: Path, name: str, window: int | None, once=(), always=()) -> dict:
+def run(root: Path, name: str, window: int | None, once=(), always=(), pipeline=PIPELINE) -> dict:
     """Run the pipeline in `root/name`; what the run printed, did and recorded."""
     project = root / name
     project.mkdir()
     (project / "barca.toml").write_text("")
-    (project / "pipeline.py").write_text(PIPELINE)
+    (project / "pipeline.py").write_text(pipeline.replace("SLOW", str(SLOW)))
     (project / "fails.json").write_text(json.dumps({"once": list(once), "always": list(always)}))
     env = clean_env(BARCA_POOL_SIZE="2", BARCA_TRACE_TIMING="1")
     if window:
         env["BARCA_TEST_LOAD_WINDOW"] = str(window)
     proc = barca(project, "get", "total", "pipeline.py", "--json", env=env)
     calls = project / "calls.txt"
+    spans = project / "spans.txt"
     with closing(sqlite3.connect(project / ".barca/metadata.db")) as db:
         rows = db.execute(
             "SELECT node_id, run_hash, status, attempts, artifact_path, artifact_format, "
@@ -89,6 +144,12 @@ def run(root: Path, name: str, window: int | None, once=(), always=()) -> dict:
         "windows": [int(n) for n in re.findall(r"_loaded \((\d+) window", proc.stderr)],
         "progress": re.findall(r"\[barca\] (\d+/\d+ steps)", proc.stderr),
         "calls": sorted(calls.read_text().splitlines()) if calls.exists() else [],
+        "ended": {
+            name: float(at)
+            for name, at in (line.split() for line in spans.read_text().splitlines())
+        }
+        if spans.exists()
+        else {},
         "rows": rows,
         "batches": sorted(b[0] for b in batches),
         "artifacts": {
@@ -116,11 +177,17 @@ def scrub(value):
     return value
 
 
-def same(windowed: dict, whole: dict) -> None:
+def same(windowed: dict, whole: dict, beside: bool = False) -> None:
+    """`beside`: steps of two phases ran at once, and are reported in the order they ended."""
     assert max(whole["windows"]) == 1, whole["windows"]
     assert max(windowed["windows"]) > 2, windowed["windows"]
-    for part in ("code", "progress", "calls", "batches", "rows", "artifacts", "document"):
+    for part in ("code", "progress", "calls", "batches", "rows", "artifacts"):
         assert windowed[part] == whole[part], part
+    documents = [dict(ran["document"]) for ran in (windowed, whole)]
+    if beside:
+        for document in documents:
+            document["steps"] = sorted(document["steps"], key=lambda step: step["id"])
+    assert documents[0] == documents[1]
 
 
 def test_a_run_in_windows_leaves_what_the_run_loaded_whole_does(tmp_path):
@@ -160,3 +227,47 @@ def test_a_key_that_fails_in_one_window_fails_only_what_reads_it(tmp_path):
     document = json.loads(again.stdout)
     assert document["steps_executed"] == 4, document
     assert total(project, document) == sum(2 * i for i in range(KEYS))
+
+
+def test_a_step_of_a_later_phase_starts_beside_a_step_loaded_in_windows(tmp_path):
+    # `left` is slow for one key of its first window, which keeps that window open while the
+    # others are loaded and read. Once the last of them is loaded, every key of `left` is
+    # with the coordinator or recorded, and `joined` is loaded beside it: its other keys are
+    # over before the slow one. With #655 it waited for the whole of `left`.
+    whole = run(tmp_path, "whole", None, once=["r05"], pipeline=LATER)
+    windowed = run(tmp_path, "windowed", 8, once=["r05"], pipeline=LATER)
+    same(windowed, whole, beside=True)
+    assert windowed["code"] == 0, windowed["document"]
+    for ran, at_least in ((whole, 1), (windowed, KEYS // 2)):
+        ended = ran["ended"]
+        early = [
+            name
+            for name, at in ended.items()
+            if name.startswith("joined[") and at < ended["left[r05]"]
+        ]
+        # (A worker takes several keys of a step at a time, and the slow key holds the ones
+        # taken with it: more of them when the step is loaded whole.)
+        assert len(early) >= at_least, sorted(early)
+    # The step itself was loaded in windows too: it holds no more of the run than `left`.
+    assert windowed["windows"][1] > 1, windowed["windows"]
+    # Calls cut by count are cut over one load, so that step waits for `left` as a whole
+    # when `left` is loaded in windows, and is cut the same either way.
+    assert len(windowed["calls"]) == KEYS // 4
+
+
+def test_a_key_that_fails_under_a_step_started_beside_its_windows_fails_what_reads_it(tmp_path):
+    # r03 fails in a window that is read before `joined` is loaded (its key is dropped when
+    # the step is prepared), r37 in one the coordinator still holds (its key is skipped
+    # there). Both are reported as the whole load reports them.
+    whole = run(tmp_path, "whole", None, once=["r05"], always=["r03", "r37"], pipeline=LATER)
+    windowed = run(tmp_path, "windowed", 8, once=["r05"], always=["r03", "r37"], pipeline=LATER)
+    same(windowed, whole, beside=True)
+    assert windowed["code"] == 1
+    statuses = {row[0]: row[2] for row in windowed["rows"]}
+    for key in ("r03", "r37"):
+        assert statuses[f"pipeline.py:left[retailer={key}]"] == "failed"
+        assert f"pipeline.py:joined[retailer={key}]" not in statuses
+    done = [node for node, status in statuses.items() if status == "success"]
+    assert sum(node.startswith("pipeline.py:joined[") for node in done) == KEYS - 2
+    assert sum(node.startswith("pipeline.py:counted[") for node in done) == KEYS - 2
+    assert "pipeline.py:total" not in done

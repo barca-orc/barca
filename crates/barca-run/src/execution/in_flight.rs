@@ -29,12 +29,18 @@ pub(super) struct Batch<'p> {
     /// The windows of that dispatch still to load, in order, with the inputs they are given.
     pub(super) windows: VecDeque<window::Window>,
     pub(super) provided: HashMap<String, dispatch::ProvidedInput>,
+    /// The calls of that dispatch the coordinator cuts as the run goes, handed over with its
+    /// first load: such a dispatch is loaded whole (`plan_calls`).
+    pub(super) deferred: Vec<barca_engine::coordinator::DeferredCalls>,
     /// The nodes with steps in them, and in how many.
     pub(super) later: HashMap<String, usize>,
     /// The nodes of a dispatch loaded in more than one window.
     pub(super) windowed: std::collections::HashSet<String>,
     /// The dispatch in flight computes cached steps again (`Work::Recompute`), not its own.
     pub(super) recompute: bool,
+    /// The dispatch in flight was loaded beside steps it reads, all of them in its first
+    /// window (`window::split_beside`), and that window is loaded.
+    pub(super) apart: bool,
 }
 
 /// One hand-over to the coordinator: its tags, and the nodes of it that are not read yet
@@ -43,6 +49,8 @@ pub(super) struct Batch<'p> {
 pub(super) struct Load {
     tags: Vec<barca_engine::coordinator::Tag>,
     unread: HashMap<String, usize>,
+    /// Its steps read no step of another load: recorded results, and its own steps.
+    apart: bool,
 }
 
 impl<'p> Batch<'p> {
@@ -58,9 +66,11 @@ impl<'p> Batch<'p> {
             load_of: HashMap::new(),
             windows: VecDeque::new(),
             provided: HashMap::new(),
+            deferred: Vec::new(),
             later: HashMap::new(),
             windowed: std::collections::HashSet::new(),
             recompute: false,
+            apart: false,
         }
     }
 
@@ -80,6 +90,7 @@ impl<'p> Batch<'p> {
         self.loads.push(Some(Load {
             tags: tags.iter().map(|(tag, _)| *tag).collect(),
             unread,
+            apart: self.apart,
         }));
         self.held += 1;
         self.open.extend(tags);
@@ -94,6 +105,16 @@ impl<'p> Batch<'p> {
                 .get(&tag)
                 .and_then(|at| self.loads[*at].as_ref())
                 .is_some_and(|load| !load.unread.contains_key(node))
+    }
+
+    /// Whether the steps of the load `tag` is of read no step of another dispatch: a window
+    /// after the first of a dispatch loaded beside what it reads. Nothing of such a load
+    /// waits for a node that is still open to be read.
+    pub(super) fn reads_recorded(&self, tag: barca_engine::coordinator::Tag) -> bool {
+        self.load_of
+            .get(&tag)
+            .and_then(|at| self.loads[*at].as_ref())
+            .is_some_and(|load| load.apart)
     }
 
     /// `tag` was read. Returns its load's tags when it was the last of them, to release, and

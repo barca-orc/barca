@@ -1871,3 +1871,171 @@ fn a_reader_of_a_key_that_already_failed_is_skipped_when_it_is_loaded() {
         vec![id_of(&c, "f:b[k=00001]")]
     );
 }
+
+/// `f:a` loaded alone: `load_deferred` then loads `f:b` (each key reading its key of `f:a`)
+/// beside it, its calls of `size` keys deferred and numbered from 5.
+fn deferred_phase(n: usize) -> (Coordinator, Vec<String>) {
+    let ks = keys(n);
+    let mut c = Coordinator::new();
+    c.load_phase(&partition_stream(&ks, &[("f:a", None)]), &HashMap::new());
+    (c, ks)
+}
+
+fn load_deferred(c: &mut Coordinator, ks: &[String], size: usize) {
+    c.defer_calls(vec![DeferredCalls {
+        size,
+        first_id: 5,
+        members: ks.iter().map(|k| format!("f:b[k={k}]")).collect(),
+    }]);
+    c.require_calls(["f:b".to_string()].into_iter().collect(), 100);
+    c.load_phase(
+        &partition_stream(ks, &[("f:b", Some("f:a"))]),
+        &HashMap::new(),
+    );
+    assert!(c.unassigned_calls().is_empty());
+}
+
+/// #1192: a call of `batch=N` is formed, and starts, when every key up to its last one is
+/// known to run or not: it does not wait for the keys after it.
+#[test]
+fn a_deferred_call_is_formed_when_the_keys_up_to_its_last_are_known() {
+    let (mut c, ks) = deferred_phase(5);
+    let a = drain(&mut c);
+    load_deferred(&mut c, &ks, 2);
+    assert_eq!(c.ready_count(), 0);
+    let done = |c: &mut Coordinator, i: usize| {
+        let id = id_of(c, &a[i]);
+        c.on_item_completed(id);
+    };
+    // The second key alone: the first is not known, so no call can be cut.
+    done(&mut c, 1);
+    assert_eq!(c.ready_count(), 0);
+    assert!(c.take_formed_calls().is_empty());
+    done(&mut c, 0);
+    assert_eq!(drain(&mut c), ["f:b[k=00000]", "f:b[k=00001]"]);
+    assert_eq!(
+        c.take_formed_calls(),
+        [(
+            "b5".to_string(),
+            vec!["f:b[k=00000]".to_string(), "f:b[k=00001]".to_string()]
+        )]
+    );
+    assert!(c.same_call(id_of(&c, "f:b[k=00000]"), id_of(&c, "f:b[k=00001]")));
+    // The third key's input fails: it takes no place, and the fourth waits for a second key.
+    let third = id_of(&c, &a[2]);
+    c.on_item_failed(third, "boom".into(), std::time::Duration::ZERO);
+    done(&mut c, 3);
+    assert_eq!(c.ready_count(), 0);
+    done(&mut c, 4);
+    assert_eq!(drain(&mut c), ["f:b[k=00003]", "f:b[k=00004]"]);
+    assert_eq!(c.call_id(id_of(&c, "f:b[k=00004]")), Some("b6"));
+    assert!(c.was_skipped(id_of(&c, "f:b[k=00002]")));
+}
+
+/// The last call holds what is left, once every key is known.
+#[test]
+fn the_last_deferred_call_holds_the_keys_that_are_left() {
+    let (mut c, ks) = deferred_phase(3);
+    let a = drain(&mut c);
+    load_deferred(&mut c, &ks, 2);
+    for d in &a {
+        let id = id_of(&c, d);
+        c.on_item_completed(id);
+    }
+    assert_eq!(drain(&mut c).len(), 3);
+    let formed = c.take_formed_calls();
+    assert_eq!(formed.len(), 2);
+    assert_eq!(
+        formed[1],
+        ("b6".to_string(), vec!["f:b[k=00002]".to_string()])
+    );
+}
+
+/// Inputs that ended before the reader was loaded count as they ended: done or failed.
+#[test]
+fn deferred_calls_count_inputs_that_were_over_before_the_load() {
+    let (mut c, ks) = deferred_phase(4);
+    let a = drain(&mut c);
+    let first = id_of(&c, &a[0]);
+    c.on_item_failed(first, "boom".into(), std::time::Duration::ZERO);
+    for d in &a[1..3] {
+        let id = id_of(&c, d);
+        c.on_item_completed(id);
+    }
+    load_deferred(&mut c, &ks, 2);
+    // k0 is out, k1 and k2 are a call at once; k3 waits for its input.
+    assert_eq!(drain(&mut c), ["f:b[k=00001]", "f:b[k=00002]"]);
+    let last = id_of(&c, &a[3]);
+    c.on_item_completed(last);
+    assert_eq!(drain(&mut c), ["f:b[k=00003]"]);
+}
+
+/// Whatever order the inputs end in and whichever of them fail, the calls are those of
+/// `group_keys` over the keys that run: what a grouping made after every input was over gives.
+#[test]
+fn deferred_calls_are_the_calls_of_a_grouping_made_after_every_input_was_over() {
+    let n = 7;
+    for size in [2, 3, 7, 9] {
+        for failing in 0u32..(1 << n) {
+            // Two orders: as loaded, and from a different start each time.
+            for rotate in [0, (failing as usize * 3 + 1) % n] {
+                let (mut c, ks) = deferred_phase(n);
+                let a = drain(&mut c);
+                load_deferred(&mut c, &ks, size);
+                for step in 0..n {
+                    let i = (step + rotate) % n;
+                    let id = id_of(&c, &a[i]);
+                    if failing & (1 << i) != 0 {
+                        c.on_item_failed(id, "boom".into(), std::time::Duration::ZERO);
+                    } else {
+                        c.on_item_completed(id);
+                    }
+                }
+                let run: Vec<String> = (0..n)
+                    .filter(|i| failing & (1 << i) == 0)
+                    .map(|i| format!("k={}", ks[i]))
+                    .collect();
+                let expected: Vec<Vec<String>> =
+                    crate::batch::group_keys(&run, &crate::batch::Grouping::Size(size), None)
+                        .unwrap()
+                        .into_iter()
+                        .map(|call| call.iter().map(|&i| format!("f:b[{}]", run[i])).collect())
+                        .collect();
+                let mut formed = c.take_formed_calls();
+                formed.sort();
+                let ids: Vec<String> = (0..expected.len()).map(|i| format!("b{}", 5 + i)).collect();
+                assert_eq!(
+                    formed.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+                    ids
+                );
+                assert_eq!(
+                    formed.into_iter().map(|(_, m)| m).collect::<Vec<_>>(),
+                    expected,
+                    "size {size}, failing {failing:b}, rotated {rotate}"
+                );
+                assert_eq!(drain(&mut c).len(), run.len());
+            }
+        }
+    }
+}
+
+/// A deferred call is a call like any other once formed: its failed keys run again together.
+#[test]
+fn a_deferred_call_retries_its_failed_keys_in_smaller_calls() {
+    let (mut c, ks) = deferred_phase(4);
+    for d in drain(&mut c) {
+        let id = id_of(&c, &d);
+        c.on_item_completed(id);
+    }
+    load_deferred(&mut c, &ks, 4);
+    let b = drain(&mut c);
+    assert_eq!(b.len(), 4);
+    for d in &b {
+        let id = id_of(&c, d);
+        c.on_item_failed(id, "x".into(), std::time::Duration::ZERO);
+    }
+    let again = drain(&mut c);
+    assert_eq!(again.len(), 4);
+    assert_eq!(c.call_id(id_of(&c, &again[0])), Some("b5-retry-0"));
+    assert_eq!(c.call_id(id_of(&c, &again[3])), Some("b5-retry-1"));
+}

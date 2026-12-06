@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 mod calls;
+pub use calls::DeferredCalls;
 mod groups;
 mod load;
 mod outcomes;
@@ -481,6 +482,14 @@ pub struct Coordinator<W = ItemSpec> {
     next_unassigned: u64,
     /// How many calls [`Self::settle_calls`] has settled: the calls of earlier loads.
     calls_settled: usize,
+    /// Groups of keys whose calls are formed as the run goes ([`Self::defer_calls`]), the
+    /// place of each of their keys before it is loaded (display id) and after (item), how
+    /// many groups earlier loads settled, and the calls formed and not yet taken.
+    deferred: Vec<calls::Deferred>,
+    deferred_assign: HashMap<String, (usize, usize)>,
+    deferred_of: HashMap<ItemId, (usize, usize)>,
+    deferred_settled: usize,
+    formed: Vec<(String, Vec<String>)>,
     /// The items of each tag, and how many of them are not terminal yet.
     tag_items: HashMap<Tag, Vec<ItemId>>,
     tag_open: HashMap<Tag, usize>,
@@ -656,6 +665,11 @@ impl<W: Schedulable> Coordinator<W> {
             unassigned: Vec::new(),
             next_unassigned: 0,
             calls_settled: 0,
+            deferred: Vec::new(),
+            deferred_assign: HashMap::new(),
+            deferred_of: HashMap::new(),
+            deferred_settled: 0,
+            formed: Vec::new(),
             tag_items: HashMap::new(),
             tag_open: HashMap::new(),
             closed: Vec::new(),
@@ -672,6 +686,10 @@ impl<W: Schedulable> Coordinator<W> {
 
     /// `id` can run: queued now, or held until the rest of its call can run too.
     fn mark_ready(&mut self, id: ItemId) {
+        // A key whose call is not formed yet waits for the keys before it.
+        if self.resolve_deferred(id, true) {
+            return;
+        }
         let Some(&c) = self.call_of.get(&id) else {
             self.ready.push_back(id);
             return;
@@ -955,6 +973,7 @@ impl<W: Schedulable> Coordinator<W> {
                 self.explicit_skips.remove(&id);
                 self.worker_failures.remove(&id);
                 self.member_gates.remove(&id);
+                self.deferred_of.remove(&id);
                 if let Some(call) = self.call_of.remove(&id) {
                     let call = &mut self.calls[call];
                     call.members = Vec::new();
@@ -962,6 +981,12 @@ impl<W: Schedulable> Coordinator<W> {
                 }
             }
         }
+    }
+
+    /// Whether the step `display` is loaded and not released: an item loaded now that reads
+    /// it waits for it, or takes what it left ([`Self::load_phase`]).
+    pub fn holds(&self, display: &str) -> bool {
+        self.by_display.contains_key(display)
     }
 
     /// The recorded output of `id`, if it finished.
