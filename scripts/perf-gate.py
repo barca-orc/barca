@@ -82,6 +82,15 @@ inspection
           - the process's peak memory under INSPECTION_MAX_KIB, which does not grow with the
             keys: it is below what the expansion holds at this size;
           - timed, a backstop: the wall time under INSPECTION_MAX_MS.
+          Then the code of the last asset is edited, which the compact read cannot answer,
+          and `barca status --json` and `barca get --dry-run --json` are each read by a new
+          process. Both must report every key of the edited asset as one that would run, and:
+          - counted, the one that decides: the prediction held at most INSPECTION_MAX_HELD
+            steps one by one (the sensor here) and decided the keys in windows
+            (`dry run: decided (N keys held, W windows)` in BARCA_TRACE_TIMING's output);
+            holding every key, as before #656, is 40,001;
+          - the process's peak memory under INSPECTION_MAX_PREDICTED_KIB;
+          - timed, the same backstop.
 cold      a cold run over many partition keys (#655): the pipeline of
           benchmarks/incremental_dag (two keyed steps in batched calls of 1,000 keys and one
           step that reads them all) run from scratch at COLD_BASE_KEYS keys and at COLD_KEYS,
@@ -199,11 +208,18 @@ NOOP_POOL = os.environ.get("NOOP_POOL", "4")
 #   0.56.0 peaked at 42 MiB as recorded and 156 MiB with an artifact missing (1.19 GiB at
 #   200,000). The limit is the 32 MiB page cache one read connection had until #656;
 # - inspection, timed: 0.2-0.3 s there for either read; the limit is for a slow runner and
-#   fails a read that is several times slower, not one that is 20% slower.
+#   fails a read that is several times slower, not one that is 20% slower;
+# - inspection after a code edit, counted: 1 step held (the sensor) and 16 windows in either
+#   read; a prediction that holds every key registers 40,001;
+# - inspection after a code edit, memory: 24-27 MiB for `status` and 39-42 MiB for the dry
+#   run (release and `fast` builds, 2026-12-05); 0.57.0 peaked at 84 and 107 MiB (735 and
+#   766 MiB at 200,000 keys an asset, where the change peaks at 45 and 77).
 INSPECTION_KEYS = int(os.environ.get("INSPECTION_KEYS", "20000"))
 INSPECTION_POOL = os.environ.get("INSPECTION_POOL", "4")
 INSPECTION_MAX_KIB = int(os.environ.get("INSPECTION_MAX_KIB", "32768"))
 INSPECTION_MAX_MS = float(os.environ.get("INSPECTION_MAX_MS", "3000"))
+INSPECTION_MAX_HELD = int(os.environ.get("INSPECTION_MAX_HELD", "16"))
+INSPECTION_MAX_PREDICTED_KIB = int(os.environ.get("INSPECTION_MAX_PREDICTED_KIB", "65536"))
 # - cold: between 5,000 and 50,000 keys (10,001 and 100,001 steps) the coordinator's peak
 #   grows by 3.03-3.17 KiB a step with the `release` build on the reference machine, and by
 #   4.62-4.76 with 0.56.0, which handed every key of a step to the coordinator at once and
@@ -744,7 +760,12 @@ def inspection(binary: str) -> tuple[bool, dict]:
     row = {
         "check": "inspection",
         "keys": keys,
-        "limits": {"peak_kib": INSPECTION_MAX_KIB, "wall_ms": INSPECTION_MAX_MS},
+        "limits": {
+            "peak_kib": INSPECTION_MAX_KIB,
+            "wall_ms": INSPECTION_MAX_MS,
+            "keys_held": INSPECTION_MAX_HELD,
+            "predicted_peak_kib": INSPECTION_MAX_PREDICTED_KIB,
+        },
     }
     with tempfile.TemporaryDirectory(prefix="barca-perf-inspection-") as directory:
         project = Path(directory)
@@ -765,12 +786,13 @@ def inspection(binary: str) -> tuple[bool, dict]:
             assert json.loads(done.stdout)["steps_executed"] == steps, done.stdout[-2000:]
         row["seed_seconds"] = round(time.perf_counter() - start, 1)
 
-        def read() -> tuple[dict, str, float, int]:
-            """One `barca status --json` by a new process: its answer, its trace, its wall
-            time in ms and its peak memory in KiB."""
+        def read(*command: str) -> tuple[dict, str, float, int]:
+            """One command (`barca status --json` unless given) by a new process: its
+            answer, its trace, its wall time in ms and its peak memory in KiB."""
+            command = command or ("status", "pipeline.py", "--json")
             start = time.perf_counter()
             done = subprocess.run(
-                [sys.executable, "-S", "-c", MEASURED, binary, "status", "pipeline.py", "--json"],
+                [sys.executable, "-S", "-c", MEASURED, binary, *command],
                 cwd=project,
                 env=env,
                 capture_output=True,
@@ -794,6 +816,12 @@ def inspection(binary: str) -> tuple[bool, dict]:
         assert len(artifacts) == keys, f"{len(artifacts)} artifacts of `scored`"
         artifacts[keys // 2].unlink()
         missing = read()
+        # The code of the last asset edited: the compact read cannot answer, and the
+        # prediction decides the keys a window at a time.
+        source = project / "pipeline.py"
+        source.write_text(source.read_text().replace('["value"] * 2', '["value"] * 3'))
+        edited = read()
+        dry_run = read("get", "pipeline.py", "--dry-run", "--json")
     expected = (
         {"cleaned": [keys, keys, 0], "scored": [keys, keys, 0]},
         {"cleaned": [keys, keys, 0], "scored": [keys, keys - 1, 1]},
@@ -805,10 +833,36 @@ def inspection(binary: str) -> tuple[bool, dict]:
     if found != expected:
         row["error"] = f"[total, cached, missing] {found}, expected {expected}"
         return False, row
+    # After the edit: every key of `scored` would run, and no key was held to say so.
+    predicted = (edited, dry_run)
+    row["predicted_wall_ms"] = [round(r[2], 1) for r in predicted]
+    row["predicted_peak_kib"] = [r[3] for r in predicted]
+    held = [
+        re.search(r"dry run: decided \((\d+) keys held, (\d+) windows\)", r[1])
+        for r in predicted
+    ]
+    if not all(held):
+        row["error"] = "a prediction after a code edit did not say what it held"
+        return False, row
+    row["keys_held"] = [int(found[1]) for found in held]
+    row["windows"] = [int(found[2]) for found in held]
+    by_name = {node["name"]: node.get("partitions") or {} for node in edited[0]["nodes"]}
+    steps = {step["id"].rsplit(":", 1)[-1]: step.get("partitions") or {} for step in dry_run[0]["steps"]}
+    found = (
+        [by_name["cleaned"].get("cached"), by_name["scored"].get("cached")],
+        [steps["cleaned"].get("cached"), steps["scored"].get("will_run")],
+    )
+    if found != ([keys, 0], [keys, keys]):
+        row["error"] = f"after the edit {found}, expected {([keys, 0], [keys, keys])}"
+        return False, row
     ok = (
         not any(row["expanded"])
         and max(row["peak_kib"]) < INSPECTION_MAX_KIB
         and max(row["wall_ms"]) < INSPECTION_MAX_MS
+        and max(row["keys_held"]) <= INSPECTION_MAX_HELD
+        and min(row["windows"]) > 0
+        and max(row["predicted_peak_kib"]) < INSPECTION_MAX_PREDICTED_KIB
+        and max(row["predicted_wall_ms"]) < INSPECTION_MAX_MS
     )
     return ok, row
 

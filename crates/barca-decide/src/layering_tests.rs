@@ -23,6 +23,9 @@ const ROWS: &[&[&str]] = &[
     &["plan_reasons", "recover", "schedule"],
     // The compact status prediction, which marks a missing artifact as `recover` does.
     &["inspection"],
+    // A partitioned node predicted a window of keys at a time, with what `recover` computes
+    // again followed by key position.
+    &["stream"],
     // What a run would do (the dry run).
     &["predict"],
 ];

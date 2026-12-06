@@ -220,6 +220,67 @@ pub fn report_for(
     r
 }
 
+/// The dry-run report line [`report_for`] builds for a chunk of a partitioned node's keys
+/// decided with no refresh, from counts instead of the keys: `run` when every key runs
+/// whatever the cache holds ([`Decision::Run`]), else `cached` keys served from cache and
+/// `missing` that run ([`Decision::Partitioned`]). `listed` is the least of the keys that run
+/// ([`key_preview`]). `step` is the node's step; the keys it holds are not read.
+pub(crate) fn report_for_keys(
+    dag: &Dag,
+    step: &barca_compile::planner::StreamStep,
+    run: Option<&RunReason>,
+    cached: usize,
+    missing: usize,
+    listed: Vec<String>,
+) -> StepReport {
+    let base_id = step.step_id.base_id();
+    let mut r = StepReport {
+        id: base_id.to_string(),
+        kind: kind_str(dag.get_node(base_id).map(|n| n.kind())),
+        env: env_report(dag, base_id),
+        undeclared_env: dag
+            .get_node(base_id)
+            .map(|n| n.undeclared_env())
+            .filter(|names| !names.is_empty()),
+        ..Default::default()
+    };
+    let verdict = match run {
+        Some(reason) => {
+            r.reason = Some(reason.code().to_string());
+            r.detail = Some(reason.detail());
+            r.partitions = Some(PartitionSummary {
+                total: missing,
+                cached: 0,
+                will_run: missing,
+                will_run_keys: listed,
+                changed: None,
+            });
+            "run"
+        }
+        None => {
+            r.partitions = Some(PartitionSummary {
+                total: cached + missing,
+                cached,
+                will_run: missing,
+                will_run_keys: listed,
+                changed: None,
+            });
+            if missing > 0 {
+                let reason = RunReason::NotMaterialized;
+                r.reason = Some(reason.code().to_string());
+                r.detail = Some(reason.detail());
+            }
+            match (cached == 0, missing == 0) {
+                (_, true) => StepStatus::Cached.as_str(),
+                (true, false) => "run",
+                (false, false) => StepStatus::Partial.as_str(),
+            }
+        }
+    };
+    r.action = Some(verdict.to_string());
+    r
+}
+
 /// What another run of the same server computed while this run waited for it (#654), as this
 /// run reports it: a cache hit. `display_id` is the step (with its partition key), `artifact`
 /// where its result is. Adjusts the report of its node made when the step was decided.
