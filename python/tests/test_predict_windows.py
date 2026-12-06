@@ -127,9 +127,7 @@ def scrub(value):
 
 def read(project: Path, args: tuple[str, ...], pool: str, window: str) -> tuple[dict, int]:
     """One command; its document and the windows it decided keys in."""
-    env = clean_env(
-        BARCA_POOL_SIZE=pool, BARCA_TRACE_TIMING="1", BARCA_TEST_PREDICT_WINDOW=window
-    )
+    env = clean_env(BARCA_POOL_SIZE=pool, BARCA_TRACE_TIMING="1", BARCA_TEST_PREDICT_WINDOW=window)
     proc = barca(project, *args, env=env)
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
     assert "windows stopped" not in proc.stderr, proc.stderr[-4000:]

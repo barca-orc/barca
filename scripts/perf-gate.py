@@ -838,8 +838,7 @@ def inspection(binary: str) -> tuple[bool, dict]:
     row["predicted_wall_ms"] = [round(r[2], 1) for r in predicted]
     row["predicted_peak_kib"] = [r[3] for r in predicted]
     held = [
-        re.search(r"dry run: decided \((\d+) keys held, (\d+) windows\)", r[1])
-        for r in predicted
+        re.search(r"dry run: decided \((\d+) keys held, (\d+) windows\)", r[1]) for r in predicted
     ]
     if not all(held):
         row["error"] = "a prediction after a code edit did not say what it held"
@@ -847,7 +846,9 @@ def inspection(binary: str) -> tuple[bool, dict]:
     row["keys_held"] = [int(found[1]) for found in held]
     row["windows"] = [int(found[2]) for found in held]
     by_name = {node["name"]: node.get("partitions") or {} for node in edited[0]["nodes"]}
-    steps = {step["id"].rsplit(":", 1)[-1]: step.get("partitions") or {} for step in dry_run[0]["steps"]}
+    steps = {
+        step["id"].rsplit(":", 1)[-1]: step.get("partitions") or {} for step in dry_run[0]["steps"]
+    }
     found = (
         [by_name["cleaned"].get("cached"), by_name["scored"].get("cached")],
         [steps["cleaned"].get("cached"), steps["scored"].get("will_run")],

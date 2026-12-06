@@ -1591,10 +1591,10 @@ pub enum CachePolicy {
 pub use barca_store::store_sync::BLOCKED_ARTIFACT_PATH;
 
 mod step_report;
+pub(crate) use step_report::report_for_keys;
 pub use step_report::{
     computed_by_another_run, env_report, merge_partition_reports, report_for, stale_warning,
 };
-pub(crate) use step_report::report_for_keys;
 
 impl CachePolicy {
     /// Bind the refresh to the original durable request, never to an attempt's start.

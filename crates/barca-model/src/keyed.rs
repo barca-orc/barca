@@ -227,7 +227,9 @@ impl<'de> serde::de::Visitor<'de> for DigestSource {
     ) -> Result<SourceDigests, M::Error> {
         let mut out = SourceDigests::default();
         let mut values = Vec::new();
-        while let Some((key, raw)) = map.next_entry::<std::borrow::Cow<'de, str>, Box<RawValue>>()? {
+        while let Some((key, raw)) =
+            map.next_entry::<std::borrow::Cow<'de, str>, Box<RawValue>>()?
+        {
             let value: Value = serde_json::from_str(raw.get())
                 .map_err(|e| serde::de::Error::custom(format!("its JSON cannot be read: {e}")))?;
             let mut text = String::new();
@@ -435,9 +437,21 @@ mod tests {
                 "{text}"
             );
         }
-        assert!(!read_source_digests(r#"["a", "b"]"#).unwrap().has_repeated_key());
-        assert!(read_source_digests(r#"["a", "b", "a"]"#).unwrap().has_repeated_key());
-        assert!(read_source_digests(r#"{"a": 1, "b": 2, "a": 3}"#).unwrap().has_repeated_key());
+        assert!(
+            !read_source_digests(r#"["a", "b"]"#)
+                .unwrap()
+                .has_repeated_key()
+        );
+        assert!(
+            read_source_digests(r#"["a", "b", "a"]"#)
+                .unwrap()
+                .has_repeated_key()
+        );
+        assert!(
+            read_source_digests(r#"{"a": 1, "b": 2, "a": 3}"#)
+                .unwrap()
+                .has_repeated_key()
+        );
     }
 
     #[test]

@@ -188,7 +188,12 @@ fn digest_of(hash: &str) -> Option<[u8; 32]> {
 /// `None` when the plan has no such node or one of them is not so: the prediction then holds
 /// every key, as it did before.
 pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
-    let steps = || plan.phases.iter().flat_map(|p| &p.streams).flat_map(|s| &s.steps);
+    let steps = || {
+        plan.phases
+            .iter()
+            .flat_map(|p| &p.streams)
+            .flat_map(|s| &s.steps)
+    };
     let mut class: HashMap<&str, (&String, &String)> = HashMap::new();
     let mut plain: HashSet<&str> = HashSet::new();
     let mut keyed: HashSet<&str> = HashSet::new();
@@ -220,7 +225,11 @@ pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
             return None;
         }
     }
-    if class.is_empty() || class.keys().any(|base| plain.contains(base) || keyed.contains(base)) {
+    if class.is_empty()
+        || class
+            .keys()
+            .any(|base| plain.contains(base) || keyed.contains(base))
+    {
         return None;
     }
     for step in steps() {
@@ -543,10 +552,7 @@ impl Streamed {
         // Stable: the chunks of one node stay in stream order.
         order.sort_by_key(|&i| ranks[i]);
         let mut slots: Vec<Option<Item<'p>>> = items.drain(..).map(Some).collect();
-        order
-            .into_iter()
-            .filter_map(|i| slots[i].take())
-            .collect()
+        order.into_iter().filter_map(|i| slots[i].take()).collect()
     }
 
     /// Before `range` of `base` is decided: put the run hashes it is hashed against, the same
@@ -773,7 +779,11 @@ pub(crate) async fn recompute(
         whole.sort();
         whole.dedup();
         for base in whole {
-            let Some(total) = streamed.nodes.get(&base).filter(|n| !n.checked).map(Node::len)
+            let Some(total) = streamed
+                .nodes
+                .get(&base)
+                .filter(|n| !n.checked)
+                .map(Node::len)
             else {
                 continue;
             };
@@ -837,7 +847,12 @@ pub(crate) async fn recompute(
             let Some(node) = streamed.nodes.get(&base) else {
                 continue;
             };
-            let mut inputs: Vec<&str> = node.template.inputs.values().map(|up| base_of(up)).collect();
+            let mut inputs: Vec<&str> = node
+                .template
+                .inputs
+                .values()
+                .map(|up| base_of(up))
+                .collect();
             inputs.sort();
             inputs.dedup();
             for up in inputs {
@@ -894,8 +909,7 @@ pub(crate) async fn recompute(
             .map(|(_, rest)| rest.strip_suffix(']').unwrap_or(rest))
             .unwrap_or_default();
         let keys: Vec<String> = mark.keys.into_iter().filter(|k| k != suffix).collect();
-        applied +=
-            recover::mark_recomputed_keys(steps, &base, mark.count - 1, &keys, was_evicted);
+        applied += recover::mark_recomputed_keys(steps, &base, mark.count - 1, &keys, was_evicted);
         summary.cached = summary.cached.saturating_sub(applied);
         summary.will_run += applied;
     }

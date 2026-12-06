@@ -214,9 +214,7 @@ def seed(args: argparse.Namespace) -> None:
         store.mkdir()
         config = f'[remote]\nuri = "file://{store}"\n'
     (project / "barca.toml").write_text(config)
-    (project / "versions.json").write_text(
-        json.dumps({f"r{i:06d}": 1 for i in range(args.keys)})
-    )
+    (project / "versions.json").write_text(json.dumps({f"r{i:06d}": 1 for i in range(args.keys)}))
     header(args.bin, project)
     # The second run changes nothing and records what a compact read is answered from: it
     # runs the sensor, and in `mixed` whatever always runs.

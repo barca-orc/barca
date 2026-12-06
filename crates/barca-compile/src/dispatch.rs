@@ -255,23 +255,37 @@ pub fn expand_pending_partitions_filtered(
                     failure = Some(no_source_output(source_name));
                     break;
                 };
-                let entry = read.entry((base.clone(), dim.clone(), source_id.clone())).or_insert_with(|| {
-                    let oref = source_output(all_outputs, &source_id, source_name)?;
-                    if let Some((count, source)) = project(&base, dim, &source_id) {
-                        return match source {
-                            SourceKeys::List(keys) => Ok((oref.path.clone(), count, Arc::new(keys), None)),
-                            SourceKeys::Keyed(keys, hashes) => Ok((oref.path.clone(), count, Arc::new(keys), Some(Arc::new(hashes)))),
-                        };
-                    }
-                    let text = source_text(oref, source_name)?;
-                    match barca_model::keyed::read_source(&text) {
-                        Ok(SourceKeys::List(keys)) => Ok((oref.path.clone(), keys.len(), Arc::new(keys), None)),
-                        Ok(SourceKeys::Keyed(keys, hashes)) => {
-                            Ok((oref.path.clone(), keys.len(), Arc::new(keys), Some(Arc::new(hashes))))
+                let entry = read
+                    .entry((base.clone(), dim.clone(), source_id.clone()))
+                    .or_insert_with(|| {
+                        let oref = source_output(all_outputs, &source_id, source_name)?;
+                        if let Some((count, source)) = project(&base, dim, &source_id) {
+                            return match source {
+                                SourceKeys::List(keys) => {
+                                    Ok((oref.path.clone(), count, Arc::new(keys), None))
+                                }
+                                SourceKeys::Keyed(keys, hashes) => Ok((
+                                    oref.path.clone(),
+                                    count,
+                                    Arc::new(keys),
+                                    Some(Arc::new(hashes)),
+                                )),
+                            };
                         }
-                        Err(why) => Err(source_unreadable(source_name, &why)),
-                    }
-                });
+                        let text = source_text(oref, source_name)?;
+                        match barca_model::keyed::read_source(&text) {
+                            Ok(SourceKeys::List(keys)) => {
+                                Ok((oref.path.clone(), keys.len(), Arc::new(keys), None))
+                            }
+                            Ok(SourceKeys::Keyed(keys, hashes)) => Ok((
+                                oref.path.clone(),
+                                keys.len(),
+                                Arc::new(keys),
+                                Some(Arc::new(hashes)),
+                            )),
+                            Err(why) => Err(source_unreadable(source_name, &why)),
+                        }
+                    });
                 match entry {
                     Err(why) => {
                         failure = Some(why.clone());

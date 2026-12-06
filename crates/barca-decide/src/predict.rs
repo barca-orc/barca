@@ -13,8 +13,8 @@ use crate::cache::{
 };
 use crate::freshness::{Planned, pin_manual};
 use crate::recover;
-use crate::stream::{self, Item, Needs, Streamed};
 use crate::sizing::{planned_weights, sizing_for, warn_over_capacity};
+use crate::stream::{self, Item, Needs, Streamed};
 use barca_compile::dispatch;
 use barca_compile::planner::{Phase, ResourceConfig};
 use barca_compile::targets::{
@@ -1182,8 +1182,7 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
             ctx.summary.unknown += 1;
         }
         let mut expanded = expansion.phase;
-        if let (Some(narrowing), Some(phase)) = (ctx.narrowing.as_deref_mut(), expanded.as_mut())
-        {
+        if let (Some(narrowing), Some(phase)) = (ctx.narrowing.as_deref_mut(), expanded.as_mut()) {
             narrowing.narrow_projected(phase, &expansion.key_counts);
         }
         let phase_ref = expanded.as_ref().unwrap_or(&ready);
@@ -1213,9 +1212,12 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
         Some(streamed) => streamed.take_needs(ctx.all_outputs),
         None => Needs::default(),
     };
-    needs.paths.extend(recover::input_paths(
-        &dispatch::build_provided_inputs(&running, ctx.all_outputs),
-    ));
+    needs
+        .paths
+        .extend(recover::input_paths(&dispatch::build_provided_inputs(
+            &running,
+            ctx.all_outputs,
+        )));
     if let Some(streamed) = ctx.stream.as_deref() {
         let steps = || running.streams.iter().flat_map(|s| &s.steps);
         needs
@@ -1273,12 +1275,8 @@ async fn predict_streamed_with(
         match streamed.expand(ctx.dag, step, ctx.all_outputs)? {
             Ok(()) => expanded.push(base.to_string()),
             Err(message) => {
-                ctx.steps.push(unknown_report(
-                    ctx.dag,
-                    base,
-                    "partitions_unknown",
-                    message,
-                ));
+                ctx.steps
+                    .push(unknown_report(ctx.dag, base, "partitions_unknown", message));
                 ctx.unknown_ids
                     .insert(base.to_string(), "partitions_unknown");
                 ctx.summary.unknown += 1;
@@ -1398,7 +1396,8 @@ async fn predict_chunk(
             Some(node) => node.window_step(window.clone()),
             None => return Err(streamed.stop("a chunk of a node whose keys were not read")),
         };
-        let (step, decision) = decide_step(ctx.dag, ctx.policy, ctx.cache, ctx.state, &step).await?;
+        let (step, decision) =
+            decide_step(ctx.dag, ctx.policy, ctx.cache, ctx.state, &step).await?;
         match decision {
             Decision::Run(reason) => {
                 found.missing += window.len();
