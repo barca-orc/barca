@@ -45,13 +45,13 @@ import time
 
 from barca import asset, partitions
 
-KEYS = [f"k{{i:06d}}" for i in range({keys})]
+KEYS = [f"k{i:06d}" for i in range(__KEY_COUNT__)]
 
 
-@asset(partitions={{"k": partitions(KEYS)}})
+@asset(partitions={"k": partitions(KEYS)})
 def part(k: str) -> dict:
     time.sleep(0.02)
-    return {{"k": k}}
+    return {"k": k}
 """
 
 TIMING = re.compile(r"\[timing\] metadata backup (\w+): (.*)")
@@ -106,7 +106,7 @@ def main() -> None:
         root, store = work / f"p{size}", work / f"store{size}"
         root.mkdir()
         store.mkdir()
-        (root / "pipeline.py").write_text(PIPELINE.format(keys=a.keys))
+        (root / "pipeline.py").write_text(PIPELINE.replace("__KEY_COUNT__", str(a.keys)))
         (root / "barca.toml").write_text(
             f'[remote]\nuri = "file://{store}"\n[cache]\nmetadata_max_size = "off"\n'
         )
