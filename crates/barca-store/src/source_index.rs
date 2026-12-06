@@ -37,6 +37,22 @@ fn scratch(error: impl std::fmt::Display) -> BarcaError {
     BarcaError::Other(format!("prediction source scratch: {error}"))
 }
 
+fn decode(row: libsql::Row) -> Result<Entry, BarcaError> {
+    let digest = match row.get_value(1).map_err(scratch)? {
+        libsql::Value::Null => None,
+        libsql::Value::Blob(bytes) => Some(
+            bytes
+                .try_into()
+                .map_err(|_| scratch("invalid value digest"))?,
+        ),
+        _ => return Err(scratch("invalid value digest type")),
+    };
+    Ok(Entry {
+        key: String::from_utf8(row.get::<Vec<u8>>(0).map_err(scratch)?).map_err(scratch)?,
+        digest,
+    })
+}
+
 impl SourceIndex {
     /// A source error is the inner result; scratch storage errors are infrastructure errors.
     /// All libSQL operations here use the local core backend. Its futures perform local
@@ -123,6 +139,31 @@ impl SourceIndex {
         self.repeated
     }
 
+    /// Read one entry without replacing the sequential read window. A compound domain
+    /// can address one snapshot along slow and fast axes without page-window thrashing.
+    pub fn point_entry(&self, at: usize) -> Result<Entry, BarcaError> {
+        if at >= self.len {
+            return Err(scratch("entry outside source"));
+        }
+        let state = self.state.lock().map_err(scratch)?;
+        if at >= state.start && at - state.start < state.entries.len() {
+            return Ok(state.entries[at - state.start].clone());
+        }
+        block_on(async {
+            let mut rows = state
+                .connection
+                .query("SELECT key, digest FROM entries WHERE id = ?1", [at as i64])
+                .await
+                .map_err(scratch)?;
+            let row = rows
+                .next()
+                .await
+                .map_err(scratch)?
+                .ok_or_else(|| scratch("source index entry absent"))?;
+            decode(row)
+        })
+    }
+
     /// One entry in artifact order. The cache is replaced, never accumulated by node/window.
     pub fn entry(&self, at: usize) -> Result<Entry, BarcaError> {
         if at >= self.len {
@@ -143,20 +184,7 @@ impl SourceIndex {
                     .map_err(scratch)?;
                 let mut entries = Vec::new();
                 while let Some(row) = rows.next().await.map_err(scratch)? {
-                    let digest = match row.get_value(1).map_err(scratch)? {
-                        libsql::Value::Null => None,
-                        libsql::Value::Blob(bytes) => Some(
-                            bytes
-                                .try_into()
-                                .map_err(|_| scratch("invalid value digest"))?,
-                        ),
-                        _ => return Err(scratch("invalid value digest type")),
-                    };
-                    entries.push(Entry {
-                        key: String::from_utf8(row.get::<Vec<u8>>(0).map_err(scratch)?)
-                            .map_err(scratch)?,
-                        digest,
-                    });
+                    entries.push(decode(row)?);
                 }
                 Ok::<_, BarcaError>(entries)
             })?;
@@ -174,6 +202,30 @@ impl SourceIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_shared_axes_do_not_replace_the_fast_axis_read_window() {
+        let keys = (0..5000).map(|i| format!("key-{i}")).collect::<Vec<_>>();
+        let index = std::sync::Arc::new(
+            SourceIndex::read(serde_json::to_vec(&keys).unwrap().as_slice())
+                .unwrap()
+                .unwrap(),
+        );
+        let domain = crate::source_domain::SourceDomain::new(vec![
+            ("a".into(), index.clone()),
+            ("z".into(), index.clone()),
+        ])
+        .unwrap();
+        index.entry(4321).unwrap();
+        for row in 0..20 {
+            assert_eq!(
+                domain.entry(0, row * 5000 + 4321).unwrap().key,
+                format!("key-{row}")
+            );
+            assert_eq!(index.state.lock().unwrap().start, 4096);
+        }
+        assert!(index.point_entry(index.len()).is_err());
+    }
 
     #[tokio::test]
     async fn a_large_source_is_indexed_in_order_with_bounded_read_windows() {

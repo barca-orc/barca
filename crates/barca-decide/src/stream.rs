@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How many keys of a node are decided together. One window's keys, ids, run hashes and
-/// cached outputs are held at a time: about 6 MB at this size.
+/// cached outputs are held at a time: about 6 MB for one dimension at this size.
 pub const WINDOW: usize = 4096;
 
 /// Mutable membership is private until frozen behind Arc for recovery readers.
@@ -45,15 +45,9 @@ pub(crate) struct Node {
     /// The expanded step without its keys: its inputs as an expansion leaves them (a dict
     /// source that passes each key its value is no longer an input).
     template: StreamStep,
-    dim: String,
-    source_id: String,
-    /// The source's artifact.
-    path: String,
-    /// The parameter a dict source's value is passed as ([`KeyedSource::param`]).
-    param: Option<String>,
-    /// The keys, in the source's order: position `i` is the same key in every node that
-    /// shares them.
-    keys: Arc<barca_store::source_index::SourceIndex>,
+    /// Sorted dimensions and source snapshots; product keys are read by ordinal.
+    keys: barca_store::source_domain::SourceDomain,
+    bindings: Vec<Binding>,
     /// Each key's run hash, once decided.
     digests: barca_store::digest_slots::DigestSlice,
     /// The keys whose cached result a run would compute again: their artifact is gone and
@@ -66,6 +60,13 @@ pub(crate) struct Node {
     refreshed: RootSlots,
     /// Every cached artifact of the node was looked for: what is gone is in `lost`.
     checked: bool,
+}
+
+/// The value binding for one dimension, in the domain's sorted dimension order.
+struct Binding {
+    source_id: String,
+    path: String,
+    param: Option<String>,
 }
 
 /// Zero is absent; other codes index roots from this node's fixed upstream graph.
@@ -141,22 +142,13 @@ impl Node {
         self.keys.len()
     }
 
-    fn base(&self) -> &str {
-        self.template.step_id.base_id()
-    }
-
     /// `dim=key` of position `i`: what a report lists.
     pub(crate) fn suffix(&self, i: usize) -> Result<String, BarcaError> {
-        Ok(format!("{}={}", self.dim, self.keys.entry(i)?.key))
+        Ok(self.keys.key(i)?.suffix())
     }
 
     pub(crate) fn id(&self, i: usize) -> Result<String, BarcaError> {
-        Ok(format!(
-            "{}[{}={}]",
-            self.base(),
-            self.dim,
-            self.keys.entry(i)?.key
-        ))
+        Ok(self.keys.key(i)?.display_id(&self.template.step_id.base))
     }
 
     /// Match the same parsed display ids as full-domain refresh validation, one at a time.
@@ -178,35 +170,38 @@ impl Node {
         &self,
         range: std::ops::Range<usize>,
     ) -> Result<StreamStep, BarcaError> {
-        let entries = range
-            .map(|i| self.keys.entry(i))
-            .collect::<Result<Vec<_>, _>>()?;
-        let hashes = if self.param.is_some() && self.keys.is_keyed() {
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    Some((entry.key.clone(), barca_model::hash::hex(&entry.digest?)))
-                })
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        let keys = entries
-            .into_iter()
-            .map(|entry| PartitionKey::from_iter([(self.dim.clone(), entry.key)]))
+        let mut hashes = vec![HashMap::new(); self.bindings.len()];
+        let mut keys = Vec::with_capacity(range.len());
+        for position in range {
+            let mut values = Vec::with_capacity(self.bindings.len());
+            for (at, (dim, _)) in self.keys.dimensions().enumerate() {
+                let entry = self.keys.entry(at, position)?;
+                if self.bindings[at].param.is_some()
+                    && let Some(digest) = entry.digest
+                {
+                    hashes[at].insert(entry.key.clone(), barca_model::hash::hex(&digest));
+                }
+                values.push((dim.to_string(), entry.key));
+            }
+            keys.push(PartitionKey::from_iter(values));
+        }
+        let sources: Vec<KeyedSource> = self
+            .keys
+            .dimensions()
+            .enumerate()
+            .filter(|(_, (_, source))| source.is_keyed())
+            .map(|(at, (dim, _))| KeyedSource {
+                dim: dim.to_string(),
+                source_id: self.bindings[at].source_id.clone(),
+                path: self.bindings[at].path.clone(),
+                param: self.bindings[at].param.clone(),
+                hashes: Arc::new(std::mem::take(&mut hashes[at])),
+            })
             .collect();
         let mut step = self.template.with_keys(keys);
         step.keyed = StepKeyed {
             order: None,
-            sources: self.keys.is_keyed().then(|| {
-                Arc::new(vec![KeyedSource {
-                    dim: self.dim.clone(),
-                    source_id: self.source_id.clone(),
-                    path: self.path.clone(),
-                    param: self.param.clone(),
-                    hashes: Arc::new(hashes),
-                }])
-            }),
+            sources: (!sources.is_empty()).then(|| Arc::new(sources)),
             is_source: self.template.keyed.is_source,
             no_keys: self.keys.is_empty(),
         };
@@ -239,10 +234,10 @@ fn digest_of(hash: &str) -> Option<[u8; 32]> {
 /// The nodes of `plan` a prediction decides a window at a time: every node whose keys come
 /// from a `partitions_from` source, when each of them
 ///
-/// - has one dimension, is an asset or a task, and is neither `cutoff=True` nor one whose
+/// - takes all dimensions from sources, is an asset or a task, and is neither `cutoff=True` nor one whose
 ///   output is folded into what reads it (what such a node hands its readers depends on
 ///   every key's decision);
-/// - reads only unpartitioned nodes and nodes of the same dimension and source, whose same
+/// - reads only unpartitioned nodes and nodes of the same dimensions and sources, whose same
 ///   key it then reads;
 /// - is read only by such nodes and by unpartitioned ones (a `collect()`, which is hashed
 ///   against every key: [`Streamed::hold_all`]).
@@ -256,7 +251,7 @@ pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
             .flat_map(|p| &p.streams)
             .flat_map(|s| &s.steps)
     };
-    let mut class: HashMap<&str, (&String, &String)> = HashMap::new();
+    let mut class: HashMap<&str, Vec<(&String, &String)>> = HashMap::new();
     let mut plain: HashSet<&str> = HashSet::new();
     let mut keyed: HashSet<&str> = HashSet::new();
     for step in steps() {
@@ -270,11 +265,9 @@ pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
             continue;
         }
         let node = dag.get_node(base)?;
-        let mut dims = step.pending_partitions.iter();
-        let (Some(dim), None) = (dims.next(), dims.next()) else {
-            return None;
-        };
-        if node.decl.partitions.len() != 1
+        let mut dims: Vec<_> = step.pending_partitions.iter().collect();
+        dims.sort();
+        if node.decl.partitions.len() != dims.len()
             || !matches!(node.kind(), NodeKind::Asset | NodeKind::Task)
             || crate::cache::is_cutoff(dag, base)
             || crate::cache::folds_output(dag, base)
@@ -283,7 +276,10 @@ pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
         {
             return None;
         }
-        if class.insert(base, dim).is_some_and(|other| other != dim) {
+        if class
+            .insert(base, dims.clone())
+            .is_some_and(|other| other != dims)
+        {
             return None;
         }
     }
@@ -486,70 +482,80 @@ impl Streamed {
         all_outputs: &HashMap<String, OutputRef>,
     ) -> Result<Result<(), String>, BarcaError> {
         let base = step.step_id.base_id().to_string();
-        let Some((dim, source_name)) = step.pending_partitions.iter().next() else {
+        if step.pending_partitions.is_empty() {
             return Err(self.stop("a step with no pending dimension"));
-        };
-        let Some(source_id) = dispatch::partition_source_id(dag, all_outputs, &base, source_name)
-        else {
-            return Ok(Err(dispatch::no_source_output(source_name)));
-        };
-        let oref = match dispatch::source_output(all_outputs, &source_id, source_name) {
-            Ok(oref) => oref,
-            Err(why) => return Ok(Err(why)),
-        };
-        let keys = match self.sources.get(&oref.path) {
-            Some(keys) => keys.clone(),
-            None => {
-                let reader = match barca_model::packs::open(&oref.path) {
-                    Ok(reader) => reader,
-                    Err(error) => {
-                        return Ok(Err(format!(
-                            "partitions_from source '{source_name}': cannot read {}: {error}",
-                            oref.path
-                        )));
-                    }
-                };
-                let keys = match barca_store::source_index::SourceIndex::read(reader)? {
-                    Ok(keys) => Arc::new(keys),
-                    Err(why) => return Ok(Err(dispatch::source_unreadable(source_name, &why))),
-                };
-                // A key twice in a source is two steps with one id: counted twice, decided
-                // once. Not by position.
-                if keys.has_repeated_key() {
-                    return Err(self.stop("a source repeats a key"));
-                }
-                self.sources.insert(oref.path.clone(), keys.clone());
-                keys
-            }
-        };
-        let inherited = dag
-            .get_node(&base)
-            .is_some_and(|n| n.decl.inherited_partitions.contains(dim));
+        }
+        let mut dims: Vec<_> = step.pending_partitions.iter().collect();
+        dims.sort();
+        let mut sources = Vec::with_capacity(dims.len());
+        let mut bindings = Vec::with_capacity(dims.len());
         let mut inputs = step.inputs.clone();
-        let param = if !keys.is_keyed() || inherited {
-            None
-        } else {
-            // The `inputs=` key that names the source receives the key's value in place of
-            // the whole dict; else the source's name.
-            let named: Option<String> = inputs
-                .iter()
-                .find(|(_, up)| **up == source_id)
-                .map(|(p, _)| p.clone());
-            match named {
-                Some(p) => {
-                    inputs.remove(&p);
-                    Some(p)
+        for (dim, source_name) in dims {
+            let Some(source_id) =
+                dispatch::partition_source_id(dag, all_outputs, &base, source_name)
+            else {
+                return Ok(Err(dispatch::no_source_output(source_name)));
+            };
+            let oref = match dispatch::source_output(all_outputs, &source_id, source_name) {
+                Ok(oref) => oref,
+                Err(why) => return Ok(Err(why)),
+            };
+            let keys = match self.sources.get(&oref.path) {
+                Some(keys) => keys.clone(),
+                None => {
+                    let reader = match barca_model::packs::open(&oref.path) {
+                        Ok(reader) => reader,
+                        Err(error) => {
+                            return Ok(Err(format!(
+                                "partitions_from source '{source_name}': cannot read {}: {error}",
+                                oref.path
+                            )));
+                        }
+                    };
+                    let keys = match barca_store::source_index::SourceIndex::read(reader)? {
+                        Ok(keys) => Arc::new(keys),
+                        Err(why) => return Ok(Err(dispatch::source_unreadable(source_name, &why))),
+                    };
+                    if keys.has_repeated_key() {
+                        return Err(self.stop("a source repeats a key"));
+                    }
+                    self.sources.insert(oref.path.clone(), keys.clone());
+                    keys
                 }
-                None => Some(source_name.clone()),
-            }
-        };
+            };
+            let inherited = dag
+                .get_node(&base)
+                .is_some_and(|n| n.decl.inherited_partitions.contains(dim));
+            let param = if !keys.is_keyed() || inherited {
+                None
+            } else {
+                let named = inputs
+                    .iter()
+                    .find(|(_, up)| **up == source_id)
+                    .map(|(param, _)| param.clone());
+                match named {
+                    Some(param) => {
+                        inputs.remove(&param);
+                        Some(param)
+                    }
+                    None => Some(source_name.clone()),
+                }
+            };
+            sources.push((dim.clone(), keys));
+            bindings.push(Binding {
+                source_id,
+                path: oref.path.clone(),
+                param,
+            });
+        }
+        let keys = barca_store::source_domain::SourceDomain::new(sources)?;
         let mut template = step.with_keys(Vec::new());
         template.inputs = inputs;
         template.pending_partitions = HashMap::new();
         template.run_hashes = step.run_hashes.clone();
         for up in template.inputs.values() {
             if let Some(other) = self.nodes.get(base_of(up))
-                && !Arc::ptr_eq(&other.keys, &keys)
+                && !other.keys.same_as(&keys)
             {
                 return Err(self.stop("two nodes of one source read different keys"));
             }
@@ -558,10 +564,7 @@ impl Streamed {
             base,
             Node {
                 template,
-                dim: dim.clone(),
-                source_id,
-                path: oref.path.clone(),
-                param,
+                bindings,
                 digests: self.digests.allocate(keys.len())?,
                 lost: self.positions.allocate(keys.len())?,
                 will_run: self.positions.allocate(keys.len())?,
@@ -662,7 +665,7 @@ impl Streamed {
             let Some(input) = self.nodes.get(up) else {
                 return Err(self.stop("a node reads one whose keys were not read"));
             };
-            if !Arc::ptr_eq(&input.keys, &node.keys) {
+            if !input.keys.same_as(&node.keys) {
                 return Err(self.stop("two nodes of one source read different keys"));
             }
             for i in range.clone() {

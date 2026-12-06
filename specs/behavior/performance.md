@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 18. Status: measured regression budgets and approved targets, separated below.
+Specification version: 19. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -286,9 +286,21 @@ not establish a bound for other shapes or a regression ratio against a previous 
 [Source index prediction scaling](../../benchmarks/RESULTS.md#source-index-prediction-scaling-2026-12-06)
 records all samples and the reproducer.
 
-A node is decided by window when it has one `partitions_from` dimension, is an asset or a
+A node is decided by window when all its dimensions use `partitions_from`, it is an asset or a
 task without `cutoff=True`, `freshness=Manual()` or a folded output, and what it reads and what reads it is either
-unpartitioned or a node over the same keys. A step that reads such a node whole (`collect()`)
+unpartitioned or a node over the same dimensions and source snapshots. Multiple source
+dimensions form an ordinal Cartesian view: dimension names are sorted and the last varies
+fastest, preserving expansion order without retaining product keys. The view holds only
+per-dimension descriptors, strides and one current source entry per dimension. Slower axes
+sharing a snapshot use point reads without evicting the fast axis's sequential read window.
+A decision window contains only its own compound keys and value hashes. Conformance:
+`a_million_keys_need_only_dimension_metadata_and_current_entries`,
+`empty_sources_and_shared_snapshots_preserve_domain_identity`,
+`slow_shared_axes_do_not_replace_the_fast_axis_read_window`,
+`test_compound_predictions_match_the_full_domain_in_bounded_windows`,
+`test_polled_compound_sources_use_the_current_product_without_recording_it`, and
+`test_shared_source_axes_and_batched_readers_preserve_the_product`.
+A step that reads such a node whole (`collect()`)
 is hashed against every key of it through a disposable token index. Insertion maintains both
 display-id and token order on disk. Cache hashing merges sorted cursors (at most 4,096 tokens
 per input cursor), preserving duplicates; explanation components hash tokens in display-id
@@ -342,7 +354,7 @@ keys whose display id cannot be read back).
 
 The prediction holds every key, as before:
 
-- for any other shape (a static or multi-dimensional partition, a partitioned node that
+- for any other shape (a static partition or mixed static/source dimensions, a partitioned node that
   reads a partitioned node of another dimension or source, a partitioned cutoff or Manual asset), for the whole
   plan: one such node and every node of the plan is held;
 - with `--partition`, a pin set by a user, or a server's
