@@ -1089,6 +1089,25 @@ def test_a_step_of_a_later_phase_waits_for_the_memory_a_running_step_holds(tmp_p
     assert "waits for memory" in proc.stderr, proc.stderr
 
 
+def recorded(root: Path) -> dict[str, int]:
+    """How many successful results the metadata database holds for each function, by name:
+    what barca has recorded so far, which a run writes as it goes. Empty while the database
+    is not there yet."""
+    db = root / ".barca" / "metadata.db"
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+            rows = conn.execute(
+                "SELECT node_id FROM materializations WHERE status = 'success'"
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+    out: dict[str, int] = {}
+    for (node_id,) in rows:
+        name = node_id.split(":", 1)[1].split("[")[0]
+        out[name] = out.get(name, 0) + 1
+    return out
+
+
 def test_ctrl_c_while_phases_overlap_keeps_what_finished(tmp_path):
     root = overlap(tmp_path, slow=120.0)
     job = subprocess.Popen(
@@ -1101,13 +1120,17 @@ def test_ctrl_c_while_phases_overlap_keeps_what_finished(tmp_path):
         start_new_session=True,
     )
     try:
-        # The chain is over, six phases of it, and `slow` (the first phase) still runs.
+        # The chain is over, six phases of it, and `slow` (the first phase) still runs. Over
+        # means barca has the results: a step writes its span inside its body, before its
+        # worker has written the artifact and reported it, and a step interrupted there did
+        # not finish (on a loaded machine Ctrl-C landed in that gap and the last key ran again).
+        chain = {name.split("[")[0] for name in CHAIN_BESIDE_SLOW}
         wait_until(
-            lambda: (root / "spans.txt").exists() and "sided[b]" in spans(root),
-            "the chain beside slow to finish",
+            lambda: recorded(root).get("sided", 0) == 2 and chain <= set(recorded(root)),
+            "the chain beside slow to be recorded",
             proc=job,
         )
-        wait_until(lambda: len(spans(root)) == len(CHAIN_BESIDE_SLOW), "both sides", proc=job)
+        assert len(spans(root)) == len(CHAIN_BESIDE_SLOW), spans(root)
         os.killpg(job.pid, signal.SIGINT)
         out, err = job.communicate(timeout=60)
     finally:
