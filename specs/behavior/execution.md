@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 23. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 24. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -205,6 +205,16 @@ library, row/key counts and whether grouping copied value buffers, without chang
 writer. Conformance: `test_batch_slices.py`, `test_batch_key_order.py`.
 
 ### Batches and partial failure
+
+A count-cut reader of settled per-key inputs registers its full selected domain before
+cache pruning. Preparation may arrive in separate loads; a missing future member remains
+pending until loaded or explicitly decided cached/blocked. Calls consume the known prefix of
+keys that actually run, in domain order, so cached and failed keys cannot change an already
+emitted call. The final partial call waits until every earlier member is decided. Producer
+windows do not impose a whole-input preparation barrier for these readers. Strict groups and
+label grouping retain their existing validation/preparation rules.
+Conformance: [multi-key preparation](../../python/tests/test_multikey_preparation.py) and
+`count_cut_members_wait_across_loads_and_cached_keys_take_no_place`.
 
 Batch selection groups stale keys without changing their individual result identities.
 Explicit selection narrows keys before grouping. A JSON array passed to `--partition` names

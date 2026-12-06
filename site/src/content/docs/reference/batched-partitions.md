@@ -76,9 +76,11 @@ pipeline.py:scored[3 keys]          success  1         0.2s  189 MB    -        
   the input (done, or failed), not when the whole input is: the calls are the ones a cut made
   after the whole input gives, and each starts as soon as it is known. A slow first key holds
   every call of the step (within its label, under `max_size=`); a slow last key holds only its
-  own. With `strict=True` the calls are formed once every key of the input is over, and so
-  are those of a step that the plan puts in one phase with its input and those of an input
-  loaded in windows (more than 10,000 steps), as before (#1192).
+  own. Count-cut readers of settled per-key inputs (including sensors, Manual and cutoff
+  assets) register their selected domain before cache decisions and can prepare from the
+  producer's first window. Cached and blocked keys take no place in the cut. Other count-cut
+  readers still require the earlier whole-load checks. Strict groups and `max_size=` label
+  grouping retain their whole-input preparation rules (#1192).
 - **`batches(<expression>)`**: a literal list is read without importing anything; any other
   expression is evaluated when barca loads the pipeline, with the project importable, as for
   `partitions(<expression>)`; one that raises is a load error naming the node (exit 2; under

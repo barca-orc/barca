@@ -2060,3 +2060,34 @@ fn selected_terminal_keys_are_visible_before_their_node_closes() {
     assert!(!c.has_settled());
     assert!(c.holds("f:feed[k=00000]"));
 }
+
+#[test]
+fn count_cut_members_wait_across_loads_and_cached_keys_take_no_place() {
+    let ks = keys(5);
+    let mut c = Coordinator::new();
+    c.defer_calls_across_loads(vec![DeferredCalls {
+        size: 2,
+        first_id: 5,
+        members: ks.iter().map(|k| format!("f:b[k={k}]")).collect(),
+    }]);
+    c.require_calls(["f:b".to_string()].into_iter().collect(), 100);
+    for index in [1, 3] {
+        c.load_phase(
+            &partition_stream(&[ks[index].clone()], &[("f:b", None)]),
+            &HashMap::new(),
+        );
+        assert!(c.take_formed_calls().is_empty());
+        assert_eq!(c.ready_count(), 0);
+    }
+    c.omit_deferred_member("f:b[k=00000]");
+    assert_eq!(c.ready_count(), 0);
+    c.load_phase(
+        &partition_stream(&[ks[2].clone()], &[("f:b", None)]),
+        &HashMap::new(),
+    );
+    assert_eq!(drain(&mut c), ["f:b[k=00001]", "f:b[k=00002]"]);
+    c.omit_deferred_member("f:b[k=00004]");
+    assert_eq!(drain(&mut c), ["f:b[k=00003]"]);
+    assert!(c.deferred_later.is_empty());
+    assert!(c.unassigned_calls().is_empty());
+}

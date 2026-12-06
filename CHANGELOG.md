@@ -14,6 +14,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- Prepare count-cut batch readers from their own settled input keys, retaining domain-order call membership across cache hits, failures and dispatch windows.
+
 - Split already grouped native batch tables into views sharing their value buffers; encode absent keys once per call.
 
 ### Breaking

@@ -40,6 +40,8 @@ pub(super) struct Batch<'p> {
     pub(super) recompute: bool,
     /// A subset decided after its own folded inputs settled; the key preparer owns node completion.
     pub(super) fragment: Option<(&'p str, Vec<String>)>,
+    /// Its count-cut domain is already registered across preparation fragments.
+    pub(super) streamed_calls: bool,
     pub(super) fragment_prepared: bool,
     pub(super) fragment_loaded: bool,
     pub(super) track_nodes: Option<std::sync::Arc<std::collections::HashSet<String>>>,
@@ -77,6 +79,7 @@ impl<'p> Batch<'p> {
             windowed: std::collections::HashSet::new(),
             recompute: false,
             fragment: None,
+            streamed_calls: false,
             fragment_prepared: false,
             fragment_loaded: false,
             track_nodes: None,

@@ -40,6 +40,7 @@ pub(super) struct Fragment<'p> {
 
 pub(super) struct KeyPrep<'p> {
     candidates: HashSet<String>,
+    count_cuts: HashMap<String, usize>,
     watched: Arc<HashSet<String>>,
     values: HashSet<String>,
     nodes: HashMap<&'p str, Pending<'p>>,
@@ -65,7 +66,7 @@ impl<'p> KeyPrep<'p> {
                 && dag.get_node(step.step_id.base_id()).is_some_and(|n| {
                     matches!(
                         effective(n, over),
-                        None | Some(Grouping::One | Grouping::Size(0 | 1))
+                        None | Some(Grouping::One | Grouping::Size(_))
                     )
                 })
             {
@@ -95,8 +96,19 @@ impl<'p> KeyPrep<'p> {
                 }
             }
         }
+        let count_cuts = candidates
+            .iter()
+            .filter_map(|base| {
+                let node = dag.get_node(base)?;
+                match effective(node, over) {
+                    Some(Grouping::Size(size)) if size > 1 => Some((base.clone(), size)),
+                    _ => None,
+                }
+            })
+            .collect();
         Self {
             candidates,
+            count_cuts,
             watched: Arc::new(watched),
             values,
             nodes: HashMap::new(),
@@ -118,6 +130,46 @@ impl<'p> KeyPrep<'p> {
     }
     pub(super) fn values(&self) -> impl Iterator<Item = String> + '_ {
         self.values.iter().cloned()
+    }
+
+    pub(super) fn count_cut(&self, base: &str) -> bool {
+        self.count_cuts.contains_key(base)
+    }
+
+    /// Reserve the full selected domain once, before per-key cache pruning. The coordinator
+    /// cuts the keys that actually run, in domain order, across later preparation loads.
+    pub(super) fn counted_calls(
+        &self,
+        base: &str,
+        phase: &Phase,
+        next_call: &mut u64,
+    ) -> Option<barca_engine::coordinator::DeferredCalls> {
+        let size = *self.count_cuts.get(base)?;
+        let mut members = phase
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .flat_map(|step| {
+                step.partition_keys.iter().map(move |key| {
+                    let position = step
+                        .keyed
+                        .order
+                        .as_ref()
+                        .and_then(|order| order.get(&key.suffix()))
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    (position, key.display_id(base))
+                })
+            })
+            .collect::<Vec<_>>();
+        members.sort_by_key(|(position, _)| *position);
+        let first_id = *next_call + 1;
+        *next_call += members.len().div_ceil(size) as u64;
+        Some(barca_engine::coordinator::DeferredCalls {
+            size,
+            first_id,
+            members: members.into_iter().map(|(_, display)| display).collect(),
+        })
     }
 
     pub(super) fn insert(

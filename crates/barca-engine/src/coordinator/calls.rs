@@ -4,8 +4,9 @@
 use super::*;
 
 /// The calls of one batched node that are formed as the run goes ([`Coordinator::defer_calls`]):
-/// its keys that were decided to run, in key order, are cut into calls of `size` once it is
-/// known which of them run at all.
+/// selected keys in key order, cut into calls of `size` once it is known which run. A
+/// single-load group includes the keys decided to run; a group across loads also includes
+/// undecided members, explicitly omitted later when cached or blocked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeferredCalls {
     /// How many keys a call holds (`batch=N`, `max_size=N`); the last call holds the rest.
@@ -23,7 +24,7 @@ pub(super) enum Slot {
     Waiting,
     /// It can run: it takes the next place in a call.
     Ready(ItemId),
-    /// It will never run (an input of it failed, or it was not loaded): it takes no place.
+    /// It will never run (cached, blocked, or absent from a single load): it takes no place.
     Off,
 }
 
@@ -50,6 +51,16 @@ impl<W: Schedulable> Coordinator<W> {
     /// the group is (#1192). The calls are those a grouping made after every input was over
     /// would have given. They are listed by [`Self::take_formed_calls`].
     pub fn defer_calls(&mut self, groups: Vec<DeferredCalls>) {
+        self.register_deferred(groups, false);
+    }
+
+    /// Register a complete domain before its cache decisions arrive. Missing members stay
+    /// pending across loads until loaded or explicitly omitted as cached/blocked.
+    pub fn defer_calls_across_loads(&mut self, groups: Vec<DeferredCalls>) {
+        self.register_deferred(groups, true);
+    }
+
+    fn register_deferred(&mut self, groups: Vec<DeferredCalls>, later: bool) {
         for group in groups {
             let index = self.deferred.len();
             self.deferred.push(Deferred {
@@ -60,8 +71,21 @@ impl<W: Schedulable> Coordinator<W> {
                 pending: Vec::new(),
             });
             for (position, m) in group.members.into_iter().enumerate() {
-                self.deferred_assign.insert(m, (index, position));
+                let pending = if later {
+                    &mut self.deferred_later
+                } else {
+                    &mut self.deferred_assign
+                };
+                assert!(pending.insert(m, (index, position)).is_none());
             }
+        }
+    }
+
+    /// A prepared member that was cached or blocked takes no place in the count cut.
+    pub fn omit_deferred_member(&mut self, display: &str) {
+        if let Some((group, position)) = self.deferred_later.remove(display) {
+            self.deferred[group].slots[position] = Slot::Off;
+            self.advance_deferred(group);
         }
     }
 
@@ -137,18 +161,16 @@ impl<W: Schedulable> Coordinator<W> {
     /// After loading: a key of a deferred group that was not loaded takes no place.
     fn settle_deferred(&mut self) {
         let first = std::mem::replace(&mut self.deferred_settled, self.deferred.len());
-        let loaded: HashSet<(usize, usize)> = self.deferred_of.values().copied().collect();
-        for d in first..self.deferred.len() {
-            for position in 0..self.deferred[d].slots.len() {
-                if self.deferred[d].slots[position] == Slot::Waiting
-                    && !loaded.contains(&(d, position))
-                {
-                    self.deferred[d].slots[position] = Slot::Off;
-                }
+        // Loading removes assigned members. Only this load's missing members are left;
+        // domains spanning future loads live separately and are never rescanned here.
+        for (_, (group, position)) in std::mem::take(&mut self.deferred_assign) {
+            if self.deferred[group].slots.get(position) == Some(&Slot::Waiting) {
+                self.deferred[group].slots[position] = Slot::Off;
             }
-            self.advance_deferred(d);
         }
-        self.deferred_assign = HashMap::new();
+        for group in first..self.deferred.len() {
+            self.advance_deferred(group);
+        }
     }
 
     /// Group the items this phase will load into calls, before [`Self::load_phase`]: each call
@@ -197,7 +219,11 @@ impl<W: Schedulable> Coordinator<W> {
             return;
         }
         // Its call is formed when the keys before it are known ([`Self::defer_calls`]).
-        if let Some(&place) = self.deferred_assign.get(&step_id.display()) {
+        if let Some(place) = self
+            .deferred_assign
+            .remove(&step_id.display())
+            .or_else(|| self.deferred_later.remove(&step_id.display()))
+        {
             self.deferred_of.insert(id, place);
             return;
         }

@@ -134,8 +134,9 @@ fn settled_keys(
 ///   calls do not depend on which of its other keys run;
 /// - `batch=N` and a `max_size`: the keys that run are cut into calls by count, so a key left
 ///   out (its input failed) moves every later key. The coordinator cuts those calls as the
-///   keys before them become known (`Coordinator::defer_calls`), which it can only do for a
-///   reader whose inputs were all loaded before it: `alone` says no node of the reader's own
+///   keys before them become known. Key-prepared count readers register a complete domain
+///   across loads; ordinary readers use `Coordinator::defer_calls` with their inputs already
+///   loaded: `alone` says no node of the reader's own
 ///   planned phase is read by it. With one, the calls are made when the phase is loaded, from
 ///   every key decided to run, as they always were for such a reader;
 /// - `strict=True` groups: a key that runs and is in no group fails the step, and whether it
@@ -158,11 +159,12 @@ fn reads_in_step(
     let Some(node) = dag.get_node(down) else {
         return InStep::No;
     };
-    // Calls the coordinator cuts are cut over one load: such a reader is loaded whole, so it
+    // Ordinary count cuts cover one load: such a reader is loaded whole, so it
     // does not start beside an upstream loaded in windows (`window`, #655).
     let cut = if alone { InStep::Whole } else { InStep::No };
     match barca_engine::batch::effective(node, over) {
         None | Some(Grouping::One | Grouping::All | Grouping::Size(0 | 1)) => InStep::Yes,
+        Some(Grouping::Size(_)) if keywise => InStep::Yes,
         Some(Grouping::Groups { strict, .. }) => (!strict).into(),
         Some(Grouping::By { max_size: None, .. }) => InStep::Yes,
         Some(Grouping::By { .. } | Grouping::Size(_)) => cut,
@@ -305,8 +307,18 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                         outcome,
                         Advanced::Loaded | Advanced::Window | Advanced::Done
                     )
-                    && let Some((base, _)) = &batches[at].fragment
+                    && let Some((base, keys)) = &batches[at].fragment
                 {
+                    if batches[at].streamed_calls {
+                        for display in keys {
+                            coord.omit_deferred_member(display);
+                        }
+                        session
+                            .state
+                            .results
+                            .batches
+                            .extend(formed_calls(&mut coord));
+                    }
                     if keyed.fragment_loaded(base) {
                         frontier.loaded(base, true);
                     }
@@ -337,6 +349,11 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                             );
                         } else {
                             session.state.decide_state.register_keywise_phase(&phase);
+                            if let Some(calls) =
+                                keyed.counted_calls(node, &phase, &mut session.state.next_call)
+                            {
+                                coord.defer_calls_across_loads(vec![calls]);
+                            }
                             keyed.insert(node, batch.planned, phase, &prepared.dag, |dependency| {
                                 key_ready(dependency, &frontier, &coord, &session.state)
                             });
@@ -357,7 +374,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                                 .collect();
                             // Key preparation gates each reader key against actual held items,
                             // so it can start from the first window. Other readers still pass
-                            // the full-domain coverage check; count-cut calls require a whole load.
+                            // the full-domain coverage check; ordinary count cuts require a whole load.
                             let windowed = !batch.windowed.is_empty();
                             partial.extend(batch.windowed.iter().cloned());
                             for node in &batch.nodes {
@@ -472,6 +489,11 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                             continue;
                         }
                         session.state.decide_state.register_keywise_phase(&phase);
+                        if let Some(calls) =
+                            keyed.counted_calls(node, &phase, &mut session.state.next_call)
+                        {
+                            coord.defer_calls_across_loads(vec![calls]);
+                        }
                         keyed.insert(node, planned, phase, &prepared.dag, |dependency| {
                             key_ready(dependency, &frontier, &coord, &session.state)
                         });
@@ -496,6 +518,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                     vec![fragment.base],
                     Work::Planned(std::borrow::Cow::Owned(fragment.phase)),
                 );
+                batch.streamed_calls = keyed.count_cut(fragment.base);
                 batch.fragment = Some((fragment.base, fragment.keys));
                 batch.track_nodes = Some(keyed.watched());
                 batches.push(batch);

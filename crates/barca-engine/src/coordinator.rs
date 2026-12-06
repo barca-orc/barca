@@ -487,6 +487,8 @@ pub struct Coordinator<W = ItemSpec> {
     /// many groups earlier loads settled, and the calls formed and not yet taken.
     deferred: Vec<calls::Deferred>,
     deferred_assign: HashMap<String, (usize, usize)>,
+    /// Declared members whose preparation may arrive in later loads.
+    deferred_later: HashMap<String, (usize, usize)>,
     deferred_of: HashMap<ItemId, (usize, usize)>,
     deferred_settled: usize,
     formed: Vec<(String, Vec<String>)>,
@@ -670,6 +672,7 @@ impl<W: Schedulable> Coordinator<W> {
             calls_settled: 0,
             deferred: Vec::new(),
             deferred_assign: HashMap::new(),
+            deferred_later: HashMap::new(),
             deferred_of: HashMap::new(),
             deferred_settled: 0,
             formed: Vec::new(),

@@ -351,8 +351,14 @@ is not implied by this milestone.
 Per-key cache preparation also needs a call-forming stage for multi-key readers. Count-cut
 calls must consume the known prefix of keys that actually miss the cache; cached and failed
 keys cannot silently shift already emitted calls. Explicit groups and strict label validation
-must retain their declared membership and error behavior. The current first-window path
-covers unbatched and `batch=1` readers; it does not establish this per-call preparation.
+must retain their declared membership and error behavior. The first-window path now covers unbatched, `batch=1` and count-cut `batch=N` readers:
+a complete domain is registered once, and the coordinator holds future members across loads
+until cache pruning or input failure removes them, or their prepared item arrives. No load
+rescans pending domains. The causal matrix covers sensors, Manual/cutoff inputs, static and
+derived/inherited domains, dispatch windows, warm reuse, sparse invalidation, missing-input
+recovery and failed keys.
+Strict groups and `batches_by` (including `max_size`) remain required before the full 0.59
+readiness scope is complete.
 
 A `partitions_from` declaration over a partitioned producer inherits that producer's domain
 in `barca_python::link::resolve_partitions_from`. It does not require reading every producer

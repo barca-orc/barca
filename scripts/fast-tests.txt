@@ -4,7 +4,8 @@
 # every merge group (.depot/workflows/ci.yml); the full suite runs on a release. One file
 # name per line, relative to python/tests/. test_sql_query_route.py is the exception to the
 # two seconds (about 25 s, a real server per test): it holds the boundary of POST /sql/query,
-# which the merge tier must not let through broken.
+# which the merge tier must not let through broken. test_multikey_preparation.py takes about
+# 9 s to cover count-cut membership across folded inputs, windows and recovery.
 test_adaptive_executor.py
 test_artifacts.py
 test_batch_key_order.py
@@ -23,6 +24,7 @@ test_identity.py
 test_input_parameters.py
 test_key_readiness.py
 test_load_windows.py
+test_multikey_preparation.py
 test_protocol_handshake.py
 test_runs_filters.py
 test_run_loop_work.py

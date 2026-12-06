@@ -25,6 +25,8 @@ struct BatchKeys {
 /// them run is not known, and with it where each call ends. Its calls are left to the
 /// coordinator, which cuts them in key order as the inputs end (`PlannedCalls::deferred`);
 /// the ids they will take are set aside here, one for each call the keys make if all run.
+/// `streamed` names a fragment whose full domain was registered before cache pruning; its
+/// calls are already owned by the coordinator and must not be regrouped from this fragment.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn plan_calls(
     dag: &Dag,
@@ -35,6 +37,7 @@ pub(super) async fn plan_calls(
     cancel: &CancellationToken,
     labels: barca_engine::batch::Labels,
     running: &std::collections::HashSet<String>,
+    streamed: Option<&str>,
 ) -> PlannedCalls {
     let beside: std::collections::HashSet<&str> = phase
         .streams
@@ -51,6 +54,9 @@ pub(super) async fn plan_calls(
             continue;
         }
         let base = step.step_id.base_id();
+        if streamed == Some(base) {
+            continue;
+        }
         let Some(node) = dag.get_node(base) else {
             continue;
         };

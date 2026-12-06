@@ -133,6 +133,11 @@ async fn prepare<'p>(
             &session.started.cancel,
             session.request.frontend.labels,
             running,
+            batch
+                .fragment
+                .as_ref()
+                .filter(|_| batch.streamed_calls && !recompute)
+                .map(|(base, _)| *base),
         )
         .await;
         if session.started.cancel.is_cancelled() {
