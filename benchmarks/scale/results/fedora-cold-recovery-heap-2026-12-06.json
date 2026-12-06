@@ -1,0 +1,477 @@
+{
+  "source_commit": "dd3e9eed4b82920042ba42dbb9b6b89148da7fa2",
+  "instrumentation_patch": "diff --git a/Cargo.lock b/Cargo.lock\nindex 3eb686c0..33f2f83d 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -2,6 +2,15 @@\n # It is not intended for manual editing.\n version = 4\n \n+[[package]]\n+name = \"addr2line\"\n+version = \"0.27.1\"\n+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n+checksum = \"e567177890eb1617b1f774005b66b26b2377afd138a2ca37aae7d8f0c81429d4\"\n+dependencies = [\n+ \"gimli\",\n+]\n+\n [[package]]\n name = \"adler2\"\n version = \"2.0.1\"\n@@ -219,6 +228,21 @@ dependencies = [\n  \"tracing\",\n ]\n \n+[[package]]\n+name = \"backtrace\"\n+version = \"0.3.77\"\n+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n+checksum = \"42f4220217f3288537b83684130f42fad43320b1c3b805f1910d683d52ded24f\"\n+dependencies = [\n+ \"addr2line\",\n+ \"cfg-if\",\n+ \"libc\",\n+ \"miniz_oxide\",\n+ \"object\",\n+ \"rustc-demangle\",\n+ \"windows-link 0.2.1\",\n+]\n+\n [[package]]\n name = \"barca\"\n version = \"0.58.1\"\n@@ -228,6 +252,7 @@ dependencies = [\n  \"barca-service\",\n  \"chrono\",\n  \"clap\",\n+ \"dhat\",\n  \"percent-encoding\",\n  \"reqwest\",\n  \"serde\",\n@@ -933,6 +958,22 @@ dependencies = [\n  \"syn 2.0.119\",\n ]\n \n+[[package]]\n+name = \"dhat\"\n+version = \"0.3.3\"\n+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n+checksum = \"98cd11d84628e233de0ce467de10b8633f4ddaecafadefc86e13b84b8739b827\"\n+dependencies = [\n+ \"backtrace\",\n+ \"lazy_static\",\n+ \"mintex\",\n+ \"parking_lot\",\n+ \"rustc-hash 1.1.0\",\n+ \"serde\",\n+ \"serde_json\",\n+ \"thousands\",\n+]\n+\n [[package]]\n name = \"digest\"\n version = \"0.11.3\"\n@@ -1230,6 +1271,12 @@ dependencies = [\n  \"wasm-bindgen\",\n ]\n \n+[[package]]\n+name = \"gimli\"\n+version = \"0.34.0\"\n+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n+checksum = \"1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10\"\n+\n [[package]]\n name = \"glob\"\n version = \"0.3.4\"\n@@ -1963,6 +2010,12 @@ dependencies = [\n  \"simd-adler32\",\n ]\n \n+[[package]]\n+name = \"mintex\"\n+version = \"0.1.4\"\n+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n+checksum = \"c505b3e17ed6b70a7ed2e67fbb2c560ee327353556120d6e72f5232b6880d536\"\n+\n [[package]]\n name = \"mio\"\n version = \"1.2.5\"\n@@ -2067,6 +2120,15 @@ dependencies = [\n  \"objc2-core-foundation\",\n ]\n \n+[[package]]\n+name = \"object\"\n+version = \"0.40.0\"\n+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n+checksum = \"dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c\"\n+dependencies = [\n+ \"memchr\",\n+]\n+\n [[package]]\n name = \"once_cell\"\n version = \"1.21.4\"\n@@ -2578,6 +2640,12 @@ dependencies = [\n  \"walkdir\",\n ]\n \n+[[package]]\n+name = \"rustc-demangle\"\n+version = \"0.1.28\"\n+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n+checksum = \"b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb\"\n+\n [[package]]\n name = \"rustc-hash\"\n version = \"1.1.0\"\n@@ -3113,6 +3181,12 @@ dependencies = [\n  \"syn 3.0.10\",\n ]\n \n+[[package]]\n+name = \"thousands\"\n+version = \"0.2.0\"\n+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n+checksum = \"3bf63baf9f5039dadc247375c29eb13706706cfde997d0330d05aa63a77d8820\"\n+\n [[package]]\n name = \"tinystr\"\n version = \"0.8.5\"\ndiff --git a/crates/barca-cli/Cargo.toml b/crates/barca-cli/Cargo.toml\nindex b088cac5..f0019336 100644\n--- a/crates/barca-cli/Cargo.toml\n+++ b/crates/barca-cli/Cargo.toml\n@@ -9,6 +9,7 @@ name = \"barca\"\n path = \"src/main.rs\"\n \n [dependencies]\n+dhat = \"0.3.3\"\n barca-service = { path = \"../barca-service\" }\n barca-server = { path = \"../barca-server\" }\n chrono = \"0.4.45\"\ndiff --git a/crates/barca-cli/src/main.rs b/crates/barca-cli/src/main.rs\nindex 36f8851a..d6d14161 100644\n--- a/crates/barca-cli/src/main.rs\n+++ b/crates/barca-cli/src/main.rs\n@@ -45,11 +45,19 @@ fn finish(json: bool) -> ! {\n /// another): the connections this process kept to a metadata DB are closed first, which\n /// folds its log into the main file, then `term::exit` copies out what child processes wrote.\n pub(crate) fn exit(code: i32) -> ! {\n+    drop(PROFILER.lock().unwrap().take());\n     barca_service::db::end_of_command();\n     barca_service::term::exit(code)\n }\n \n+#[global_allocator]\n+static DHAT: dhat::Alloc = dhat::Alloc;\n+static PROFILER: std::sync::Mutex<Option<dhat::Profiler>> = std::sync::Mutex::new(None);\n+\n fn main() {\n+    if std::env::var_os(\"BARCA_DHAT\").is_some() {\n+        *PROFILER.lock().unwrap() = Some(dhat::Profiler::new_heap());\n+    }\n     // Support `barca file.py [--flags]` as shorthand for `barca get file.py [--flags]`.\n     // `--server` followed by a target or a flag is bare `--server` (the configured server).\n     let args: Vec<String> = client::bare_server_flags(std::env::args().collect());\n",
+  "instrumentation_sha256": "48622428a4613edb96e64f1c9a240c10277cca0405e9c54cbc30948481b877ff",
+  "binary_sha256": "62c19ac02694fe80357c101fa5892f37b4e0a3718f215ef09815404970cd8d5b",
+  "build_environment": {
+    "CARGO_PROFILE_FAST_DEBUG": "1",
+    "CARGO_PROFILE_FAST_STRIP": "false",
+    "CARGO_BUILD_JOBS": "4"
+  },
+  "command": "BARCA_DHAT=1 BARCA_BIN=PROFILE_BINARY python benchmarks/scale/measure.py PROJECT --phases cold --pool 4",
+  "limits": "One allocation profile per size, not timing comparisons. DHAT changes allocation and timing costs. Normal runtime samples are in fedora-cold-recovery-2026-12-06.json.",
+  "profiles": [
+    {
+      "keys": 20000,
+      "raw_gzip": "fedora-cold-recovery-heap-20000-2026-12-06.json.gz",
+      "gzip_sha256": "379d6587959c8f708824c76e05dfb0de487f8c1e327ce483fdde54eaa75f3af7",
+      "raw_sha256": "6bc1f100707c02af42e229d1751be56968fe76de3ca7880b6375d84567fd1efb",
+      "heap_at_global_peak_bytes": 110711445,
+      "largest_retained_stacks": [
+        {
+          "stack": "barca_run::execution::phase::load_phase < barca_run::execution::advance::load_window",
+          "bytes_at_global_peak": 29723390,
+          "total_allocated_bytes": 73537849
+        },
+        {
+          "stack": "barca_engine::wire::decode_results::{closure#1}",
+          "bytes_at_global_peak": 16859468,
+          "total_allocated_bytes": 336606528
+        },
+        {
+          "stack": "barca_run::execution::phase::dispatch_phase::{closure#0} < barca_run::execution::drive::run_pool::{closure#0}",
+          "bytes_at_global_peak": 13695221,
+          "total_allocated_bytes": 137725439
+        },
+        {
+          "stack": "barca_decide::cache::hash_step < barca_decide::cache::decide_step::{closure#0}",
+          "bytes_at_global_peak": 6951978,
+          "total_allocated_bytes": 13616649
+        },
+        {
+          "stack": "barca_compile::dispatch::expand_pending_partitions_filtered::<barca_run::execution::select::expand_and_decide::{closure#0}::{closure#6}, barca_run::execution::select::expand_and_decide::{closure#0}::{closure#7}> < barca_run::execution::select::expand_and_decide::{closure#0}",
+          "bytes_at_global_peak": 4723932,
+          "total_allocated_bytes": 14335955
+        },
+        {
+          "stack": "barca_run::execution::select::expand_and_decide::{closure#0} < barca_run::execution::select::select_work::{closure#0}",
+          "bytes_at_global_peak": 4200158,
+          "total_allocated_bytes": 5844509
+        },
+        {
+          "stack": "barca_model::keyed::read_source < barca_compile::dispatch::expand_pending_partitions_filtered::<barca_run::execution::select::expand_and_decide::{closure#0}::{closure#6}, barca_run::execution::select::expand_and_decide::{closure#0}::{closure#7}>::{closure#3}",
+          "bytes_at_global_peak": 3531296,
+          "total_allocated_bytes": 10208120
+        },
+        {
+          "stack": "barca_engine::runtime::python::frame::build_step_json",
+          "bytes_at_global_peak": 3415000,
+          "total_allocated_bytes": 215141992
+        },
+        {
+          "stack": "barca_run::execution::advance::load_window < barca_run::execution::advance::advance::{closure#0}",
+          "bytes_at_global_peak": 3212397,
+          "total_allocated_bytes": 6424849
+        },
+        {
+          "stack": "barca_model::hash::hex < barca_model::keyed::value_hash",
+          "bytes_at_global_peak": 2560000,
+          "total_allocated_bytes": 2560000
+        },
+        {
+          "stack": "barca_run::execution::phase::dispatch_phase::{closure#0}::{closure#0} < barca_run::execution::phase::dispatch_phase::{closure#0}",
+          "bytes_at_global_peak": 2533934,
+          "total_allocated_bytes": 18502315
+        },
+        {
+          "stack": "barca_engine::runtime::python::worker_io_task::{closure#0}::{closure#1} < barca_engine::runtime::python::worker_io_task::{closure#0}",
+          "bytes_at_global_peak": 2146649,
+          "total_allocated_bytes": 4610197
+        },
+        {
+          "stack": "barca_engine::wire::normalize_step",
+          "bytes_at_global_peak": 2055000,
+          "total_allocated_bytes": 107121264
+        },
+        {
+          "stack": "barca_run::execution::collect::collect_items::{closure#0} < barca_run::execution::collect::collect_closed::{closure#0}",
+          "bytes_at_global_peak": 1983330,
+          "total_allocated_bytes": 15860975
+        },
+        {
+          "stack": "barca_run::execution::phase::decide_phase::{closure#0}",
+          "bytes_at_global_peak": 1953552,
+          "total_allocated_bytes": 1953552
+        },
+        {
+          "stack": "barca_run::execution::collect::collect_outputs < barca_run::execution::collect::collect_items::{closure#0}",
+          "bytes_at_global_peak": 1684894,
+          "total_allocated_bytes": 149784342
+        },
+        {
+          "stack": "barca_run::execution::phase::decide_phase::{closure#0} < barca_run::execution::select::expand_and_decide::{closure#0}",
+          "bytes_at_global_peak": 1418391,
+          "total_allocated_bytes": 12281160
+        },
+        {
+          "stack": "barca_run::execution::window::split_beside < barca_run::execution::window::split",
+          "bytes_at_global_peak": 936277,
+          "total_allocated_bytes": 13239370
+        },
+        {
+          "stack": "barca_engine::wire::encode_table::{closure#4}::{closure#0} < barca_engine::wire::encode_table::{closure#4}",
+          "bytes_at_global_peak": 839000,
+          "total_allocated_bytes": 31680000
+        },
+        {
+          "stack": "barca_engine::runtime::python::worker_io_task::{closure#0}",
+          "bytes_at_global_peak": 817768,
+          "total_allocated_bytes": 311909399
+        },
+        {
+          "stack": "(other)",
+          "bytes_at_global_peak": 784486,
+          "total_allocated_bytes": 429333389
+        },
+        {
+          "stack": "barca_run::execution::advance::load_window::{closure#0}::{closure#0} < barca_run::execution::advance::load_window",
+          "bytes_at_global_peak": 776000,
+          "total_allocated_bytes": 1291000
+        },
+        {
+          "stack": "barca_compile::dispatch::expand_pending_partitions_filtered::<barca_run::execution::select::expand_and_decide::{closure#0}::{closure#6}, barca_run::execution::select::expand_and_decide::{closure#0}::{closure#7}>",
+          "bytes_at_global_peak": 640000,
+          "total_allocated_bytes": 960000
+        },
+        {
+          "stack": "barca_run::execution::phase::decide_phase::{closure#0}::{closure#7}::{closure#0} < barca_run::execution::phase::decide_phase::{closure#0}::{closure#7}",
+          "bytes_at_global_peak": 512000,
+          "total_allocated_bytes": 2560000
+        },
+        {
+          "stack": "barca_compile::planner::expand_partition_combos < barca_compile::dispatch::expand_pending_partitions_filtered::<barca_run::execution::select::expand_and_decide::{closure#0}::{closure#6}, barca_run::execution::select::expand_and_decide::{closure#0}::{closure#7}>",
+          "bytes_at_global_peak": 360000,
+          "total_allocated_bytes": 15131296
+        },
+        {
+          "stack": "barca_engine::runtime::python::frame::build_step_json < barca_run::execution::phase::dispatch_phase::{closure#0}",
+          "bytes_at_global_peak": 293000,
+          "total_allocated_bytes": 16960275
+        },
+        {
+          "stack": "barca_run::execution::phase::decide_phase::{closure#0}::{closure#7} < barca_run::execution::phase::decide_phase::{closure#0}",
+          "bytes_at_global_peak": 280000,
+          "total_allocated_bytes": 3060000
+        },
+        {
+          "stack": "barca_run::execution::calls::plan_calls::{closure#0}::{closure#13}",
+          "bytes_at_global_peak": 280000,
+          "total_allocated_bytes": 2100000
+        },
+        {
+          "stack": "barca_engine::wire::encode_table < barca_engine::wire::encode_steps",
+          "bytes_at_global_peak": 277282,
+          "total_allocated_bytes": 52143400
+        },
+        {
+          "stack": "barca_engine::io_loop::work::work_of",
+          "bytes_at_global_peak": 224000,
+          "total_allocated_bytes": 8960000
+        }
+      ]
+    },
+    {
+      "keys": 100000,
+      "raw_gzip": "fedora-cold-recovery-heap-100000-2026-12-06.json.gz",
+      "gzip_sha256": "441a8cc1d2fc2c56405dd96b32383a879c3811e4c4f1cf790eff5c650162bdda",
+      "raw_sha256": "8711895ecf6a4a835e8635e782a49fc0ac4b4263379508445036f6a3511d281d",
+      "heap_at_global_peak_bytes": 301817275,
+      "largest_retained_stacks": [
+        {
+          "stack": "barca_run::execution::collect::collect_items::{closure#0} < barca_run::execution::collect::collect_closed::{closure#0}",
+          "bytes_at_global_peak": 47580018,
+          "total_allocated_bytes": 63440143
+        },
+        {
+          "stack": "barca_run::execution::phase::dispatch_phase::{closure#0} < barca_run::execution::drive::run_pool::{closure#0}",
+          "bytes_at_global_peak": 39322189,
+          "total_allocated_bytes": 645568068
+        },
+        {
+          "stack": "barca_decide::cache::hash_step < barca_decide::cache::decide_step::{closure#0}",
+          "bytes_at_global_peak": 31545770,
+          "total_allocated_bytes": 58833801
+        },
+        {
+          "stack": "barca_run::execution::phase::load_phase < barca_run::execution::advance::load_window",
+          "bytes_at_global_peak": 29772817,
+          "total_allocated_bytes": 309968281
+        },
+        {
+          "stack": "barca_run::execution::collect::collect_outputs < barca_run::execution::collect::collect_items::{closure#0}",
+          "bytes_at_global_peak": 27355410,
+          "total_allocated_bytes": 749028622
+        },
+        {
+          "stack": "barca_run::execution::select::expand_and_decide::{closure#0} < barca_run::execution::select::select_work::{closure#0}",
+          "bytes_at_global_peak": 19355358,
+          "total_allocated_bytes": 25914941
+        },
+        {
+          "stack": "barca_engine::wire::decode_results::{closure#1}",
+          "bytes_at_global_peak": 16918000,
+          "total_allocated_bytes": 1683287568
+        },
+        {
+          "stack": "barca_model::keyed::read_source < barca_compile::dispatch::expand_pending_partitions_filtered::<barca_run::execution::select::expand_and_decide::{closure#0}::{closure#6}, barca_run::execution::select::expand_and_decide::{closure#0}::{closure#7}>::{closure#3}",
+          "bytes_at_global_peak": 14445088,
+          "total_allocated_bytes": 41472952
+        },
+        {
+          "stack": "barca_compile::dispatch::expand_pending_partitions_filtered::<barca_run::execution::select::expand_and_decide::{closure#0}::{closure#6}, barca_run::execution::select::expand_and_decide::{closure#0}::{closure#7}> < barca_run::execution::select::expand_and_decide::{closure#0}",
+          "bytes_at_global_peak": 14283996,
+          "total_allocated_bytes": 69464019
+        },
+        {
+          "stack": "barca_model::hash::hex < barca_model::keyed::value_hash",
+          "bytes_at_global_peak": 12800000,
+          "total_allocated_bytes": 12800000
+        },
+        {
+          "stack": "barca_run::execution::phase::decide_phase::{closure#0}",
+          "bytes_at_global_peak": 9785600,
+          "total_allocated_bytes": 9785600
+        },
+        {
+          "stack": "barca_run::execution::phase::decide_phase::{closure#0} < barca_run::execution::select::expand_and_decide::{closure#0}",
+          "bytes_at_global_peak": 7019143,
+          "total_allocated_bytes": 54829752
+        },
+        {
+          "stack": "barca_run::execution::window::split_beside < barca_run::execution::window::split",
+          "bytes_at_global_peak": 6279209,
+          "total_allocated_bytes": 94345120
+        },
+        {
+          "stack": "barca_run::execution::phase::decide_phase::{closure#0}::{closure#7}::{closure#0} < barca_run::execution::phase::decide_phase::{closure#0}::{closure#7}",
+          "bytes_at_global_peak": 3584000,
+          "total_allocated_bytes": 12800000
+        },
+        {
+          "stack": "barca_run::execution::phase::dispatch_phase::{closure#0}::{closure#0} < barca_run::execution::phase::dispatch_phase::{closure#0}",
+          "bytes_at_global_peak": 3222614,
+          "total_allocated_bytes": 80890107
+        },
+        {
+          "stack": "barca_run::execution::advance::load_window < barca_run::execution::advance::advance::{closure#0}",
+          "bytes_at_global_peak": 3213374,
+          "total_allocated_bytes": 6428679
+        },
+        {
+          "stack": "barca_compile::dispatch::expand_pending_partitions_filtered::<barca_run::execution::select::expand_and_decide::{closure#0}::{closure#6}, barca_run::execution::select::expand_and_decide::{closure#0}::{closure#7}>",
+          "bytes_at_global_peak": 3200000,
+          "total_allocated_bytes": 4800000
+        },
+        {
+          "stack": "barca_engine::runtime::python::worker_io_task::{closure#0}::{closure#1} < barca_engine::runtime::python::worker_io_task::{closure#0}",
+          "bytes_at_global_peak": 2807345,
+          "total_allocated_bytes": 5736745
+        },
+        {
+          "stack": "barca_run::execution::calls::plan_calls::{closure#0}::{closure#13}",
+          "bytes_at_global_peak": 1960000,
+          "total_allocated_bytes": 10500000
+        },
+        {
+          "stack": "barca_run::execution::phase::decide_phase::{closure#0}::{closure#7} < barca_run::execution::phase::decide_phase::{closure#0}",
+          "bytes_at_global_peak": 1960000,
+          "total_allocated_bytes": 15300000
+        },
+        {
+          "stack": "(other)",
+          "bytes_at_global_peak": 1711178,
+          "total_allocated_bytes": 2119580735
+        },
+        {
+          "stack": "barca_run::execution::calls::plan_calls::{closure#0} < barca_run::execution::advance::prepare::{closure#0}",
+          "bytes_at_global_peak": 1345546,
+          "total_allocated_bytes": 28826584
+        },
+        {
+          "stack": "barca_run::execution::advance::load_window::{closure#0}::{closure#0} < barca_run::execution::advance::load_window",
+          "bytes_at_global_peak": 800000,
+          "total_allocated_bytes": 6592000
+        },
+        {
+          "stack": "barca_compile::planner::expand_partition_combos < barca_compile::dispatch::expand_pending_partitions_filtered::<barca_run::execution::select::expand_and_decide::{closure#0}::{closure#6}, barca_run::execution::select::expand_and_decide::{closure#0}::{closure#7}>",
+          "bytes_at_global_peak": 792000,
+          "total_allocated_bytes": 69365664
+        },
+        {
+          "stack": "barca_engine::runtime::python::worker_io_task::{closure#0}",
+          "bytes_at_global_peak": 221503,
+          "total_allocated_bytes": 1552592673
+        },
+        {
+          "stack": "barca_engine::runtime::python::worker_io_task::{closure#0}::{closure#1}",
+          "bytes_at_global_peak": 141304,
+          "total_allocated_bytes": 47945214
+        },
+        {
+          "stack": "barca_run::execution::phase::load_phase",
+          "bytes_at_global_peak": 131072,
+          "total_allocated_bytes": 10762112
+        },
+        {
+          "stack": "barca_engine::wire::encode_table < barca_engine::wire::encode_steps",
+          "bytes_at_global_peak": 72679,
+          "total_allocated_bytes": 260717000
+        },
+        {
+          "stack": "barca_run::execution::collect::collect_closed::{closure#0} < barca_run::execution::drive::drive_phases::{closure#0}",
+          "bytes_at_global_peak": 64192,
+          "total_allocated_bytes": 16907064
+        },
+        {
+          "stack": "barca_engine::wire::encode_steps",
+          "bytes_at_global_peak": 33482,
+          "total_allocated_bytes": 6696300
+        }
+      ]
+    }
+  ],
+  "instrumented_samples": [
+    {
+      "label": "recovered-dd3e9eed-dhat",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 20000,
+      "steps": 40001,
+      "phase": "cold",
+      "wall_s": 55.171,
+      "coordinator_peak_mib": 372.8,
+      "tree_peak_mib": 371.0,
+      "load": 4.0,
+      "coordinator_cpu_s": 68.227,
+      "steps_executed": 40001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 47.695255573,
+      "metadata_seconds": 15.293570331000002,
+      "timings": {
+        "backup_seconds": 4.52080000030719e-05,
+        "plan_seconds": 0.005314678,
+        "publish_seconds": 0.005891332000004468,
+        "record_seconds": 5.903206239999996,
+        "sensor_seconds": 0.01625766698271036,
+        "sensors": 1,
+        "start_seconds": 0.024857061,
+        "steps_seconds": 47.659019637
+      },
+      "outside_steps_s": 7.512,
+      "batch_execution": {
+        "calls": 40,
+        "keys": 40000,
+        "import_seconds": 0.001,
+        "load_seconds": 0.266,
+        "compute_seconds": 0.037,
+        "split_seconds": 0.008,
+        "write_seconds": 3.205
+      }
+    },
+    {
+      "label": "recovered-dd3e9eed-dhat",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 20000,
+      "steps": 40001,
+      "phase": "disk_after_cold",
+      "files": 40004,
+      "dirs": 521,
+      "bytes": 48657186,
+      "allocated_bytes": 211984384,
+      "parts": {
+        ".gitignore": {
+          "files": 1,
+          "bytes": 2
+        },
+        "artifacts": {
+          "files": 40001,
+          "bytes": 820000
+        },
+        "metadata.db": {
+          "files": 1,
+          "bytes": 47837184
+        },
+        "metadata.db.lock": {
+          "files": 1,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "label": "recovered-dd3e9eed-dhat",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "cold",
+      "wall_s": 302.66,
+      "coordinator_peak_mib": 589.4,
+      "tree_peak_mib": 740.7,
+      "load": 2.7,
+      "coordinator_cpu_s": 375.831,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 268.21040208,
+      "metadata_seconds": 81.61197108799999,
+      "timings": {
+        "backup_seconds": 4.978800001254058e-05,
+        "plan_seconds": 0.004396815,
+        "publish_seconds": 0.005125793999980033,
+        "record_seconds": 29.589865965,
+        "sensor_seconds": 0.07527551427483559,
+        "sensors": 1,
+        "start_seconds": 0.028989184,
+        "steps_seconds": 268.171730921
+      },
+      "outside_steps_s": 34.488,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.363,
+        "compute_seconds": 0.179,
+        "split_seconds": 0.045,
+        "write_seconds": 16.945
+      }
+    },
+    {
+      "label": "recovered-dd3e9eed-dhat",
+      "barca": "barca 0.58.1",
+      "pool": 4,
+      "scenario": "partitions",
+      "keys": 100000,
+      "steps": 200001,
+      "phase": "disk_after_cold",
+      "files": 200004,
+      "dirs": 521,
+      "bytes": 240414626,
+      "allocated_bytes": 1057021952,
+      "parts": {
+        ".gitignore": {
+          "files": 1,
+          "bytes": 2
+        },
+        "artifacts": {
+          "files": 200001,
+          "bytes": 4100000
+        },
+        "metadata.db": {
+          "files": 1,
+          "bytes": 236314624
+        },
+        "metadata.db.lock": {
+          "files": 1,
+          "bytes": 0
+        }
+      }
+    }
+  ],
+  "findings": "Fixed-window coordinator load/wire allocations remain similar at the two sizes. Retained run hashes, expanded keys, output references and recorder-related state grow with the domain. Receipt hashing also constructs a transient JSON tree and byte buffer for every message; optimize separately from bounding retained state.",
+  "patch_reproduction": "Write the embedded patch to a file, apply it to base_commit (source_commit for the heap profile), then run the recorded build/command. Patches include temporary profiling only; they are not part of shipped source."
+}
