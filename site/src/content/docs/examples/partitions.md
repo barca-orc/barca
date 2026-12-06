@@ -203,6 +203,7 @@ cached    3 keys cached                                                         
 cached    -                                                                       pipeline.py:report
 
 1 will run, 7 cached, 0 unknown
+1 sensor not evaluated: its last recorded value is assumed (--poll-sensors evaluates it)
 ```
 
 More on sensors: [Sensors and External Observations](/examples/sensors/).

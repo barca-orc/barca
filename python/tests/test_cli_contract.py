@@ -293,6 +293,46 @@ CHANGED_CASES: list[tuple[str, list[str], str, int]] = [
     ("status_changed", ["status", "pipeline.py", "--json"], "stdout", 0),
     ("get_dry_run_changed", ["get", "total", "pipeline.py", "--dry-run", "--json"], "stdout", 0),
 ]
+# A project with sensors (#1160): a dry run says where each sensor's value came from
+# (`sensors`), assumed from the record or, under `--poll-sensors`, evaluated now. In the
+# second case one sensor's value changed and the other fails, so the command exits 1.
+SENSOR_PIPELINE = """
+from pathlib import Path
+from barca import asset, sensor
+
+HERE = Path(__file__).parent
+
+
+@sensor()
+def etag() -> str:
+    return (HERE / "etag.txt").read_text()
+
+
+@sensor()
+def feed() -> str:
+    if (HERE / "down").exists():
+        raise RuntimeError("contract fixture sensor failure")
+    return "ok"
+
+
+@asset(inputs={"etag": etag})
+def bronze(etag: str) -> str:
+    return etag
+
+
+@asset(inputs={"feed": feed})
+def fed(feed: str) -> str:
+    return feed
+"""
+SENSOR_CASES: list[tuple[str, list[str], str, int]] = [
+    ("get_dry_run_sensors", ["get", "pipeline.py", "--dry-run", "--json"], "stdout", 0),
+    (
+        "get_dry_run_poll_sensors",
+        ["get", "pipeline.py", "--dry-run", "--poll-sensors", "--json"],
+        "stdout",
+        1,
+    ),
+]
 PARTITION_RUN_CASE = ("run_partitioned", ["run", "per_key", "pipeline.py", "--json"], "stdout", 0)
 # An asset with a `@sink` (#1004): its step reports `sink_seconds` in the run and in history.
 SINK_CASES: list[tuple[str, list[str], str, int]] = [
@@ -313,6 +353,7 @@ ALL_CASES = (
     + UPLOAD_CASES
     + [TIMING_CASE, CACHE_CASE]
     + CHANGED_CASES
+    + SENSOR_CASES
     + [PARTITION_RUN_CASE]
     + SINK_CASES
     + [SINK_OWED_CASE]
@@ -649,6 +690,12 @@ def runs(tmp_path_factory) -> dict:
         s = command_schema(json.loads(changed.stdout))
         out[case] = (s, render_snapshot(argv, stream, code, s), changed)
 
+    sensor_case = tmp_path_factory.mktemp("contract_sensors")
+    for case, polled in _sensor_runs(binary, sensor_case, env):
+        argv, stream, code = next(c[1:] for c in SENSOR_CASES if c[0] == case)
+        s = command_schema(json.loads(polled.stdout))
+        out[case] = (s, render_snapshot(argv, stream, code, s), polled)
+
     agent: set[str] = set()
     for line in proc.stderr.splitlines():
         if line.startswith(
@@ -771,6 +818,38 @@ def _changed_runs(
     (cwd / "pipeline.py").write_text(STORE_PIPELINE.replace("[1, 2, 3]", "[1, 2, 3, 4]"))
     runs = []
     for case, argv, _, code in CHANGED_CASES:
+        proc = barca(argv)
+        assert proc.returncode == code, proc.stderr
+        runs.append((case, proc))
+    return runs
+
+
+def _sensor_runs(
+    binary: str, cwd: Path, env: dict
+) -> list[tuple[str, subprocess.CompletedProcess]]:
+    """`SENSOR_CASES`: a dry run after a run, then one that evaluates the sensors after `etag`
+    changed and `feed` started to fail."""
+
+    def barca(argv: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [binary, *argv],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=RUN,
+            check=False,
+        )
+
+    (cwd / "pipeline.py").write_text(SENSOR_PIPELINE)
+    (cwd / "etag.txt").write_text("v1")
+    first = barca(["get", "pipeline.py", "--json"])
+    assert first.returncode == 0, first.stderr
+    runs = []
+    for case, argv, _, code in SENSOR_CASES:
+        if case == "get_dry_run_poll_sensors":
+            (cwd / "etag.txt").write_text("v2")
+            (cwd / "down").write_text("")
         proc = barca(argv)
         assert proc.returncode == code, proc.stderr
         runs.append((case, proc))

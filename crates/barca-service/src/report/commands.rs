@@ -1954,6 +1954,53 @@ pub fn render_list(
     rendered
 }
 
+/// The line of a dry run about its sensors: evaluated now, or assumed from the record.
+fn sensors_line(sensors: &crate::results::SensorsReport) -> String {
+    use crate::results::SensorValue;
+    let n = sensors.nodes.len();
+    let plural = if n == 1 { "" } else { "s" };
+    if sensors.values != SensorValue::Evaluated {
+        let none = sensors
+            .nodes
+            .iter()
+            .filter(|s| s.value == SensorValue::None)
+            .count();
+        return format!(
+            "{n} sensor{plural} not evaluated: {}{} (--poll-sensors evaluates {})",
+            if n == 1 {
+                "its last recorded value is assumed"
+            } else {
+                "their last recorded values are assumed"
+            },
+            match none {
+                0 => String::new(),
+                1 => ", 1 has none".to_string(),
+                _ => format!(", {none} have none"),
+            },
+            if n == 1 { "it" } else { "them" },
+        );
+    }
+    let mut line = format!(
+        "{} of {n} sensor{plural} evaluated in {:.1}s (nothing recorded): {} changed",
+        sensors.evaluated,
+        sensors.seconds.unwrap_or(0.0),
+        sensors.changed
+    );
+    for failed in sensors
+        .nodes
+        .iter()
+        .filter(|s| s.value == SensorValue::Failed)
+    {
+        let error = failed.error.as_deref().unwrap_or("failed");
+        line.push_str(&format!(
+            "\nsensor {} failed: {}",
+            failed.id,
+            error.lines().next().unwrap_or(error)
+        ));
+    }
+    line
+}
+
 pub fn render_explain(
     result: &ExplainResult,
     label: &str,
@@ -1993,7 +2040,7 @@ pub fn render_explain(
         ResultFormat::Pretty => {
             line!(
                 rendered,
-                "Dry run: barca {label}{} (nothing executed, nothing written)\n",
+                "Dry run: barca {label}{} ({})\n",
                 if result.targets.len() > 1 {
                     format!(" {}", result.target_names().join(","))
                 } else {
@@ -2002,6 +2049,11 @@ pub fn render_explain(
                         .as_deref()
                         .map(|t| format!(" {t}"))
                         .unwrap_or_default()
+                },
+                match &result.sensors {
+                    Some(s) if s.values == crate::results::SensorValue::Evaluated =>
+                        "sensors evaluated, nothing else executed, nothing written",
+                    _ => "nothing executed, nothing written",
                 }
             );
             text!(rendered, "{}", render_step_table(&result.steps, true));
@@ -2012,6 +2064,9 @@ pub fn render_explain(
                 result.summary.cached,
                 result.summary.unknown
             );
+            if let Some(sensors) = &result.sensors {
+                line!(rendered, "{}", sensors_line(sensors));
+            }
             if let Some(selection) = &result.partition_selection {
                 text!(rendered, "{}", selection_lines(selection));
             }

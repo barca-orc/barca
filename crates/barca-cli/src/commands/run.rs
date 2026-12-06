@@ -12,6 +12,7 @@ pub(crate) async fn run_cmd(
     python: &std::path::Path,
     policy: barca_service::cache::CachePolicy,
     dry_run: bool,
+    poll_sensors: bool,
     mode: OutputMode,
     agent: bool,
     fields: Option<&[String]>,
@@ -41,6 +42,7 @@ pub(crate) async fn run_cmd(
             fields,
             partition.as_ref(),
             &batch,
+            poll_sensors,
         )
         .await;
     }

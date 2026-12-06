@@ -42,6 +42,14 @@ const HELP_WIDTH: usize = 100;
 /// `docs <TOPIC>`); `barca` is the top level.
 pub const EXPERIMENTAL: &[(&str, &str)] = &[
     (
+        "get --poll-sensors",
+        "new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use",
+    ),
+    (
+        "run --poll-sensors",
+        "new in 0.59 (#1160): as `get --poll-sensors`",
+    ),
+    (
         "get --cached-only",
         "new in 0.47: completed-result reads and per-key outcome shapes may evolve",
     ),

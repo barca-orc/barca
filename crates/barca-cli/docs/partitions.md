@@ -193,6 +193,7 @@ partial   9999 of 10000 keys cached; will run: retailer=r000010 (value pipeline.
 partial   9999 of 10000 keys cached; will run: retailer=r000010 (input pipeline.py:cleaned changed)  pipeline.py:scored
 
 3 will run, 19998 cached, 0 unknown
+1 sensor not evaluated: its last recorded value is assumed (--poll-sensors evaluates it)
 ```
 
 - In JSON (`--dry-run --json`, `barca status --json`), a partitioned step's `partitions`

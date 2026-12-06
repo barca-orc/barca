@@ -525,7 +525,7 @@ use crate::{cache::CachePolicy, results::ExplainResult};
 /// the key set of a dynamic partition (`partitions_from`) whose source has to run first, nor
 /// what a sensor will return: a step reading a sensor is predicted from the sensor's last
 /// recorded output, and is `unknown` when there is none. Those steps (and anything depending on
-/// them) are reported as `unknown`.
+/// them) are reported as `unknown`. [`explain_polled`] evaluates the sensors instead.
 #[allow(clippy::too_many_arguments)] // Mirrors the execution request, including per-run overrides.
 pub async fn explain(
     cfg: &crate::config::ResolvedConfig,
@@ -564,6 +564,68 @@ pub async fn explain_with_rules(
     batch: &crate::batch::BatchOverride,
     rules: &crate::freshness::RunRules,
 ) -> Result<ExplainResult, BarcaError> {
+    explain_inner(
+        cfg,
+        target_names,
+        file_args,
+        python,
+        policy,
+        command_label,
+        partition,
+        batch,
+        rules,
+        None,
+    )
+    .await
+}
+
+/// `barca get|run --dry-run --poll-sensors` (#1160): [`explain`] after evaluating the plan's
+/// sensors. Their functions run on workers, as a run's do first, and the prediction decides
+/// with what they returned; nothing is recorded (`barca_run::poll`). `interrupt` stops the
+/// sensors. A sensor that fails is in the result (`sensors`), not an error here.
+#[allow(clippy::too_many_arguments)]
+pub async fn explain_polled(
+    cfg: &crate::config::ResolvedConfig,
+    target_names: &[String],
+    file_args: &[String],
+    python: &std::path::Path,
+    policy: CachePolicy,
+    command_label: &str,
+    partition: Option<&crate::selection::PartitionSelection>,
+    batch: &crate::batch::BatchOverride,
+    interrupt: crate::interrupt::Interrupt,
+) -> Result<ExplainResult, BarcaError> {
+    let poller = barca_run::poll::SensorPoller::new(cfg, python, interrupt.cancel);
+    let result = explain_inner(
+        cfg,
+        target_names,
+        file_args,
+        python,
+        policy,
+        command_label,
+        partition,
+        batch,
+        &crate::freshness::RunRules::request(),
+        Some(&poller),
+    )
+    .await;
+    poller.finish().await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn explain_inner(
+    cfg: &crate::config::ResolvedConfig,
+    target_names: &[String],
+    file_args: &[String],
+    python: &std::path::Path,
+    policy: CachePolicy,
+    command_label: &str,
+    partition: Option<&crate::selection::PartitionSelection>,
+    batch: &crate::batch::BatchOverride,
+    rules: &crate::freshness::RunRules,
+    poll: Option<&dyn barca_decide::predict::PollSensors>,
+) -> Result<ExplainResult, BarcaError> {
     let dag = build_dag(file_args, python).await?;
     batch.check(&dag).map_err(BarcaError::Usage)?;
     if command_label == "get"
@@ -572,7 +634,7 @@ pub async fn explain_with_rules(
     {
         crate::errln!("{note}");
     }
-    let (result, _, _, _) = crate::predict::explain_dag_with_keys(
+    let mut result = crate::predict::explain_dag_polled(
         &dag,
         cfg,
         target_names,
@@ -581,9 +643,9 @@ pub async fn explain_with_rules(
         partition,
         rules,
         file_args,
+        poll,
     )
     .await?;
-    let mut result = result;
     crate::batch::annotate(
         &dag,
         &mut result.steps,

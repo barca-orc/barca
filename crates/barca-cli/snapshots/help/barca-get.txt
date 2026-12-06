@@ -28,6 +28,8 @@ Options:
           Recompute every asset needed by the target
       --dry-run
           Preview cached and planned work; execute nothing and record no run
+      --poll-sensors
+          With --dry-run: run the sensors and predict with their values; record nothing (experimental)
       --agent
           Print plain structured progress on stderr
       --fields <FIELDS>
