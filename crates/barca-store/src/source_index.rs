@@ -5,6 +5,7 @@
 //! is maintained during insertion, so repeated-key detection needs no domain-sized sort.
 //! This database is local scratch state, never project metadata or a recoverable snapshot.
 
+// Opaque keys/ids are BLOBs: local-driver TEXT reads stop at embedded NULs.
 use barca_model::BarcaError;
 use futures::executor::block_on;
 use std::sync::Mutex;
@@ -50,8 +51,8 @@ impl SourceIndex {
         block_on(connection.execute_batch(
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-128; \
              PRAGMA mmap_size=0; PRAGMA temp_store=FILE; \
-             CREATE TABLE entries (id INTEGER PRIMARY KEY, key TEXT NOT NULL, digest BLOB); \
-             CREATE TABLE seen (key TEXT PRIMARY KEY) WITHOUT ROWID; BEGIN;",
+             CREATE TABLE entries (id INTEGER PRIMARY KEY, key BLOB NOT NULL, digest BLOB); \
+             CREATE TABLE seen (key BLOB PRIMARY KEY) WITHOUT ROWID; BEGIN;",
         ))
         .map_err(scratch)?;
         let insert = block_on(connection.prepare("INSERT INTO entries VALUES (?1, ?2, ?3)"))
@@ -65,11 +66,12 @@ impl SourceIndex {
             let result = (|| {
                 let id = i64::try_from(len).map_err(scratch)?;
                 seen.reset();
-                repeated |= block_on(seen.execute([key])).map_err(scratch)? == 0;
+                repeated |=
+                    block_on(seen.execute([key.as_bytes().to_vec()])).map_err(scratch)? == 0;
                 insert.reset();
                 block_on(insert.execute(libsql::params![
                     id,
-                    key,
+                    key.as_bytes().to_vec(),
                     digest.map(|digest| digest.to_vec())
                 ]))
                 .map_err(scratch)?;
@@ -151,7 +153,8 @@ impl SourceIndex {
                         _ => return Err(scratch("invalid value digest type")),
                     };
                     entries.push(Entry {
-                        key: row.get(0).map_err(scratch)?,
+                        key: String::from_utf8(row.get::<Vec<u8>>(0).map_err(scratch)?)
+                            .map_err(scratch)?,
                         digest,
                     });
                 }
@@ -177,7 +180,7 @@ mod tests {
         let text = format!(
             "{{{}}}",
             (0..20_000)
-                .map(|i| format!("\"k{i}\":{i}"))
+                .map(|i| format!(r#""k{i}\u0000tail":{i}"#))
                 .collect::<Vec<_>>()
                 .join(",")
         );

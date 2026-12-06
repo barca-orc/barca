@@ -172,7 +172,7 @@ idle), and the two loaded-machine test fixes in #1282. Row order is in 0.59.0 be
 does not open every view (#1220 item 2), and the site's dependency update (#1233).
 The two loaded-machine test fixes originally scheduled here shipped with 0.58.0 (#1282).
 
-**0.59.0, the waits left in a run.** A `collect()`, a `partitions_from` reader and the reader
+**0.59.0, the waits left in a run (shipped 2026-12-06).** A `collect()`, a `partitions_from` reader and the reader
 of a sensor start on the keys that are over, calls of `batch=N` are formed as keys end, and a
 split that does not copy (#1192); a dry run that evaluates sensors, so that `--dry-run`
 answers "is this up to date" (#1160); packing on by default, a release after its readers
@@ -181,7 +181,7 @@ shipped (#1218).
 **0.60.0, partition scale, second part.** The full prediction behind `status` and
 `--dry-run` no longer holds every key (#656); a cold run decides a window at a time and
 writes finished results out (#655); packs in an environment with a store (#1218). Each is
-large and none is designed.
+large; the release waits for the full prediction and cold-run bounds and their scaling budgets.
 
 **After 0.60.0.** Working against a cache (#1220: a last-known SQL view for a partitioned
 asset whose key source is stale, `barca try`, `barca status --disk`) and the debugging add-on

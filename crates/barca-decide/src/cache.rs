@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod sorted_inputs;
+
 #[cfg(test)]
 /// Compute the run_hash for a step given its context. `env` is the step's declared env values
 /// ([`barca_model::envdeps::hash_input`]); `None` leaves the hash exactly as a node without `env=`.
@@ -315,6 +317,8 @@ pub struct DecideState {
     // Ordinary execution keeps hashes monotonically. A streamed prediction holds and
     // releases only the hashes needed by its current window.
     run_hashes: HashMap<String, String>,
+    /// Completed streamed domains read whole in this phase, with bounded disk cursors.
+    fan_in: HashMap<String, std::sync::Arc<barca_store::sorted_tokens::SortedTokens>>,
     /// Why the steps decided to run so far run (#925, [`crate::plan_reasons`]).
     pub plan_tally: crate::plan_tally::PlanTally,
     expected_steps: BTreeMap<String, BTreeSet<String>>,
@@ -452,6 +456,81 @@ impl DecideState {
     /// hashed against it in this window.
     pub(crate) fn release_hash(&mut self, id: &str) {
         self.run_hashes.remove(id);
+    }
+
+    pub(crate) fn hold_fan_in(
+        &mut self,
+        base: String,
+        tokens: std::sync::Arc<barca_store::sorted_tokens::SortedTokens>,
+    ) {
+        self.fan_in.insert(base, tokens);
+    }
+
+    pub(crate) fn release_fan_in(&mut self, base: &str) {
+        self.fan_in.remove(base);
+    }
+
+    /// A disk-backed whole input applies only when the ordinary direct/aligned lookup
+    /// does not supply the input; this preserves upstream_tokens' precedence.
+    pub(crate) fn whole_input(
+        &self,
+        uid: &str,
+        partition: Option<&str>,
+    ) -> Option<&std::sync::Arc<barca_store::sorted_tokens::SortedTokens>> {
+        if self.run_hashes.contains_key(uid)
+            || partition.is_some_and(|p| self.run_hashes.contains_key(&format!("{uid}[{p}]")))
+        {
+            return None;
+        }
+        self.fan_in.get(uid)
+    }
+
+    /// Aligned streamed inputs must already be held for the current window.
+    fn compute_hash(
+        &self,
+        def: &str,
+        partition: Option<&str>,
+        inputs: impl Iterator<Item = impl AsRef<str>>,
+        env: Option<&str>,
+        mut extra: Vec<String>,
+        dag: &Dag,
+    ) -> Result<String, barca_model::BarcaError> {
+        if self.fan_in.is_empty() {
+            return Ok(compute_run_hash_with(
+                def,
+                partition,
+                inputs,
+                &self.run_hashes,
+                &self.sensor_outputs,
+                env,
+                extra,
+                Some(dag),
+            ));
+        }
+        let mut cursors: Vec<sorted_inputs::Cursor> = Vec::new();
+        for uid in inputs {
+            let uid = uid.as_ref();
+            if let Some(index) = self.whole_input(uid, partition) {
+                cursors.push(Box::new(index.iter()));
+            } else {
+                extra.extend(upstream_tokens(
+                    uid,
+                    partition,
+                    &self.run_hashes,
+                    &self.sensor_outputs,
+                    is_cutoff(dag, uid),
+                ));
+            }
+        }
+        extra.sort();
+        cursors.push(Box::new(extra.into_iter().map(Ok)));
+        barca_model::hash::run_hash_sorted(
+            def,
+            partition,
+            sorted_inputs::merge(cursors)?,
+            None,
+            env,
+        )
     }
 
     /// How many steps are registered by key: what a prediction holds for every key (#656).
@@ -740,16 +819,14 @@ pub(crate) fn hash_step(
         } else {
             Some(step.step_id.partition.suffix())
         };
-        let run_h = compute_run_hash_with(
+        let run_h = state.compute_hash(
             def_hash,
             partition_key.as_deref(),
             step.inputs.values(),
-            &state.run_hashes,
-            &state.sensor_outputs,
             env_input.as_deref(),
             Vec::new(),
-            Some(dag),
-        );
+            dag,
+        )?;
         state.run_hashes.insert(display_id.clone(), run_h.clone());
         step.run_hashes.insert(display_id.clone(), run_h);
     } else {
@@ -776,21 +853,20 @@ pub(crate) fn hash_step(
                 .into_iter()
                 .map(|(_, token)| token)
                 .collect();
-            let run_h = compute_run_hash_with(
+            let run_h = shared.compute_hash(
                 def_hash,
                 Some(&suffix),
                 step.inputs.values(),
-                &shared.run_hashes,
-                &shared.sensor_outputs,
                 env_input.as_deref(),
                 extra,
-                Some(dag),
-            );
-            (format!("{}[{suffix}]", step.step_id.base), run_h)
+                dag,
+            )?;
+            Ok::<_, barca_model::BarcaError>((format!("{}[{suffix}]", step.step_id.base), run_h))
         });
         state.run_hashes.reserve(hashed.len());
         step.run_hashes.reserve(hashed.len());
-        for (pdisplay, mut run_h) in hashed {
+        for result in hashed {
+            let (pdisplay, mut run_h) = result?;
             if let Some(pin) = state.pinned.get(&pdisplay) {
                 run_h = pin.run_hash.clone();
                 let content_hash = pin.output.content_hash.clone();

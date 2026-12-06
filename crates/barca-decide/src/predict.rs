@@ -1273,7 +1273,7 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
         }
         let to_run = predict_steps(ctx, phase_ref).await?;
         if let Some(streamed) = ctx.stream.as_deref_mut() {
-            streamed.release_all(ctx.state)?;
+            streamed.release_all(ctx.state);
         }
         to_run
     };
@@ -1389,7 +1389,7 @@ async fn predict_streamed_with(
             }
         }
     }
-    streamed.release_all(ctx.state)?;
+    streamed.release_all(ctx.state);
     streamed.decided(expanded);
     Ok(to_run)
 }

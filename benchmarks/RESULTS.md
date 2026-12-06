@@ -1161,3 +1161,35 @@ The earlier per-key prediction measurements predate both scratch-storage changes
 include the initial harness correction: its first count assertion omitted the sensor.
 No production change was made for that correction. Temporary databases and generated
 projects were removed after the samples.
+
+
+## Whole-input prediction tokens (2026-12-06)
+
+A source-only seed followed by a dry run of two uncomputed keyed nodes and a `collect()`
+now uses disk-backed whole-input tokens. Same Fedora machine, `fast`, pool 4, three samples
+per size, no owned builds/tests overlapping the samples:
+
+| Source keys | Logical partition keys | Native peak RSS, median (range) | Wall time, median (range) |
+|---:|---:|---:|---:|---:|
+| 100,000 | 200,000 | 25.6 MiB (25.4–25.6) | 1.463 s (1.358–1.466) |
+| 400,000 | 800,000 | 33.6 MiB (32.8–33.6) | 5.824 s (5.715–5.868) |
+
+Every result had the expected keyed counts plus the sensor and collector, zero unknowns,
+no full-hold retry, and one run hash retained after each window. These samples still grow
+in RSS; they are not a universal bound or a fixed/per-in-flight cost model. Bitsets and
+unsupported prediction shapes remain gaps, as does cold execution. Scratch storage was
+on disk (`TMPDIR=/var/tmp`); filesystem backing memory is outside coordinator RSS.
+
+An additional 100,000-key compatibility control compared the complete documents, stripping
+only timing fields, with the test-only full-held predictor. They matched. Windowed:
+1.476 s / 24.8 MiB; full-held: 0.884 s / 223.2 MiB. This shows a memory/time trade in that
+control; it is not an interleaved regression comparison against the previous production build.
+The full-held test mode is not proposed as a release fallback for disk errors.
+
+[Samples, source patch, binary identity and both reproducers](scale/results/fedora-fanin-index-scaling-2026-12-06.json)
+retain all six scaling samples and both control reads. Generated projects and scratch
+indexes were removed after measurement.
+
+The earlier pre-byte-key diagnostic is retained in the raw data directory; the table above
+uses the rebuilt BLOB-key implementation. The byte-key correction is covered by source
+lookup and cursor-boundary tests containing embedded NULs and UTF-8.

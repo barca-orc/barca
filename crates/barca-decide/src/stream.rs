@@ -633,10 +633,6 @@ impl Streamed {
                 state.release_hash(&id);
             }
             for up in node.template.inputs.values().map(|up| base_of(up)) {
-                // Not one a step of this phase reads whole: those stay until the phase ends.
-                if self.held.iter().any(|held| held == up) {
-                    continue;
-                }
                 if let Some(input) = self.nodes.get(up) {
                     for i in range.clone() {
                         state.release_hash(&input.id(i)?);
@@ -651,9 +647,9 @@ impl Streamed {
         Ok(())
     }
 
-    /// Before the steps of a phase are decided: put in `state` every run hash of each
-    /// streamed node an unpartitioned step of it reads (a `collect()` is hashed against all
-    /// of them). [`Self::release_all`] takes them out when the phase is decided.
+    /// Before a phase: index the completed streamed domains its whole readers need.
+    /// Hashing consumes their tokens through bounded sorted cursors; explanation components
+    /// retain the display-id ordering. Release the indexes when the phase is decided.
     pub(crate) fn hold_all<'a>(
         &mut self,
         state: &mut DecideState,
@@ -674,9 +670,10 @@ impl Streamed {
                 if !self.complete.contains(up) {
                     return Err(self.stop("a node is read whole in the phase that decides it"));
                 }
-                for i in 0..node.len() {
-                    state.hold_hash(node.id(i)?, node.hash(i)?);
-                }
+                let index = barca_store::sorted_tokens::SortedTokens::build(
+                    (0..node.len()).map(|i| Ok((node.id(i)?, node.digests.get(i)?))),
+                )?;
+                state.hold_fan_in(up.to_string(), index);
                 self.held.push(up.to_string());
             }
         }
@@ -688,15 +685,10 @@ impl Streamed {
         self.complete.extend(bases);
     }
 
-    pub(crate) fn release_all(&mut self, state: &mut DecideState) -> Result<(), BarcaError> {
+    pub(crate) fn release_all(&mut self, state: &mut DecideState) {
         for base in std::mem::take(&mut self.held) {
-            if let Some(node) = self.nodes.get(&base) {
-                for i in 0..node.len() {
-                    state.release_hash(&node.id(i)?);
-                }
-            }
+            state.release_fan_in(&base);
         }
-        Ok(())
     }
 
     /// The cached results of the keys `at` of `base` that are not lost, as a decision finds

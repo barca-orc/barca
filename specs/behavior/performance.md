@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 13. Status: measured regression budgets and approved targets, separated below.
+Specification version: 14. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -253,8 +253,10 @@ disposable local SQLite index, shared by all nodes using that artifact. The inde
 128 KiB SQLite page cache, disables memory mapping, and retains at most 4,096 entries in
 its read window. A uniqueness tree maintained during insertion detects repeated keys without
 a whole-domain in-memory sort. Its directory is removed when the last source owner drops.
-Index errors propagate as infrastructure failures. Missing-result bits still grow with the
-domain, and a whole-reader phase still holds all run hashes as described below. Before
+Index errors propagate as infrastructure failures. Temporary indexes use the configured
+system temporary directory (`TMPDIR` on Unix). Their space grows with the domain, separately
+from coordinator RSS; a memory-backed temporary filesystem uses RAM for that backing.
+Missing-result bits still grow with the domain. Before
 moving source entries and run-hash digests to disk, measurements were about 60 bytes a
 partition key: 45 MiB (`status`) and 77 MiB (dry run) at 400,000 partition keys against 27
 and 59 MiB at 100,000, where 0.57.0 peaked at 735 to 796 MiB and at 193 to 231 MiB. A dry
@@ -273,8 +275,18 @@ records all samples and the reproducer.
 A node is decided by window when it has one `partitions_from` dimension, is an asset or a
 task without `cutoff=True`, `freshness=Manual()` or a folded output, and what it reads and what reads it is either
 unpartitioned or a node over the same keys. A step that reads such a node whole (`collect()`)
-is hashed against every key of it: the run hashes of that node (about 0.25 KB a key) are held
-while that step's phase is decided, and released. The prediction holds every key, as before:
+is hashed against every key of it through a disposable token index. Insertion maintains both
+display-id and token order on disk. Cache hashing merges sorted cursors (at most 4,096 tokens
+per input cursor), preserving duplicates; explanation components hash tokens in display-id
+order. No complete input hash map or token vector is held for that phase. Each index requests
+a 128 KiB SQLite cache with mapping disabled and is dropped when the phase releases it.
+The [whole-input measurements](../../benchmarks/RESULTS.md#whole-input-prediction-tokens-2026-12-06)
+record a source-only seed, two uncomputed keyed nodes and a collector at 100,000 and 400,000
+source keys (three samples each), plus a complete-document comparison with the test-only
+full-held predictor. RSS still grows in those samples; they do not establish a universal
+bound or a fixed/per-in-flight cost model.
+Aligned readers still hold and release their own window's hashes. Scratch errors propagate
+instead of silently retrying with all keys held. The prediction holds every key, as before:
 
 - for any other shape (a static or multi-dimensional partition, a partitioned node that
   reads a partitioned node of another dimension or source, a partitioned cutoff or Manual asset), for the whole

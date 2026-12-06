@@ -63,6 +63,16 @@ pub(crate) fn own_components(
     upstreams.sort();
     upstreams.dedup();
     for up in upstreams {
+        if let Some(index) = state.whole_input(up, partition.as_deref()) {
+            if let Some(component) = index.component() {
+                let word = match dag.get_node(up).map(|n| n.kind()) {
+                    Some(barca_model::NodeKind::Sensor) => "sensor",
+                    _ => "input",
+                };
+                out.insert(format!("{word} {up}"), component.to_string());
+            }
+            continue;
+        }
         let tokens = crate::cache::upstream_tokens(
             up,
             partition.as_deref(),
