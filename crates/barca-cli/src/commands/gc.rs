@@ -41,6 +41,7 @@ pub(crate) async fn gc_cmd(
         env: env.map(String::from),
         progress: true,
         stop: Some(stop),
+        metadata_tables: json,
     };
     let result = barca_service::gc::gc(&cfg, &opts).await.map_err(engine)?;
     crate::print::print_gc(&result, json);

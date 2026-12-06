@@ -184,6 +184,37 @@ def test_a_dry_run_lists_exactly_what_gc_then_deletes(project):
     assert not any((project / e["path"]).exists() for e in done["evicted"])
 
 
+def test_gc_json_says_what_the_metadata_database_is_made_of(project):
+    """`metadata` of `barca gc --json` (#1272): every table with the bytes of its rows and
+    indexes and its row count, against SQLite's own counts, and a dry run changes nothing."""
+    recompute_with_new_source(project)
+    db = project / ".barca" / "metadata.db"
+    before = db.read_bytes()
+    report = gc(project, "--dry-run")
+    assert db.read_bytes() == before
+    (meta,) = report["metadata"]
+    assert meta["env"] == "default" and meta["path"] == ".barca/metadata.db"
+    assert meta["allowance_bytes"] == 1 << 30
+    tables = {t["table"]: t for t in meta["tables"]}
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        for table in ("materializations", "runs", "logs"):
+            (rows,) = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+            assert tables[table]["rows"] == rows, table
+        assert tables["materializations"]["rows"] > 0
+        (pages,) = conn.execute("PRAGMA page_count").fetchone()
+        (page_size,) = conn.execute("PRAGMA page_size").fetchone()
+        (free,) = conn.execute("PRAGMA freelist_count").fetchone()
+    # Every page of the file but its first-page bookkeeping is a table's, an index's or free.
+    parts = sum(t["bytes"] + t["index_bytes"] for t in meta["tables"])
+    assert meta["free_bytes"] == free * page_size
+    assert 0 <= pages * page_size - parts - meta["free_bytes"] <= 2 * page_size
+    sizes = [t["bytes"] + t["index_bytes"] for t in meta["tables"]]
+    assert sizes == sorted(sizes, reverse=True)
+    assert "barca gc" in meta["prune"] and "metadata_max_size" in meta["prune"]
+    # A real pass reports it too, as it is after the pass.
+    assert gc(project)["metadata"][0]["tables"]
+
+
 # ─── protections ────────────────────────────────────────────────────────────
 
 

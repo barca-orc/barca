@@ -8,6 +8,21 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **`barca gc --json` says what the metadata database is made of (#1272).** A new `metadata`
+  array has one entry per environment: the file, its log and its free pages in bytes, the
+  share the database may use (`allowance_bytes`), and every table, largest first, with the
+  bytes of its rows, the bytes of its indexes and its row count, read from SQLite's own page
+  accounting. `prune` says in words how it is made smaller (`barca gc` trims it to
+  `[cache] metadata_max_size`; there is no command that deletes chosen runs).
+  `barca gc --dry-run --json` reports it and changes nothing. Reading it takes every page of
+  the database once, so only the JSON output computes it, and a pass a server ran answers an
+  empty list. On one asset of 3,000 keys computed twice: 7.0 MB, of which
+  `materializations` is 3.1 MB of rows and 2.5 MB of indexes. Not measured on a database of
+  gigabytes. Experimental, like the rest of `barca gc`'s JSON. `barca docs disk`, "What it is
+  made of".
+
 ### Bug Fixes
 
 - **A waiting run is told when the moment the line's order changes moves (#1152).** On a server

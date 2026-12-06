@@ -836,5 +836,81 @@ async fn vacuum(
     Ok(Vacuum::Ran)
 }
 
+/// One table of the metadata database and what it takes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableBytes {
+    pub table: String,
+    /// The pages that hold the table's rows, in bytes (their unused space included).
+    pub bytes: u64,
+    /// The pages of the table's indexes, in bytes.
+    pub index_bytes: u64,
+    pub rows: u64,
+}
+
+/// What the bytes of a metadata database are ([`breakdown`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Breakdown {
+    /// The database file.
+    pub file_bytes: u64,
+    /// Its log (`metadata.db-wal`): commits not yet folded into the file.
+    pub wal_bytes: u64,
+    /// Pages of the file that hold nothing: deletes freed them, later rows reuse them, and
+    /// only a `VACUUM` (`barca gc`) gives them back.
+    pub free_bytes: u64,
+    /// Every table, largest first (rows and indexes together).
+    pub tables: Vec<TableBytes>,
+}
+
+/// What `db_path` is made of, table by table. It reads every page of the database once
+/// (SQLite's `dbstat`), in one read transaction and without barca's lock: seconds per
+/// gigabyte, so it is for a command that was asked (`barca gc --json`), never for a run.
+pub async fn breakdown(db_path: &str) -> Result<Breakdown, BarcaError> {
+    let (_handle, conn) = db::open_conn(db_path).await?;
+    let sql = "SELECT coalesce(s.tbl_name, d.name), coalesce(s.type, 'table'), sum(d.pgsize), \
+               sum(CASE WHEN d.pagetype = 'leaf' THEN d.ncell ELSE 0 END) \
+               FROM dbstat d LEFT JOIN sqlite_schema s ON s.name = d.name GROUP BY 1, 2";
+    let mut rows = conn.query(sql, ()).await.map_err(failed(sql))?;
+    let mut tables: HashMap<String, TableBytes> = HashMap::new();
+    while let Some(row) = rows.next().await.map_err(failed(sql))? {
+        let table: String = row.get(0).map_err(failed(sql))?;
+        let kind: String = row.get(1).map_err(failed(sql))?;
+        let bytes = row
+            .get::<Option<i64>>(2)
+            .map_err(failed(sql))?
+            .unwrap_or(0)
+            .max(0) as u64;
+        let cells = row
+            .get::<Option<i64>>(3)
+            .map_err(failed(sql))?
+            .unwrap_or(0)
+            .max(0) as u64;
+        let entry = tables.entry(table.clone()).or_insert_with(|| TableBytes {
+            table,
+            ..TableBytes::default()
+        });
+        if kind == "index" {
+            entry.index_bytes += bytes;
+        } else {
+            entry.bytes += bytes;
+            entry.rows += cells;
+        }
+    }
+    drop(rows);
+    let mut tables: Vec<TableBytes> = tables.into_values().collect();
+    tables.sort_by(|a, b| {
+        (b.bytes + b.index_bytes)
+            .cmp(&(a.bytes + a.index_bytes))
+            .then_with(|| a.table.cmp(&b.table))
+    });
+    let page_size = scalar(&conn, "PRAGMA page_size").await?.max(0) as u64;
+    let free = scalar(&conn, "PRAGMA freelist_count").await?.max(0) as u64;
+    Ok(Breakdown {
+        file_bytes: file_bytes(db_path),
+        wal_bytes: file_bytes(&format!("{db_path}-wal")),
+        free_bytes: free * page_size,
+        tables,
+    })
+}
+
 #[cfg(test)]
 mod tests;
