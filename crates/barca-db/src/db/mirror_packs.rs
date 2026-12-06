@@ -160,12 +160,18 @@ pub async fn all_in(db_path: &str, root: &str) -> Vec<Mirror> {
     all(&conn, root).await.unwrap_or_default()
 }
 
-/// The packed mirror of `store_path`, when there is one.
+/// The packed mirror of `store_path` a reader may use: one whose result is live, that is, a
+/// successful row that is not marked evicted records it with the digest that was packed. A
+/// result marked evicted has no local copy as far as readers and `barca gc` are concerned
+/// (its range is dead and may be gone at any pass), whatever its pack still holds.
 pub async fn get(conn: &Connection, root: &str, store_path: &str) -> Option<Mirror> {
     // No table: the statement does not compile, which is the same answer.
     let mut rows = conn
         .query(
-            "SELECT place, sha256 FROM mirror_packs WHERE store_path = ?1",
+            "SELECT place, sha256 FROM mirror_packs WHERE store_path = ?1 \
+             AND EXISTS (SELECT 1 FROM materializations m \
+             WHERE m.artifact_path = mirror_packs.store_path AND m.status = 'success' \
+             AND m.evicted_at IS NULL AND m.output_hash = mirror_packs.sha256)",
             [store_path],
         )
         .await
@@ -188,8 +194,9 @@ pub async fn any(conn: &Connection) -> bool {
     found
 }
 
-/// Call `each(store_path, place, sha256)` for every packed mirror whose store location begins
-/// with `prefix`, which ends in `/` (the results of one asset): a range of the primary key.
+/// Call `each(store_path, place, sha256)` for every packed mirror a reader may use ([`get`])
+/// whose store location begins with `prefix`, which ends in `/` (the results of one asset): a
+/// range of the primary key.
 pub async fn each_below(
     conn: &Connection,
     root: &str,
@@ -203,7 +210,10 @@ pub async fn each_below(
     let mut rows = conn
         .query(
             "SELECT store_path, place, sha256 FROM mirror_packs \
-             WHERE store_path >= ?1 AND store_path < ?2",
+             WHERE store_path >= ?1 AND store_path < ?2 \
+             AND EXISTS (SELECT 1 FROM materializations m \
+             WHERE m.artifact_path = mirror_packs.store_path AND m.status = 'success' \
+             AND m.evicted_at IS NULL AND m.output_hash = mirror_packs.sha256)",
             [prefix.to_string(), format!("{stem}0")],
         )
         .await?;
@@ -745,6 +755,15 @@ mod tests {
         .await
         .unwrap();
         assert!(seen.is_empty());
+        // Marked evicted: no reader uses the entry, though it is still recorded.
+        db::materializations::mark_evicted(&conn, k1).await.unwrap();
+        assert_eq!(get(&conn, "/l", k1).await, None);
+        let mut live = 0;
+        each_below(&conn, "/l", "s3://b/r/a/", |_, _, _| live += 1)
+            .await
+            .unwrap();
+        assert_eq!(live, 0);
+        assert_eq!(all(&conn, "/l").await.unwrap().len(), 1);
         assert_eq!(
             remove_of_pack(&conn, "/l", "/l/a/packs/2.pack")
                 .await

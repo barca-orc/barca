@@ -578,10 +578,20 @@ fn write_pack(batch: &[Loose]) -> std::io::Result<Option<(PathBuf, Vec<Copied>)>
     Ok(Some((writer.finish()?, copied)))
 }
 
-/// A point where the crash tests stop the process (`barca_model::test_hooks::pack_crash`).
+/// A point where the crash tests stop the process (`barca_model::test_hooks::pack_crash`),
+/// or where a test holds it (`pack_hold`).
 fn crash_point(name: &str) {
     if barca_model::test_hooks::pack_crash().is_some_and(|at| at == name) {
         std::process::abort();
+    }
+    if let Some((at, dir)) = barca_model::test_hooks::pack_hold()
+        && at == name
+        && std::fs::write(dir.join(format!("{name}.started")), b"").is_ok()
+    {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !dir.join("release").exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

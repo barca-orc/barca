@@ -15,7 +15,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::OnceLock;
 
 /// One packed mirror: 40 bytes, so that the index of 200,000 of them is about 12 MB.
 #[derive(Debug, Clone, Copy)]
@@ -25,6 +24,16 @@ struct Slot {
     length: u32,
     /// The first half of the SHA-256 of the bytes.
     digest: [u8; 16],
+    /// The bytes in the pack were hashed by this index and are the recorded ones.
+    checked: bool,
+}
+
+/// One pack file an index names.
+#[derive(Debug)]
+struct PackFile {
+    path: String,
+    /// Opened on first use, with its size; `Some(None)`: it is not there.
+    file: Option<Option<(std::fs::File, u64)>>,
 }
 
 /// The packed mirrors of one metadata database, by store location: the ones that were asked
@@ -45,9 +54,10 @@ pub struct Index {
     /// By [`key`] of the store location. Two locations with one key cannot lead to wrong
     /// bytes: a slot is used only when its digest is the one the asked result is recorded with.
     slots: HashMap<u128, Slot>,
-    /// Each pack file, and its size once it has been looked at (`None`: it is not there).
-    packs: Vec<(String, OnceLock<Option<u64>>)>,
+    packs: Vec<PackFile>,
     pack_ids: HashMap<String, u32>,
+    /// The store locations whose packed copy was found not to hold the recorded bytes.
+    damaged: Vec<String>,
 }
 
 /// 128 bits of a store location.
@@ -123,7 +133,10 @@ impl Index {
             Some(id) => *id,
             None => {
                 let id = self.packs.len() as u32;
-                self.packs.push((range.pack.to_string(), OnceLock::new()));
+                self.packs.push(PackFile {
+                    path: range.pack.to_string(),
+                    file: None,
+                });
                 self.pack_ids.insert(range.pack.to_string(), id);
                 id
             }
@@ -135,6 +148,7 @@ impl Index {
                 offset: range.offset,
                 length,
                 digest,
+                checked: false,
             },
         );
     }
@@ -201,31 +215,67 @@ impl Index {
     /// (`<pack>#<offset>+<length><ext>`). `None` when it is not packed here, when its pack
     /// does not hold the range, or when the packed bytes are not the recorded ones (or the
     /// result has no recorded digest to tell).
-    pub fn place(&self, store: &str, sha256: Option<&str>) -> Option<String> {
+    ///
+    /// The bytes are read and hashed the first time a place is given out: a local copy that
+    /// is a file is checked against the recorded digest before a step reads it
+    /// (`store_sync::StoreSync::ensure_local`), and a packed one gets no less. A copy that
+    /// does not hold the recorded bytes is forgotten by this index ([`Index::damaged`]), so
+    /// the caller goes on as for a copy that is not here: the file, then the store. Results
+    /// are at most 16 KiB, and a pack is opened once.
+    pub fn place(&mut self, store: &str, sha256: Option<&str>) -> Option<String> {
         if self.slots.is_empty() {
             return None;
         }
-        let slot = self.slots.get(&key(store))?;
-        if half(sha256?)? != slot.digest {
+        let key = key(store);
+        let slot = *self.slots.get(&key)?;
+        let sha256 = sha256?;
+        if half(sha256)? != slot.digest {
             return None;
         }
-        let (pack, size) = self.packs.get(slot.pack as usize)?;
-        let size = (*size.get_or_init(|| {
-            std::fs::metadata(pack)
-                .ok()
-                .filter(|m| m.is_file())
-                .map(|m| m.len())
-        }))?;
-        if size < slot.offset.saturating_add(u64::from(slot.length)) {
+        let pack = self.packs.get_mut(slot.pack as usize)?;
+        let opened = pack.file.get_or_insert_with(|| {
+            let file = std::fs::File::open(&pack.path).ok()?;
+            let meta = file.metadata().ok().filter(|m| m.is_file())?;
+            Some((file, meta.len()))
+        });
+        let (file, size) = opened.as_ref()?;
+        if *size < slot.offset.saturating_add(u64::from(slot.length)) {
             return None;
+        }
+        if !slot.checked {
+            use std::os::unix::fs::FileExt;
+            let mut bytes = vec![0u8; slot.length as usize];
+            let held = file.read_exact_at(&mut bytes, slot.offset).is_ok()
+                && barca_model::hash::sha256_hex(&bytes).eq_ignore_ascii_case(sha256);
+            if !held {
+                if self.damaged.is_empty() {
+                    barca_model::errln!(
+                        "[barca] warning: a packed local copy does not hold the bytes its \
+                         result records ({}); it is not used, and the result is read from the \
+                         artifact store",
+                        pack.path
+                    );
+                }
+                self.slots.remove(&key);
+                self.damaged.push(store.to_string());
+                return None;
+            }
+            if let Some(slot) = self.slots.get_mut(&key) {
+                slot.checked = true;
+            }
         }
         let ext = &store[store.rfind('.')?..];
         Some(barca_model::packs::range_path(
-            pack,
+            &pack.path,
             slot.offset,
             u64::from(slot.length),
             ext,
         ))
+    }
+
+    /// The store locations whose packed copy [`Index::place`] found damaged.
+    pub fn damaged(&self) -> &[String] {
+        &self.damaged
     }
 }
 
@@ -233,7 +283,7 @@ impl Index {
 /// the digest `sha256`, whose mirror file would be `mirror`: the place of its packed copy when
 /// this machine holds one ([`Index::place`]), else `mirror` itself, there or not.
 pub fn local_path(
-    index: &Index,
+    index: &mut Index,
     store: &str,
     sha256: Option<&str>,
     mirror: &std::path::Path,
@@ -271,7 +321,7 @@ mod tests {
         let place = barca_model::packs::range_path(pack, at, bytes.len() as u64, ".json");
         let store = "s3://b/r/a/ab/ab12.json";
         let gone = "s3://b/r/a/cd/cd34.json";
-        let index = Index::of(vec![
+        let mut index = Index::of(vec![
             Mirror {
                 store_path: store.to_string(),
                 place: place.clone(),
@@ -293,9 +343,9 @@ mod tests {
         assert_eq!(index.place(gone, Some(&sha256)), None);
         assert_eq!(index.place("s3://b/r/a/ef/ef56.json", Some(&sha256)), None);
         let mirror = std::path::Path::new("/l/a/ab/ab12.json");
-        assert_eq!(local_path(&index, store, Some(&sha256), mirror), place);
+        assert_eq!(local_path(&mut index, store, Some(&sha256), mirror), place);
         assert_eq!(
-            local_path(&index, gone, Some(&sha256), mirror),
+            local_path(&mut index, gone, Some(&sha256), mirror),
             "/l/a/ab/ab12.json"
         );
         assert!(Index::default().place(store, Some(&sha256)).is_none());
@@ -330,6 +380,20 @@ mod tests {
                 )
                 .await
                 .unwrap();
+                // A reader uses an entry only for a result that is live.
+                conn.execute(
+                    "INSERT INTO materializations (node_id, run_hash, artifact_path, \
+                     artifact_format, artifact_size_bytes, status, output_hash) \
+                     VALUES (?1, ?2, ?3, 'json', 10, 'success', ?4)",
+                    (
+                        format!("p.py:{asset}[k={i}]"),
+                        format!("k{i}"),
+                        at(asset, i),
+                        digest.clone(),
+                    ),
+                )
+                .await
+                .unwrap();
             }
         }
         // Still nothing for the index that saw an empty table: a command sees one state.
@@ -346,7 +410,7 @@ mod tests {
         assert!(index.whole.is_empty());
         // The place is below the root the index was made with; its pack is not there.
         assert_eq!(
-            index.packs[0].0,
+            index.packs[0].path,
             format!("{}/a/packs/1-x.pack", root.display())
         );
         assert_eq!(index.place(&one, Some(&digest)), None);

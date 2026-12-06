@@ -960,7 +960,7 @@ async fn with_a_store_the_local_copies_are_packed_and_the_rows_keep_their_store_
     assert_eq!(recorded(&f).await, before);
     let packed = mirrors(&f).await;
     assert_eq!(packed.len(), 20);
-    let index =
+    let mut index =
         crate::mirror_packs::Index::load(&f.db, std::path::Path::new(&local_root(&f))).await;
     for (i, (at, local)) in results.iter().enumerate() {
         assert!(!f.exists(local), "{local}");
@@ -1114,7 +1114,7 @@ async fn with_a_store_a_copy_fetched_or_computed_again_is_a_file_until_the_next_
     .await;
     let new_digest = barca_model::hash::sha256_hex(&body(7));
     // A reader is given the file: the packed copy is not the recorded bytes any more.
-    let index =
+    let mut index =
         crate::mirror_packs::Index::load(&f.db, std::path::Path::new(&local_root(&f))).await;
     assert_eq!(index.place(&at, Some(&new_digest)), None);
     assert!(
@@ -1134,7 +1134,7 @@ async fn with_a_store_a_copy_fetched_or_computed_again_is_a_file_until_the_next_
     assert_ne!(first.0, second.0);
     assert_eq!(second.1, new_digest);
     assert_eq!(model::read(&second.0).unwrap(), body(7));
-    let index =
+    let mut index =
         crate::mirror_packs::Index::load(&f.db, std::path::Path::new(&local_root(&f))).await;
     assert_eq!(index.place(&at, Some(&new_digest)), Some(second.0));
 }
@@ -1147,7 +1147,7 @@ async fn with_a_store_what_a_killed_pass_left_is_finished_by_the_next_gc() {
     let (place, sha256) = mirrors(&f).await[&at].clone();
     // Killed after the place was recorded and before the file was removed: both are there.
     std::fs::write(f.root().join(&local), body(1)).unwrap();
-    let index =
+    let mut index =
         crate::mirror_packs::Index::load(&f.db, std::path::Path::new(&local_root(&f))).await;
     assert_eq!(index.place(&at, Some(&sha256)), Some(place));
     let result = f.gc(MaxSize::Off, false).await;
@@ -1173,7 +1173,7 @@ async fn with_a_store_what_a_killed_pass_left_is_finished_by_the_next_gc() {
     // A pack that is gone (deleted by an older barca, or a database restored on another
     // machine): no local copy, and the next gc forgets nothing it should not.
     std::fs::remove_file(&pack_files(&f, "p.py--a")[0]).unwrap();
-    let index =
+    let mut index =
         crate::mirror_packs::Index::load(&f.db, std::path::Path::new(&local_root(&f))).await;
     assert_eq!(index.place(&at, Some(&sha256)), None);
 }
