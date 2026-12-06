@@ -276,8 +276,19 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                 .push(step);
         }
     }
-    let mut keyed =
-        key_prep::KeyPrep::new(&prepared.dag, phases, batch_override, prepared.pool_size);
+    let mut keyed = key_prep::KeyPrep::new(
+        &prepared.dag,
+        phases,
+        batch_override,
+        prepared.pool_size,
+        |id| {
+            session
+                .state
+                .incremental
+                .as_ref()
+                .is_none_or(|incremental| incremental.needs_full_preparation(&prepared.dag, id))
+        },
+    );
     let mut frontier = frontier::Frontier::new(&prepared.dag, phases, |up, down| {
         let alone = phase_of.get(down).is_some_and(|mine| {
             prepared
@@ -440,6 +451,9 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                             );
                         } else {
                             session.state.decide_state.register_keywise_phase(&phase);
+                            if let Some(incremental) = &mut session.state.incremental {
+                                incremental.register_keywise_phase(&phase);
+                            }
                             coord.defer_calls_across_loads(keyed.call_domains(
                                 node,
                                 &phase,
@@ -494,8 +508,8 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                     }
                     Advanced::Done => {
                         let batch = batches.remove(at);
-                        if let Some((base, _)) = batch.fragment {
-                            if keyed.complete(base) {
+                        if let Some((base, keys)) = batch.fragment {
+                            if keyed.complete(base, keys.len()) {
                                 open.nodes.remove(base);
                                 frontier.finish(base);
                             }
@@ -580,6 +594,9 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                             continue;
                         }
                         session.state.decide_state.register_keywise_phase(&phase);
+                        if let Some(incremental) = &mut session.state.incremental {
+                            incremental.register_keywise_phase(&phase);
+                        }
                         coord.defer_calls_across_loads(keyed.call_domains(
                             node,
                             &phase,
@@ -603,6 +620,11 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                 }
             }
             for fragment in keyed.take_ready() {
+                trace_point!(
+                    session.started.trace,
+                    "key_preparation {} keys",
+                    fragment.keys.len()
+                );
                 progressed = true;
                 let mut batch = Batch::new(
                     fragment.planned,

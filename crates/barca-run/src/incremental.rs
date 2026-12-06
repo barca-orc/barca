@@ -52,6 +52,9 @@ pub(crate) struct Incremental {
     /// (`unseeded_cached`), and summing 50,000 counts each time is the walk #1237 removed.
     cached_total: usize,
     pub(crate) filters: HashMap<String, (String, Arc<HashSet<String>>)>,
+    /// Complete selected counts for nodes prepared through disjoint key fragments.
+    /// The proof keeps this count while cache counters accumulate fragment-local counts.
+    keywise_domains: HashMap<String, usize>,
     seeded: HashSet<String>,
     /// Nodes this run reads as they are because of a pin (`barca pin`) or, under a tick, a
     /// pause. What holds one is outside the proof's signature and can be lifted without a
@@ -155,6 +158,7 @@ impl Incremental {
             cached: HashMap::new(),
             cached_total: 0,
             filters: HashMap::new(),
+            keywise_domains: HashMap::new(),
             seeded: HashSet::new(),
             held,
         }))
@@ -253,6 +257,30 @@ impl Incremental {
         }
     }
 
+    /// A known proof keeps the sparse/fresh path ahead of domain expansion. New or
+    /// changed definitions and always-run nodes need full decisions, made in windows.
+    pub(crate) fn needs_full_preparation(&self, dag: &Dag, id: &str) -> bool {
+        self.previous
+            .nodes
+            .get(id)
+            .is_none_or(|old| old.signature != self.signatures[id])
+            || self.held.contains(id)
+            || dag.get_node(id).is_some_and(|node| {
+                node.kind() != NodeKind::Asset || matches!(node.decl.freshness, Freshness::Manual)
+            })
+    }
+
+    /// Register the complete selected domain once, before disjoint preparation fragments.
+    /// Proof counts describe that domain; cached accounting accumulates only each fragment.
+    pub(crate) fn register_keywise_phase(&mut self, phase: &Phase) {
+        let mut counts = HashMap::new();
+        for step in phase.streams.iter().flat_map(|s| &s.steps) {
+            *counts.entry(step.step_id.base_id().to_owned()).or_default() +=
+                step.partition_keys.len();
+        }
+        self.keywise_domains.extend(counts);
+    }
+
     /// Remove proven fresh steps before partition expansion and cache lookup.
     pub(crate) fn prune(&mut self, dag: &Dag, original: &Phase) -> (Phase, Vec<StepReport>, usize) {
         let planned: HashSet<_> = original
@@ -264,7 +292,10 @@ impl Incremental {
         let mut reports = Vec::new();
         let mut omitted = 0;
         for id in dag.order_for(planned.iter().copied()) {
-            if let Some(was) = self.cached.remove(id) {
+            let domain_count = self.keywise_domains.get(id).copied();
+            if domain_count.is_none()
+                && let Some(was) = self.cached.remove(id)
+            {
                 self.cached_total -= was;
             }
             self.filters.remove(id);
@@ -279,8 +310,18 @@ impl Incremental {
                     ..old
                 },
             );
-            let count = self.count(dag, id, original);
-            self.next.nodes.get_mut(id).unwrap().count = count;
+            let count = if domain_count.is_some() {
+                original
+                    .streams
+                    .iter()
+                    .flat_map(|s| &s.steps)
+                    .filter(|s| s.step_id.base_id() == id)
+                    .map(|s| s.partition_keys.len())
+                    .sum()
+            } else {
+                self.count(dag, id, original)
+            };
+            self.next.nodes.get_mut(id).unwrap().count = domain_count.unwrap_or(count);
             let kept = match &change {
                 Change::Fresh => 0,
                 Change::Keys(dim, values) => {
@@ -294,7 +335,18 @@ impl Incremental {
                             )
                         },
                     );
-                    let kept = active.len().min(count);
+                    let kept = if domain_count.is_some() {
+                        original
+                            .streams
+                            .iter()
+                            .flat_map(|s| &s.steps)
+                            .filter(|s| s.step_id.base_id() == id)
+                            .flat_map(|s| &s.partition_keys)
+                            .filter(|key| key.get(dim).is_some_and(|v| active.contains(v)))
+                            .count()
+                    } else {
+                        active.len().min(count)
+                    };
                     self.filters.insert(id.to_owned(), (dim.clone(), active));
                     kept
                 }
@@ -303,7 +355,9 @@ impl Incremental {
             let cached = count.saturating_sub(kept);
             if cached > 0 || (count == 0 && matches!(change, Change::Fresh)) {
                 self.cached_total += cached;
-                if let Some(was) = self.cached.insert(id.to_owned(), cached) {
+                if domain_count.is_some() {
+                    *self.cached.entry(id.to_owned()).or_default() += cached;
+                } else if let Some(was) = self.cached.insert(id.to_owned(), cached) {
                     self.cached_total -= was;
                 }
                 omitted += cached;
@@ -342,8 +396,12 @@ impl Incremental {
                     return false;
                 }
                 if let Some((dim, values)) = self.filters.get(id) {
+                    let had_keys = !step.partition_keys.is_empty();
                     step.partition_keys
                         .retain(|k| k.get(dim).is_some_and(|v| values.contains(v)));
+                    if had_keys && step.partition_keys.is_empty() {
+                        return false;
+                    }
                 }
                 true
             });

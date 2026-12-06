@@ -218,18 +218,27 @@ and a miss fails with usage before any reader call runs. Covered ready keys are 
 these decisions remain unknown, then released once without rescanning the domain. Label
 grouping waits for its selected domain's cache decisions, labels only actual misses and
 validates every label before any reader call. Unselected producer keys do not hold this
-preparation. Pool capacity bounds the number of open per-key fragments. Ordinary and
+preparation. Pool capacity bounds the number of open per-key fragments. Open key membership
+is also bounded per node: two preparation windows, enlarged when necessary to keep twice
+pool capacity in complete count calls. Ordinary and
 count-cut fragments contain at most one execution window of keys; count-cut admission follows
 the known domain prefix and may admit the next fragment before the previous one completes,
 so a call spanning the boundary can obtain all its members. Fixed and label groups retain
-complete potential membership. Full-domain registration and retained run hashes/output
+complete potential membership. New definitions, cold domains and full refreshes use this
+preparation for ordinary partitioned nodes too. A known ordinary asset's freshness proof
+retains the early fresh/sparse path before expansion. A registered domain's proof count
+covers the full selected membership, while cached counters and reports accumulate only the
+keys in each disjoint fragment; pruning every key removes the step, never turns it into an
+unpartitioned invocation. Ready fragments retain plan order. Full-domain registration and retained run hashes/output
 references remain outside this preparation bound (#655). Failed/blocked folded keys notify readers without waiting for unrelated
 keys, and settlement notifications are read before their coordinator items are released.
 Conformance: [multi-key preparation](../../python/tests/test_multikey_preparation.py),
 [explicit groups](../../python/tests/test_group_preparation.py),
 [label preparation](../../python/tests/test_label_preparation.py) and
 `count_cut_members_wait_across_loads_and_cached_keys_take_no_place` and
-`a_ready_domain_is_prepared_in_bounded_fragments_without_losing_keys`.
+`a_ready_domain_is_prepared_in_bounded_fragments_without_losing_keys` and
+`disjoint_fragments_account_only_their_keys_and_never_become_unpartitioned` and
+`count_fragments_bound_open_keys_as_well_as_fragment_count`.
 
 Batch selection groups stale keys without changing their individual result identities.
 Explicit selection narrows keys before grouping. A JSON array passed to `--partition` names

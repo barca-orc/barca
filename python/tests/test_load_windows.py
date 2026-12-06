@@ -152,6 +152,8 @@ def run(
         "code": proc.returncode,
         "document": scrub(json.loads(here(project, proc.stdout))),
         "windows": [int(n) for n in re.findall(r"_loaded \((\d+) window", proc.stderr)],
+        "preparations": [int(n) for n in re.findall(r"key_preparation (\d+) keys", proc.stderr)],
+        "window_limit": window,
         "progress": re.findall(r"\[barca\] (\d+/\d+ steps)", proc.stderr),
         "calls": sorted(calls.read_text().splitlines()) if calls.exists() else [],
         "ended": {
@@ -190,13 +192,23 @@ def scrub(value):
 def same(windowed: dict, whole: dict, beside: bool = False) -> None:
     """`beside`: steps of two phases ran at once, and are reported in the order they ended."""
     assert max(whole["windows"]) == 1, whole["windows"]
-    assert max(windowed["windows"]) > 2, windowed["windows"]
+    # Decisions now split before coordinator loads: each load can itself be a single
+    # window. Prove that preparation really split, rather than relying on a later split.
+    assert max(windowed["preparations"]) <= windowed["window_limit"]
+    assert max(whole["preparations"]) > max(windowed["preparations"])
+    assert len(windowed["preparations"]) > len(whole["preparations"])
     for part in ("code", "progress", "calls", "batches", "rows", "artifacts"):
         assert windowed[part] == whole[part], part
     documents = [dict(ran["document"]) for ran in (windowed, whole)]
     if beside:
-        for document in documents:
+        for document, ran in zip(documents, (windowed, whole), strict=True):
             document["steps"] = sorted(document["steps"], key=lambda step: step["id"])
+            if "failed_node" in document:
+                # Both failures are in the same earliest phase. The contract reports
+                # whichever is collected first, which can change with overlapping loads.
+                failed = {row[0] for row in ran["rows"] if row[2] == "failed"}
+                assert document["failed_node"] in failed
+                document["failed_node"] = "first collected failure"
     assert documents[0] == documents[1]
 
 
@@ -259,7 +271,7 @@ def test_a_step_of_a_later_phase_starts_beside_a_step_loaded_in_windows(tmp_path
         # taken with it: more of them when the step is loaded whole.)
         assert len(early) >= at_least, sorted(early)
     # The step itself was loaded in windows too: it holds no more of the run than `left`.
-    assert windowed["windows"][1] > 1, windowed["windows"]
+    assert max(windowed["preparations"]) <= windowed["window_limit"]
     # Calls cut by count are cut over one load, so that step waits for `left` as a whole
     # when `left` is loaded in windows, and is cut the same either way.
     assert len(windowed["calls"]) == KEYS // 4

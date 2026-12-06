@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 7. Status: measured regression budgets and approved targets, separated below.
+Specification version: 8. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -300,6 +300,16 @@ the number of keys. What bounds part of it (#655):
   a step the coordinator holds is in the first window, whatever its size (at most what two
   windows of that node hold, for a step that reads it key for key); the other windows read
   recorded results and are cut and loaded as any are.
+- **Preparation.** New/changed ordinary partitioned definitions and full refreshes use
+  indexed key preparation too: ordinary/count-cut fragments decide at most 10,000 keys
+  before loading work, with pool-dependent limits on open fragments and at most two
+  windows of open keys per node (enlarged for twice pool capacity in complete count calls).
+  Deferred count calls
+  can span fragments; fixed/all/label groups retain complete potential membership. Known
+  ordinary freshness proofs preserve early sparse/fresh pruning before domain expansion.
+  This bounds each decision fragment, not domain registration, retained hashes or outputs.
+  `test_load_windows.py` compares rows, artifacts, retries and failures and asserts the
+  preparation bound through `BARCA_TRACE_TIMING`'s `key_preparation N keys` points.
 - **Keys.** A partition key's dimensions are one shared allocation, not a map of its own for
   each of the three or more places a step's key is held.
 
