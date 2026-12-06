@@ -11,6 +11,7 @@
 //! it forces a full backup. Index publication is separate from backup publication, so the
 //! caller must also bind the index root to the backup it was built for.
 
+use barca_model::process::Until;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -40,6 +41,12 @@ fn invalid(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
+fn check(until: Until<'_>) -> io::Result<()> {
+    until
+        .check()
+        .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "backup checksum cancelled"))
+}
+
 fn level_file(dir: &Path, level: u32) -> PathBuf {
     dir.join(format!("level-{level}"))
 }
@@ -53,7 +60,7 @@ fn dimensions(size: u64, page_size: u32) -> io::Result<u64> {
         return Err(invalid("backup checksum requires whole SQLite pages"));
     }
     let pages = size / u64::from(page_size);
-    if pages > u64::from(u32::MAX) {
+    if pages >= u64::from(u32::MAX) {
         return Err(invalid("backup exceeds SQLite's page-number space"));
     }
     Ok(pages)
@@ -126,7 +133,13 @@ impl Index {
             }
         }
         let mut work = Work::default();
-        index.verify_blocks(dir, height(index.pages), &BTreeSet::from([0]), &mut work)?;
+        index.verify_blocks(
+            dir,
+            height(index.pages),
+            &BTreeSet::from([0]),
+            &mut work,
+            Until::done(),
+        )?;
         Ok(index)
     }
 
@@ -139,6 +152,16 @@ impl Index {
 
     /// Build the initial index with one database pass. Later updates read only changed pages.
     pub fn build(db: &Path, dir: &Path, page_size: u32) -> io::Result<(Self, Work)> {
+        Self::build_until(db, dir, page_size, Until::done())
+    }
+
+    pub fn build_until(
+        db: &Path,
+        dir: &Path,
+        page_size: u32,
+        until: Until<'_>,
+    ) -> io::Result<(Self, Work)> {
+        check(until)?;
         let pages = dimensions(fs::metadata(db)?.len(), page_size)?;
         fs::create_dir_all(dir)?;
         fs::write(dir.join("dirty"), b"building")?;
@@ -146,6 +169,7 @@ impl Index {
         let mut leaf = File::create(level_file(dir, 0))?;
         let mut bytes = vec![0; page_size as usize];
         for page in 0..pages {
+            check(until)?;
             source.read_exact(&mut bytes)?;
             leaf.write_all(&hash(b"barca backup checksum page v1\0", page, &bytes))?;
         }
@@ -160,7 +184,14 @@ impl Index {
             pages,
             root: [0; 32],
         };
-        index.rehash(dir, (0..pages.div_ceil(FANOUT)).collect(), 0, &mut work)?;
+        index.rehash(
+            dir,
+            (0..pages.div_ceil(FANOUT)).collect(),
+            0,
+            &mut work,
+            until,
+        )?;
+        check(until)?;
         index.publish(dir)?;
         Ok((index, work))
     }
@@ -173,6 +204,7 @@ impl Index {
         mut level: u32,
         blocks: &BTreeSet<u64>,
         work: &mut Work,
+        until: Until<'_>,
     ) -> io::Result<()> {
         let mut blocks = blocks.clone();
         let top = height(self.pages);
@@ -185,6 +217,7 @@ impl Index {
                 None
             };
             for &block in blocks.iter().filter(|&&b| b < count) {
+                check(until)?;
                 let mut bytes = [0; BLOCK as usize];
                 read_at(&mut current, block * BLOCK, &mut bytes)?;
                 work.index_bytes += BLOCK;
@@ -208,6 +241,17 @@ impl Index {
     }
 
     pub fn update(&mut self, db: &Path, dir: &Path, changed: &BTreeSet<u64>) -> io::Result<Work> {
+        self.update_until(db, dir, changed, Until::done())
+    }
+
+    pub fn update_until(
+        &mut self,
+        db: &Path,
+        dir: &Path,
+        changed: &BTreeSet<u64>,
+        until: Until<'_>,
+    ) -> io::Result<Work> {
+        check(until)?;
         let pages = dimensions(fs::metadata(db)?.len(), self.page_size)?;
         let mut changed: BTreeSet<_> = changed.iter().copied().filter(|&p| p < pages).collect();
         changed.extend(self.pages..pages);
@@ -216,7 +260,7 @@ impl Index {
         blocks.insert((self.pages - 1) / FANOUT);
         blocks.insert((pages - 1) / FANOUT);
         let mut work = Work::default();
-        self.verify_blocks(dir, 0, &blocks, &mut work)?;
+        self.verify_blocks(dir, 0, &blocks, &mut work, until)?;
         // Invalidate before modifying anything. On any error the caller must rebuild, never
         // reuse a partially updated index as evidence for a later backup.
         fs::write(dir.join("dirty"), b"updating")?;
@@ -225,6 +269,7 @@ impl Index {
         leaf.set_len(pages.div_ceil(FANOUT) * BLOCK)?;
         let mut bytes = vec![0; self.page_size as usize];
         for page in changed {
+            check(until)?;
             read_at(&mut source, page * u64::from(self.page_size), &mut bytes)?;
             work.database_bytes += u64::from(self.page_size);
             write_at(
@@ -238,7 +283,8 @@ impl Index {
         drop(leaf);
         let old_height = height(self.pages);
         self.pages = pages;
-        self.rehash(dir, blocks, old_height, &mut work)?;
+        self.rehash(dir, blocks, old_height, &mut work, until)?;
+        check(until)?;
         self.publish(dir)?;
         Ok(work)
     }
@@ -249,6 +295,7 @@ impl Index {
         mut blocks: BTreeSet<u64>,
         old_height: u32,
         work: &mut Work,
+        until: Until<'_>,
     ) -> io::Result<()> {
         let top = height(self.pages);
         for level in 0..=top {
@@ -264,6 +311,7 @@ impl Index {
                 None
             };
             for &block in blocks.iter().filter(|&&b| b < groups) {
+                check(until)?;
                 let mut bytes = [0; BLOCK as usize];
                 read_at(&mut current, block * BLOCK, &mut bytes)?;
                 work.index_bytes += BLOCK;
@@ -358,6 +406,34 @@ mod tests {
         }
         assert_eq!(index_reads[0], index_reads[1]);
         assert!(index_reads[0] < 100000);
+    }
+
+    #[test]
+    fn cancelled_checksum_work_preserves_the_last_published_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(dir.path(), 1000);
+        let cache = dir.path().join("index");
+        let (mut index, _) = Index::build(&db, &cache, 512).unwrap();
+        let before = index.clone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let until = Until::cancelled(&cancel);
+        assert_eq!(
+            index
+                .update_until(&db, &cache, &BTreeSet::from([0]), until)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(Index::open(&cache).unwrap(), before);
+        let new_cache = dir.path().join("cancelled-index");
+        assert_eq!(
+            Index::build_until(&db, &new_cache, 512, until)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(!new_cache.exists());
     }
 
     #[test]
