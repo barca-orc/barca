@@ -379,13 +379,44 @@ async fn explain_dag_once(
         pool_size,
         concurrency_groups: HashMap::new(),
     };
-    let mut exec_plan = match &cone {
-        Some(cone) => filter_plan_to_subgraph(
-            barca_compile::planner::plan_from_dag_narrowed(dag, &config, partition),
-            cone,
-        ),
-        None => plan_for_targets(dag, &target_ids, &config, command_label, partition),
+    let range_plan = by_window.is_some() && cfg.ledger.is_none();
+    let mut exec_plan = if range_plan {
+        match &cone {
+            Some(cone) => filter_plan_to_subgraph(
+                barca_compile::planner::plan_from_dag_ranges(dag, &config),
+                cone,
+            ),
+            None => barca_compile::targets::plan_for_targets_ranges(
+                dag,
+                &target_ids,
+                &config,
+                command_label,
+            ),
+        }
+    } else {
+        match &cone {
+            Some(cone) => filter_plan_to_subgraph(
+                barca_compile::planner::plan_from_dag_narrowed(dag, &config, partition),
+                cone,
+            ),
+            None => plan_for_targets(dag, &target_ids, &config, command_label, partition),
+        }
     };
+    let has_ranges = exec_plan
+        .phases
+        .iter()
+        .flat_map(|phase| &phase.streams)
+        .flat_map(|stream| &stream.steps)
+        .any(|step| step.partition_range.is_some());
+    let stream_bases = range_plan.then(|| stream::plan(dag, &exec_plan)).flatten();
+    if has_ranges && stream_bases.is_none() {
+        if let Some((_, stopped)) = &by_window {
+            stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Err(BarcaError::Other(
+            "static ranges require the held predictor for this plan".into(),
+        ));
+    }
     let mut narrowing = match partition {
         Some(selection) => Some(selection.apply(dag, &mut exec_plan, &target_ids)?),
         None => None,
@@ -493,12 +524,17 @@ async fn explain_dag_once(
         Some(cache) => db::pins_on(cache.conn()).await?.into_values().collect(),
         None => Vec::new(),
     };
-    // The `partitions_from` nodes decided a window of keys at a time (#656). Not with a pin
-    // (a key's pin is its own decision, and a pinned node's inputs are pruned from the plan)
-    // or against a server's ledger (asked once for every key of a phase).
+    if has_ranges && !user_pins.is_empty() {
+        if let Some((_, stopped)) = &by_window {
+            stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Err(BarcaError::Other(
+            "static ranges with user pins require the held predictor".into(),
+        ));
+    }
     let mut streamed = match by_window {
         Some((window, stopped)) if user_pins.is_empty() && cfg.ledger.is_none() => {
-            stream::plan(dag, &exec_plan).map(|bases| Streamed::new(bases, window, stopped))
+            stream_bases.map(|bases| Streamed::new(bases, window, stopped))
         }
         _ => None,
     };
@@ -1244,7 +1280,7 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
         .streams
         .iter()
         .flat_map(|s| &s.steps)
-        .any(|st| !st.pending_partitions.is_empty());
+        .any(|st| !st.pending_partitions.is_empty() || st.partition_range.is_some());
     let to_run = if ctx.stream.is_some() && pending {
         predict_streamed(ctx, &ready).await?
     } else {
@@ -1365,7 +1401,7 @@ async fn predict_streamed_with(
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for step in ready.streams.iter().flat_map(|s| &s.steps) {
         let base = step.step_id.base_id();
-        if step.pending_partitions.is_empty() || !seen.insert(base) {
+        if !streamed.is_streamed(base) || !seen.insert(base) {
             continue;
         }
         match streamed.expand(ctx.dag, step, ctx.all_outputs)? {
@@ -1824,14 +1860,8 @@ pub fn filter_plan_to_subgraph(
             .iter()
             .flat_map(|p| &p.streams)
             .flat_map(|s| &s.steps)
-            .map(|st| {
-                if st.partition_keys.is_empty() {
-                    1
-                } else {
-                    st.partition_keys.len()
-                }
-            })
-            .sum(),
+            .map(|step| step.partition_count().max(1))
+            .fold(0usize, usize::saturating_add),
         ..exec_plan
     }
 }

@@ -156,7 +156,7 @@ fn chain_to_steps_carries_sinks() {
     let chain = Chain {
         nodes: vec!["test.py:a".to_string()],
     };
-    let steps = chain_to_steps(&dag, &chain, None);
+    let steps = chain_to_steps(&dag, &chain, None, false);
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].sinks.len(), 2);
     assert_eq!(steps[0].sinks[0].path, "exports/out.parquet");
@@ -1421,4 +1421,130 @@ fn a_fan_in_is_never_fused_into_the_phase_it_collects_from() {
             assert_eq!(plan.total_steps, 3 + 2 * keys, "{context}");
         }
     }
+}
+
+#[test]
+fn range_plans_preserve_static_chunks_chains_and_phase_layout() {
+    let nodes = barca_python::parse::extract_nodes(
+        r#"
+from barca import asset, collect, partitions
+@asset(partitions={"z": partitions(["z", "a", "m"]), "a": partitions([1, 2])})
+def first(a: str, z: str): return a + z
+@asset(partitions={"z": partitions(["z", "a", "m"]), "a": partitions([1, 2])}, inputs={"v": first})
+def second(a: str, z: str, v: str): return v
+@asset(inputs={"values": collect(second)})
+def total(values: list): return len(values)
+@asset
+def beside(): return 1
+"#,
+        "t.py",
+    )
+    .unwrap();
+    let dag = barca_python::link::build(&nodes).unwrap();
+    for pool_size in [1, 2, 4, 9] {
+        let cfg = ResourceConfig {
+            pool_size,
+            concurrency_groups: HashMap::new(),
+        };
+        let held = plan_from_dag(&dag, &cfg);
+        let ranges = plan_from_dag_ranges(&dag, &cfg);
+        assert_eq!(held.total_steps, ranges.total_steps);
+        assert_eq!(held.phases.len(), ranges.phases.len());
+        for (held_phase, range_phase) in held.phases.iter().zip(&ranges.phases) {
+            assert_eq!(held_phase.reason, range_phase.reason);
+            assert_eq!(held_phase.streams.len(), range_phase.streams.len());
+            for (held_stream, range_stream) in held_phase.streams.iter().zip(&range_phase.streams) {
+                assert_eq!(held_stream.stream_id, range_stream.stream_id);
+                assert_eq!(held_stream.steps.len(), range_stream.steps.len());
+                for (held_step, range_step) in held_stream.steps.iter().zip(&range_stream.steps) {
+                    assert_eq!(held_step.step_id, range_step.step_id);
+                    assert_eq!(held_step.inputs, range_step.inputs);
+                    assert_eq!(held_step.pending_partitions, range_step.pending_partitions);
+                    if let Some(range) = &range_step.partition_range {
+                        assert!(range_step.partition_keys.is_empty());
+                        let node = dag.get_node(range_step.step_id.base_id()).unwrap();
+                        let all: Vec<PartitionKey> = expand_partition_combos(
+                            &collect_static_partitions(&node.decl.partitions),
+                        )
+                        .into_iter()
+                        .map(PartitionKey::from)
+                        .collect();
+                        assert_eq!(held_step.partition_keys, all[range.clone()]);
+                    } else {
+                        assert_eq!(held_step.partition_keys, range_step.partition_keys);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_million_static_product_keys_remain_ordinal_ranges_during_planning() {
+    let keys =
+        serde_json::to_string(&(0..1000).map(|i| format!("k{i}")).collect::<Vec<_>>()).unwrap();
+    let code = format!(
+        "from barca import asset, partitions\n@asset(partitions={{'x': partitions({keys}), 'y': partitions({keys})}})\ndef value(x: str, y: str): return x + y\n"
+    );
+    let nodes = barca_python::parse::extract_nodes(&code, "t.py").unwrap();
+    let dag = barca_python::link::build(&nodes).unwrap();
+    let plan = plan_from_dag_ranges(
+        &dag,
+        &ResourceConfig {
+            pool_size: 4,
+            concurrency_groups: HashMap::new(),
+        },
+    );
+    assert_eq!(plan.total_steps, 1_000_000);
+    let steps: Vec<_> = plan
+        .phases
+        .iter()
+        .flat_map(|phase| &phase.streams)
+        .flat_map(|stream| &stream.steps)
+        .collect();
+    assert_eq!(steps.len(), 4);
+    assert!(
+        steps
+            .iter()
+            .all(|step| step.partition_keys.is_empty() && step.keyed.order.is_none())
+    );
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| step.partition_range.as_ref().unwrap().len())
+            .sum::<usize>(),
+        1_000_000
+    );
+}
+
+#[test]
+fn an_unrepresentable_static_product_does_not_expand_or_overflow_the_range_planner() {
+    let dims = (0..20)
+        .map(|i| format!("'d{i}': partitions([0,1,2,3,4,5,6,7,8,9])"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let args = (0..20)
+        .map(|i| format!("d{i}: str"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let code = format!(
+        "from barca import asset, partitions\n@asset(partitions={{{dims}}})\ndef value({args}): return 1\n"
+    );
+    let nodes = barca_python::parse::extract_nodes(&code, "t.py").unwrap();
+    let dag = barca_python::link::build(&nodes).unwrap();
+    let plan = plan_from_dag_ranges(
+        &dag,
+        &ResourceConfig {
+            pool_size: 4,
+            concurrency_groups: HashMap::new(),
+        },
+    );
+    assert_eq!(plan.total_steps, usize::MAX);
+    assert!(
+        plan.phases
+            .iter()
+            .flat_map(|phase| &phase.streams)
+            .flat_map(|stream| &stream.steps)
+            .all(|step| step.partition_keys.is_empty())
+    );
 }

@@ -274,6 +274,7 @@ impl CachedSteps {
                     retries: found.retries,
                     weight: found.weight,
                     retry_backoff_seconds: found.retry_backoff_seconds,
+                    partition_range: None,
                     partition_keys: Vec::new(),
                     ranged_inputs: found.ranged_inputs.clone(),
                     keyed: found.keyed.clone(),

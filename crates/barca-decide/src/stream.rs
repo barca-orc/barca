@@ -47,7 +47,8 @@ pub(crate) struct Node {
     template: StreamStep,
     /// Sorted dimensions and source snapshots; product keys are read by ordinal.
     keys: barca_store::source_domain::SourceDomain,
-    bindings: Vec<Binding>,
+    bindings: Vec<Option<Binding>>,
+    literal: bool,
     /// Each key's run hash, once decided.
     digests: barca_store::digest_slots::DigestSlice,
     /// The keys whose cached result a run would compute again: their artifact is gone and
@@ -176,7 +177,9 @@ impl Node {
             let mut values = Vec::with_capacity(self.bindings.len());
             for (at, (dim, _)) in self.keys.dimensions().enumerate() {
                 let entry = self.keys.entry(at, position)?;
-                if self.bindings[at].param.is_some()
+                if self.bindings[at]
+                    .as_ref()
+                    .is_some_and(|binding| binding.param.is_some())
                     && let Some(digest) = entry.digest
                 {
                     hashes[at].insert(entry.key.clone(), barca_model::hash::hex(&digest));
@@ -190,12 +193,17 @@ impl Node {
             .dimensions()
             .enumerate()
             .filter(|(_, (_, source))| source.is_keyed())
-            .map(|(at, (dim, _))| KeyedSource {
-                dim: dim.to_string(),
-                source_id: self.bindings[at].source_id.clone(),
-                path: self.bindings[at].path.clone(),
-                param: self.bindings[at].param.clone(),
-                hashes: Arc::new(std::mem::take(&mut hashes[at])),
+            .map(|(at, (dim, _))| {
+                let binding = self.bindings[at]
+                    .as_ref()
+                    .expect("dict source has a binding");
+                KeyedSource {
+                    dim: dim.to_string(),
+                    source_id: binding.source_id.clone(),
+                    path: binding.path.clone(),
+                    param: binding.param.clone(),
+                    hashes: Arc::new(std::mem::take(&mut hashes[at])),
+                }
             })
             .collect();
         let mut step = self.template.with_keys(keys);
@@ -231,6 +239,41 @@ fn digest_of(hash: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum AxisShape {
+    Literal([u8; 32]),
+    Source(String),
+}
+
+fn literal_axes<'a>(
+    dag: &'a Dag,
+    base: &str,
+) -> Vec<(&'a String, &'a Vec<barca_model::PartitionValue>)> {
+    let Some(node) = dag.get_node(base) else {
+        return Vec::new();
+    };
+    let mut axes: Vec<_> = node
+        .decl
+        .partitions
+        .iter()
+        .filter_map(|(dim, spec)| match spec {
+            barca_model::PartitionSpec::Static { values } if !values.is_empty() => {
+                Some((dim, values))
+            }
+            _ => None,
+        })
+        .collect();
+    axes.sort_by(|a, b| a.0.cmp(b.0));
+    axes
+}
+
+fn literal_keys(values: &[barca_model::PartitionValue]) -> impl Iterator<Item = String> + '_ {
+    values.iter().map(|value| match value {
+        barca_model::PartitionValue::Str(value) => value.clone(),
+        barca_model::PartitionValue::Int(value) => value.to_string(),
+    })
+}
+
 /// The nodes of `plan` a prediction decides a window at a time: every node whose keys come
 /// from a `partitions_from` source, when each of them
 ///
@@ -251,12 +294,12 @@ pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
             .flat_map(|p| &p.streams)
             .flat_map(|s| &s.steps)
     };
-    let mut class: HashMap<&str, Vec<(&String, &String)>> = HashMap::new();
+    let mut class: HashMap<&str, Vec<(String, AxisShape)>> = HashMap::new();
     let mut plain: HashSet<&str> = HashSet::new();
     let mut keyed: HashSet<&str> = HashSet::new();
     for step in steps() {
         let base = step.step_id.base_id();
-        if step.pending_partitions.is_empty() {
+        if step.pending_partitions.is_empty() && step.partition_range.is_none() {
             if step.partition_keys.is_empty() && step.step_id.partition.is_empty() {
                 plain.insert(base);
             } else {
@@ -265,9 +308,36 @@ pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
             continue;
         }
         let node = dag.get_node(base)?;
-        let mut dims: Vec<_> = step.pending_partitions.iter().collect();
-        dims.sort();
-        if node.decl.partitions.len() != dims.len()
+        let mut dims: Vec<(String, AxisShape)> = if step.partition_range.is_some() {
+            if let Some(shape) = class.get(base).filter(|shape| {
+                shape
+                    .iter()
+                    .all(|(_, axis)| matches!(axis, AxisShape::Literal(_)))
+            }) {
+                shape.clone()
+            } else {
+                literal_axes(dag, base)
+                    .into_iter()
+                    .map(|(dim, values)| {
+                        (
+                            dim.clone(),
+                            AxisShape::Literal(
+                                barca_store::source_index::SourceIndex::keys_digest(literal_keys(
+                                    values,
+                                )),
+                            ),
+                        )
+                    })
+                    .collect()
+            }
+        } else {
+            step.pending_partitions
+                .iter()
+                .map(|(dim, source)| (dim.clone(), AxisShape::Source(source.clone())))
+                .collect()
+        };
+        dims.sort_by(|a, b| a.0.cmp(&b.0));
+        if (step.partition_range.is_none() && node.decl.partitions.len() != dims.len())
             || !matches!(node.kind(), NodeKind::Asset | NodeKind::Task)
             || crate::cache::is_cutoff(dag, base)
             || crate::cache::folds_output(dag, base)
@@ -276,12 +346,10 @@ pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
         {
             return None;
         }
-        if class
-            .insert(base, dims.clone())
-            .is_some_and(|other| other != dims)
-        {
+        if class.get(base).is_some_and(|other| other != &dims) {
             return None;
         }
+        class.insert(base, dims);
     }
     if class.is_empty()
         || class
@@ -370,6 +438,7 @@ pub(crate) struct Streamed {
     positions: barca_store::bit_positions::PositionArena,
     /// A source's keys by its artifact's path.
     sources: HashMap<String, Arc<barca_store::source_index::SourceIndex>>,
+    literals: HashMap<[u8; 32], Arc<barca_store::source_index::SourceIndex>>,
     /// Set when the prediction cannot go on a window at a time: the caller predicts again,
     /// holding every key.
     stopped: Arc<AtomicBool>,
@@ -396,6 +465,7 @@ impl Streamed {
             digests: Default::default(),
             positions: Default::default(),
             sources: HashMap::new(),
+            literals: HashMap::new(),
             stopped,
             needs: Needs::default(),
             reads: Default::default(),
@@ -482,14 +552,39 @@ impl Streamed {
         all_outputs: &HashMap<String, OutputRef>,
     ) -> Result<Result<(), String>, BarcaError> {
         let base = step.step_id.base_id().to_string();
-        if step.pending_partitions.is_empty() {
+        let literal = step.partition_range.is_some();
+        if !literal && step.pending_partitions.is_empty() {
             return Err(self.stop("a step with no pending dimension"));
         }
         let mut dims: Vec<_> = step.pending_partitions.iter().collect();
         dims.sort();
-        let mut sources = Vec::with_capacity(dims.len());
-        let mut bindings = Vec::with_capacity(dims.len());
+        let mut sources = Vec::new();
+        let mut bindings = Vec::new();
         let mut inputs = step.inputs.clone();
+        if literal {
+            for (dim, values) in literal_axes(dag, &base) {
+                let digest =
+                    barca_store::source_index::SourceIndex::keys_digest(literal_keys(values));
+                let keys = match self.literals.get(&digest) {
+                    Some(keys) => keys.clone(),
+                    None => {
+                        let keys = Arc::new(barca_store::source_index::SourceIndex::from_keys(
+                            literal_keys(values),
+                        )?);
+                        if keys.has_repeated_key() {
+                            return Err(self.stop("literal keys repeat an identity"));
+                        }
+                        self.literals.insert(digest, keys.clone());
+                        keys
+                    }
+                };
+                sources.push((dim.clone(), keys));
+                bindings.push(None);
+            }
+            // Static dimensions take precedence in the existing planner, including when
+            // a declaration also contains derived dimensions. Preserve that behavior.
+            dims.clear();
+        }
         for (dim, source_name) in dims {
             let Some(source_id) =
                 dispatch::partition_source_id(dag, all_outputs, &base, source_name)
@@ -542,11 +637,11 @@ impl Streamed {
                 }
             };
             sources.push((dim.clone(), keys));
-            bindings.push(Binding {
+            bindings.push(Some(Binding {
                 source_id,
                 path: oref.path.clone(),
                 param,
-            });
+            }));
         }
         let keys = barca_store::source_domain::SourceDomain::new(sources)?;
         let mut template = step.with_keys(Vec::new());
@@ -565,6 +660,7 @@ impl Streamed {
             Node {
                 template,
                 bindings,
+                literal,
                 digests: self.digests.allocate(keys.len())?,
                 lost: self.positions.allocate(keys.len())?,
                 will_run: self.positions.allocate(keys.len())?,
@@ -589,20 +685,33 @@ impl Streamed {
         pool_size: usize,
     ) -> Vec<Item<'p>> {
         let mut units: Vec<(Vec<Item<'p>>, usize)> = Vec::new();
-        let passthrough: Vec<&StreamStep> = phase
+        let passthrough: Vec<Item<'p>> = phase
             .streams
             .iter()
-            .flat_map(|s| &s.steps)
-            .filter(|st| st.pending_partitions.is_empty())
+            .flat_map(|stream| &stream.steps)
+            .filter(|step| step.pending_partitions.is_empty())
+            .map(|step| match &step.partition_range {
+                Some(range) => Item::Chunk {
+                    base: step.step_id.base.to_string(),
+                    range: range.clone(),
+                },
+                None => Item::Step(step),
+            })
             .collect();
         if !passthrough.is_empty() {
             let weight = passthrough
                 .iter()
-                .map(|st| st.partition_keys.len().max(1))
-                .sum();
-            units.push((passthrough.into_iter().map(Item::Step).collect(), weight));
+                .map(|item| match item {
+                    Item::Step(step) => step.partition_keys.len().max(1),
+                    Item::Chunk { range, .. } => range.len().max(1),
+                })
+                .fold(0usize, usize::saturating_add);
+            units.push((passthrough, weight));
         }
         for base in expanded {
+            if self.nodes.get(base).is_some_and(|node| node.literal) {
+                continue;
+            }
             let total = self.nodes.get(base).map_or(0, Node::len);
             if total == 0 {
                 let chunk = Item::Chunk {

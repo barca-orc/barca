@@ -8,6 +8,7 @@
 // Opaque keys/ids are BLOBs: local-driver TEXT reads stop at embedded NULs.
 use barca_model::BarcaError;
 use futures::executor::block_on;
+use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
 const WINDOW: usize = 4096;
@@ -59,6 +60,36 @@ impl SourceIndex {
     /// SQLite calls, without Tokio I/O or runtime scheduling; they can be driven from a
     /// synchronous parser callback even when the caller is already inside a Tokio runtime.
     pub fn read(reader: impl std::io::Read) -> Result<Result<Self, String>, BarcaError> {
+        Self::build(|append| barca_model::keyed::visit_source_entries(reader, append))
+    }
+
+    /// Index a literal axis without serializing a second copy of its JSON text.
+    pub fn from_keys(keys: impl IntoIterator<Item = String>) -> Result<Self, BarcaError> {
+        Self::build(|append| {
+            for key in keys {
+                append(&key, None)?;
+            }
+            Ok(false)
+        })?
+        .map_err(scratch)
+    }
+
+    /// Command-local snapshot identity: ordered, length-framed normalized key strings.
+    pub fn keys_digest(keys: impl IntoIterator<Item = String>) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"barca-literal-axis-v1\0");
+        for key in keys {
+            hash.update((key.len() as u64).to_le_bytes());
+            hash.update(key.as_bytes());
+        }
+        hash.finalize().into()
+    }
+
+    fn build(
+        load: impl FnOnce(
+            &mut dyn FnMut(&str, Option<[u8; 32]>) -> Result<(), String>,
+        ) -> Result<bool, String>,
+    ) -> Result<Result<Self, String>, BarcaError> {
         let directory = tempfile::tempdir()?;
         let database =
             block_on(libsql::Builder::new_local(directory.path().join("keys.db")).build())
@@ -78,7 +109,7 @@ impl SourceIndex {
         let mut len = 0usize;
         let mut repeated = false;
         let mut failed = None;
-        let parsed = barca_model::keyed::visit_source_entries(reader, |key, digest| {
+        let parsed = load(&mut |key, digest| {
             let result = (|| {
                 let id = i64::try_from(len).map_err(scratch)?;
                 seen.reset();
@@ -292,5 +323,34 @@ mod tests {
         for text in ["null", "{\"a\":", "[1,", "[1] trailing"] {
             assert!(SourceIndex::read(text.as_bytes()).unwrap().is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod literal_tests {
+    use super::*;
+
+    #[test]
+    fn literal_snapshots_are_ordered_byte_exact_and_detect_duplicate_identities() {
+        let keys = vec!["z\0tail".to_string(), "a".into(), "z\0tail".into()];
+        let index = SourceIndex::from_keys(keys.clone()).unwrap();
+        assert!(!index.is_keyed());
+        assert!(index.has_repeated_key());
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(index.entry(i).unwrap().key, *key);
+        }
+        assert_ne!(
+            SourceIndex::keys_digest(["a".into(), "bc".into()]),
+            SourceIndex::keys_digest(["ab".into(), "c".into()])
+        );
+        assert_ne!(
+            SourceIndex::keys_digest(["a".into(), "b".into()]),
+            SourceIndex::keys_digest(["b".into(), "a".into()])
+        );
+        assert_ne!(
+            SourceIndex::keys_digest(["".into()]),
+            SourceIndex::keys_digest([])
+        );
+        assert_eq!(index.len(), 3);
     }
 }

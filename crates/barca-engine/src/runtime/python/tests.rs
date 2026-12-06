@@ -959,6 +959,7 @@ fn a_step_of_another_runtime_is_an_item_and_its_content_is_not_read() {
         retries: 2,
         weight: 4,
         retry_backoff_seconds: 0.0,
+        partition_range: None,
         partition_keys: Vec::new(),
         ranged_inputs: Default::default(),
         keyed: Default::default(),

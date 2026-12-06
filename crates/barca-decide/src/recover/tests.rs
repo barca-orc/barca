@@ -34,6 +34,7 @@ fn step(id: &str, inputs: &[(&str, &str)], keys: &[&str]) -> StreamStep {
         retries: 1,
         weight: 1,
         retry_backoff_seconds: 0.0,
+        partition_range: None,
         partition_keys,
         ranged_inputs: Default::default(),
         keyed: Default::default(),

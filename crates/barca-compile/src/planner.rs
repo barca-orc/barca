@@ -97,6 +97,9 @@ pub struct StreamStep {
     /// Late-expanded partition keys: workers loop over these internally.
     /// Empty for unpartitioned nodes. Enables 1M+ partitions without 1M structs.
     pub partition_keys: Vec<PartitionKey>,
+    /// Static key ordinals for the windowed predictor. Ordinary execution plans leave this
+    /// empty; the range planner preserves chunk layout without materializing product keys.
+    pub partition_range: Option<std::ops::Range<usize>>,
     /// The inputs (by parameter) the step's reader reads from a remote store by range, so
     /// their artifacts need not be fetched whole first (`barca_model::ir::LazyInput::ranged`).
     pub ranged_inputs: Arc<[String]>,
@@ -106,6 +109,14 @@ pub struct StreamStep {
 }
 
 impl StreamStep {
+    /// Known key count without expanding an ordinal static chunk. Unpartitioned and
+    /// unresolved source steps have no keys yet; their work-unit weight is at least one.
+    pub fn partition_count(&self) -> usize {
+        self.partition_range
+            .as_ref()
+            .map_or(self.partition_keys.len(), |range| range.len())
+    }
+
     /// This step with `keys` in place of its partition keys, without copying its own (a
     /// partitioned step can hold 200k keys).
     pub fn with_keys(&self, keys: Vec<PartitionKey>) -> StreamStep {
@@ -122,6 +133,7 @@ impl StreamStep {
             retries: self.retries,
             weight: self.weight,
             retry_backoff_seconds: self.retry_backoff_seconds,
+            partition_range: None,
             partition_keys: keys,
             ranged_inputs: self.ranged_inputs.clone(),
             keyed: self.keyed.clone(),
@@ -284,22 +296,26 @@ pub fn plan_narrowed(
     config: &ResourceConfig,
     selection: Option<&crate::partition_selection::PartitionSelection>,
 ) -> ExecutionPlan {
+    plan_keys(dag, topology, config, selection, false)
+}
+
+fn plan_keys(
+    dag: &Dag,
+    topology: &Topology,
+    config: &ResourceConfig,
+    selection: Option<&crate::partition_selection::PartitionSelection>,
+    ranges: bool,
+) -> ExecutionPlan {
     let phase_assignment = assign_phases(dag, topology);
-    let phases = build_phases(dag, topology, &phase_assignment, config, selection);
+    let phases = build_phases(dag, topology, &phase_assignment, config, selection, ranges);
     let phases = merge_single_stream_phases(dag, phases);
 
     let total_steps: usize = phases
         .iter()
         .flat_map(|p| &p.streams)
         .flat_map(|s| &s.steps)
-        .map(|st| {
-            if st.partition_keys.is_empty() {
-                1
-            } else {
-                st.partition_keys.len()
-            }
-        })
-        .sum();
+        .map(|st| st.partition_count().max(1))
+        .fold(0usize, usize::saturating_add);
 
     ExecutionPlan {
         phases,
@@ -518,6 +534,7 @@ fn build_phases(
     phase_assignment: &HashMap<usize, usize>,
     config: &ResourceConfig,
     selection: Option<&crate::partition_selection::PartitionSelection>,
+    ranges: bool,
 ) -> Vec<Phase> {
     let max_phase = phase_assignment.values().copied().max().unwrap_or(0);
 
@@ -545,8 +562,8 @@ fn build_phases(
         // across streams so each worker process handles a subset.
         let mut work_units: Vec<Vec<StreamStep>> = Vec::new();
         for &chain_idx in &chains_in_phase {
-            let steps = chain_to_steps(dag, &topology.chains[chain_idx], selection);
-            let has_partitioned = steps.iter().any(|s| !s.partition_keys.is_empty());
+            let steps = chain_to_steps(dag, &topology.chains[chain_idx], selection, ranges);
+            let has_partitioned = steps.iter().any(|s| s.partition_count() > 0);
 
             if !has_partitioned {
                 // No partitions — keep chain as one work unit.
@@ -557,37 +574,22 @@ fn build_phases(
                 // we must keep them together so each stream executes the full chain
                 // for its partition slice.
                 let mut unpartitioned: Vec<StreamStep> = Vec::new();
-                let partitioned: Vec<&StreamStep> = steps
-                    .iter()
-                    .filter(|s| !s.partition_keys.is_empty())
-                    .collect();
+                let partitioned: Vec<&StreamStep> =
+                    steps.iter().filter(|s| s.partition_count() > 0).collect();
 
                 if partitioned.len() <= 1 {
                     // Single partitioned node — split its partition_keys across streams.
                     for step in steps {
-                        if step.partition_keys.is_empty() {
+                        if step.partition_count() == 0 {
                             unpartitioned.push(step);
                         } else {
-                            let total_pks = step.partition_keys.len();
+                            let total_pks = step.partition_count();
                             let chunk_size = total_pks.div_ceil(config.pool_size);
-                            for chunk in step.partition_keys.chunks(chunk_size) {
-                                work_units.push(vec![StreamStep {
-                                    step_id: step.step_id.clone(),
-                                    kind: step.kind,
-                                    invoke: step.invoke.clone(),
-                                    inputs: step.inputs.clone(),
-                                    pending_partitions: step.pending_partitions.clone(),
-                                    serializer: step.serializer.clone(),
-                                    sinks: step.sinks.clone(),
-                                    run_hashes: step.run_hashes.clone(),
-                                    timeout_seconds: step.timeout_seconds,
-                                    retries: step.retries,
-                                    weight: step.weight,
-                                    retry_backoff_seconds: step.retry_backoff_seconds,
-                                    partition_keys: chunk.to_vec(),
-                                    ranged_inputs: step.ranged_inputs.clone(),
-                                    keyed: step.keyed.clone(),
-                                }]);
+                            for start in (0..total_pks).step_by(chunk_size) {
+                                work_units.push(vec![partition_chunk(
+                                    &step,
+                                    start..start.saturating_add(chunk_size).min(total_pks),
+                                )]);
                             }
                         }
                     }
@@ -595,40 +597,20 @@ fn build_phases(
                     // Multiple partitioned nodes in the same chain — split by partition
                     // chunk but keep the chain together per chunk. Use the first
                     // partitioned node's partition count to determine chunk size.
-                    let total_pks = partitioned[0].partition_keys.len();
+                    let total_pks = partitioned[0].partition_count();
                     let chunk_size = total_pks.div_ceil(config.pool_size);
 
                     for chunk_start in (0..total_pks).step_by(chunk_size) {
-                        let chunk_end = (chunk_start + chunk_size).min(total_pks);
+                        let chunk_end = chunk_start.saturating_add(chunk_size).min(total_pks);
                         let mut chain_chunk: Vec<StreamStep> = Vec::new();
                         for step in &steps {
-                            if step.partition_keys.is_empty() {
+                            if step.partition_count() == 0 {
                                 // Unpartitioned steps in a mixed chain run in every chunk.
                                 chain_chunk.push(step.clone());
+                            } else if step.partition_count() == total_pks {
+                                chain_chunk.push(partition_chunk(step, chunk_start..chunk_end));
                             } else {
-                                let pks = if step.partition_keys.len() == total_pks {
-                                    step.partition_keys[chunk_start..chunk_end].to_vec()
-                                } else {
-                                    // Different partition counts — include all (fallback).
-                                    step.partition_keys.clone()
-                                };
-                                chain_chunk.push(StreamStep {
-                                    step_id: step.step_id.clone(),
-                                    kind: step.kind,
-                                    invoke: step.invoke.clone(),
-                                    inputs: step.inputs.clone(),
-                                    pending_partitions: step.pending_partitions.clone(),
-                                    serializer: step.serializer.clone(),
-                                    sinks: step.sinks.clone(),
-                                    run_hashes: step.run_hashes.clone(),
-                                    timeout_seconds: step.timeout_seconds,
-                                    retries: step.retries,
-                                    weight: step.weight,
-                                    retry_backoff_seconds: step.retry_backoff_seconds,
-                                    partition_keys: pks,
-                                    ranged_inputs: step.ranged_inputs.clone(),
-                                    keyed: step.keyed.clone(),
-                                });
+                                chain_chunk.push(step.clone());
                             }
                         }
                         work_units.push(chain_chunk);
@@ -656,6 +638,7 @@ fn chain_to_steps(
     dag: &Dag,
     chain: &Chain,
     selection: Option<&crate::partition_selection::PartitionSelection>,
+    ranges: bool,
 ) -> Vec<StreamStep> {
     let mut steps = Vec::new();
 
@@ -667,7 +650,22 @@ fn chain_to_steps(
         }
 
         // Check for static partitions — expand into N steps.
-        let mut static_partitions = collect_static_partitions(&node.decl.partitions);
+        let static_sizes: Vec<usize> = node
+            .decl
+            .partitions
+            .values()
+            .filter_map(|spec| match spec {
+                barca_model::PartitionSpec::Static { values } if !values.is_empty() => {
+                    Some(values.len())
+                }
+                _ => None,
+            })
+            .collect();
+        let mut static_partitions = if ranges {
+            HashMap::new()
+        } else {
+            collect_static_partitions(&node.decl.partitions)
+        };
         if let Some(selection) = selection {
             selection.prefilter(&mut static_partitions);
         }
@@ -698,10 +696,29 @@ fn chain_to_steps(
             no_keys: false,
         };
 
-        if !static_partitions.is_empty() {
-            let combos = expand_partition_combos(&static_partitions);
-            let pks: Vec<PartitionKey> = combos.into_iter().map(PartitionKey::from).collect();
-            if node.decl.batch.is_some() {
+        if if ranges {
+            !static_sizes.is_empty()
+        } else {
+            !static_partitions.is_empty()
+        } {
+            let count = if ranges {
+                static_sizes
+                    .iter()
+                    .fold(1usize, |count, size| count.saturating_mul(*size))
+            } else {
+                static_partitions
+                    .values()
+                    .fold(1usize, |count, values| count.saturating_mul(values.len()))
+            };
+            let pks: Vec<PartitionKey> = if ranges {
+                Vec::new()
+            } else {
+                expand_partition_combos(&static_partitions)
+                    .into_iter()
+                    .map(PartitionKey::from)
+                    .collect()
+            };
+            if !ranges && node.decl.batch.is_some() {
                 keyed.remember_order(&pks);
             }
             steps.push(StreamStep {
@@ -717,6 +734,7 @@ fn chain_to_steps(
                 retries,
                 weight,
                 retry_backoff_seconds,
+                partition_range: ranges.then_some(0..count),
                 partition_keys: pks,
                 ranged_inputs,
                 keyed: keyed.clone(),
@@ -735,6 +753,7 @@ fn chain_to_steps(
                 retries,
                 weight,
                 retry_backoff_seconds,
+                partition_range: None,
                 partition_keys: Vec::new(),
                 ranged_inputs,
                 keyed: keyed.clone(),
@@ -753,6 +772,7 @@ fn chain_to_steps(
                 retries,
                 weight,
                 retry_backoff_seconds,
+                partition_range: None,
                 partition_keys: Vec::new(),
                 ranged_inputs,
                 keyed: keyed.clone(),
@@ -822,18 +842,22 @@ pub fn expand_partition_combos(
     combos
 }
 
+fn partition_chunk(step: &StreamStep, range: std::ops::Range<usize>) -> StreamStep {
+    if let Some(original) = &step.partition_range {
+        let mut chunk = step.with_keys(Vec::new());
+        chunk.partition_range = Some(original.start + range.start..original.start + range.end);
+        chunk
+    } else {
+        step.with_keys(step.partition_keys[range].to_vec())
+    }
+}
+
 /// Weight of a work unit: sum of max(1, partition_keys.len()) for each step.
 fn work_unit_weight(steps: &[StreamStep]) -> usize {
     steps
         .iter()
-        .map(|st| {
-            if st.partition_keys.is_empty() {
-                1
-            } else {
-                st.partition_keys.len()
-            }
-        })
-        .sum()
+        .map(|st| st.partition_count().max(1))
+        .fold(0usize, usize::saturating_add)
 }
 
 /// Distribute chains across N streams using greedy bin-packing (heaviest-first).
@@ -857,7 +881,7 @@ fn bin_pack_to_streams(
             .min_by_key(|&(_, &size)| size)
             .map(|(idx, _)| idx)
             .unwrap_or(0);
-        stream_sizes[target] += weight;
+        stream_sizes[target] = stream_sizes[target].saturating_add(weight);
         streams[target].extend(steps);
     }
 
@@ -930,6 +954,18 @@ pub fn plan_for_nodes(
 ) -> ExecutionPlan {
     let topology = decompose_ordered(dag, dag.order_for(nodes.iter().copied()));
     plan_narrowed(dag, &topology, config, selection)
+}
+
+/// Schema plan for windowed prediction. Static steps hold only ordinal chunks; its
+/// consumer must resolve them against the graph before making per-key decisions.
+pub fn plan_from_dag_ranges(dag: &Dag, config: &ResourceConfig) -> ExecutionPlan {
+    plan_keys(dag, &decompose(dag), config, None, true)
+}
+
+/// The dependency-closed counterpart of [`plan_from_dag_ranges`].
+pub fn plan_for_nodes_ranges(dag: &Dag, nodes: &[&str], config: &ResourceConfig) -> ExecutionPlan {
+    let topology = decompose_ordered(dag, dag.order_for(nodes.iter().copied()));
+    plan_keys(dag, &topology, config, None, true)
 }
 
 /// The step whose value a run with no target returns as `final_output`: the last planned asset

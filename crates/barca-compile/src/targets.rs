@@ -178,8 +178,33 @@ pub fn plan_for_targets(
     command_label: &str,
     selection: Option<&crate::selection::PartitionSelection>,
 ) -> ExecutionPlan {
+    plan_targets(dag, target_ids, config, command_label, selection, false)
+}
+
+/// The same scope and layout, with ordinal static chunks instead of expanded keys.
+pub fn plan_for_targets_ranges(
+    dag: &Dag,
+    target_ids: &[&str],
+    config: &ResourceConfig,
+    command_label: &str,
+) -> ExecutionPlan {
+    plan_targets(dag, target_ids, config, command_label, None, true)
+}
+
+fn plan_targets(
+    dag: &Dag,
+    target_ids: &[&str],
+    config: &ResourceConfig,
+    command_label: &str,
+    selection: Option<&crate::selection::PartitionSelection>,
+    ranges: bool,
+) -> ExecutionPlan {
     if !target_ids.is_empty() {
-        planner::plan_for_nodes(dag, &dag.subgraph_many(target_ids), config, selection)
+        if ranges {
+            planner::plan_for_nodes_ranges(dag, &dag.subgraph_many(target_ids), config)
+        } else {
+            planner::plan_for_nodes(dag, &dag.subgraph_many(target_ids), config, selection)
+        }
     } else if command_label == "get" {
         // A task is never upstream of an asset or sensor, so this is closed under upstream.
         let gettable: Vec<&str> = dag
@@ -187,9 +212,17 @@ pub fn plan_for_targets(
             .into_iter()
             .filter(|id| !is_task(dag, id))
             .collect();
-        planner::plan_for_nodes(dag, &gettable, config, selection)
+        if ranges {
+            planner::plan_for_nodes_ranges(dag, &gettable, config)
+        } else {
+            planner::plan_for_nodes(dag, &gettable, config, selection)
+        }
     } else {
-        planner::plan_from_dag_narrowed(dag, config, selection)
+        if ranges {
+            planner::plan_from_dag_ranges(dag, config)
+        } else {
+            planner::plan_from_dag_narrowed(dag, config, selection)
+        }
     }
 }
 

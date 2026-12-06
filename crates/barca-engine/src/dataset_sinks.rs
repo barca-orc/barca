@@ -260,6 +260,7 @@ mod tests {
             retries: 1,
             weight: 1,
             retry_backoff_seconds: 0.0,
+            partition_range: None,
             partition_keys: keys
                 .iter()
                 .map(|k| {

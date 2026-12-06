@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 19. Status: measured regression budgets and approved targets, separated below.
+Specification version: 20. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -286,7 +286,7 @@ not establish a bound for other shapes or a regression ratio against a previous 
 [Source index prediction scaling](../../benchmarks/RESULTS.md#source-index-prediction-scaling-2026-12-06)
 records all samples and the reproducer.
 
-A node is decided by window when all its dimensions use `partitions_from`, it is an asset or a
+A node is decided by window when its dimensions are all literal or all use `partitions_from`, it is an asset or a
 task without `cutoff=True`, `freshness=Manual()` or a folded output, and what it reads and what reads it is either
 unpartitioned or a node over the same dimensions and source snapshots. Multiple source
 dimensions form an ordinal Cartesian view: dimension names are sorted and the last varies
@@ -300,6 +300,14 @@ A decision window contains only its own compound keys and value hashes. Conforma
 `test_compound_predictions_match_the_full_domain_in_bounded_windows`,
 `test_polled_compound_sources_use_the_current_product_without_recording_it`, and
 `test_shared_source_axes_and_batched_readers_preserve_the_product`.
+Literal domains use ordinal ranges during prediction planning, preserving the original
+phase, chain and chunk order without expanding Cartesian products or retaining a global
+key-order map. Literal axes share disposable indexes by their ordered normalized keys.
+Unsupported plans retry the original planner before deciding any range-backed step.
+Empty-axis behavior is unchanged. Ordinary execution still expands static products.
+Conformance: `range_plans_preserve_static_chunks_chains_and_phase_layout`,
+`a_million_static_product_keys_remain_ordinal_ranges_during_planning`, and
+`python/tests/test_predict_static_windows.py`.
 A step that reads such a node whole (`collect()`)
 is hashed against every key of it through a disposable token index. Insertion maintains both
 display-id and token order on disk. Cache hashing merges sorted cursors (at most 4,096 tokens
@@ -354,7 +362,7 @@ keys whose display id cannot be read back).
 
 The prediction holds every key, as before:
 
-- for any other shape (a static partition or mixed static/source dimensions, a partitioned node that
+- for any other shape (a partitioned node that
   reads a partitioned node of another dimension or source, a partitioned cutoff or Manual asset), for the whole
   plan: one such node and every node of the plan is held;
 - with `--partition`, a pin set by a user, or a server's
