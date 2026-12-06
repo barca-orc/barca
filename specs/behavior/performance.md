@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 7. Status: measured regression budgets and approved targets, separated below.
+Specification version: 8. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -258,14 +258,14 @@ the number of keys. What bounds part of it (#655):
 
 Per-key outputs, run hashes, batch grouping, attempts, progress counts and what the metadata
 database records are those of a run loaded whole (`python/tests/test_load_windows.py` compares
-the two, with a retried key and with a failing one). Three things differ for a dispatch cut
-into windows, and only for one: a step of a later phase that reads a windowed node key for
-key is loaded beside it once the node's last window is loaded (every key of the node is then
-with the coordinator or recorded), not when the node's first steps are, and a step whose
-calls are cut by count when the node is over; the capacity and weight ordering of steps is
-kept within the windows loaded, not over every key of the dispatch; and after an
-infrastructure or usage error the windows not yet loaded are not started. Steps of two phases
-that ran at once are reported in the order they ended, which a windowed load can change.
+the two, with a retried key and with a failing one). Indexed aligned readers, including
+count-cut readers of settled keys, prepare from the producer's first window as specified in
+[execution](execution.md); neither the last window nor whole-node completion is a barrier.
+Readers outside that indexed path retain their domain-coverage and whole-result barriers.
+Capacity and weight ordering are kept within loaded windows rather than every key of a
+dispatch, and windows not yet loaded do not start after an infrastructure or usage error.
+Steps of two phases that ran at once are reported in the order they ended, which a windowed
+load can change.
 
 Measured (2026-12-04, Ryzen AI MAX+ 395, `release` build, 4 workers, load 4-8;
 `benchmarks/incremental_dag/bench.py`, case `seed`; [results](../../benchmarks/RESULTS.md)):

@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 25. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 26. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -123,8 +123,7 @@ What a reader of a whole result waits for is that result and nothing else:
 | `partitions_from(<unpartitioned source>)` | the source's one step | its keys are the source's output |
 | `partitions_from(<partitioned step>)` | key for key: its own key of the step | it has the step's keys, known when the step is loaded; it is the key-for-key reader below |
 | `collect(<step>)` | every key of the step | it is handed all of them; a partial list would be read as the whole |
-| an unbatched or `batch=1` reader with a resolved domain of an aligned partitioned sensor, `Manual` asset or `cutoff=True` asset | each key's settled observation/output before that reader key is decided | a full domain is registered, then cache decisions fold only their own completed values; ordinary aligned descendants can be prepared in the same way |
-| other readers of a sensor, `Manual` asset or `cutoff=True` asset | the whole required output | their preparation does not yet admit partial domains or multi-key calls |
+| an aligned reader with a resolved domain of a partitioned sensor, `Manual` asset or `cutoff=True` asset | each key's settled observation/output before that reader key is decided; complete selected groups where grouping requires them | a full domain is registered; count cuts consume the settled prefix, and fixed/label calls retain the membership and validation rules below; ordinary aligned descendants prepare key for key |
 | a static-key reader with matching dimension names and every requested key present in the loaded upstream domain | its own key of the loaded upstream | loading fixes the domain; the coordinator resolves exact keys independently of their declarations |
 | a reader with different dimension names, or a partitioned reader of an unpartitioned input | the whole upstream | it does not read the same dimension key |
 
