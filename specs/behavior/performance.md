@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 15. Status: measured regression budgets and approved targets, separated below.
+Specification version: 16. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -298,12 +298,25 @@ source keys (three samples each), plus a complete-document comparison with the t
 full-held predictor. RSS still grows in those samples; they do not establish a universal
 bound or a fixed/per-in-flight cost model.
 Aligned readers still hold and release their own window's hashes. Scratch errors propagate
-instead of silently retrying with all keys held. The prediction holds every key, as before:
+instead of silently retrying with all keys held. Whole-asset `--refresh` (with or without
+cascade) and `--refresh-all` use these windows too. Forced refresh roots are uniform across
+such an asset's keys and retained once per node. Stale-cache evidence remains per key:
+32-byte root codes share the run-hash scratch file and its bounded cache, with root strings
+interned per node. Only the current window's stale keys are loaded into decision state;
+a whole reader uses the root of the first stale display id. Fresh siblings remain fresh.
+Reports preserve refresh reasons, partial cache hits, accepted-time successes and stale-cache
+warnings. Conformance:
+`whole_asset_refresh_evidence_is_constant_per_node_and_keeps_alignment_and_fan_in`,
+`counted_refresh_reports_preserve_partial_and_accepted_time_successes`,
+`stale_roots_survive_window_release_without_marking_fresh_siblings`, and
+`test_whole_asset_refresh_uses_windows_with_the_same_complete_report` (warm, edited and
+missing-artifact projects, including `--no-cascade` and several named assets).
+The prediction holds every key, as before:
 
 - for any other shape (a static or multi-dimensional partition, a partitioned node that
   reads a partitioned node of another dimension or source, a partitioned cutoff or Manual asset), for the whole
   plan: one such node and every node of the plan is held;
-- with `--refresh`, `--partition`, `--poll-sensors`, a pin set by a user, or a server's
+- with a coordinate selector in `--refresh`, `--partition`, `--poll-sensors`, a pin set by a user, or a server's
   ledger (`[server]`);
 - where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
   outside the compact read), `barca sql`'s membership, `barca get --cached`;

@@ -440,3 +440,37 @@ def child_{i}(key: str, first: int) -> int:
         documents.append(scrub(json.loads(proc.stdout)))
     assert documents[0] == documents[1]
     assert documents[1]["summary"] == {"cached": 0, "unknown": 0, "will_run": 2021}
+
+
+@pytest.mark.parametrize(
+    "refresh",
+    [
+        ("--refresh-all",),
+        ("--refresh=cleaned",),
+        ("--refresh=cleaned", "--no-cascade"),
+        ("--refresh=cleaned,named",),
+    ],
+)
+@pytest.mark.parametrize(
+    "change", ["warm", "edited", "missing", "missing_downstream", "changed_key", "empty"]
+)
+def test_whole_asset_refresh_uses_windows_with_the_same_complete_report(project, refresh, change):
+    if change == "edited":
+        edit(
+            project,
+            'return {"value": versions * config["factor"]}',
+            'return {"value": versions * config["factor"] + 1}',
+        )
+    elif change == "missing":
+        assert lose(project, "cleaned", 3) > 0
+    elif change == "missing_downstream":
+        assert lose(project, "scored", 3) > 0
+    elif change in ("changed_key", "empty"):
+        versions = {**STATE["versions"], "r00": 2} if change == "changed_key" else {}
+        write(project, versions=versions)
+        get(project, "versions", "pipeline.py")
+    commands = (
+        ("get", "pipeline.py", "--dry-run", "--json", *refresh),
+        ("run", "publish", "shipped", "pipeline.py", "--dry-run", "--json", *refresh),
+    )
+    same(project, commands=commands)

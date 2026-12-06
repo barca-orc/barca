@@ -286,7 +286,12 @@ async fn explain_dag_inner(
         (keys, _) => keys,
     };
     if let Keys::Windows(window) = keys
-        && matches!(policy, CachePolicy::CacheAware)
+        && match &policy {
+            CachePolicy::CacheAware | CachePolicy::RefreshAll { .. } => true,
+            CachePolicy::RefreshSelective { names, .. } => {
+                names.iter().all(|name| !name.contains('['))
+            }
+        }
         && partition.is_none()
         && poll.is_none()
         && hashes.is_none()
@@ -1400,8 +1405,7 @@ async fn predict_streamed_with(
 struct ChunkDecision {
     /// Every key runs whatever the cache holds, and why (a task; an input unknown).
     run: Option<RunReason>,
-    cached: usize,
-    missing: usize,
+    counts: crate::cache::PartitionCounts,
     /// The least of the keys that run, as many as a report lists.
     listed: Vec<String>,
     /// What changed since the last success of the chunk's first key that runs; `None` until
@@ -1451,7 +1455,7 @@ async fn predict_chunk(
             decide_step(ctx.dag, ctx.policy, ctx.cache, ctx.state, &step).await?;
         match decision {
             Decision::Run(reason) => {
-                found.missing += window.len();
+                found.counts.missing += window.len();
                 found.listed = barca_store::results::key_preview(
                     std::mem::take(&mut found.listed)
                         .into_iter()
@@ -1465,13 +1469,20 @@ async fn predict_chunk(
             Decision::Partitioned {
                 cached,
                 missing,
-                refresh: None,
+                refresh,
                 cutoff_stopped: false,
-                refreshed: false,
-                stale_root: None,
+                refreshed,
+                stale_root,
             } => {
-                found.cached += cached.len();
-                found.missing += missing.len();
+                if found.counts.refresh.is_none() {
+                    found.counts.refresh = refresh;
+                }
+                found.counts.refreshed |= refreshed;
+                if found.counts.stale_root.is_none() {
+                    found.counts.stale_root = stale_root;
+                }
+                found.counts.cached += cached.len();
+                found.counts.missing += missing.len();
                 if !missing.is_empty() && !unknown {
                     // What changed is told from a key's display id read back
                     // ([`crate::changes`]), and a key the id does not read back as itself
@@ -1536,8 +1547,8 @@ async fn predict_chunk(
                     }
                 }
             }
-            // A refresh, a cutoff asset above or a result held as it is: not decided by
-            // window ([`stream::plan`] and the request rule them out).
+            // A cutoff asset above or a result held as it is: not decided by window
+            // ([`stream::plan`] and the request rule them out).
             _ => return Err(streamed.stop("a decision a window does not add up")),
         }
         streamed.release(ctx.state, base, window, &step)?;
@@ -1547,8 +1558,9 @@ async fn predict_chunk(
     }
 
     let keys = range.len();
-    // Forced to run whatever the cache holds (a task).
-    let forced = matches!(&found.run, Some(reason) if *reason != RunReason::NotMaterialized);
+    // Forced to run whatever the cache holds (a task or a refresh).
+    let forced = matches!(&found.run, Some(reason) if *reason != RunReason::NotMaterialized)
+        || found.counts.refresh.is_some();
     if above.reported(ctx, base, false, forced, keys) {
         return Ok(());
     }
@@ -1557,8 +1569,7 @@ async fn predict_chunk(
         ctx.dag,
         &probe,
         found.run.as_ref(),
-        found.cached,
-        found.missing,
+        &found.counts,
         found.listed,
     );
     if let Some(Some(changed)) = found.first {
@@ -1594,9 +1605,9 @@ async fn predict_chunk(
         });
     }
     ctx.steps.push(report);
-    ctx.summary.cached += found.cached;
-    ctx.summary.will_run += found.missing;
-    if found.missing > 0 {
+    ctx.summary.cached += found.counts.cached;
+    ctx.summary.will_run += found.counts.missing;
+    if found.counts.missing > 0 {
         streamed.runs(&probe, found.runs);
     }
     Ok(())

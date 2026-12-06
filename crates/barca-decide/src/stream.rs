@@ -59,6 +59,11 @@ pub(crate) struct Node {
     /// The keys whose cached result a run would compute again: their artifact is gone and
     /// something reads it.
     lost: Bits,
+    /// Stale-cache roots vary by key under --no-cascade. Codes share the digest arena;
+    /// zero means absent, other values index this node's bounded set of upstream roots.
+    stale: Option<barca_store::digest_slots::DigestSlice>,
+    stale_roots: Vec<String>,
+    first_stale: Option<(String, String)>,
     /// Every cached artifact of the node was looked for: what is gone is in `lost`.
     checked: bool,
 }
@@ -84,6 +89,65 @@ impl Node {
             self.dim,
             self.keys.entry(i)?.key
         ))
+    }
+
+    fn stale_root(&self, i: usize) -> Result<Option<String>, BarcaError> {
+        let Some(stale) = &self.stale else {
+            return Ok(None);
+        };
+        let code = u64::from_le_bytes(stale.get(i)?[..8].try_into().expect("eight bytes"));
+        if code == 0 {
+            return Ok(None);
+        }
+        let index = usize::try_from(code - 1)
+            .map_err(|_| BarcaError::Other("stale root index overflow".into()))?;
+        self.stale_roots
+            .get(index)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| BarcaError::Other("stale root index absent".into()))
+    }
+
+    fn save_stale(
+        &mut self,
+        arena: &barca_store::digest_slots::DigestSlots,
+        start: usize,
+        roots: Vec<Option<String>>,
+    ) -> Result<(), BarcaError> {
+        if roots.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        if self.stale.is_none() {
+            self.stale = Some(arena.allocate(self.len())?);
+        }
+        let mut codes = Vec::with_capacity(roots.len());
+        for (offset, root) in roots.into_iter().enumerate() {
+            let mut code = [0; 32];
+            if let Some(root) = root {
+                let index = match self.stale_roots.iter().position(|known| *known == root) {
+                    Some(index) => index,
+                    None => {
+                        self.stale_roots.push(root.clone());
+                        self.stale_roots.len() - 1
+                    }
+                };
+                code[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
+                let id = self.id(start + offset)?;
+                if self
+                    .first_stale
+                    .as_ref()
+                    .is_none_or(|(first, _)| id < *first)
+                {
+                    self.first_stale = Some((id, root));
+                }
+            }
+            codes.push(code);
+        }
+        self.stale
+            .as_ref()
+            .expect("allocated above")
+            .write(start, &codes)?;
+        Ok(())
     }
 
     /// The node's step holding the keys at `range`, as an expansion makes it.
@@ -473,6 +537,9 @@ impl Streamed {
                 lost: self.positions.allocate(keys.len())?,
                 keys,
                 checked: false,
+                stale: None,
+                stale_roots: Vec::new(),
+                first_stale: None,
             },
         );
         Ok(Ok(()))
@@ -570,7 +637,11 @@ impl Streamed {
                 return Err(self.stop("two nodes of one source read different keys"));
             }
             for i in range.clone() {
-                state.hold_hash(input.id(i)?, input.hash(i)?);
+                let id = input.id(i)?;
+                state.hold_hash(id.clone(), input.hash(i)?);
+                if let Some(root) = input.stale_root(i)? {
+                    state.stale_cached.insert(id, root);
+                }
             }
         }
         Ok(())
@@ -586,6 +657,7 @@ impl Streamed {
         step: &StreamStep,
     ) -> Result<(), BarcaError> {
         let mut digests = Vec::with_capacity(range.len());
+        let mut stale = Vec::with_capacity(range.len());
         {
             let Some(node) = self.nodes.get(base) else {
                 return Err(self.stop("a node decided before its keys were read"));
@@ -597,17 +669,21 @@ impl Streamed {
                 };
                 digests.push(digest);
                 state.release_hash(&id);
+                stale.push(state.stale_cached.remove(&id));
             }
             for up in node.template.inputs.values().map(|up| base_of(up)) {
                 if let Some(input) = self.nodes.get(up) {
                     for i in range.clone() {
-                        state.release_hash(&input.id(i)?);
+                        let id = input.id(i)?;
+                        state.release_hash(&id);
+                        state.stale_cached.remove(&id);
                     }
                 }
             }
         }
         let node = self.nodes.get_mut(base).expect("found above");
         node.digests.write(range.start, &digests)?;
+        node.save_stale(&self.digests, range.start, stale)?;
         self.windows += 1;
         self.hashes = self.hashes.max(state.run_hashes().len());
         Ok(())
@@ -640,6 +716,9 @@ impl Streamed {
                     (0..node.len()).map(|i| Ok((node.id(i)?, node.digests.get(i)?))),
                 )?;
                 state.hold_fan_in(up.to_string(), index);
+                if let Some((_, root)) = &node.first_stale {
+                    state.whole_stale.insert(up.to_string(), root.clone());
+                }
                 self.held.push(up.to_string());
             }
         }
@@ -654,6 +733,7 @@ impl Streamed {
     pub(crate) fn release_all(&mut self, state: &mut DecideState) {
         for base in std::mem::take(&mut self.held) {
             state.release_fan_in(&base);
+            state.whole_stale.remove(&base);
         }
     }
 
@@ -985,6 +1065,107 @@ mod tests {
         );
         assert!(bits.get(64).unwrap() && !bits.get(65).unwrap() && !bits.get(5000).unwrap());
         assert!(!bits.is_empty());
+    }
+
+    #[test]
+    fn stale_roots_survive_window_release_without_marking_fresh_siblings() {
+        let nodes = barca_python::parse::extract_nodes(
+            r#"
+from barca import asset, sensor, partitions_from, collect
+@sensor()
+def source(): return True, {"z": 1, "a": 1, "m": 1}
+@asset(partitions={"k": partitions_from(source)})
+def part(k: str, source: int): return source
+@asset(partitions={"k": partitions_from(part)})
+def aligned(k: str, part: int): return part
+@asset(inputs={"values": collect(part)})
+def total(values: list): return len(values)
+"#,
+            "t.py",
+        )
+        .unwrap();
+        let dag = barca_python::link::build(&nodes).unwrap();
+        let plan = barca_compile::planner::plan_from_dag(
+            &dag,
+            &barca_compile::planner::ResourceConfig {
+                pool_size: 1,
+                concurrency_groups: HashMap::new(),
+            },
+        );
+        let step = |base: &str| {
+            plan.phases
+                .iter()
+                .flat_map(|phase| &phase.streams)
+                .flat_map(|stream| &stream.steps)
+                .find(|step| step.step_id.base_id() == base)
+                .unwrap()
+                .clone()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.json");
+        std::fs::write(&path, r#"{"z":1,"a":1,"m":1}"#).unwrap();
+        let outputs = HashMap::from([(
+            "t.py:source".to_string(),
+            OutputRef {
+                path: path.to_str().unwrap().into(),
+                format: "json".into(),
+                size_bytes: 19,
+                elapsed_seconds: None,
+                content_hash: None,
+            },
+        )]);
+        let mut streamed = Streamed::new(
+            super::plan(&dag, &plan).unwrap(),
+            2,
+            Arc::new(AtomicBool::new(false)),
+        );
+        for base in ["t.py:part", "t.py:aligned"] {
+            streamed
+                .expand(&dag, &step(base), &outputs)
+                .unwrap()
+                .unwrap();
+        }
+        let mut state = DecideState::default();
+        let mut part = streamed
+            .node("t.py:part")
+            .unwrap()
+            .window_step(0..3)
+            .unwrap();
+        for i in 0..3 {
+            let id = streamed.node("t.py:part").unwrap().id(i).unwrap();
+            part.run_hashes.insert(id.clone(), "a".repeat(64));
+            state.hold_hash(id.clone(), "a".repeat(64));
+            if i != 1 {
+                state.stale_cached.insert(id, format!("root-{i}"));
+            }
+        }
+        streamed
+            .release(&mut state, "t.py:part", 0..3, &part)
+            .unwrap();
+        assert!(state.stale_cached.is_empty());
+        assert_eq!(streamed.node("t.py:part").unwrap().stale_roots.len(), 2);
+        streamed
+            .hold_inputs(&mut state, "t.py:aligned", 0..3)
+            .unwrap();
+        assert_eq!(
+            state.stale_cached.get("t.py:part[k=z]").map(String::as_str),
+            Some("root-0")
+        );
+        assert_eq!(
+            state.stale_cached.get("t.py:part[k=m]").map(String::as_str),
+            Some("root-2")
+        );
+        assert!(!state.stale_cached.contains_key("t.py:part[k=a]"));
+        // A fan-in uses the root of the first stale display id, not source order.
+        streamed.decided(["t.py:part".to_string()]);
+        let total = step("t.py:total");
+        streamed.hold_all(&mut state, [&total].into_iter()).unwrap();
+        assert_eq!(
+            state.whole_stale.get("t.py:part").map(String::as_str),
+            Some("root-2")
+        );
+        streamed.release_all(&mut state);
+        assert!(state.whole_stale.is_empty());
     }
 
     #[test]

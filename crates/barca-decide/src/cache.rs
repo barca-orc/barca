@@ -329,12 +329,14 @@ pub struct DecideState {
     /// Nodes whose complete domain was registered before per-key decisions begin.
     keywise: HashSet<String>,
     validated_refresh: HashSet<String>,
-    /// Refreshed display ids: one entry per actual key, or the base for a global asset.
+    /// Refreshed display ids, or one base for a uniform whole-asset streamed refresh.
     pub(crate) refreshed_ids: std::collections::HashSet<String>,
     /// Refreshed display id -> the `--refresh` name it was refreshed for (itself, or the named
-    /// upstream it cascaded from).
+    /// upstream it cascaded from). Streamed whole-asset refreshes keep one root per base.
     pub(crate) cascade_roots: HashMap<String, String>,
     pub(crate) stale_cached: HashMap<String, String>,
+    /// First stale key of each streamed whole input held for this phase.
+    pub(crate) whole_stale: HashMap<String, String>,
     /// Sensor or `Manual` asset step (display id, [`folds_output`]) -> content hash of its
     /// output, folded into each consumer's run hash (#183, #548). A real run fills it as such a
     /// step finishes (it runs in an earlier phase than its consumers) or is served from cache;
@@ -1287,14 +1289,25 @@ fn stale_refresh_root(
     step: &barca_compile::planner::StreamStep,
     display: &str,
 ) -> Option<String> {
-    if state.cascade_roots.is_empty() && state.stale_cached.is_empty() {
+    if state.cascade_roots.is_empty()
+        && state.stale_cached.is_empty()
+        && state.whole_stale.is_empty()
+    {
         return None;
     }
     let (_, key) = barca_model::model::PartitionKey::parse_from_id(display);
     let root_for = |id: &str| {
+        let base = id.split('[').next().unwrap_or(id);
         state
             .cascade_roots
             .get(id)
+            .or_else(|| {
+                state
+                    .streamed
+                    .contains(base)
+                    .then(|| state.cascade_roots.get(base))
+                    .flatten()
+            })
             .or_else(|| state.stale_cached.get(id))
             .cloned()
     };
@@ -1310,12 +1323,19 @@ fn stale_refresh_root(
         if state.run_hashes.contains_key(&aligned) {
             return root_for(&aligned);
         }
+        if state.streamed.contains(up) {
+            return state
+                .cascade_roots
+                .get(up)
+                .or_else(|| state.whole_stale.get(up))
+                .cloned();
+        }
         let prefix = format!("{up}[");
         state
             .cascade_roots
             .iter()
             .chain(state.stale_cached.iter())
-            .filter(|(id, _)| id.starts_with(&prefix))
+            .filter(|(id, _)| id.as_str() == up || id.starts_with(&prefix))
             .min_by_key(|(id, _)| *id)
             .map(|(_, root)| root.clone())
     })
@@ -1558,8 +1578,16 @@ fn remember_refresh(state: &mut DecideState, display: &str, base: &str, reason: 
         RunReason::RefreshCascade { root } => root.clone(),
         _ => short_name(base).to_string(),
     };
-    state.refreshed_ids.insert(display.to_string());
-    state.cascade_roots.insert(display.to_string(), root);
+    // Windowed refresh accepts whole-asset names only: all keys have this root.
+    // Keep it once per base, including when an accepted-time success satisfies a key.
+    // Coordinate selectors use the fully held path until their evidence is indexed.
+    let id = if state.streamed.contains(base) {
+        base
+    } else {
+        display
+    };
+    state.refreshed_ids.insert(id.to_string());
+    state.cascade_roots.insert(id.to_string(), root);
 }
 
 /// Under a tick (RFC-0008 rule 3), the result of a task that need not fire: not the scheduled
@@ -1729,7 +1757,7 @@ pub enum CachePolicy {
 pub use barca_store::store_sync::BLOCKED_ARTIFACT_PATH;
 
 mod step_report;
-pub(crate) use step_report::report_for_keys;
+pub(crate) use step_report::{PartitionCounts, report_for_keys};
 pub use step_report::{
     computed_by_another_run, env_report, merge_partition_reports, report_for, stale_warning,
 };

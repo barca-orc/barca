@@ -220,8 +220,18 @@ pub fn report_for(
     r
 }
 
+/// Counts and refresh evidence accumulated across the windows of one reported chunk.
+#[derive(Default)]
+pub(crate) struct PartitionCounts {
+    pub cached: usize,
+    pub missing: usize,
+    pub refresh: Option<RunReason>,
+    pub refreshed: bool,
+    pub stale_root: Option<String>,
+}
+
 /// The dry-run report line [`report_for`] builds for a chunk of a partitioned node's keys
-/// decided with no refresh, from counts instead of the keys: `run` when every key runs
+/// decided from counts instead of the keys: `run` when every key runs
 /// whatever the cache holds ([`Decision::Run`]), else `cached` keys served from cache and
 /// `missing` that run ([`Decision::Partitioned`]). `listed` is the least of the keys that run
 /// ([`key_preview`]). `step` is the node's step; the keys it holds are not read.
@@ -229,10 +239,13 @@ pub(crate) fn report_for_keys(
     dag: &Dag,
     step: &barca_compile::planner::StreamStep,
     run: Option<&RunReason>,
-    cached: usize,
-    missing: usize,
+    counts: &PartitionCounts,
     listed: Vec<String>,
 ) -> StepReport {
+    let PartitionCounts {
+        cached, missing, ..
+    } = counts;
+    let (cached, missing) = (*cached, *missing);
     let base_id = step.step_id.base_id();
     let mut r = StepReport {
         id: base_id.to_string(),
@@ -266,7 +279,10 @@ pub(crate) fn report_for_keys(
                 changed: None,
             });
             if missing > 0 {
-                let reason = RunReason::NotMaterialized;
+                let reason = counts
+                    .refresh
+                    .as_ref()
+                    .unwrap_or(&RunReason::NotMaterialized);
                 r.reason = Some(reason.code().to_string());
                 r.detail = Some(reason.detail());
             }
@@ -277,6 +293,13 @@ pub(crate) fn report_for_keys(
             }
         }
     };
+    if counts.refreshed && missing == 0 {
+        r.reason = Some("refreshed_by_this_run".to_string());
+        r.detail = Some(super::Held::RefreshedByThisRun.detail().to_string());
+    }
+    if let Some(root) = &counts.stale_root {
+        r.warning = Some(stale_warning(base_id, root, true));
+    }
     r.action = Some(verdict.to_string());
     r
 }
