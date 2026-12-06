@@ -309,11 +309,14 @@ class TestLanes:
         try:
             stored = self._puts(helper, tmp_path, 2)
             # The lane is at its first upload and stays there.
+            started = hold_dir / f"{point}.started"
             wait_until(
-                (hold_dir / f"{point}.started").exists, "the lane to reach its upload", timeout=30
+                lambda: started.exists() and started.read_text().isdigit(),
+                "the lane to reach its upload and publish its pid",
+                timeout=30,
             )
             (lane,) = lanes
-            assert int((hold_dir / f"{point}.started").read_text()) == lane.proc.pid
+            assert int(started.read_text()) == lane.proc.pid
             lane.proc.kill()
             replies = helper.replies(2)
             failed = {i for i, r in replies.items() if r["type"] == "error"}
