@@ -446,7 +446,7 @@ def _native_order(dtype) -> bool:
 def _without_statistics_propagation(con):
     """DuckDB 2's Parquet writer marks a column REQUIRED when plan statistics prove it has no
     nulls, and a key's statistics differ between its single-file and multi-file writes. The
-    same rows must give the same bytes, so no write of the split sees them."""
+    same ordered rows should have consistent metadata, so no write of the split sees them."""
     before = con.execute("SELECT current_setting('disabled_optimizers')").fetchall()[0][0]
     disabled = [item for item in before.split(",") if item]
     if "statistics_propagation" in disabled:

@@ -68,7 +68,7 @@ only one key's rows is the one thing that breaks; `rows` says which rows are the
 
 Proposed as an opt-in per node while it is experimental, not a new default:
 `@asset(batch=50, batch_artifact="call")`. Without it a node keeps one file per key. The run hash
-does not include it: the same rows are the same result either way.
+does not include it: the same ordered rows are the same result either way.
 
 ## 4. Reference-Level Explanation
 
@@ -93,7 +93,7 @@ groups as encoded (the column chunks' bytes, in order, and the schema), read bac
 once after it is written. That preserves what the per-key hash is used for:
 
 - **Early cutoff** (`cutoff=True`) and the "new bytes for the same run hash" warning compare a
-  key's hash across runs. Equal rows must give an equal hash whatever else is in the call. This
+  key's hash across runs. Equal ordered rows must give an equal hash whatever else is in the call. This
   is the property that has to be proven before anything is built: DuckDB's encoding of a row
   group must not depend on the row groups around it. #1104's finding that a single sorted
   write is not byte-stable across thread counts is a warning that it may not hold as it is.
@@ -172,7 +172,7 @@ DuckDB splits is affected.
 
 ## 7. Evidence it would need
 
-- The same rows give the same key hash across runs, call sizes, thread counts and DuckDB 1.x
+- The same ordered rows give the same key hash across runs, call sizes, thread counts and DuckDB 1.x
   and 2.x, for every column type the split supports today.
 - Split and write time per key on the #1104 fixtures, before and after.
 - A one-key refresh, a one-key failure with retry, `cutoff=True` below a batched node, and a
