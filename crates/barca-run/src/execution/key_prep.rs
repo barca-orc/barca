@@ -59,13 +59,14 @@ impl PreparationGroups {
         self.ready.push(group);
         true
     }
-    fn take(&mut self, base: &str, labelled: bool) -> Vec<Vec<String>> {
+    // Label calls are formed after cache decisions; these potential groups only gate readiness.
+    fn take_fixed_groups(&mut self, base: &str, needs_labels: bool) -> Vec<Vec<String>> {
         let mut groups = std::mem::take(&mut self.ready);
         groups.sort_unstable();
         let mut out = Vec::new();
         for group in groups {
             let keys = std::mem::take(&mut self.members[group]);
-            if !labelled {
+            if !needs_labels {
                 out.push(
                     keys.into_iter()
                         .map(|key| format!("{base}[{key}]"))
@@ -100,18 +101,25 @@ fn ordered_keys(phase: &Phase) -> Vec<String> {
     keys.into_iter().map(|(_, suffix)| suffix).collect()
 }
 
+struct KeyLocation {
+    stream: usize,
+    step: usize,
+    ordinal: usize,
+    key: barca_model::PartitionKey,
+}
+
 struct Pending<'p> {
     base: &'p str,
     planned: usize,
     phase: Phase,
-    keys: HashMap<String, (usize, usize, usize, barca_model::PartitionKey)>,
+    keys: HashMap<String, KeyLocation>,
     waiting: HashMap<String, usize>,
     ready: HashSet<String>,
     /// Covered keys ready to prepare after strict ungrouped keys prove cached/blocked.
     held_ready: HashSet<String>,
     validation: HashSet<String>,
     groups: PreparationGroups,
-    labelled: bool,
+    needs_labels: bool,
     prefix: Vec<String>,
     cursor: usize,
     limit: usize,
@@ -339,7 +347,7 @@ impl<'p> KeyPrep<'p> {
             held_ready: HashSet::new(),
             validation,
             groups,
-            labelled: matches!(self.call_layouts.get(base), Some(Grouping::By { .. })),
+            needs_labels: matches!(self.call_layouts.get(base), Some(Grouping::By { .. })),
             prefix,
             cursor: 0,
             limit: match self.call_layouts.get(base) {
@@ -402,9 +410,15 @@ impl<'p> KeyPrep<'p> {
         for (stream_at, stream) in pending.phase.streams.iter_mut().enumerate() {
             for (step_at, step) in stream.steps.iter_mut().enumerate() {
                 for key in std::mem::take(&mut step.partition_keys) {
-                    pending
-                        .keys
-                        .insert(key.suffix(), (stream_at, step_at, ordinal, key));
+                    pending.keys.insert(
+                        key.suffix(),
+                        KeyLocation {
+                            stream: stream_at,
+                            step: step_at,
+                            ordinal,
+                            key,
+                        },
+                    );
                     ordinal += 1;
                 }
             }
@@ -472,8 +486,12 @@ impl<'p> KeyPrep<'p> {
                 Vec<(usize, barca_model::PartitionKey)>,
             >::new();
             for suffix in ready {
-                let (stream, step, ordinal, key) =
-                    pending.keys.remove(&suffix).expect("ready pending key");
+                let KeyLocation {
+                    stream,
+                    step,
+                    ordinal,
+                    key,
+                } = pending.keys.remove(&suffix).expect("ready pending key");
                 pending.waiting.remove(&suffix);
                 groups
                     .entry((stream, step))
@@ -511,7 +529,7 @@ impl<'p> KeyPrep<'p> {
                 phase,
                 keys,
                 strict_validation: !pending.validation.is_empty(),
-                closed_groups: pending.groups.take(base, pending.labelled),
+                closed_groups: pending.groups.take_fixed_groups(base, pending.needs_labels),
             });
         }
         out.sort_by_key(|fragment| (fragment.planned, fragment.base));

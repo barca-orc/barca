@@ -15,6 +15,14 @@ struct BatchKeys {
     ordered: Vec<(usize, String)>,
 }
 
+/// Prepared membership and the inputs still held while its calls are formed.
+pub(super) struct CallPreparation<'a> {
+    pub phase: &'a Phase,
+    pub running: &'a std::collections::HashSet<String>,
+    pub streamed: Option<&'a str>,
+    pub closed_groups: &'a [Vec<String>],
+}
+
 /// Group the keys of each batched node in `phase` into calls (RFC-0013): `(call id, the
 /// display ids of its keys in key order)`. Only the keys that run are in the phase, so only
 /// those are grouped. A node whose grouping cannot be made (a `batches_by` function that
@@ -27,19 +35,21 @@ struct BatchKeys {
 /// the ids they will take are set aside here, one for each call the keys make if all run.
 /// `streamed` names a fragment whose full domain was registered before cache pruning; its
 /// calls are already owned by the coordinator and must not be regrouped from this fragment.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn plan_calls(
     dag: &Dag,
     over: &barca_engine::batch::BatchOverride,
-    phase: &Phase,
+    preparation: CallPreparation<'_>,
     python: &std::path::Path,
     next_call: &mut u64,
     cancel: &CancellationToken,
     labels: barca_engine::batch::Labels,
-    running: &std::collections::HashSet<String>,
-    streamed: Option<&str>,
-    closed_groups: &[Vec<String>],
 ) -> PlannedCalls {
+    let CallPreparation {
+        phase,
+        running,
+        streamed,
+        closed_groups,
+    } = preparation;
     let beside: std::collections::HashSet<&str> = phase
         .streams
         .iter()

@@ -127,22 +127,24 @@ async fn prepare<'p>(
         } = plan_calls(
             &prepared.dag,
             &session.request.options.batch,
-            &phase,
+            CallPreparation {
+                phase: &phase,
+                running,
+                streamed: batch
+                    .fragment
+                    .as_ref()
+                    .filter(|_| batch.streamed_calls && !batch.strict_validation && !recompute)
+                    .map(|(base, _)| *base),
+                closed_groups: if !recompute && !batch.strict_validation {
+                    &batch.closed_groups
+                } else {
+                    &[]
+                },
+            },
             session.request.python,
             &mut session.state.next_call,
             &session.started.cancel,
             session.request.frontend.labels,
-            running,
-            batch
-                .fragment
-                .as_ref()
-                .filter(|_| batch.streamed_calls && !batch.strict_validation && !recompute)
-                .map(|(base, _)| *base),
-            if !recompute && !batch.strict_validation {
-                &batch.closed_groups
-            } else {
-                &[]
-            },
         )
         .await;
         if session.started.cancel.is_cancelled() {
