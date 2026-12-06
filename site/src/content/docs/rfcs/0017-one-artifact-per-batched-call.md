@@ -14,7 +14,7 @@ description: 'A batched call writes one sorted parquet file for all its keys, an
 ## 1. Summary
 
 A batched call (`batch=`) that returns a table writes one parquet file per key today. This RFC
-proposes that it writes **one file per call**, sorted by key and then by every column, and that
+proposes that it writes **one file per call**, sorted by partition key only, and that
 each key's result is **a row range of that file with a hash of its own**. Run hashes, cache
 decisions, per-key invalidation and what a consumer receives do not change. What changes is
 where a key's bytes are and how they are found: the artifact reference gains a range, and
@@ -78,8 +78,8 @@ does not include it: the same rows are the same result either way.
   the SHA-256 of the sorted list of the run hashes of the keys the call wrote, so two calls that
   compute the same keys with the same inputs write to the same path, as two runs of one key do
   today.
-- Rows sorted by the dimension columns, then by every other column, as each per-key file is
-  today. Each key is one or more whole row groups: a row group never holds two keys, so a key
+- Rows sorted by the dimension columns only, with explicit `sort_by=` ordering within
+  each key when requested. Each key is one or more whole row groups: a row group never holds two keys, so a key
   can be read by row group without decoding its neighbours.
 - A key with no rows has no row group. Its artifact is the file's schema and a zero-length
   range.

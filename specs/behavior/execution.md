@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 20. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 21. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -202,11 +202,15 @@ into the same stream must not introduce dependencies between unrelated nodes or 
 chunks of the same node: a call can span those chunks and waits for all its keys to be ready.
 Declared input dependencies still govern readiness (#1100).
 
-A table result (DuckDB, Arrow or polars) is split into one artifact per key whose rows are
-sorted by every column. The artifact bytes of a key depend only on its rows and schema: not
-on the order the step produced them, on the number of files the writer used, or on the
-worker's DuckDB settings, which the split leaves as it found them. Values that compare equal
-but differ in representation are not normalized; that is the step's job.
+A table result (DuckDB, Arrow or polars) is grouped by partition key only and split into one
+artifact per key. Value columns are not sorted by default, consistently with individual
+partition execution. Row order within a key is not canonicalized: changing it can change
+artifact bytes and invalidate content-based downstream cache decisions. An explicit
+`sort_by=["column", ...]` orders each key by those columns; a total order is the producer's
+responsibility. The split leaves the worker's DuckDB settings as it found them. Values that
+compare equal but differ in representation are not normalized; that is the step's job.
+Conformance: [`test_batch_key_order.py`](../../python/tests/test_batch_key_order.py) and
+[`test_batched_partitions.py`](../../python/tests/test_batched_partitions.py).
 
 The durable unit remains a key's result, not the entire batch. Failures are reported through
 existing exit codes and per-key history. `Failed(reason)` expresses a key-level failure;

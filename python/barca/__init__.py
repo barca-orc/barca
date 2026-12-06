@@ -207,7 +207,8 @@ def asset[F: Callable[..., Any]](
 
     `sort_by` (with `batch`) names the columns each key's rows are sorted by when a call
     returns a table that DuckDB divides into keys (a DuckDB relation, a polars or Arrow
-    table), instead of every column. You promise they order the rows of one key completely:
+    table). Without it, only partition keys are sorted. You promise the specified columns
+    order the rows of one key completely:
     two rows of a key that are equal in every one of them may be stored in either order.
     Part of the run hash.
 

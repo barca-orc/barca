@@ -10,6 +10,12 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Breaking
 
+- **Batched tables sort by partition key only (#1192).** New results no longer sort every
+  value column or rewrite each key to impose that order. This matches individual partition
+  execution. Row order can affect artifact bytes and content-based invalidation; use
+  `sort_by=["column", ...]` to request a stable total order within each key. Existing cached
+  artifacts remain readable.
+
 - **`barca gc` packs small results by default (#1218).** `[cache] pack_small` is now `true`
   unless set: in a project with no artifact store and no server, `barca gc`, and the check
   after a `get` or `run` that computed something (and under `barca serve`) once an asset has

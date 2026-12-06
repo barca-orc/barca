@@ -317,9 +317,9 @@ def split(
 
     A DuckDB relation (and a polars or Arrow table) is written by DuckDB with
     ``COPY ... PARTITION_BY`` into ``staging``: such a key's value is ``("parquet", [files])``.
-    Each key's rows are sorted by every column, or by ``sort_by`` (the step's ``sort_by=``,
-    #1184) when given. ``profile`` is a file DuckDB's JSON profile of that copy is written to
-    (#1183).
+    Rows are grouped by partition key only. ``sort_by`` (the step's ``sort_by=``, #1184)
+    additionally orders rows within each key when given. ``profile`` is a file DuckDB's
+    JSON profile of that copy is written to (#1183).
     """
     last_split.clear()
     wanted = {_norm(k, dims): k for k in keys}
@@ -588,15 +588,12 @@ def _split_duckdb(
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir(parents=True, exist_ok=True)
         dim_list = ", ".join(q(d) for d in dims)
-        # Equal rows must give equal bytes whatever order the producer emitted them in, so
-        # each key is sorted by every column, or by the columns the step declares are a total
-        # order within a key (`sort_by=`, #1184). DuckDB 2's partition writer sorts each file
-        # it writes (ORDER_BY); a key that spans several files, DuckDB 1.x and the types the
-        # writer cannot sort are read back and rewritten sorted. Feeding the writer rows
-        # grouped by key keeps a key in one file, so most keys skip that second pass.
+        # Group by key without sorting value columns by default. An explicit sort_by
+        # retains per-key ordering: DuckDB 2 can do it during COPY, while older writers
+        # and multi-file keys need the existing rewrite pass.
         native = int(duckdb.__version__.split(".")[0]) >= 2 and all(map(_native_order, rel.types))
-        sort_list = ", ".join(q(c) for c in (sort_by or rel.columns))
-        order_by = f", ORDER_BY ({sort_list})" if native else ""
+        sort_list = ", ".join(q(c) for c in (sort_by or []))
+        order_by = f", ORDER_BY ({sort_list})" if native and sort_by else ""
         import time
 
         last_split["query_calls"] = 1 if kind == "duckdb" else 0
@@ -641,12 +638,12 @@ def _split_duckdb(
                     extra.append(n)
                     continue
                 paths = [str(Path(root) / f) for f in parquet]
-                if not native or len(paths) > 1:
+                if sort_by and (not native or len(paths) > 1):
                     reorder_start = time.perf_counter()
                     ordered = str(Path(root) / "__ordered.parquet")
-                    con.read_parquet(paths, hive_partitioning=False).order(
-                        sort_list if sort_by else "ALL"
-                    ).write_parquet(ordered)
+                    con.read_parquet(paths, hive_partitioning=False).order(sort_list).write_parquet(
+                        ordered
+                    )
                     for path in paths:
                         os.remove(path)
                     paths = [ordered]

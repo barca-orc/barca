@@ -7,6 +7,7 @@
 # which the merge tier must not let through broken.
 test_adaptive_executor.py
 test_artifacts.py
+test_batch_key_order.py
 test_csv_outputs.py
 test_ctrl_c_worker.py
 test_decorator_arguments.py

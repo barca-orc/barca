@@ -118,28 +118,22 @@ The function returns either:
   relation. barca splits it into one table per key; a key with no rows gets an empty table with
   the schema. DuckDB relations, polars and Arrow tables stream through DuckDB's
   `COPY ... PARTITION_BY`, so the result is not held in Python memory; pandas is split in memory.
-  Each key's rows are sorted by every column (DuckDB's `ORDER BY ALL`), not kept in the order
-  the step produced them, so the same rows in any order give the same artifact bytes and a
-  `cutoff=True` consumer stays cached. Values that compare equal but differ in representation
-  (`-0.0` and `0.0`, distinct NaNs, strings under a case-insensitive collation) can still
-  change the bytes; normalize them in the step. DuckDB 2 sorts while it writes; DuckDB 1.x, a
-  key written as several files and tables with a BIT or BIGNUM column are read back and
-  rewritten sorted, one extra pass over that key. Either way the sort about doubles the write:
-  one key of a million rows and four columns took 102-112 ms against 53 ms unsorted with 32
-  DuckDB threads, and 154-166 ms against 73 ms with 4; the extra pass took 101-103 ms and
-  136-149 ms (barca 0.39.4, DuckDB 2.0.0, `benchmarks/HISTORY.md`).
+  Rows are grouped by partition key only; value columns are not sorted by default.
+  As with individually computed partitions, rows within a key are not canonicalized.
+  Different row orders can produce different artifact bytes and invalidate a `cutoff=True`
+  consumer. Declare `sort_by=` when the stored rows need a stable order.
 - **`sort_by=["col", ...]`** beside `batch=` (on `@asset` and `@task`, 0.51.1) sorts each key's
-  rows by those columns only, in that order, instead of by every column. It applies to the
+  rows by those columns only, in that order. It applies to the
   tables DuckDB splits (a DuckDB relation, a polars or Arrow table); a dict and a pandas frame
   are not sorted either way. You promise the columns order the rows of one key completely:
   two rows of a key that are equal in every one of them can be stored in either order, so the
   same rows can then give different bytes from one run to the next. The dimension columns need
   not be listed. A column the table does not have fails the call (`sort_by= names the column
   ...`). The argument must be a list of string literals; it is part of the run hash, so
-  changing it runs the keys again. There is no way to skip the sort altogether (an `ordered=True`): a key the
-  writer leaves in several files is put back together by sorting it, and without a declared
-  order nothing fixes the order of its rows.
-  Not measured on a wide table: how much of the sort `sort_by=` saves.
+  changing it runs the keys again. DuckDB 2 sorts during the partitioned write when the
+  column types support it. DuckDB 1.x, unsupported types and keys written to multiple files
+  use an extra read/write pass only when `sort_by=` is specified. Without it, the split keeps
+  the writer's files without that pass.
 
 ```python
 import pandas as pd
