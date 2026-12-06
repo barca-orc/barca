@@ -53,6 +53,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Bug Fixes
 
+- Retrying a deferred metadata backup happens before recording the follow-up run. A no-op
+  follow-up that skips its own backup no longer leaves a phantom `running` row in the store
+  snapshot (#1272).
+
 - **Restore verifies versioned metadata backup digests independently (#1272).** Whole copies
   and rebuilt changed-page chains carrying `sha256-pages-v1:` are checked against their
   actual pages before replacing the current database. Unknown tagged algorithms are refused.

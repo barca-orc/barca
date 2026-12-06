@@ -39,8 +39,9 @@ default `false`). After a successful local `get` or `run` has recorded its resul
 confirmed its artifact uploads, it writes a durable backup request and returns without
 taking or uploading the final metadata copy. An in-flight checkpoint is stopped; completed
 local copies remain retryable. The request is retried before the next local pipeline
-command starts its workers, even if that command disables deferral. That next command may
-wait for the earlier backup. There is no background daemon: if no later pipeline command
+command records its own run row or starts its workers, even if it disables deferral. A no-op
+follow-up may skip its own backup, so the earlier snapshot must not contain it as running.
+The next command may wait for the earlier backup. There is no background daemon: if no later pipeline command
 runs, the deferred backup stays on this machine. Inspection commands and dry runs do not
 retry it. Server-owned runs retain their existing cadence and shutdown backup.
 
