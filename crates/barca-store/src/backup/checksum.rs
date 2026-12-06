@@ -89,8 +89,13 @@ pub(super) fn pages(path: &Path, until: Until<'_>) -> io::Result<String> {
 }
 
 pub(super) fn matches(path: &Path, want: &str) -> Result<(), String> {
+    matches_until(path, want, Until::done())
+}
+
+pub(super) fn matches_until(path: &Path, want: &str, until: Until<'_>) -> Result<(), String> {
+    check(until).map_err(|e| e.to_string())?;
     let got = if want.starts_with(PREFIX) {
-        pages(path, Until::done())
+        pages(path, until)
     } else if want.len() == 64 && want.bytes().all(|b| b.is_ascii_hexdigit()) {
         barca_model::hash::file_sha256(path)
     } else {

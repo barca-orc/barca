@@ -214,6 +214,12 @@ def backup(
         form, sent, side = "pages", _size(pages), pages_sidecar
         _storage.put_file(pages, _join(dir_uri, _pages_name(name)))
     else:
+        # Rust must independently verify a versioned root before a whole-copy upload.
+        # Ask it to retry without pages; publish nothing on this response.
+        if pages and pages_sidecar:
+            current = json.loads(Path(sidecar).read_text())
+            if ":" in str(current.get("digest", "")):
+                return {"form": "needs_full", "bytes": 0, "others": []}
         form, sent, side = "db", _size(db), sidecar
         _storage.put_file(db, _join(dir_uri, name))
     _storage.put_file(side, _join(dir_uri, _sidecar_name(name)))

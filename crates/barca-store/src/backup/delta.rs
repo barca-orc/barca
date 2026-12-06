@@ -21,8 +21,8 @@
 //! ```
 //!
 //! Applying it to a copy of the base writes each page at `index × page_size` and truncates or
-//! extends the file to `page_count × page_size`. The sidecar's `digest` is the SHA-256 of the
-//! whole resulting database, so a restore checks the end of the chain against it.
+//! extends the file to `page_count × page_size`. The sidecar's `digest` identifies the whole resulting database
+//! (legacy whole-file SHA-256 or a versioned page-tree root), so a restore checks the end of the chain against it.
 
 use barca_model::BarcaError;
 use serde::{Deserialize, Serialize};
@@ -87,7 +87,7 @@ const HEADER: u64 = 8 + 4 + 8 + 8;
 pub struct Delta {
     /// The backup these pages apply to (`<name>.db`), a whole copy or another delta.
     pub base: String,
-    /// SHA-256 of the base's whole database.
+    /// Digest of the base's whole database (legacy SHA-256 or versioned page root).
     pub base_digest: String,
     /// The database's page size, in bytes.
     pub page_size: u32,

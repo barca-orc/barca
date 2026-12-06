@@ -343,7 +343,8 @@ it with the previous copy (section "Implementation notes (#1160, 0.52)").
 Restore also accepts `digest` and `delta.base_digest` values of the form
 `sha256-pages-v1:<64 lowercase hex digits>`. This identifies a SHA-256 tree rather than
 the SHA-256 of the file. Existing unprefixed SHA-256 digests retain their meaning.
-The writer has not yet switched to this format; this section specifies the accepted reader.
+The writer emits this format when its page checksum index is available, and otherwise
+retains whole-file SHA-256. Losing optimization evidence always permits a full online copy.
 
 Pages are numbered from zero. A leaf hashes `barca backup checksum page v1\0`, its
 8-byte little-endian page number, then the complete page bytes. Groups of 128 hashes are

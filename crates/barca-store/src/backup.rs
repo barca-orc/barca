@@ -34,9 +34,8 @@ use std::path::{Path, PathBuf};
 mod cadence;
 mod checksum;
 pub mod delta;
-// The incremental copy path is being built separately from the checkpoint repair.
-#[cfg(test)]
 mod integrity;
+mod local;
 pub use cadence::{BUDGET, Request, SLACK, interval};
 use delta::Delta;
 
@@ -47,7 +46,7 @@ pub(crate) struct Sidecar {
     pub run_id: Option<String>,
     /// Run and materialization rows in the copy.
     pub rows: u64,
-    /// SHA-256 of the copy.
+    /// Whole-file SHA-256, or a versioned SHA-256 page-tree root.
     pub digest: String,
     /// The barca that wrote it.
     pub barca_version: String,
@@ -212,6 +211,26 @@ pub(crate) fn owned_local_file(rel: &Path) -> bool {
     let Some(parts): Option<Vec<_>> = rel.iter().map(|p| p.to_str()).collect() else {
         return false;
     };
+    let index_file = |name: &str| {
+        matches!(
+            name,
+            ".barca-backup-index-owner" | "index.json" | "index.tmp" | "dirty"
+        ) || name
+            .strip_prefix("level-")
+            .is_some_and(|level| level.len() == 1 && level.bytes().all(|c| c.is_ascii_digit()))
+    };
+    match parts.as_slice() {
+        ["backups", ".backup-page-index", name] => return index_file(name),
+        ["envs", env, "backups", ".backup-page-index", name]
+            if !env.is_empty()
+                && env
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) =>
+        {
+            return index_file(name);
+        }
+        _ => {}
+    }
     let name = match parts.as_slice() {
         ["backups", name] => *name,
         ["envs", env, "backups", name]
@@ -399,6 +418,7 @@ pub struct Copied {
     store_dir: String,
     /// When its changed pages are sent and when the whole copy ([`delta::Limits`]).
     limits: delta::Limits,
+    changes: Option<local::Changes>,
     _admission: cadence::Admission,
 }
 
@@ -437,20 +457,9 @@ pub async fn copy_requested(
     })?;
     clear_leftovers(&dir);
     let newest = local_names(&dir).into_iter().next();
-    let newest_digest = newest
-        .as_deref()
-        .and_then(|n| read_sidecar(&sidecar_path(&dir, n)))
-        .map(|s| s.digest);
-    let staged = dir.join(format!(".backup-{}.tmp", std::process::id()));
-    let copied =
-        barca_db::db::copy_for_backup(&cfg.db_path, &staged, newest_digest.as_deref(), until)
-            .await?;
+    let (copied, changes) = local::copy(cfg, &dir, newest.as_deref(), run_id, until).await?;
     let name = match copied {
-        Some(digest) => {
-            let written = write_local(&dir, &cfg.db_path, &staged, digest, run_id).await;
-            let _ = std::fs::remove_file(&staged);
-            let _ = barca_db::db::remove_sidecars(&staged.to_string_lossy());
-            let (name, size) = written?;
+        Some((name, size)) => {
             taken.name = Some(name.clone());
             taken.size_bytes = size;
             prune_local(&dir);
@@ -466,6 +475,7 @@ pub async fn copy_requested(
         name,
         dir,
         store_dir: store_dir.to_string(),
+        changes,
         limits: match request {
             Request::Final => delta::Limits::LAST,
             Request::Routine | Request::Early => delta::Limits::ROUTINE,
@@ -529,11 +539,12 @@ impl Copied {
             dir,
             store_dir,
             limits,
+            changes,
             _admission,
         } = self;
         let uploading = std::time::Instant::now();
         let pages = match confirmed_base(&dir, &name) {
-            Some(base) => stage_delta(&dir, &name, &base, limits, until).await?,
+            Some(base) => stage_delta(&dir, &name, &base, limits, changes.as_ref(), until).await?,
             None => None,
         };
         let delta_seconds = uploading.elapsed().as_secs_f64();
@@ -576,6 +587,7 @@ async fn stage_delta(
     name: &str,
     base: &str,
     limits: delta::Limits,
+    changes: Option<&local::Changes>,
     until: Until<'_>,
 ) -> Result<Option<StagedPages>, BarcaError> {
     let (Some(mine), Some(theirs)) = (
@@ -595,32 +607,44 @@ async fn stage_delta(
         pages: dir.join(format!(".backup-{}.pages.tmp", std::process::id())),
         sidecar: dir.join(format!(".backup-{}.pages-json.tmp", std::process::id())),
     };
-    let Ok(Some(mut differ)) = delta::Differ::open(
-        &dir.join(base),
-        &dir.join(name),
-        &staged.pages,
-        limits.percent,
-    ) else {
-        staged.discard();
-        return Ok(None);
-    };
-    loop {
-        if let Err(e) = until.check() {
-            drop(differ);
+    let written = if let Some(changes) = changes.filter(|c| c.base == base) {
+        delta::from_changed(
+            &dir.join(name),
+            &staged.pages,
+            &changes.pages,
+            limits.percent,
+            until,
+        )
+    } else {
+        let Ok(Some(mut differ)) = delta::Differ::open(
+            &dir.join(base),
+            &dir.join(name),
+            &staged.pages,
+            limits.percent,
+        ) else {
             staged.discard();
-            return Err(e);
-        }
-        match differ.step(1024) {
-            Ok(false) => tokio::task::yield_now().await,
-            Ok(true) => break,
-            Err(_) => {
+            return Ok(None);
+        };
+        loop {
+            if let Err(e) = until.check() {
                 drop(differ);
                 staged.discard();
-                return Ok(None);
+                return Err(e);
+            }
+            match differ.step(1024) {
+                Ok(false) => tokio::task::yield_now().await,
+                Ok(true) => break,
+                Err(_) => {
+                    drop(differ);
+                    staged.discard();
+                    return Ok(None);
+                }
             }
         }
-    }
-    let Ok(Some(written)) = differ.finish() else {
+        differ.finish()
+    };
+    let Ok(Some(written)) = written else {
+        until.check()?;
         staged.discard();
         return Ok(None);
     };
@@ -766,19 +790,37 @@ async fn upload(
             root.display()
         ));
     }
-    let mut cmd = state_helper(python, cfg);
-    cmd.arg("backup")
-        .arg(dir.join(name))
-        .arg(sidecar_path(dir, name))
-        .arg(store_dir)
-        .arg(BACKUPS_KEPT.to_string());
-    if let Some(pages) = pages {
-        cmd.arg(&pages.pages).arg(&pages.sidecar);
-    }
-    let out = helper(cmd, until)
-        .await
-        .map_err(|e| format!("backup to {display} failed: {e}"))?;
-    let done = serde_json::from_slice::<Uploaded>(&out).ok();
+    let versioned = read_sidecar(&sidecar_path(dir, name)).filter(|side| side.digest.contains(':'));
+    let mut send_pages = pages;
+    let (out, done) = loop {
+        if send_pages.is_none()
+            && let Some(side) = &versioned
+        {
+            checksum::matches_until(&dir.join(name), &side.digest, until)?;
+        }
+        let mut cmd = state_helper(python, cfg);
+        cmd.arg("backup")
+            .arg(dir.join(name))
+            .arg(sidecar_path(dir, name))
+            .arg(store_dir)
+            .arg(BACKUPS_KEPT.to_string());
+        if let Some(pages) = send_pages {
+            cmd.arg(&pages.pages).arg(&pages.sidecar);
+        }
+        let out = helper(cmd, until)
+            .await
+            .map_err(|e| format!("backup to {display} failed: {e}"))?;
+        let done = serde_json::from_slice::<Uploaded>(&out).ok();
+        if done.as_ref().is_some_and(|d| d.form == "needs_full") {
+            if send_pages.is_none() {
+                return Err("backup helper requested a whole copy twice".into());
+            }
+            send_pages = None;
+            continue;
+        }
+        break (out, done);
+    };
+    let _ = out;
     let as_pages = done.as_ref().is_some_and(|d| d.form == "pages");
     let sent = Sent {
         bytes: done.as_ref().map_or(0, |d| d.bytes),

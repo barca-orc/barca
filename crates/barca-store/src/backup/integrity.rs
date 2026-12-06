@@ -151,6 +151,7 @@ impl Index {
     }
 
     /// Build the initial index with one database pass. Later updates read only changed pages.
+    #[cfg(test)]
     pub fn build(db: &Path, dir: &Path, page_size: u32) -> io::Result<(Self, Work)> {
         Self::build_until(db, dir, page_size, Until::done())
     }
@@ -240,6 +241,7 @@ impl Index {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn update(&mut self, db: &Path, dir: &Path, changed: &BTreeSet<u64>) -> io::Result<Work> {
         self.update_until(db, dir, changed, Until::done())
     }

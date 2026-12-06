@@ -166,7 +166,7 @@ async fn a_backup_is_written_both_places_and_skipped_when_nothing_changed() {
     assert_eq!(sidecar.db_format, barca_db::db::schema::ddl::VERSION);
     assert_eq!(
         sidecar.digest,
-        barca_model::hash::file_sha256(&local.join(&name)).unwrap()
+        checksum::pages(&local.join(&name), Until::done()).unwrap()
     );
     // Nothing changed: nothing is written or uploaded.
     let again = take(&python, &cfg, None, Until::done()).await.unwrap();
@@ -615,6 +615,45 @@ fn store_sidecar(cfg: &ResolvedConfig, name: &str) -> Sidecar {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_missing_delta_base_requests_a_verified_whole_copy_before_publication() {
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    let python = python(dir.path());
+    with_history(&cfg, 4).await;
+    let base = take(&python, &cfg, None, Until::done())
+        .await
+        .unwrap()
+        .name
+        .unwrap();
+    with_runs(&cfg, 1).await;
+    let Copy::Unsent(copied) = copy_requested(&cfg, None, Request::Final, Until::done())
+        .await
+        .unwrap()
+    else {
+        panic!("new local copy")
+    };
+    let name = copied.name.clone();
+    let store = store_dir(&cfg);
+    std::fs::remove_file(store.join(&base)).unwrap();
+    // Corrupt an untouched page after its digest was computed. A delta cannot transmit
+    // this corruption; the missing remote base must not silently publish it whole either.
+    let local = cfg.local_backup_dir().join(&name);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&local)
+        .unwrap();
+    file.write_all_at(b"corrupt", 1024 * 1024).unwrap();
+    drop(file);
+    let taken = copied.upload(&python, &cfg, Until::done()).await.unwrap();
+    assert!(matches!(taken.upload, Some(Err(why)) if why.contains("digest")));
+    assert!(!store.join(&name).exists());
+    assert!(!store.join(format!("{}.pages", stem(&name))).exists());
+    assert!(!sidecar_path(&store, &name).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn after_a_one_row_change_only_the_changed_pages_are_uploaded_and_restore_rebuilds_the_copy()
 {
     let dir = tempfile::tempdir().unwrap();
@@ -664,7 +703,7 @@ async fn after_a_one_row_change_only_the_changed_pages_are_uploaded_and_restore_
         assert_eq!(read_sidecar(&sidecar_path(&local, &name)).unwrap(), side);
         assert_eq!(
             side.digest,
-            barca_model::hash::file_sha256(&local.join(&name)).unwrap()
+            checksum::pages(&local.join(&name), Until::done()).unwrap()
         );
         names.push(name);
     }
