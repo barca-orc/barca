@@ -847,13 +847,14 @@ fn unknown_toml_key_is_hard_error() {
     assert!(resolve_none(None, dir.path()).is_err());
 }
 
-/// `[cache] pack_small` and `BARCA_CACHE_PACK_SMALL` (#1218): off unless one says otherwise, the
+/// `[cache] pack_small` and `BARCA_CACHE_PACK_SMALL` (#1218): on unless one says otherwise, the
 /// variable wins, and a value that is not a yes or a no is a usage error naming the variable.
 #[test]
-fn pack_small_is_off_by_default_and_read_from_the_file_and_the_environment() {
+fn pack_small_is_on_by_default_and_read_from_the_file_and_the_environment() {
     let file = |raw: &str| -> super::CacheToml { toml::from_str(raw).unwrap() };
     let read = |vars, cache: Option<&super::CacheToml>| super::cache_pack_small(vars, cache);
-    assert!(!read(super::Vars::NONE, None).unwrap());
+    assert!(read(super::Vars::NONE, None).unwrap());
+    assert!(read(super::Vars::NONE, Some(&file("max_size = \"off\""))).unwrap());
     assert!(read(super::Vars::NONE, Some(&file("pack_small = true"))).unwrap());
     let off = file("pack_small = false");
     assert!(!read(super::Vars::NONE, Some(&off)).unwrap());

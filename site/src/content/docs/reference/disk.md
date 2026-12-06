@@ -307,19 +307,20 @@ and `--dry-run` predicts `run` with reason `evicted`. A result the store holds i
 
 A partitioned asset writes one file per key. At 100,000 keys of a few bytes each the cost is the
 number of files, not the bytes: every file takes a filesystem block and an inode, and deleting
-them is one unlink each. Barca can pack them, the way git packs loose objects. **This is off
-unless you turn it on** (experimental, new in 0.57):
+them is one unlink each. Barca packs them, the way git packs loose objects. **This is on by
+default from 0.59** in a project with no artifact store and no server (experimental; new in
+0.57, where it was off unless turned on). To keep one file per result:
 
 ```toml
 # barca.toml
 [cache]
-pack_small = true        # default: false (one file per result)
+pack_small = false       # default: true
 ```
 
-`BARCA_CACHE_PACK_SMALL=true` (or `false`) overrides `barca.toml`. With it off nothing below
-happens and no command does any work for it; results packed earlier stay packed, are read as
-before, and are still evicted and their packs reclaimed. Every barca from 0.57 reads a packed
-result whether the setting is on or not.
+`BARCA_CACHE_PACK_SMALL=0` (or `false`; `1` or `true` for on) overrides `barca.toml`. With it
+off nothing below happens and no command does any work for it; results packed earlier stay
+packed (turning it off unpacks nothing), are read as before, and are still evicted and their
+packs reclaimed. Every barca from 0.57 reads a packed result whether the setting is on or not.
 
 With it on, a worker still writes one file per result, and later the results of an asset's keys
 that are small are copied into **pack files** (`.barca/artifacts/<asset>/packs/<id>.pack`),
@@ -404,11 +405,17 @@ one file each: a query over a view of 100,000 packed keys writes 100,000 small f
 until they are evicted. Query such an asset through `collect()` into one result when that
 matters.
 
-An older barca (0.56 and earlier) cannot read a packed result: it sees a cached result whose
-file is missing and computes it again (`artifact_missing`). Its `barca gc` leaves pack files
-alone while `.barca/` is under its limit (it counts them as `unreferenced`) and deletes them as
-leftovers when it evicts leftovers: over the limit, or with `--max-size off` (seen with 0.56.0).
-Leave `pack_small` off in a project that may go back to an older barca.
+**Going back to an older barca.** 0.57 and 0.58 read a packed project as this version does
+(seen with 0.57.0 from PyPI on a project packed by the default: `barca get` computes nothing,
+`-o path`, `-o value`, `barca status`, `barca sql` and `barca.get(cached_only=True)` read the
+packs, and its `barca gc` keeps them); they pack nothing more unless `pack_small` is set.
+0.56 and earlier cannot read a packed result: such a barca sees a cached result whose file is
+missing and computes it again when something needs it (`artifact_missing`;
+`barca.get(cached_only=True)` raises `CacheMiss`). Its `barca gc` leaves pack files alone while
+`.barca/` is under its limit (it counts them as `unreferenced`) and deletes them as leftovers
+when it evicts leftovers: over the limit, or with `--max-size off` (seen with 0.56.0). Nothing
+is corrupted; cached work is lost. Set `pack_small = false` before the first `barca gc` in a
+project that may go back to 0.56 or earlier; there is no command that unpacks.
 
 Measured (btrfs, NVMe, 2 assets of 100,000 keys, a 20-byte JSON result each):
 
@@ -422,14 +429,22 @@ Measured (btrfs, NVMe, 2 assets of 100,000 keys, a 20-byte JSON result each):
 | reading one value (`barca get a --partition k=54321 -o value`) | 0.12 s | 0.12 s |
 | `rm -rf` of a copy of `artifacts/` | 6.5 s | under 0.01 s |
 
+On a smaller project, 2 assets of 20,000 keys (same machine, one run each): 40,000 files and
+157 MB become 10 files and 6.1 MB in a `barca gc` of 5.0 s; a cached `barca get` of both (0.1 s)
+and reading one value (0.06 s) are the same before and after. Without `barca gc`, the first
+command that computed something more than a minute after those results were recorded took
+3.1 s where it takes 0.85 s with `pack_small = false` (2.4 s of it the pack pass, which packed
+all 40,000 and printed its line); the one after took 0.64 s. A command that computes nothing
+packs nothing.
+
 A pack is larger than the bytes it holds: each result has a header line of 138 bytes (its run
 hash and digest), which for 20-byte results is most of the pack. The gain is in files and
 filesystem blocks.
 
 ## `barca gc`
 
-`barca gc` runs the same eviction now, and with `[cache] pack_small` on packs small results
-("Small results are packed"):
+`barca gc` runs the same eviction now, and packs small results unless `[cache] pack_small` is
+off ("Small results are packed"):
 
 ```bash
 barca gc --dry-run              # what would be evicted, per tier, and what it leaves

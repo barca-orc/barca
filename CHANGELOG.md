@@ -8,6 +8,31 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- **`barca gc` packs small results by default (#1218).** `[cache] pack_small` is now `true`
+  unless set: in a project with no artifact store and no server, `barca gc`, and the check
+  after a `get` or `run` that computed something (and under `barca serve`) once an asset has
+  1,000 of them recorded for a minute, moves the JSON and pickle results of a partitioned
+  asset's keys that are at most 16 KiB into pack files (0.57.0 shipped this off by default).
+  **To keep one file per result: `pack_small = false` under `[cache]` in `barca.toml`, or
+  `BARCA_CACHE_PACK_SMALL=0`.** Nothing is computed again and every command reads a packed
+  result; what changes is that a result's recorded place (`barca status`, `barca history`,
+  `barca.materializations`, the server's `artifact_path`) can be
+  `<pack>#<offset>+<length><ext>` instead of a file, and the path `barca get` prints for one
+  is a copy under `.barca/sql-cache/unpacked/`. With a store or a server configured nothing
+  is packed, as before. Going back: 0.57 and 0.58 read a packed project (seen with 0.57.0);
+  0.56 and earlier compute packed results again and their `barca gc --max-size off` deletes
+  the packs, and nothing unpacks, so set `pack_small = false` first in a project that may go
+  back that far. Measured on 2 assets of 20,000 keys with a 20-byte result each (btrfs,
+  NVMe): 40,000 files and 157 MB become 10 files and 6.1 MB in a `barca gc` of 5.0 s, with a
+  cached `barca get` (0.1 s) and reading one value (0.06 s) unchanged; without `barca gc`,
+  the first command that computes something a minute after such a run packs them and took
+  3.1 s where it takes 0.85 s with packing off, once. Also fixed, found by running the test
+  suite with the default on: with packing on (opted into on 0.57.0), `barca serve` started
+  in a project with no metadata database left an empty one behind at startup and then
+  refused every run with "the metadata DB ... is empty (0 bytes)".
+
 ### Bug Fixes
 
 - **A waiting run is told when the moment the line's order changes moves (#1152).** On a server
