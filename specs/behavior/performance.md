@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 24. Status: measured regression budgets and approved targets, separated below.
+Specification version: 25. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -393,6 +393,17 @@ execution retains its existing ledger strategy. Conformance:
 `windows_bound_active_answers_and_replay_first_hits_and_misses`,
 `a_later_unreachable_window_is_an_error_and_not_a_replayed_miss`,
 `replay_storage_errors_are_not_cache_misses`, and `python/tests/test_predict_ledger_windows.py`.
+
+The range planner can compute a selection's static rectangular envelope without cloning
+literal keys or expanding either Cartesian product. It preserves the ordinary pre-filter's
+all-or-nothing handling of absent values, duplicate entries and worker-chunk layout.
+Source indexes can project an axis on disk while preserving source order and value digests.
+These are compiler/storage foundations: `--partition` still uses the full-held predictor
+until its sparse-tuple correlation, counts, skipped fan-ins and error checks are integrated.
+Conformance: `selected_range_plans_preserve_the_prefiltered_chunk_layout`,
+`a_selected_static_product_is_planned_without_materializing_either_domain`,
+`projected_axes_keep_source_order_duplicate_positions_and_value_digests`, and
+`projection_crosses_read_windows_and_propagates_scratch_failures`.
 
 The prediction holds every key, as before:
 

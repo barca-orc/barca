@@ -1548,3 +1548,126 @@ fn an_unrepresentable_static_product_does_not_expand_or_overflow_the_range_plann
             .all(|step| step.partition_keys.is_empty())
     );
 }
+
+#[test]
+fn selected_range_plans_preserve_the_prefiltered_chunk_layout() {
+    use crate::partition_selection::PartitionSelection;
+    let nodes = barca_python::parse::extract_nodes(r#"
+from barca import asset, collect, partitions
+@asset(partitions={"z": partitions(["z", "a", "m", "a"]), "a": partitions([1, 2, "1"]), "empty": partitions([])})
+def first(a: str, z: str, empty: str = ""): return a + z + empty
+@asset(partitions={"z": partitions(["z", "a", "m", "a"]), "a": partitions([1, 2, "1"]), "empty": partitions([])}, inputs={"value": first})
+def second(a: str, z: str, value: str, empty: str = ""): return value + empty
+@asset(inputs={"values": collect(second)})
+def total(values: list): return len(values)
+@asset
+def beside(): return 1
+"#, "t.py").unwrap();
+    let dag = barca_python::link::build(&nodes).unwrap();
+    for raw in [
+        "a=1",
+        r#"{"a":[1,2],"z":["a","z"]}"#,
+        r#"[{"a":1,"z":"a"},{"a":2,"z":"m"}]"#,
+        "a=99",
+        "other=x",
+        "empty=x",
+    ] {
+        let selection = PartitionSelection::parse(raw).unwrap();
+        for pool_size in [1, 2, 4, 9] {
+            let cfg = ResourceConfig {
+                pool_size,
+                concurrency_groups: HashMap::new(),
+            };
+            let held = plan_from_dag_narrowed(&dag, &cfg, Some(&selection));
+            let ranges = plan_from_dag_ranges_narrowed(&dag, &cfg, Some(&selection));
+            assert_eq!(
+                held.total_steps, ranges.total_steps,
+                "{raw}, pool {pool_size}"
+            );
+            assert_eq!(held.phases.len(), ranges.phases.len());
+            for (left, right) in held.phases.iter().zip(&ranges.phases) {
+                assert_eq!(left.reason, right.reason);
+                assert_eq!(left.streams.len(), right.streams.len());
+                for (left, right) in left.streams.iter().zip(&right.streams) {
+                    assert_eq!(left.stream_id, right.stream_id);
+                    assert_eq!(left.steps.len(), right.steps.len());
+                    for (left, right) in left.steps.iter().zip(&right.steps) {
+                        assert_eq!(left.step_id, right.step_id);
+                        assert_eq!(left.inputs, right.inputs);
+                        if let Some(range) = &right.partition_range {
+                            assert!(right.partition_keys.is_empty());
+                            let node = dag.get_node(right.step_id.base_id()).unwrap();
+                            let mut axes = collect_static_partitions(&node.decl.partitions);
+                            selection.prefilter(&mut axes);
+                            let sizes = selection.static_axis_sizes(&node.decl.partitions);
+                            assert_eq!(sizes.len(), axes.len());
+                            for (dim, values) in &axes {
+                                assert_eq!(sizes[dim.as_str()], values.len());
+                            }
+                            let keys: Vec<PartitionKey> = expand_partition_combos(&axes)
+                                .into_iter()
+                                .map(PartitionKey::from)
+                                .collect();
+                            assert_eq!(left.partition_keys, keys[range.clone()]);
+                        } else {
+                            assert_eq!(left.partition_keys, right.partition_keys);
+                        }
+                    }
+                }
+            }
+            let selected = crate::targets::plan_for_targets_ranges(
+                &dag,
+                &["t.py:second"],
+                &cfg,
+                "get",
+                Some(&selection),
+            );
+            let ordinary = crate::targets::plan_for_targets(
+                &dag,
+                &["t.py:second"],
+                &cfg,
+                "get",
+                Some(&selection),
+            );
+            assert_eq!(selected.total_steps, ordinary.total_steps);
+            assert!(
+                selected
+                    .step_ids()
+                    .all(|id| id != "t.py:beside" && id != "t.py:total")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_selected_static_product_is_planned_without_materializing_either_domain() {
+    use crate::partition_selection::PartitionSelection;
+    let keys = (0..1000)
+        .map(|i| format!("\"k{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let nodes = barca_python::parse::extract_nodes(&format!(
+        "from barca import asset, partitions\n@asset(partitions={{\"a\": partitions([{keys}]), \"z\": partitions([{keys}])}})\ndef cell(a: str, z: str): return a + z\n"
+    ), "t.py").unwrap();
+    let dag = barca_python::link::build(&nodes).unwrap();
+    let selection = PartitionSelection::parse(r#"{"a":"k999","z":"k0"}"#).unwrap();
+    let plan = plan_from_dag_ranges_narrowed(
+        &dag,
+        &ResourceConfig {
+            pool_size: 4,
+            concurrency_groups: HashMap::new(),
+        },
+        Some(&selection),
+    );
+    assert_eq!(plan.total_steps, 1);
+    let steps: Vec<_> = plan
+        .phases
+        .iter()
+        .flat_map(|p| &p.streams)
+        .flat_map(|s| &s.steps)
+        .collect();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].partition_range, Some(0..1));
+    assert!(steps[0].partition_keys.is_empty());
+    assert!(steps[0].keyed.order.is_none());
+}

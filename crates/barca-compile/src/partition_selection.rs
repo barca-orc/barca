@@ -228,6 +228,43 @@ impl PartitionSelection {
         dims.extend(filtered);
     }
 
+    /// The rectangular pre-filter's static axis sizes, without cloning the literal keys.
+    /// Empty literal axes are ignored by the planner. As with `prefilter`, if any named
+    /// axis has no matching value, every axis stays whole for the later usage check.
+    /// Sparse tuples keep their rectangular envelope here; `matches` still owns correlation.
+    pub fn static_axis_sizes<'a>(
+        &self,
+        dims: &'a HashMap<String, barca_model::PartitionSpec>,
+    ) -> HashMap<&'a str, usize> {
+        let mut sizes = HashMap::new();
+        let mut filtered = Vec::new();
+        for (dim, spec) in dims {
+            let barca_model::PartitionSpec::Static { values } = spec else {
+                continue;
+            };
+            if values.is_empty() {
+                continue;
+            }
+            sizes.insert(dim.as_str(), values.len());
+            if let Some(selected) = self.dimensions.get(dim) {
+                let kept = values
+                    .iter()
+                    .filter(|value| match value {
+                        barca_model::PartitionValue::Str(value) => selected.contains(value),
+                        barca_model::PartitionValue::Int(value) => {
+                            selected.contains(&value.to_string())
+                        }
+                    })
+                    .count();
+                filtered.push((dim.as_str(), kept));
+            }
+        }
+        if filtered.iter().all(|(_, kept)| *kept > 0) {
+            sizes.extend(filtered);
+        }
+        sizes
+    }
+
     /// Whether a node with these dimensions is narrowed: it has a named dimension.
     pub(crate) fn narrows(
         &self,

@@ -187,8 +187,9 @@ pub fn plan_for_targets_ranges(
     target_ids: &[&str],
     config: &ResourceConfig,
     command_label: &str,
+    selection: Option<&crate::selection::PartitionSelection>,
 ) -> ExecutionPlan {
-    plan_targets(dag, target_ids, config, command_label, None, true)
+    plan_targets(dag, target_ids, config, command_label, selection, true)
 }
 
 fn plan_targets(
@@ -201,7 +202,7 @@ fn plan_targets(
 ) -> ExecutionPlan {
     if !target_ids.is_empty() {
         if ranges {
-            planner::plan_for_nodes_ranges(dag, &dag.subgraph_many(target_ids), config)
+            planner::plan_for_nodes_ranges(dag, &dag.subgraph_many(target_ids), config, selection)
         } else {
             planner::plan_for_nodes(dag, &dag.subgraph_many(target_ids), config, selection)
         }
@@ -213,13 +214,13 @@ fn plan_targets(
             .filter(|id| !is_task(dag, id))
             .collect();
         if ranges {
-            planner::plan_for_nodes_ranges(dag, &gettable, config)
+            planner::plan_for_nodes_ranges(dag, &gettable, config, selection)
         } else {
             planner::plan_for_nodes(dag, &gettable, config, selection)
         }
     } else {
         if ranges {
-            planner::plan_from_dag_ranges(dag, config)
+            planner::plan_from_dag_ranges_narrowed(dag, config, selection)
         } else {
             planner::plan_from_dag_narrowed(dag, config, selection)
         }

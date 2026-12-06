@@ -186,6 +186,31 @@ impl SourceIndex {
         }))
     }
 
+    /// A selected axis in original source order. Projection preserves duplicate list
+    /// positions and dictionary value digests, and retains only the source's read window.
+    pub fn project_keys(
+        &self,
+        selected: &std::collections::BTreeSet<String>,
+    ) -> Result<Self, BarcaError> {
+        let mut read_error = None;
+        let projected = Self::build(|append| {
+            for at in 0..self.len() {
+                let entry = self.entry(at).map_err(|error| {
+                    read_error = Some(error);
+                    "source scratch read failed".to_string()
+                })?;
+                if selected.contains(&entry.key) {
+                    append(&entry.key, entry.digest)?;
+                }
+            }
+            Ok(self.keyed)
+        })?;
+        if let Some(error) = read_error {
+            return Err(error);
+        }
+        projected.map_err(scratch)
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -400,6 +425,61 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("prediction source scratch"));
+    }
+
+    #[test]
+    fn projected_axes_keep_source_order_duplicate_positions_and_value_digests() {
+        let source = SourceIndex::read(br#"["z", "a", 1, "a", "b"]"#.as_slice())
+            .unwrap()
+            .unwrap();
+        let projected = source
+            .project_keys(&["a".into(), "1".into()].into())
+            .unwrap();
+        assert!(!projected.is_keyed());
+        assert_eq!(projected.len(), 3);
+        assert!(projected.has_repeated_key());
+        assert_eq!(
+            (0..projected.len())
+                .map(|at| projected.entry(at).unwrap().key)
+                .collect::<Vec<_>>(),
+            ["a", "1", "a"]
+        );
+        let keyed = SourceIndex::read(br#"{"z":1,"a":2,"z":3}"#.as_slice())
+            .unwrap()
+            .unwrap();
+        let projected = keyed.project_keys(&["z".into()].into()).unwrap();
+        assert!(projected.is_keyed());
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected.entry(0).unwrap().key, "z");
+        assert_eq!(
+            projected.entry(0).unwrap().digest,
+            keyed.entry(0).unwrap().digest
+        );
+        let empty = keyed.project_keys(&["absent".into()].into()).unwrap();
+        assert!(empty.is_keyed());
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn projection_crosses_read_windows_and_propagates_scratch_failures() {
+        let source = SourceIndex::from_keys((0..10_000).map(|at| format!("k{at}"))).unwrap();
+        let projected = source
+            .project_keys(&["k0".into(), "k9999".into()].into())
+            .unwrap();
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected.entry(0).unwrap().key, "k0");
+        assert_eq!(projected.entry(1).unwrap().key, "k9999");
+        assert!(source.state.lock().unwrap().entries.len() <= WINDOW);
+        block_on(
+            source
+                .state
+                .lock()
+                .unwrap()
+                .connection
+                .execute_batch("DROP TABLE entries"),
+        )
+        .unwrap();
+        assert!(source.project_keys(&["k0".into()].into()).is_err());
     }
 
     #[test]

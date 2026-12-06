@@ -650,7 +650,7 @@ fn chain_to_steps(
         }
 
         // Check for static partitions — expand into N steps.
-        let static_sizes: Vec<usize> = node
+        let mut static_sizes: Vec<usize> = node
             .decl
             .partitions
             .values()
@@ -661,6 +661,12 @@ fn chain_to_steps(
                 _ => None,
             })
             .collect();
+        if ranges && let Some(selection) = selection {
+            static_sizes = selection
+                .static_axis_sizes(&node.decl.partitions)
+                .into_values()
+                .collect();
+        }
         let mut static_partitions = if ranges {
             HashMap::new()
         } else {
@@ -959,13 +965,28 @@ pub fn plan_for_nodes(
 /// Schema plan for windowed prediction. Static steps hold only ordinal chunks; its
 /// consumer must resolve them against the graph before making per-key decisions.
 pub fn plan_from_dag_ranges(dag: &Dag, config: &ResourceConfig) -> ExecutionPlan {
-    plan_keys(dag, &decompose(dag), config, None, true)
+    plan_from_dag_ranges_narrowed(dag, config, None)
+}
+
+/// Ordinal planning over the selection's rectangular envelope. Consumers must resolve
+/// ordinal keys against that same pre-filter and apply sparse tuple correlation afterwards.
+pub fn plan_from_dag_ranges_narrowed(
+    dag: &Dag,
+    config: &ResourceConfig,
+    selection: Option<&crate::partition_selection::PartitionSelection>,
+) -> ExecutionPlan {
+    plan_keys(dag, &decompose(dag), config, selection, true)
 }
 
 /// The dependency-closed counterpart of [`plan_from_dag_ranges`].
-pub fn plan_for_nodes_ranges(dag: &Dag, nodes: &[&str], config: &ResourceConfig) -> ExecutionPlan {
+pub fn plan_for_nodes_ranges(
+    dag: &Dag,
+    nodes: &[&str],
+    config: &ResourceConfig,
+    selection: Option<&crate::partition_selection::PartitionSelection>,
+) -> ExecutionPlan {
     let topology = decompose_ordered(dag, dag.order_for(nodes.iter().copied()));
-    plan_keys(dag, &topology, config, None, true)
+    plan_keys(dag, &topology, config, selection, true)
 }
 
 /// The step whose value a run with no target returns as `final_output`: the last planned asset

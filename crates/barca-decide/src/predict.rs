@@ -398,6 +398,7 @@ async fn explain_dag_once(
                 &target_ids,
                 &config,
                 command_label,
+                None,
             ),
         }
     } else {
