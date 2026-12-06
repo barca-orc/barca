@@ -313,6 +313,11 @@ the number of keys. What bounds part of it (#655):
 - **Keys.** A partition key's dimensions are one shared allocation, not a map of its own for
   each of the three or more places a step's key is held.
 
+The [ordinary-preparation diagnostic](../../benchmarks/scale/results/fedora-ordinary-preparation-2026-12-06.json)
+records one cold sample over 100,000 keys per pool plus fresh-process no-op and one-key
+follow-ups, with source and binary identities. It does not establish a scaling slope or an
+improvement; full-domain registration and retained hashes/output references remain a gap.
+
 Per-key outputs, run hashes, batch grouping, attempts, progress counts and what the metadata
 database records are those of a run loaded whole (`python/tests/test_load_windows.py` compares
 the two, with a retried key and with a failing one). Three things differ for a dispatch cut
