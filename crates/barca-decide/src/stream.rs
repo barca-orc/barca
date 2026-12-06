@@ -6,8 +6,9 @@
 //! reports of such a node is counts and at most twenty keys, so none of that has to outlive
 //! the keys' decision. Here a node's keys are decided [`WINDOW`] at a time and folded into
 //! the counts. Run-hash digests ([`Node::digests`]) live in one anonymous scratch file,
-//! with a shared read cache capped at 4,096 digests. Each node still holds one bit per key
-//! once its artifact was found missing ([`Node::lost`]). Source keys and value digests
+//! with a shared read cache capped at 4,096 digests. Membership markers, including missing
+//! artifacts ([`Node::lost`]), share a sparse scratch file and an 8 KiB page cache.
+//! Source keys and value digests
 //! are indexed on disposable disk storage, with at most one window cached per source
 //! ([`barca_store::source_index::SourceIndex`]), shared by the nodes that read it.
 //!
@@ -36,50 +37,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// cached outputs are held at a time: about 6 MB at this size.
 pub const WINDOW: usize = 4096;
 
-/// A set of key positions of one node.
-#[derive(Clone, Default)]
-pub(crate) struct Bits {
-    words: Vec<u64>,
-    count: usize,
-}
-
-impl Bits {
-    pub(crate) fn set(&mut self, i: usize) -> bool {
-        let (word, bit) = (i / 64, 1u64 << (i % 64));
-        if self.words.len() <= word {
-            self.words.resize(word + 1, 0);
-        }
-        let new = self.words[word] & bit == 0;
-        self.words[word] |= bit;
-        self.count += usize::from(new);
-        new
-    }
-
-    pub(crate) fn get(&self, i: usize) -> bool {
-        self.words
-            .get(i / 64)
-            .is_some_and(|word| word & (1u64 << (i % 64)) != 0)
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    /// The positions set, in order.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.words.iter().enumerate().flat_map(|(w, word)| {
-            let mut left = *word;
-            std::iter::from_fn(move || {
-                if left == 0 {
-                    return None;
-                }
-                let bit = left.trailing_zeros() as usize;
-                left &= left - 1;
-                Some(w * 64 + bit)
-            })
-        })
-    }
-}
+/// Mutable membership is private until frozen behind Arc for recovery readers.
+pub(crate) type Bits = barca_store::bit_positions::BitPositions;
 
 /// One streamed node, once its keys are known.
 pub(crate) struct Node {
@@ -292,7 +251,7 @@ pub(crate) struct Want {
     /// The node read.
     pub(crate) input: String,
     /// The positions read.
-    pub(crate) keys: Bits,
+    pub(crate) keys: Arc<Bits>,
 }
 
 /// What a set of steps about to run (or to be computed again) reads.
@@ -325,6 +284,7 @@ pub(crate) struct Streamed {
     bases: HashSet<String>,
     nodes: HashMap<String, Node>,
     digests: barca_store::digest_slots::DigestSlots,
+    positions: barca_store::bit_positions::PositionArena,
     /// A source's keys by its artifact's path.
     sources: HashMap<String, Arc<barca_store::source_index::SourceIndex>>,
     /// Set when the prediction cannot go on a window at a time: the caller predicts again,
@@ -351,6 +311,7 @@ impl Streamed {
             bases,
             nodes: HashMap::new(),
             digests: Default::default(),
+            positions: Default::default(),
             sources: HashMap::new(),
             stopped,
             needs: Needs::default(),
@@ -360,6 +321,10 @@ impl Streamed {
             windows: 0,
             hashes: 0,
         }
+    }
+
+    pub(crate) fn positions(&self, capacity: usize) -> Result<Bits, BarcaError> {
+        Ok(self.positions.allocate(capacity)?)
     }
 
     pub(crate) fn window(&self) -> usize {
@@ -383,6 +348,7 @@ impl Streamed {
         let mut inputs: Vec<&str> = probe.inputs.values().map(|up| base_of(up)).collect();
         inputs.sort();
         inputs.dedup();
+        let runs = Arc::new(runs);
         for up in inputs {
             if self.bases.contains(up) {
                 self.needs.wants.push(Want {
@@ -504,8 +470,8 @@ impl Streamed {
                 path: oref.path.clone(),
                 param,
                 digests: self.digests.allocate(keys.len())?,
+                lost: self.positions.allocate(keys.len())?,
                 keys,
-                lost: Bits::default(),
                 checked: false,
             },
         );
@@ -702,7 +668,13 @@ impl Streamed {
         let (Some(cache), Some(node)) = (cache, self.nodes.get(base)) else {
             return Ok(Vec::new());
         };
-        let at: Vec<usize> = at.iter().copied().filter(|i| !node.lost.get(*i)).collect();
+        let mut available = Vec::with_capacity(at.len());
+        for &i in at {
+            if !node.lost.get(i)? {
+                available.push(i);
+            }
+        }
+        let at = available;
         let ids: Vec<(String, String)> = at
             .iter()
             .map(|&i| Ok((node.id(i)?, node.hash(i)?)))
@@ -781,10 +753,17 @@ pub(crate) async fn recompute(
             if streamed.nodes.get(&want.input).is_none_or(|n| n.checked) {
                 continue;
             }
-            let at: Vec<usize> = want.keys.iter().collect();
+            let mut positions = want.keys.iter();
             let mut any = false;
-            for part in at.chunks(window) {
-                let found = streamed.cached(cache, &want.input, part).await?;
+            loop {
+                let part = positions
+                    .by_ref()
+                    .take(window)
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                if part.is_empty() {
+                    break;
+                }
+                let found = streamed.cached(cache, &want.input, &part).await?;
                 any |= !found.is_empty();
                 note_gone(
                     streamed,
@@ -834,7 +813,7 @@ pub(crate) async fn recompute(
         for (base, bits) in &found_gone {
             if let Some(node) = streamed.nodes.get_mut(base) {
                 for i in bits.iter() {
-                    node.lost.set(i);
+                    node.lost.set(i?)?;
                 }
             }
         }
@@ -868,6 +847,7 @@ pub(crate) async fn recompute(
             }
         }
         for (base, bits) in found_gone {
+            let bits = Arc::new(bits);
             let Some(node) = streamed.nodes.get(&base) else {
                 continue;
             };
@@ -957,7 +937,16 @@ fn note_gone(
     let refs: Vec<&OutputRef> = found.iter().map(|(_, o)| o).collect();
     for ((i, oref), gone) in found.iter().zip(recover::flags(&refs, gone)) {
         // Found gone once in a layer: two steps of it may read the same key.
-        if !gone || !found_gone.entry(base.to_string()).or_default().set(*i) {
+        if !gone {
+            continue;
+        }
+        let bits = match found_gone.entry(base.to_string()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(streamed.positions(node.len())?)
+            }
+        };
+        if !bits.set(*i)? {
             continue;
         }
         let mark = marks.entry(base.to_string()).or_default();
@@ -988,10 +977,13 @@ mod tests {
         let mut bits = Bits::default();
         assert!(bits.is_empty());
         for i in [70, 3, 64, 3, 0, 200] {
-            bits.set(i);
+            bits.set(i).unwrap();
         }
-        assert_eq!(bits.iter().collect::<Vec<_>>(), [0, 3, 64, 70, 200]);
-        assert!(bits.get(64) && !bits.get(65) && !bits.get(5000));
+        assert_eq!(
+            bits.iter().collect::<std::io::Result<Vec<_>>>().unwrap(),
+            [0, 3, 64, 70, 200]
+        );
+        assert!(bits.get(64).unwrap() && !bits.get(65).unwrap() && !bits.get(5000).unwrap());
         assert!(!bits.is_empty());
     }
 

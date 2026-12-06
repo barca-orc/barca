@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 14. Status: measured regression budgets and approved targets, separated below.
+Specification version: 15. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -256,7 +256,19 @@ a whole-domain in-memory sort. Its directory is removed when the last source own
 Index errors propagate as infrastructure failures. Temporary indexes use the configured
 system temporary directory (`TMPDIR` on Unix). Their space grows with the domain, separately
 from coordinator RSS; a memory-backed temporary filesystem uses RAM for that backing.
-Missing-result bits still grow with the domain. Before
+Missing-result and recovery membership sets use anonymous sparse bitmaps in one shared file,
+with at most eight 1 KiB pages cached across all sets. Each set retains constant-size range
+and count metadata. Completed sets are shared immutably instead of copied for each reader;
+recovery enumerates at most one lookup window of positions at a time. Empty sets open no
+file, and bitmap I/O failures propagate rather than becoming absent members. The logical
+bitmap extent still grows with the highest key position on disk. Conformance:
+`huge_sparse_positions_use_a_fixed_cache_and_empty_sets_open_nothing`,
+`frozen_sets_share_storage_and_interleaved_cursors_keep_their_order`, and
+`read_failure_is_not_a_missing_member_or_a_successful_iteration`, and
+`many_sets_share_a_bounded_cache_without_aliasing_their_positions`. A 100-reader graph
+sharing one source domain matches the full-held report with a 64-descriptor limit while
+actively using prediction windows (`test_a_wide_prediction_does_not_open_one_bitmap_file_per_chunk`).
+Before
 moving source entries and run-hash digests to disk, measurements were about 60 bytes a
 partition key: 45 MiB (`status`) and 77 MiB (dry run) at 400,000 partition keys against 27
 and 59 MiB at 100,000, where 0.57.0 peaked at 735 to 796 MiB and at 193 to 231 MiB. A dry

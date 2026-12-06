@@ -13,6 +13,7 @@ const ROWS: &[&[&str]] = &[
     // Plain data and helpers with no module of this crate below them: text every layer formats
     // the same way, the HTTPS client.
     &[
+        "bit_positions",
         "digest_slots",
         "source_index",
         "sorted_tokens",

@@ -387,3 +387,56 @@ def test_a_step_below_several_unknown_nodes_names_the_least(tmp_path):
         below = next(step for step in document["steps"] if step["id"].endswith(":below"))
         details.add(below["detail"])
     assert details == {"depends on 'alpha', whose partitions are not known until it runs"}
+
+
+def test_a_wide_prediction_does_not_open_one_bitmap_file_per_chunk(tmp_path):
+    resource = pytest.importorskip("resource")
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard < 64:
+        pytest.skip("requires a hard descriptor limit of at least 64")
+    source = """
+from barca import asset, partitions_from, sensor
+@sensor()
+def versions():
+    return True, {f"k{i}": i for i in range(20)}
+@asset(partitions={"key": partitions_from(versions)})
+def first(key: str, versions: int) -> int:
+    return versions
+"""
+    for i in range(100):
+        source += f"""
+@asset(partitions={{"key": partitions_from(first)}})
+def child_{i}(key: str, first: int) -> int:
+    return first
+"""
+    (tmp_path / "pipeline.py").write_text(source)
+    get(tmp_path, "versions", "pipeline.py")
+
+    def limit_descriptors():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+
+    documents = []
+    for window in ("0", "7"):
+        proc = barca(
+            tmp_path,
+            "get",
+            "pipeline.py",
+            "--dry-run",
+            "--json",
+            env=clean_env(
+                BARCA_POOL_SIZE="2", BARCA_TEST_PREDICT_WINDOW=window, BARCA_TRACE_TIMING="1"
+            ),
+            preexec_fn=limit_descriptors,
+        )
+        assert proc.returncode == 0, proc.stderr
+        if window != "0":
+            assert "windows stopped" not in proc.stderr, proc.stderr
+            assert any(
+                int(n) > 0
+                for n in re.findall(
+                    r"dry run: decided \(\d+ keys held, (\d+) windows,", proc.stderr
+                )
+            ), proc.stderr
+        documents.append(scrub(json.loads(proc.stdout)))
+    assert documents[0] == documents[1]
+    assert documents[1]["summary"] == {"cached": 0, "unknown": 0, "will_run": 2021}

@@ -1434,7 +1434,10 @@ async fn predict_chunk(
     // A chunk reported unknown below says nothing of its keys: what changed is not asked.
     let unknown = above.any();
 
-    let mut found = ChunkDecision::default();
+    let mut found = ChunkDecision {
+        runs: streamed.positions(range.end)?,
+        ..Default::default()
+    };
     let mut start = range.start;
     loop {
         let window = start..(start + streamed.window()).min(range.end);
@@ -1455,7 +1458,7 @@ async fn predict_chunk(
                         .chain(step.partition_keys.iter().map(|k| k.suffix())),
                 );
                 for i in window.clone() {
-                    found.runs.set(i);
+                    found.runs.set(i)?;
                 }
                 found.run.get_or_insert(reason);
             }
@@ -1527,7 +1530,7 @@ async fn predict_chunk(
                     }
                     match position {
                         Some(i) => {
-                            found.runs.set(i);
+                            found.runs.set(i)?;
                         }
                         None => return Err(streamed.stop("a key that is not of its window")),
                     }
