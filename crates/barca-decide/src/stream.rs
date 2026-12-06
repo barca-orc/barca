@@ -5,9 +5,9 @@
 //! step that produced it: about 3.4 KB a key for as long as the prediction ran. What it
 //! reports of such a node is counts and at most twenty keys, so none of that has to outlive
 //! the keys' decision. Here a node's keys are decided [`WINDOW`] at a time and folded into
-//! the counts; what is kept for every key is what a later step needs to be decided against
-//! it, its run hash, as 32 bytes ([`Node::digests`]), and one bit once its artifact was found
-//! missing ([`Node::lost`]). The keys themselves are held once for a source
+//! the counts. Run-hash digests ([`Node::digests`]) live in one anonymous scratch file,
+//! with a shared read cache capped at 4,096 digests. Each node still holds one bit per key
+//! once its artifact was found missing ([`Node::lost`]). The keys themselves are held once for a source
 //! ([`barca_model::keyed::SourceDigests`]), not once for each node that reads it.
 //!
 //! Which nodes: [`plan`]. What a step computed again would read ([`crate::recover`]'s rule)
@@ -95,7 +95,7 @@ pub(crate) struct Node {
     /// shares them.
     keys: Arc<SourceDigests>,
     /// Each key's run hash, once decided.
-    digests: Vec<[u8; 32]>,
+    digests: barca_store::digest_slots::DigestSlice,
     /// The keys whose cached result a run would compute again: their artifact is gone and
     /// something reads it.
     lost: Bits,
@@ -152,8 +152,8 @@ impl Node {
     }
 
     /// The run hash of position `i`, as it was decided.
-    fn hash(&self, i: usize) -> String {
-        barca_model::hash::hex(&self.digests[i])
+    fn hash(&self, i: usize) -> Result<String, BarcaError> {
+        Ok(barca_model::hash::hex(&self.digests.get(i)?))
     }
 }
 
@@ -308,6 +308,7 @@ pub(crate) struct Streamed {
     window: usize,
     bases: HashSet<String>,
     nodes: HashMap<String, Node>,
+    digests: barca_store::digest_slots::DigestSlots,
     /// A source's keys by its artifact's path.
     sources: HashMap<String, Arc<SourceDigests>>,
     /// Set when the prediction cannot go on a window at a time: the caller predicts again,
@@ -333,6 +334,7 @@ impl Streamed {
             window: window.max(1),
             bases,
             nodes: HashMap::new(),
+            digests: Default::default(),
             sources: HashMap::new(),
             stopped,
             needs: Needs::default(),
@@ -480,7 +482,7 @@ impl Streamed {
                 source_id,
                 path: oref.path.clone(),
                 param,
-                digests: vec![[0; 32]; keys.len()],
+                digests: self.digests.allocate(keys.len())?,
                 keys,
                 lost: Bits::default(),
                 checked: false,
@@ -581,7 +583,7 @@ impl Streamed {
                 return Err(self.stop("two nodes of one source read different keys"));
             }
             for i in range.clone() {
-                state.hold_hash(input.id(i), input.hash(i));
+                state.hold_hash(input.id(i), input.hash(i)?);
             }
         }
         Ok(())
@@ -622,7 +624,7 @@ impl Streamed {
             }
         }
         let node = self.nodes.get_mut(base).expect("found above");
-        node.digests[range].copy_from_slice(&digests);
+        node.digests.write(range.start, &digests)?;
         self.windows += 1;
         self.hashes = self.hashes.max(state.run_hashes().len());
         Ok(())
@@ -652,7 +654,7 @@ impl Streamed {
                     return Err(self.stop("a node is read whole in the phase that decides it"));
                 }
                 for i in 0..node.len() {
-                    state.hold_hash(node.id(i), node.hash(i));
+                    state.hold_hash(node.id(i), node.hash(i)?);
                 }
                 self.held.push(up.to_string());
             }
@@ -682,12 +684,15 @@ impl Streamed {
         cache: Option<&CacheReader>,
         base: &str,
         at: &[usize],
-    ) -> Vec<(usize, OutputRef)> {
+    ) -> Result<Vec<(usize, OutputRef)>, BarcaError> {
         let (Some(cache), Some(node)) = (cache, self.nodes.get(base)) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let at: Vec<usize> = at.iter().copied().filter(|i| !node.lost.get(*i)).collect();
-        let ids: Vec<(String, String)> = at.iter().map(|&i| (node.id(i), node.hash(i))).collect();
+        let ids: Vec<(String, String)> = at
+            .iter()
+            .map(|&i| Ok((node.id(i), node.hash(i)?)))
+            .collect::<Result<_, BarcaError>>()?;
         let pairs: Vec<(&str, &str)> = ids
             .iter()
             .map(|(id, hash)| (id.as_str(), hash.as_str()))
@@ -702,10 +707,11 @@ impl Streamed {
                 found
             }
         };
-        at.into_iter()
+        Ok(at
+            .into_iter()
             .zip(found)
             .filter_map(|(i, oref)| Some((i, oref?)))
-            .collect()
+            .collect())
     }
 }
 
@@ -764,7 +770,7 @@ pub(crate) async fn recompute(
             let at: Vec<usize> = want.keys.iter().collect();
             let mut any = false;
             for part in at.chunks(window) {
-                let found = streamed.cached(cache, &want.input, part).await;
+                let found = streamed.cached(cache, &want.input, part).await?;
                 any |= !found.is_empty();
                 note_gone(
                     streamed,
@@ -795,7 +801,7 @@ pub(crate) async fn recompute(
             while start < total {
                 let at: Vec<usize> = (start..(start + window).min(total)).collect();
                 start += window;
-                let found = streamed.cached(cache, &base, &at).await;
+                let found = streamed.cached(cache, &base, &at).await?;
                 note_gone(
                     streamed,
                     &mut marks,

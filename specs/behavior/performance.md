@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 10. Status: measured regression budgets and approved targets, separated below.
+Specification version: 11. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -242,10 +242,12 @@ answer, and every `barca get|run --dry-run`) decides a `partitions_from` node a 
 4,096 keys at a time and keeps counts, the 20 least keys that would run and what changed for
 them (#656). It held every key before, about 1.9 to 3.4 KB a key, for as long as it ran.
 
-What it still keeps for each key, for as long as it runs: 32 bytes for each partitioned node
-(the digest of the key's run hash, which the keys below it and the missing-result check read)
-and the key's text with a 4-byte offset, once for each source the keys are read from, plus
-32 bytes where the source has a value for each key. Measured, that is about 60 bytes a
+Run-hash digests now occupy an anonymous scratch file shared by all partitioned nodes.
+Its read cache holds at most 4,096 digests (128 KiB) across all nodes; each node reserves
+32 bytes on disk per key. The file closes when the prediction releases its last slice.
+Scratch I/O errors fail the command rather than restarting with a full-memory prediction.
+Source key text, source offsets, source value digests and missing-result bits still scale
+with the key count. Before moving run-hash digests to disk, measurements were about 60 bytes a
 partition key: 45 MiB (`status`) and 77 MiB (dry run) at 400,000 partition keys against 27
 and 59 MiB at 100,000, where 0.57.0 peaked at 735 to 796 MiB and at 193 to 231 MiB. A dry
 run's peak includes a 32 MiB page cache that does not grow with the keys. The time still

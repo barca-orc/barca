@@ -17,6 +17,8 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod backup;
+#[doc(hidden)]
+pub mod digest_slots;
 pub mod envelope;
 pub mod gc;
 pub mod http;
