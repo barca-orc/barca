@@ -230,7 +230,9 @@ def test_packing_is_on_unless_turned_off(tmp_path: Path):
         assert len(loose_files(tmp_path)) == 3 * KEYS + 1
         assert pack_files(tmp_path) == []
     # The variable wins over the file.
-    proc = helpers.barca(tmp_path, "gc", "--json", "--dry-run", env=clean_env(BARCA_CACHE_PACK_SMALL="1"))
+    proc = helpers.barca(
+        tmp_path, "gc", "--json", "--dry-run", env=clean_env(BARCA_CACHE_PACK_SMALL="1")
+    )
     assert json.loads(proc.stdout)["packs"]["packed_results"] == 3 * KEYS
     assert pack_files(tmp_path) == []
     # Neither set (the default): `barca gc` packs.

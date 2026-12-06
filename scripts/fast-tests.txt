@@ -11,6 +11,7 @@ test_csv_outputs.py
 test_ctrl_c_worker.py
 test_decorator_arguments.py
 test_decorator_names_not_barcas.py
+test_dry_run_poll_sensors.py
 test_errors.py
 test_get_output_shape.py
 test_helper_hashing.py
