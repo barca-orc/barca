@@ -25,7 +25,7 @@ def test_count_cut_preparation_keeps_cache_misses_in_domain_order(
         from barca import Manual, asset, sensor, partitions, partitions_from, batches
         KEYS = list("abcdef")
 
-        @SOURCE(partitions={"k": partitions(KEYS)})
+        @sensor(partitions={"k": partitions(KEYS)})
         def source(k: str) -> str:
             if k == "c" and Path("gate").exists():
                 until = time.monotonic() + 3
@@ -40,7 +40,7 @@ def test_count_cut_preparation_keeps_cache_misses_in_domain_order(
         def names() -> list[str]:
             return KEYS
 
-        @asset(partitions={"k": DOMAIN}, inputs={"value": source}, batch=GROUPING)
+        @asset(partitions={"k": partitions(KEYS)}, inputs={"value": source}, batch=2)
         def reader(k: list[str], value: dict[str, str]) -> dict:
             with Path("calls.jsonl").open("a") as out:
                 out.write(json.dumps(k) + "\\n")
@@ -53,20 +53,20 @@ def test_count_cut_preparation_keeps_cache_misses_in_domain_order(
     source.write_text(
         source.read_text()
         .replace(
-            "@SOURCE(",
+            "@sensor(",
             {
                 "sensor": "@sensor(",
                 "manual": "@asset(freshness=Manual, ",
                 "cutoff": "@asset(cutoff=True, ",
             }[kind],
         )
-        .replace("GROUPING", grouping)
+        .replace("batch=2", f"batch={grouping}")
         .replace(
-            "DOMAIN",
+            '@asset(partitions={"k": partitions(KEYS)}',
             {
-                "static": "partitions(KEYS)",
-                "names": "partitions_from(names)",
-                "producer": "partitions_from(source)",
+                "static": '@asset(partitions={"k": partitions(KEYS)}',
+                "names": '@asset(partitions={"k": partitions_from(names)}',
+                "producer": '@asset(partitions={"k": partitions_from(source)}',
             }[domain],
         )
     )

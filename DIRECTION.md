@@ -1,6 +1,6 @@
 # Direction
 
-Last updated: 2026-12-06, after v0.58.0; release milestones reconciled through 0.60.0. The pinned
+Last updated: 2026-12-06, after v0.58.1; release milestones reconciled through 0.60.0. The pinned
 [Direction issue](https://github.com/barca-orc/barca/issues/395) mirrors this file; it replaced
 the roadmap issue (#344) and the adoption tracker (#108).
 
@@ -168,7 +168,7 @@ request for the next local pipeline command; it starts no daemon. `barca gc --js
 the metadata database's composition. Also #1152 item 1 (`requested_first` leaving capacity
 idle), and the two loaded-machine test fixes in #1282. Row order is in 0.59.0 below.
 
-**0.58.1 cleanup.** `barca sql -f` for several queries in one call and a failing query that
+**0.58.1 cleanup (shipped 2026-12-06).** `barca sql -f` for several queries in one call and a failing query that
 does not open every view (#1220 item 2), and the site's dependency update (#1233).
 The two loaded-machine test fixes originally scheduled here shipped with 0.58.0 (#1282).
 
@@ -263,13 +263,13 @@ Each release is a GitHub milestone with a due date; the milestone page is the sc
 | 0.56.0 | 2026-12-04 | Opaque content: the coordinator, the graph, the plan and the engine loop stop naming Python (structure and content, stages 1 to 3). No surface change. The fixed cost of a run back near 0.39.4's | #1205 (stages 1 to 3), #1253 |
 | 0.57.0 | 2026-12-05 | The core at scale: a no-op command measured and gated at 200,000 steps, a cold run loaded in windows, a cold status read that holds no per-key state, opt-in pack files for small results | #1160, #655, #656, #1218 (a part of each) |
 | 0.58.0 | 2026-12-06 | The backup at the end of a run: why the whole database went up, checkpoints that keep their progress, no whole-file pass on this machine, a command that returns before the backup; `requested_first` leaving capacity idle | #1272 (the backup), #1152 (item 1), #1160 (the backup's local copy) |
-| 0.58.1 | planned | Cleanup: `barca sql -f`, a failing query's time, Starlight update | #1220 (item 2) |
+| 0.58.1 | 2026-12-06 | Cleanup: `barca sql -f`, a failing query's time, Starlight update | #1220 (item 2) |
 | 0.59.0 | planned | The waits left in a run: readers that start on finished keys, a dry run that evaluates sensors, packing on by default | #1192, #1160, #1218 |
 | 0.60.0 | planned, not designed | Partition scale, second part: a bounded prediction, a cold run decided in windows, packs with a store | #656, #655, #1218 |
 
 The milestone is the authoritative assignment. Tickets that missed an earlier milestone have
 been moved to the release where their remaining work is scheduled, or have none ("Not
-scheduled" above). #1220 is in 0.58.1 for the rest of its item 2; its item 4 shipped, and items 1 and 3 have no release.
+scheduled" above). #1220 item 2 shipped in 0.58.1 and item 4 shipped earlier; the issue stays open for items 1 and 3, which have no release.
 #1087 was closed on 2026-12-05: nothing was reported against the fixes of 0.46.1. Simple tokens remain the authentication scope; roles
 and SSO (#187) are parked for the future.
 
