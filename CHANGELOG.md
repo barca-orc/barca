@@ -25,6 +25,11 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Bug Fixes
 
+- **Restore verifies versioned metadata backup digests independently (#1272).** Whole copies
+  and rebuilt changed-page chains carrying `sha256-pages-v1:` are checked against their
+  actual pages before replacing the current database. Unknown tagged algorithms are refused.
+  Existing unprefixed SHA-256 sidecars remain readable; the backup writer still emits them.
+
 - **A waiting run is told when the moment the line's order changes moves (#1152).** On a server
   with a shared capacity and a share for scheduled runs (`scheduled_share`, on by default at
   25%), a run that is refused asks again at the moment the order of the line next changes by

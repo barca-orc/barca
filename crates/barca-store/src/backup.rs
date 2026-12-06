@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod cadence;
+mod checksum;
 pub mod delta;
 // The incremental copy path is being built separately from the checkpoint repair.
 #[cfg(test)]
@@ -1246,6 +1247,25 @@ pub async fn restore(
             discard(&staged);
             continue;
         }
+        let sidecar = match place {
+            "local" => copies
+                .local
+                .as_ref()
+                .and_then(|(_, sidecar)| sidecar.as_ref()),
+            _ => copies
+                .store
+                .as_ref()
+                .and_then(|stored| stored.sidecar.as_ref()),
+        };
+        // Old whole-copy sidecars did not enforce their digest on restore. Versioned roots
+        // always require an independent pass, even when SQLite considers the file valid.
+        if let Some(sidecar) = sidecar.filter(|sidecar| sidecar.digest.contains(':'))
+            && let Err(why) = checksum::matches(&staged, &sidecar.digest)
+        {
+            refusals.push(format!("{place}: {why}"));
+            discard(&staged);
+            continue;
+        }
         match validate(&staged).await {
             Ok(()) => {
                 let pre_restore = swap(&cfg.db_path, &staged).await;
@@ -1447,15 +1467,12 @@ async fn stage_chain(
         .and_then(|s| s.sidecar.as_ref())
         .map(|s| s.digest.clone())
         .unwrap_or_default();
-    let got = barca_model::hash::file_sha256(staged)
-        .map_err(|e| format!("could not read {}: {e}", staged.display()))?;
-    if got != want {
-        return Err(format!(
-            "{name} rebuilt from {current} and {} changed-page backups has digest {got}, not \
-             the {want} its sidecar records",
+    checksum::matches(staged, &want).map_err(|why| {
+        format!(
+            "{name} rebuilt from {current} and {} changed-page backups: {why}",
             deltas.len()
-        ));
-    }
+        )
+    })?;
     Ok(())
 }
 

@@ -460,6 +460,64 @@ async fn a_backup_waiting_for_the_lock_stops_at_its_deadline() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn versioned_roots_verify_local_and_store_whole_copies_before_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    let python = python(dir.path());
+    with_runs(&cfg, 1).await;
+    let name = take(&python, &cfg, None, Until::done())
+        .await
+        .unwrap()
+        .name
+        .unwrap();
+    let local = cfg.local_backup_dir();
+    let store = PathBuf::from(cfg.backup_uri.as_ref().unwrap());
+    let root = checksum::pages(&local.join(&name), Until::done()).unwrap();
+    for place in [&local, &store] {
+        let mut side = read_sidecar(&sidecar_path(place, &name)).unwrap();
+        side.digest = root.clone();
+        std::fs::write(
+            sidecar_path(place, &name),
+            serde_json::to_vec(&side).unwrap(),
+        )
+        .unwrap();
+    }
+    assert_eq!(restore(&python, &cfg, None).await.unwrap().from, "local");
+    // The file is still valid SQLite, but its root no longer matches the sidecar.
+    let db = libsql::Builder::new_local(local.join(&name))
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE runs SET target='changed'", ())
+        .await
+        .unwrap();
+    drop(conn);
+    drop(db);
+    assert_eq!(restore(&python, &cfg, None).await.unwrap().from, "store");
+    std::fs::copy(local.join(&name), store.join(&name)).unwrap();
+    let before = std::fs::read(&cfg.db_path).unwrap();
+    assert!(
+        matches!(restore(&python, &cfg, None).await, Err(BarcaError::Usage(msg)) if msg.contains("digest"))
+    );
+    assert_eq!(std::fs::read(&cfg.db_path).unwrap(), before);
+    // A future/unknown tagged algorithm must never silently bypass verification.
+    for place in [&local, &store] {
+        let mut side = read_sidecar(&sidecar_path(place, &name)).unwrap();
+        side.digest = "sha256-pages-v2:unknown".into();
+        std::fs::write(
+            sidecar_path(place, &name),
+            serde_json::to_vec(&side).unwrap(),
+        )
+        .unwrap();
+    }
+    assert!(
+        matches!(restore(&python, &cfg, None).await, Err(BarcaError::Usage(msg)) if msg.contains("unsupported"))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn restore_validates_moves_the_current_database_aside_and_refuses_bad_copies() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = cfg(dir.path());
@@ -617,6 +675,28 @@ async fn after_a_one_row_change_only_the_changed_pages_are_uploaded_and_restore_
     assert_eq!(listed.backups[3].base, None);
     // From the store alone: whole copy plus three deltas, the digest of the local copy.
     let want = barca_model::hash::file_sha256(&local.join(&names[3])).unwrap();
+    // Versioned roots also verify the complete store-only chain independently of an index.
+    let roots: BTreeMap<_, _> = names
+        .iter()
+        .map(|name| {
+            (
+                name.clone(),
+                checksum::pages(&local.join(name), Until::done()).unwrap(),
+            )
+        })
+        .collect();
+    for name in &names {
+        let mut side = store_sidecar(&cfg, name);
+        side.digest = roots[name].clone();
+        if let Some(delta) = &mut side.delta {
+            delta.base_digest = roots[&delta.base].clone();
+        }
+        std::fs::write(
+            sidecar_path(&store, name),
+            serde_json::to_vec(&side).unwrap(),
+        )
+        .unwrap();
+    }
     for n in &names {
         std::fs::remove_file(local.join(n)).unwrap();
         std::fs::remove_file(sidecar_path(&local, n)).unwrap();

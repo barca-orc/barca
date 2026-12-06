@@ -116,6 +116,12 @@ writing to the prefix cannot rotate out the first one's last backup. At the end 
 for changed pages, `[barca] backed up the metadata DB (604 MB; sent 41 KB of changed pages) to
 <uri>/<env>/state/backups/<stem>.pages in 2.10s`.
 
+A backup digest can also carry the algorithm prefix `sha256-pages-v1:`. Restore checks
+such a digest by reading every page of the restored database and rebuilding its SHA-256
+page-tree root, independently of any local checksum index. This applies to whole copies
+and rebuilt changed-page chains. A mismatch or unknown algorithm prefix refuses that copy
+before replacing the current database. Existing unprefixed SHA-256 sidecars remain readable.
+
 ### Changed pages
 
 The local copies in `.barca/backups/` are always whole. The store gets the whole copy when it
