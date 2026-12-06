@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 19. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 20. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -101,7 +101,7 @@ in a later phase than its upstream when preparing the node reads that upstream's
 
 Such a node is prepared (expanded, decided against the cache, its missing inputs recovered, its
 batched calls grouped) and loaded once every node it reads through such an edge is over,
-except static-key reads whose upstream domain is already loaded and covers the reader (below): ran,
+except the key-for-key and settled-key rules below: ran,
 failed, served from cache or not going to run. It does not wait for any other step, of its
 upstream's phase or of its own.
 
@@ -123,12 +123,12 @@ What a reader of a whole result waits for is that result and nothing else:
 | `partitions_from(<unpartitioned source>)` | the source's one step | its keys are the source's output |
 | `partitions_from(<partitioned step>)` | key for key: its own key of the step | it has the step's keys, known when the step is loaded; it is the key-for-key reader below |
 | `collect(<step>)` | every key of the step | it is handed all of them; a partial list would be read as the whole |
-| a static-key, unbatched or `batch=1` reader of an aligned partitioned sensor, `Manual` asset or `cutoff=True` asset | each key's settled observation/output before that reader key is decided | a full domain is registered, then cache decisions fold only their own completed values; ordinary aligned descendants can be prepared in the same way |
+| an unbatched or `batch=1` reader with a resolved domain of an aligned partitioned sensor, `Manual` asset or `cutoff=True` asset | each key's settled observation/output before that reader key is decided | a full domain is registered, then cache decisions fold only their own completed values; ordinary aligned descendants can be prepared in the same way |
 | other readers of a sensor, `Manual` asset or `cutoff=True` asset | the whole required output | their preparation does not yet admit partial domains or multi-key calls |
 | a static-key reader with matching dimension names and every requested key present in the loaded upstream domain | its own key of the loaded upstream | loading fixes the domain; the coordinator resolves exact keys independently of their declarations |
 | a reader with different dimension names, or a partitioned reader of an unpartitioned input | the whole upstream | it does not read the same dimension key |
 
-Static aligned readers of folded outputs register their complete expanded domain before any
+Aligned readers of folded outputs register their complete expanded domain before any
 subset is decided. A key waits for every folded input it reads. Ordinary descendants need
 their own upstream key's hash and held item; they do not need unrelated observations. An
 unregistered ordinary phase, a `collect()` and an absent aligned key retain whole-upstream
@@ -139,8 +139,10 @@ Fragments preserve per-key failures, retries and cancellation. A successful key 
 without waiting for unrelated keys; a skipped key waits for its input failure to be recorded
 first. Readers permitted by the existing in-step rule are reconsidered once every fragment is
 held/cached; whole-result reads still wait for completion.
-Dynamic reader domains, multi-key grouping and first-window loading still retain the waits
-identified below. A reader with static keys of its own can start beside a loaded ordinary
+Dynamic reader domains expand after their membership sources are available, with normal
+artifact recovery, selection and pin rules, before any per-key cache decision. An empty
+domain follows the normal no-keys decision path. Multi-key grouping and first-window loading
+still retain the waits identified below. A reader with static keys of its own can start beside a loaded ordinary
 producer only when its requested keys are covered; an absent key retains the completed
 producer's whole-result fallback. Conformance:
 [`test_what_each_reader_of_a_whole_result_waits_for`](../../python/tests/test_phase_barriers.py),

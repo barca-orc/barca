@@ -8,8 +8,9 @@ import pytest
 from .helpers import barca, clean_env
 
 
+@pytest.mark.parametrize("derived", [False, True], ids=["static", "dynamic"])
 @pytest.mark.parametrize("kind", ["sensor", "manual", "cutoff"])
-def test_a_folded_reader_and_chain_start_and_hash_each_completed_key(tmp_path, kind):
+def test_a_folded_reader_and_chain_start_and_hash_each_completed_key(tmp_path, kind, derived):
     (tmp_path / "barca.toml").touch()
     (tmp_path / "version").write_text("v1")
     (tmp_path / "pipeline.py").write_text(
@@ -54,6 +55,22 @@ def test_a_folded_reader_and_chain_start_and_hash_each_completed_key(tmp_path, k
         )
     )
 
+    if derived:
+        path = tmp_path / "pipeline.py"
+        source = path.read_text().replace(
+            "from barca import Manual, asset, partitions, sensor",
+            "from barca import Manual, asset, partitions, partitions_from, sensor",
+        )
+        source = source.replace(
+            'KEYS = ["fast", "slow"]',
+            'KEYS = ["fast", "slow"]\n\n@asset\ndef names() -> list[str]:\n    return KEYS',
+        )
+        source = source.replace(
+            '@asset(partitions={"key": partitions(KEYS)}, inputs=',
+            '@asset(partitions={"key": partitions_from(names)}, inputs=',
+        )
+        path.write_text(source)
+
     def get():
         extra = [] if kind == "sensor" else ["--refresh", "feed", "--no-cascade"]
         result = barca(
@@ -78,7 +95,8 @@ def test_a_folded_reader_and_chain_start_and_hash_each_completed_key(tmp_path, k
     assert (tmp_path / "tail-calls").read_text().splitlines() == before + ["fast"]
 
 
-def test_a_failed_observation_blocks_only_its_own_key_and_can_be_retried(tmp_path):
+@pytest.mark.parametrize("derived", [False, True], ids=["static", "dynamic"])
+def test_a_failed_observation_blocks_only_its_own_key_and_can_be_retried(tmp_path, derived):
     (tmp_path / "barca.toml").touch()
     (tmp_path / "fail").touch()
     (tmp_path / "pipeline.py").write_text(
@@ -103,6 +121,21 @@ def test_a_failed_observation_blocks_only_its_own_key_and_can_be_retried(tmp_pat
             return value
     """)
     )
+    if derived:
+        path = tmp_path / "pipeline.py"
+        source = path.read_text().replace(
+            "from barca import asset, partitions, sensor",
+            "from barca import asset, partitions, partitions_from, sensor",
+        )
+        source = source.replace(
+            'KEYS = ["bad", "good"]',
+            'KEYS = ["bad", "good"]\n@asset\ndef names() -> list[str]:\n    return KEYS',
+        )
+        source = source.replace(
+            '@asset(partitions={"key": partitions(KEYS)}, inputs=',
+            '@asset(partitions={"key": partitions_from(names)}, inputs=',
+        )
+        path.write_text(source)
     failed = barca(tmp_path, "get", "tail", "--json", env=clean_env(BARCA_POOL_SIZE="4"))
     assert failed.returncode == 1, failed.stderr
     assert (tmp_path / "calls").read_text().splitlines() == ["good"]
@@ -215,3 +248,72 @@ def test_batch_one_keeps_its_call_shape_while_reading_settled_sensor_keys(tmp_pa
     reader = next(s for s in json.loads(result.stdout)["steps"] if s["id"].endswith(":reader"))
     assert reader["batch_execution"]["calls"] == 2
     assert reader["batch_execution"]["keys"] == 2
+
+
+@pytest.mark.parametrize("keys", [[], ["a"], ["a", "b"]])
+def test_dynamic_folded_domains_preserve_empty_selection_and_source_recovery(tmp_path, keys):
+    (tmp_path / "barca.toml").write_text("[cache]\npack_small = false\n")
+    (tmp_path / "pipeline.py").write_text(
+        textwrap.dedent("""
+        from pathlib import Path
+        from barca import asset, partitions, partitions_from, sensor
+        @asset
+        def names() -> list[str]:
+            with Path("names-calls").open("a") as f:
+                f.write("called\\n")
+            return KEYS
+        @sensor(partitions={"k": partitions(["a", "b"])})
+        def feed(k: str) -> str:
+            return k
+        @asset(partitions={"k": partitions_from(names)}, inputs={"value": feed})
+        def reader(k: str, value: str) -> str:
+            with Path("reader-calls").open("a") as f:
+                f.write(k + "\\n")
+            return value
+    """).replace("KEYS", repr(keys))
+    )
+
+    def get(*extra):
+        result = barca(tmp_path, "get", "reader", "--json", *extra)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    get()
+    calls = tmp_path / "reader-calls"
+    assert sorted(calls.read_text().splitlines() if calls.exists() else []) == keys
+    # Expansion must recover its own missing source, without deciding the reader early.
+    (source,) = (tmp_path / ".barca/artifacts").glob("*--names/*/*")
+    source.unlink()
+    again = get()
+    assert again["steps_executed"] == 3  # two observations plus the source recovery
+    assert (tmp_path / "names-calls").read_text().splitlines() == ["called", "called"]
+    assert sorted(calls.read_text().splitlines() if calls.exists() else []) == keys
+    if keys:
+        selected = get("--partition", "k=a", "--refresh", "reader", "--no-cascade")
+        assert selected["steps_executed"] == 2  # selected observation and reader only
+        assert calls.read_text().splitlines()[-1] == "a"
+
+
+def test_an_absent_aligned_key_waits_for_the_whole_folded_input(tmp_path):
+    (tmp_path / "barca.toml").touch()
+    (tmp_path / "pipeline.py").write_text(
+        textwrap.dedent("""
+        from pathlib import Path
+        from barca import asset, partitions, sensor
+        @sensor(partitions={"k": partitions(["a", "b"])})
+        def feed(k: str) -> str:
+            return k
+        @asset(partitions={"k": partitions(["a", "z"])}, inputs={"value": feed})
+        def reader(k: str, value):
+            import json
+            Path(k + ".json").write_text(json.dumps(value))
+            return value
+    """)
+    )
+    result = barca(tmp_path, "get", "reader", "--json")
+    assert result.returncode == 0, result.stderr
+    assert json.loads((tmp_path / "a.json").read_text()) == "a"
+    assert sorted(json.loads((tmp_path / "z.json").read_text())) == ["a", "b"]
+    warm = barca(tmp_path, "get", "reader", "--json")
+    assert warm.returncode == 0, warm.stderr
+    assert json.loads(warm.stdout)["steps_executed"] == 2

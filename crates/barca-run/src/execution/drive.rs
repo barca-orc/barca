@@ -314,6 +314,32 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                     stop_at_earliest(&mut stop_at, batches[at].planned);
                 }
                 match outcome {
+                    Advanced::Domains(phase) => {
+                        let batch = batches.remove(at);
+                        let node = batch.nodes[0];
+                        // An empty domain retains the normal no-keys report and decision path.
+                        if phase
+                            .streams
+                            .iter()
+                            .flat_map(|s| &s.steps)
+                            .any(|s| s.keyed.no_keys)
+                        {
+                            batches.insert(
+                                at,
+                                Batch::new(
+                                    batch.planned,
+                                    batch.nodes,
+                                    Work::Planned(std::borrow::Cow::Owned(phase)),
+                                ),
+                            );
+                        } else {
+                            session.state.decide_state.register_keywise_phase(&phase);
+                            keyed.insert(node, batch.planned, phase, &prepared.dag, |dependency| {
+                                key_ready(dependency, &frontier, &coord, &session.state)
+                            });
+                            frontier.loaded(node, false);
+                        }
+                    }
                     Advanced::Loaded => {
                         let batch = &batches[at];
                         if !batch.recompute && batch.fragment.is_none() {
@@ -383,7 +409,9 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                 keyed.finished(node);
             }
             let covered = |up: &str, down: &str| {
-                if keyed.contains(up) && keyed.contains(down) {
+                if keyed.contains(down)
+                    && barca_compile::planner::reads_settled_key(&prepared.dag, up, down)
+                {
                     return true;
                 }
                 if !keyed.contains(up)
@@ -392,8 +420,8 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                     return true;
                 }
                 // A missing aligned key takes the upstream's whole-result fallback. It
-                // cannot be supplied from a producer that is still running. Dynamic reader
-                // domains are not in the original plan yet, so wait for those too.
+                // cannot be supplied from a producer that is still running. Readers outside
+                // indexed key preparation therefore require known domain coverage.
                 let Some(steps) = planned_steps.get(down) else {
                     return false;
                 };
@@ -423,6 +451,21 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                 for node in nodes {
                     if keyed.contains(node) {
                         let phase = frontier.steps(planned, &[node]).into_owned();
+                        if phase
+                            .streams
+                            .iter()
+                            .flat_map(|s| &s.steps)
+                            .any(|s| !s.pending_partitions.is_empty())
+                        {
+                            let mut batch = Batch::new(
+                                planned,
+                                vec![node],
+                                Work::ExpandDomains(std::borrow::Cow::Owned(phase)),
+                            );
+                            batch.track_nodes = Some(keyed.watched());
+                            batches.push(batch);
+                            continue;
+                        }
                         session.state.decide_state.register_keywise_phase(&phase);
                         keyed.insert(node, planned, phase, &prepared.dag, |dependency| {
                             key_ready(dependency, &frontier, &coord, &session.state)

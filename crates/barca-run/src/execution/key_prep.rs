@@ -55,14 +55,13 @@ impl<'p> KeyPrep<'p> {
         over: &barca_engine::batch::BatchOverride,
     ) -> Self {
         use barca_engine::batch::{Grouping, effective};
-        let mut static_nodes = HashSet::new();
+        let mut eligible_nodes = HashSet::new();
         for step in phases
             .iter()
             .flat_map(|p| &p.streams)
             .flat_map(|s| &s.steps)
         {
-            if !step.partition_keys.is_empty()
-                && step.pending_partitions.is_empty()
+            if (!step.partition_keys.is_empty() || !step.pending_partitions.is_empty())
                 && dag.get_node(step.step_id.base_id()).is_some_and(|n| {
                     matches!(
                         effective(n, over),
@@ -70,11 +69,11 @@ impl<'p> KeyPrep<'p> {
                     )
                 })
             {
-                static_nodes.insert(step.step_id.base_id().to_owned());
+                eligible_nodes.insert(step.step_id.base_id().to_owned());
             }
         }
         let mut candidates = HashSet::new();
-        for down in dag.order_for(static_nodes.iter().map(String::as_str)) {
+        for down in dag.order_for(eligible_nodes.iter().map(String::as_str)) {
             if dag.upstream(down).into_iter().any(|up| {
                 barca_compile::planner::reads_settled_key(dag, up, down)
                     && (barca_model::dag::folds_output(dag, up) || candidates.contains(up))

@@ -302,7 +302,7 @@ once, not the number of nodes.
 
 ## Per-key preparation of folded inputs
 
-Static unbatched and `batch=1` readers now register a complete domain, then decide ready keys
+Unbatched and `batch=1` readers now register a complete domain, then decide ready keys
 independently. `execution::key_prep` indexes dependency waiters and removes each ready key
 from its pending-domain index; it does not scan every remaining key per completion. Sensors,
 Manual assets and cutoff assets publish selected settled-key notifications. Other runs keep
@@ -317,5 +317,11 @@ whole-node readers are released only once every fragment is held/cached or finis
 The causal two-key sensor fixture failed in 5.16 seconds before this change and passes with
 warm reuse and one-key invalidation. Equivalent Manual/cutoff chains, failure isolation and
 cancel/resume controls exercise the same interface. These are ordering and correctness
-checks, not throughput measurements. Dynamic reader domains, multi-key calls and lockstep
-first-window loading are still unfinished.
+checks, not throughput measurements.
+
+Dynamic reader domains use a separate domain-expansion result from `select_work`: membership
+sources retain normal seeding, artifact fetch/recompute, selection, pin pruning, sink membership
+and progress reconciliation. Data inputs are not seeded or hashed during this stage. The full
+resolved domain then enters the same indexed key preparation as static readers. Empty domains
+retain the ordinary no-keys decision path. Multi-key calls and lockstep first-window loading
+are still unfinished.

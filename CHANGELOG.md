@@ -102,12 +102,13 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
-- **Static readers of partitioned sensors, Manual assets and cutoff assets decide ready keys
-  independently (#1192).** Unbatched and `batch=1` readers fold each completed observation
-  before its cache decision, so an unrelated slow key does not hold the reader or an
+- **Aligned readers of partitioned sensors, Manual assets and cutoff assets decide ready keys
+  independently (#1192).** Reader keys may be static or supplied by `partitions_from`;
+  missing membership artifacts recover before expansion. Unbatched and `batch=1` readers
+  fold each completed observation before its cache decision, so an unrelated slow key does not hold the reader or an
   ordinary aligned chain below it. Full-domain registration preserves hash completeness;
-  failures block their own keys and cancellation keeps completed keys reusable. Dynamic
-  reader domains, multi-key calls and first-window overlap still retain their existing waits.
+  failures block their own keys and cancellation keeps completed keys reusable. Multi-key
+  calls and first-window overlap still retain their existing waits.
 
 - **A reader with static keys can start on a completed key of a derived-key input (#1192).**
   Once the producer is loaded and holds every requested key, matching dimension names
