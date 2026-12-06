@@ -312,7 +312,8 @@ pub enum Decision {
 /// refreshed in this run, and cached assets downstream of a refreshed one.
 #[derive(Default, Clone)]
 pub struct DecideState {
-    // Monotonic: only this component can insert, and no key is removed during a run.
+    // Ordinary execution keeps hashes monotonically. A streamed prediction holds and
+    // releases only the hashes needed by its current window.
     run_hashes: HashMap<String, String>,
     /// Why the steps decided to run so far run (#925, [`crate::plan_reasons`]).
     pub plan_tally: crate::plan_tally::PlanTally,
@@ -356,6 +357,11 @@ pub struct DecideState {
     /// the node's rows read together say ([`db::KeyRows`]): a read of them need not be stamped
     /// again (RFC-0012).
     pub recently_read: HashSet<String>,
+    /// Nodes a prediction decides a window of keys at a time ([`crate::stream`], #656), by
+    /// base id. Their keys are not registered and their run hashes are in `run_hashes` only
+    /// while something is hashed against them: the prediction puts there what a step reads
+    /// before it is decided ([`Self::hold_hash`]) and takes it away after.
+    pub(crate) streamed: HashSet<String>,
 }
 
 /// How old a result's `last_read_at` may be before a read of it is stamped again.
@@ -436,6 +442,23 @@ impl DecideState {
         &self.run_hashes
     }
 
+    /// Put the run hash of `id`, a step of a [`Self::streamed`] node, where what reads it is
+    /// hashed against it.
+    pub(crate) fn hold_hash(&mut self, id: String, hash: String) {
+        self.run_hashes.insert(id, hash);
+    }
+
+    /// Take away the run hash of a step of a [`Self::streamed`] node once nothing more is
+    /// hashed against it in this window.
+    pub(crate) fn release_hash(&mut self, id: &str) {
+        self.run_hashes.remove(id);
+    }
+
+    /// How many steps are registered by key: what a prediction holds for every key (#656).
+    pub(crate) fn registered_steps(&self) -> usize {
+        self.expected_steps.values().map(BTreeSet::len).sum()
+    }
+
     /// Register the actual expanded plan, including all worker chunks, before deciding it.
     /// Recovery subsets cannot shrink the identities required by a previous phase.
     /// Register the full expanded domain before deciding subsets as their folded inputs
@@ -489,7 +512,9 @@ impl DecideState {
         // A '[' may be part of a legitimate source filename or directory.
         let upstreams: BTreeSet<&str> = step.inputs.values().map(String::as_str).collect();
         for upstream in upstreams {
-            if self.complete_upstreams.contains(upstream) {
+            // A streamed node's keys are not registered: the prediction holds the hashes this
+            // step reads of it, and checks that it has one for each.
+            if self.complete_upstreams.contains(upstream) || self.streamed.contains(upstream) {
                 continue;
             }
             let expected = self.expected_steps.get(upstream).ok_or_else(|| {
@@ -1044,7 +1069,12 @@ pub async fn decide_step(
         let mut stale_root = None;
         // Many keys: their rows in one pass, when that is cheaper than a lookup per key.
         let rows = match cache {
-            Some(cache) if step.partition_keys.len() >= KEYS_READ_TOGETHER => {
+            // Not for a window of a streamed node: the rows of all its keys are what a
+            // window is there not to hold.
+            Some(cache)
+                if step.partition_keys.len() >= KEYS_READ_TOGETHER
+                    && !state.streamed.contains(base_id) =>
+            {
                 let keys = state
                     .expected_steps
                     .get(base_id)
@@ -1614,6 +1644,7 @@ pub enum CachePolicy {
 pub use barca_store::store_sync::BLOCKED_ARTIFACT_PATH;
 
 mod step_report;
+pub(crate) use step_report::report_for_keys;
 pub use step_report::{
     computed_by_another_run, env_report, merge_partition_reports, report_for, stale_warning,
 };

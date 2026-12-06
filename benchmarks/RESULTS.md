@@ -835,6 +835,57 @@ run both builds measure 53 to 54 MiB instead: the Python helper that reads one a
 node for its shape (`barca._inspect`) reads the sensor's value again, which in this project
 is a 200,000-entry object, and peaks at 41 MiB or more itself. Not changed.
 
+#### The full prediction by window (#656, 2026-12-05)
+
+`benchmarks/partition_audit/full_prediction.py`: release builds of 0.57.0 with #1281 (the
+base) and of the change on one machine (32 cores, 62 GB, Fedora 44, Python 3.14.8, pool 4,
+load 24 to 59 from other work), each read a new process, three runs each (the range; a first
+run after a change of the project is slower and is in it). Memory is the peak of the process
+and its children (`wait4`). `chain`: a keyed sensor and two assets over its keys in calls of
+1,000. `mixed`: an unpartitioned asset the keyed ones read, the two keyed assets, a
+`collect()` over the last and a task after it.
+
+| Project | Case | Command | Base | Change | Keys held, windows |
+|---|---|---|---:|---:|---:|
+| chain, 200,000 keys an asset | as recorded | `status --json` | 1.5 s, 21-22 MiB (compact) | 1.5-1.6 s, 22 MiB (compact) | |
+| | as recorded | `get --dry-run --json` | 2.8-4.3 s, 796 MiB | 2.2-2.7 s, 75-76 MiB | 1, 104 |
+| | code of `scored` edited | `status --json` | 3.8-4.2 s, 735 MiB | 3.2-4.5 s, 45-46 MiB | 1, 104 |
+| | code of `scored` edited | `get --dry-run --json` | 2.7-2.9 s, 766 MiB | 2.1-2.4 s, 76-77 MiB | 1, 104 |
+| | one key added | `status --json` | 4.2-5.0 s, 764 MiB | 2.6-3.7 s, 44-54 MiB | 1, 104 |
+| | one key added | `get --dry-run --json` | 3.3-3.7 s, 795 MiB | 2.0-2.5 s, 75 MiB | 1, 104 |
+| | one key failed | `status --json` | 5.0-6.2 s, 765 MiB | 2.5-3.1 s, 45-52 MiB | 1, 104 |
+| chain, 50,000 | as recorded | `get --dry-run --json` | 0.68-0.82 s, 230 MiB | 0.49-0.51 s, 58-59 MiB | 1, 32 |
+| | code of `scored` edited | `status --json` | 0.87-1.0 s, 193 MiB | 0.74-1.7 s, 27-28 MiB | 1, 32 |
+| | code of `scored` edited | `get --dry-run --json` | 0.65 s, 223 MiB | 0.55-0.70 s, 59-60 MiB | 1, 32 |
+| | one key added | `status --json` | 1.0 s, 200 MiB | 0.78-0.90 s, 27-29 MiB | 1, 32 |
+| | one key added | `get --dry-run --json` | 0.66 s, 231 MiB | 0.56-0.63 s, 57-59 MiB | 1, 32 |
+| | one key failed | `status --json` | 1.2-1.3 s, 200 MiB | 0.77-1.2 s, 28-30 MiB | 1, 32 |
+| mixed, 100,000 | as recorded | `status --json` | 2.3-2.4 s, 373 MiB | 1.2 s, 58-59 MiB | 4, 56 |
+| | as recorded | `get --dry-run --json` | 1.6-1.8 s, 404 MiB | 0.68-0.85 s, 89-90 MiB | 3, 56 |
+| | code of `scored` edited | `status --json` | 2.3-2.4 s, 372 MiB | 1.6-2.3 s, 61 MiB | 4, 56 |
+| | code of `scored` edited | `get --dry-run --json` | 1.6-1.8 s, 404 MiB | 0.97-1.2 s, 92-93 MiB | 3, 56 |
+| `scale/generate.py issue1160` (245,270 steps) | as recorded | `get out_small core.py --dry-run --json` | 2.0-2.2 s, 293-296 MiB | 0.76-0.77 s, 55-60 MiB | 78, 592 |
+| | as recorded | `get out_large extra.py --dry-run --json` | 2.1-2.2 s, 297 MiB | 0.78-0.89 s, 61-62 MiB | 247, 592 |
+| | as recorded | `get everything outside.py --dry-run --json` | 2.2-3.1 s, 409 MiB | 0.99-1.1 s, 63 MiB | 250, 736 |
+| | as recorded | `status outside.py --json` | 2.9 s, 375-378 MiB | 1.9-2.0 s, 32 MiB | 250, 736 |
+
+"Keys held" is the steps the prediction registered one by one (the unpartitioned nodes; a key
+of a partitioned node held is one more: the base holds every one), from
+`dry run: decided (N keys held, W windows)` in `BARCA_TRACE_TIMING`'s output. The JSON of the
+two builds is the same in each case compared (`as_of` aside): `status` and the dry run of
+chain at 200,000 keys with the code edited, and the three `issue1160` documents (`status`
+and two dry runs).
+
+What still grows with the keys: about 60 bytes a partition key (chain, 100,000 to 400,000
+partition keys: 27 to 45 MiB for `status`, 59 to 77 MiB for the dry run, which starts from a
+32 MiB page cache), and in `mixed` the run hashes of the node the `collect()` reads, held
+while that step is decided (about 26 MiB at 100,000 keys). The time still grows with the
+keys: `dry run: decided` is 1.5 to 1.6 s at 400,000 partition keys, about 4 microseconds a
+key. With a `file://` store (a 3,000-key project) a local `status` and dry run report the
+keyed nodes `partitions_unknown` in both builds and expand nothing (22-23 MiB). Not measured:
+the server's routes on their own, a server's ledger, a heap profile (no heap profiler on the
+machine).
+
 `GET /assets/scored/partitions?limit=50` on the same project: 0.30 s and 200 MiB more
 resident on 0.56.0, 0.22 s and no growth with the change (it counts the keys as it reads
 them, and keeps the page it returns).

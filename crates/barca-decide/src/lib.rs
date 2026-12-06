@@ -36,3 +36,6 @@ pub mod inspection;
 
 #[doc(hidden)]
 pub mod pin;
+
+#[doc(hidden)]
+pub mod stream;

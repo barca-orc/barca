@@ -398,7 +398,7 @@ pub fn recompute_warnings(lost: &[(String, String)], evicted: &HashSet<String>) 
 /// available whether or not its local copy is here, so a real run that finds the object gone
 /// computes a step the dry run reported as cached. A store that is a directory is looked at,
 /// and as in a real run its artifact is missing only if the store directory itself is there.
-fn predicted_gone(oref: &OutputRef, layout: Option<&ArtifactLayout>) -> bool {
+pub(crate) fn predicted_gone(oref: &OutputRef, layout: Option<&ArtifactLayout>) -> bool {
     match layout.and_then(|l| l.local_for(&oref.path).map(|mirror| (l, mirror))) {
         // Recorded in the store: read from its local mirror, or fetched from the store.
         Some((layout, mirror)) => {
@@ -583,6 +583,58 @@ pub fn mark_recomputed(reports: &mut [StepReport], id: &str, dry: bool, evicted:
     r.warning = None;
     verdict(r, run);
     true
+}
+
+/// [`mark_recomputed`] for `count` more keys of `base` at once, after the first of them was
+/// marked on its own: the lines of the node (one per chunk of its keys) give up `count`
+/// cached keys in their order, as that many calls would take them, and `keys` (the least of
+/// those keys, at most as many as a line lists) join the keys the first such line lists. The
+/// node's line once its chunks are merged ([`crate::cache::merge_partition_reports`]) is the
+/// one those calls leave. Returns how many keys a line gave up.
+pub(crate) fn mark_recomputed_keys(
+    reports: &mut [StepReport],
+    base: &str,
+    count: usize,
+    keys: &[String],
+    evicted: bool,
+) -> usize {
+    let reason = if evicted {
+        RunReason::Evicted
+    } else {
+        RunReason::ArtifactMissing
+    };
+    let mut left = count;
+    let mut keys = Some(keys);
+    for r in reports.iter_mut().filter(|r| r.id == base) {
+        if left == 0 {
+            break;
+        }
+        let Some(p) = r.partitions.as_mut().filter(|p| p.cached > 0) else {
+            continue;
+        };
+        let taken = left.min(p.cached);
+        p.cached -= taken;
+        p.will_run += taken;
+        left -= taken;
+        if let Some(keys) = keys.take() {
+            p.will_run_keys = barca_store::results::key_preview(
+                std::mem::take(&mut p.will_run_keys)
+                    .into_iter()
+                    .chain(keys.iter().cloned()),
+            );
+        }
+        let word = if p.cached == 0 {
+            "run"
+        } else {
+            StepStatus::Partial.as_str()
+        };
+        if r.reason.is_none() {
+            r.reason = Some(reason.code().to_string());
+            r.detail = Some(reason.detail());
+        }
+        r.action = Some(word.to_string());
+    }
+    count - left
 }
 
 #[cfg(test)]
