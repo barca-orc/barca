@@ -416,3 +416,16 @@ def test_as_file_writes_a_packed_result_out_once(tmp_path: Path):
     assert Path(dest).stat().st_ino == stamp, "a copy of the right size is reused"
     assert _packs.as_file("plain/file.json", str(root)) == "plain/file.json"
     assert [p.name for p in Path(dest).parent.iterdir()] == ["20+6.json"]
+
+
+def test_sql_catalog_reads_one_packed_key_for_unnamed_view_columns(packed):
+    result = barca(
+        packed,
+        "sql",
+        "select table_name, column_name from information_schema.columns where table_schema = 'main' order by all",
+        "--json",
+    )
+    columns = {(row["table_name"], row["column_name"]) for row in json.loads(result.stdout)["rows"]}
+    assert ("small", "v") in columns, result.stdout
+    assert ("small", "partition") in columns, result.stdout
+    assert ("small", "not_fetched") not in columns, result.stdout

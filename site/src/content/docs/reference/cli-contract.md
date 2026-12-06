@@ -2513,8 +2513,8 @@ after the document on stdout.
 <!-- BEGIN GENERATED schema sql_script -->
 | Key | Type | Present |
 |---|---|---|
-| `error` | string | always |
-| `failed` | integer | always |
+| `error` | null \| string | always |
+| `failed` | integer \| null | always |
 | `statements` | array | always |
 | `statements[]` | object | always |
 | `statements[].columns` | array | sometimes |
@@ -3735,7 +3735,7 @@ local pipeline command returns after recording results, confirming artifact uplo
 persisting its backup request. It does not confirm a metadata backup. The next local
 pipeline command retries pending requests before its workers start; inspection and dry-run
 commands do not. A failed/cancelled retry preserves its request. Defaults, cancelled/failed
-runs and server-owned runs keep their existing backup behavior. `barca docs backup` owns
+runs and server-owned runs keep their existing backup behavior. [Metadata Backups](/reference/backup/) owns
 the durable request and reset/restore behavior.
 
 A backup `digest` is either an unprefixed whole-file SHA-256 or

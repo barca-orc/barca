@@ -377,8 +377,8 @@ def _type(v) -> str:
     return "object"
 
 
-def schema(doc) -> dict[str, tuple[str, bool]]:
-    """Every key path in `doc` -> (type union, present on every instance of its parent)."""
+def schema(doc, *examples) -> dict[str, tuple[str, bool]]:
+    """Paths across observed documents -> (type union, present on every parent instance)."""
     types: dict[str, set[str]] = {}
     seen: dict[str, int] = {}  # path -> how many values were seen there
     objects: dict[str, int] = {}  # path -> how many of those were objects
@@ -409,7 +409,8 @@ def schema(doc) -> dict[str, tuple[str, bool]]:
                 parents[f"{path}[]"] = path
                 walk(f"{path}[]", child)
 
-    walk("", doc)
+    for example in (doc, *examples):
+        walk("", example)
     out = {}
     for path, ts in types.items():
         if not path:
@@ -557,6 +558,14 @@ def runs(tmp_path_factory) -> dict:
         )
         doc = json.loads(text)
         s = command_schema(doc)
+        if case == "sql_script":
+            examples = []
+            for source, expected in (("select 1 as n", 0), ("-- comment only", 0), ("select '", 2)):
+                (cwd / SQL_FILE).write_text(source)
+                sample = barca(argv)
+                assert sample.returncode == expected, sample.stderr
+                examples.append(json.loads(sample.stdout))
+            s = schema(doc, *examples)
         out[case] = (s, render_snapshot(argv, stream, code, s), proc)
 
     run_id = json.loads(out["run_multi_target_failed"][2].stdout)["run_id"]
@@ -1084,3 +1093,9 @@ def test_only_a_target_error_carries_the_barca_list_remediation(tmp_path, case):
         assert "barca list" not in remediation, envelope
         assert remediation.startswith("Remove it:"), envelope
         assert "BARCA_STATE" in envelope["error"], envelope
+
+
+def test_sql_script_schema_includes_success_and_parse_failure(runs):
+    fields = runs["sql_script"][0]
+    assert fields["failed"] == ("integer|null", True)
+    assert fields["error"] == ("null|string", True)
