@@ -1,0 +1,173 @@
+{
+  "source_commit": "fe8e84af3bdd739ee5b43242119c1dad1594d3c7",
+  "profile": "fast",
+  "binary_sha256": "7c3ccf9131992eda348c6d87f7869563c6e3712bf06462c91ae680d8a0a2f9fe",
+  "host": "shared Fedora; private target; four-job low-priority builds serialized",
+  "checks": [
+    {
+      "check": "trivial",
+      "runs": 15,
+      "wall_ms_median": 48.9,
+      "wall_ms_range": [
+        45.3,
+        57.6
+      ],
+      "coordinator_cpu_ms_median": 12.4,
+      "coordinator_peak_kib_max": 17820,
+      "limits": {
+        "wall_ms_median": 100.0,
+        "coordinator_cpu_ms_median": 25.0,
+        "coordinator_peak_kib_max": 19531
+      }
+    },
+    {
+      "check": "worker_start",
+      "runs": 25,
+      "worker_cpu_ms_median": 27.2,
+      "python_cpu_ms_median": 11.5,
+      "limits": {
+        "cpu_ratio": 4.7
+      },
+      "cpu_ratio": 2.36
+    },
+    {
+      "check": "fan_out",
+      "steps": 160,
+      "workers": 8,
+      "sleep_ms": 50,
+      "limits": {
+        "busiest_worker": 1.15,
+        "worker_ms_per_step_ratio": 1.25,
+        "coordinator_cpu_us_per_step": 800.0
+      },
+      "busiest_worker_steps": [
+        20,
+        20
+      ],
+      "busiest_worker": 1.0,
+      "worker_ms_per_step": [
+        52.0,
+        51.7
+      ],
+      "worker_ms_per_step_ratio": 1.04,
+      "coordinator_cpu_us_per_step": 424.2
+    },
+    {
+      "check": "incremental",
+      "keys": "5000",
+      "seconds": 1.6,
+      "warm_runs": 4,
+      "coordinator_cpu_ms_max": 14.135,
+      "coordinator_peak_kib_max": 19104,
+      "wall_s_max": 0.06,
+      "limits": {
+        "coordinator_cpu_ms": 40.0,
+        "coordinator_peak_kib": 19531
+      }
+    },
+    {
+      "check": "history",
+      "keys": 300,
+      "rows": 60000,
+      "plan_reasons_ms": [
+        1.6,
+        1.4,
+        1.4
+      ],
+      "limits": {
+        "plan_reasons_ms_median": 25.0
+      },
+      "plan_reasons_ms_median": 1.4
+    },
+    {
+      "check": "unpartitioned",
+      "nodes": 20000,
+      "base_nodes": 2000,
+      "seconds": 24.5,
+      "wall_s": 21.6,
+      "limits": {
+        "work_per_node": 10.0,
+        "cpu_per_node_ratio": 4.0
+      },
+      "work_per_node": [
+        4.98,
+        5.0
+      ],
+      "cpu_us_per_node_base": 61.2,
+      "cpu_us_per_node_first_quarter": 99.5,
+      "cpu_us_per_node": 97.7,
+      "cpu_per_node_ratio": 1.63
+    },
+    {
+      "check": "noop",
+      "keys": 100,
+      "base_keys": 10,
+      "runs": 7,
+      "limits": {
+        "identities": 80,
+        "peak_growth_kib": 2048,
+        "cpu_ratio": 1.75,
+        "wall_ms_median": 1000.0
+      },
+      "seconds": 6.3,
+      "steps": [
+        1727,
+        15047
+      ],
+      "identities_max": 42,
+      "wall_ms_median": 148.4,
+      "coordinator_cpu_ms_median": [
+        72.0,
+        64.5
+      ],
+      "coordinator_peak_kib_min": [
+        25396,
+        25364
+      ],
+      "peak_growth_kib": -32,
+      "cpu_ratio": 0.9
+    },
+    {
+      "check": "inspection",
+      "keys": 20000,
+      "limits": {
+        "peak_kib": 32768,
+        "wall_ms": 3000.0
+      },
+      "seed_seconds": 6.0,
+      "wall_ms": [
+        200.2,
+        196.8
+      ],
+      "peak_kib": [
+        23692,
+        23816
+      ],
+      "expanded": [
+        false,
+        false
+      ]
+    },
+    {
+      "check": "cold",
+      "keys": [
+        5000,
+        50000
+      ],
+      "steps": [
+        10001,
+        100001
+      ],
+      "coordinator_peak_kib": [
+        78964,
+        341244
+      ],
+      "kib_per_step": 2.91,
+      "wall_s": 11.4,
+      "limits": {
+        "kib_per_step": 3.8
+      }
+    }
+  ],
+  "result": "all budgets met"
+}
