@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.58.1 (2026-12-06)
+
 ### Features
 
 - **`barca sql -f queries.sql` runs a file of statements in one call, and a query that fails or
