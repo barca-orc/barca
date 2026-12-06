@@ -22,6 +22,7 @@ barca get [target[,target...]] [file.py|dir/ ...]
 | `--no-cascade` | With `--refresh`: recompute only the named assets. Downstream assets stay cached and do not reflect the refresh; barca warns. |
 | `--refresh-all` | Recompute every asset in the target's cone. |
 | `--dry-run` | Report each step as cached or to run, and why, without running or writing anything. |
+| `--poll-sensors` | With `--dry-run`: run the sensors and predict with what they return; nothing is recorded. Experimental. |
 | `--json`, `--pretty` | Force JSON or human output. |
 | `-o path` | Print only the artifact paths, one per line (one per partition key). With `--json`, the default JSON. |
 | `-o value` | Print only the value. With `--json`, the JSON result with the value in `final_output`. |
@@ -169,7 +170,10 @@ will run  no cached result for this code and these inputs  pipeline.py:total
 An asset that reads a `@sensor` is cached against the sensor's value: when the sensor returns a
 new value, the asset and everything downstream of it re-run. `--dry-run` predicts from the
 sensor's last recorded value and says so in `detail`; before the sensor has ever run, its
-consumers are `unknown` (`reason: "sensor_output_unknown"`).
+consumers are `unknown` (`reason: "sensor_output_unknown"`). `--dry-run --poll-sensors`
+(experimental) runs the sensors instead and records nothing, so `up_to_date` in its JSON says
+whether a real `get` would compute anything
+([Forcing a recompute](/reference/refresh/), "Evaluating the sensors").
 
 An asset that reads an `@asset(cutoff=True)` is cached against the bytes that asset wrote, not
 its run hash: when it reruns and writes the same bytes, what reads it stays cached. A dry run

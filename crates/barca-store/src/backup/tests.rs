@@ -44,7 +44,7 @@ fn names_sort_by_age_and_only_backup_names_count() {
     }
 }
 
-fn cfg(dir: &Path) -> ResolvedConfig {
+pub(super) fn cfg(dir: &Path) -> ResolvedConfig {
     // Alone with its database: another test's `gc` walk would close this one's kept
     // connection, folding the log into a file a test here compares byte for byte.
     barca_db::db::isolate_thread();
@@ -65,7 +65,7 @@ fn cfg(dir: &Path) -> ResolvedConfig {
 }
 
 /// The real `barca._state` helper from this checkout, through the test's python3.
-fn python(dir: &Path) -> PathBuf {
+pub(super) fn python(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../python")
@@ -84,7 +84,7 @@ fn python(dir: &Path) -> PathBuf {
     path
 }
 
-async fn with_runs(cfg: &ResolvedConfig, n: usize) {
+pub(super) async fn with_runs(cfg: &ResolvedConfig, n: usize) {
     std::fs::create_dir_all(Path::new(&cfg.db_path).parent().unwrap()).unwrap();
     barca_db::db::init_db(&cfg.db_path).await.unwrap();
     for i in 0..n {
@@ -166,7 +166,7 @@ async fn a_backup_is_written_both_places_and_skipped_when_nothing_changed() {
     assert_eq!(sidecar.db_format, barca_db::db::schema::ddl::VERSION);
     assert_eq!(
         sidecar.digest,
-        barca_model::hash::file_sha256(&local.join(&name)).unwrap()
+        checksum::pages(&local.join(&name), Until::done()).unwrap()
     );
     // Nothing changed: nothing is written or uploaded.
     let again = take(&python, &cfg, None, Until::done()).await.unwrap();
@@ -181,6 +181,61 @@ async fn a_backup_is_written_both_places_and_skipped_when_nothing_changed() {
         }
     );
     assert_eq!(local_names(&local), vec![name]);
+}
+
+/// A backup killed at its copy left the directory the copy was staged in, as large as the
+/// database, and nothing ever removed it. Marked staging directories are cleaned by the
+/// database module; the next backup removes its named staging files, preserving unrelated
+/// temporary files and legacy unmarked directories.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_next_backup_removes_what_a_killed_one_left_staged() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    let python = python(dir.path());
+    with_runs(&cfg, 1).await;
+    let first = take(&python, &cfg, None, Until::done()).await.unwrap();
+    let local = cfg.local_backup_dir();
+    std::fs::create_dir(local.join(".tmpAb12Cd")).unwrap();
+    std::fs::write(local.join(".tmpAb12Cd").join(".tmpXyZ"), b"a staged copy").unwrap();
+    let left = [
+        ".backup-123.tmp",
+        ".backup-123.tmp-wal",
+        ".backup-123.pages.tmp",
+        ".backup-123.pages-json.tmp",
+        ".2026-10-14T18-02-11.123Z-1a2b3c4d.json.tmp",
+    ];
+    for name in left {
+        std::fs::write(local.join(name), b"left").unwrap();
+    }
+    let unrelated = [
+        "notes.txt",
+        ".notes.tmp",
+        ".backup-personal.pages.tmp",
+        ".unknown.tmp-wal",
+    ];
+    for name in unrelated {
+        std::fs::write(local.join(name), b"not barca's").unwrap();
+    }
+    barca_db::db::create_run(&cfg.db_path, "next", "get", "[]", None, Some(1))
+        .await
+        .unwrap();
+    let second = take(&python, &cfg, None, Until::done()).await.unwrap();
+    assert!(matches!(second.upload, Some(Ok(_))), "{second:?}");
+    assert!(local.join(".tmpAb12Cd").join(".tmpXyZ").exists());
+    for name in left {
+        assert!(!local.join(name).exists(), "{name} is still there");
+    }
+    for kept in [".admission.lock", ".last-attempt"]
+        .into_iter()
+        .chain(unrelated)
+    {
+        assert!(local.join(kept).exists(), "{kept} was removed");
+    }
+    assert_eq!(
+        local_names(&local),
+        vec![second.name.unwrap(), first.name.unwrap()]
+    );
 }
 
 #[cfg(unix)]
@@ -405,6 +460,64 @@ async fn a_backup_waiting_for_the_lock_stops_at_its_deadline() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn versioned_roots_verify_local_and_store_whole_copies_before_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    let python = python(dir.path());
+    with_runs(&cfg, 1).await;
+    let name = take(&python, &cfg, None, Until::done())
+        .await
+        .unwrap()
+        .name
+        .unwrap();
+    let local = cfg.local_backup_dir();
+    let store = PathBuf::from(cfg.backup_uri.as_ref().unwrap());
+    let root = checksum::pages(&local.join(&name), Until::done()).unwrap();
+    for place in [&local, &store] {
+        let mut side = read_sidecar(&sidecar_path(place, &name)).unwrap();
+        side.digest = root.clone();
+        std::fs::write(
+            sidecar_path(place, &name),
+            serde_json::to_vec(&side).unwrap(),
+        )
+        .unwrap();
+    }
+    assert_eq!(restore(&python, &cfg, None).await.unwrap().from, "local");
+    // The file is still valid SQLite, but its root no longer matches the sidecar.
+    let db = libsql::Builder::new_local(local.join(&name))
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE runs SET target='changed'", ())
+        .await
+        .unwrap();
+    drop(conn);
+    drop(db);
+    assert_eq!(restore(&python, &cfg, None).await.unwrap().from, "store");
+    std::fs::copy(local.join(&name), store.join(&name)).unwrap();
+    let before = std::fs::read(&cfg.db_path).unwrap();
+    assert!(
+        matches!(restore(&python, &cfg, None).await, Err(BarcaError::Usage(msg)) if msg.contains("digest"))
+    );
+    assert_eq!(std::fs::read(&cfg.db_path).unwrap(), before);
+    // A future/unknown tagged algorithm must never silently bypass verification.
+    for place in [&local, &store] {
+        let mut side = read_sidecar(&sidecar_path(place, &name)).unwrap();
+        side.digest = "sha256-pages-v2:unknown".into();
+        std::fs::write(
+            sidecar_path(place, &name),
+            serde_json::to_vec(&side).unwrap(),
+        )
+        .unwrap();
+    }
+    assert!(
+        matches!(restore(&python, &cfg, None).await, Err(BarcaError::Usage(msg)) if msg.contains("unsupported"))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn restore_validates_moves_the_current_database_aside_and_refuses_bad_copies() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = cfg(dir.path());
@@ -502,6 +615,45 @@ fn store_sidecar(cfg: &ResolvedConfig, name: &str) -> Sidecar {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_missing_delta_base_requests_a_verified_whole_copy_before_publication() {
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    let python = python(dir.path());
+    with_history(&cfg, 4).await;
+    let base = take(&python, &cfg, None, Until::done())
+        .await
+        .unwrap()
+        .name
+        .unwrap();
+    with_runs(&cfg, 1).await;
+    let Copy::Unsent(copied) = copy_requested(&cfg, None, Request::Final, Until::done())
+        .await
+        .unwrap()
+    else {
+        panic!("new local copy")
+    };
+    let name = copied.name.clone();
+    let store = store_dir(&cfg);
+    std::fs::remove_file(store.join(&base)).unwrap();
+    // Corrupt an untouched page after its digest was computed. A delta cannot transmit
+    // this corruption; the missing remote base must not silently publish it whole either.
+    let local = cfg.local_backup_dir().join(&name);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&local)
+        .unwrap();
+    file.write_all_at(b"corrupt", 1024 * 1024).unwrap();
+    drop(file);
+    let taken = copied.upload(&python, &cfg, Until::done()).await.unwrap();
+    assert!(matches!(taken.upload, Some(Err(why)) if why.contains("digest")));
+    assert!(!store.join(&name).exists());
+    assert!(!store.join(format!("{}.pages", stem(&name))).exists());
+    assert!(!sidecar_path(&store, &name).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn after_a_one_row_change_only_the_changed_pages_are_uploaded_and_restore_rebuilds_the_copy()
 {
     let dir = tempfile::tempdir().unwrap();
@@ -551,7 +703,7 @@ async fn after_a_one_row_change_only_the_changed_pages_are_uploaded_and_restore_
         assert_eq!(read_sidecar(&sidecar_path(&local, &name)).unwrap(), side);
         assert_eq!(
             side.digest,
-            barca_model::hash::file_sha256(&local.join(&name)).unwrap()
+            checksum::pages(&local.join(&name), Until::done()).unwrap()
         );
         names.push(name);
     }
@@ -562,6 +714,28 @@ async fn after_a_one_row_change_only_the_changed_pages_are_uploaded_and_restore_
     assert_eq!(listed.backups[3].base, None);
     // From the store alone: whole copy plus three deltas, the digest of the local copy.
     let want = barca_model::hash::file_sha256(&local.join(&names[3])).unwrap();
+    // Versioned roots also verify the complete store-only chain independently of an index.
+    let roots: BTreeMap<_, _> = names
+        .iter()
+        .map(|name| {
+            (
+                name.clone(),
+                checksum::pages(&local.join(name), Until::done()).unwrap(),
+            )
+        })
+        .collect();
+    for name in &names {
+        let mut side = store_sidecar(&cfg, name);
+        side.digest = roots[name].clone();
+        if let Some(delta) = &mut side.delta {
+            delta.base_digest = roots[&delta.base].clone();
+        }
+        std::fs::write(
+            sidecar_path(&store, name),
+            serde_json::to_vec(&side).unwrap(),
+        )
+        .unwrap();
+    }
     for n in &names {
         std::fs::remove_file(local.join(n)).unwrap();
         std::fs::remove_file(sidecar_path(&local, n)).unwrap();
@@ -784,7 +958,12 @@ async fn pruning_keeps_every_base_a_kept_delta_needs_and_the_chain_restarts_whol
         barca_db::db::create_run(&cfg.db_path, &format!("p{i}"), "get", "[]", None, Some(1))
             .await
             .unwrap();
-        taken.push(take(&python, &cfg, None, Until::done()).await.unwrap());
+        // A checkpoint: the backup a command ends with goes on for twice as long (below).
+        taken.push(
+            take_requested(&python, &cfg, None, Request::Early, Until::done())
+                .await
+                .unwrap(),
+        );
     }
     let bases: Vec<Option<String>> = taken
         .iter()
@@ -836,6 +1015,68 @@ async fn pruning_keeps_every_base_a_kept_delta_needs_and_the_chain_restarts_whol
     let root = taken[delta::FULL_EVERY as usize + 1].name.clone().unwrap();
     assert_eq!(left.last().unwrap().name, root);
     assert!(store.join(&root).is_file());
+}
+
+/// #1272: the backup a command ends with is the one the command waits for, so it sends
+/// changed pages where a checkpoint would start a new chain with a whole copy: past
+/// [`delta::FULL_EVERY`] deltas, up to twice as many. The chain still restores.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_last_backup_of_a_command_extends_a_chain_a_checkpoint_would_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    let python = python(dir.path());
+    with_history(&cfg, 1).await;
+    let mut whole = Vec::new();
+    let last = 2 * delta::FULL_EVERY as usize + 2;
+    for i in 0..last {
+        barca_db::db::create_run(&cfg.db_path, &format!("f{i}"), "get", "[]", None, Some(1))
+            .await
+            .unwrap();
+        let taken = take(&python, &cfg, None, Until::done()).await.unwrap();
+        if taken.sent.as_ref().unwrap().base.is_none() {
+            whole.push(i);
+        }
+        // A checkpoint taken on the long chain is whole: it starts the next one.
+        if i == delta::FULL_EVERY as usize + 5 {
+            barca_db::db::create_run(&cfg.db_path, "c", "get", "[]", None, Some(1))
+                .await
+                .unwrap();
+            let checkpoint = take_requested(&python, &cfg, None, Request::Early, Until::done())
+                .await
+                .unwrap();
+            assert_eq!(checkpoint.sent.unwrap().base, None);
+            break;
+        }
+    }
+    assert_eq!(whole, vec![0]);
+    // The end of the long chain, rebuilt from the store alone.
+    let listed = list(&python, &cfg).await.unwrap();
+    let chained = &listed.backups[1];
+    assert!(chained.base.is_some());
+    for b in &listed.backups {
+        let _ = std::fs::remove_file(cfg.local_backup_dir().join(&b.name));
+    }
+    let restored = restore(&python, &cfg, Some("2")).await.unwrap();
+    assert_eq!(
+        (restored.from.as_str(), &restored.restored),
+        ("store", &chained.name)
+    );
+    // Without a checkpoint the chain ends at twice the length.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = self::cfg(dir.path());
+    with_history(&cfg, 1).await;
+    let mut whole = Vec::new();
+    for i in 0..last {
+        barca_db::db::create_run(&cfg.db_path, &format!("g{i}"), "get", "[]", None, Some(1))
+            .await
+            .unwrap();
+        let taken = take(&python, &cfg, None, Until::done()).await.unwrap();
+        if taken.sent.as_ref().unwrap().base.is_none() {
+            whole.push(i);
+        }
+    }
+    assert_eq!(whole, vec![0, 2 * delta::FULL_EVERY as usize + 1]);
 }
 
 #[cfg(unix)]

@@ -18,7 +18,7 @@ an artifact store, a step whose stored result (or an input it read) is not the c
 recorded carries `artifact_mismatch: true` and a `warning` (`barca docs remote`).
 
 The artifact path a result reports is a file you can open. For a small result of a partitioned
-asset that has been packed (`[cache] pack_small`, off by default; `barca docs disk`, "Small
+asset that has been packed (`[cache] pack_small`, on by default; `barca docs disk`, "Small
 results are packed") that file is a copy
 written out under `.barca/sql-cache/unpacked/` when the command asked for it, so the path of one
 result can differ from one command to the next; its bytes do not.

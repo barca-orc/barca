@@ -4,10 +4,11 @@
 //! Local backups stay whole copies. When the previous backup is in the store, the new copy is
 //! compared with the previous local copy page by page, and only the pages that differ are
 //! uploaded, as `<name>.pages`, with a sidecar whose [`Delta`] names the base. A whole copy is
-//! uploaded instead when there is no usable base, when the delta would be more than
-//! [`MAX_DELTA_PERCENT`] of the database, when the chain from the last whole copy already holds
-//! [`FULL_EVERY`] deltas, or when the chain's deltas together would outweigh the database
-//! ([`full_needed`]).
+//! uploaded instead when there is no usable base, when the delta would be more than a share of
+//! the database's pages, when the chain from the last whole copy already holds enough deltas,
+//! or when the chain's deltas together would outweigh the database ([`Limits`]). The limits
+//! are wider for the backup a command ends with than for a checkpoint: a checkpoint's upload
+//! runs beside the run, and the command waits for the last one.
 //!
 //! The `.pages` file, little-endian:
 //!
@@ -20,21 +21,63 @@
 //! ```
 //!
 //! Applying it to a copy of the base writes each page at `index × page_size` and truncates or
-//! extends the file to `page_count × page_size`. The sidecar's `digest` is the SHA-256 of the
-//! whole resulting database, so a restore checks the end of the chain against it.
+//! extends the file to `page_count × page_size`. The sidecar's `digest` identifies the whole resulting database
+//! (legacy whole-file SHA-256 or a versioned page-tree root), so a restore checks the end of the chain against it.
 
 use barca_model::BarcaError;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-/// A delta is uploaded only when its changed pages are at most this percentage of the
-/// database's pages; above it, a whole copy costs little more and starts a new chain.
-pub const MAX_DELTA_PERCENT: u64 = 25;
+/// When a backup is sent as changed pages and when as a whole copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// A delta is uploaded only when its changed pages are at most this percentage of the
+    /// database's pages.
+    pub percent: u64,
+    /// At most this many deltas follow one whole copy, so a restore applies at most this many.
+    pub depth: u32,
+    /// The `.pages` files from the last whole copy on, this one included, weigh at most this
+    /// many times the database: what a restore downloads beyond the whole copy.
+    pub chain_sizes: u64,
+}
 
-/// At most this many deltas follow one whole copy: the next backup after them is whole, so a
-/// restore applies at most this many.
+/// A delta is uploaded by a checkpoint only when its changed pages are at most this
+/// percentage of the database's pages; above it, a whole copy costs less than twice as much
+/// and starts a new chain. It was 25 up to 0.57: one from-scratch run of 144,761 steps changed
+/// 52% of the pages of a 1.9 GB database, and 19 to 32% between two checkpoints, so most
+/// backups of a busy run were whole copies (#1272).
+pub const MAX_DELTA_PERCENT: u64 = 50;
+
+/// At most this many deltas follow one whole copy at a checkpoint: the next backup after them
+/// is whole.
 pub const FULL_EVERY: u32 = 20;
+
+impl Limits {
+    /// A checkpoint during a run, or a server's routine backup: its upload runs beside the
+    /// work, so it is the one that starts a new chain with a whole copy.
+    pub const ROUTINE: Self = Self {
+        percent: MAX_DELTA_PERCENT,
+        depth: FULL_EVERY,
+        chain_sizes: 1,
+    };
+
+    /// The backup a command ends with, which the command waits for: it sends changed pages
+    /// whenever they are smaller than the database by a tenth, on a chain up to twice as long
+    /// and twice as heavy, and leaves the whole copy to a checkpoint (#1272).
+    pub const LAST: Self = Self {
+        percent: 90,
+        depth: 2 * FULL_EVERY,
+        chain_sizes: 2,
+    };
+
+    /// Whether the next backup after `base` (`None`: a whole copy) must be whole, given a
+    /// delta of `delta_bytes` against a database of `size` bytes.
+    pub fn full_needed(&self, base: Option<&Delta>, delta_bytes: u64, size: u64) -> bool {
+        let (depth, chain) = base.map_or((0, 0), |d| (d.depth, d.chain_bytes));
+        depth >= self.depth || chain + delta_bytes > size.saturating_mul(self.chain_sizes)
+    }
+}
 
 const MAGIC: &[u8; 8] = b"BARCAPG1";
 const HEADER: u64 = 8 + 4 + 8 + 8;
@@ -44,7 +87,7 @@ const HEADER: u64 = 8 + 4 + 8 + 8;
 pub struct Delta {
     /// The backup these pages apply to (`<name>.db`), a whole copy or another delta.
     pub base: String,
-    /// SHA-256 of the base's whole database.
+    /// Digest of the base's whole database (legacy SHA-256 or versioned page root).
     pub base_digest: String,
     /// The database's page size, in bytes.
     pub page_size: u32,
@@ -56,13 +99,6 @@ pub struct Delta {
     pub depth: u32,
     /// Bytes of the `.pages` files from the last whole copy to this one, this one included.
     pub chain_bytes: u64,
-}
-
-/// Whether the next backup after `base` (`None`: a whole copy) must be whole, given a delta of
-/// `delta_bytes` against a database of `size` bytes.
-pub fn full_needed(base: Option<&Delta>, delta_bytes: u64, size: u64) -> bool {
-    let (depth, chain) = base.map_or((0, 0), |d| (d.depth, d.chain_bytes));
-    depth >= FULL_EVERY || chain + delta_bytes > size
 }
 
 /// The page size in a SQLite database header, or `None` for a file that is not one.
@@ -94,7 +130,7 @@ pub struct Written {
 
 /// Write to `out` the pages of `new` that differ from `base`, a few pages per [`Differ::step`]
 /// so an async caller can yield and stop between steps. [`Differ::finish`] answers `None` (and
-/// leaves no `out`) when the changed pages exceed [`MAX_DELTA_PERCENT`] of `new`;
+/// leaves no `out`) when the changed pages exceed `percent` of `new`'s pages;
 /// [`Differ::open`] answers `None` when the two databases have different page sizes or a file
 /// is not whole pages. A whole copy is uploaded instead.
 pub struct Differ {
@@ -118,7 +154,12 @@ fn failed(e: std::io::Error) -> BarcaError {
 }
 
 impl Differ {
-    pub fn open(base: &Path, new: &Path, out: &Path) -> Result<Option<Self>, BarcaError> {
+    pub fn open(
+        base: &Path,
+        new: &Path,
+        out: &Path,
+        percent: u64,
+    ) -> Result<Option<Self>, BarcaError> {
         let (Some(ps), Some(base_ps)) = (page_size(new), page_size(base)) else {
             return Ok(None);
         };
@@ -151,7 +192,7 @@ impl Differ {
             page_size: ps,
             page_count,
             base_count: base_len / page,
-            limit: page_count * MAX_DELTA_PERCENT / 100,
+            limit: page_count * percent / 100,
             next: 0,
             changed: 0,
             gave_up: false,
@@ -212,9 +253,77 @@ impl Differ {
     }
 }
 
-/// [`Differ`] in one call.
+/// Write a delta from the complete changed-page set supplied by a validated snapshot copy.
+/// The caller proves coverage against its base; this function never re-compares unchanged
+/// pages. Conservative extra pages are allowed. Allocation pages must be included too.
+/// The output is private staging: cancellation or I/O failure removes it.
+pub fn from_changed(
+    new: &Path,
+    out: &Path,
+    changed: &std::collections::BTreeSet<u64>,
+    percent: u64,
+    until: barca_model::process::Until<'_>,
+) -> Result<Option<Written>, BarcaError> {
+    use std::os::unix::fs::FileExt;
+    until.check()?;
+    let Some(ps) = page_size(new) else {
+        return Ok(None);
+    };
+    let size = std::fs::metadata(new).map_err(failed)?.len();
+    let page = u64::from(ps);
+    if size == 0 || !size.is_multiple_of(page) {
+        return Ok(None);
+    }
+    let page_count = size / page;
+    if page_count >= u64::from(u32::MAX) || changed.iter().any(|&p| p >= page_count) {
+        return Ok(None);
+    }
+    let count = changed.len() as u64;
+    if count > page_count.saturating_mul(percent.min(100)) / 100 {
+        return Ok(None);
+    }
+    let source = std::fs::File::open(new).map_err(failed)?;
+    let output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out)
+        .map_err(failed)?;
+    let result = (|| {
+        let mut writer = std::io::BufWriter::new(output);
+        writer.write_all(MAGIC).map_err(failed)?;
+        writer.write_all(&ps.to_le_bytes()).map_err(failed)?;
+        writer
+            .write_all(&page_count.to_le_bytes())
+            .map_err(failed)?;
+        writer.write_all(&count.to_le_bytes()).map_err(failed)?;
+        let mut bytes = vec![0; ps as usize];
+        for &index in changed {
+            until.check()?;
+            source
+                .read_exact_at(&mut bytes, index * page)
+                .map_err(failed)?;
+            writer.write_all(&index.to_le_bytes()).map_err(failed)?;
+            writer.write_all(&bytes).map_err(failed)?;
+        }
+        writer.flush().map_err(failed)?;
+        writer.get_ref().sync_all().map_err(failed)?;
+        until.check()?;
+        Ok(Some(Written {
+            page_size: ps,
+            pages: count,
+            size_bytes: size,
+            bytes: HEADER + count * (8 + page),
+        }))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(out);
+    }
+    result
+}
+
+/// [`Differ`] in one call, under a checkpoint's limit.
 pub fn diff(base: &Path, new: &Path, out: &Path) -> Result<Option<Written>, BarcaError> {
-    match Differ::open(base, new, out)? {
+    match Differ::open(base, new, out, MAX_DELTA_PERCENT)? {
         Some(d) => d.finish(),
         None => Ok(None),
     }
@@ -302,6 +411,75 @@ mod tests {
     }
 
     #[test]
+    fn proven_changed_pages_rebuild_growth_shrink_and_conservative_extra_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let new = dir.path().join("new");
+        let out = dir.path().join("out");
+        let target = dir.path().join("target");
+        db(&base, &[0, 1, 2, 3, 4, 5, 6, 7], 512);
+        for (pages, changed) in [
+            (vec![0, 1, 22, 3, 4, 5, 6, 7, 8], vec![1, 2, 8]),
+            (vec![0, 1, 2, 3], vec![]),
+        ] {
+            db(&new, &pages, 512);
+            let written = from_changed(
+                &new,
+                &out,
+                &changed.into_iter().collect(),
+                100,
+                barca_model::process::Until::done(),
+            )
+            .unwrap()
+            .unwrap();
+            std::fs::copy(&base, &target).unwrap();
+            apply(&out, &target, &delta_for(&written)).unwrap();
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                std::fs::read(&new).unwrap()
+            );
+            std::fs::remove_file(&out).unwrap();
+        }
+        assert!(
+            from_changed(
+                &new,
+                &out,
+                &[4].into(),
+                100,
+                barca_model::process::Until::done()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!out.exists());
+        assert!(
+            from_changed(
+                &new,
+                &out,
+                &[0, 1, 2].into(),
+                50,
+                barca_model::process::Until::done()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!out.exists());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            from_changed(
+                &new,
+                &out,
+                &[0].into(),
+                100,
+                barca_model::process::Until::cancelled(&cancel)
+            ),
+            Err(BarcaError::Cancelled)
+        ));
+        assert!(!out.exists());
+    }
+
+    #[test]
     fn a_delta_carries_only_changed_pages_and_rebuilds_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let (base, new, out, target) = (
@@ -343,9 +521,27 @@ mod tests {
             dir.path().join("out"),
         );
         db(&base, &[0, 1, 2, 3, 4, 5, 6, 7], 512);
-        db(&new, &[0, 11, 12, 13, 4, 5, 6, 7], 512);
+        db(&new, &[0, 11, 12, 13, 14, 15, 6, 7], 512);
         assert!(diff(&base, &new, &out).unwrap().is_none());
         assert!(!out.exists());
+        // The backup a command ends with still sends them: five pages of eight, not eight.
+        let last = Differ::open(&base, &new, &out, Limits::LAST.percent)
+            .unwrap()
+            .unwrap()
+            .finish()
+            .unwrap()
+            .unwrap();
+        assert_eq!(last.pages, 5);
+        db(&new, &[1, 11, 12, 13, 14, 15, 16, 17, 18], 512);
+        assert!(
+            Differ::open(&base, &new, &out, Limits::LAST.percent)
+                .unwrap()
+                .unwrap()
+                .finish()
+                .unwrap()
+                .is_none(),
+            "every page changed: the whole copy"
+        );
         db(&new, &[0, 1, 2, 3], 1024);
         assert!(diff(&base, &new, &out).unwrap().is_none());
     }
@@ -384,9 +580,16 @@ mod tests {
             depth,
             chain_bytes,
         };
-        assert!(!full_needed(None, 10, 1000));
-        assert!(!full_needed(Some(&d(FULL_EVERY - 1, 100)), 10, 1000));
-        assert!(full_needed(Some(&d(FULL_EVERY, 100)), 10, 1000));
-        assert!(full_needed(Some(&d(1, 995)), 10, 1000));
+        let routine = Limits::ROUTINE;
+        assert!(!routine.full_needed(None, 10, 1000));
+        assert!(!routine.full_needed(Some(&d(FULL_EVERY - 1, 100)), 10, 1000));
+        assert!(routine.full_needed(Some(&d(FULL_EVERY, 100)), 10, 1000));
+        assert!(routine.full_needed(Some(&d(1, 995)), 10, 1000));
+        // A command's last backup goes on where a checkpoint would start a new chain.
+        let last = Limits::LAST;
+        assert!(!last.full_needed(Some(&d(FULL_EVERY, 100)), 10, 1000));
+        assert!(!last.full_needed(Some(&d(1, 995)), 10, 1000));
+        assert!(last.full_needed(Some(&d(2 * FULL_EVERY, 100)), 10, 1000));
+        assert!(last.full_needed(Some(&d(1, 1995)), 10, 1000));
     }
 }

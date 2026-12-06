@@ -1425,7 +1425,8 @@ def test_keys_with_no_rows_get_the_bytes_an_encode_of_their_own_gives(tmp_path):
     """#1104: a call's keys with no rows share one empty table, encoded once and copied.
 
     The same node run with every key in one call (one encode, five copies) and with one key
-    per call (`--batch 1`: an encode per key, as before) writes the same bytes for every key.
+    per call (`--batch 1`: an encode per key, as before) writes the same bytes for empty keys.
+    Nonempty keys retain all rows but their default within-key order is not canonical.
     The run reports how many keys were empty and what the split spent in DuckDB's write.
     """
     pytest.importorskip("duckdb")
@@ -1457,7 +1458,16 @@ def test_keys_with_no_rows_get_the_bytes_an_encode_of_their_own_gives(tmp_path):
     together, res = artifacts(tmp_path / "together")
     alone, _ = artifacts(tmp_path / "alone", "--batch", "1")
     assert len(together) == 10 and together.keys() == alone.keys()
-    assert together == alone
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    for key, data in together.items():
+        if key[-1] in "456789":
+            assert data == alone[key]
+        else:
+            rows = pq.read_table(pa.BufferReader(data)).to_pylist()
+            other = pq.read_table(pa.BufferReader(alone[key])).to_pylist()
+            assert sorted(rows, key=lambda row: row["n"]) == sorted(other, key=lambda row: row["n"])
     # Six keys (k4 to k9) have no rows: one table, the same bytes for each.
     empty = {name: data for name, data in together.items() if name[-1] in "456789"}
     assert len(empty) == 6 and len(set(empty.values())) == 1
@@ -1688,7 +1698,7 @@ def test_sort_by_orders_each_key_by_the_declared_columns(tmp_path):
     for path in by_n.values():
         n = pq.read_table(path).column("n").to_pylist()
         assert n == sorted(n) and len(n) == 10
-    # Sorted by m first, where the default (every column, n before m) is not.
+    # Explicit ordering by m first, then n.
     by_m = artifacts(tmp_path / "m", ', sort_by=["m", "n"]')
     for path in by_m.values():
         table = pq.read_table(path)
@@ -1804,3 +1814,50 @@ def test_a_key_whose_input_failed_is_skipped_and_the_rest_of_the_batched_node_ra
     assert fixed.returncode == 0, fixed.stderr
     assert sorted(json.loads(fixed.stdout)["final_output"]) == [f"key=k{i}" for i in range(4)]
     assert (tmp_path / "calls.txt").read_text().splitlines() == ['["k2"]']
+
+
+@pytest.mark.parametrize("library", ["pyarrow", "polars"])
+def test_native_split_profile_and_empty_keys_reach_the_worker(tmp_path, library):
+    import pyarrow.parquet as pq
+
+    constructor = "pa.table" if library == "pyarrow" else "pl.DataFrame"
+    write(
+        tmp_path,
+        f"""
+        import pyarrow as pa
+        import polars as pl
+        from barca import asset, partitions
+
+        @asset(partitions={{"k": partitions(["a", "b", "empty"])}}, batch="all")
+        def rows(k: list[str]):
+            return {constructor}({{"k": ["a", "a", "b"], "value": [9, 2, 7]}})
+    """,
+    )
+    proc = barca(
+        tmp_path,
+        "get",
+        "rows",
+        "pipeline.py",
+        "--json",
+        env=env() | {"BARCA_BATCH_PROFILE": "rows"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    profiles = list((tmp_path / ".barca/profiles").glob("*-rows-*.json"))
+    assert len(profiles) == 1
+    profile = json.loads(profiles[0].read_text())
+    assert profile == {
+        "backend": "native_table_slices",
+        "library": library,
+        "rows": 3,
+        "keys": 3,
+        "empty_keys": 1,
+        "value_buffers_copied": False,
+    }
+    assert f"split profile: {profiles[0]}" in proc.stderr
+    logs = run(tmp_path, "logs", json.loads(proc.stdout)["run_id"]).stdout
+    assert f"split profile: {profiles[0]}" in logs
+    artifacts = key_artifacts(tmp_path, "rows")
+    assert len(artifacts) == 3
+    tables = [pq.read_table(path) for path in artifacts.values()]
+    assert sorted(table.num_rows for table in tables) == [0, 1, 2]
+    assert all(table.column_names == ["k", "value"] for table in tables)

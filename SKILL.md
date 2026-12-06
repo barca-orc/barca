@@ -69,7 +69,8 @@ barca get total pipeline.py --refresh-all         # recompute an asset's whole c
 - Data that changes in place (a blob overwritten at the same path): an asset that reads a
   `@sensor` re-runs when the sensor's returned value changes, so have a sensor return the etag.
   `--dry-run` and `status` assume the sensor returns its last value; before it ever ran, its
-  consumers are `unknown` (reason `sensor_output_unknown`). See `barca docs cache`.
+  consumers are `unknown` (reason `sensor_output_unknown`). `--dry-run --poll-sensors` runs
+  the sensors instead, records nothing, and says `up_to_date`. See `barca docs cache`.
 - A global asset that many partition keys read: `@asset(cutoff=True)` makes what reads it
   depend on the bytes it wrote, so a rerun with unchanged output reruns nothing below it.
   Before it runs, `--dry-run` and `status` report its consumers `unknown` (reason

@@ -71,6 +71,8 @@ pub(crate) struct RunSpec {
     pub(crate) selection: Option<PartitionSelection>,
     pub(crate) batch: barca_service::batch::BatchOverride,
     pub(crate) dry_run: bool,
+    /// `--poll-sensors`: the dry run evaluates the sensors (this machine only).
+    pub(crate) poll_sensors: bool,
     pub(crate) agent: bool,
     pub(crate) fields: Option<Vec<String>>,
     pub(crate) env: Option<String>,
@@ -178,7 +180,10 @@ pub(crate) struct StatsRequest {
 
 /// `barca sql`.
 pub(crate) struct SqlRequest {
+    /// The query, or with `script` the text of the SQL file.
     pub(crate) query: String,
+    /// `-f`: `query` is a file's statements.
+    pub(crate) script: bool,
     pub(crate) files: Vec<PathBuf>,
     pub(crate) limit: Option<usize>,
     pub(crate) json: bool,
@@ -361,6 +366,7 @@ impl Request {
             Cli::Sql {
                 query,
                 files,
+                file,
                 format,
                 limit,
                 all,
@@ -371,7 +377,9 @@ impl Request {
                     server_files("sql", &files, None)?;
                 }
                 Request::Sql(SqlRequest {
-                    query,
+                    // `input::read_sql_file` put the file's text here.
+                    query: query.unwrap_or_default(),
+                    script: file.is_some(),
                     files,
                     limit: (!all).then_some(limit),
                     json: is_json(format),
@@ -574,6 +582,7 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
         no_cascade,
         refresh_all,
         dry_run,
+        poll_sensors,
         agent,
         fields,
         env,
@@ -587,6 +596,7 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
     check_order("get", &args)?;
     check_refresh_words("get", &args)?;
     let queue = queue_place("get", queue, side)?;
+    poll_sensors_here("get", poll_sensors, side)?;
     let mut mode = get_mode(output, expires.as_deref(), format, fields.as_deref())?;
     mode.cached_only = cached_tier(cached_only.as_deref());
     check_signing(&mode, side)?;
@@ -606,6 +616,7 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
             selection,
             batch,
             dry_run,
+            poll_sensors,
             agent,
             fields,
             env,
@@ -677,6 +688,7 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
         partition,
         batch,
         dry_run,
+        poll_sensors,
         output,
         format,
         agent,
@@ -692,6 +704,7 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
     check_order("run", &args)?;
     check_refresh_words("run", &args)?;
     let queue = queue_place("run", queue, side)?;
+    poll_sensors_here("run", poll_sensors, side)?;
     let mode = get_run_mode(output, format, fields.as_deref())?;
     let selection = parse_partition(partition.as_deref())?;
     let (target, files) = split_targets_files(args);
@@ -723,6 +736,7 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
             selection,
             batch,
             dry_run,
+            poll_sensors,
             agent,
             fields,
             env,
@@ -936,6 +950,25 @@ fn queue_place(
         (Some(crate::args::QueueArg::Next), Side::Server) => Ok(QueuePlace::Next),
         (Some(crate::args::QueueArg::Last), Side::Server) => Ok(QueuePlace::Last),
     }
+}
+
+/// `--poll-sensors`: a dry run on this machine runs the sensors itself. A server's dry run
+/// reads what its scheduler polled and starts no poll (a dry run starts nothing there), so
+/// the flag is a usage error with a server rather than silently ignored.
+fn poll_sensors_here(sub: &str, poll_sensors: bool, side: Side) -> Result<(), CliError> {
+    if poll_sensors && side == Side::Server {
+        return Err(CliError::from_prose(
+            ErrorKind::Usage,
+            format!(
+                "error: --poll-sensors evaluates the sensors on this machine, and this `barca \
+                 {sub}` is answered by a barca server, whose dry run reads the sensors as they \
+                 were last recorded there (its scheduler polls them)\nLeave out --poll-sensors \
+                 and read `sensors` in the --json output (each sensor's `observed_at`), or run \
+                 it here with --local (barca docs refresh)."
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// `--batch`, parsed (RFC-0013); a usage error naming the accepted forms when it does not parse.

@@ -6,7 +6,8 @@ benchmark is in [RESULTS.md](RESULTS.md), which also says which of the sections 
 re-measured and which it did not. Absolute times from different machines are not comparable;
 within one pass, the ratios between frameworks are.
 
-Passes: 2026-12-03 (after 0.54.0: the coordinator's peak on a trivial run (#1231); 0.54.0: `barca sql` start-up on a wide project (#1220), the end of a run
+Passes: 2026-12-05 (0.58.1: `barca sql`, a failing query, a listing and a file of statements (#1220));
+2026-12-03 (after 0.54.0: the coordinator's peak on a trivial run (#1231); 0.54.0: `barca sql` start-up on a wide project (#1220), the end of a run
 with a store (#1192, #1160); before #1217: cold status read over a large partition domain (#656),
 batched-step bookkeeping per key (#1192), coordinator memory on a cold full-domain run (#655));
 2026-11-04 (0.39.4 fixed cost per run, incremental budgets, partition sort); 2026-10-28;
@@ -81,6 +82,55 @@ relocated tables (2.2 MB of the sections after this change; not built or measure
 cost of address-space randomisation of the executable, which is not a trade to make for a
 gate; and RELR packing of the records needs glibc 2.36, which the manylinux wheels (glibc
 2.17) cannot assume.
+
+## `barca sql`: a failing query, a listing, a file of statements (2026-12-05, #1220)
+
+The fixture of the section below (`benchmarks/sql_startup/`, parquet keys: 841 nodes, 200 of
+them partitioned at 1,400 keys each, every result cached), generated and filled again on the
+same machine (Ryzen AI MAX+ 395, 32 threads, Linux 7.2, btrfs on NVMe, Python 3.14, duckdb
+2.0.1). "0.57.0" and "after" are both `fast` profile builds (`maturin develop --profile
+fast`), of main at `49c49479` and of this change. Other agents were building throughout: the
+1-minute load average was 22 to 41 during the 0.57.0 column and 12 to 33 during the other.
+Each call is a fresh process; wall seconds, with the user and system CPU of the whole process
+tree in brackets; the median of 5 calls, of 3 for the rows from `show tables` down.
+`bench.py scratch/sqlproj --runs 5 --slow-runs 3 --file`.
+
+| | 0.57.0 | after |
+|---|---:|---:|
+| `select count(*) from big` | 0.23 (0.18 + 0.05) | 0.16 (0.13 + 0.04) |
+| `count(*)` over one partitioned view, 1,400 keys | 1.10 (0.93 + 0.30) | 0.73 (0.66 + 0.18) |
+| one json asset below all 200 partitioned assets | 1.33 (1.11 + 0.22) | 0.84 (0.68 + 0.17) |
+| join of the table and a partitioned view | 0.61 (0.68 + 0.20) | 0.75 (0.82 + 0.24) |
+| `select count(*) from barca.runs` | 0.24 (0.16 + 0.10) | 0.26 (0.15 + 0.12) |
+| `select 1` | 0.13 (0.12 + 0.03) | 0.14 (0.11 + 0.04) |
+| `show tables` | 66.70 (51.37 + 10.69) | 3.97 (3.35 + 0.65) |
+| `select count(*) from information_schema.columns` | not measured | 3.85 (3.33 + 0.57) |
+| `select count(*) from query_table('big')` (a table named at run time) | not measured | 43.38 (37.88 + 5.49) |
+| `select * from bigg` (an unknown view, exit 2) | 81.26 (61.85 + 9.85) | 0.14 (0.11 + 0.04) |
+| `select nope from big` (a SQL error, exit 2) | not measured | 0.16 (0.13 + 0.05) |
+| the first six queries as one `barca sql -f` call | no `-f` | 1.88 (1.79 + 0.50) |
+
+The first six rows did not change: their differences are the load. The six calls of the
+"after" column add up to 2.88 s; as one file they take 1.88 s, since the project is read and
+the process, Python and DuckDB are started once.
+
+- **A query that fails is not run again.** Until now its error was produced by a second run
+  over every view, to list the views that can be read: 280,000 files opened to say that
+  `bigg` is not a view. The error is now the one DuckDB gave over the views the query names,
+  and it lists the project's nodes by name, from the source files that were read already.
+  Which of them have a view takes every node's status (the 3 s below), which an error does
+  not pay for; `barca sql "show tables"` lists them.
+- **`show tables` and the catalog open one file per view.** A query that can only list the
+  views (`show`, a bare `describe`, `information_schema`, `duckdb_*`, `pg_*`, `sqlite_*`) is
+  given a partitioned view it does not name with one of its keys' files: one file opened
+  per view where it was 280,000, and those 280,000 paths are no longer sent to the helper.
+  What is left (`BARCA_TRACE_TIMING=1`, one call): 0.02 s reading the project, 3.1 s deciding every
+  node and which result each view reads (the cache verdicts and partition membership of
+  280,000 keys, then one metadata query per partitioned node), 0.7 s for Python, DuckDB, the
+  views and the query. The first of those is what `barca status` costs on this project.
+- **A query that can read a view it does not name still opens everything** (`query(...)`,
+  `query_table(...)`, `pragma`, `call`, `export`, `attach`, the word `database`): 43 s here.
+  It is the one case left of what every call cost before 0.54.0.
 
 ## `barca sql` start-up on a wide project (2026-12-03, #1220)
 

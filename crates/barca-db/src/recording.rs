@@ -86,9 +86,7 @@ impl Recorded {
              AND COALESCE(run_hash, '') = ?2 AND run_id = ?3 AND status = ?4 LIMIT 1",
             db::BY_NODE_RUN
         );
-        db::prepare(conn, &sql)
-        .await
-        .map(Self)
+        db::prepare(conn, &sql).await.map(Self)
     }
 
     async fn holds(

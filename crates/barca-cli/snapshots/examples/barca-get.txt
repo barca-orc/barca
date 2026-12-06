@@ -49,6 +49,9 @@ Options:
       --dry-run
           Preview cached and planned work; execute nothing and record no run
 
+      --poll-sensors
+          With --dry-run: run the sensors and predict with their values; record nothing (experimental)
+
       --agent
           Print plain structured progress on stderr
 
@@ -103,6 +106,7 @@ Examples:
   barca get total pipeline.py --dry-run    # what would run vs come from cache; no steps execute
   barca get total pipeline.py --dry-run --json   # also `uploads`: results still waiting for the store
   barca get scored pipeline.py --dry-run --json  # partitions.changed: per key, what changed (a dict sensor's new value)
+  barca get total pipeline.py --dry-run --poll-sensors --json   # run the sensors, record nothing: up_to_date, and sensors.nodes[].changed
   barca get total pipeline.py --json       # JSON even in a terminal (the default when piped)
   barca get total pipeline.py --pretty     # summary and artifact path for humans (the default in a terminal)
   barca get total pipeline.py -o path      # only the artifact path, one per line (pipe it to xargs cat)

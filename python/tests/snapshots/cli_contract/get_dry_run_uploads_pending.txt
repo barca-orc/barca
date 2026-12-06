@@ -14,6 +14,7 @@ summary.cached : integer
 summary.unknown : integer
 summary.will_run : integer
 target : string
+up_to_date : boolean
 uploads : object
 uploads.error : string
 uploads.nodes : array

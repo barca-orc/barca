@@ -90,7 +90,7 @@ you have installed.
 | [`tokens`](/reference/cli/tokens/) | `barca tokens bootstrap` | Print a one-use code to connect to a server with --auth token (experimental) |
 | [`list`](/reference/cli/list/) | `barca list [file.py\|dir/ ...] [--groups] [-l N \| --all] [--json]` | List discovered definitions and their deps |
 | [`status`](/reference/cli/status/) | `barca status [target[,target...]] [file.py\|dir/ ...] [--json] [--sample N] [--problems] [--state S,S] [--keys \| --grid \| --key KEY]` | Cache state, last run and artifact shape per node; one partitioned node's keys |
-| [`sql`](/reference/cli/sql/) | `barca sql "<query>" [file.py\|dir/ ...] [--json] [-l N \| --all]` | Query cached results with DuckDB (experimental) (install: uv add 'barca[sql]') |
+| [`sql`](/reference/cli/sql/) | `barca sql ("<query>" \| -f queries.sql) [file.py\|dir/ ...] [--json] [-l N \| --all]` | Query cached results with DuckDB (experimental) (install: uv add 'barca[sql]') |
 | [`state backups`](/reference/cli/state/) | `barca state backups [--json]` | List the metadata backups, local and in the store |
 | [`state restore`](/reference/cli/state/) | `barca state restore [--from N\|NAME\|PATH]` | Put a metadata backup back (the current DB is kept aside) |
 | [`state reset`](/reference/cli/state/) | `barca state reset [--yes]` | Start the metadata DB over (the old one is moved aside) |

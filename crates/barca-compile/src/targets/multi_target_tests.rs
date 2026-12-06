@@ -271,7 +271,14 @@ fn each_target_reports_its_own_outcome() {
     ];
     let outputs: HashMap<String, OutputRef> = [("p.py:check_a".to_string(), oref("a.json"))].into();
     let failures = vec![failure("p.py:left", "boom")];
-    let out = target_outcomes(&dag, &targets, &outputs, &failures, None, &Default::default());
+    let out = target_outcomes(
+        &dag,
+        &targets,
+        &outputs,
+        &failures,
+        None,
+        &Default::default(),
+    );
     assert_eq!(out[0].0, "check_a");
     assert_eq!(out[0].1.status, "success");
     assert_eq!(out[0].1.final_output.as_ref().unwrap().path, "a.json");
@@ -329,6 +336,7 @@ fn dry_run_json_names_one_target_or_lists_several() {
         capacity: 4,
         memory_budget: None,
         partition_selection: None,
+        sensors: None,
     };
     let one = serde_json::to_value(&r).unwrap();
     assert_eq!(one["target"], "a");
@@ -340,6 +348,7 @@ fn dry_run_json_names_one_target_or_lists_several() {
             cached: 1,
             unknown: 0,
         },
+        up_to_date: Some(false),
     };
     r.targets = vec![
         ("b".to_string(), predicted(2)),
@@ -350,8 +359,8 @@ fn dry_run_json_names_one_target_or_lists_several() {
     assert_eq!(
         many["targets"],
         serde_json::json!({
-            "b": {"summary": {"will_run": 2, "cached": 1, "unknown": 0}},
-            "a": {"summary": {"will_run": 0, "cached": 1, "unknown": 0}},
+            "b": {"summary": {"will_run": 2, "cached": 1, "unknown": 0}, "up_to_date": false},
+            "a": {"summary": {"will_run": 0, "cached": 1, "unknown": 0}, "up_to_date": false},
         })
     );
     assert!(many.get("target").is_none());

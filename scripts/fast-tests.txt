@@ -1,26 +1,36 @@
-# The quick Python tests: under about 2 s each, about 20 s in all, across the worker,
-# artifacts, protocol, storage, hashing, decorators and the CLI's errors. Chosen from a timed
-# full run. scripts/check-fast.sh runs them before a push and CI's merge tier runs them on
-# every merge group (.depot/workflows/ci.yml); the full suite runs on a release. One file
-# name per line, relative to python/tests/. test_sql_query_route.py is the exception to the
-# two seconds (about 25 s, a real server per test): it holds the boundary of POST /sql/query,
-# which the merge tier must not let through broken.
+# The merge-tier Python regression selection covers worker startup, artifacts, protocol,
+# storage, hashing, decorators, CLI errors and execution readiness. scripts/check-fast.sh
+# runs the same list before a push; releases run the full suite. One file per line,
+# relative to python/tests/. This is a risk-based selection, not a per-file time limit:
+# server SQL and causal readiness controls take longer than small unit-style files.
+# Measure the whole selection on the intended runner before quoting its elapsed time.
 test_adaptive_executor.py
 test_artifacts.py
+test_batch_key_order.py
+test_batch_slices.py
+test_backup_deferred.py
 test_csv_outputs.py
 test_ctrl_c_worker.py
 test_decorator_arguments.py
 test_decorator_names_not_barcas.py
+test_dry_run_poll_sensors.py
 test_errors.py
+test_first_window_readiness.py
+test_folded_key_readiness.py
 test_get_output_shape.py
+test_group_preparation.py
 test_helper_hashing.py
 test_identity.py
 test_input_parameters.py
+test_key_readiness.py
+test_label_preparation.py
 test_load_windows.py
+test_multikey_preparation.py
 test_protocol_handshake.py
 test_runs_filters.py
 test_run_loop_work.py
 test_runtime.py
+test_sql_catalog_files.py
 test_sql_query_route.py
 test_static_barca_bindings.py
 test_storage.py

@@ -14,18 +14,47 @@ pub(crate) async fn explain_cmd(
     fields: Option<&[String]>,
     partition: Option<&barca_service::selection::PartitionSelection>,
     batch: &barca_service::batch::BatchOverride,
+    poll_sensors: bool,
 ) -> Result<(), barca_service::BarcaError> {
-    let result = barca_service::queries::explain(
-        cfg, targets, file_args, python, policy, label, partition, batch,
-    )
-    .await?;
+    let result = if poll_sensors {
+        barca_service::queries::explain_polled(
+            cfg,
+            targets,
+            file_args,
+            python,
+            policy,
+            label,
+            partition,
+            batch,
+            cancel_on_ctrl_c(),
+        )
+        .await?
+    } else {
+        barca_service::queries::explain(
+            cfg, targets, file_args, python, policy, label, partition, batch,
+        )
+        .await?
+    };
     super::emit(barca_service::report::render_explain(
         &result,
         label,
         mode.into(),
         fields,
     ));
-    Ok(())
+    // A sensor that failed when evaluated: the prediction is printed, with what it could not
+    // decide, and the command ends as a failed step does (exit 1).
+    match result.sensors.as_ref().and_then(|s| s.first_failure()) {
+        Some((node, message)) => Err(barca_service::BarcaError::WorkerFailed(Box::new(
+            barca_service::FailedStep {
+                node: node.to_string(),
+                message: message.to_string(),
+                phase: None,
+                artifact_dir: None,
+                run: None,
+            },
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Print a multi-target run (`barca get|run a,b`) and exit 1 if any target failed.

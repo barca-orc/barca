@@ -25,6 +25,8 @@ pub(super) fn phase_step_count(phase: &Phase) -> usize {
 pub(super) enum Advanced {
     /// Steps were handed to the coordinator: the batch waits for them.
     Loaded,
+    /// The full domain is expanded; key preparation owns the remaining decisions.
+    Domains(Phase),
     /// The next window of the batch's dispatch was handed to the coordinator (`window`).
     Window,
     /// The batch has nothing left to do.
@@ -37,6 +39,7 @@ pub(super) enum Advanced {
 
 /// What preparing the front of a batch came to.
 enum Front {
+    Domains(Phase),
     /// Steps to hand to the coordinator.
     Load {
         phase: Phase,
@@ -86,13 +89,17 @@ async fn prepare<'p>(
         if session.state.transfer_error.is_some() {
             return Ok(Front::Stopped);
         }
-        let Some((phase, recompute)) = selected else {
+        let Some(selected) = selected else {
             // An input to compute again was queued in front: whether this batch may do that
             // now is the run loop's to say (`held_by_recovery`).
             if matches!(batch.queue.front(), Some(Work::Recompute(_))) {
                 return Ok(Front::Again);
             }
             continue;
+        };
+        let (phase, recompute) = match selected {
+            select::Selected::Run(phase, recompute) => (phase, recompute),
+            select::Selected::Domains(phase) => return Ok(Front::Domains(phase)),
         };
         let recovered = recover_phase_inputs(
             session,
@@ -120,12 +127,24 @@ async fn prepare<'p>(
         } = plan_calls(
             &prepared.dag,
             &session.request.options.batch,
-            &phase,
+            CallPreparation {
+                phase: &phase,
+                running,
+                streamed: batch
+                    .fragment
+                    .as_ref()
+                    .filter(|_| batch.streamed_calls && !batch.strict_validation && !recompute)
+                    .map(|(base, _)| *base),
+                closed_groups: if !recompute && !batch.strict_validation {
+                    &batch.closed_groups
+                } else {
+                    &[]
+                },
+            },
             session.request.python,
             &mut session.state.next_call,
             &session.started.cancel,
             session.request.frontend.labels,
-            running,
         )
         .await;
         if session.started.cancel.is_cancelled() {
@@ -239,6 +258,7 @@ pub(super) async fn advance<'p>(
             recompute,
             phase_idx,
         } => (phase, provided, calls, deferred, recompute, phase_idx),
+        Front::Domains(phase) => return Ok(Advanced::Domains(phase)),
         Front::Done => return Ok(Advanced::Done),
         Front::Again => return Ok(Advanced::Again),
         Front::Stopped => return Ok(Advanced::Stopped),
@@ -336,6 +356,17 @@ fn load_window(
     );
     if batch.windows.is_empty() {
         batch.provided = HashMap::new();
+    }
+    if let Some(watched) = &batch.track_nodes {
+        for (tag, base) in &tags {
+            if watched.contains(base) {
+                for &item in coord.items_of(*tag) {
+                    batch
+                        .key_loads
+                        .push((base.clone(), coord.item(item).step_id.display()));
+                }
+            }
+        }
     }
     batch.loaded(tags);
 }

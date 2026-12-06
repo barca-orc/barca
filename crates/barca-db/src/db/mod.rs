@@ -44,6 +44,7 @@ pub mod materializations;
 pub mod notifications;
 mod online_backup;
 pub mod packs;
+mod page_copy;
 mod partition_keys;
 pub(crate) mod pins;
 mod read_activity;
@@ -57,6 +58,11 @@ pub mod schema;
 pub(crate) mod sink_publications;
 mod snapshots;
 mod wal;
+mod wal_pages;
+pub use page_copy::{
+    BackupSource, ChangedBackup, PageCopyBase, copy_changed_backup, release_backup_leases,
+    rollover_backup,
+};
 pub use wal::{WAL_THRESHOLD_BYTES, WalCheckpoint, maintain_wal};
 mod stats;
 mod ticks;
@@ -130,7 +136,7 @@ pub use schedule::{
 use schema::{has_column, has_index, initialized};
 pub use schema::{init_db, init_db_as, probe_metadata};
 pub use schema::{init_locked, init_schema};
-pub use snapshots::copy_for_backup;
+pub use snapshots::{BackupCopy, clear_backup_staging, copy_for_backup, copy_for_backup_tracked};
 pub use snapshots::{DbSnapshot, ReadView};
 pub use stats::{AssetRunEntry, AssetStats, get_asset_stats, recent_durations};
 use stats::{IN_LIST_CHUNK, KEY_ROWS, avg_elapsed_on, partitioned_avg_elapsed_on};
@@ -681,6 +687,9 @@ fn close_kept(which: impl Fn(&str) -> bool) {
         else {
             continue;
         };
+        // A retained backup reader otherwise becomes the last open SQLite connection,
+        // so closing OWNED cannot fold the log at command exit or before GC measures it.
+        page_copy::release_backup_leases(&path);
         let entry = OWNED.lock().unwrap().remove(&path);
         drop(entry);
         release(&lock);
@@ -1183,6 +1192,7 @@ pub(crate) fn held_file(path: &Path) -> std::io::Result<std::sync::Arc<fs::File>
 pub async fn fold_log(db_path: &str) -> Result<(), BarcaError> {
     {
         let (_db, conn) = connect(db_path).await?;
+        page_copy::release_backup_leases(db_path);
         // The lock keeps every writer out, not a [`ReadView`]: a reader in the middle of a
         // query holds the log until the query ends, so a busy checkpoint (and only that) is
         // tried again for a moment. Each try answers at once: SQLite's own wait sleeps on
@@ -1473,6 +1483,22 @@ pub async fn open_conn_within(
 /// Fold the write-ahead log into the main database file (`PRAGMA wal_checkpoint(TRUNCATE)`).
 /// No other connection may be open on the file.
 pub async fn checkpoint(conn: &libsql::Connection) -> Result<(), BarcaError> {
+    let mut databases = conn
+        .query("PRAGMA database_list", ())
+        .await
+        .map_err(|e| BarcaError::Db(format!("failed to locate checkpoint database: {e}")))?;
+    while let Some(row) = databases
+        .next()
+        .await
+        .map_err(|e| BarcaError::Db(format!("failed to locate checkpoint database: {e}")))?
+    {
+        if row.get::<String>(1).ok().as_deref() == Some("main")
+            && let Ok(path) = row.get::<String>(2)
+        {
+            page_copy::release_backup_leases(&path);
+        }
+    }
+    drop(databases);
     if checkpoint_once(conn).await? {
         return Err(checkpoint_busy());
     }

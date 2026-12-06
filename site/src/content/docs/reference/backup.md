@@ -32,16 +32,53 @@ variable overrides TOML. Values are positive whole seconds, optionally suffixed 
 compound, overflowing or unknown durations, and non-string TOML values, are usage errors
 (exit 2). Restart the server after changing the setting.
 
-A checkpoint of a run is two parts. The copy (and its hash) is taken between two writes of
-the run's rows and may take 60 s. Its upload then runs beside the run, which goes on recording
-steps, and may take 10 minutes; no other checkpoint starts while one uploads. Up to 0.53 both
-parts shared 10 s during which nothing was recorded, so a database whose copy did not upload
-in that time never had a checkpoint in the store, and the backup at the end sent all of it.
+### Return before the final backup
+
+Opt in with `[remote] defer_backup = true` or `BARCA_DEFER_BACKUP=true` (experimental,
+default `false`). After a successful local `get` or `run` has recorded its result and
+confirmed its artifact uploads, it writes a durable backup request and returns without
+taking or uploading the final metadata copy. An in-flight checkpoint is stopped; completed
+local copies remain retryable. The request is retried before the next local pipeline
+command records its own run row or starts its workers, even if it disables deferral. A no-op
+follow-up may skip its own backup, so the earlier snapshot must not contain it as running.
+The next command may wait for the earlier backup. There is no background daemon: if no later pipeline command
+runs, the deferred backup stays on this machine. Inspection commands and dry runs do not
+retry it. Server-owned runs retain their existing cadence and shutdown backup.
+
+Failures and cancelled runs use the usual final backup. A failed/cancelled retry keeps its
+request. Requests coalesce per source ledger; completing an older request cannot clear a
+newer one. Reset/restore records the moved ledger's alternate name before moving it, so a
+request cannot be acknowledged against its replacement. A pre-restore file with a pending
+request is preserved under a unique name rather than overwritten by another restore.
+Deleting the source ledger manually can make its request impossible to complete.
+
+The environment variable overrides TOML and accepts `true`/`false`, `yes`/`no`, `on`/`off`
+or `1`/`0`, case-insensitively. Other values and non-boolean TOML values are usage errors
+(exit 2). The successful command prints a deferral notice on stderr; its existing JSON
+result describes the completed computation and artifact publication, not a confirmed
+metadata backup. Requests contain source paths and run ids, not credentials, in
+`.barca/backups/.deferred-db-<device>-<inode>.json` (inside the named environment when used).
+
+### Checkpoint copies
+
+A checkpoint of a run is a copy of the database and its upload. Both run beside the run,
+which goes on recording steps; together they may take 11 minutes, and no other checkpoint
+starts while one is under way. The copy is of the database as it was at one moment (see "What
+a backup is"), so a result recorded while it is taken is in the next checkpoint, not in half
+of this one. Up to 0.57 the run recorded nothing while a copy was taken, the copy had 60 s,
+and every commit beside it started it again at page one (`[barca] metadata backup restarted 1
+time(s)`): the run's own bookkeeping commits at each phase it prepares, and so does every
+other barca command on the project, so on a database of gigabytes, whose copy takes longer
+than a phase, no checkpoint reached the store and the backup at the end sent all of it. Up to
+0.53 the copy and the upload shared 10 s.
 When the last step has finished and the run still waits for the store to confirm 1000 uploads
 or 256 MiB, one more checkpoint is taken at once, whatever the interval (not with `off`): its
 upload runs beside the artifact uploads, so the backup at the end has little left to send. A
-checkpoint still uploading when the run has recorded everything is stopped, and the backup at
-the end replaces it.
+checkpoint still under way when the run has recorded everything is waited for, and the backup
+at the end then sends the pages that changed since it (stderr says `still backing up the
+metadata DB` every few seconds meanwhile). Up to 0.57 it was stopped and what it had uploaded
+was thrown away: the backup at the end sent those pages again, or the whole database. A
+cancelled run stops it, as does a server's run, whose backups are the server's.
 
 Server timer ticks, recorder checkpoints and the end of server-owned runs share one limit
 before copying, hashing or uploading. Attempts consume the interval even on failure; skipped
@@ -55,11 +92,14 @@ a final backup, and graceful shutdown retains its bounded backup budget.
 A completed served run can be recorded locally without yet being in the remote metadata
 backup. Standalone final backups retain the behavior described above.
 
-Each backup still copies and hashes the whole database on this machine, but from 0.52 it
-uploads only the pages that changed since the newest backup the store holds
-("Changed pages" below): a run that changed a few rows uploads kilobytes, not the database. A
-whole copy is still uploaded for the first backup, after many changes, and every 21st backup.
-Five local copies, each the whole database, occupy five times its size in addition to the live
+From 0.58, consecutive checkpoints in one process can clone the last local snapshot and
+copy and checksum only committed changed pages. The first checkpoint after a restart, lost
+WAL evidence, or an unsupported filesystem retains the full-copy fallback. From 0.52,
+uploads send only pages changed since the newest backup the store holds ("Changed pages"
+below). A whole copy is still uploaded for the first backup, after many changes, and at the
+end of a long chain of changed-page backups.
+Five local copies each represent the whole database; filesystem clones may share unchanged
+blocks. Without that sharing they occupy five times its size, in addition to the live
 database, WAL and temporary copy (a sixth is kept while none of the five newest has been
 uploaded: the newest one the store holds). A longer interval increases the recovery window.
 
@@ -71,11 +111,18 @@ A backup whose bytes would equal the newest one is not taken. None is taken unde
 
 ## What a backup is
 
-SQLite normally copies 64 pages per read transaction. Writes and checkpoints can proceed
-between batches and while the private copy is hashed. A concurrent commit can restart the
-copy. Barca logs the restart count and, after three restarts, copies the remaining database
-in one step outside Barca's metadata lock. That step can hold off a checkpoint until it
-finishes. Deadlines are checked between SQLite calls. The published copy has the source
+The copy is taken with SQLite's online backup, a few megabytes at a time, inside one read
+transaction: it is the database as it was when the copy began, with every commit up to then
+and none after. Commits go on beside it, from the run and from any other process, and none
+of them touches or restarts it. While it is read, SQLite cannot fold its write-ahead log
+(`metadata.db-wal`) past that moment, so the log grows by what is committed meanwhile and is
+folded after the copy; a server whose once-a-minute fold of the log meets a copy says so in
+`GET /health` (`metadata_wal.blocker`: `active reader in this process: metadata backup`). Deadlines are checked between SQLite calls. A database that is not in WAL mode
+(barca's own always is) has no such snapshot: its copy is restarted by a commit, logged as
+`metadata backup restarted N time(s)`, and after three restarts taken in one step.
+A backup that was killed leaves what it had staged in the backup directory (the directory of
+its unfinished copy, as large as the database); the next backup of the database removes it.
+The published copy has the source
 database's file permissions. It is written
 locally first, to `.barca/backups/<name>.db` (for a named environment
 `.barca/envs/<env>/backups/`), named like `2026-10-14T18-02-11.482Z-3f9a1c2e.db`: the UTC time
@@ -96,7 +143,9 @@ wrote; such a backup is still listed and restored, with no host). Then both file
 uploaded to `<uri>/<env>/state/backups/` (one `python -m barca._state backup` per backup), the
 database either whole as `<name>.db` or as its changed pages, `<name>.pages`. Each
 place keeps the five newest backups, pruned after a successful write; only files named like a
-backup are ever removed. In the store, a kept backup stored as changed pages also keeps the
+backup are ever removed by pruning. Before a local copy, barca also removes its named
+staging files and staging directories carrying its ownership marker. Unmarked legacy
+`.tmp*` directories and unrelated temporary files are left alone. In the store, a kept backup stored as changed pages also keeps the
 backup it was taken against, and that one's, down to a whole copy. In the store, the newest backup of every *other* host and project
 directory taken in the last week is kept as well (at most five of those), so a second machine
 writing to the prefix cannot rotate out the first one's last backup. At the end of a run stderr says
@@ -104,17 +153,31 @@ writing to the prefix cannot rotate out the first one's last backup. At the end 
 for changed pages, `[barca] backed up the metadata DB (604 MB; sent 41 KB of changed pages) to
 <uri>/<env>/state/backups/<stem>.pages in 2.10s`.
 
+New backup digests carry the algorithm prefix `sha256-pages-v1:`. Restore checks
+such a digest by reading every page of the restored database and rebuilding its SHA-256
+page-tree root, independently of any local checksum index. This applies to whole copies
+and rebuilt changed-page chains. A mismatch or unknown algorithm prefix refuses that copy
+before replacing the current database. Existing unprefixed SHA-256 sidecars remain readable.
+
+The first local copy builds a page checksum index. Within the same process, later copies
+clone the immutable local backup and read only the validated committed WAL frames and
+changed pages. A missing/reset WAL prefix, changed base or unusable index takes a full
+online copy instead; a filesystem without copy-on-write cloning uses that path too.
+The disposable index is `.barca/backups/.backup-page-index/` (inside the environment's
+backup directory for a named environment). A large retained WAL is checkpointed before
+publication only while its snapshot boundary can be proved; a competing commit invalidates
+rollover evidence. Restarting a command rebuilds the process-local evidence.
+
 ### Changed pages
 
 The local copies in `.barca/backups/` are always whole. The store gets the whole copy when it
 holds no earlier backup of this machine's, and otherwise the pages that differ between the
-newest local copy whose upload the store confirmed and the new one (SQLite pages, compared
-byte for byte), in `<name>.pages`, with a
+newest local copy whose upload the store confirmed and the new one (SQLite pages), in `<name>.pages`, with a
 sidecar whose `delta` object says how to rebuild the database:
 
 ```json
-{"run_id": "7f30b3e9", "rows": 413, "digest": "<sha256 of the whole database>", "...": "...",
- "delta": {"base": "2026-10-14T18-01-10.907Z-3f9a1c2e.db", "base_digest": "<sha256>",
+{"run_id": "7f30b3e9", "rows": 413, "digest": "<sha256-pages-v1:root>", "...": "...",
+ "delta": {"base": "2026-10-14T18-01-10.907Z-3f9a1c2e.db", "base_digest": "<sha256-pages-v1:root>",
            "page_size": 4096, "pages": 9, "size_bytes": 633339904, "depth": 1,
            "chain_bytes": 36940}}
 ```
@@ -130,10 +193,18 @@ and `chain_bytes` their total size. A whole copy is uploaded instead when:
   local copy is kept until a newer one is confirmed. Up to 0.53 the comparison was with the
   previous copy, uploaded or not, so after one failed upload the next backup sent the whole
   database again;
-- more than a quarter of the database's pages changed;
-- the previous backup is already 20 changed-page backups from a whole copy, so restore applies
-  at most 20;
+- more than half of the database's pages changed (a quarter up to 0.57: one from-scratch run
+  of 144,761 steps changed 52% of the pages of a 1.9 GB database, and 19 to 32% between two
+  checkpoints 10 to 50 s apart, so most backups of a busy run were whole copies);
+- the previous backup is already 20 changed-page backups from a whole copy;
 - the changed pages since the last whole copy would add up to more than the database.
+
+The backup a command ends with is the one the command waits for, so its limits are wider and
+the whole copy that starts a new chain is left to a checkpoint, which uploads beside a run: it
+sends changed pages up to nine tenths of the database's pages, on a chain of up to 40, whose
+changed pages may add up to twice the database. Restore therefore applies at most 40
+changed-page backups and downloads the whole base plus at most twice the restored database's size in changed pages. If the database has shrunk, that base can be larger than the
+restored database.
 
 Comparing pages reads the new local copy and the one it is compared with once more, on top of the whole copy
 and its hash.

@@ -555,3 +555,48 @@ async fn outside_a_server_a_budgeted_pass_may_vacuum() {
         "{done:?}"
     );
 }
+
+#[tokio::test]
+async fn the_breakdown_names_every_table_with_its_rows_indexes_and_free_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.db");
+    let path = path.to_str().unwrap();
+    db::isolate_thread();
+    db::init_db(path).await.unwrap();
+    exec(path, &rows_sql(1, 300, "p.py:a", "NULL, 0")).await;
+    let before = breakdown(path).await.unwrap();
+    let results = &before.tables[0];
+    assert_eq!(results.table, "materializations", "{:?}", before.tables);
+    assert_eq!(results.rows, 300);
+    // 300 rows of 30,000 bytes each, in the table's own pages and not in its indexes.
+    assert!(results.bytes > 300 * 30_000, "{results:?}");
+    assert!(
+        results.index_bytes > 0 && results.index_bytes < results.bytes / 10,
+        "{results:?}"
+    );
+    assert!(
+        before
+            .tables
+            .iter()
+            .any(|t| t.table == "runs" && t.rows == 0)
+    );
+    // Every page is a table's, an index's or free: the parts are the file (and its log,
+    // which holds what is not folded into it yet).
+    let parts: u64 = before.tables.iter().map(|t| t.bytes + t.index_bytes).sum();
+    assert!(
+        parts + before.free_bytes <= before.file_bytes + before.wal_bytes,
+        "{before:?}"
+    );
+    assert!(parts > 300 * 30_000);
+
+    exec(path, "DELETE FROM materializations WHERE id <= 200").await;
+    let after = breakdown(path).await.unwrap();
+    let results = after
+        .tables
+        .iter()
+        .find(|t| t.table == "materializations")
+        .unwrap();
+    assert_eq!(results.rows, 100);
+    // The deleted rows' pages are free, and still in the file.
+    assert!(after.free_bytes > 200 * 30_000, "{after:?}");
+}

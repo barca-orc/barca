@@ -18,7 +18,10 @@ failure is one ``error: ...`` line on stderr and exit 1.
       With ``<pages>`` (the pages of ``<db>`` that changed since the base its
       ``<pages-sidecar>`` names, #1160), those are uploaded as ``<name>.pages`` with
       ``<pages-sidecar>`` instead, when the store holds that base with the digest the sidecar
-      expects; otherwise the whole ``<db>`` is. ``form`` says which, ``bytes`` its size.
+      expects; otherwise the whole ``<db>`` is. For a versioned digest, a missing base
+      instead returns ``{"form": "needs_full", "bytes": 0, "others": []}`` without writing:
+      Rust verifies the whole copy and retries without pages. ``form`` says which,
+      ``bytes`` its size.
       -> {"uploaded": name, "form": "db" | "pages", "bytes": n, "removed": [names],
           "others": [{"name", "host", "project"}]}
   list <dir>
@@ -214,6 +217,12 @@ def backup(
         form, sent, side = "pages", _size(pages), pages_sidecar
         _storage.put_file(pages, _join(dir_uri, _pages_name(name)))
     else:
+        # Rust must independently verify a versioned root before a whole-copy upload.
+        # Ask it to retry without pages; publish nothing on this response.
+        if pages and pages_sidecar:
+            current = json.loads(Path(sidecar).read_text())
+            if ":" in str(current.get("digest", "")):
+                return {"form": "needs_full", "bytes": 0, "others": []}
         form, sent, side = "db", _size(db), sidecar
         _storage.put_file(db, _join(dir_uri, name))
     _storage.put_file(side, _join(dir_uri, _sidecar_name(name)))

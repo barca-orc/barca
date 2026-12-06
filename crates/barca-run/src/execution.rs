@@ -52,6 +52,7 @@ mod drive;
 mod finalize;
 mod frontier;
 mod in_flight;
+mod key_prep;
 mod open;
 mod phase;
 mod prepare;

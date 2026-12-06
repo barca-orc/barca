@@ -442,6 +442,9 @@ async fn upload_receipts_preserve_worker_hashes_and_fill_ordinary_outputs() {
         receipts: ReceiptLog::default(),
         plan: tokio::sync::watch::channel(None).0,
         stop: CancellationToken::new(),
+        abort: Some(CancellationToken::new()),
+        // A task that never ran: its sender is gone.
+        rows_done: Some(tokio::sync::oneshot::channel().1),
         early: Arc::default(),
         wake: None,
         task: Some(tokio::spawn(async {})),
@@ -768,8 +771,9 @@ async fn the_checkpoint_backs_up_new_progress_and_retries_an_outage() {
 
 /// #1192: the upload of a checkpoint's copy goes on beside the recorder's writes. The
 /// recorder used to wait for it, 10 s at most, with every finished step unwritten
-/// meanwhile and the upload of a large database stopped at each checkpoint. The end of
-/// the run stops an upload still under way, and its copy stays for the next backup.
+/// meanwhile and the upload of a large database stopped at each checkpoint. A checkpoint
+/// that is stopped while it uploads (a cancelled run, a server's run: `InFlight::stop`)
+/// leaves its copy for the next backup.
 #[tokio::test]
 async fn rows_are_written_while_a_checkpoint_uploads_and_the_end_stops_the_upload() {
     let dir = tempfile::tempdir().unwrap();
@@ -839,6 +843,123 @@ async fn rows_are_written_while_a_checkpoint_uploads_and_the_end_stops_the_uploa
     .unwrap();
     assert!(matches!(taken.upload, Some(Ok(_))), "{taken:?}");
     assert!(!backups_in(&dir.path().join("store")).is_empty());
+}
+
+/// #1272: a checkpoint still uploading when the run has recorded everything is not stopped.
+/// The recorder is done at once, so the run's last rows are written without waiting for the
+/// store, and the checkpoint goes on until the store confirmed it: the backup at the end of
+/// the run then sends the pages that changed since, not the copy again. Stopping it threw
+/// away what it had uploaded, and with no earlier copy close enough the whole database went
+/// up at the end.
+#[tokio::test]
+async fn a_checkpoint_under_way_at_the_end_of_a_run_is_waited_for_and_the_last_backup_is_its_delta()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, python) = backup_test_config(&dir);
+    db::init_db(&cfg.db_path).await.unwrap();
+    // A megabyte of history, so one more row is a few pages of many.
+    {
+        let _g = db::db_guard().await;
+        let (_db, conn) = db::open_conn(&cfg.db_path).await.unwrap();
+        conn.execute("CREATE TABLE pad AS SELECT randomblob(1048576) AS b", ())
+            .await
+            .unwrap();
+    }
+    db::create_run(&cfg.db_path, "r1", "get", "[]", None, Some(2))
+        .await
+        .unwrap();
+    std::fs::write(dir.path().join("slow"), b"").unwrap();
+    let recorder = StepRecorder::start_with_intervals(
+        cfg.db_path.clone(),
+        "r1".into(),
+        Some(BackupCheckpoints {
+            python: python.clone(),
+            cfg: cfg.clone(),
+            cancel: CancellationToken::new(),
+        }),
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_millis(100),
+    );
+    recorder.record(Fixture::new().row("f.py:a"));
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !dir.path().join("attempts").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no checkpoint began to upload");
+    let store = dir.path().join("store");
+    let stopping = std::time::Instant::now();
+    let checkpoint = recorder.finish_keeping_checkpoint().await.1.unwrap();
+    assert!(
+        stopping.elapsed() < std::time::Duration::from_secs(10),
+        "the recorder waited {:?} for the checkpoint's upload",
+        stopping.elapsed()
+    );
+    assert!(checkpoint.under_way());
+    assert!(backups_in(&store).is_empty());
+    // The run's last rows, written beside the upload.
+    db::create_run(&cfg.db_path, "r2", "get", "[]", None, Some(1))
+        .await
+        .unwrap();
+    std::fs::remove_file(dir.path().join("slow")).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), checkpoint.wait())
+        .await
+        .expect("the checkpoint did not end");
+    assert_eq!(
+        backups_in(&store).len(),
+        1,
+        "the checkpoint is in the store"
+    );
+    let taken = barca_store::backup::take(
+        &python,
+        &cfg,
+        Some("r1"),
+        barca_model::process::Until::done(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(taken.upload, Some(Ok(_))), "{taken:?}");
+    let sent = taken.sent.expect("an upload");
+    assert_eq!(
+        sent.base.as_deref(),
+        backups_in(&store).first().map(String::as_str),
+        "the last backup is the pages that changed since the checkpoint"
+    );
+    assert!(
+        sent.bytes < taken.size_bytes / 4,
+        "{sent:?} of {}",
+        taken.size_bytes
+    );
+    // A checkpoint that is stopped instead of waited for sends nothing.
+    let objects = || std::fs::read_dir(&store).unwrap().count();
+    let held = objects();
+    std::fs::write(dir.path().join("slow"), b"").unwrap();
+    let attempts = std::fs::read_to_string(dir.path().join("attempts")).unwrap();
+    let recorder = StepRecorder::start_with_intervals(
+        cfg.db_path.clone(),
+        "r1".into(),
+        Some(BackupCheckpoints {
+            python,
+            cfg: cfg.clone(),
+            cancel: CancellationToken::new(),
+        }),
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_millis(100),
+    );
+    recorder.record(Fixture::new().row("f.py:part[k=1]"));
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while std::fs::read_to_string(dir.path().join("attempts")).unwrap() == attempts {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no second checkpoint began to upload");
+    let checkpoint = recorder.finish_keeping_checkpoint().await.1.unwrap();
+    let stopping = std::time::Instant::now();
+    checkpoint.stop().await;
+    assert!(stopping.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(objects(), held, "a stopped checkpoint reached the store");
 }
 
 /// #1192: when a run's steps are done and it waits for its uploads, it asks for a

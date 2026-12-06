@@ -8,7 +8,170 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- Native Arrow/Polars batch results with string/integer dimensions now use their native Parquet writer; existing cached artifacts remain readable, but recomputed bytes and schema metadata can differ from DuckDB output.
+
+- **Batched tables sort by partition key only (#1192).** New results no longer sort every
+  value column or rewrite each key to impose that order. This matches individual partition
+  execution. Row order can affect artifact bytes and content-based invalidation; use
+  `sort_by=["column", ...]` to request a stable total order within each key. Existing cached
+  artifacts remain readable.
+
+- **`barca gc` packs small results by default (#1218).** `[cache] pack_small` is now `true`
+  unless set: in a project with no artifact store and no server, `barca gc`, and the check
+  after a `get` or `run` that computed something (and under `barca serve`) once an asset has
+  1,000 of them recorded for a minute, moves the JSON and pickle results of a partitioned
+  asset's keys that are at most 16 KiB into pack files (0.57.0 shipped this off by default).
+  **To keep one file per result: `pack_small = false` under `[cache]` in `barca.toml`, or
+  `BARCA_CACHE_PACK_SMALL=0`.** Nothing is computed again and every command reads a packed
+  result; what changes is that a result's recorded place (`barca status`, `barca history`,
+  `barca.materializations`, the server's `artifact_path`) can be
+  `<pack>#<offset>+<length><ext>` instead of a file, and the path `barca get` prints for one
+  is a copy under `.barca/sql-cache/unpacked/`. With a store or a server configured nothing
+  is packed, as before. Going back: 0.57 and 0.58 read a packed project (seen with 0.57.0);
+  0.56 and earlier compute packed results again and their `barca gc --max-size off` deletes
+  the packs, and nothing unpacks, so set `pack_small = false` first in a project that may go
+  back that far. Measured on 2 assets of 20,000 keys with a 20-byte result each (btrfs,
+  NVMe): 40,000 files and 157 MB become 10 files and 6.1 MB in a `barca gc` of 5.0 s, with a
+  cached `barca get` (0.1 s) and reading one value (0.06 s) unchanged; without `barca gc`,
+  the first command that computes something a minute after such a run packs them and took
+  3.1 s where it takes 0.85 s with packing off, once. Also fixed, found by running the test
+  suite with the default on: with packing on (opted into on 0.57.0), `barca serve` started
+  in a project with no metadata database left an empty one behind at startup and then
+  refused every run with "the metadata DB ... is empty (0 bytes)".
+
+- **A run excludes keys blocked by failed inputs from `steps[].partitions.total` (#1192).**
+  Previously those keys were excluded only when the failure was known before the reader was
+  prepared; failures discovered after loading the reader left them in the count. The count
+  now follows the same rule in both cases. Consumers must allow it to be smaller than the
+  declared partition domain after an upstream failure; it describes this run's report.
+
+### Features
+
+- **A dry run can evaluate sensors: `--dry-run --poll-sensors` (#1160, experimental).**
+  `barca get|run --dry-run` still assumes recorded sensor values by default. The opt-in runs
+  sensors on workers and predicts from their returned values, without computing assets or
+  tasks. Sensor artifacts use a scratch directory; no observations, runs, logs, estimates,
+  read stamps, transfers or backups are recorded, and `.barca` is left unchanged. A sensor's
+  own side effects remain its own.
+  Dry-run JSON gains `up_to_date` (also per target) and, when sensors exist, `sensors` with
+  evaluated/recorded values, changes, failures, observation times and evaluation cost. A
+  failed or timed-out sensor leaves its readers `unknown` with reason `sensor_failed`,
+  including tasks and forced refreshes; the prediction is printed before exit 1. With a
+  server, polling is a usage error (exit 2); the ordinary dry run reports recorded values.
+  `barca status` has no polling flag. `barca docs refresh`, "Evaluating the sensors".
+
+### Performance
+
+- **Aligned readers prepare from their own settled keys (#1192).** Static, derived and
+  inherited reader domains can start from the producer's first window, including readers of
+  partitioned sensors and Manual/cutoff assets and ordinary chains below them. Count-cut
+  calls consume actual cache misses in domain order across loads; fixed groups coalesce
+  their selected members and retain one `all` call across windows. Strict ungrouped keys
+  must prove cached or blocked before any reader call; label grouping validates every
+  selected miss before any call, without waiting for unselected producer keys. Failed keys
+  are excluded before calls form, including failures through folded intermediates. Open
+  per-key preparation fragments are bounded by worker capacity. Whole-result reads retain
+  their completeness checks: a `collect()` waits for all keys it reads and no unrelated
+  step; `partitions_from(<partitioned step>)` inherits the domain and can read key for key.
+  Missing-input recovery, cancellation, progress and artifact reuse retain their contracts.
+
+- Split already grouped native batch tables into views sharing their value buffers; encode absent keys once per call.
+
+## 0.58.1 (2026-12-06)
+
+### Features
+
+- **`barca sql -f queries.sql` runs a file of statements in one call, and a query that fails or
+  lists the views no longer opens every file (#1220).** `-f` runs every statement of a SQL
+  file (`-` is stdin) in order, in one process and one DuckDB, so a temporary table one
+  statement makes is there for the next and the project is read once: six queries that take
+  2.9 s as six calls take 1.9 s as one file. `--json` prints one document, `{statements,
+  statements_total, failed, error}`, with one entry per statement that ran (the document of
+  that query alone, with its SQL as `statement`). The first statement that fails ends the
+  command with that query's exit code, after the results of the ones before it are printed;
+  the ones after it do not run. With `-f` no query is typed, so every positional argument is a
+  Python file. A query that fails is no longer run a second time over every view to list
+  them: the error lists the project's nodes by name (`show tables` lists the views), and on a
+  project of 840 nodes, 200 of them partitioned at 1,400 keys each, an unknown view is
+  answered in 0.14 s where it took 81 s. `show tables`, a bare `describe` and the catalog
+  (`information_schema`, `duckdb_views()`) open one file per view where they opened one per
+  partition key: 4.0 s where it took 67 s, 3 s of it deciding the state of every node. For a
+  partitioned view such a query does not name, the catalog's columns are those of one key's
+  result. A query that can read a view it does not name (`query_table(...)`, `pragma`, `call`,
+  `export`, `attach`) still opens every file (43 s there). There is no interactive prompt, and
+  nothing is kept between two calls (`barca docs sql`, "What a query opens" and "Several
+  queries in one call").
+
 ### Bug Fixes
+
+- SQL catalog queries expose one result's columns for unnamed remote and packed views,
+  as for local loose files. SQL script JSON errors match the stderr error message, and
+  the generated script schema includes nullable success/parse-failure fields (#1279).
+
+### Documentation
+
+- Update the documentation site to Starlight 0.43.2 with Node prerendering and adjusted menu/sidebar styling.
+
+## 0.58.0 (2026-12-06)
+
+### Breaking
+
+- **New metadata backup digests use `sha256-pages-v1:` (#1272).** Restore new changed-page
+  chains with this version of barca or newer; older versions expect whole-file SHA-256.
+  Existing backups remain readable. The digest field remains a string.
+
+### Features
+
+- **Opt in: return before the final metadata backup (#1272).** `[remote] defer_backup = true`
+  (`BARCA_DEFER_BACKUP=true`, experimental, off by default) records a durable request after
+  a successful local run has recorded results and uploaded its artifacts. The next local
+  pipeline command retries it before starting workers; no background daemon is started.
+  Failed uploads and cancelled retries retain the request. Reset/restore preserves its
+  source ledger, and an older completion cannot clear a newer request. Failed/cancelled
+  runs and server-owned runs retain their existing backup behavior. `barca docs backup`.
+
+- **`barca gc --json` says what the metadata database is made of (#1272).** A new `metadata`
+  array has one entry per environment: the file, its log and its free pages in bytes, the
+  share the database may use (`allowance_bytes`), and every table, largest first, with the
+  bytes of its rows, the bytes of its indexes and its row count, read from SQLite's own page
+  accounting. `prune` says in words how it is made smaller (`barca gc` trims it to
+  `[cache] metadata_max_size`; there is no command that deletes chosen runs).
+  `barca gc --dry-run --json` reports it and changes nothing. Reading it takes every page of
+  the database once, so only the JSON output computes it, and a pass a server ran answers an
+  empty list. On one asset of 3,000 keys computed twice: 7.0 MB, of which
+  `materializations` is 3.1 MB of rows and 2.5 MB of indexes. Not measured on a database of
+  gigabytes. Experimental, like the rest of `barca gc`'s JSON. `barca docs disk`, "What it is
+  made of".
+
+### Performance
+
+- **Consecutive metadata backups in one process copy and checksum changed pages (#1272).**
+  A validated committed WAL prefix and an immutable copy-on-write base avoid a whole local
+  copy, checksum and page comparison on each checkpoint. Missing evidence, a process
+  restart or unsupported clone filesystem takes a full online copy. Whole-copy uploads
+  independently verify the advertised root before publication, including a transport
+  fallback when the store no longer holds a delta's base.
+  In two release-profile commands each on 500 MB and 2 GB fixtures (2,000 keys, random
+  ballast, four workers, one-second checkpoints), the final backup took 58–83 ms and sent
+  1.5–1.9 MB of changed pages to a local `file://` store. Every store-only restore passed
+  integrity and row-count checks. Metadata trimming was disabled to hold the workload
+  fixed; these are not measurements of millions of history rows or object-store latency.
+
+### Bug Fixes
+
+- Backup integration tests verify the full-copy fallback on filesystems without COW cloning,
+  while retaining changed-page assertions on clone-capable filesystems (#1272).
+
+- Retrying a deferred metadata backup happens before recording the follow-up run. A no-op
+  follow-up that skips its own backup no longer leaves a phantom `running` row in the store
+  snapshot (#1272).
+
+- **Restore verifies versioned metadata backup digests independently (#1272).** Whole copies
+  and rebuilt changed-page chains carrying `sha256-pages-v1:` are checked against their
+  actual pages before replacing the current database. Unknown tagged algorithms are refused.
+  Existing unprefixed SHA-256 sidecars remain readable.
 
 - **A waiting run is told when the moment the line's order changes moves (#1152).** On a server
   with a shared capacity and a share for scheduled runs (`scheduled_share`, on by default at
@@ -21,39 +184,32 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   default) and took the front for good. The waiting runs are now told and ask again. The
   sequence the issue describes (a scheduled step reaching its limit) was fixed in 0.47.1 and
   the share's own moment in 0.52.0; their tests still pass.
-
-### Performance
-
-- **A batched call cut by count starts when the keys up to its last one are done, not when
-  its whole input is (#1192).** With `batch=N` above 1, or `batches_by(f, max_size=N)`, the
-  keys that run are cut into calls in key order, and a key whose input failed is left out
-  first, so it moves every later key up: the calls were therefore formed only once every key
-  of the step's input was over. They are now cut as the run goes. A step that reads its input
-  key for key from a later phase of the plan is loaded beside that input, and each call is
-  formed, and starts, once every key up to its last one is over in the input (within its
-  label, under `max_size`). The calls are the ones a cut made after the whole input gives,
-  with a failed key and with a retried call alike, and so are the keys' run hashes, attempts
-  and reports. `benchmarks/phase_barriers` gains `counted` (16 keys whose last is slow, a step
-  in calls of 4, a step reading it; pool 4, `fast` build, 3 runs each): 6.07 to 6.47 s of
-  steps before and 5.27 to 5.32 s after, against 4.50 s by declared inputs alone; what is left
-  is the pool (the slow key starts behind 12 others). Not changed: a slow *early* key still
-  holds every later call of its step (which call a key is in depends on it); `strict=True`
-  groups still wait for the whole input; and a step that the plan puts in one phase with its
-  input keeps the calls made when it is loaded. A call's id (`b<n>`) is set aside when the
-  step is prepared, so after a failed key an id can be left unused. Also for a step loaded in
-  windows (more than 10,000 steps, #655): a step of a later phase that reads it key for key
-  waited for the whole of it since 0.57.0, and is now loaded beside it once its last window
-  is loaded, in windows of its own, so the coordinator holds no more of the run than before
-  (`late` in windows of 8 steps: 8.6 to 9.2 s of steps before, 7.3 to 8.2 s after, 7.7 to
-  8.0 s loaded whole); a step whose calls are cut by count still waits for a windowed input
-  to be over. And one number is now the same however a run went: a key skipped because its
-  input's key failed is not counted in its step's `partitions.total` in `--json`, whether
-  the failure was known when the step was prepared (it was not counted) or happened while
-  the step was loaded (it was).
-  What each reader of a whole result waits for, and why (`collect()`, `partitions_from`, a
-  sensor's reader), is now a table in `specs/behavior/execution.md`, with a test: a
-  `collect()` waits for every key of what it collects and for nothing else, and a
-  `partitions_from(<partitioned step>)` reader already starts key for key.
+- **A metadata checkpoint during a busy run finishes, and the backup at the end of the run
+  sends the pages that changed instead of the whole database (#1272).** Staging cleanup
+  removes only recognized backup files and directories carrying its ownership marker,
+  preserving unrelated temporary files and unmarked directories. Three causes, each
+  measured on a 1.9 GB metadata database (ten from-scratch runs of 144,761 steps) with a
+  `file://` store. A checkpoint's copy was started again at page one by every commit beside
+  it (the run's own main thread commits at each phase; any other barca command on the project
+  does too) and, after three restarts, taken in one step: `metadata backup restarted 1
+  time(s)` up to `3 time(s); finishing in a single step`. It is now copied inside one read
+  transaction, which is one snapshot of the database that no commit restarts. A checkpoint
+  was copied and compared on the thread that records steps, so one that took 30 s was the
+  only one a 65 s run finished; it now runs on its own thread, and one still uploading when
+  the last step ends is waited for and built on instead of cancelled and started over. And a
+  backup was sent whole when more than 25% of the pages had changed, which one from-scratch
+  run over a long history does (4 to 32% between two checkpoints, 52% over the run): the
+  limit is 50% for a checkpoint and 90% for the backup at the end of a command, which also
+  extends a chain a checkpoint would restart (40 backups or twice the whole copy, against 20
+  and once). Before, with another connection committing twice a second: 9 to 21 restarts, 1 to
+  5 checkpoints confirmed during the run, and in two of three runs the backup at the end sent
+  all 1.9 GB. After: no restart, 4 or 5 checkpoints, all as changed pages, and 39 to 75 MB at
+  the end. On a `file://` store that last upload costs a second either way; at the 30 MB/s of the
+  report it is the difference between a minute and two seconds (arithmetic, not measured: no
+  object store was used). Every backup the store lists restores to the database as it was at
+  one moment, after a `kill -9` of the run while it copies, between any two objects of an
+  upload, or in a later checkpoint; the copy a killed backup left staged in
+  `.barca/backups/` is removed by the next one. `barca docs backup`.
 
 ## 0.57.0 (2026-12-05)
 

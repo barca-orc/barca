@@ -1,0 +1,55 @@
+{
+  "source_commit": "229d41db9d757986477a3f322315c2ea03e4b646",
+  "baseline_commit": "f9bf8ce73784b894cd275b617e5f149db20754d8",
+  "baseline_source_sha256": "7186f0b9a1890c7bad9ea394fd085fd4464938cf2462c9f4bea72bea9974cd12",
+  "current_source_sha256": "f737e9073239f82a8e3d890fc7507243347ac13ba2a9e4dbcd11ac93260f95e2",
+  "native_slices_source_sha256": "1d4b8b7a4c56f67a8638503b70aae493a772ddf7afd9359afa62084dffc291d1",
+  "duckdb": "2.0.1",
+  "threads": 4,
+  "rows": 100000,
+  "value_columns": 40,
+  "keys": 16,
+  "grouped": true,
+  "split_and_install_seconds": {
+    "baseline": [
+      0.09237504284828901,
+      0.08762035798281431,
+      0.09375686571002007,
+      0.09388759080320597,
+      0.08878157567232847
+    ],
+    "current": [
+      0.0656035216525197,
+      0.06548918597400188,
+      0.06575628742575645,
+      0.06576968729496002,
+      0.06425133068114519
+    ]
+  },
+  "split_and_install_median_seconds": {
+    "baseline": 0.09237504284828901,
+    "current": 0.0656035216525197
+  },
+  "split_seconds": {
+    "baseline": [
+      0.08662241511046886,
+      0.0837428281083703,
+      0.08724837936460972,
+      0.08865490835160017,
+      0.07857002504169941
+    ],
+    "current": [
+      0.031313613057136536,
+      0.03167898301035166,
+      0.0313150929287076,
+      0.031627874821424484,
+      0.031027781777083874
+    ]
+  },
+  "median_seconds": {
+    "baseline": 0.08662241511046886,
+    "current": 0.0313150929287076
+  },
+  "scope": "split and local artifact serialization/copy measured separately; excludes remote upload",
+  "host": "shared Fedora; fast Python-test environment; no remote upload"
+}

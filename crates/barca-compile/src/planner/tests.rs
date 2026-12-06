@@ -997,6 +997,8 @@ fn an_input_partitioned_differently_stays_a_phase_barrier() {
         ("y", &[], &[("key", &["a", "b"])]),
         ("z", &["x", "y"], &[("key", &["a", "b", "c"])]),
     ]);
+    assert!(!reads_in_step(&dag, "test.py:x", "test.py:z"));
+    assert!(reads_loaded_in_step(&dag, "test.py:x", "test.py:z"));
     for pool in [2, 10] {
         let p = plan_from_dag(&dag, &cfg(pool));
         let x = positions(&p, "test.py:x");

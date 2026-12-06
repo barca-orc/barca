@@ -42,6 +42,14 @@ const HELP_WIDTH: usize = 100;
 /// `docs <TOPIC>`); `barca` is the top level.
 pub const EXPERIMENTAL: &[(&str, &str)] = &[
     (
+        "get --poll-sensors",
+        "new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use",
+    ),
+    (
+        "run --poll-sensors",
+        "new in 0.59 (#1160): as `get --poll-sensors`",
+    ),
+    (
         "get --cached-only",
         "new in 0.47: completed-result reads and per-key outcome shapes may evolve",
     ),
@@ -296,6 +304,10 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     (
         "sql --server",
         "new in 0.29.3: the views and barca's tables resolved from a server (GET /sql/views, GET /materializations) may change after field use; new in 0.44.0: a query naming only barca's tables is answered by the server (POST /sql/query), and which queries are sent there, its limits (5 seconds, 10000 rows and 4MB an answer, four queries at once) and its errors may change",
+    ),
+    (
+        "sql --file",
+        "new in 0.58.1 (#1220): the JSON document of a file of statements (statements, statements_total, failed, error), the line that names each statement's table and what a failing statement does to the rest may change after field use",
     ),
     (
         "sql --local",

@@ -86,6 +86,38 @@ async fn view_usable(conn: &libsql::Connection) -> bool {
     mode.is_some_and(|mode| mode.eq_ignore_ascii_case("wal"))
 }
 
+const BACKUP_STAGE_PREFIX: &str = ".barca-backup-stage-";
+const BACKUP_STAGE_MARKER: &str = ".barca-backup-owner";
+const BACKUP_STAGE_OWNER: &[u8] = b"barca metadata backup staging v1\n";
+
+pub(super) fn backup_stage(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new()
+        .prefix(BACKUP_STAGE_PREFIX)
+        .tempdir_in(parent)?;
+    // Publish ownership before any large copy is written. A crash before this write leaves
+    // only an empty directory, which is deliberately not inferred to be ours from its name.
+    fs::write(dir.path().join(BACKUP_STAGE_MARKER), BACKUP_STAGE_OWNER)?;
+    Ok(dir)
+}
+
+/// Remove abandoned backup-copy directories bearing our ownership marker. The caller must
+/// hold the database's backup admission so no copy in this directory is still running.
+/// Old unmarked `.tmp*` directories and unrelated files are left alone.
+pub fn clear_backup_staging(parent: &Path) {
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(BACKUP_STAGE_PREFIX))
+            && fs::read(entry.path().join(BACKUP_STAGE_MARKER))
+                .is_ok_and(|owner| owner == BACKUP_STAGE_OWNER)
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Copy a consistent committed database in small page batches. Only the private
 /// destination is held across yields and while calculating its digest.
 pub async fn copy_for_backup(
@@ -94,6 +126,35 @@ pub async fn copy_for_backup(
     unless: Option<&str>,
     until: barca_model::process::Until<'_>,
 ) -> Result<Option<String>, BarcaError> {
+    Ok(copy_backup(db_path, copy, unless, until, false)
+        .await?
+        .map(|copy| copy.digest))
+}
+
+/// A full copy and optional evidence for copying only later committed pages next time.
+pub struct BackupCopy {
+    pub digest: String,
+    pub source: Option<super::page_copy::BackupSource>,
+}
+
+/// The same full-copy integrity and publication as [`copy_for_backup`], also attempting to
+/// establish a WAL/main-file baseline while the source snapshot is still pinned.
+pub async fn copy_for_backup_tracked(
+    db_path: &str,
+    copy: &Path,
+    unless: Option<&str>,
+    until: barca_model::process::Until<'_>,
+) -> Result<Option<BackupCopy>, BarcaError> {
+    copy_backup(db_path, copy, unless, until, true).await
+}
+
+async fn copy_backup(
+    db_path: &str,
+    copy: &Path,
+    unless: Option<&str>,
+    until: barca_model::process::Until<'_>,
+    track: bool,
+) -> Result<Option<BackupCopy>, BarcaError> {
     until.check()?;
     let failed = |e| BarcaError::Db(format!("metadata backup staging: {e}"));
     let parent = copy
@@ -101,17 +162,26 @@ pub async fn copy_for_backup(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     // Contain any SQLite sidecars as well, including on cancellation.
-    let dir = tempfile::tempdir_in(parent).map_err(failed)?;
+    let dir = backup_stage(parent).map_err(failed)?;
     let stage = tempfile::NamedTempFile::new_in(dir.path()).map_err(failed)?;
-    let permissions = {
+    let copying = Instant::now();
+    let (permissions, source) = {
         let _lock = lock_db_with_until(db_path, until).await?;
         let permissions = fs::metadata(db_path).map_err(failed)?.permissions();
-        let mut backup =
-            super::online_backup::Backup::open(Path::new(db_path), stage.path()).await?;
+        let mut backup = if track {
+            super::online_backup::Backup::open_tracked(Path::new(db_path), stage.path()).await?
+        } else {
+            super::online_backup::Backup::open(Path::new(db_path), stage.path()).await?
+        };
         let first = backup.step()?;
         drop(_lock);
         finish_backup(&mut backup, first, until).await?;
-        permissions
+        let source = if track {
+            backup.source(Path::new(db_path), stage.path())
+        } else {
+            None
+        };
+        (permissions, source)
     };
     // Validate the exact committed image that will be published.
     let stage_path = stage
@@ -123,6 +193,8 @@ pub async fn copy_for_backup(
             .await
             .map_err(|e| named(e, db_path))?,
     );
+    let copy_ms = copying.elapsed().as_secs_f64() * 1000.0;
+    let hashing = Instant::now();
     let mut reader = std::io::BufReader::new(stage.reopen().map_err(failed)?);
     let mut buf = vec![0; 64 * 1024];
     use sha2::{Digest, Sha256};
@@ -138,6 +210,13 @@ pub async fn copy_for_backup(
         tokio::task::yield_now().await;
     }
     let digest = barca_model::hash::hex(&hash.finalize());
+    if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
+        barca_model::errln!(
+            "[timing] metadata backup copy: {} bytes copied in {copy_ms:.3} ms, hashed in {:.3} ms",
+            fs::metadata(stage.path()).map_or(0, |m| m.len()),
+            hashing.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     if unless == Some(&digest) {
         return Ok(None);
     }
@@ -146,7 +225,7 @@ pub async fn copy_for_backup(
         .set_permissions(permissions)
         .map_err(failed)?;
     stage.persist(copy).map_err(|e| failed(e.error))?;
-    Ok(Some(digest))
+    Ok(Some(BackupCopy { digest, source }))
 }
 
 pub(super) async fn finish_backup(
@@ -279,6 +358,37 @@ impl Drop for DbSnapshot {
 #[cfg(test)]
 mod read_view_tests {
     use super::*;
+
+    #[test]
+    fn staging_cleanup_requires_our_marker_and_leaves_unrelated_directories() {
+        let parent = tempfile::tempdir().unwrap();
+        let staged = backup_stage(parent.path()).unwrap().keep();
+        fs::write(staged.join("large-copy"), b"staged database").unwrap();
+        let kept = [
+            ".tmp-personal",
+            ".barca-backup-stage-unmarked",
+            ".barca-backup-stage-wrong",
+        ];
+        for name in kept {
+            fs::create_dir(parent.path().join(name)).unwrap();
+        }
+        fs::write(
+            parent
+                .path()
+                .join(".barca-backup-stage-wrong")
+                .join(BACKUP_STAGE_MARKER),
+            b"not a barca staging directory",
+        )
+        .unwrap();
+        let link = parent.path().join(".barca-backup-stage-link");
+        std::os::unix::fs::symlink(&staged, &link).unwrap();
+        clear_backup_staging(parent.path());
+        assert!(!staged.exists());
+        for name in kept {
+            assert!(parent.path().join(name).is_dir(), "{name} was removed");
+        }
+        assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+    }
 
     fn db_in(dir: &tempfile::TempDir) -> String {
         dir.path().join("metadata.db").display().to_string()

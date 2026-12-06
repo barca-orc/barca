@@ -41,6 +41,8 @@ pub enum Work<'p> {
     Planned(std::borrow::Cow<'p, Phase>),
     /// Steps already decided to run, waiting for an input to be computed again.
     Ready(Phase),
+    /// Expand a reader domain before deciding its keys as their inputs settle.
+    ExpandDomains(std::borrow::Cow<'p, Phase>),
     /// Cached outputs (by id) whose artifact is missing and needed: run their steps again.
     Recompute(Vec<String>),
     /// Cached outputs (by id) of steps with `@sink`s: republish each sink that holds another

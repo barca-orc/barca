@@ -14,7 +14,7 @@ description: 'A batched call writes one sorted parquet file for all its keys, an
 ## 1. Summary
 
 A batched call (`batch=`) that returns a table writes one parquet file per key today. This RFC
-proposes that it writes **one file per call**, sorted by key and then by every column, and that
+proposes that it writes **one file per call**, sorted by partition key only, and that
 each key's result is **a row range of that file with a hash of its own**. Run hashes, cache
 decisions, per-key invalidation and what a consumer receives do not change. What changes is
 where a key's bytes are and how they are found: the artifact reference gains a range, and
@@ -68,7 +68,7 @@ only one key's rows is the one thing that breaks; `rows` says which rows are the
 
 Proposed as an opt-in per node while it is experimental, not a new default:
 `@asset(batch=50, batch_artifact="call")`. Without it a node keeps one file per key. The run hash
-does not include it: the same rows are the same result either way.
+does not include it: the same ordered rows are the same result either way.
 
 ## 4. Reference-Level Explanation
 
@@ -78,8 +78,8 @@ does not include it: the same rows are the same result either way.
   the SHA-256 of the sorted list of the run hashes of the keys the call wrote, so two calls that
   compute the same keys with the same inputs write to the same path, as two runs of one key do
   today.
-- Rows sorted by the dimension columns, then by every other column, as each per-key file is
-  today. Each key is one or more whole row groups: a row group never holds two keys, so a key
+- Rows sorted by the dimension columns only, with explicit `sort_by=` ordering within
+  each key when requested. Each key is one or more whole row groups: a row group never holds two keys, so a key
   can be read by row group without decoding its neighbours.
 - A key with no rows has no row group. Its artifact is the file's schema and a zero-length
   range.
@@ -93,7 +93,7 @@ groups as encoded (the column chunks' bytes, in order, and the schema), read bac
 once after it is written. That preserves what the per-key hash is used for:
 
 - **Early cutoff** (`cutoff=True`) and the "new bytes for the same run hash" warning compare a
-  key's hash across runs. Equal rows must give an equal hash whatever else is in the call. This
+  key's hash across runs. Equal ordered rows must give an equal hash whatever else is in the call. This
   is the property that has to be proven before anything is built: DuckDB's encoding of a row
   group must not depend on the row groups around it. #1104's finding that a single sorted
   write is not byte-stable across thread counts is a warning that it may not hold as it is.
@@ -172,7 +172,7 @@ DuckDB splits is affected.
 
 ## 7. Evidence it would need
 
-- The same rows give the same key hash across runs, call sizes, thread counts and DuckDB 1.x
+- The same ordered rows give the same key hash across runs, call sizes, thread counts and DuckDB 1.x
   and 2.x, for every column type the split supports today.
 - Split and write time per key on the #1104 fixtures, before and after.
 - A one-key refresh, a one-key failure with retry, `cutoff=True` below a batched node, and a

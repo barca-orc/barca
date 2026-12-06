@@ -464,12 +464,41 @@ pub fn reads_in_step(dag: &Dag, up: &str, down: &str) -> bool {
     let (Some(upstream), Some(node)) = (dag.get_node(up), dag.get_node(down)) else {
         return false;
     };
-    !(barca_model::dag::folds_output(dag, up)
-        || dag.partition_sources(down).contains(&up)
+    reads_loaded_in_step(dag, up, down)
+        && upstream.decl.partitions == node.decl.partitions
+        && sorted(dag.partition_sources(up)) == sorted(dag.partition_sources(down))
+}
+
+/// Whether a reader can be prepared beside an already loaded upstream. Their partition
+/// declarations may differ: the upstream's domain is known once it is loaded, and the
+/// reader's own partition sources must have completed before preparation. Matching dimension
+/// names let the coordinator order each key against the exact upstream key it reads.
+/// Folded outputs, collected inputs and partition-source edges still require completion.
+pub fn reads_loaded_in_step(dag: &Dag, up: &str, down: &str) -> bool {
+    !barca_model::dag::folds_output(dag, up) && reads_key_shape(dag, up, down)
+}
+
+/// A partitioned data read that can be resolved by its exact key once its ordinary input
+/// is held or its folded value settles. This does not permit hashing an unsettled observation.
+pub fn reads_settled_key(dag: &Dag, up: &str, down: &str) -> bool {
+    dag.get_node(down)
+        .is_some_and(|n| !n.decl.partitions.is_empty())
+        && reads_key_shape(dag, up, down)
+}
+
+fn reads_key_shape(dag: &Dag, up: &str, down: &str) -> bool {
+    let (Some(upstream), Some(node)) = (dag.get_node(up), dag.get_node(down)) else {
+        return false;
+    };
+    !(dag.partition_sources(down).contains(&up)
         || node.resolved_collected.values().any(|id| id == up)
         || !node.resolved_inputs.values().any(|id| id == up)
-        || upstream.decl.partitions != node.decl.partitions
-        || sorted(dag.partition_sources(up)) != sorted(dag.partition_sources(down))
+        || upstream.decl.partitions.len() != node.decl.partitions.len()
+        || !upstream
+            .decl
+            .partitions
+            .keys()
+            .all(|dimension| node.decl.partitions.contains_key(dimension))
         || (!node.decl.partitions.is_empty()
             && node
                 .resolved_inputs

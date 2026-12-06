@@ -270,7 +270,7 @@ def derived(key: str, keyed: int, o: int) -> int:
     span(f"derived[{key}]", 0.05)
     return keyed + o
 
-# Keys of its own: nothing says they are the keys `keyed` turns out to have.
+# Keys of its own: the producer domain is known once it is loaded.
 @asset(partitions={"key": partitions(KEYS)}, inputs={"v": keyed})
 def static(key: str, v: int) -> int:
     span(f"static[{key}]", 0.05)
@@ -310,13 +310,16 @@ def test_what_each_reader_of_a_whole_result_waits_for(tmp_path):
     # A `collect()` needs every key of what it collects, and nothing else: not `keyed`.
     assert s["gathered"][0] >= max(s[f"other[{k}]"][1] for k in KEYS_OF_WHOLE)
     assert s["gathered"][1] < slow_end, f"the fan-in waited for a step it does not read: {s}"
-    # A reader with keys of its own waits for every key of the step: the two are not declared
-    # alike, so they are not ordered key for key.
-    assert all(s[f"static[{k}]"][0] >= slow_end for k in KEYS_OF_WHOLE), s
-    # A sensor's reader folds the sensor's output into its run hash, which is decided for
-    # every key of the reader at once: it waits for every key of the sensor.
-    feed_end = max(s[f"feed[{k}]"][1] for k in KEYS_OF_WHOLE)
-    assert all(s[f"fed[{k}]"][0] >= feed_end for k in KEYS_OF_WHOLE), s
+    # Different declarations still read the same dimension key once the domain is loaded.
+    for k in rest:
+        assert s[f"static[{k}]"][0] >= s[f"keyed[{k}]"][1]
+        assert s[f"static[{k}]"][1] < slow_end, s
+    assert s["static[k0]"][0] >= slow_end
+    # Each sensor key's observation is folded before its own reader is decided. The
+    # causal overlap fixture in test_folded_key_readiness avoids assumptions about which
+    # sensor keys the worker pool bundles behind the slow one here.
+    for k in KEYS_OF_WHOLE:
+        assert s[f"fed[{k}]"][0] >= s[f"feed[{k}]"][1], s
 
 
 KEYS_OF_WHOLE = ("k0", "k1", "k2", "k3")

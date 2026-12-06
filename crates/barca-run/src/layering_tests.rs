@@ -11,8 +11,8 @@ use std::path::Path;
 /// First row first. A new module gets a row here.
 const ROWS: &[&[&str]] = &[
     // No module of this crate below them: a run's report and the integrations it is handed
-    // to, the artifact mismatch check.
-    &["mismatch", "telemetry"],
+    // to, the artifact mismatch check, a dry run's sensors.
+    &["mismatch", "poll", "telemetry"],
     // A run's rows and its report; publication and freshness proofs.
     &["incremental", "persist"],
     // Prepare, decide, dispatch a phase, finalize.

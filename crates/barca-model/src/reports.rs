@@ -284,7 +284,7 @@ pub struct StepReport {
     pub status: Option<String>,
     /// Why the step runs: `task`, `sensor`, `refresh`, `refresh_cascade`, `refresh_all`,
     /// `not_materialized`, `artifact_missing`, `evicted`, `partitions_unknown`,
-    /// `sensor_output_unknown` or `cutoff_pending`.
+    /// `sensor_output_unknown`, `sensor_failed` (`--poll-sensors`) or `cutoff_pending`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The reason in words.
@@ -526,6 +526,86 @@ pub struct ExplainResult {
     pub memory_budget: Option<u64>,
     /// See `barca_service::results::GetResult::partition_selection`.
     pub partition_selection: Option<PartitionSelectionReport>,
+    /// The sensors of the plan and where the value the prediction used for each came from
+    /// (#1160). Absent when the plan has no sensor.
+    pub sensors: Option<SensorsReport>,
+}
+
+/// Where a dry run took a sensor's value from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorValue {
+    /// `--poll-sensors` ran the sensor's function in this dry run. Nothing of it is recorded.
+    Evaluated,
+    /// The value of its last recorded run is assumed.
+    Recorded,
+    /// It has no recorded run and was not evaluated: what reads it is `unknown`.
+    None,
+    /// `--poll-sensors` ran it and it failed: what reads it is `unknown`.
+    Failed,
+}
+
+/// One sensor of a dry run's plan.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SensorReport {
+    pub id: String,
+    pub value: SensorValue,
+    /// Evaluated only: whether what it returned differs from its last recorded run (`true`
+    /// too when it has none). For a partitioned sensor: whether any key's does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    /// When its last recorded run observed it (UTC, `YYYY-MM-DD HH:MM:SS`), which is how old
+    /// a `recorded` value is. Absent when it has no recorded run, and for a partitioned sensor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    /// Evaluated or failed: the seconds its function took (summed over a partitioned
+    /// sensor's keys).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    /// Failed only: the error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The sensors of a dry run's plan (`sensors` in its JSON).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SensorsReport {
+    /// `evaluated` under `--poll-sensors`, else `recorded`: what the prediction was asked to
+    /// decide with. Each sensor's own `value` says what it got.
+    pub values: SensorValue,
+    /// How many were evaluated, how many of those changed, and how many failed.
+    pub evaluated: usize,
+    pub changed: usize,
+    pub failed: usize,
+    /// `--poll-sensors` only: the wall-clock seconds evaluating them took, worker start
+    /// included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    pub nodes: Vec<SensorReport>,
+}
+
+impl SensorsReport {
+    /// The first sensor that failed when evaluated: (id, error).
+    pub fn first_failure(&self) -> Option<(&str, &str)> {
+        self.nodes
+            .iter()
+            .find(|n| n.value == SensorValue::Failed)
+            .map(|n| (n.id.as_str(), n.error.as_deref().unwrap_or("failed")))
+    }
+}
+
+/// True when none of `steps` (dry-run lines) would compute anything: every asset and task is
+/// served from cache and nothing is `unknown`. Sensors do not count: one always runs.
+pub fn up_to_date<'a>(steps: impl IntoIterator<Item = &'a StepReport>) -> bool {
+    steps.into_iter().filter(|r| r.kind != "sensor").all(|r| {
+        match (r.action.as_deref(), &r.partitions) {
+            (Some("unknown"), _) => false,
+            // A fan-in `--partition` leaves out computes nothing.
+            (Some("skipped"), _) => true,
+            (_, Some(p)) => p.will_run == 0,
+            (action, None) => StepStatus::Cached.is(action),
+        }
+    })
 }
 
 /// One target of a multi-target dry run.
@@ -534,6 +614,9 @@ pub struct TargetPrediction {
     /// The dry-run summary counted over this target's cone only (shared upstream steps count
     /// for every target that needs them).
     pub summary: ExplainSummary,
+    /// [`up_to_date`] over this target's cone. Absent from a server older than 0.59.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_to_date: Option<bool>,
 }
 
 impl ExplainResult {
@@ -556,7 +639,7 @@ impl Serialize for ExplainResult {
                 s.collect_map(self.0.iter().map(|(k, v)| (k, v)))
             }
         }
-        let mut s = serializer.serialize_struct("ExplainResult", 9)?;
+        let mut s = serializer.serialize_struct("ExplainResult", 11)?;
         s.serialize_field("dry_run", &self.dry_run)?;
         s.serialize_field("command", &self.command)?;
         if self.targets.len() > 1 {
@@ -570,6 +653,10 @@ impl Serialize for ExplainResult {
         }
         s.serialize_field("steps", &self.steps)?;
         s.serialize_field("summary", &self.summary)?;
+        s.serialize_field("up_to_date", &up_to_date(&self.steps))?;
+        if let Some(sensors) = &self.sensors {
+            s.serialize_field("sensors", sensors)?;
+        }
         s.serialize_field("warnings", &self.warnings)?;
         if let Some(uploads) = &self.uploads {
             s.serialize_field("uploads", uploads)?;
@@ -603,6 +690,8 @@ impl<'de> Deserialize<'de> for ExplainResult {
             memory_budget: Option<u64>,
             #[serde(default)]
             partition_selection: Option<PartitionSelectionReport>,
+            #[serde(default)]
+            sensors: Option<SensorsReport>,
         }
         let wire = WireExplain::deserialize(deserializer)?;
         if !wire.targets.is_empty() && (wire.targets.len() < 2 || wire.target.is_some()) {
@@ -622,6 +711,7 @@ impl<'de> Deserialize<'de> for ExplainResult {
             capacity: wire.capacity,
             memory_budget: wire.memory_budget,
             partition_selection: wire.partition_selection,
+            sensors: wire.sensors,
         })
     }
 }

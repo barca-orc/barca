@@ -37,11 +37,26 @@ impl BackupReader {
         Self(path.to_str().and_then(file_id).map(register))
     }
 
+    /// The copy reads one snapshot from now until it is dropped: it is the reader a
+    /// checkpoint of the log waits for the whole time, not only during a step.
+    pub(super) fn hold(&self) {
+        if let Some(reader) = &self.0 {
+            *reader.active.lock().unwrap() = Some((Instant::now(), "metadata backup"));
+        }
+    }
+
     pub(super) fn stepping(&self) -> BackupStep<'_> {
         if let Some(reader) = &self.0 {
             *reader.active.lock().unwrap() = Some((Instant::now(), "metadata backup"));
         }
         BackupStep(self.0.as_deref())
+    }
+}
+impl Drop for BackupReader {
+    fn drop(&mut self) {
+        if let Some(reader) = &self.0 {
+            *reader.active.lock().unwrap() = None;
+        }
     }
 }
 impl Drop for BackupStep<'_> {

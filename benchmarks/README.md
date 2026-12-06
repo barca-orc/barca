@@ -256,9 +256,10 @@ Not a `hyperfine` run, barca only: `benchmarks/sql_startup/generate.py DEST` wri
 841 nodes, 200 of them partitioned at 1,400 keys each (keys from a cached list asset, one
 parquet or json row per key), plus one 150,000-row parquet table. Fill its cache once with
 `barca get pipeline.py` (280,641 steps, about two minutes), then
-`benchmarks/sql_startup/bench.py DEST --barca <binary>` times eight `barca sql` calls as fresh
-processes: wall, and user and system CPU of the process tree. Results:
-[HISTORY.md](HISTORY.md), "`barca sql` start-up on a wide project".
+`benchmarks/sql_startup/bench.py DEST --barca <binary>` times eleven `barca sql` calls as fresh
+processes (`--file` adds the six fast ones as one `barca sql -f` call): wall, and user and
+system CPU of the process tree. Results: [HISTORY.md](HISTORY.md), "`barca sql` start-up on a
+wide project" and "`barca sql`: a failing query, a listing, a file of statements".
 
 ### Planning pipeline (#250)
 
@@ -422,6 +423,7 @@ machine. A `.barca/` is written in the directory a command runs from.
 | `backup_cadence` `backup_delta` | what a routine and an end-of-run metadata backup cost | `bench.py --binary … --workdir NEW_DIR` | seconds |
 | `server_auth_resume` | `/health` and cursor reconnect with token auth | `bench.py --binary … --workdir NEW_DIR` | seconds |
 | `store_inspection` | `status` with a 1 GiB artifact in a store, an old binary against a new one | `bench.py --before OLD --after NEW --workdir NEW_DIR` | needs two binaries |
+| `backup_restart` | metadata checkpoints of a from-scratch run on a database with a long history, with commits beside it: restarts, checkpoints confirmed during the run, bytes sent, time after the last step, and the restore (#1272) | `bench.py prepare` then `bench.py measure --binary … --workdir NEW_DIR` | minutes; the workdir is about 30 GB |
 | `end_of_run` | what a run with a store spends after its last step (uploads, recording, backup), against a local S3 stand-in (#1192) | `bench.py --binary … --workdir NEW_DIR` | not run in the 2026-12-03 pass |
 | `sql_startup` | `barca sql` start-up on 841 nodes, 200 of them partitioned (#1220) | `generate.py DEST`, `barca get`, then `bench.py DEST --barca …` | 2 min of seeding; not run in the 2026-12-03 pass |
 | `metadata_lock` | a fixture only (a 4 GB metadata DB), for timing how long `barca gc` holds the lock | `fixture.py DIR`, then `BARCA_TRACE_TIMING=1 barca gc --local` in it | |

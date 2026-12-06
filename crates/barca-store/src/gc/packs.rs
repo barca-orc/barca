@@ -989,6 +989,12 @@ pub(super) async fn pack_due(
     if !env.local_only {
         return Ok(report);
     }
+    // No database yet (`barca serve`'s checkpoint before its first run, where `.barca/` holds
+    // only the socket): nothing to count, and opening it here would create an empty file,
+    // which the first run then refuses as a damaged database.
+    if !Path::new(&env.db_path).is_file() || db::empty_file(&env.db_path) {
+        return Ok(report);
+    }
     let state = super::read_state(project).unwrap_or_default();
     let before = state.pack.get(&env.db_path).cloned();
     let mut count = match &before {

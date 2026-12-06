@@ -4,13 +4,18 @@
 
 use super::*;
 
+pub(super) enum Selected {
+    Run(Phase, bool),
+    Domains(Phase),
+}
+
 pub(super) async fn select_work<'p>(
     session: &mut RunSession<'_, '_>,
     work: Work<'p>,
     queue: &mut VecDeque<Work<'p>>,
     requested: &std::collections::HashSet<String>,
     phase_idx: usize,
-) -> Result<Option<(Phase, bool)>, BarcaError> {
+) -> Result<Option<Selected>, BarcaError> {
     let target_ids: Vec<&str> = session
         .prepared
         .targets
@@ -118,7 +123,10 @@ pub(super) async fn select_work<'p>(
             return Ok(None);
         }
         Work::Planned(phase) => {
-            return expand_and_decide(session, phase, phase_idx, queue).await;
+            return expand_and_decide(session, phase, phase_idx, queue, false).await;
+        }
+        Work::ExpandDomains(phase) => {
+            return expand_and_decide(session, phase, phase_idx, queue, true).await;
         }
         Work::Republish(ids) => {
             republish::republish_sinks(session, ids, queue).await?;
@@ -127,7 +135,7 @@ pub(super) async fn select_work<'p>(
     };
 
     seed_fresh_inputs(session, &selected.0).await?;
-    Ok(Some(selected))
+    Ok(Some(Selected::Run(selected.0, selected.1)))
 }
 
 pub(super) async fn seed_fresh_inputs(
@@ -224,7 +232,8 @@ pub(super) async fn expand_and_decide<'p>(
     planned_phase: std::borrow::Cow<'p, Phase>,
     phase_idx: usize,
     queue: &mut VecDeque<Work<'p>>,
-) -> Result<Option<(Phase, bool)>, BarcaError> {
+    domains_only: bool,
+) -> Result<Option<Selected>, BarcaError> {
     let phase: &Phase = &planned_phase;
     // Multi-target run after a failure: drop the steps that depend on a failed
     // step before they are decided; the rest of the phase still runs.
@@ -260,10 +269,14 @@ pub(super) async fn expand_and_decide<'p>(
     };
 
     let original_phase = phase;
+    // Domain registration must see every selected key. Pruning and data-input seeding
+    // belong to the later fragments, once their current folded observations settle.
     let incremental_phase;
     let omitted;
     let incremental_reports;
-    let phase = if let Some(incremental) = &mut session.state.incremental {
+    let phase = if let Some(incremental) = &mut session.state.incremental
+        && !domains_only
+    {
         let (p, reports, cached) = incremental.prune(&session.prepared.dag, phase);
         incremental_reports = reports;
         incremental_phase = p;
@@ -274,7 +287,9 @@ pub(super) async fn expand_and_decide<'p>(
         incremental_reports = Vec::new();
         phase
     };
-    seed_fresh_inputs(session, phase).await?;
+    if !domains_only {
+        seed_fresh_inputs(session, phase).await?;
+    }
     // Membership artifacts remain necessary even when every member is fresh.
     // Seed only these sources, without loading a fresh fan-in's collected inputs.
     let mut membership_phase = original_phase.clone();
@@ -306,7 +321,11 @@ pub(super) async fn expand_and_decide<'p>(
         Ok(lost) if lost.is_empty() => {}
         Ok(lost) => {
             let recompute = Work::Recompute(session.state.cached_steps.first_layer(&lost));
-            queue.push_front(Work::Planned(planned_phase));
+            queue.push_front(if domains_only {
+                Work::ExpandDomains(planned_phase)
+            } else {
+                Work::Planned(planned_phase)
+            });
             queue.push_front(recompute);
             return Ok(None);
         }
@@ -438,6 +457,9 @@ pub(super) async fn expand_and_decide<'p>(
         trace_point!(session.started.trace, "phase{phase_idx}_cache_check_done");
         return Ok(None);
     }
+    if domains_only {
+        return Ok(Some(Selected::Domains(phase_ref.clone())));
+    }
     seed_fresh_inputs(session, phase_ref).await?;
     let decided = decide_phase(DecidePhase {
         dag: &session.prepared.dag,
@@ -493,7 +515,7 @@ pub(super) async fn expand_and_decide<'p>(
     if decided.streams.is_empty() {
         return Ok(None);
     }
-    Ok(Some((decided, false)))
+    Ok(Some(Selected::Run(decided, false)))
 }
 
 /// Record `base` as a failed step that never ran: its `partitions_from` source could not be read

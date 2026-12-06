@@ -2659,6 +2659,9 @@ pub struct GcOptions {
     /// Set (by Ctrl-C) to stop the metadata pass between two batches: what it cleared is
     /// kept, nothing is evicted, and the command ends as cancelled.
     pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Say what each metadata DB is made of ([`GcResult::metadata`]): `barca gc --json` on
+    /// this machine. It reads every page of each database once.
+    pub metadata_tables: bool,
 }
 
 /// One entry of `barca gc`'s list.
@@ -2759,6 +2762,66 @@ pub struct GcResult {
     /// written again ([`packs`]).
     #[serde(default)]
     pub packs: GcPacks,
+    /// What each environment's metadata DB is made of after the pass, when it was asked
+    /// ([`GcOptions::metadata_tables`]); empty otherwise.
+    #[serde(default)]
+    pub metadata: Vec<GcMetadata>,
+}
+
+/// What one environment's metadata DB is made of (`metadata` of `barca gc --json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcMetadata {
+    pub env: String,
+    /// The database, relative to the project.
+    pub path: String,
+    /// The share of the limit the database may use: past it, `barca gc` and the check after
+    /// a run clear history down to it (`[cache] metadata_max_size`).
+    pub allowance_bytes: u64,
+    /// The file, its log, and the pages of the file that hold nothing (only the `VACUUM` of
+    /// `barca gc` gives them back).
+    pub file_bytes: u64,
+    pub wal_bytes: u64,
+    pub free_bytes: u64,
+    /// Every table, largest first: the bytes of its rows, of its indexes, and its row count.
+    pub tables: Vec<barca_db::metadata_size::TableBytes>,
+    /// How to make it smaller, in words.
+    pub prune: String,
+}
+
+/// The sentence of [`GcMetadata::prune`].
+const PRUNE: &str = "`barca gc` keeps the database within its share ([cache] \
+                     metadata_max_size, by default a tenth of [cache] max_size and at most 1 GiB): \
+                     past it, it clears the component records of superseded results and old run \
+                     reports, then removes old results whose file is gone and old runs with their \
+                     logs, and gives the freed pages back. `barca gc --max-size <size>` does it \
+                     once against a smaller limit. See `barca docs disk`, \"The metadata database\".";
+
+/// What each of `envs`' databases is made of. One that cannot be read is left out, with a
+/// warning: the pass itself has succeeded.
+async fn metadata_tables(project: &Project, envs: &[EnvDb], allowance: u64) -> Vec<GcMetadata> {
+    let mut out = Vec::new();
+    for env in envs {
+        if !Path::new(&env.db_path).exists() {
+            continue;
+        }
+        match barca_db::metadata_size::breakdown(&env.db_path).await {
+            Ok(found) => out.push(GcMetadata {
+                env: env.env.clone(),
+                path: project_relative(project, Path::new(&env.db_path)),
+                allowance_bytes: allowance,
+                file_bytes: found.file_bytes,
+                wal_bytes: found.wal_bytes,
+                free_bytes: found.free_bytes,
+                tables: found.tables,
+                prune: PRUNE.to_string(),
+            }),
+            Err(e) => barca_model::errln!(
+                "[barca] warning: gc: could not read what {} is made of: {e}",
+                env.db_path
+            ),
+        }
+    }
+    out
 }
 
 /// `barca gc`: evict now, to [`LOW_WATERMARK_PERCENT`] of the limit, or with the limit off
@@ -2961,6 +3024,11 @@ async fn gc_in(
             },
         );
     }
+    let metadata = if opts.metadata_tables {
+        metadata_tables(project, &envs, allowance).await
+    } else {
+        Vec::new()
+    };
     Ok(GcResult {
         dry_run: opts.dry_run,
         size_bytes: survey.total,
@@ -3000,6 +3068,7 @@ async fn gc_in(
         held,
         pressure,
         packs: packed,
+        metadata,
     })
 }
 

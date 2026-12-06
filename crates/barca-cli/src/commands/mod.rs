@@ -66,6 +66,7 @@ pub(crate) async fn perform(
             run.selection,
             run.batch,
             run.dry_run,
+            run.poll_sensors,
             run.agent,
             run.fields.as_deref(),
             ledger,
@@ -80,6 +81,7 @@ pub(crate) async fn perform(
             &python,
             cache_policy(run.refresh, run.no_cascade, run.refresh_all),
             run.dry_run,
+            run.poll_sensors,
             mode,
             run.agent,
             run.fields.as_deref(),
@@ -193,6 +195,7 @@ pub(crate) async fn perform(
         Request::Sql(sql) => sql_cmd(
             sql.env.as_deref(),
             &sql.query,
+            sql.script,
             sql.files,
             sql.limit,
             sql.json,

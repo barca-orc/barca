@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub use barca_model::reports::{
     BatchExecution, BatchPlan, ExplainResult, ExplainSummary, KeySummary, PartitionSelectionReport,
-    PartitionSummary, RunTimings, SelectedNode, SinksReport, StepReport, TargetOutcome,
-    TargetPrediction, UploadsReport,
+    PartitionSummary, RunTimings, SelectedNode, SensorReport, SensorValue, SensorsReport,
+    SinksReport, StepReport, TargetOutcome, TargetPrediction, UploadsReport, up_to_date,
 };
 pub use barca_model::reports::{LISTED_KEYS, deserialize_targets};
 
@@ -309,6 +309,28 @@ pub struct SqlResult {
     pub notes: Vec<String>,
 }
 
+/// One statement of a file of SQL (`barca sql -f`) that ran.
+#[derive(Debug)]
+pub struct SqlStatement {
+    /// Its SQL, without the `;`.
+    pub statement: String,
+    pub result: SqlResult,
+}
+
+/// What `barca sql -f` did: the statements that ran, and the one that ended it.
+#[derive(Debug)]
+pub struct SqlScript {
+    /// The statements that succeeded, in order.
+    pub done: Vec<SqlStatement>,
+    /// The statement that failed (its SQL; `None` when the file is not SQL DuckDB can split
+    /// into statements, and nothing ran) and why. No statement after it ran.
+    pub failed: Option<(Option<String>, barca_model::BarcaError)>,
+    /// How many statements the file holds.
+    pub statements: usize,
+    /// Notes for stderr, of the whole file.
+    pub notes: Vec<String>,
+}
+
 // ─── the JSON form of a result's output ─────────────────────────────────────────
 
 /// The pointer a result gives for an artifact instead of its value.
@@ -510,7 +532,8 @@ mod wire_tests {
             let result: ExplainResult = roundtrip(json!({
                 "dry_run": true, "command": "get", "target": target, "capacity": 4,
                 "steps": [{"id":"p.py:z", "kind":"asset", "action":"run", "reason":"not_materialized"}],
-                "summary": {"will_run":1,"cached":0,"unknown":0}, "warnings":[]
+                "summary": {"will_run":1,"cached":0,"unknown":0}, "up_to_date": false,
+                "warnings":[]
             }));
             assert_eq!(result.target.as_deref(), target);
             assert!(result.targets.is_empty());
@@ -524,6 +547,59 @@ mod wire_tests {
         let restored: ExplainResult = serde_json::from_str(&encoded).unwrap();
         assert_eq!(restored.targets[1].1.summary.unknown, 1);
         assert_eq!(serde_json::to_string(&restored).unwrap(), encoded);
+    }
+
+    /// `up_to_date` is read off the steps: sensors always run and do not count; a step that
+    /// would run, a key that would, or anything unknown does. `sensors` survives the wire, and
+    /// a body from before either key still reads.
+    #[test]
+    fn a_dry_run_says_whether_it_is_up_to_date_and_where_sensor_values_came_from() {
+        let step = |kind: &str, action: &str| json!({"id": format!("p.py:{kind}-{action}"), "kind": kind, "action": action});
+        let explained = |steps: Vec<serde_json::Value>| -> serde_json::Value {
+            let result: ExplainResult = serde_json::from_value(json!({
+                "dry_run": true, "command": "get", "target": null, "steps": steps,
+                "summary": {"will_run":0,"cached":0,"unknown":0}, "warnings": []
+            }))
+            .unwrap();
+            serde_json::to_value(&result).unwrap()
+        };
+        let fresh = explained(vec![step("sensor", "run"), step("asset", "cached")]);
+        assert_eq!(fresh["up_to_date"], true);
+        assert!(fresh.get("sensors").is_none());
+        for stale in ["run", "unknown", "partial"] {
+            let out = explained(vec![step("asset", "cached"), step("asset", stale)]);
+            assert_eq!(out["up_to_date"], false, "{stale}");
+        }
+        assert_eq!(explained(vec![step("task", "run")])["up_to_date"], false);
+        assert_eq!(
+            explained(vec![step("asset", "skipped")])["up_to_date"],
+            true
+        );
+        let keys = |will_run: usize| {
+            json!({"id":"p.py:k","kind":"asset","action":"cached",
+                   "partitions":{"total":2,"cached":2 - will_run,"will_run":will_run,"will_run_keys":[]}})
+        };
+        assert_eq!(explained(vec![keys(0)])["up_to_date"], true);
+        assert_eq!(explained(vec![keys(1)])["up_to_date"], false);
+
+        let sensors = json!({
+            "values": "evaluated", "evaluated": 1, "changed": 1, "failed": 1, "seconds": 0.5,
+            "nodes": [
+                {"id":"p.py:a","value":"evaluated","changed":true,"observed_at":"2026-12-05 10:00:00","seconds":0.1},
+                {"id":"p.py:b","value":"failed","seconds":0.0,"error":"RuntimeError: down\n  File ..."},
+                {"id":"p.py:c","value":"recorded"},
+                {"id":"p.py:d","value":"none"}
+            ]
+        });
+        let result: ExplainResult = serde_json::from_value(json!({
+            "dry_run": true, "command": "get", "target": null, "steps": [],
+            "summary": {"will_run":0,"cached":0,"unknown":0}, "warnings": [],
+            "sensors": sensors, "up_to_date": false
+        }))
+        .unwrap();
+        let report = result.sensors.as_ref().unwrap();
+        assert_eq!(report.first_failure().unwrap().0, "p.py:b");
+        assert_eq!(serde_json::to_value(&result).unwrap()["sensors"], sensors);
     }
 
     #[test]

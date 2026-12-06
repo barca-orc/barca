@@ -281,7 +281,13 @@ def test_a_corrupt_backup_is_refused_and_an_older_one_restores(machine, tmp_path
     backups = machine.ok("state", "backups", "--json")["backups"]
     stored = [b for b in backups if b["where"] in ("store", "both")]
     assert len(stored) >= 2, backups
-    newest = f"{machine.store_uri}/default/state/backups/{stored[0]['name']}"
+    # The store holds a backup whole (`<name>.db`) or, when `base` names what they apply to,
+    # as the pages that changed since (`<name>.pages`): the backup at the end of a command is
+    # changed pages up to 90% of the database (#1272).
+    held = stored[0]["name"]
+    if stored[0]["base"]:
+        held = held.removesuffix(".db") + ".pages"
+    newest = f"{machine.store_uri}/default/state/backups/{held}"
     blob = machine.bucket.cat(newest)
     machine.bucket.fs.pipe_file(newest, blob[: len(blob) // 2])  # cut off part-way
 

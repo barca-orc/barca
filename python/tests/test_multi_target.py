@@ -195,7 +195,10 @@ def test_dry_run_with_several_targets_reports_the_union_once(project):
     assert dry["dry_run"] is True and dry["command"] == "run"
     # Keyed by target like a real run (#180), each with its own predicted summary.
     assert list(dry["targets"]) == ["check_a", "check_b"]
-    assert dry["targets"]["check_a"] == {"summary": {"will_run": 2, "cached": 0, "unknown": 0}}
+    assert dry["targets"]["check_a"] == {
+        "summary": {"will_run": 2, "cached": 0, "unknown": 0},
+        "up_to_date": False,
+    }
     assert "target" not in dry
     assert sorted(ids(dry)) == ["check_a", "check_b", "src"]
     assert dry["summary"] == {"will_run": 3, "cached": 0, "unknown": 0}

@@ -2039,3 +2039,55 @@ fn a_deferred_call_retries_its_failed_keys_in_smaller_calls() {
     assert_eq!(c.call_id(id_of(&c, &again[0])), Some("b5-retry-0"));
     assert_eq!(c.call_id(id_of(&c, &again[3])), Some("b5-retry-1"));
 }
+
+#[test]
+fn selected_terminal_keys_are_visible_before_their_node_closes() {
+    let mut c = Coordinator::new();
+    c.watch_settled(["f:feed".to_owned()]);
+    c.load_phase(
+        &partition_stream(&keys(2), &[("f:feed", None), ("f:other", None)]),
+        &HashMap::new(),
+    );
+    let fast = id_of(&c, "f:feed[k=00000]");
+    let other = id_of(&c, "f:other[k=00000]");
+    // Completing a selected key does not close a tag that still has another key.
+    c.on_item_completed(fast);
+    assert!(!c.has_closed());
+    assert!(c.has_settled());
+    assert_eq!(c.take_settled(), vec![fast]);
+    assert!(!c.has_settled());
+    c.on_item_completed(other);
+    assert!(!c.has_settled());
+    assert!(c.holds("f:feed[k=00000]"));
+}
+
+#[test]
+fn count_cut_members_wait_across_loads_and_cached_keys_take_no_place() {
+    let ks = keys(5);
+    let mut c = Coordinator::new();
+    c.defer_calls_across_loads(vec![DeferredCalls {
+        size: 2,
+        first_id: 5,
+        members: ks.iter().map(|k| format!("f:b[k={k}]")).collect(),
+    }]);
+    c.require_calls(["f:b".to_string()].into_iter().collect(), 100);
+    for index in [1, 3] {
+        c.load_phase(
+            &partition_stream(&[ks[index].clone()], &[("f:b", None)]),
+            &HashMap::new(),
+        );
+        assert!(c.take_formed_calls().is_empty());
+        assert_eq!(c.ready_count(), 0);
+    }
+    c.omit_deferred_member("f:b[k=00000]");
+    assert_eq!(c.ready_count(), 0);
+    c.load_phase(
+        &partition_stream(&[ks[2].clone()], &[("f:b", None)]),
+        &HashMap::new(),
+    );
+    assert_eq!(drain(&mut c), ["f:b[k=00001]", "f:b[k=00002]"]);
+    c.omit_deferred_member("f:b[k=00004]");
+    assert_eq!(drain(&mut c), ["f:b[k=00003]"]);
+    assert!(c.deferred_later.is_empty());
+    assert!(c.unassigned_calls().is_empty());
+}

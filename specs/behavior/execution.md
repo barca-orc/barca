@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 17. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 25. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -100,7 +100,8 @@ in a later phase than its upstream when preparing the node reads that upstream's
 - it is batched (`batch=`): its keys are grouped into calls from the keys that run.
 
 Such a node is prepared (expanded, decided against the cache, its missing inputs recovered, its
-batched calls grouped) and loaded once every node it reads through such an edge is over: ran,
+batched calls grouped) and loaded once every node it reads through such an edge is over,
+except the key-for-key and settled-key rules below: ran,
 failed, served from cache or not going to run. It does not wait for any other step, of its
 upstream's phase or of its own.
 
@@ -122,15 +123,34 @@ What a reader of a whole result waits for is that result and nothing else:
 | `partitions_from(<unpartitioned source>)` | the source's one step | its keys are the source's output |
 | `partitions_from(<partitioned step>)` | key for key: its own key of the step | it has the step's keys, known when the step is loaded; it is the key-for-key reader below |
 | `collect(<step>)` | every key of the step | it is handed all of them; a partial list would be read as the whole |
-| a reader of a sensor, a `Manual` asset or a `cutoff=True` asset | that node, every key of it when it is partitioned | the node's output is part of the reader's run hash, and a node's keys are decided against the cache together, before any is loaded |
-| a partitioned reader of a step declared with other keys or dimensions | every key of the step | the two are not declared alike, so which keys of the reader have a key of the step to read is known only from the step's keys, and the coordinator orders key for key only steps declared alike |
+| an unbatched or `batch=1` reader with a resolved domain of an aligned partitioned sensor, `Manual` asset or `cutoff=True` asset | each key's settled observation/output before that reader key is decided | a full domain is registered, then cache decisions fold only their own completed values; ordinary aligned descendants can be prepared in the same way |
+| other readers of a sensor, `Manual` asset or `cutoff=True` asset | the whole required output | their preparation does not yet admit partial domains or multi-key calls |
+| a static-key reader with matching dimension names and every requested key present in the loaded upstream domain | its own key of the loaded upstream | loading fixes the domain; the coordinator resolves exact keys independently of their declarations |
+| a reader with different dimension names, or a partitioned reader of an unpartitioned input | the whole upstream | it does not read the same dimension key |
 
-The last two rows are the ones that could be less and are not. A reader partitioned like a
-partitioned sensor needs only its own key of it, and would start key for key if its keys
-were decided one at a time. A reader with keys of its own (`partitions([...])`) of a step
-that takes its keys from a source needs, for each key, that key of the step where the step
-has it; it is not loaded beside the step.
-([`test_what_each_reader_of_a_whole_result_waits_for`](../../python/tests/test_phase_barriers.py))
+Aligned readers of folded outputs register their complete expanded domain before any
+subset is decided. A key waits for every folded input it reads. Ordinary descendants need
+their own upstream key's hash and held item; they do not need unrelated observations. An
+unregistered ordinary phase, a `collect()` and an absent aligned key retain whole-upstream
+hash completeness checks. The per-key path is explicit; it cannot make ordinary phase or
+prediction cache decisions accept an incomplete upstream manifest.
+
+Fragments preserve per-key failures, retries and cancellation. A successful key is recorded
+without waiting for unrelated keys; a skipped key waits for its input failure to be recorded
+first. Readers permitted by the existing in-step rule are reconsidered once every fragment is
+held/cached; whole-result reads still wait for completion.
+Dynamic reader domains expand after their membership sources are available, with normal
+artifact recovery, selection and pin rules, before any per-key cache decision. An empty
+domain follows the normal no-keys decision path.
+Unbatched and `batch=1` aligned readers can prepare their own keys after the first producer
+window is loaded. Folded inputs still require settled values; ordinary inputs require held
+items and known hashes. Later windows wake coverage checks. Ordinary same-phase chains keep
+their existing combined loads. Multi-key grouping retains the stronger waits described below;
+an absent aligned key retains the completed producer's whole-result fallback. Conformance:
+[`test_what_each_reader_of_a_whole_result_waits_for`](../../python/tests/test_phase_barriers.py),
+[`test_key_readiness.py`](../../python/tests/test_key_readiness.py),
+[`test_folded_key_readiness.py`](../../python/tests/test_folded_key_readiness.py) and
+[`test_first_window_readiness.py`](../../python/tests/test_first_window_readiness.py).
 
 A batched node is loaded that way, beside the input it reads key for key, when its calls do not
 depend on which of its other keys run: a call per key (`batch=1`), one call for every key
@@ -152,10 +172,12 @@ in windows, is grouped as before: `strict` once every key of its input is over, 
 every key decided to run when its phase is loaded.
 
 A node loaded in windows ([performance](performance.md), "Cold runs over many keys") has only
-some of its steps with the coordinator until its last window is loaded. What reads it in step
-from a later phase is loaded beside it from then on: a key whose input's key is recorded reads
-the record, and a key whose input's key the coordinator still holds waits for it there. Such a
-reader is itself loaded in windows when it is large, the keys that wait for a held step first.
+some of its steps held until its last window loads. Indexed aligned readers admit keys from
+the first window once each own input is held or settled. Other readers require coverage of
+their complete requested domain, and whole-load call constraints still apply. A recorded
+input is read from the record; a held input is ordered by the coordinator. A reader's own
+large dispatch puts every key waiting for a held input in its first window, since nothing
+loaded after releasing that input could wait on it.
 
 A step's run hash, cache verdict, keys and calls do not depend on which phase it is in, nor on
 what else was running when it was prepared.
@@ -169,7 +191,40 @@ reads the node being computed again, or that would compute it again itself, is n
 until it is back; any other step is prepared and started meanwhile. The steps handed to the
 coordinator together with the step that found its input missing wait with it.
 
+### Native batch table splitting
+
+Native pandas, Arrow and Polars results with string/integer dimensions use slices of
+contiguous key runs without copying value buffers. Interleaved Arrow/Polars results group
+by dimension columns before slicing, preserving row order within each key. Their native
+artifact writer is the same for either layout. Explicit Arrow/Polars `sort_by` and unsupported
+Arrow/Polars dimension types retain the DuckDB path; pandas retains its existing groupby
+fallback. DuckDB relations remain streamed through COPY.
+Absent keys in the native-slice path share one empty table and one Parquet encoding per call. Other output
+formats receive the native empty table. Profiling a native Arrow/Polars split records its
+library, row/key counts and whether grouping copied value buffers, without changing its
+writer. Conformance: `test_batch_slices.py`, `test_batch_key_order.py`.
+
 ### Batches and partial failure
+
+A count-cut reader of settled per-key inputs registers its full selected domain before
+cache pruning. Preparation may arrive in separate loads; a missing future member remains
+pending until loaded or explicitly decided cached/blocked. Calls consume the known prefix of
+keys that actually run, in domain order, so cached and failed keys cannot change an already
+emitted call. The final partial call waits until every earlier member is decided. Producer
+windows do not impose a whole-input preparation barrier for these readers. Explicit groups
+and `batch="all"` coalesce complete potential call membership before preparation, then
+intersect it with the keys left after pruning. Strict keys outside explicit groups are prepared first: cached/blocked keys are valid,
+and a miss fails with usage before any reader call runs. Covered ready keys are held while
+these decisions remain unknown, then released once without rescanning the domain. Label
+grouping waits for its selected domain's cache decisions, labels only actual misses and
+validates every label before any reader call. Unselected producer keys do not hold this
+preparation. Per-key fragments are bounded by pool capacity; count-cut admission follows the
+known domain prefix. Failed/blocked folded keys notify readers without waiting for unrelated
+keys, and settlement notifications are read before their coordinator items are released.
+Conformance: [multi-key preparation](../../python/tests/test_multikey_preparation.py),
+[explicit groups](../../python/tests/test_group_preparation.py),
+[label preparation](../../python/tests/test_label_preparation.py) and
+`count_cut_members_wait_across_loads_and_cached_keys_take_no_place`.
 
 Batch selection groups stale keys without changing their individual result identities.
 Explicit selection narrows keys before grouping. A JSON array passed to `--partition` names
@@ -185,11 +240,15 @@ into the same stream must not introduce dependencies between unrelated nodes or 
 chunks of the same node: a call can span those chunks and waits for all its keys to be ready.
 Declared input dependencies still govern readiness (#1100).
 
-A table result (DuckDB, Arrow or polars) is split into one artifact per key whose rows are
-sorted by every column. The artifact bytes of a key depend only on its rows and schema: not
-on the order the step produced them, on the number of files the writer used, or on the
-worker's DuckDB settings, which the split leaves as it found them. Values that compare equal
-but differ in representation are not normalized; that is the step's job.
+A table result (DuckDB, Arrow or polars) is grouped by partition key only and split into one
+artifact per key. Value columns are not sorted by default, consistently with individual
+partition execution. Row order within a key is not canonicalized: changing it can change
+artifact bytes and invalidate content-based downstream cache decisions. An explicit
+`sort_by=["column", ...]` orders each key by those columns; a total order is the producer's
+responsibility. The split leaves the worker's DuckDB settings as it found them. Values that
+compare equal but differ in representation are not normalized; that is the step's job.
+Conformance: [`test_batch_key_order.py`](../../python/tests/test_batch_key_order.py) and
+[`test_batched_partitions.py`](../../python/tests/test_batched_partitions.py).
 
 The durable unit remains a key's result, not the entire batch. Failures are reported through
 existing exit codes and per-key history. `Failed(reason)` expresses a key-level failure;
@@ -499,9 +558,9 @@ Configuration details: [remote manual](../../crates/barca-cli/docs/remote.md).
 
 ## Open questions and gaps
 
-Readiness (#1192, "Phases and readiness"). A batched node whose groups are `strict` waits for
-every key of its input before any call is grouped: a key that runs and is in no group fails the
-step, and whether it runs is known then. A call cut by count waits for every key before its own
+Readiness (#1192, "Phases and readiness"). Readers outside indexed per-key preparation retain
+whole-input strict-group validation. Label validation requires all selected cache decisions
+before any call, because one invalid label fails the node. A call cut by count waits for every key before its own
 in key order, so one slow early key holds the calls after it. One node or
 group of nodes is prepared at a time, so a second slow preparation waits for the first. The
 steps loaded together with a step whose cached input is missing wait while it is computed

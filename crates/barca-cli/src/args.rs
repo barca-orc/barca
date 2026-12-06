@@ -228,6 +228,7 @@ Examples:
   barca get total pipeline.py --dry-run    # what would run vs come from cache; no steps execute
   barca get total pipeline.py --dry-run --json   # also `uploads`: results still waiting for the store
   barca get scored pipeline.py --dry-run --json  # partitions.changed: per key, what changed (a dict sensor's new value)
+  barca get total pipeline.py --dry-run --poll-sensors --json   # run the sensors, record nothing: up_to_date, and sensors.nodes[].changed
   barca get total pipeline.py --json       # JSON even in a terminal (the default when piped)
   barca get total pipeline.py --pretty     # summary and artifact path for humans (the default in a terminal)
   barca get total pipeline.py -o path      # only the artifact path, one per line (pipe it to xargs cat)
@@ -273,6 +274,7 @@ Examples:
   barca run deploy pipeline.py --refresh fetch --no-cascade   # re-materialize only fetch; downstream stays cached
   barca run deploy pipeline.py --refresh-all           # re-materialize every upstream asset
   barca run deploy pipeline.py --dry-run --refresh fetch   # preview: which steps run, which are cached
+  barca run deploy pipeline.py --dry-run --poll-sensors    # preview with the sensors evaluated now; nothing is recorded
   barca run notify pipeline.py --partition region=emea   # the task's cone, for the emea keys only
   barca run notify pipeline.py --batch all             # override batch= of the cone's batched nodes for this run
   barca run deploy pipeline.py --json                  # JSON even in a terminal (the default when piped)
@@ -372,6 +374,7 @@ Examples:
   barca gc --max-size 5GB         # a one-off tighter budget
   barca gc --max-size off         # only leftovers and superseded results, all of them
   barca gc --json                 # {size_bytes, limit_bytes, after_bytes, tiers, evicted, ...}
+  barca gc --dry-run --json       # changes nothing; `metadata` is what each metadata DB is made of, by table
   barca gc --env dev              # only the dev environment's results (leftovers are shared)
   barca gc --local                # evict in this process, not in a barca serve running in this project
   barca gc --server http://barca.internal:8274   # a server evicts its own cache (POST /gc)
@@ -553,6 +556,10 @@ Examples:
   barca sql \"select * from orders\" --all                    # every row
   barca sql \"select * from orders\" --json                   # {columns, rows, total, truncated, hint?}
   barca sql \"select * from orders\" --env dev                # results cached in another environment
+  barca sql -f queries.sql                                  # every statement of a file, in order, in one DuckDB
+  barca sql -f queries.sql --json                           # {statements: [{statement, columns, rows, ...}], statements_total, failed, error}
+  barca sql -f queries.sql pipeline.py --limit 20           # with -f every positional is a Python file; --limit is per statement
+  barca sql -f - --json < queries.sql                       # the statements from stdin
   barca sql \"select target, status, elapsed_seconds from barca.runs where status = 'failed' order by started_at desc limit 10\"
   barca sql \"select node_id, elapsed_seconds, size_bytes from barca.materializations order by created_at desc\"
   barca sql \"select name, state, reason from barca.nodes where state <> 'cached'\"
@@ -715,6 +722,12 @@ pub(crate) enum Cli {
         #[arg(long)]
         #[arg(help = "Preview cached and planned work; execute nothing and record no run", long_help = None)]
         dry_run: bool,
+        /// With --dry-run: evaluate the sensors first (their functions run, on workers, as a
+        /// real run's do) and predict with what they return instead of their last recorded
+        /// values. Nothing is recorded. A usage error on a server. Experimental
+        #[arg(long, requires = "dry_run")]
+        #[arg(help = "With --dry-run: run the sensors and predict with their values; record nothing (experimental)", long_help = None)]
+        poll_sensors: bool,
         /// Agent-friendly output: plain structured progress lines instead of visual progress bar
         #[arg(long)]
         #[arg(help = "Print plain structured progress on stderr", long_help = None)]
@@ -784,6 +797,12 @@ pub(crate) enum Cli {
         #[arg(long)]
         #[arg(help = "Preview cached and planned work; execute nothing and record no run", long_help = None)]
         dry_run: bool,
+        /// With --dry-run: evaluate the sensors first (their functions run, on workers, as a
+        /// real run's do) and predict with what they return instead of their last recorded
+        /// values. Nothing is recorded. A usage error on a server. Experimental
+        #[arg(long, requires = "dry_run")]
+        #[arg(help = "With --dry-run: run the sensors and predict with their values; record nothing (experimental)", long_help = None)]
+        poll_sensors: bool,
         /// Output format (kept for compatibility; --json / --pretty are the canonical spelling)
         #[arg(short, long, conflicts_with_all = ["json", "pretty"])]
         #[arg(help = "Choose the result output mode (see possible values)", long_help = None)]
@@ -961,8 +980,9 @@ pub(crate) enum Cli {
     /// Evict cached results to keep .barca/ under its size limit, and pack small ones
     ///
     /// The same eviction barca runs after every get and run once .barca/ is over
-    /// `[cache] max_size` (default 10% of the filesystem), on demand. With `[cache] pack_small`
-    /// on, also packs the small results of partitioned assets into pack files (`barca docs disk`).
+    /// `[cache] max_size` (default 10% of the filesystem), on demand. Also packs the small
+    /// results of partitioned assets into pack files, unless `[cache] pack_small = false`
+    /// (`barca docs disk`).
     #[command(after_help = quick_help("gc", GC_HELP), after_long_help = GC_HELP, long_about = None)]
     Gc {
         /// A limit for this run in place of the configured one: 20GB, 500MB, 20GiB, bytes,
@@ -1386,11 +1406,18 @@ pub(crate) enum Cli {
     #[command(after_help = quick_help("sql", SQL_HELP), after_long_help = SQL_HELP, long_about = None)]
     Sql {
         /// The SQL query (DuckDB dialect); quote it as one argument
-        query: String,
+        #[arg(required_unless_present = "file")]
+        query: Option<String>,
         /// Python files or directories to read (default: every .py file under the project root
         /// that imports barca; see `barca docs discovery`)
         #[arg(help = "Python files or directories; default: discover the project", long_help = None)]
         files: Vec<PathBuf>,
+        /// Run the statements of a SQL file in order, in one DuckDB (`-` reads stdin). No
+        /// query is typed then: every positional is a Python file or directory. The first
+        /// statement that fails ends the command (exit 2)
+        #[arg(short = 'f', long, value_name = "SQL_FILE")]
+        #[arg(help = "Run the statements of a SQL file in order (- for stdin); the first failure stops it", long_help = None)]
+        file: Option<PathBuf>,
         #[command(flatten)]
         format: FormatFlags,
         /// Maximum number of rows to return
