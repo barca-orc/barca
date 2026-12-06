@@ -99,12 +99,14 @@ impl SourceIndex {
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-128; \
              PRAGMA mmap_size=0; PRAGMA temp_store=FILE; \
              CREATE TABLE entries (id INTEGER PRIMARY KEY, key BLOB NOT NULL, digest BLOB); \
-             CREATE TABLE seen (key BLOB PRIMARY KEY) WITHOUT ROWID; BEGIN;",
+             CREATE TABLE seen (key BLOB PRIMARY KEY, first_id INTEGER NOT NULL, last_id INTEGER NOT NULL) WITHOUT ROWID; BEGIN;",
         ))
         .map_err(scratch)?;
         let insert = block_on(connection.prepare("INSERT INTO entries VALUES (?1, ?2, ?3)"))
             .map_err(scratch)?;
-        let seen = block_on(connection.prepare("INSERT OR IGNORE INTO seen VALUES (?1)"))
+        let seen = block_on(connection.prepare("INSERT OR IGNORE INTO seen VALUES (?1, ?2, ?2)"))
+            .map_err(scratch)?;
+        let replace = block_on(connection.prepare("UPDATE seen SET last_id = ?2 WHERE key = ?1"))
             .map_err(scratch)?;
         let mut len = 0usize;
         let mut repeated = false;
@@ -113,8 +115,16 @@ impl SourceIndex {
             let result = (|| {
                 let id = i64::try_from(len).map_err(scratch)?;
                 seen.reset();
-                repeated |=
-                    block_on(seen.execute([key.as_bytes().to_vec()])).map_err(scratch)? == 0;
+                let duplicate =
+                    block_on(seen.execute(libsql::params![key.as_bytes().to_vec(), id]))
+                        .map_err(scratch)?
+                        == 0;
+                repeated |= duplicate;
+                if duplicate {
+                    replace.reset();
+                    block_on(replace.execute(libsql::params![key.as_bytes().to_vec(), id]))
+                        .map_err(scratch)?;
+                }
                 insert.reset();
                 block_on(insert.execute(libsql::params![
                     id,
@@ -133,6 +143,7 @@ impl SourceIndex {
         });
         drop(insert);
         drop(seen);
+        drop(replace);
         if let Some(error) = failed {
             return Err(error);
         }
@@ -140,6 +151,25 @@ impl SourceIndex {
             Ok(keyed) => keyed,
             Err(error) => return Ok(Err(error)),
         };
+        if keyed && repeated {
+            // JSON objects keep the first position of a key and the last value, as the
+            // ordinary source reader does. Normalize on disk after learning the root kind;
+            // arrays must retain their repeated positions instead.
+            block_on(connection.execute_batch(
+                "CREATE TABLE normalized (id INTEGER PRIMARY KEY, key BLOB NOT NULL, digest BLOB); \
+                 INSERT INTO normalized SELECT row_number() OVER (ORDER BY seen.first_id) - 1, \
+                 seen.key, entries.digest FROM seen JOIN entries ON entries.id = seen.last_id; \
+                 DROP TABLE entries; ALTER TABLE normalized RENAME TO entries;",
+            ))
+            .map_err(scratch)?;
+            let mut rows =
+                block_on(connection.query("SELECT count(*) FROM entries", ())).map_err(scratch)?;
+            len = block_on(rows.next())
+                .map_err(scratch)?
+                .ok_or_else(|| scratch("missing normalized count"))?
+                .get::<i64>(0)
+                .map_err(scratch)? as usize;
+        }
         block_on(connection.execute_batch("COMMIT; DROP TABLE seen;")).map_err(scratch)?;
         Ok(Ok(Self {
             state: Mutex::new(State {
@@ -288,6 +318,26 @@ mod tests {
     }
 
     #[test]
+    fn repeated_object_keys_keep_first_positions_and_last_value_digests() {
+        let text = r#"{"z\u0000tail":1,"a":{"v":2},"z\u0000tail":[3],"b":4,"a":null}"#;
+        let index = SourceIndex::read(text.as_bytes()).unwrap().unwrap();
+        let barca_model::keyed::SourceKeys::Keyed(expected, hashes) =
+            barca_model::keyed::read_source(text).unwrap()
+        else {
+            panic!("object source");
+        };
+        assert_eq!(index.len(), expected.len());
+        for (at, key) in expected.iter().enumerate() {
+            let entry = index.entry(at).unwrap();
+            assert_eq!(&entry.key, key);
+            assert_eq!(
+                entry.digest.map(|d| barca_model::hash::hex(&d)),
+                hashes.get(key).cloned()
+            );
+        }
+    }
+
+    #[test]
     fn scratch_read_failure_is_an_error_instead_of_a_missing_entry() {
         let index = SourceIndex::read(b"[1]".as_slice()).unwrap().unwrap();
         block_on(
@@ -312,7 +362,7 @@ mod tests {
             ("{}", true, false, 0),
             ("[]", false, false, 0),
             (r#"["a", 2, null, "a"]"#, false, true, 3),
-            (r#"{"a":1,"b":2,"a":3}"#, true, true, 3),
+            (r#"{"a":1,"b":2,"a":3}"#, true, true, 2),
         ] {
             let index = SourceIndex::read(text.as_bytes()).unwrap().unwrap();
             assert_eq!(index.is_keyed(), keyed);

@@ -22,7 +22,8 @@ fn scratch(error: impl std::fmt::Display) -> BarcaError {
 }
 
 impl SortedTokens {
-    /// Keys must be distinct display ids; equal tokens remain distinct contributions.
+    /// Repeated display ids replace their earlier token, as the held run-hash map does.
+    /// Equal tokens for distinct ids remain distinct contributions.
     /// Only the local libSQL core backend is used; its futures perform synchronous SQLite
     /// calls and need no Tokio runtime scheduling.
     pub fn build(
@@ -40,8 +41,8 @@ impl SortedTokens {
              CREATE INDEX token_order ON tokens(token, id); BEGIN;",
         ))
         .map_err(scratch)?;
-        let insert =
-            block_on(connection.prepare("INSERT INTO tokens VALUES (?1, ?2)")).map_err(scratch)?;
+        let insert = block_on(connection.prepare("INSERT OR REPLACE INTO tokens VALUES (?1, ?2)"))
+            .map_err(scratch)?;
         for entry in entries {
             let (id, token) = entry?;
             insert.reset();
@@ -151,6 +152,34 @@ impl Iterator for Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_ids_replace_tokens_while_distinct_ids_keep_equal_tokens() {
+        let index = SortedTokens::build([
+            Ok(("a".into(), [1; 32])),
+            Ok(("b".into(), [2; 32])),
+            Ok(("a".into(), [2; 32])),
+        ])
+        .unwrap();
+        assert_eq!(
+            index.iter().collect::<Result<Vec<_>, _>>().unwrap(),
+            vec![barca_model::hash::hex(&[2; 32]); 2]
+        );
+        assert_eq!(
+            index.component(),
+            Some(
+                barca_model::hash::short_digest(
+                    format!(
+                        "{}\n{}",
+                        barca_model::hash::hex(&[2; 32]),
+                        barca_model::hash::hex(&[2; 32])
+                    )
+                    .as_bytes()
+                )
+                .as_str()
+            )
+        );
+    }
 
     #[tokio::test]
     async fn both_orders_and_repeated_tokens_match_the_in_memory_protocol() {

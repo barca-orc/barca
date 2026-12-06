@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 20. Status: measured regression budgets and approved targets, separated below.
+Specification version: 21. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -252,7 +252,14 @@ the whole JSON text and array. Each source's keys and value digests are inserted
 disposable local SQLite index, shared by all nodes using that artifact. The index requests a
 128 KiB SQLite page cache, disables memory mapping, and retains at most 4,096 entries in
 its read window. A uniqueness tree maintained during insertion detects repeated keys without
-a whole-domain in-memory sort. Its directory is removed when the last source owner drops.
+a whole-domain in-memory sort. Repeated object members are normalized on disk to the
+first key position and last value digest, matching the ordinary JSON source reader.
+Lists and literal axes retain repeated positions. Whole-input token indexes replace earlier
+entries for the same display id, matching the held run-hash map; equal tokens from distinct
+ids remain separate contributions. Conformance:
+`repeated_object_keys_keep_first_positions_and_last_value_digests`,
+`repeated_ids_replace_tokens_while_distinct_ids_keep_equal_tokens`, and
+`python/tests/test_predict_duplicate_windows.py`. Its directory is removed when the last source owner drops.
 Index errors propagate as infrastructure failures. Temporary indexes use the configured
 system temporary directory (`TMPDIR` on Unix). Their space grows with the domain, separately
 from coordinator RSS; a memory-backed temporary filesystem uses RAM for that backing.
@@ -357,8 +364,8 @@ observation is recorded in project metadata or artifacts. Conformance:
 `concurrent_requests_and_duplicate_ids_do_not_evaluate_again_or_overwrite_success`,
 `test_polled_sources_are_predicted_in_windows_with_the_same_report`,
 `test_failed_polled_source_preserves_the_same_prediction_and_records_nothing`, and
-`test_a_window_retry_reuses_the_observation_without_polling_again` (repeated source keys and
-keys whose display id cannot be read back).
+`test_polled_source_is_evaluated_once_when_windows_continue_or_retry` (repeated source keys
+continue in windows; keys whose display id cannot be read back retry).
 
 The prediction holds every key, as before:
 
@@ -369,7 +376,7 @@ The prediction holds every key, as before:
   ledger (`[server]`);
 - where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
   outside the compact read), `barca sql`'s membership, `barca get --cached`;
-- when a window meets something it does not add up (a source that repeats a key, or a key whose display id cannot be parsed back to the same key): the
+- when a window meets something it does not add up (a key whose display id cannot be parsed back to the same key): the
   prediction starts again holding every key, and reports the same.
 
 With a remote store a `partitions_from` node below a sensor or asset source is reported `partitions_unknown`

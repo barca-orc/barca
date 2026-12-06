@@ -571,9 +571,6 @@ impl Streamed {
                         let keys = Arc::new(barca_store::source_index::SourceIndex::from_keys(
                             literal_keys(values),
                         )?);
-                        if keys.has_repeated_key() {
-                            return Err(self.stop("literal keys repeat an identity"));
-                        }
                         self.literals.insert(digest, keys.clone());
                         keys
                     }
@@ -611,9 +608,6 @@ impl Streamed {
                         Ok(keys) => Arc::new(keys),
                         Err(why) => return Ok(Err(dispatch::source_unreadable(source_name, &why))),
                     };
-                    if keys.has_repeated_key() {
-                        return Err(self.stop("a source repeats a key"));
-                    }
                     self.sources.insert(oref.path.clone(), keys.clone());
                     keys
                 }
