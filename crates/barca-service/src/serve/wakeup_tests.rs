@@ -355,6 +355,58 @@ async fn a_scheduled_step_behind_its_share_takes_what_fits_with_no_other_event()
     r.stop().await;
 }
 
+/// What #1154 and #1188 left of #1152: the moment a waiting run asks again at is the one its
+/// last refusal named, and an admission that tells nobody can move it. Capacity 10, a quarter
+/// for scheduled runs. A request holds 4 and a scheduled run 1; a scheduled step of weight 6 is
+/// at the front (schedules are behind their share) and does not fit; R, a request of weight 2
+/// that fits, waits behind it. The scheduled run then starts a second step of weight 3 beside
+/// its first, admitted at its first ask. Schedules have had their share a quarter of a second
+/// later, and R is at the front beside 2 free units: R takes them, with no other event.
+#[tokio::test(start_paused = true)]
+async fn a_request_takes_what_fits_when_an_admission_moves_the_moment_the_order_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let python = idle_python(dir.path());
+    let capacity = Arc::new(
+        SharedCapacity::with_admission(
+            10,
+            "[server] capacity",
+            Admission::RequestedFirst { max_wait: MAX_WAIT },
+        )
+        .with_scheduled_share(250),
+    );
+
+    assert!(capacity.try_acquire_as("A", "a", 4, Requested));
+    assert!(capacity.try_acquire_as("S1", "one", 1, Scheduled));
+    assert!(!capacity.try_acquire_as("S2", "big", 6, Scheduled));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let r = Run::start(&capacity, "R", Requested, 2, &python);
+    settle().await;
+    assert_eq!(waiting(&capacity), ["S2", r.id.as_str()]);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(held(&capacity, &r.id), 0);
+    assert!(capacity.try_acquire_as("S1", "two", 3, Scheduled));
+    let admitted = tokio::time::Instant::now();
+
+    // Nobody releases, withdraws or leaves from here on.
+    assert!(
+        holds_within(&capacity, &r.id, 2, Duration::from_secs(600)).await,
+        "2 of 10 are free and R has been at the front since 0.25 s after the admission, but R \
+         still waits ten minutes on: {:?}",
+        capacity.snapshot()
+    );
+    // When schedules had their share, not at the scheduled step's limit.
+    assert!(
+        admitted.elapsed() <= Duration::from_secs(1),
+        "R waited {:?}",
+        admitted.elapsed()
+    );
+    assert_eq!(capacity.snapshot().in_use, 10);
+    assert_eq!(waiting(&capacity), ["S2"]);
+    r.stop().await;
+}
+
 // A memory budget (#1152): when memory comes back, or is held only by steps waiting for their
 // `parallel()` branches, the run whose step waits for it takes it with no other event.
 
