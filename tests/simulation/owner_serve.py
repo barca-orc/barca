@@ -7,7 +7,7 @@ period while
 
   - two schedules fire every second and API runs record steps, logs and outcomes,
   - it backs the database up to a store (a local directory) every few seconds, each backup a
-    checkpoint, a hash and a copy of the pinned main file,
+    consistent snapshot, checksum and whole-file or changed-page payload,
   - it checks the cache size every 2 s under a small `[cache] max_size`, so eviction and the
     metadata trim (with its `VACUUM`) really run, and takes `POST /gc`,
   - its read routes are polled through all of it, and
@@ -756,22 +756,45 @@ class Harness:
         )
 
     def collect_backups(self, _rng: random.Random | None = None) -> None:
-        """Copy each backup out of the store as it appears: the store keeps the newest five."""
-        for sidecar in sorted((self.store / "default/state/backups").glob("*.json")):
+        """Keep complete backup chains before rotation; Rust restore verifies them later."""
+        store = self.store / "default/state/backups"
+
+        def keep(name: str, visiting: set[str]) -> Path:
+            if Path(name).name != name or not name.endswith(".db") or name in visiting:
+                raise ValueError("invalid or cyclic backup base")
+            visiting = visiting | {name}
+            sidecar = store / Path(name).with_suffix(".json")
+            metadata = json.loads(sidecar.read_text())
+            digest = metadata["digest"]
+            source = store / name
+            whole = source.is_file()
+            if not whole:
+                source = source.with_suffix(".pages")
+                delta = metadata["delta"]
+                base = delta["base"]
+                keep(base, visiting)
+                base_metadata = json.loads(
+                    (self.kept / Path(base).with_suffix(".json")).read_text()
+                )
+                if base_metadata["digest"] != delta["base_digest"]:
+                    raise ValueError("backup base changed")
+            data = source.read_bytes()
+            if whole and ":" not in digest and hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError("incomplete legacy backup")
+            copy = self.kept / source.name
+            copy.write_bytes(data)
+            # Publish the sidecar only after its payload and bases have been captured.
+            (self.kept / sidecar.name).write_text(json.dumps(metadata))
+            return copy
+
+        for sidecar in sorted(store.glob("*.json")):
             name = sidecar.stem
             if name in self.backups:
                 continue
-            source = sidecar.with_suffix(".db")
             try:
-                digest = json.loads(sidecar.read_text())["digest"]
-                data = source.read_bytes()
-            except (OSError, ValueError, KeyError):
-                continue  # Rotated out, or still being written: the next pass.
-            if hashlib.sha256(data).hexdigest() != digest:
-                continue
-            copy = self.kept / f"{name}.db"
-            copy.write_bytes(data)
-            shutil.copyfile(sidecar, self.kept / f"{name}.json")
+                copy = keep(f"{name}.db", set())
+            except (OSError, ValueError, KeyError, TypeError):
+                continue  # Rotated out, or still being written: retry on the next pass.
             with self.lock:
                 self.backups[name] = copy
 
@@ -1106,7 +1129,7 @@ class Harness:
         }
 
     def check_backups(self, final: dict[str, tuple]) -> dict:
-        """Each backup is a whole database, restores, and reads as a history the final one
+        """Each backup reconstructs a whole database and reads as a history the final one
         continues: no run in a backup is missing or different later, apart from a run that
         was still going, and runs the trim deleted since."""
         self.collect_backups()
@@ -1114,23 +1137,16 @@ class Harness:
         scratch = self.root / "restores"
         checked = 0
         for name in sorted(self.backups):
-            copy = self.backups[name]
-            with closing(sqlite3.connect(f"file:{copy}?mode=ro", uri=True)) as conn:
-                rows = conn.execute("PRAGMA integrity_check").fetchall()
-                if rows != [("ok",)] or conn.execute("PRAGMA foreign_key_check").fetchall():
-                    raise Failed(f"backup {name}: integrity_check {rows[:5]}")
-            # Put back with `barca state restore` into an empty project, from a store that
-            # holds this backup only.
+            # A selected backup may be changed pages. Keep its captured bases in the
+            # scratch store and let the real restore reconstruct and verify its bytes.
             project = scratch / name / "project"
             store = scratch / name / "store/default/state/backups"
             project.mkdir(parents=True)
-            store.mkdir(parents=True)
-            shutil.copyfile(copy, store / copy.name)
-            shutil.copyfile(copy.with_suffix(".json"), store / f"{name}.json")
+            shutil.copytree(self.kept, store)
             (project / "pipeline.py").write_text(SOURCE)
             env = self.env | {"BARCA_REMOTE_URI": str(scratch / name / "store")}
             restored = subprocess.run(
-                [self.barca, "state", "restore", "--json"],
+                [self.barca, "state", "restore", "--from", name, "--json"],
                 cwd=project,
                 env=env,
                 capture_output=True,
@@ -1156,8 +1172,11 @@ class Harness:
             with closing(
                 sqlite3.connect(f"file:{project / '.barca/metadata.db'}?mode=ro", uri=True)
             ) as conn:
-                if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-                    raise Failed(f"backup {name}: the restored database fails integrity_check")
+                if (
+                    conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
+                    or conn.execute("PRAGMA foreign_key_check").fetchall()
+                ):
+                    raise Failed(f"backup {name}: the restored database fails integrity checks")
             for run_id, row in then.items():
                 now = final.get(run_id)
                 if now is None:

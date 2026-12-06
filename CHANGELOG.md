@@ -8,12 +8,6 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
-### Breaking
-
-- **New metadata backup digests use `sha256-pages-v1:` (#1272).** Restore new changed-page
-  chains with this version of barca or newer; older versions expect whole-file SHA-256.
-  Existing backups remain readable. The digest field remains a string.
-
 ### Features
 
 - **`barca sql -f queries.sql` runs a file of statements in one call, and a query that fails or
@@ -36,6 +30,26 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   `export`, `attach`) still opens every file (43 s there). There is no interactive prompt, and
   nothing is kept between two calls (`barca docs sql`, "What a query opens" and "Several
   queries in one call").
+
+### Bug Fixes
+
+- SQL catalog queries expose one result's columns for unnamed remote and packed views,
+  as for local loose files. SQL script JSON errors match the stderr error message, and
+  the generated script schema includes nullable success/parse-failure fields (#1279).
+
+### Documentation
+
+- Update the documentation site to Starlight 0.43.2 with Node prerendering and adjusted menu/sidebar styling.
+
+## 0.58.0 (2026-12-06)
+
+### Breaking
+
+- **New metadata backup digests use `sha256-pages-v1:` (#1272).** Restore new changed-page
+  chains with this version of barca or newer; older versions expect whole-file SHA-256.
+  Existing backups remain readable. The digest field remains a string.
+
+### Features
 
 - **Opt in: return before the final metadata backup (#1272).** `[remote] defer_backup = true`
   (`BARCA_DEFER_BACKUP=true`, experimental, off by default) records a durable request after
@@ -74,9 +88,12 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Bug Fixes
 
-- SQL catalog queries expose one result's columns for unnamed remote and packed views,
-  as for local loose files. SQL script JSON errors match the stderr error message, and
-  the generated script schema includes nullable success/parse-failure fields (#1279).
+- Backup integration tests verify the full-copy fallback on filesystems without COW cloning,
+  while retaining changed-page assertions on clone-capable filesystems (#1272).
+
+- Retrying a deferred metadata backup happens before recording the follow-up run. A no-op
+  follow-up that skips its own backup no longer leaves a phantom `running` row in the store
+  snapshot (#1272).
 
 - **Restore verifies versioned metadata backup digests independently (#1272).** Whole copies
   and rebuilt changed-page chains carrying `sha256-pages-v1:` are checked against their

@@ -195,8 +195,6 @@ pub(super) async fn open_run<'a, 'r>(
     if let Some(wait) = barca_model::test_hooks::before_start_workers() {
         tokio::time::sleep(wait).await;
     }
-    let (cost_model, avg_times, partitioned_avg_times) =
-        open_state(request, prepared, &mut started).await?;
     if !request.options.host.server_owned() {
         let heartbeat = barca_store::backup::deferred::has_pending(request.cfg).then(|| {
             barca_model::errln!(
@@ -233,6 +231,10 @@ pub(super) async fn open_run<'a, 'r>(
             ),
         }
     }
+    // Retry snapshots cover completed earlier runs. Record this run only afterwards:
+    // a no-op may skip its final backup, so its running row must not enter that snapshot.
+    let (cost_model, avg_times, partitioned_avg_times) =
+        open_state(request, prepared, &mut started).await?;
     let (pb, total_estimated) = prepare_progress(
         &prepared.exec_plan,
         &avg_times,
