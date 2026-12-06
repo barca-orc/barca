@@ -116,3 +116,42 @@ def test_count_cut_preparation_keeps_cache_misses_in_domain_order(
     assert calls() == (
         [["a", "c"], ["d", "e"], ["f"]] if grouping == "2" else [["a"], ["c", "d"], ["e", "f"]]
     )
+
+
+def test_count_calls_cross_preparation_windows_and_keep_sparse_miss_order(tmp_path):
+    (tmp_path / "barca.toml").touch()
+    versions = dict.fromkeys("abcdefgh", 1)
+    (tmp_path / "versions.json").write_text(json.dumps(versions))
+    (tmp_path / "pipeline.py").write_text(
+        textwrap.dedent("""
+        import json
+        from pathlib import Path
+        from barca import asset, sensor, partitions
+
+        @sensor(partitions={"k": partitions(["a", "b", "c", "d", "e", "f", "g", "h"])})
+        def source(k: str) -> int:
+            return json.loads(Path("versions.json").read_text())[k]
+
+        @asset(partitions={"k": partitions(["a", "b", "c", "d", "e", "f", "g", "h"])},
+               inputs={"value": source}, batch=3)
+        def reader(k: list[str], value: dict[str, int]) -> dict:
+            with Path("calls.jsonl").open("a") as out:
+                out.write(json.dumps(k) + "\\n")
+            return value
+        """)
+    )
+    env = clean_env(BARCA_POOL_SIZE="2", BARCA_TEST_LOAD_WINDOW="2")
+    cold = barca(tmp_path, "get", "reader", "--json", env=env)
+    assert cold.returncode == 0, cold.stderr
+    calls = tmp_path / "calls.jsonl"
+    assert sorted(map(json.loads, calls.read_text().splitlines())) == [
+        ["a", "b", "c"],
+        ["d", "e", "f"],
+        ["g", "h"],
+    ]
+    calls.write_text("")
+    versions.update(dict.fromkeys("beh", 2))
+    (tmp_path / "versions.json").write_text(json.dumps(versions))
+    changed = barca(tmp_path, "get", "reader", "--json", env=env)
+    assert changed.returncode == 0, changed.stderr
+    assert list(map(json.loads, calls.read_text().splitlines())) == [["b", "e", "h"]]

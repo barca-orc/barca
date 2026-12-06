@@ -129,11 +129,29 @@ struct Pending<'p> {
 
 impl Pending<'_> {
     fn take_ready(&mut self) -> HashSet<String> {
+        // Fixed and label calls need their complete potential membership together.
+        // Ordinary keys and count cuts can decide one execution window at a time;
+        // the coordinator's deferred call domain carries count cuts across fragments.
+        let limit = if self.groups.members.is_empty() {
+            super::window::Limit::of(1).steps
+        } else {
+            usize::MAX
+        };
         if self.prefix.is_empty() {
-            return std::mem::take(&mut self.ready);
+            if self.ready.len() <= limit {
+                return std::mem::take(&mut self.ready);
+            }
+            let chosen: HashSet<_> = self.ready.iter().take(limit).cloned().collect();
+            for key in &chosen {
+                self.ready.remove(key);
+            }
+            return chosen;
         }
         let mut out = HashSet::new();
-        while let Some(key) = self.prefix.get(self.cursor) {
+        while out.len() < limit {
+            let Some(key) = self.prefix.get(self.cursor) else {
+                break;
+            };
             if !self.ready.remove(key) {
                 break;
             }
@@ -467,7 +485,7 @@ impl<'p> KeyPrep<'p> {
 
     pub(super) fn take_ready(&mut self) -> Vec<Fragment<'p>> {
         let mut out = Vec::new();
-        for base in self.dirty.drain() {
+        for base in std::mem::take(&mut self.dirty) {
             let pending = self.nodes.get_mut(base).expect("dirty registered node");
             if pending.ready.is_empty() || pending.active >= pending.limit {
                 continue;
@@ -523,6 +541,9 @@ impl<'p> KeyPrep<'p> {
             }
             pending.active += 1;
             pending.unloaded += 1;
+            if !pending.ready.is_empty() && pending.active < pending.limit {
+                self.dirty.insert(base);
+            }
             out.push(Fragment {
                 base: pending.base,
                 planned: pending.planned,
@@ -652,6 +673,44 @@ def tail(k: str, value: str) -> str:
             }],
         }
     }
+    #[test]
+    fn a_ready_domain_is_prepared_in_bounded_fragments_without_losing_keys() {
+        for batch in [None, Some("3")] {
+            let (dag, phases) = match batch {
+                Some(batch) => batched_fixture(batch),
+                None => fixture(),
+            };
+            let mut selected = phase(&phases, "t.py:reader");
+            let count = super::super::window::STEPS + 3;
+            // Distinct values of the fixture's single partition dimension.
+            let keys = (0..count)
+                .map(|i| barca_model::PartitionKey::single("k", format!("{i:05}")))
+                .collect();
+            selected.streams[0].steps[0] = selected.streams[0].steps[0].with_keys(keys);
+            let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 1);
+            keyed.insert("t.py:reader", 1, selected, &dag, |_| true);
+            let first = keyed.take_ready();
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].keys.len(), super::super::window::STEPS);
+            assert!(!keyed.fragment_loaded("t.py:reader"));
+            // A count cut can straddle the boundary: admit its remaining members
+            // before waiting for the first fragment to complete.
+            let second = keyed.take_ready();
+            assert_eq!(second.len(), 1);
+            assert_eq!(second[0].keys.len(), 3);
+            assert!(!keyed.complete("t.py:reader"));
+            let unique = first[0]
+                .keys
+                .iter()
+                .chain(&second[0].keys)
+                .collect::<HashSet<_>>();
+            assert_eq!(unique.len(), count);
+            assert!(keyed.fragment_loaded("t.py:reader"));
+            assert!(keyed.complete("t.py:reader"));
+            assert!(keyed.is_empty());
+        }
+    }
+
     #[test]
     fn per_key_preparation_limits_open_fragments_until_one_completes() {
         let (dag, phases) = fixture();

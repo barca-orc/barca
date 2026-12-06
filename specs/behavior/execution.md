@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 25. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 26. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -218,13 +218,18 @@ and a miss fails with usage before any reader call runs. Covered ready keys are 
 these decisions remain unknown, then released once without rescanning the domain. Label
 grouping waits for its selected domain's cache decisions, labels only actual misses and
 validates every label before any reader call. Unselected producer keys do not hold this
-preparation. Per-key fragments are bounded by pool capacity; count-cut admission follows the
-known domain prefix. Failed/blocked folded keys notify readers without waiting for unrelated
+preparation. Pool capacity bounds the number of open per-key fragments. Ordinary and
+count-cut fragments contain at most one execution window of keys; count-cut admission follows
+the known domain prefix and may admit the next fragment before the previous one completes,
+so a call spanning the boundary can obtain all its members. Fixed and label groups retain
+complete potential membership. Full-domain registration and retained run hashes/output
+references remain outside this preparation bound (#655). Failed/blocked folded keys notify readers without waiting for unrelated
 keys, and settlement notifications are read before their coordinator items are released.
 Conformance: [multi-key preparation](../../python/tests/test_multikey_preparation.py),
 [explicit groups](../../python/tests/test_group_preparation.py),
 [label preparation](../../python/tests/test_label_preparation.py) and
-`count_cut_members_wait_across_loads_and_cached_keys_take_no_place`.
+`count_cut_members_wait_across_loads_and_cached_keys_take_no_place` and
+`a_ready_domain_is_prepared_in_bounded_fragments_without_losing_keys`.
 
 Batch selection groups stale keys without changing their individual result identities.
 Explicit selection narrows keys before grouping. A JSON array passed to `--partition` names
