@@ -18,7 +18,10 @@ failure is one ``error: ...`` line on stderr and exit 1.
       With ``<pages>`` (the pages of ``<db>`` that changed since the base its
       ``<pages-sidecar>`` names, #1160), those are uploaded as ``<name>.pages`` with
       ``<pages-sidecar>`` instead, when the store holds that base with the digest the sidecar
-      expects; otherwise the whole ``<db>`` is. ``form`` says which, ``bytes`` its size.
+      expects; otherwise the whole ``<db>`` is. For a versioned digest, a missing base
+      instead returns ``{"form": "needs_full", "bytes": 0, "others": []}`` without writing:
+      Rust verifies the whole copy and retries without pages. ``form`` says which,
+      ``bytes`` its size.
       -> {"uploaded": name, "form": "db" | "pages", "bytes": n, "removed": [names],
           "others": [{"name", "host", "project"}]}
   list <dir>

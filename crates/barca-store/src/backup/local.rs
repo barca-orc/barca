@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
+#[derive(Clone)]
 pub(super) struct Changes {
     pub base: String,
     pub pages: BTreeSet<u64>,
@@ -136,10 +137,11 @@ pub(super) async fn copy(
         let digest = digest.expect("a completed copy has a digest");
         if previous.as_ref().is_some_and(|side| side.digest == digest) {
             // No new backup name; bind the refreshed evidence to the existing immutable file.
+            let returned = changes.clone();
             if let (Some(name), Some(source), Some(index)) = (newest, source, next_index) {
                 remember(key.clone(), dir, name, source, index, changes, until).await?;
             }
-            return Ok((None, None));
+            return Ok((None, returned));
         }
         let (name, size) = super::write_local(dir, &cfg.db_path, &staged, digest, run_id).await?;
         let returned = changes.as_ref().map(|c| Changes { base: c.base.clone(), pages: c.pages.clone() });
@@ -253,13 +255,13 @@ mod tests {
             let side =
                 super::super::read_sidecar(&super::super::sidecar_path(&backups, &second)).unwrap();
             super::super::checksum::matches(&backups.join(&second), &side.digest).unwrap();
-            assert!(
-                copy(&cfg, &backups, Some(&second), None, Until::done())
-                    .await
-                    .unwrap()
-                    .0
-                    .is_none()
-            );
+            let (idle, retry_changes) = copy(&cfg, &backups, Some(&second), None, Until::done())
+                .await
+                .unwrap();
+            assert!(idle.is_none());
+            let retry_changes = retry_changes.expect("idle retry keeps confirmed-base evidence");
+            assert_eq!(retry_changes.base, first);
+            assert_eq!(retry_changes.pages, changes.pages);
             if ballast == 20 * 1048576 {
                 assert!(
                     std::fs::metadata(format!("{}-wal", cfg.db_path))

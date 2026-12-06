@@ -28,6 +28,7 @@ import json
 import os
 import socket
 import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -296,6 +297,27 @@ def test_changed_pages_are_uploaded_only_onto_a_base_the_store_holds(backend, tm
     assert (
         _state.stat([f"{prefix}/{names[6][: -len('.db')]}.pages"])["objects"][0]["exists"] is False
     )
+
+
+def test_versioned_digest_requests_verified_whole_retry_when_delta_base_is_missing(
+    backend, tmp_path
+):
+    prefix = backend.make_uri(tmp_path)
+    name = "2026-10-14T18-02-11.000Z-00000001.db"
+    db, sidecar = _backup_files(tmp_path, name, b"whole")
+    side = json.loads(Path(sidecar).read_text())
+    side["digest"] = "sha256-pages-v1:" + "a" * 64
+    Path(sidecar).write_text(json.dumps(side))
+    pages, pages_side = _pages_files(
+        tmp_path, name, b"pages", "2026-10-14T18-02-10.000Z-00000000.db"
+    )
+    assert _state.backup(db, sidecar, prefix, 5, pages, pages_side) == {
+        "form": "needs_full",
+        "bytes": 0,
+        "others": [],
+    }
+    assert _state.list_backups(prefix)["backups"] == []
+    assert _state.backup(db, sidecar, prefix, 5)["form"] == "db"
 
 
 def test_only_the_newest_backups_are_kept(backend, tmp_path):

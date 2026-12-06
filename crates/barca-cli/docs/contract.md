@@ -3693,6 +3693,13 @@ its changed pages. No backups is an empty
 array, exit 0. A backup another host or project directory took after this one's newest adds a
 `[barca] warning: ...` line on stderr (not contract); the exit code is unchanged.
 
+A backup `digest` is either an unprefixed whole-file SHA-256 or
+`sha256-pages-v1:<64 lowercase hex digits>`, a versioned SHA-256 page-tree root. Both identify
+the whole resulting database, including when the store holds changed pages. Tagged digests
+are independently verified before restore; unknown tagged algorithms are refused. Older
+barca versions cannot restore new page-root changed-page chains; existing backups remain
+readable by this version. The field's JSON type remains string or `null`.
+
 `barca state restore [--from N|NAME|PATH]` puts a backup (or, with a path, any barca database
 file, such as one `barca state reset` moved aside) in place of the metadata DB and moves the
 current one to `metadata.db.pre-restore`. Without `--from` it takes this host and project

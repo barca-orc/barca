@@ -215,9 +215,9 @@ pub(crate) fn owned_local_file(rel: &Path) -> bool {
         matches!(
             name,
             ".barca-backup-index-owner" | "index.json" | "index.tmp" | "dirty"
-        ) || name
-            .strip_prefix("level-")
-            .is_some_and(|level| level.len() == 1 && level.bytes().all(|c| c.is_ascii_digit()))
+        ) || name.strip_prefix("level-").is_some_and(|level| {
+            level.len() == 1 && level.bytes().all(|c| matches!(c, b'0'..=b'4'))
+        })
     };
     match parts.as_slice() {
         ["backups", ".backup-page-index", name] => return index_file(name),
@@ -792,7 +792,7 @@ async fn upload(
     }
     let versioned = read_sidecar(&sidecar_path(dir, name)).filter(|side| side.digest.contains(':'));
     let mut send_pages = pages;
-    let (out, done) = loop {
+    let done = loop {
         if send_pages.is_none()
             && let Some(side) = &versioned
         {
@@ -818,9 +818,8 @@ async fn upload(
             send_pages = None;
             continue;
         }
-        break (out, done);
+        break done;
     };
-    let _ = out;
     let as_pages = done.as_ref().is_some_and(|d| d.form == "pages");
     let sent = Sent {
         bytes: done.as_ref().map_or(0, |d| d.bytes),
@@ -867,7 +866,7 @@ async fn upload(
 /// What `barca._state backup` reports.
 #[derive(Debug, Deserialize)]
 struct Uploaded {
-    /// `db` for a whole copy, `pages` for changed pages.
+    /// `db`, `pages`, or `needs_full` before a versioned whole-copy retry.
     #[serde(default)]
     form: String,
     /// Bytes of the database file it uploaded.
