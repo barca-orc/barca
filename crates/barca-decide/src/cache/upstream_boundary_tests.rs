@@ -528,6 +528,7 @@ fn whole_asset_refresh_evidence_is_constant_per_node_and_keeps_alignment_and_fan
     let mut held = DecideState::default();
     let mut windowed = DecideState::default();
     windowed.streamed.insert("t.py:part".into());
+    windowed.uniform_refresh = true;
     for i in 0..100_000 {
         let id = format!("t.py:part[k={i}]");
         remember_refresh(&mut held, &id, "t.py:part", &RunReason::RefreshAll);

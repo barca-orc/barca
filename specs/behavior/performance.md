@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 16. Status: measured regression budgets and approved targets, separated below.
+Specification version: 17. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -259,8 +259,10 @@ from coordinator RSS; a memory-backed temporary filesystem uses RAM for that bac
 Missing-result and recovery membership sets use anonymous sparse bitmaps in one shared file,
 with at most eight 1 KiB pages cached across all sets. Each set retains constant-size range
 and count metadata. Completed sets are shared immutably instead of copied for each reader;
-recovery enumerates at most one lookup window of positions at a time. Empty sets open no
-file, and bitmap I/O failures propagate rather than becoming absent members. The logical
+recovery enumerates at most one lookup window of positions at a time. A node's predicted
+run membership also lives in this arena: recovery excludes those keys even if an old cache
+hit remains, so a coordinate refresh is not counted again as a missing-artifact recomputation.
+Empty sets open no file, and bitmap I/O failures propagate rather than becoming absent members. The logical
 bitmap extent still grows with the highest key position on disk. Conformance:
 `huge_sparse_positions_use_a_fixed_cache_and_empty_sets_open_nothing`,
 `frozen_sets_share_storage_and_interleaved_cursors_keep_their_order`, and
@@ -298,17 +300,25 @@ source keys (three samples each), plus a complete-document comparison with the t
 full-held predictor. RSS still grows in those samples; they do not establish a universal
 bound or a fixed/per-in-flight cost model.
 Aligned readers still hold and release their own window's hashes. Scratch errors propagate
-instead of silently retrying with all keys held. Whole-asset `--refresh` (with or without
-cascade) and `--refresh-all` use these windows too. Forced refresh roots are uniform across
-such an asset's keys and retained once per node. Stale-cache evidence remains per key:
-32-byte root codes share the run-hash scratch file and its bounded cache, with root strings
-interned per node. Only the current window's stale keys are loaded into decision state;
-a whole reader uses the root of the first stale display id. Fresh siblings remain fresh.
+instead of silently retrying with all keys held. `--refresh` (whole assets or coordinate
+selectors, with or without cascade) and `--refresh-all` use these windows too. A refresh
+naming only whole assets retains its uniform forced roots once per node. Coordinate refresh
+and stale-cache evidence remain per key: 32-byte root codes share the run-hash scratch file
+and its bounded cache, with root strings interned per node. Only the current window's keys
+are loaded into decision state; a whole reader uses the first contributing display id,
+with the same precedence between refresh and stale evidence as the full-held predictor.
+Fresh siblings remain fresh. Selectors are validated once against the complete indexed
+source, one entry at a time, using the same parsed display ids and errors as full-held
+validation. A selector naming a key after the first window is not rejected; empty domains
+still return before selector validation, as before.
 Reports preserve refresh reasons, partial cache hits, accepted-time successes and stale-cache
 warnings. Conformance:
 `whole_asset_refresh_evidence_is_constant_per_node_and_keeps_alignment_and_fan_in`,
 `counted_refresh_reports_preserve_partial_and_accepted_time_successes`,
-`stale_roots_survive_window_release_without_marking_fresh_siblings`, and
+`stale_roots_survive_window_release_without_marking_fresh_siblings`,
+`root_codes_keep_only_interned_names_across_many_windows`,
+`test_coordinate_refresh_uses_windows_with_the_same_complete_report`,
+`test_coordinate_refresh_errors_match_the_complete_domain`, and
 `test_whole_asset_refresh_uses_windows_with_the_same_complete_report` (warm, edited and
 missing-artifact projects, including `--no-cascade` and several named assets).
 The prediction holds every key, as before:
@@ -316,7 +326,7 @@ The prediction holds every key, as before:
 - for any other shape (a static or multi-dimensional partition, a partitioned node that
   reads a partitioned node of another dimension or source, a partitioned cutoff or Manual asset), for the whole
   plan: one such node and every node of the plan is held;
-- with a coordinate selector in `--refresh`, `--partition`, `--poll-sensors`, a pin set by a user, or a server's
+- with `--partition`, `--poll-sensors`, a pin set by a user, or a server's
   ledger (`[server]`);
 - where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
   outside the compact read), `barca sql`'s membership, `barca get --cached`;

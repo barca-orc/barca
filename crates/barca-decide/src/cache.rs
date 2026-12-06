@@ -120,6 +120,7 @@ pub(crate) fn cutoff_token(partition: &str, content_hash: &str) -> String {
 use barca_compile::planner::Phase;
 use barca_compile::targets::{refresh_name_matches, short_name};
 use barca_db::db;
+use barca_model::BarcaError;
 use barca_model::dag::Dag;
 use barca_model::step_result::OutputRef;
 use barca_store::store_sync::StoreSync;
@@ -329,14 +330,17 @@ pub struct DecideState {
     /// Nodes whose complete domain was registered before per-key decisions begin.
     keywise: HashSet<String>,
     validated_refresh: HashSet<String>,
+    /// Whole-asset-only refreshes share roots by base; coordinate refreshes spill per key.
+    pub(crate) uniform_refresh: bool,
     /// Refreshed display ids, or one base for a uniform whole-asset streamed refresh.
     pub(crate) refreshed_ids: std::collections::HashSet<String>,
     /// Refreshed display id -> the `--refresh` name it was refreshed for (itself, or the named
     /// upstream it cascaded from). Streamed whole-asset refreshes keep one root per base.
     pub(crate) cascade_roots: HashMap<String, String>,
     pub(crate) stale_cached: HashMap<String, String>,
-    /// First stale key of each streamed whole input held for this phase.
+    /// First refresh/stale contributor of each streamed whole input held for this phase.
     pub(crate) whole_stale: HashMap<String, String>,
+    pub(crate) whole_refresh: HashMap<String, String>,
     /// Sensor or `Manual` asset step (display id, [`folds_output`]) -> content hash of its
     /// output, folded into each consumer's run hash (#183, #548). A real run fills it as such a
     /// step finishes (it runs in an earlier phase than its consumers) or is served from cache;
@@ -963,6 +967,43 @@ pub fn phase_keys(dag: &Dag, phase: &Phase, state: &DecideState) -> Vec<(String,
     keys
 }
 
+fn validate_refresh_keys(
+    base: &str,
+    names: &[String],
+    mut matches: impl FnMut(&barca_model::PartitionKey) -> Result<bool, BarcaError>,
+) -> Result<(), BarcaError> {
+    for name in names
+        .iter()
+        .filter(|name| name.contains('[') && refresh_name_matches(base, name))
+    {
+        let (_, selected) = barca_model::PartitionKey::parse_from_id(name);
+        if !matches(&selected)? {
+            return Err(BarcaError::Usage(format!(
+                "--refresh: selector '{name}' matches no planned partition keys of '{}'.",
+                short_name(base)
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl DecideState {
+    /// Validate against the indexed complete domain, not just its first decision window.
+    pub(crate) fn validate_indexed_refresh(
+        &mut self,
+        base: &str,
+        policy: &CachePolicy,
+        matches: impl FnMut(&barca_model::PartitionKey) -> Result<bool, BarcaError>,
+    ) -> Result<(), BarcaError> {
+        if let CachePolicy::RefreshSelective { names, .. } = policy
+            && self.validated_refresh.insert(base.to_string())
+        {
+            validate_refresh_keys(base, names, matches)?;
+        }
+        Ok(())
+    }
+}
+
 /// How many keys of one step make [`decide_step`] look them up together
 /// ([`db::CacheReader::lookup_many`]) when their rows are not read in one pass.
 const KEYS_LOOKED_UP_TOGETHER: usize = 32;
@@ -1049,23 +1090,14 @@ pub async fn decide_step(
     if let CachePolicy::RefreshSelective { names, .. } = policy
         && state.validated_refresh.insert(base_id.to_string())
     {
-        for name in names
-            .iter()
-            .filter(|n| n.contains('[') && refresh_name_matches(base_id, n))
-        {
-            let (_, selected) = barca_model::model::PartitionKey::parse_from_id(name);
-            if !state.expected_steps.get(base_id).is_some_and(|ids| {
+        validate_refresh_keys(base_id, names, |selected| {
+            Ok(state.expected_steps.get(base_id).is_some_and(|ids| {
                 ids.iter().any(|id| {
                     let (_, key) = barca_model::model::PartitionKey::parse_from_id(id);
                     selected.iter().all(|(d, v)| key.get(d) == Some(v))
                 })
-            }) {
-                return Err(barca_model::BarcaError::Usage(format!(
-                    "--refresh: selector '{name}' matches no planned partition keys of '{}'.",
-                    short_name(base_id)
-                )));
-            }
-        }
+            }))
+        })?;
     }
     let kind = base_node.map(|n| n.kind());
     // Sensors and tasks always re-run — never cached. Under a tick, a task other than the
@@ -1408,6 +1440,12 @@ fn refresh_reason(
                         .get(&aligned)
                         .map(|root| RunReason::RefreshCascade { root: root.clone() });
                 }
+                if state.streamed.contains(up) {
+                    return state
+                        .whole_refresh
+                        .get(up)
+                        .map(|root| RunReason::RefreshCascade { root: root.clone() });
+                }
                 let prefix = format!("{up}[");
                 state
                     .cascade_roots
@@ -1578,10 +1616,9 @@ fn remember_refresh(state: &mut DecideState, display: &str, base: &str, reason: 
         RunReason::RefreshCascade { root } => root.clone(),
         _ => short_name(base).to_string(),
     };
-    // Windowed refresh accepts whole-asset names only: all keys have this root.
-    // Keep it once per base, including when an accepted-time success satisfies a key.
-    // Coordinate selectors use the fully held path until their evidence is indexed.
-    let id = if state.streamed.contains(base) {
+    // Uniform whole-asset refreshes need only one root. Coordinate evidence is kept
+    // by display id for this window, then saved in the shared scratch arena.
+    let id = if state.uniform_refresh && state.streamed.contains(base) {
         base
     } else {
         display

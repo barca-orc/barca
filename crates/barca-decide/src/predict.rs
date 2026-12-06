@@ -286,12 +286,6 @@ async fn explain_dag_inner(
         (keys, _) => keys,
     };
     if let Keys::Windows(window) = keys
-        && match &policy {
-            CachePolicy::CacheAware | CachePolicy::RefreshAll { .. } => true,
-            CachePolicy::RefreshSelective { names, .. } => {
-                names.iter().all(|name| !name.contains('['))
-            }
-        }
         && partition.is_none()
         && poll.is_none()
         && hashes.is_none()
@@ -495,6 +489,8 @@ async fn explain_dag_once(
     };
     if let Some(streamed) = &streamed {
         state.streamed = streamed.bases().clone();
+        state.uniform_refresh = !matches!(&policy, CachePolicy::RefreshSelective { names, .. }
+            if names.iter().any(|name| name.contains('[')));
     }
     let mut prediction = Prediction {
         stream: streamed.as_mut(),
@@ -1433,6 +1429,13 @@ async fn predict_chunk(
     if partitions_unknown_above(ctx, base, &probe) {
         return Ok(());
     }
+    // Empty domains return before selector validation in the full-held decider too.
+    if node.len() > 0 {
+        ctx.state
+            .validate_indexed_refresh(base, ctx.policy, |selected| {
+                node.matches_selection(selected)
+            })?;
+    }
     let read_sensors = sensor_inputs(ctx.dag, &probe);
     let above = Above::of(ctx, base, &probe, &read_sensors);
     // A chunk reported unknown below says nothing of its keys: what changed is not asked.
@@ -1608,7 +1611,7 @@ async fn predict_chunk(
     ctx.summary.cached += found.counts.cached;
     ctx.summary.will_run += found.counts.missing;
     if found.counts.missing > 0 {
-        streamed.runs(&probe, found.runs);
+        streamed.runs(&probe, found.runs)?;
     }
     Ok(())
 }

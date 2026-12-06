@@ -455,6 +455,10 @@ def child_{i}(key: str, first: int) -> int:
     "change", ["warm", "edited", "missing", "missing_downstream", "changed_key", "empty"]
 )
 def test_whole_asset_refresh_uses_windows_with_the_same_complete_report(project, refresh, change):
+    same_refresh_reports(project, refresh, change)
+
+
+def same_refresh_reports(project, refresh, change):
     if change == "edited":
         edit(
             project,
@@ -474,3 +478,49 @@ def test_whole_asset_refresh_uses_windows_with_the_same_complete_report(project,
         ("run", "publish", "shipped", "pipeline.py", "--dry-run", "--json", *refresh),
     )
     same(project, commands=commands)
+
+
+@pytest.mark.parametrize(
+    "refresh",
+    [
+        ("--refresh=cleaned[retailer=r22]",),
+        ("--refresh=cleaned[retailer=r00],cleaned[retailer=r22]",),
+        ("--refresh=scored[retailer=r11]",),
+        ("--refresh=cleaned[retailer=r22]", "--no-cascade"),
+        ("--refresh=cleaned[retailer=r22],named[name=n8]",),
+        ("--refresh=cleaned[retailer=r22],scored",),
+    ],
+)
+@pytest.mark.parametrize(
+    "change", ["warm", "edited", "missing", "missing_downstream", "changed_key", "empty"]
+)
+def test_coordinate_refresh_uses_windows_with_the_same_complete_report(project, refresh, change):
+    same_refresh_reports(project, refresh, change)
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        "cleaned[retailer=missing]",
+        "cleaned[other=r22]",
+        "cleaned[retailer=r22],cleaned[retailer=missing]",
+    ],
+)
+def test_coordinate_refresh_errors_match_the_complete_domain(project, selector):
+    envelopes = []
+    for window in ("0", "1", "7"):
+        proc = barca(
+            project,
+            "get",
+            "pipeline.py",
+            "--dry-run",
+            "--json",
+            f"--refresh={selector}",
+            env=clean_env(BARCA_TEST_PREDICT_WINDOW=window, BARCA_TRACE_TIMING="1"),
+        )
+        assert proc.returncode == 2, proc.stdout + proc.stderr
+        assert "windows stopped" not in proc.stderr
+        envelopes.append(
+            [json.loads(line) for line in proc.stderr.splitlines() if line.startswith("{")]
+        )
+    assert envelopes[0] and envelopes[0] == envelopes[1] == envelopes[2]

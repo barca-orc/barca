@@ -59,13 +59,81 @@ pub(crate) struct Node {
     /// The keys whose cached result a run would compute again: their artifact is gone and
     /// something reads it.
     lost: Bits,
-    /// Stale-cache roots vary by key under --no-cascade. Codes share the digest arena;
-    /// zero means absent, other values index this node's bounded set of upstream roots.
-    stale: Option<barca_store::digest_slots::DigestSlice>,
-    stale_roots: Vec<String>,
-    first_stale: Option<(String, String)>,
+    /// Keys already predicted to run cannot be recovered again from their old cache hit.
+    will_run: Bits,
+    /// Per-key evidence lives beside hashes in the shared scratch arena.
+    stale: RootSlots,
+    refreshed: RootSlots,
     /// Every cached artifact of the node was looked for: what is gone is in `lost`.
     checked: bool,
+}
+
+/// Zero is absent; other codes index roots from this node's fixed upstream graph.
+/// Only a window of codes is held in memory. Both kinds share the hash arena's cache.
+#[derive(Default)]
+struct RootSlots {
+    slots: Option<barca_store::digest_slots::DigestSlice>,
+    names: Vec<String>,
+    first: Option<(String, String)>,
+}
+
+impl RootSlots {
+    fn get(&self, i: usize) -> Result<Option<String>, BarcaError> {
+        let Some(stale) = &self.slots else {
+            return Ok(None);
+        };
+        let code = u64::from_le_bytes(stale.get(i)?[..8].try_into().expect("eight bytes"));
+        if code == 0 {
+            return Ok(None);
+        }
+        let index = usize::try_from(code - 1)
+            .map_err(|_| BarcaError::Other("prediction root index overflow".into()))?;
+        self.names
+            .get(index)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| BarcaError::Other("prediction root index absent".into()))
+    }
+
+    fn save(
+        &mut self,
+        arena: &barca_store::digest_slots::DigestSlots,
+        capacity: usize,
+        start: usize,
+        ids: &[String],
+        roots: Vec<Option<String>>,
+    ) -> Result<(), BarcaError> {
+        if roots.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        if self.slots.is_none() {
+            self.slots = Some(arena.allocate(capacity)?);
+        }
+        let mut codes = Vec::with_capacity(roots.len());
+        for (offset, root) in roots.into_iter().enumerate() {
+            let mut code = [0; 32];
+            if let Some(root) = root {
+                let index = match self.names.iter().position(|known| *known == root) {
+                    Some(index) => index,
+                    None => {
+                        self.names.push(root.clone());
+                        self.names.len() - 1
+                    }
+                };
+                code[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
+                let id = &ids[offset];
+                if self.first.as_ref().is_none_or(|(first, _)| id < first) {
+                    self.first = Some((id.clone(), root));
+                }
+            }
+            codes.push(code);
+        }
+        self.slots
+            .as_ref()
+            .expect("allocated above")
+            .write(start, &codes)?;
+        Ok(())
+    }
 }
 
 impl Node {
@@ -91,63 +159,18 @@ impl Node {
         ))
     }
 
-    fn stale_root(&self, i: usize) -> Result<Option<String>, BarcaError> {
-        let Some(stale) = &self.stale else {
-            return Ok(None);
-        };
-        let code = u64::from_le_bytes(stale.get(i)?[..8].try_into().expect("eight bytes"));
-        if code == 0 {
-            return Ok(None);
-        }
-        let index = usize::try_from(code - 1)
-            .map_err(|_| BarcaError::Other("stale root index overflow".into()))?;
-        self.stale_roots
-            .get(index)
-            .cloned()
-            .map(Some)
-            .ok_or_else(|| BarcaError::Other("stale root index absent".into()))
-    }
-
-    fn save_stale(
-        &mut self,
-        arena: &barca_store::digest_slots::DigestSlots,
-        start: usize,
-        roots: Vec<Option<String>>,
-    ) -> Result<(), BarcaError> {
-        if roots.iter().all(Option::is_none) {
-            return Ok(());
-        }
-        if self.stale.is_none() {
-            self.stale = Some(arena.allocate(self.len())?);
-        }
-        let mut codes = Vec::with_capacity(roots.len());
-        for (offset, root) in roots.into_iter().enumerate() {
-            let mut code = [0; 32];
-            if let Some(root) = root {
-                let index = match self.stale_roots.iter().position(|known| *known == root) {
-                    Some(index) => index,
-                    None => {
-                        self.stale_roots.push(root.clone());
-                        self.stale_roots.len() - 1
-                    }
-                };
-                code[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
-                let id = self.id(start + offset)?;
-                if self
-                    .first_stale
-                    .as_ref()
-                    .is_none_or(|(first, _)| id < *first)
-                {
-                    self.first_stale = Some((id, root));
-                }
+    /// Match the same parsed display ids as full-domain refresh validation, one at a time.
+    pub(crate) fn matches_selection(&self, selected: &PartitionKey) -> Result<bool, BarcaError> {
+        for i in 0..self.len() {
+            let id = barca_model::StepId::parse(&self.id(i)?);
+            if selected
+                .iter()
+                .all(|(dim, value)| id.partition.get(dim) == Some(value))
+            {
+                return Ok(true);
             }
-            codes.push(code);
         }
-        self.stale
-            .as_ref()
-            .expect("allocated above")
-            .write(start, &codes)?;
-        Ok(())
+        Ok(false)
     }
 
     /// The node's step holding the keys at `range`, as an expansion makes it.
@@ -405,7 +428,12 @@ impl Streamed {
 
     /// A chunk of the node of `probe` (its step with no key) has the keys `runs` to run:
     /// what they read is needed when the phase is decided ([`Self::take_needs`]).
-    pub(crate) fn runs(&mut self, probe: &StreamStep, runs: Bits) {
+    pub(crate) fn runs(&mut self, probe: &StreamStep, runs: Bits) -> Result<(), BarcaError> {
+        if let Some(node) = self.nodes.get_mut(probe.step_id.base_id()) {
+            for position in runs.iter() {
+                node.will_run.set(position?)?;
+            }
+        }
         self.needs
             .in_phase
             .insert(probe.step_id.base_id().to_string());
@@ -423,6 +451,7 @@ impl Streamed {
                 self.reads.insert(up.to_string());
             }
         }
+        Ok(())
     }
 
     /// What the chunks decided to run in the phase read, now that every step of the phase is
@@ -535,11 +564,11 @@ impl Streamed {
                 param,
                 digests: self.digests.allocate(keys.len())?,
                 lost: self.positions.allocate(keys.len())?,
+                will_run: self.positions.allocate(keys.len())?,
                 keys,
                 checked: false,
-                stale: None,
-                stale_roots: Vec::new(),
-                first_stale: None,
+                stale: RootSlots::default(),
+                refreshed: RootSlots::default(),
             },
         );
         Ok(Ok(()))
@@ -639,8 +668,12 @@ impl Streamed {
             for i in range.clone() {
                 let id = input.id(i)?;
                 state.hold_hash(id.clone(), input.hash(i)?);
-                if let Some(root) = input.stale_root(i)? {
-                    state.stale_cached.insert(id, root);
+                if let Some(root) = input.stale.get(i)? {
+                    state.stale_cached.insert(id.clone(), root);
+                }
+                if let Some(root) = input.refreshed.get(i)? {
+                    state.refreshed_ids.insert(id.clone());
+                    state.cascade_roots.insert(id, root);
                 }
             }
         }
@@ -658,6 +691,8 @@ impl Streamed {
     ) -> Result<(), BarcaError> {
         let mut digests = Vec::with_capacity(range.len());
         let mut stale = Vec::with_capacity(range.len());
+        let mut refreshed = Vec::with_capacity(range.len());
+        let mut ids = Vec::with_capacity(range.len());
         {
             let Some(node) = self.nodes.get(base) else {
                 return Err(self.stop("a node decided before its keys were read"));
@@ -670,6 +705,9 @@ impl Streamed {
                 digests.push(digest);
                 state.release_hash(&id);
                 stale.push(state.stale_cached.remove(&id));
+                refreshed.push(state.cascade_roots.remove(&id));
+                state.refreshed_ids.remove(&id);
+                ids.push(id);
             }
             for up in node.template.inputs.values().map(|up| base_of(up)) {
                 if let Some(input) = self.nodes.get(up) {
@@ -677,13 +715,18 @@ impl Streamed {
                         let id = input.id(i)?;
                         state.release_hash(&id);
                         state.stale_cached.remove(&id);
+                        state.cascade_roots.remove(&id);
+                        state.refreshed_ids.remove(&id);
                     }
                 }
             }
         }
         let node = self.nodes.get_mut(base).expect("found above");
         node.digests.write(range.start, &digests)?;
-        node.save_stale(&self.digests, range.start, stale)?;
+        node.stale
+            .save(&self.digests, node.len(), range.start, &ids, stale)?;
+        node.refreshed
+            .save(&self.digests, node.len(), range.start, &ids, refreshed)?;
         self.windows += 1;
         self.hashes = self.hashes.max(state.run_hashes().len());
         Ok(())
@@ -716,7 +759,17 @@ impl Streamed {
                     (0..node.len()).map(|i| Ok((node.id(i)?, node.digests.get(i)?))),
                 )?;
                 state.hold_fan_in(up.to_string(), index);
-                if let Some((_, root)) = &node.first_stale {
+                if let Some((_, root)) = &node.refreshed.first {
+                    state.whole_refresh.insert(up.to_string(), root.clone());
+                }
+                // Full-held lookup chooses the first display id across refresh and stale
+                // maps, preferring refresh evidence when both name the same key.
+                let first = match (&node.refreshed.first, &node.stale.first) {
+                    (Some(refresh), Some(stale)) if refresh.0 <= stale.0 => Some(refresh),
+                    (_, Some(stale)) => Some(stale),
+                    (refresh, None) => refresh.as_ref(),
+                };
+                if let Some((_, root)) = first {
                     state.whole_stale.insert(up.to_string(), root.clone());
                 }
                 self.held.push(up.to_string());
@@ -734,6 +787,7 @@ impl Streamed {
         for base in std::mem::take(&mut self.held) {
             state.release_fan_in(&base);
             state.whole_stale.remove(&base);
+            state.whole_refresh.remove(&base);
         }
     }
 
@@ -750,7 +804,7 @@ impl Streamed {
         };
         let mut available = Vec::with_capacity(at.len());
         for &i in at {
-            if !node.lost.get(i)? {
+            if !node.lost.get(i)? && !node.will_run.get(i)? {
                 available.push(i);
             }
         }
@@ -1135,6 +1189,12 @@ def total(values: list): return len(values)
             let id = streamed.node("t.py:part").unwrap().id(i).unwrap();
             part.run_hashes.insert(id.clone(), "a".repeat(64));
             state.hold_hash(id.clone(), "a".repeat(64));
+            if i == 0 {
+                state
+                    .cascade_roots
+                    .insert(id.clone(), "refresh-root".into());
+                state.refreshed_ids.insert(id.clone());
+            }
             if i != 1 {
                 state.stale_cached.insert(id, format!("root-{i}"));
             }
@@ -1143,7 +1203,9 @@ def total(values: list): return len(values)
             .release(&mut state, "t.py:part", 0..3, &part)
             .unwrap();
         assert!(state.stale_cached.is_empty());
-        assert_eq!(streamed.node("t.py:part").unwrap().stale_roots.len(), 2);
+        assert!(state.cascade_roots.is_empty());
+        assert!(state.refreshed_ids.is_empty());
+        assert_eq!(streamed.node("t.py:part").unwrap().stale.names.len(), 2);
         streamed
             .hold_inputs(&mut state, "t.py:aligned", 0..3)
             .unwrap();
@@ -1156,7 +1218,17 @@ def total(values: list): return len(values)
             Some("root-2")
         );
         assert!(!state.stale_cached.contains_key("t.py:part[k=a]"));
-        // A fan-in uses the root of the first stale display id, not source order.
+        assert_eq!(
+            state
+                .cascade_roots
+                .get("t.py:part[k=z]")
+                .map(String::as_str),
+            Some("refresh-root")
+        );
+        assert!(state.refreshed_ids.contains("t.py:part[k=z]"));
+        assert!(!state.refreshed_ids.contains("t.py:part[k=a]"));
+        assert!(!state.refreshed_ids.contains("t.py:part[k=m]"));
+        // A fan-in uses the first display id across both evidence maps, not source order.
         streamed.decided(["t.py:part".to_string()]);
         let total = step("t.py:total");
         streamed.hold_all(&mut state, [&total].into_iter()).unwrap();
@@ -1164,8 +1236,49 @@ def total(values: list): return len(values)
             state.whole_stale.get("t.py:part").map(String::as_str),
             Some("root-2")
         );
+        assert_eq!(
+            state.whole_refresh.get("t.py:part").map(String::as_str),
+            Some("refresh-root")
+        );
         streamed.release_all(&mut state);
         assert!(state.whole_stale.is_empty());
+        assert!(state.whole_refresh.is_empty());
+    }
+
+    #[test]
+    fn root_codes_keep_only_interned_names_across_many_windows() {
+        let arena = barca_store::digest_slots::DigestSlots::default();
+        let mut roots = RootSlots::default();
+        let total = 100_000;
+        for start in (0..total).step_by(127) {
+            let end = (start + 127).min(total);
+            let ids = (start..end)
+                .map(|i| format!("part[k={:06}]", total - i))
+                .collect::<Vec<_>>();
+            let window = (start..end)
+                .map(|i| (i % 5 != 0).then(|| format!("root-{}", i % 3)))
+                .collect();
+            roots.save(&arena, total, start, &ids, window).unwrap();
+        }
+        assert_eq!(roots.names.len(), 3);
+        assert_eq!(
+            roots.first,
+            Some(("part[k=000001]".into(), "root-0".into()))
+        );
+        for i in [0, 1, 4096, 65537, 99999] {
+            assert_eq!(
+                roots.get(i).unwrap(),
+                (i % 5 != 0).then(|| format!("root-{}", i % 3))
+            );
+        }
+        // An unknown code is an infrastructure failure, not a missing root.
+        roots
+            .slots
+            .as_ref()
+            .unwrap()
+            .write(0, &[[255; 32]])
+            .unwrap();
+        assert!(roots.get(0).is_err());
     }
 
     #[test]
