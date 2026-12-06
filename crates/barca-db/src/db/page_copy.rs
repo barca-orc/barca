@@ -34,6 +34,38 @@ enum HeldReader {
 
 struct ReadLease(Mutex<Option<HeldReader>>);
 
+// Weak ownership lets explicit maintenance release backup readers without owning the
+// store's cache. Dead entries are removed whenever a lease is registered or released.
+type RegisteredLease = (std::path::PathBuf, std::sync::Weak<ReadLease>);
+static LEASES: std::sync::LazyLock<Mutex<Vec<RegisteredLease>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn lease(path: &Path, reader: HeldReader) -> Arc<ReadLease> {
+    let lease = Arc::new(ReadLease(Mutex::new(Some(reader))));
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut leases = LEASES.lock().unwrap();
+    leases.retain(|(_, reader)| reader.strong_count() != 0);
+    leases.push((path, Arc::downgrade(&lease)));
+    lease
+}
+
+/// Release this process's retained backup readers before explicit checkpoint/restore.
+/// This invalidates no backup bytes: future incremental reuse checks the actual WAL again.
+pub fn release_backup_leases(db_path: &str) {
+    let path = Path::new(db_path);
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut leases = LEASES.lock().unwrap();
+    leases.retain(|(registered, weak)| {
+        let Some(reader) = weak.upgrade() else {
+            return false;
+        };
+        if *registered == path {
+            reader.0.lock().unwrap().take();
+        }
+        true
+    });
+}
+
 impl std::fmt::Debug for ReadLease {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.debug_struct("ReadLease")
@@ -101,10 +133,13 @@ impl BackupSource {
         connection: super::online_backup::Connection,
         path: &Path,
     ) -> Self {
-        self.lease = Some(Arc::new(ReadLease(Mutex::new(Some(HeldReader::Raw {
-            _connection: connection,
-            _activity: activity(path),
-        })))));
+        self.lease = Some(lease(
+            path,
+            HeldReader::Raw {
+                _connection: connection,
+                _activity: activity(path),
+            },
+        ));
         self
     }
     pub fn bind(self, backup: &Path) -> io::Result<PageCopyBase> {
@@ -339,11 +374,14 @@ async fn rollover_with_gap(
     let mut source = base.source.clone();
     source.wal = Some(after_pin);
     source.from_wal_start = true;
-    source.lease = Some(Arc::new(ReadLease(Mutex::new(Some(HeldReader::Local {
-        _database: db,
-        _connection: conn,
-        _activity: activity(path),
-    })))));
+    source.lease = Some(lease(
+        path,
+        HeldReader::Local {
+            _database: db,
+            _connection: conn,
+            _activity: activity(path),
+        },
+    ));
     until.check()?;
     Ok(Some(PageCopyBase {
         source,
@@ -532,11 +570,14 @@ async fn changed_copy(
             .is_some_and(|p| p.same_commit(&current) && p.backfilled < p.frames);
     let source = if can_pin {
         coverage(path, &evidence.source.main, &current, page_size, pages).map(|mut source| {
-            source.lease = Some(Arc::new(ReadLease(Mutex::new(Some(HeldReader::Local {
-                _database: _db,
-                _connection: conn,
-                _activity: activity(path),
-            })))));
+            source.lease = Some(lease(
+                path,
+                HeldReader::Local {
+                    _database: _db,
+                    _connection: conn,
+                    _activity: activity(path),
+                },
+            ));
             source
         })
     } else if current.same_commit(prefix)
@@ -676,6 +717,49 @@ mod tests {
             fs::remove_file(probe).unwrap();
         }
         supported
+    }
+
+    #[tokio::test]
+    async fn explicit_checkpoints_release_only_their_database_backup_readers() {
+        let (_a_dir, a, _a_db, a_conn, _a_base, a_evidence) = fixture(1024).await;
+        let (_b_dir, b, _b_db, _b_conn, _b_base, b_evidence) = fixture(1024).await;
+        super::super::checkpoint(&a_conn).await.unwrap();
+        assert!(
+            a_evidence
+                .source
+                .lease
+                .as_ref()
+                .unwrap()
+                .0
+                .lock()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            b_evidence
+                .source
+                .lease
+                .as_ref()
+                .unwrap()
+                .0
+                .lock()
+                .unwrap()
+                .is_some()
+        );
+        super::super::fold_log(&b).await.unwrap();
+        assert!(
+            b_evidence
+                .source
+                .lease
+                .as_ref()
+                .unwrap()
+                .0
+                .lock()
+                .unwrap()
+                .is_none()
+        );
+        assert!(super::super::wal_is_clean(&a));
+        assert!(super::super::wal_is_clean(&b));
     }
 
     #[tokio::test]

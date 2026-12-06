@@ -60,7 +60,8 @@ mod snapshots;
 mod wal;
 mod wal_pages;
 pub use page_copy::{
-    BackupSource, ChangedBackup, PageCopyBase, copy_changed_backup, rollover_backup,
+    BackupSource, ChangedBackup, PageCopyBase, copy_changed_backup, release_backup_leases,
+    rollover_backup,
 };
 pub use wal::{WAL_THRESHOLD_BYTES, WalCheckpoint, maintain_wal};
 mod stats;
@@ -1188,6 +1189,7 @@ pub(crate) fn held_file(path: &Path) -> std::io::Result<std::sync::Arc<fs::File>
 pub async fn fold_log(db_path: &str) -> Result<(), BarcaError> {
     {
         let (_db, conn) = connect(db_path).await?;
+        page_copy::release_backup_leases(db_path);
         // The lock keeps every writer out, not a [`ReadView`]: a reader in the middle of a
         // query holds the log until the query ends, so a busy checkpoint (and only that) is
         // tried again for a moment. Each try answers at once: SQLite's own wait sleeps on
@@ -1478,6 +1480,22 @@ pub async fn open_conn_within(
 /// Fold the write-ahead log into the main database file (`PRAGMA wal_checkpoint(TRUNCATE)`).
 /// No other connection may be open on the file.
 pub async fn checkpoint(conn: &libsql::Connection) -> Result<(), BarcaError> {
+    let mut databases = conn
+        .query("PRAGMA database_list", ())
+        .await
+        .map_err(|e| BarcaError::Db(format!("failed to locate checkpoint database: {e}")))?;
+    while let Some(row) = databases
+        .next()
+        .await
+        .map_err(|e| BarcaError::Db(format!("failed to locate checkpoint database: {e}")))?
+    {
+        if row.get::<String>(1).ok().as_deref() == Some("main")
+            && let Ok(path) = row.get::<String>(2)
+        {
+            page_copy::release_backup_leases(&path);
+        }
+    }
+    drop(databases);
     if checkpoint_once(conn).await? {
         return Err(checkpoint_busy());
     }
