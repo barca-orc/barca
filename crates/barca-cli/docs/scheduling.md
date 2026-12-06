@@ -175,7 +175,10 @@ sensor is decided against that observation.
 - **Everything else polls as before**: a tick, a run outside a server (`--local`, or no server
   running), a server started with `--no-schedule` or `--read-only`, and a partitioned sensor.
 - `--dry-run` and `barca status` do not apply this rule: they report the sensor's step as one
-  that runs (`sensor`).
+  that runs (`sensor`). A dry run on the server polls nothing and decides with each sensor's
+  last recorded value; `sensors.nodes[].observed_at` in its JSON says when that was, so a
+  caller sees how old the answer is. `--poll-sensors` is a usage error with a server
+  (`barca docs refresh`, "Evaluating the sensors").
 - `timings.sensors` in the run's JSON counts the sensors that were polled, so a request that
   read all of them reports 0.
 

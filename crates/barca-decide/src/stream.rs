@@ -1,0 +1,985 @@
+//! A partitioned node predicted a window of keys at a time (#656).
+//!
+//! The prediction ([`crate::predict`]) used to expand every key of every `partitions_from`
+//! node and hold, for each, its key, its id, its run hash twice, its cached output and the
+//! step that produced it: about 3.4 KB a key for as long as the prediction ran. What it
+//! reports of such a node is counts and at most twenty keys, so none of that has to outlive
+//! the keys' decision. Here a node's keys are decided [`WINDOW`] at a time and folded into
+//! the counts; what is kept for every key is what a later step needs to be decided against
+//! it, its run hash, as 32 bytes ([`Node::digests`]), and one bit once its artifact was found
+//! missing ([`Node::lost`]). The keys themselves are held once for a source
+//! ([`barca_model::keyed::SourceDigests`]), not once for each node that reads it.
+//!
+//! Which nodes: [`plan`]. What a step computed again would read ([`crate::recover`]'s rule)
+//! is followed for these nodes by key position: [`recompute`].
+//!
+//! The decisions are the predictor's own ([`crate::cache::decide_step`] of a step holding one
+//! window's keys); only what is held between them differs.
+//! `python/tests/test_predict_windows.py` compares the two on the same projects.
+
+use crate::cache::{CacheReader, DecideState};
+use crate::recover::{self, CachedSteps, base_of};
+use barca_compile::dispatch;
+use barca_compile::planner::{ExecutionPlan, Phase, StreamStep};
+use barca_model::dag::Dag;
+use barca_model::keyed::{KeyedSource, SourceDigests, StepKeyed};
+use barca_model::step_result::OutputRef;
+use barca_model::{BarcaError, NodeKind, PartitionKey};
+use barca_store::results::{ExplainSummary, StepReport};
+use barca_store::transfer::ArtifactLayout;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// How many keys of a node are decided together. One window's keys, ids, run hashes and
+/// cached outputs are held at a time: about 6 MB at this size.
+pub const WINDOW: usize = 4096;
+
+/// A set of key positions of one node.
+#[derive(Clone, Default)]
+pub(crate) struct Bits {
+    words: Vec<u64>,
+    count: usize,
+}
+
+impl Bits {
+    pub(crate) fn set(&mut self, i: usize) -> bool {
+        let (word, bit) = (i / 64, 1u64 << (i % 64));
+        if self.words.len() <= word {
+            self.words.resize(word + 1, 0);
+        }
+        let new = self.words[word] & bit == 0;
+        self.words[word] |= bit;
+        self.count += usize::from(new);
+        new
+    }
+
+    pub(crate) fn get(&self, i: usize) -> bool {
+        self.words
+            .get(i / 64)
+            .is_some_and(|word| word & (1u64 << (i % 64)) != 0)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The positions set, in order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(w, word)| {
+            let mut left = *word;
+            std::iter::from_fn(move || {
+                if left == 0 {
+                    return None;
+                }
+                let bit = left.trailing_zeros() as usize;
+                left &= left - 1;
+                Some(w * 64 + bit)
+            })
+        })
+    }
+}
+
+/// One streamed node, once its keys are known.
+pub(crate) struct Node {
+    /// The expanded step without its keys: its inputs as an expansion leaves them (a dict
+    /// source that passes each key its value is no longer an input).
+    template: StreamStep,
+    dim: String,
+    source_id: String,
+    /// The source's artifact.
+    path: String,
+    /// The parameter a dict source's value is passed as ([`KeyedSource::param`]).
+    param: Option<String>,
+    /// The keys, in the source's order: position `i` is the same key in every node that
+    /// shares them.
+    keys: Arc<SourceDigests>,
+    /// Each key's run hash, once decided.
+    digests: Vec<[u8; 32]>,
+    /// The keys whose cached result a run would compute again: their artifact is gone and
+    /// something reads it.
+    lost: Bits,
+    /// Every cached artifact of the node was looked for: what is gone is in `lost`.
+    checked: bool,
+}
+
+impl Node {
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    fn base(&self) -> &str {
+        self.template.step_id.base_id()
+    }
+
+    /// `dim=key` of position `i`: what a report lists.
+    pub(crate) fn suffix(&self, i: usize) -> String {
+        format!("{}={}", self.dim, self.keys.key(i))
+    }
+
+    pub(crate) fn id(&self, i: usize) -> String {
+        format!("{}[{}={}]", self.base(), self.dim, self.keys.key(i))
+    }
+
+    /// The node's step holding the keys at `range`, as an expansion makes it.
+    pub(crate) fn window_step(&self, range: std::ops::Range<usize>) -> StreamStep {
+        let hashes: HashMap<String, String> = match (&self.param, self.keys.is_keyed()) {
+            (Some(_), true) => range
+                .clone()
+                .filter_map(|i| Some((self.keys.key(i).to_string(), self.keys.value_hash(i)?)))
+                .collect(),
+            _ => HashMap::new(),
+        };
+        let keys = range
+            .map(|i| PartitionKey::from_iter([(self.dim.clone(), self.keys.key(i).to_string())]))
+            .collect();
+        let mut step = self.template.with_keys(keys);
+        step.keyed = StepKeyed {
+            order: None,
+            sources: self.keys.is_keyed().then(|| {
+                Arc::new(vec![KeyedSource {
+                    dim: self.dim.clone(),
+                    source_id: self.source_id.clone(),
+                    path: self.path.clone(),
+                    param: self.param.clone(),
+                    hashes: Arc::new(hashes),
+                }])
+            }),
+            is_source: self.template.keyed.is_source,
+            no_keys: self.keys.is_empty(),
+        };
+        step
+    }
+
+    /// The run hash of position `i`, as it was decided.
+    fn hash(&self, i: usize) -> String {
+        barca_model::hash::hex(&self.digests[i])
+    }
+}
+
+fn digest_of(hash: &str) -> Option<[u8; 32]> {
+    let bytes = hash.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (i, pair) in bytes.chunks(2).enumerate() {
+        out[i] = nibble(pair[0])? << 4 | nibble(pair[1])?;
+    }
+    Some(out)
+}
+
+/// The nodes of `plan` a prediction decides a window at a time: every node whose keys come
+/// from a `partitions_from` source, when each of them
+///
+/// - has one dimension, is an asset or a task, and is neither `cutoff=True` nor one whose
+///   output is folded into what reads it (what such a node hands its readers depends on
+///   every key's decision);
+/// - reads only unpartitioned nodes and nodes of the same dimension and source, whose same
+///   key it then reads;
+/// - is read only by such nodes and by unpartitioned ones (a `collect()`, which is hashed
+///   against every key: [`Streamed::hold_all`]).
+///
+/// `None` when the plan has no such node or one of them is not so: the prediction then holds
+/// every key, as it did before.
+pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
+    let steps = || {
+        plan.phases
+            .iter()
+            .flat_map(|p| &p.streams)
+            .flat_map(|s| &s.steps)
+    };
+    let mut class: HashMap<&str, (&String, &String)> = HashMap::new();
+    let mut plain: HashSet<&str> = HashSet::new();
+    let mut keyed: HashSet<&str> = HashSet::new();
+    for step in steps() {
+        let base = step.step_id.base_id();
+        if step.pending_partitions.is_empty() {
+            if step.partition_keys.is_empty() && step.step_id.partition.is_empty() {
+                plain.insert(base);
+            } else {
+                keyed.insert(base);
+            }
+            continue;
+        }
+        let node = dag.get_node(base)?;
+        let mut dims = step.pending_partitions.iter();
+        let (Some(dim), None) = (dims.next(), dims.next()) else {
+            return None;
+        };
+        if node.decl.partitions.len() != 1
+            || !matches!(node.kind(), NodeKind::Asset | NodeKind::Task)
+            || crate::cache::is_cutoff(dag, base)
+            || crate::cache::folds_output(dag, base)
+            || !step.partition_keys.is_empty()
+            || !step.step_id.partition.is_empty()
+        {
+            return None;
+        }
+        if class.insert(base, dim).is_some_and(|other| other != dim) {
+            return None;
+        }
+    }
+    if class.is_empty()
+        || class
+            .keys()
+            .any(|base| plain.contains(base) || keyed.contains(base))
+    {
+        return None;
+    }
+    for step in steps() {
+        let base = step.step_id.base_id();
+        let own = class.get(base);
+        for up in step.inputs.values().map(|up| base_of(up)) {
+            match (own, class.get(up)) {
+                (Some(own), Some(other)) if own == other => {}
+                (Some(_), Some(_)) => return None,
+                // A streamed node reads an unpartitioned one whole.
+                (Some(_), None) if plain.contains(up) && !keyed.contains(up) => {}
+                (Some(_), None) => return None,
+                // A streamed node is read whole by an unpartitioned step only.
+                (None, Some(_)) if plain.contains(base) && !keyed.contains(base) => {}
+                (None, Some(_)) => return None,
+                (None, None) => {}
+            }
+        }
+    }
+    Some(class.keys().map(|base| base.to_string()).collect())
+}
+
+/// One entry of a phase's order of decision: a step as planned, or a chunk of a streamed
+/// node's keys (what an expansion hands one worker).
+pub(crate) enum Item<'p> {
+    Step(&'p StreamStep),
+    Chunk {
+        base: String,
+        range: std::ops::Range<usize>,
+    },
+}
+
+impl Item<'_> {
+    fn base(&self) -> &str {
+        match self {
+            Item::Step(step) => step.step_id.base_id(),
+            Item::Chunk { base, .. } => base,
+        }
+    }
+}
+
+/// The steps a running step of a streamed node reads of another streamed node: the same keys.
+pub(crate) struct Want {
+    /// The node read.
+    pub(crate) input: String,
+    /// The positions read.
+    pub(crate) keys: Bits,
+}
+
+/// What a set of steps about to run (or to be computed again) reads.
+#[derive(Default)]
+pub(crate) struct Needs {
+    /// Artifacts of nodes held whole.
+    pub(crate) paths: Vec<String>,
+    /// Keys of streamed nodes, one entry for each step that reads them.
+    pub(crate) wants: Vec<Want>,
+    /// Streamed nodes read whole (a `collect()`, the output a command returns).
+    pub(crate) all_of: Vec<String>,
+    /// The nodes with steps in the same set: a reader of one gets its keys from the run, not
+    /// a fan-in of what is cached ([`dispatch::build_provided_inputs`]).
+    pub(crate) in_phase: HashSet<String>,
+}
+
+/// The keys of a node found lost in one call of [`recompute`].
+#[derive(Default)]
+struct Marks {
+    count: usize,
+    /// The least of them, as many as a report lists.
+    keys: Vec<String>,
+    /// The first in the order the predictor marks them: by layer, then id. With its path.
+    first: Option<(usize, String, String)>,
+}
+
+/// The streamed nodes of one prediction.
+pub(crate) struct Streamed {
+    window: usize,
+    bases: HashSet<String>,
+    nodes: HashMap<String, Node>,
+    /// A source's keys by its artifact's path.
+    sources: HashMap<String, Arc<SourceDigests>>,
+    /// Set when the prediction cannot go on a window at a time: the caller predicts again,
+    /// holding every key.
+    stopped: Arc<AtomicBool>,
+    /// What the running steps of the phase being decided read.
+    needs: Needs,
+    /// The nodes held whole that those steps read.
+    reads: std::collections::BTreeSet<String>,
+    /// The nodes whose every run hash is in the state for the phase being decided.
+    held: Vec<String>,
+    /// The nodes whose every key was decided, in a phase before the one being decided.
+    complete: HashSet<String>,
+    /// Windows decided, for the trace.
+    pub(crate) windows: usize,
+    /// The most run hashes the prediction held once a window was decided and released.
+    pub(crate) hashes: usize,
+}
+
+impl Streamed {
+    pub(crate) fn new(bases: HashSet<String>, window: usize, stopped: Arc<AtomicBool>) -> Self {
+        Self {
+            window: window.max(1),
+            bases,
+            nodes: HashMap::new(),
+            sources: HashMap::new(),
+            stopped,
+            needs: Needs::default(),
+            reads: Default::default(),
+            held: Vec::new(),
+            complete: HashSet::new(),
+            windows: 0,
+            hashes: 0,
+        }
+    }
+
+    pub(crate) fn window(&self) -> usize {
+        self.window
+    }
+
+    pub(crate) fn is_streamed(&self, base: &str) -> bool {
+        self.bases.contains(base)
+    }
+
+    pub(crate) fn bases(&self) -> &HashSet<String> {
+        &self.bases
+    }
+
+    /// A chunk of the node of `probe` (its step with no key) has the keys `runs` to run:
+    /// what they read is needed when the phase is decided ([`Self::take_needs`]).
+    pub(crate) fn runs(&mut self, probe: &StreamStep, runs: Bits) {
+        self.needs
+            .in_phase
+            .insert(probe.step_id.base_id().to_string());
+        let mut inputs: Vec<&str> = probe.inputs.values().map(|up| base_of(up)).collect();
+        inputs.sort();
+        inputs.dedup();
+        for up in inputs {
+            if self.bases.contains(up) {
+                self.needs.wants.push(Want {
+                    input: up.to_string(),
+                    keys: runs.clone(),
+                });
+            } else {
+                self.reads.insert(up.to_string());
+            }
+        }
+    }
+
+    /// What the chunks decided to run in the phase read, now that every step of the phase is
+    /// decided: `all_outputs` has the cached outputs of the nodes held whole.
+    pub(crate) fn take_needs(&mut self, all_outputs: &HashMap<String, OutputRef>) -> Needs {
+        let mut needs = std::mem::take(&mut self.needs);
+        for up in std::mem::take(&mut self.reads) {
+            if let Some(oref) = all_outputs.get(&up) {
+                needs.paths.push(oref.path.clone());
+            }
+        }
+        needs
+    }
+
+    pub(crate) fn node(&self, base: &str) -> Option<&Node> {
+        self.nodes.get(base)
+    }
+
+    /// Stop predicting a window at a time: `why` is not something this module decides.
+    pub(crate) fn stop(&self, why: &str) -> BarcaError {
+        self.stopped.store(true, Ordering::Relaxed);
+        BarcaError::Other(format!("prediction by window stopped: {why}"))
+    }
+
+    /// Read the keys of `step` (a step of a streamed node, as planned) from its source, as an
+    /// expansion does ([`dispatch::expand_pending_partitions_filtered`]). `Err` inside is the
+    /// expansion's failure, with its message.
+    pub(crate) fn expand(
+        &mut self,
+        dag: &Dag,
+        step: &StreamStep,
+        all_outputs: &HashMap<String, OutputRef>,
+    ) -> Result<Result<(), String>, BarcaError> {
+        let base = step.step_id.base_id().to_string();
+        let Some((dim, source_name)) = step.pending_partitions.iter().next() else {
+            return Err(self.stop("a step with no pending dimension"));
+        };
+        let Some(source_id) = dispatch::partition_source_id(dag, all_outputs, &base, source_name)
+        else {
+            return Ok(Err(dispatch::no_source_output(source_name)));
+        };
+        let oref = match dispatch::source_output(all_outputs, &source_id, source_name) {
+            Ok(oref) => oref,
+            Err(why) => return Ok(Err(why)),
+        };
+        let keys = match self.sources.get(&oref.path) {
+            Some(keys) => keys.clone(),
+            None => {
+                let text = match dispatch::source_text(oref, source_name) {
+                    Ok(text) => text,
+                    Err(why) => return Ok(Err(why)),
+                };
+                let keys = match barca_model::keyed::read_source_digests(&text) {
+                    Ok(keys) => Arc::new(keys),
+                    Err(why) => return Ok(Err(dispatch::source_unreadable(source_name, &why))),
+                };
+                // A key twice in a source is two steps with one id: counted twice, decided
+                // once. Not by position.
+                if keys.has_repeated_key() {
+                    return Err(self.stop("a source repeats a key"));
+                }
+                self.sources.insert(oref.path.clone(), keys.clone());
+                keys
+            }
+        };
+        let inherited = dag
+            .get_node(&base)
+            .is_some_and(|n| n.decl.inherited_partitions.contains(dim));
+        let mut inputs = step.inputs.clone();
+        let param = if !keys.is_keyed() || inherited {
+            None
+        } else {
+            // The `inputs=` key that names the source receives the key's value in place of
+            // the whole dict; else the source's name.
+            let named: Option<String> = inputs
+                .iter()
+                .find(|(_, up)| **up == source_id)
+                .map(|(p, _)| p.clone());
+            match named {
+                Some(p) => {
+                    inputs.remove(&p);
+                    Some(p)
+                }
+                None => Some(source_name.clone()),
+            }
+        };
+        let mut template = step.with_keys(Vec::new());
+        template.inputs = inputs;
+        template.pending_partitions = HashMap::new();
+        template.run_hashes = step.run_hashes.clone();
+        for up in template.inputs.values() {
+            if let Some(other) = self.nodes.get(base_of(up))
+                && !Arc::ptr_eq(&other.keys, &keys)
+            {
+                return Err(self.stop("two nodes of one source read different keys"));
+            }
+        }
+        self.nodes.insert(
+            base,
+            Node {
+                template,
+                dim: dim.clone(),
+                source_id,
+                path: oref.path.clone(),
+                param,
+                digests: vec![[0; 32]; keys.len()],
+                keys,
+                lost: Bits::default(),
+                checked: false,
+            },
+        );
+        Ok(Ok(()))
+    }
+
+    /// The order a phase's steps are decided in once the nodes of `expanded` (streamed nodes
+    /// whose keys were read, in the order the phase names them) are cut into chunks for
+    /// `pool_size` workers: the order of [`crate::cache::in_dependency_order`] over the phase
+    /// an expansion builds ([`dispatch::expand_pending_partitions_filtered`]).
+    pub(crate) fn order<'p>(
+        &self,
+        dag: &Dag,
+        phase: &'p Phase,
+        expanded: &[String],
+        pool_size: usize,
+    ) -> Vec<Item<'p>> {
+        let mut units: Vec<(Vec<Item<'p>>, usize)> = Vec::new();
+        let passthrough: Vec<&StreamStep> = phase
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .filter(|st| st.pending_partitions.is_empty())
+            .collect();
+        if !passthrough.is_empty() {
+            let weight = passthrough
+                .iter()
+                .map(|st| st.partition_keys.len().max(1))
+                .sum();
+            units.push((passthrough.into_iter().map(Item::Step).collect(), weight));
+        }
+        for base in expanded {
+            let total = self.nodes.get(base).map_or(0, Node::len);
+            if total == 0 {
+                let chunk = Item::Chunk {
+                    base: base.clone(),
+                    range: 0..0,
+                };
+                units.push((vec![chunk], 1));
+                continue;
+            }
+            let mut start = 0;
+            for size in dispatch::chunk_sizes(total, pool_size) {
+                let chunk = Item::Chunk {
+                    base: base.clone(),
+                    range: start..start + size,
+                };
+                units.push((vec![chunk], size));
+                start += size;
+            }
+        }
+        let weights: Vec<usize> = units.iter().map(|(_, weight)| *weight).collect();
+        let (targets, streams) = dispatch::pack_units(&weights, pool_size);
+        let mut by_stream: Vec<Vec<Item<'p>>> = (0..streams).map(|_| Vec::new()).collect();
+        for ((items, _), target) in units.into_iter().zip(targets) {
+            by_stream[target].extend(items);
+        }
+        let mut items: Vec<Item<'p>> = by_stream.into_iter().flatten().collect();
+        let rank: HashMap<&str, usize> = dag
+            .order_for(items.iter().map(Item::base))
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+        let ranks: Vec<usize> = items
+            .iter()
+            .map(|item| rank.get(item.base()).copied().unwrap_or(usize::MAX))
+            .collect();
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        // Stable: the chunks of one node stay in stream order.
+        order.sort_by_key(|&i| ranks[i]);
+        let mut slots: Vec<Option<Item<'p>>> = items.drain(..).map(Some).collect();
+        order.into_iter().filter_map(|i| slots[i].take()).collect()
+    }
+
+    /// Before `range` of `base` is decided: put the run hashes it is hashed against, the same
+    /// keys of the streamed nodes it reads, in `state`.
+    pub(crate) fn hold_inputs(
+        &self,
+        state: &mut DecideState,
+        base: &str,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), BarcaError> {
+        let Some(node) = self.nodes.get(base) else {
+            return Err(self.stop("a node decided before its keys were read"));
+        };
+        for up in node.template.inputs.values().map(|up| base_of(up)) {
+            if !self.bases.contains(up) {
+                continue;
+            }
+            // Not expanded (its source could not be read): this node is not decided either.
+            let Some(input) = self.nodes.get(up) else {
+                return Err(self.stop("a node reads one whose keys were not read"));
+            };
+            if !Arc::ptr_eq(&input.keys, &node.keys) {
+                return Err(self.stop("two nodes of one source read different keys"));
+            }
+            for i in range.clone() {
+                state.hold_hash(input.id(i), input.hash(i));
+            }
+        }
+        Ok(())
+    }
+
+    /// After `step` (the keys at `range` of `base`, hashed) was decided: keep each key's run
+    /// hash and take the window's hashes out of `state`.
+    pub(crate) fn release(
+        &mut self,
+        state: &mut DecideState,
+        base: &str,
+        range: std::ops::Range<usize>,
+        step: &StreamStep,
+    ) -> Result<(), BarcaError> {
+        let mut digests = Vec::with_capacity(range.len());
+        {
+            let Some(node) = self.nodes.get(base) else {
+                return Err(self.stop("a node decided before its keys were read"));
+            };
+            for i in range.clone() {
+                let id = node.id(i);
+                let Some(digest) = step.run_hashes.get(&id).and_then(|h| digest_of(h)) else {
+                    return Err(self.stop("a run hash that is not a SHA-256"));
+                };
+                digests.push(digest);
+                state.release_hash(&id);
+            }
+            for up in node.template.inputs.values().map(|up| base_of(up)) {
+                // Not one a step of this phase reads whole: those stay until the phase ends.
+                if self.held.iter().any(|held| held == up) {
+                    continue;
+                }
+                if let Some(input) = self.nodes.get(up) {
+                    for i in range.clone() {
+                        state.release_hash(&input.id(i));
+                    }
+                }
+            }
+        }
+        let node = self.nodes.get_mut(base).expect("found above");
+        node.digests[range].copy_from_slice(&digests);
+        self.windows += 1;
+        self.hashes = self.hashes.max(state.run_hashes().len());
+        Ok(())
+    }
+
+    /// Before the steps of a phase are decided: put in `state` every run hash of each
+    /// streamed node an unpartitioned step of it reads (a `collect()` is hashed against all
+    /// of them). [`Self::release_all`] takes them out when the phase is decided.
+    pub(crate) fn hold_all<'a>(
+        &mut self,
+        state: &mut DecideState,
+        steps: impl Iterator<Item = &'a StreamStep>,
+    ) -> Result<(), BarcaError> {
+        for step in steps {
+            for up in step.inputs.values().map(|up| base_of(up)) {
+                if !self.bases.contains(up) || self.held.iter().any(|held| held == up) {
+                    continue;
+                }
+                // Its keys were not read (its source could not be): the reader is reported
+                // unknown before it is hashed.
+                let Some(node) = self.nodes.get(up) else {
+                    continue;
+                };
+                // A reader in the phase of what it reads would be hashed against the keys
+                // decided so far.
+                if !self.complete.contains(up) {
+                    return Err(self.stop("a node is read whole in the phase that decides it"));
+                }
+                for i in 0..node.len() {
+                    state.hold_hash(node.id(i), node.hash(i));
+                }
+                self.held.push(up.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// The phase that decided `bases` is over.
+    pub(crate) fn decided(&mut self, bases: impl IntoIterator<Item = String>) {
+        self.complete.extend(bases);
+    }
+
+    pub(crate) fn release_all(&mut self, state: &mut DecideState) {
+        for base in std::mem::take(&mut self.held) {
+            if let Some(node) = self.nodes.get(&base) {
+                for i in 0..node.len() {
+                    state.release_hash(&node.id(i));
+                }
+            }
+        }
+    }
+
+    /// The cached results of the keys `at` of `base` that are not lost, as a decision finds
+    /// them, with their positions.
+    async fn cached(
+        &self,
+        cache: Option<&CacheReader>,
+        base: &str,
+        at: &[usize],
+    ) -> Vec<(usize, OutputRef)> {
+        let (Some(cache), Some(node)) = (cache, self.nodes.get(base)) else {
+            return Vec::new();
+        };
+        let at: Vec<usize> = at.iter().copied().filter(|i| !node.lost.get(*i)).collect();
+        let ids: Vec<(String, String)> = at.iter().map(|&i| (node.id(i), node.hash(i))).collect();
+        let pairs: Vec<(&str, &str)> = ids
+            .iter()
+            .map(|(id, hash)| (id.as_str(), hash.as_str()))
+            .collect();
+        let found = match cache.lookup_many(&pairs).await {
+            Some(found) => found,
+            None => {
+                let mut found = Vec::with_capacity(pairs.len());
+                for (id, hash) in &pairs {
+                    found.push(crate::cache::lookup_cached(cache, id, hash).await);
+                }
+                found
+            }
+        };
+        at.into_iter()
+            .zip(found)
+            .filter_map(|(i, oref)| Some((i, oref?)))
+            .collect()
+    }
+}
+
+/// [`recover::predict_recomputes`] of a prediction with streamed nodes: the cached steps a
+/// run would compute again because it reads an artifact that is gone, followed through what
+/// each such step reads in turn. For the nodes held whole this is that function, layer by
+/// layer; a streamed node's keys are looked up by position, a window at a time, and marked on
+/// its report lines when the call is over ([`recover::mark_recomputed`] for the first of a
+/// node in the predictor's order, [`recover::mark_recomputed_keys`] for the rest).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn recompute(
+    streamed: &mut Streamed,
+    mut needs: Needs,
+    cached_steps: &mut CachedSteps,
+    all_outputs: &mut HashMap<String, OutputRef>,
+    layout: Option<&ArtifactLayout>,
+    cache: Option<&CacheReader>,
+    steps: &mut [StepReport],
+    summary: &mut ExplainSummary,
+    pins: &HashMap<String, crate::freshness::Pin>,
+) -> Result<(), BarcaError> {
+    let gone = |oref: &&OutputRef| recover::predicted_gone(oref, layout);
+    // The lost outputs of nodes held whole, in the order found, and of streamed nodes.
+    let mut lost: Vec<(String, String)> = Vec::new();
+    let mut marks: BTreeMap<String, Marks> = BTreeMap::new();
+    let mut layer_no = 0;
+    loop {
+        // Nodes held whole: one layer of `recover`'s loop.
+        let needed: HashSet<&str> = needs.paths.iter().map(String::as_str).collect();
+        let layer = if needed.is_empty() {
+            Vec::new()
+        } else {
+            let read: Vec<&OutputRef> = all_outputs
+                .values()
+                .filter(|o| needed.contains(o.path.as_str()))
+                .collect();
+            let gone_paths: HashSet<&str> = read
+                .iter()
+                .zip(recover::flags(&read, gone))
+                .filter(|(_, gone)| *gone)
+                .map(|(o, _)| o.path.as_str())
+                .collect();
+            recover::outputs_at(&gone_paths, all_outputs, |_| true)
+        };
+
+        // Streamed nodes: the keys each step reads, and the nodes read whole. A step that
+        // finds none of the keys it reads cached is handed every cached key of the node
+        // (the fan-in of `build_provided_inputs`), unless the node has steps in the same set.
+        let mut found_gone: BTreeMap<String, Bits> = BTreeMap::new();
+        let window = streamed.window.max(WINDOW);
+        let mut whole: Vec<String> = std::mem::take(&mut needs.all_of);
+        for want in std::mem::take(&mut needs.wants) {
+            if streamed.nodes.get(&want.input).is_none_or(|n| n.checked) {
+                continue;
+            }
+            let at: Vec<usize> = want.keys.iter().collect();
+            let mut any = false;
+            for part in at.chunks(window) {
+                let found = streamed.cached(cache, &want.input, part).await;
+                any |= !found.is_empty();
+                note_gone(
+                    streamed,
+                    &mut marks,
+                    &mut found_gone,
+                    &want.input,
+                    &found,
+                    gone,
+                    layer_no,
+                );
+            }
+            if !any && !needs.in_phase.contains(&want.input) {
+                whole.push(want.input);
+            }
+        }
+        whole.sort();
+        whole.dedup();
+        for base in whole {
+            let Some(total) = streamed
+                .nodes
+                .get(&base)
+                .filter(|n| !n.checked)
+                .map(Node::len)
+            else {
+                continue;
+            };
+            let mut start = 0;
+            while start < total {
+                let at: Vec<usize> = (start..(start + window).min(total)).collect();
+                start += window;
+                let found = streamed.cached(cache, &base, &at).await;
+                note_gone(
+                    streamed,
+                    &mut marks,
+                    &mut found_gone,
+                    &base,
+                    &found,
+                    gone,
+                    layer_no,
+                );
+            }
+            if let Some(node) = streamed.nodes.get_mut(&base) {
+                node.checked = true;
+            }
+        }
+        found_gone.retain(|_, bits| !bits.is_empty());
+        for (base, bits) in &found_gone {
+            if let Some(node) = streamed.nodes.get_mut(base) {
+                for i in bits.iter() {
+                    node.lost.set(i);
+                }
+            }
+        }
+        if layer.is_empty() && found_gone.is_empty() {
+            break;
+        }
+
+        // What the steps now due to run read is needed in turn.
+        let mut removed = Vec::with_capacity(layer.len());
+        for id in &layer {
+            let path = all_outputs.remove(id).map(|o| o.path).unwrap_or_default();
+            removed.push((id.clone(), path));
+        }
+        let again = cached_steps.phase_for(&layer);
+        let mut next = Needs {
+            in_phase: layer
+                .iter()
+                .map(|id| base_of(id).to_string())
+                .chain(found_gone.keys().cloned())
+                .collect(),
+            ..Needs::default()
+        };
+        if let Some(phase) = &again {
+            next.paths = recover::input_paths(&dispatch::build_provided_inputs(phase, all_outputs));
+            for step in phase.streams.iter().flat_map(|s| &s.steps) {
+                for up in step.inputs.values().map(|up| base_of(up)) {
+                    if streamed.is_streamed(up) && !next.in_phase.contains(up) {
+                        next.all_of.push(up.to_string());
+                    }
+                }
+            }
+        }
+        for (base, bits) in found_gone {
+            let Some(node) = streamed.nodes.get(&base) else {
+                continue;
+            };
+            let mut inputs: Vec<&str> = node
+                .template
+                .inputs
+                .values()
+                .map(|up| base_of(up))
+                .collect();
+            inputs.sort();
+            inputs.dedup();
+            for up in inputs {
+                if streamed.is_streamed(up) {
+                    next.wants.push(Want {
+                        input: up.to_string(),
+                        keys: bits.clone(),
+                    });
+                } else if let Some(oref) = all_outputs.get(up) {
+                    next.paths.push(oref.path.clone());
+                }
+            }
+        }
+        lost.extend(removed);
+        needs = next;
+        layer_no += 1;
+    }
+
+    if let Some((id, _)) = lost
+        .iter()
+        .find(|(id, _)| pins.get(id).is_some_and(|pin| pin.user.is_some()))
+    {
+        return Err(BarcaError::Usage(crate::freshness::pin_lost(id)));
+    }
+    let evicted = match cache {
+        Some(cache) if !lost.is_empty() || !marks.is_empty() => {
+            let paths: Vec<&str> = lost
+                .iter()
+                .map(|(_, path)| path.as_str())
+                .chain(
+                    marks
+                        .values()
+                        .filter_map(|m| m.first.as_ref().map(|(_, _, path)| path.as_str())),
+                )
+                .collect();
+            barca_db::db::evicted_among_on(cache.conn(), &paths).await
+        }
+        _ => HashSet::new(),
+    };
+    for (id, path) in lost {
+        if recover::mark_recomputed(steps, &id, true, evicted.contains(&path)) {
+            summary.cached = summary.cached.saturating_sub(1);
+            summary.will_run += 1;
+        }
+    }
+    for (base, mark) in marks {
+        let Some((_, first, path)) = mark.first else {
+            continue;
+        };
+        let was_evicted = evicted.contains(&path);
+        let mut applied = usize::from(recover::mark_recomputed(steps, &first, true, was_evicted));
+        let suffix = first
+            .split_once('[')
+            .map(|(_, rest)| rest.strip_suffix(']').unwrap_or(rest))
+            .unwrap_or_default();
+        let keys: Vec<String> = mark.keys.into_iter().filter(|k| k != suffix).collect();
+        applied += recover::mark_recomputed_keys(steps, &base, mark.count - 1, &keys, was_evicted);
+        summary.cached = summary.cached.saturating_sub(applied);
+        summary.will_run += applied;
+    }
+    Ok(())
+}
+
+/// Look for the artifacts of `found` (cached keys of `base`, by position): the ones that are
+/// gone join `found_gone` and the node's marks.
+fn note_gone(
+    streamed: &Streamed,
+    marks: &mut BTreeMap<String, Marks>,
+    found_gone: &mut BTreeMap<String, Bits>,
+    base: &str,
+    found: &[(usize, OutputRef)],
+    gone: impl Fn(&&OutputRef) -> bool + Sync,
+    layer: usize,
+) {
+    let Some(node) = streamed.nodes.get(base) else {
+        return;
+    };
+    let refs: Vec<&OutputRef> = found.iter().map(|(_, o)| o).collect();
+    for ((i, oref), gone) in found.iter().zip(recover::flags(&refs, gone)) {
+        // Found gone once in a layer: two steps of it may read the same key.
+        if !gone || !found_gone.entry(base.to_string()).or_default().set(*i) {
+            continue;
+        }
+        let mark = marks.entry(base.to_string()).or_default();
+        mark.count += 1;
+        mark.keys = barca_store::results::key_preview(
+            std::mem::take(&mut mark.keys)
+                .into_iter()
+                .chain([node.suffix(*i)]),
+        );
+        let id = node.id(*i);
+        if mark
+            .first
+            .as_ref()
+            .is_none_or(|(at, first, _)| (layer, &id) < (*at, first))
+        {
+            mark.first = Some((layer, id, oref.path.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bits_hold_positions_in_order() {
+        let mut bits = Bits::default();
+        assert!(bits.is_empty());
+        for i in [70, 3, 64, 3, 0, 200] {
+            bits.set(i);
+        }
+        assert_eq!(bits.iter().collect::<Vec<_>>(), [0, 3, 64, 70, 200]);
+        assert!(bits.get(64) && !bits.get(65) && !bits.get(5000));
+        assert!(!bits.is_empty());
+    }
+
+    #[test]
+    fn a_run_hash_round_trips_through_its_digest() {
+        let hash = barca_model::hash::run_hash("d", Some("k=a"), &[], None, None);
+        let digest = digest_of(&hash).unwrap();
+        assert_eq!(barca_model::hash::hex(&digest), hash);
+        assert_eq!(digest_of("abc"), None);
+        assert_eq!(digest_of(&"g".repeat(64)), None);
+    }
+}

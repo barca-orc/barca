@@ -24,6 +24,7 @@ pub(crate) async fn get_cmd(
     partition: Option<PartitionSelection>,
     batch: barca_service::batch::BatchOverride,
     dry_run: bool,
+    poll_sensors: bool,
     agent: bool,
     fields: Option<&[String]>,
     ledger: Option<barca_service::ledger::Ledger>,
@@ -68,6 +69,7 @@ pub(crate) async fn get_cmd(
             fields,
             partition.as_ref(),
             &batch,
+            poll_sensors,
         )
         .await;
     }

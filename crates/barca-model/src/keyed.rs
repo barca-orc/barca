@@ -157,6 +157,120 @@ pub fn read_source(text: &str) -> Result<SourceKeys, String> {
     }
 }
 
+/// What a `partitions_from` source returned, held compactly: every key in one buffer and, for
+/// a dict, the SHA-256 of each key's value as 32 bytes ([`value_hash`] is its hex). A step
+/// that decides a window of keys at a time holds this once for a source, in place of a map of
+/// two strings per key for every node that reads it (#656).
+#[derive(Debug, Default, PartialEq)]
+pub struct SourceDigests {
+    text: String,
+    /// Where each key ends in `text`.
+    ends: Vec<u32>,
+    /// A dict's value digests, in key order. `None` for a list.
+    values: Option<Vec<[u8; 32]>>,
+}
+
+impl SourceDigests {
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// Key `i`, in the order [`read_source`] gives the keys.
+    pub fn key(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.text[start..self.ends[i] as usize]
+    }
+
+    /// The hash of key `i`'s value ([`SourceKeys::Keyed`]'s), `None` for a list.
+    pub fn value_hash(&self, i: usize) -> Option<String> {
+        self.values.as_ref().map(|v| crate::hash::hex(&v[i]))
+    }
+
+    /// Whether the source returned a dict.
+    pub fn is_keyed(&self) -> bool {
+        self.values.is_some()
+    }
+
+    /// Whether two keys are the same string (a list may repeat one).
+    pub fn has_repeated_key(&self) -> bool {
+        let mut order: Vec<u32> = (0..self.len() as u32).collect();
+        order.sort_unstable_by_key(|&i| self.key(i as usize));
+        order
+            .windows(2)
+            .any(|pair| self.key(pair[0] as usize) == self.key(pair[1] as usize))
+    }
+
+    fn push_key(&mut self, key: &str) -> Result<(), String> {
+        self.text.push_str(key);
+        let end = u32::try_from(self.text.len())
+            .map_err(|_| "has more than 4 GiB of keys".to_string())?;
+        self.ends.push(end);
+        Ok(())
+    }
+}
+
+struct DigestSource;
+impl<'de> serde::de::Visitor<'de> for DigestSource {
+    type Value = SourceDigests;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a dict of partition key to value")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(
+        self,
+        mut map: M,
+    ) -> Result<SourceDigests, M::Error> {
+        let mut out = SourceDigests::default();
+        let mut values = Vec::new();
+        while let Some((key, raw)) =
+            map.next_entry::<std::borrow::Cow<'de, str>, Box<RawValue>>()?
+        {
+            let value: Value = serde_json::from_str(raw.get())
+                .map_err(|e| serde::de::Error::custom(format!("its JSON cannot be read: {e}")))?;
+            let mut text = String::new();
+            canonical_json(&value, &mut text);
+            out.push_key(&key).map_err(serde::de::Error::custom)?;
+            values.push(<[u8; 32]>::from(Sha256::digest(text.as_bytes())));
+        }
+        out.values = Some(values);
+        Ok(out)
+    }
+}
+
+/// [`read_source`], held as [`SourceDigests`]: the same keys in the same order, the same value
+/// hashes and the same errors. A dict that repeats a key keeps both entries here
+/// ([`SourceDigests::has_repeated_key`] tells), where [`read_source`] keeps the first position
+/// and the last value.
+pub fn read_source_digests(text: &str) -> Result<SourceDigests, String> {
+    match text.trim_start().as_bytes().first() {
+        Some(b'{') => {
+            let mut parser = serde_json::Deserializer::from_str(text);
+            let source = serde::Deserializer::deserialize_map(&mut parser, DigestSource)
+                .map_err(|e| format!("its JSON cannot be read: {e}"))?;
+            parser
+                .end()
+                .map_err(|e| format!("its JSON cannot be read: {e}"))?;
+            Ok(source)
+        }
+        _ => match read_source(text)? {
+            SourceKeys::List(keys) => {
+                let mut out = SourceDigests::default();
+                for key in &keys {
+                    out.push_key(key)?;
+                }
+                Ok(out)
+            }
+            // Not reached: a dict is read above.
+            SourceKeys::Keyed(..) => Err("its JSON cannot be read".to_string()),
+        },
+    }
+}
+
 fn raw_value_hash(raw: &RawValue) -> Result<String, String> {
     let value: Value =
         serde_json::from_str(raw.get()).map_err(|e| format!("its JSON cannot be read: {e}"))?;
@@ -286,6 +400,58 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    /// The compact form says what [`read_source`] says: keys, order, value hashes, errors.
+    #[test]
+    fn the_compact_form_is_the_same_source() {
+        for text in [
+            r#"{"r2": "b", "r1": {"y": [1, 2], "x": null}, "r3": 1.5, "é": "ü"}"#,
+            r#"  {"only": 1}"#,
+            "{}",
+            r#"["a", 2, 1.5, null, {"x": 1}, "a"]"#,
+            "[]",
+        ] {
+            let compact = read_source_digests(text).unwrap();
+            let keys: Vec<&str> = (0..compact.len()).map(|i| compact.key(i)).collect();
+            match read_source(text).unwrap() {
+                SourceKeys::List(expected) => {
+                    assert_eq!(keys, expected, "{text}");
+                    assert!(!compact.is_keyed());
+                    assert_eq!(compact.value_hash(0), None);
+                }
+                SourceKeys::Keyed(expected, hashes) => {
+                    assert_eq!(keys, expected, "{text}");
+                    assert!(compact.is_keyed());
+                    for (i, key) in keys.iter().enumerate() {
+                        assert_eq!(compact.value_hash(i).as_ref(), hashes.get(*key), "{text}");
+                    }
+                }
+            }
+            assert_eq!(compact.is_empty(), keys.is_empty());
+        }
+        for text in ["null", "3", "{\"a\": ", "[1, ", "{\"a\": 1} x"] {
+            assert_eq!(
+                read_source_digests(text).unwrap_err(),
+                read_source(text).unwrap_err(),
+                "{text}"
+            );
+        }
+        assert!(
+            !read_source_digests(r#"["a", "b"]"#)
+                .unwrap()
+                .has_repeated_key()
+        );
+        assert!(
+            read_source_digests(r#"["a", "b", "a"]"#)
+                .unwrap()
+                .has_repeated_key()
+        );
+        assert!(
+            read_source_digests(r#"{"a": 1, "b": 2, "a": 3}"#)
+                .unwrap()
+                .has_repeated_key()
+        );
     }
 
     #[test]

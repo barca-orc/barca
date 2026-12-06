@@ -417,7 +417,7 @@ async fn status_impl(
             Default::default(),
             Default::default(),
         )
-    } else {
+    } else if membership_required {
         barca_decide::predict::explain_dag_with_keys(
             dag,
             cfg,
@@ -429,6 +429,22 @@ async fn status_impl(
             &[],
         )
         .await?
+    } else {
+        // No caller is handed the keys: a `partitions_from` node is decided a window of them
+        // at a time where the plan allows it (#656).
+        let (explained, held) = barca_decide::predict::explain_dag_report(
+            dag,
+            cfg,
+            &target_names,
+            CachePolicy::CacheAware,
+            "status",
+            None,
+            &barca_decide::freshness::RunRules::status(),
+            &[],
+            barca_decide::predict::Keys::Windows(barca_decide::stream::WINDOW),
+        )
+        .await?;
+        (explained, Default::default(), Default::default(), held)
     };
     trace_since("status: cache decisions", t0);
     let t0 = std::time::Instant::now();

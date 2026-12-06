@@ -27,6 +27,7 @@ partial   17 of 20 keys cached; will run: retailer=r03 (value pipeline.py:retail
 partial   17 of 20 keys cached; will run: retailer=r03 (input pipeline.py:orders changed), retailer=r11 (input pipeline.py:orders changed), retailer=r17 (input pipeline.py:orders changed); 3 keys in 1 call (batch=all)  pipeline.py:scored
 
 7 will run, 34 cached, 0 unknown
+1 sensor not evaluated: its last recorded value is assumed (--poll-sensors evaluates it)
 
 $ barca get scored pipeline.py
 [pipeline.py:orders[batch=b1]] reading orders of 3 retailers

@@ -30,6 +30,14 @@ pub fn load_window() -> Option<usize> {
     var("BARCA_TEST_LOAD_WINDOW")?.parse().ok()
 }
 
+/// `BARCA_TEST_PREDICT_WINDOW`: how many keys of a `partitions_from` node a prediction decides at
+/// a time (`barca_decide::stream`), so a test of a few keys goes through several windows; `0`
+/// holds every key, which is the prediction the windows are compared with. `None` unless a
+/// whole number.
+pub fn predict_window() -> Option<usize> {
+    var("BARCA_TEST_PREDICT_WINDOW")?.parse().ok()
+}
+
 /// `BARCA_TEST_PACK_CRASH`: the step of `barca gc`'s pack pass at which the process aborts
 /// (`after-pack-written`, `after-repoint`, `after-first-unlink`, `after-rewrite-written`,
 /// `after-rewrite-repoint`), so a test can look at what a crash there leaves.

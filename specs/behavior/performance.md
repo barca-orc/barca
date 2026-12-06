@@ -82,6 +82,9 @@ about half a minute and the cold one about a quarter. The reference measurements
 | Inspection (#656): a sensor and two partitioned assets of 20,000 keys each, run, run again unchanged, then `barca status --json` by a new process, as recorded and again with one artifact of the last asset deleted: the read reports every key (the deleted one as missing) without expanding the domain (no `dry run: phase` in `BARCA_TRACE_TIMING`'s output) | counted: both reads | both reads on the change; 0.56.0 expanded every key once an artifact was missing |
 | Same reads, the peak memory of the process and its children | <32,768 KiB | 22,608-24,752 KiB over three runs of the check, `fast` and release wheels (2026-12-04, load 11-40; the same at 200,000 keys: 20,732-22,660 KiB); 0.56.0: 42,384 KiB as recorded and 151,132 KiB with the artifact deleted (1,191,900 KiB at 200,000 keys) |
 | Same reads, the backstop: wall time | <3,000 ms | 196-280 ms; 0.56.0: 280 ms and 729 ms |
+| Prediction over many keys (#656): the same project after the code of the last asset is edited, `barca status --json` and `barca get --dry-run --json` by a new process each: both report every key of the edited asset as one that would run, and neither holds the keys (`dry run: decided (N keys held, W windows, H run hashes after a window)` in `BARCA_TRACE_TIMING`'s output: the steps registered one by one, and the windows the keys were decided in) | counted: at most 16 held, at least 1 window, both reads | 1 held (the sensor) and 16 windows in both; 0.57.0 held 40,001 |
+| Same two reads, the peak memory of the process and its children | <65,536 KiB | 24,916-27,036 KiB (`status`) and 39,872-42,396 KiB (dry run) over three runs of the check, `fast` and release builds (2026-12-05, load 24-45); 0.57.0: 86,324 and 109,060 KiB |
+| Same two reads, the backstop: wall time | <3,000 ms | 199-454 ms; 0.57.0: 229-384 ms |
 | Cold run over many keys (the `incremental_dag` pipeline: two keyed steps in calls of 1,000 keys and one step that reads them all), 4 workers, from scratch at 5,000 and at 50,000 keys: what the coordinator's peak grows by between the two, per step the larger run has more of | <3.8 KiB a step | 3.03-3.17 KiB (2026-12-04, `release` build, load 7); 4.62-4.76 KiB on 0.56.0 |
 
 The memory limit is the [resources](resources.md) target itself. It was 20,480 KiB for 0.54.0
@@ -221,17 +224,61 @@ What the compact read covers is narrower than inspection: a graph of sensors and
 single-dimension partitioned assets on this machine's disk, whose recorded proofs are valid.
 Within it a missing artifact is reported per key without expanding the domain (#656: 1.0 to
 1.6 s and 29 MiB at 200,000 keys, against 4.9 to 6.6 s and 1.2 to 2.5 GiB). Outside it the
-full prediction still holds per-key state for the whole domain, about 3.4 KB a key (5 s and
-1.2 GiB at 400,000 partition keys): after a code edit, a failed key, a change of the key set,
-and for any graph with an unpartitioned asset, a task, a cutoff, a remote store or a server's
-ledger. The server returns that memory to the operating system after such a read; it does not
-bound the peak. Cached millisecond responses and the one-second background wait are not
+full prediction answers: after a code edit, a failed key, a change of the key set, and for
+any graph with an unpartitioned asset, a task, a cutoff, a remote store or a server's
+ledger ("Predictions over many keys", below, says what it holds). The server returns the
+memory of such a read to the operating system; it does not bound the peak. Cached millisecond responses and the one-second background wait are not
 completed-validation latencies; expired availability still looks up every file of the
 returned nodes. Native history retention for uncounted results is per logical node;
 counted-key histories, failure history, source bytes and unsupported-proof fallback retain
 their existing scaling limits. `scripts/perf-gate.py` gates the compact read at 20,000 keys
 (Gates, above); the harness at 200,000 keys is measured, not gated, and is not an enforced
 whole-project quota.
+
+### Predictions over many keys
+
+The full prediction (`barca status` and the server's reads where the compact read cannot
+answer, and every `barca get|run --dry-run`) decides a `partitions_from` node a window of
+4,096 keys at a time and keeps counts, the 20 least keys that would run and what changed for
+them (#656). It held every key before, about 1.9 to 3.4 KB a key, for as long as it ran.
+
+What it still keeps for each key, for as long as it runs: 32 bytes for each partitioned node
+(the digest of the key's run hash, which the keys below it and the missing-result check read)
+and the key's text with a 4-byte offset, once for each source the keys are read from, plus
+32 bytes where the source has a value for each key. Measured, that is about 60 bytes a
+partition key: 45 MiB (`status`) and 77 MiB (dry run) at 400,000 partition keys against 27
+and 59 MiB at 100,000, where 0.57.0 peaked at 735 to 796 MiB and at 193 to 231 MiB. A dry
+run's peak includes a 32 MiB page cache that does not grow with the keys. The time still
+grows with the keys, about 4 microseconds each (one hash and one lookup of the recorded rows
+a key): 1.5 to 1.6 s of a 2.1 to 3.3 s command at 400,000 keys.
+
+A node is decided by window when it has one `partitions_from` dimension, is an asset or a
+task without `cutoff=True`, `freshness=Manual()` or a folded output, and what it reads and what reads it is either
+unpartitioned or a node over the same keys. A step that reads such a node whole (`collect()`)
+is hashed against every key of it: the run hashes of that node (about 0.25 KB a key) are held
+while that step's phase is decided, and released. The prediction holds every key, as before:
+
+- for any other shape (a static or multi-dimensional partition, a partitioned node that
+  reads a partitioned node of another dimension or source, a partitioned cutoff or Manual asset), for the whole
+  plan: one such node and every node of the plan is held;
+- with `--refresh`, `--partition`, `--poll-sensors`, a pin set by a user, or a server's
+  ledger (`[server]`);
+- where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
+  outside the compact read), `barca sql`'s membership, `barca get --cached`;
+- when a window meets something it does not add up (a source that repeats a key, or a key whose display id cannot be parsed back to the same key): the
+  prediction starts again holding every key, and reports the same.
+
+With a remote store a `partitions_from` node below a sensor or asset source is reported `partitions_unknown`
+by a local `status` or dry run (the source's recorded value is named by a store URI), so
+nothing is expanded there; that is the behavior before this change too.
+
+The two predictions are compared on one project by `python/tests/test_predict_windows.py`
+(`BARCA_TEST_PREDICT_WINDOW`: windows of 1, 2 and 7 keys against every key held, at two pool
+sizes, after code edits, key-set changes, a failed key and deleted result files), and
+`scripts/perf-gate.py` fails a prediction that holds the keys again (Gates, above). Not
+measured: the server's routes on their own (they call the same function as `barca status`),
+a project with a server's ledger, and a heap profile (the machine had no heap profiler; the
+figures are the process's peak resident memory).
 
 ### Cold runs over many keys
 

@@ -96,6 +96,12 @@ with `reason: "sensor_output_unknown"`. Running the sensor alone (`barca get ord
 pipeline.py`, or a scheduled sensor under `barca serve`) records its output, so the next
 `--dry-run` or `barca status` shows its consumers as stale.
 
+`barca get NAME pipeline.py --dry-run --poll-sensors` (experimental) evaluates the sensors
+instead of assuming: it runs their functions, predicts with what they returned, computes no
+asset and records nothing, so it answers "is this up to date?" below a sensor without a real
+`get`. `sensors` in its JSON says, per sensor, whether the value was `evaluated` now or
+`recorded`, and `up_to_date` the answer ([Forcing a Recompute: Evaluating the sensors](/reference/refresh/#evaluating-the-sensors---dry-run---poll-sensors)).
+
 ## Early cutoff: `@asset(cutoff=True)`
 
 An asset's consumers fold in its run hash, so when it reruns (its code, an upstream or a sensor

@@ -426,9 +426,15 @@ pub async fn explain(
                     for step in steps.iter().filter(|s| cone.contains(s.id.as_str())) {
                         summary.add(step);
                     }
+                    let up_to_date = barca_store::results::up_to_date(
+                        steps.iter().filter(|s| cone.contains(s.id.as_str())),
+                    );
                     (
                         name.clone(),
-                        barca_store::results::TargetPrediction { summary },
+                        barca_store::results::TargetPrediction {
+                            summary,
+                            up_to_date: Some(up_to_date),
+                        },
                     )
                 })
                 .collect()
@@ -442,6 +448,7 @@ pub async fn explain(
         capacity: crate::sizing::sizing_for(cfg, None).capacity,
         memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
         partition_selection: None,
+        sensors: None,
     }))
 }
 

@@ -1,0 +1,30 @@
+# barca get pipeline.py --dry-run --json  (stdout, exit 0)
+capacity : integer
+command : string
+dry_run : boolean
+sensors : object
+sensors.changed : integer
+sensors.evaluated : integer
+sensors.failed : integer
+sensors.nodes : array
+sensors.nodes[] : object
+sensors.nodes[].id : string
+sensors.nodes[].observed_at : string
+sensors.nodes[].value : string
+sensors.values : string
+steps : array
+steps[] : object
+steps[].action : string
+steps[].artifact : string  (optional)
+steps[].detail : string
+steps[].id : string
+steps[].kind : string
+steps[].reason : string  (optional)
+steps[].run_hash : string
+summary : object
+summary.cached : integer
+summary.unknown : integer
+summary.will_run : integer
+target : null
+up_to_date : boolean
+warnings : array

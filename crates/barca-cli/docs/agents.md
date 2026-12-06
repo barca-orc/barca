@@ -184,7 +184,8 @@ where the time went"). The output has the same run fields (`status` is `failed` 
 - One target (or a repeated name, `a,a`) gives exactly the single-target output.
 - `--dry-run` with several targets reports the union once (`steps`, `summary`), and `targets`
   in place of `target`: an object keyed by target name in the order given, like a real run, each
-  `{"summary": {"will_run", "cached", "unknown"}}` counted over that target's cone.
+  `{"summary": {"will_run", "cached", "unknown"}, "up_to_date": bool}` counted over that
+  target's cone.
   `-o value` prints `{target: value}` (null for a failed target). On `get`, each target's
   `final_output` is its pointer (a mapping per key when partitioned), or its value under
   `-o value --json`, and `-o path` prints every target's paths, one per line.
@@ -328,7 +329,13 @@ and why, without executing steps or recording a run (`barca docs cache`):
 
 ```bash
 barca run report pipeline.py --dry-run --refresh src
+barca get total pipeline.py --dry-run --poll-sensors --json   # is it up to date? sensors run, nothing is recorded
 ```
+
+`up_to_date` in the JSON is the answer to "would this compute anything?". Below a sensor it
+is only as good as the sensor's value: a plain dry run assumes the recorded one
+(`sensors.values: "recorded"`), `--poll-sensors` (experimental) evaluates it
+(`barca docs refresh`, "Evaluating the sensors").
 
 One call answers "what is here and what state is it in": `barca status` gives, per node, its
 kind and inputs, its cache state with the reason (the same decision `--dry-run` makes), its last
