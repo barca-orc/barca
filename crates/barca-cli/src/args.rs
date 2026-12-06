@@ -554,6 +554,10 @@ Examples:
   barca sql \"select * from orders\" --all                    # every row
   barca sql \"select * from orders\" --json                   # {columns, rows, total, truncated, hint?}
   barca sql \"select * from orders\" --env dev                # results cached in another environment
+  barca sql -f queries.sql                                  # every statement of a file, in order, in one DuckDB
+  barca sql -f queries.sql --json                           # {statements: [{statement, columns, rows, ...}], statements_total, failed, error}
+  barca sql -f queries.sql pipeline.py --limit 20           # with -f every positional is a Python file; --limit is per statement
+  barca sql -f - --json < queries.sql                       # the statements from stdin
   barca sql \"select target, status, elapsed_seconds from barca.runs where status = 'failed' order by started_at desc limit 10\"
   barca sql \"select node_id, elapsed_seconds, size_bytes from barca.materializations order by created_at desc\"
   barca sql \"select name, state, reason from barca.nodes where state <> 'cached'\"
@@ -1387,11 +1391,18 @@ pub(crate) enum Cli {
     #[command(after_help = quick_help("sql", SQL_HELP), after_long_help = SQL_HELP, long_about = None)]
     Sql {
         /// The SQL query (DuckDB dialect); quote it as one argument
-        query: String,
+        #[arg(required_unless_present = "file")]
+        query: Option<String>,
         /// Python files or directories to read (default: every .py file under the project root
         /// that imports barca; see `barca docs discovery`)
         #[arg(help = "Python files or directories; default: discover the project", long_help = None)]
         files: Vec<PathBuf>,
+        /// Run the statements of a SQL file in order, in one DuckDB (`-` reads stdin). No
+        /// query is typed then: every positional is a Python file or directory. The first
+        /// statement that fails ends the command (exit 2)
+        #[arg(short = 'f', long, value_name = "SQL_FILE")]
+        #[arg(help = "Run the statements of a SQL file in order (- for stdin); the first failure stops it", long_help = None)]
+        file: Option<PathBuf>,
         #[command(flatten)]
         format: FormatFlags,
         /// Maximum number of rows to return

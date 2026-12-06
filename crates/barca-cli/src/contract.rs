@@ -298,6 +298,10 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
         "new in 0.29.3: the views and barca's tables resolved from a server (GET /sql/views, GET /materializations) may change after field use; new in 0.44.0: a query naming only barca's tables is answered by the server (POST /sql/query), and which queries are sent there, its limits (5 seconds, 10000 rows and 4MB an answer, four queries at once) and its errors may change",
     ),
     (
+        "sql --file",
+        "new in 0.58.1 (#1220): the JSON document of a file of statements (statements, statements_total, failed, error), the line that names each statement's table and what a failing statement does to the rest may change after field use",
+    ),
+    (
         "sql --local",
         "server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock)",
     ),

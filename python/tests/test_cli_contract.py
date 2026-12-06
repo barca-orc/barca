@@ -36,6 +36,8 @@ UPDATE_HINT = (
     "python/tests/test_cli_contract.py), then review the diff."
 )
 
+SQL_FILE = "queries.sql"
+
 PIPELINE = """
 import os
 
@@ -118,6 +120,8 @@ CASES: list[tuple[str, list[str], str, int]] = [
     ("get_value", ["get", "total", "pipeline.py", "-o", "value", "--json"], "stdout", 0),
     ("get_artifact_pointer", ["get", "frame", "pipeline.py", "--json"], "stdout", 0),
     ("sql", ["sql", "select * from frame order by n", "pipeline.py", "--json"], "stdout", 0),
+    # A file of statements: two that run (the first cut off at one row) and one that fails.
+    ("sql_script", ["sql", "-f", SQL_FILE, "pipeline.py", "--json", "-l", "1"], "stdout", 2),
     ("get_partitioned", ["get", "keys", "pipeline.py", "--json"], "stdout", 0),
     ("get_partition_keys", ["get", "per_key", "pipeline.py", "--json"], "stdout", 0),
     (
@@ -324,6 +328,7 @@ USER_VALUES = {
     "targets.<name>.final_output.<key>",
     "nodes[].shape.sample",
     "rows",
+    "statements[].rows",
 }
 # Objects keyed by user-chosen names (targets, environment variables): keys become `<name>`.
 # `error` of `status --grid`: a failed cell's index to its error group.
@@ -372,8 +377,8 @@ def _type(v) -> str:
     return "object"
 
 
-def schema(doc) -> dict[str, tuple[str, bool]]:
-    """Every key path in `doc` -> (type union, present on every instance of its parent)."""
+def schema(doc, *examples) -> dict[str, tuple[str, bool]]:
+    """Paths across observed documents -> (type union, present on every parent instance)."""
     types: dict[str, set[str]] = {}
     seen: dict[str, int] = {}  # path -> how many values were seen there
     objects: dict[str, int] = {}  # path -> how many of those were objects
@@ -404,7 +409,8 @@ def schema(doc) -> dict[str, tuple[str, bool]]:
                 parents[f"{path}[]"] = path
                 walk(f"{path}[]", child)
 
-    walk("", doc)
+    for example in (doc, *examples):
+        walk("", example)
     out = {}
     for path, ts in types.items():
         if not path:
@@ -521,6 +527,10 @@ def runs(tmp_path_factory) -> dict:
 
     out: dict = {}
     for case, argv, stream, code in CASES:
+        if case == "sql_script":
+            (cwd / SQL_FILE).write_text(
+                "select * from frame order by n;\nset threads = 2;\nselect * from nowhere;\nselect 1"
+            )
         if case == "gc_dry_run":
             aside = cwd / ".barca/artifacts/pipeline.py--numbers/old.json.moved-aside"
             aside.mkdir(parents=True)
@@ -548,6 +558,14 @@ def runs(tmp_path_factory) -> dict:
         )
         doc = json.loads(text)
         s = command_schema(doc)
+        if case == "sql_script":
+            examples = []
+            for source, expected in (("select 1 as n", 0), ("-- comment only", 0), ("select '", 2)):
+                (cwd / SQL_FILE).write_text(source)
+                sample = barca(argv)
+                assert sample.returncode == expected, sample.stderr
+                examples.append(json.loads(sample.stdout))
+            s = schema(doc, *examples)
         out[case] = (s, render_snapshot(argv, stream, code, s), proc)
 
     run_id = json.loads(out["run_multi_target_failed"][2].stdout)["run_id"]
@@ -1075,3 +1093,9 @@ def test_only_a_target_error_carries_the_barca_list_remediation(tmp_path, case):
         assert "barca list" not in remediation, envelope
         assert remediation.startswith("Remove it:"), envelope
         assert "BARCA_STATE" in envelope["error"], envelope
+
+
+def test_sql_script_schema_includes_success_and_parse_failure(runs):
+    fields = runs["sql_script"][0]
+    assert fields["failed"] == ("integer|null", True)
+    assert fields["error"] == ("null|string", True)

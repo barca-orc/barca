@@ -249,3 +249,33 @@ def test_files_narrow_the_views_to_deployed_files(team):
     out = barca(team.b, "sql", "select 1", "other.py", "--json")
     assert out.returncode == 2, out.stderr
     assert "not one of the files deployed" in envelope(out.stderr)["error"]
+
+
+def test_a_file_of_statements_runs_here_over_the_servers_views(team):
+    """`barca sql -f` with a server: the views and barca's tables are the server's, and every
+    statement runs on this machine, a file over barca's tables alone included (the server's
+    query route takes one statement)."""
+    get(team.a, "report")
+    (team.b / "queries.sql").write_text(
+        "create temp table r as select n from report;\n"
+        "select n from r;\n"
+        "select count(*) as runs from barca.runs;\n"
+        "select * from nowhere;\n"
+        "select 1;\n"
+    )
+    out = barca(team.b, "sql", "-f", "queries.sql", "--json")
+    assert out.returncode == 2, out.stderr
+    doc = json.loads(out.stdout)
+    assert doc["statements_total"] == 5 and doc["failed"] == 3
+    assert [s.get("rows") for s in doc["statements"][1:]] == [[{"n": 20}], [{"runs": 1}], None]
+    failed = envelope(out.stderr)
+    assert failed["error"] == "no view named 'nowhere'"
+    # A server's catalog holds every view: the error lists the views, not the nodes.
+    assert "Views: " in failed["remediation"] and "report" in failed["remediation"]
+    (team.b / "tables.sql").write_text("select count(*) as runs from barca.runs; select 2 as two")
+    out = barca(team.b, "sql", "-f", "tables.sql", "--json")
+    assert out.returncode == 0, out.stderr
+    assert [s["rows"] for s in json.loads(out.stdout)["statements"]] == [
+        [{"runs": 1}],
+        [{"two": 2}],
+    ]

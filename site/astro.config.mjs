@@ -43,7 +43,6 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'Barca',
-      tagline: 'Runs Python functions as a dependency graph and caches their results.',
       description:
         'Documentation for barca, which runs Python functions as a dependency graph and caches their results.',
       social: [
@@ -79,13 +78,19 @@ export default defineConfig({
         {
           // On a fresh load Starlight shows the sidebar from the top, so a page far down the list
           // (a recipe, a worked example) was highlighted out of sight. Bring it into view once.
+          // On a phone the sidebar is a popover (Starlight 0.42), laid out only while it is
+          // open: there it is brought into view when the menu opens.
           tag: 'script',
           content: `document.addEventListener('DOMContentLoaded', () => {
   const pane = document.querySelector('.sidebar-pane');
   const cur = pane && pane.querySelector('a[aria-current="page"]');
   if (!cur) return;
-  const r = cur.getBoundingClientRect(), p = pane.getBoundingClientRect();
-  if (p.height && (r.top < p.top || r.bottom > p.bottom)) pane.scrollTop += r.top - p.top - p.height / 2;
+  const show = () => {
+    const r = cur.getBoundingClientRect(), p = pane.getBoundingClientRect();
+    if (p.height && (r.top < p.top || r.bottom > p.bottom)) pane.scrollTop += r.top - p.top - p.height / 2;
+  };
+  show();
+  pane.addEventListener('toggle', (e) => e.newState === 'open' && show());
 });
 // Sidebar shortcuts into a section ("Exit Codes") show as current while that section is open.
 // The page's own entry then steps back, so only one entry is highlighted.
@@ -283,5 +288,9 @@ addEventListener('hashchange', markSection);`,
     }),
   ],
 
-  adapter: cloudflare(),
+  // Pages are prerendered in Node, not in workerd (the adapter's default): since Starlight 0.42
+  // `<Tabs>`, `<Steps>` and `<FileTree>` parse their HTML with Sätteri when a page renders, and
+  // Sätteri has a native and a WASI build, neither of which runs in workerd
+  // (withastro/starlight#4194). Every page is static, so nothing renders on Cloudflare.
+  adapter: cloudflare({ prerenderEnvironment: 'node' }),
 });

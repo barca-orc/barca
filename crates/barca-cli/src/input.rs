@@ -347,6 +347,33 @@ pub(crate) fn env_of(cli: &Cli) -> Option<&str> {
     }
 }
 
+/// `barca sql -f FILE`: read the file where the command was typed (`-` is stdin) and leave its
+/// text as the query. No query is typed with `-f`, so the word clap took for one is the first
+/// Python file.
+pub(crate) fn read_sql_file(cli: &mut Cli) -> Result<(), String> {
+    let Cli::Sql {
+        query,
+        files,
+        file: Some(file),
+        ..
+    } = cli
+    else {
+        return Ok(());
+    };
+    if let Some(first) = query.take() {
+        files.insert(0, PathBuf::from(first));
+    }
+    let text = if file.as_os_str() == "-" {
+        std::io::read_to_string(std::io::stdin())
+            .map_err(|e| format!("cannot read the SQL statements from stdin: {e}"))?
+    } else {
+        std::fs::read_to_string(&*file)
+            .map_err(|e| format!("cannot read the SQL file {}: {e}", file.display()))?
+    };
+    *query = Some(text);
+    Ok(())
+}
+
 /// Whether the command line named files (before discovery fills them in at the project root).
 pub(crate) fn files_given(cli: &Cli) -> bool {
     match cli {

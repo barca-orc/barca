@@ -198,6 +198,7 @@ pub(crate) async fn perform(
             super::sql(
                 server,
                 &sql.query,
+                sql.script,
                 &sql.files,
                 sql.limit,
                 sql.json,

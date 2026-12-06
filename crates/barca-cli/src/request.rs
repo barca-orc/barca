@@ -178,7 +178,10 @@ pub(crate) struct StatsRequest {
 
 /// `barca sql`.
 pub(crate) struct SqlRequest {
+    /// The query, or with `script` the text of the SQL file.
     pub(crate) query: String,
+    /// `-f`: `query` is a file's statements.
+    pub(crate) script: bool,
     pub(crate) files: Vec<PathBuf>,
     pub(crate) limit: Option<usize>,
     pub(crate) json: bool,
@@ -361,6 +364,7 @@ impl Request {
             Cli::Sql {
                 query,
                 files,
+                file,
                 format,
                 limit,
                 all,
@@ -371,7 +375,9 @@ impl Request {
                     server_files("sql", &files, None)?;
                 }
                 Request::Sql(SqlRequest {
-                    query,
+                    // `input::read_sql_file` put the file's text here.
+                    query: query.unwrap_or_default(),
+                    script: file.is_some(),
                     files,
                     limit: (!all).then_some(limit),
                     json: is_json(format),

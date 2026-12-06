@@ -8,6 +8,39 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **`barca sql -f queries.sql` runs a file of statements in one call, and a query that fails or
+  lists the views no longer opens every file (#1220).** `-f` runs every statement of a SQL
+  file (`-` is stdin) in order, in one process and one DuckDB, so a temporary table one
+  statement makes is there for the next and the project is read once: six queries that take
+  2.9 s as six calls take 1.9 s as one file. `--json` prints one document, `{statements,
+  statements_total, failed, error}`, with one entry per statement that ran (the document of
+  that query alone, with its SQL as `statement`). The first statement that fails ends the
+  command with that query's exit code, after the results of the ones before it are printed;
+  the ones after it do not run. With `-f` no query is typed, so every positional argument is a
+  Python file. A query that fails is no longer run a second time over every view to list
+  them: the error lists the project's nodes by name (`show tables` lists the views), and on a
+  project of 840 nodes, 200 of them partitioned at 1,400 keys each, an unknown view is
+  answered in 0.14 s where it took 81 s. `show tables`, a bare `describe` and the catalog
+  (`information_schema`, `duckdb_views()`) open one file per view where they opened one per
+  partition key: 4.0 s where it took 67 s, 3 s of it deciding the state of every node. For a
+  partitioned view such a query does not name, the catalog's columns are those of one key's
+  result. A query that can read a view it does not name (`query_table(...)`, `pragma`, `call`,
+  `export`, `attach`) still opens every file (43 s there). There is no interactive prompt, and
+  nothing is kept between two calls (`barca docs sql`, "What a query opens" and "Several
+  queries in one call").
+
+### Bug Fixes
+
+- SQL catalog queries expose one result's columns for unnamed remote and packed views,
+  as for local loose files. SQL script JSON errors match the stderr error message, and
+  the generated script schema includes nullable success/parse-failure fields (#1279).
+
+### Documentation
+
+- Update the documentation site to Starlight 0.43.2 with Node prerendering and adjusted menu/sidebar styling.
+
 ## 0.58.0 (2026-12-06)
 
 ### Breaking

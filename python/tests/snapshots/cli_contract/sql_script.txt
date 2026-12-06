@@ -1,0 +1,14 @@
+# barca sql -f queries.sql pipeline.py --json -l 1  (stdout, exit 2)
+error : null|string
+failed : integer|null
+statements : array
+statements[] : object
+statements[].columns : array  (optional)
+statements[].columns[] : string
+statements[].error : string  (optional)
+statements[].hint : string  (optional)
+statements[].rows : <user value>  (optional)
+statements[].statement : string
+statements[].total : integer  (optional)
+statements[].truncated : boolean  (optional)
+statements_total : integer
