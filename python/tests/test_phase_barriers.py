@@ -315,10 +315,11 @@ def test_what_each_reader_of_a_whole_result_waits_for(tmp_path):
         assert s[f"static[{k}]"][0] >= s[f"keyed[{k}]"][1]
         assert s[f"static[{k}]"][1] < slow_end, s
     assert s["static[k0]"][0] >= slow_end
-    # A sensor's reader folds the sensor's output into its run hash, which is decided for
-    # every key of the reader at once: it waits for every key of the sensor.
-    feed_end = max(s[f"feed[{k}]"][1] for k in KEYS_OF_WHOLE)
-    assert all(s[f"fed[{k}]"][0] >= feed_end for k in KEYS_OF_WHOLE), s
+    # Each sensor key's observation is folded before its own reader is decided. The
+    # causal overlap fixture in test_folded_key_readiness avoids assumptions about which
+    # sensor keys the worker pool bundles behind the slow one here.
+    for k in KEYS_OF_WHOLE:
+        assert s[f"fed[{k}]"][0] >= s[f"feed[{k}]"][1], s
 
 
 KEYS_OF_WHOLE = ("k0", "k1", "k2", "k3")

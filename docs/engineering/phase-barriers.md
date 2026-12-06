@@ -298,3 +298,24 @@ once, not the number of nodes.
   dimension names or an `_`-prefixed parameter need the upstream's whole result.
 - **One ready queue for the graph** (option d): with the above, phases would only be a way to
   lay out `barca plan`.
+
+
+## Per-key preparation of folded inputs
+
+Static unbatched and `batch=1` readers now register a complete domain, then decide ready keys
+independently. `execution::key_prep` indexes dependency waiters and removes each ready key
+from its pending-domain index; it does not scan every remaining key per completion. Sensors,
+Manual assets and cutoff assets publish selected settled-key notifications. Other runs keep
+the coordinator's node-level notifications. Settled values are folded before a reader hash
+is computed, and ordinary aligned descendants wait for their own held input and hash.
+
+The cache accepts partial-key decisions only after explicit full-domain registration. The
+existing whole-phase completeness controls still reject missing upstream chunks. `collect()`
+and absent-key fallback reads retain the full proof. A fragment is not node completion;
+whole-node readers are released only once every fragment is held/cached or finished.
+
+The causal two-key sensor fixture failed in 5.16 seconds before this change and passes with
+warm reuse and one-key invalidation. Equivalent Manual/cutoff chains, failure isolation and
+cancel/resume controls exercise the same interface. These are ordering and correctness
+checks, not throughput measurements. Dynamic reader domains, multi-key calls and lockstep
+first-window loading are still unfinished.

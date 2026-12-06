@@ -75,6 +75,7 @@ pub(super) struct Frontier<'p> {
     by_phase: Vec<Vec<usize>>,
     /// How many nodes of each phase have not been started.
     waiting: Vec<usize>,
+    finished: Vec<&'p str>,
     /// Phases where a node may have become startable since they were last looked at.
     dirty: Vec<bool>,
 }
@@ -147,6 +148,7 @@ impl<'p> Frontier<'p> {
             index,
             by_phase,
             waiting,
+            finished: Vec::new(),
         }
     }
 
@@ -182,7 +184,9 @@ impl<'p> Frontier<'p> {
                 let startable = node.ups.iter().all(|&(at, in_step)| {
                     let up = &self.nodes[at];
                     up.stage == Stage::Finished
-                        || (up.phase == phase && chosen.contains(&at))
+                        || (up.phase == phase
+                            && chosen.contains(&at)
+                            && loaded_keys(up.id, node.id))
                         || (up.stage == Stage::Loaded
                             && match in_step {
                                 InStep::No => false,
@@ -242,7 +246,11 @@ impl<'p> Frontier<'p> {
         let Some(&i) = self.index.get(id) else {
             return;
         };
-        if self.nodes[i].stage != Stage::Started {
+        if self.nodes[i].stage == Stage::Loaded {
+            if !whole || self.nodes[i].whole {
+                return;
+            }
+        } else if self.nodes[i].stage != Stage::Started {
             return;
         }
         self.nodes[i].stage = Stage::Loaded;
@@ -266,10 +274,21 @@ impl<'p> Frontier<'p> {
             self.waiting[self.nodes[i].phase] -= 1;
         }
         self.nodes[i].stage = Stage::Finished;
+        self.finished.push(self.nodes[i].id);
         for d in 0..self.nodes[i].downs.len() {
             let down = self.nodes[i].downs[d];
             self.dirty[self.nodes[down].phase] = true;
         }
+    }
+
+    pub(super) fn is_finished(&self, id: &str) -> bool {
+        self.index
+            .get(id)
+            .is_some_and(|&at| self.nodes[at].stage == Stage::Finished)
+    }
+
+    pub(super) fn take_finished(&mut self) -> Vec<&'p str> {
+        std::mem::take(&mut self.finished)
     }
 
     /// Whether every node of the plan has been started.
@@ -501,5 +520,50 @@ def second(k, x, xs):
                 usize::from(!windows_start_it)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod fragment_completion_tests {
+    use super::*;
+    #[test]
+    fn a_loaded_domain_can_be_upgraded_once_all_fragments_are_held() {
+        // Reuse the real planner fixture from the neighboring test module through parsing.
+        let source = r#"from barca import asset, collect, partitions
+@asset(partitions={"k": partitions(["a", "b"])})
+def first(k: str) -> str:
+    return k
+@asset()
+def other() -> int:
+    return 1
+@asset(partitions={"k": partitions(["a", "b"])}, inputs={"x": first, "other": other}, batch=2)
+def second(k: list[str], x: dict, other: int) -> dict:
+    return x
+"#;
+        let nodes = barca_python::parse::extract_nodes(source, "t.py").unwrap();
+        let dag = barca_python::link::build(&nodes).unwrap();
+        let phases = barca_compile::planner::plan_from_dag(
+            &dag,
+            &barca_compile::planner::ResourceConfig {
+                pool_size: 2,
+                concurrency_groups: HashMap::new(),
+            },
+        )
+        .phases;
+        let mut frontier = Frontier::new(&dag, &phases, |up, down| {
+            if up == "t.py:first" && down == "t.py:second" {
+                InStep::Whole
+            } else {
+                InStep::No
+            }
+        });
+        frontier.take_startable(None);
+        frontier.finish("t.py:other");
+        frontier.loaded("t.py:first", false);
+        assert!(frontier.take_startable(None).is_empty());
+        frontier.loaded("t.py:first", true);
+        let ready = frontier.take_startable(None);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].1, vec!["t.py:second"]);
     }
 }

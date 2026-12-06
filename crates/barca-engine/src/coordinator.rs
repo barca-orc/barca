@@ -495,6 +495,9 @@ pub struct Coordinator<W = ItemSpec> {
     tag_open: HashMap<Tag, usize>,
     /// Tags whose items are all terminal, not yet taken by [`Self::take_closed`].
     closed: Vec<Tag>,
+    /// Selected nodes whose individual terminal keys wake the run for cache preparation.
+    settled_watch: HashSet<String>,
+    settled_keys: Vec<ItemId>,
     /// The tags made since [`Self::take_closed`] last looked: one of them may have been given
     /// no item, and only these are looked at, never every open tag (#1237).
     unchecked: Vec<Tag>,
@@ -673,6 +676,8 @@ impl<W: Schedulable> Coordinator<W> {
             tag_items: HashMap::new(),
             tag_open: HashMap::new(),
             closed: Vec::new(),
+            settled_watch: HashSet::new(),
+            settled_keys: Vec::new(),
             unchecked: Vec::new(),
             tag_work: 0,
             loaded: Vec::new(),
@@ -869,6 +874,10 @@ impl<W: Schedulable> Coordinator<W> {
         let Some(tag) = self.items.get(&id).map(|item| item.tag) else {
             return;
         };
+        let item = &self.items[&id];
+        if item.group.is_none() && self.settled_watch.contains(item.step_id.base_id()) {
+            self.settled_keys.push(id);
+        }
         if let Some(open) = self.tag_open.get_mut(&tag) {
             *open = open.saturating_sub(1);
             if *open == 0 {
@@ -876,6 +885,21 @@ impl<W: Schedulable> Coordinator<W> {
                 self.closed.push(tag);
             }
         }
+    }
+
+    /// Subscribe to terminal keys of these nodes. Without a subscription the run keeps its
+    /// node-level wakeups and stores no per-key notification queue.
+    pub fn watch_settled(&mut self, nodes: impl IntoIterator<Item = String>) {
+        self.settled_watch.extend(nodes);
+    }
+
+    pub fn has_settled(&self) -> bool {
+        !self.settled_keys.is_empty()
+    }
+
+    /// Keys that became terminal since the last read. Their items remain held by their load.
+    pub fn take_settled(&mut self) -> Vec<ItemId> {
+        std::mem::take(&mut self.settled_keys)
     }
 
     /// The tags made by the loads since this was last called, each with its node's base id.

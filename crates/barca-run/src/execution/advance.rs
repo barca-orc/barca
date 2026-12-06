@@ -334,5 +334,16 @@ fn load_window(
     if batch.windows.is_empty() {
         batch.provided = HashMap::new();
     }
+    if let Some(watched) = &batch.track_nodes {
+        for (tag, base) in &tags {
+            if watched.contains(base) {
+                for &item in coord.items_of(*tag) {
+                    batch
+                        .key_loads
+                        .push((base.clone(), coord.item(item).step_id.display()));
+                }
+            }
+        }
+    }
     batch.loaded(tags);
 }

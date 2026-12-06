@@ -87,6 +87,43 @@ fn finish_queue<'p>(session: &mut RunSession<'_, '_>, queue: impl Iterator<Item 
     }
 }
 
+fn key_ready(
+    dependency: &key_prep::Dependency,
+    frontier: &frontier::Frontier<'_>,
+    coord: &barca_engine::coordinator::Coordinator,
+    state: &RunState,
+) -> bool {
+    if frontier.is_finished(&dependency.node) {
+        return true;
+    }
+    match dependency.kind {
+        key_prep::Need::Whole => false,
+        key_prep::Need::Held => {
+            coord.holds(&dependency.display)
+                || state.results.outputs.contains_key(&dependency.display)
+        }
+        key_prep::Need::Value => {
+            coord.output_for_display(&dependency.display).is_some()
+                || state.results.outputs.contains_key(&dependency.display)
+        }
+    }
+}
+
+fn settled_keys(
+    session: &mut RunSession<'_, '_>,
+    coord: &mut barca_engine::coordinator::Coordinator,
+    keyed: &mut key_prep::KeyPrep<'_>,
+) {
+    let items = coord.take_settled();
+    fold_observations(session, coord, &items);
+    for item in items {
+        if coord.output(item).is_some() {
+            let step = &coord.item(item).step_id;
+            keyed.value(step.base_id(), &step.display());
+        }
+    }
+}
+
 /// Whether `down` can be loaded while `up`, which it reads, is still running: the coordinator
 /// then starts each of its keys after its own key of `up`. An already loaded upstream has a
 /// known domain, so declarations may differ when dimension names match
@@ -109,10 +146,13 @@ fn reads_in_step(
     up: &str,
     down: &str,
     alone: bool,
+    keywise: bool,
 ) -> frontier::InStep {
     use barca_engine::batch::Grouping;
     use frontier::InStep;
-    if !barca_compile::planner::reads_loaded_in_step(dag, up, down) {
+    if !barca_compile::planner::reads_loaded_in_step(dag, up, down)
+        && !(keywise && barca_compile::planner::reads_settled_key(dag, up, down))
+    {
         return InStep::No;
     }
     let Some(node) = dag.get_node(down) else {
@@ -148,6 +188,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                 .push(step);
         }
     }
+    let mut keyed = key_prep::KeyPrep::new(&prepared.dag, phases, batch_override);
     let mut frontier = frontier::Frontier::new(&prepared.dag, phases, |up, down| {
         let alone = phase_of.get(down).is_some_and(|mine| {
             prepared
@@ -156,11 +197,19 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                 .into_iter()
                 .all(|other| other == down || phase_of.get(other) != Some(mine))
         });
-        reads_in_step(&prepared.dag, batch_override, up, down, alone)
+        reads_in_step(
+            &prepared.dag,
+            batch_override,
+            up,
+            down,
+            alone,
+            keyed.contains(down),
+        )
     });
     // One coordinator for the run: steps are loaded into it as their inputs are done, beside
     // the steps still running (#1192).
     let mut coord = barca_engine::coordinator::Coordinator::new();
+    coord.watch_settled(keyed.values());
     let mut batches: Vec<Batch<'_>> = Vec::new();
     let mut prepared_count = 0;
     let mut returned = false;
@@ -193,6 +242,10 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             && session.state.transfer_error.is_none()
             && session.state.usage_error.is_none()
         {
+            settled_keys(session, &mut coord, &mut keyed);
+            for node in frontier.take_finished() {
+                keyed.finished(node);
+            }
             let mut progressed = false;
             let mut at = 0;
             open.work += batches.len() as u64;
@@ -218,6 +271,44 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                     &open.nodes,
                 )
                 .await?;
+                settled_keys(session, &mut coord, &mut keyed);
+                for (node, display) in std::mem::take(&mut batches[at].key_loads) {
+                    keyed.loaded(&node, &display);
+                }
+                if !batches[at].recompute {
+                    if let Some((base, keys)) = &batches[at].fragment {
+                        if !batches[at].fragment_prepared {
+                            for display in keys {
+                                if coord.holds(display)
+                                    || session.state.results.outputs.contains_key(display)
+                                {
+                                    keyed.loaded(base, display);
+                                }
+                            }
+                            batches[at].fragment_prepared = true;
+                        }
+                    } else if matches!(outcome, Advanced::Loaded | Advanced::Done) {
+                        for node in &batches[at].nodes {
+                            keyed.refresh(node, |dependency| {
+                                key_ready(dependency, &frontier, &coord, &session.state)
+                            });
+                        }
+                    }
+                }
+                if (!batches[at].recompute || matches!(outcome, Advanced::Done))
+                    && !batches[at].fragment_loaded
+                    && batches[at].windows.is_empty()
+                    && matches!(
+                        outcome,
+                        Advanced::Loaded | Advanced::Window | Advanced::Done
+                    )
+                    && let Some((base, _)) = &batches[at].fragment
+                {
+                    if keyed.fragment_loaded(base) {
+                        frontier.loaded(base, true);
+                    }
+                    batches[at].fragment_loaded = true;
+                }
                 // A step that could not be expanded failed whole without running.
                 if session.state.whole_failure && !whole_before && !prepared.keep_going {
                     stop_at_earliest(&mut stop_at, batches[at].planned);
@@ -225,7 +316,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                 match outcome {
                     Advanced::Loaded => {
                         let batch = &batches[at];
-                        if !batch.recompute {
+                        if !batch.recompute && batch.fragment.is_none() {
                             open.nodes.extend(batch.open.values().cloned());
                             open.nodes.extend(batch.later.keys().cloned());
                             // Its other steps are cache hits, proven fresh or blocked: over.
@@ -255,7 +346,8 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                     // coordinator: a reader's key finds its input there, or its result.
                     Advanced::Window => {
                         let batch = &batches[at];
-                        if batch.windows.is_empty() && !batch.recompute {
+                        if batch.windows.is_empty() && !batch.recompute && batch.fragment.is_none()
+                        {
                             for node in &batch.nodes {
                                 frontier.loaded(node, false);
                             }
@@ -263,8 +355,16 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                         at += 1;
                     }
                     Advanced::Done => {
-                        for node in batches.remove(at).nodes {
-                            frontier.finish(node);
+                        let batch = batches.remove(at);
+                        if let Some((base, _)) = batch.fragment {
+                            if keyed.complete(base) {
+                                open.nodes.remove(base);
+                                frontier.finish(base);
+                            }
+                        } else {
+                            for node in batch.nodes {
+                                frontier.finish(node);
+                            }
                         }
                     }
                     // Looked at again in this pass: it may now wait for another batch.
@@ -278,8 +378,17 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             if stopped {
                 break;
             }
+            settled_keys(session, &mut coord, &mut keyed);
+            for node in frontier.take_finished() {
+                keyed.finished(node);
+            }
             let covered = |up: &str, down: &str| {
-                if barca_compile::planner::reads_in_step(&prepared.dag, up, down) {
+                if keyed.contains(up) && keyed.contains(down) {
+                    return true;
+                }
+                if !keyed.contains(up)
+                    && barca_compile::planner::reads_in_step(&prepared.dag, up, down)
+                {
                     return true;
                 }
                 // A missing aligned key takes the upstream's whole-result fallback. It
@@ -310,8 +419,38 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             };
             for (planned, nodes) in frontier.take_startable_with(stop_at, covered) {
                 progressed = true;
-                let work = Work::Planned(frontier.steps(planned, &nodes));
-                batches.push(Batch::new(planned, nodes, work));
+                let mut ordinary = Vec::new();
+                for node in nodes {
+                    if keyed.contains(node) {
+                        let phase = frontier.steps(planned, &[node]).into_owned();
+                        session.state.decide_state.register_keywise_phase(&phase);
+                        keyed.insert(node, planned, phase, &prepared.dag, |dependency| {
+                            key_ready(dependency, &frontier, &coord, &session.state)
+                        });
+                        // Its complete domain is known, but only a subset is prepared. Other
+                        // keywise readers gate themselves; whole readers retain coverage checks.
+                        frontier.loaded(node, false);
+                    } else {
+                        ordinary.push(node);
+                    }
+                }
+                if !ordinary.is_empty() {
+                    let work = Work::Planned(frontier.steps(planned, &ordinary));
+                    let mut batch = Batch::new(planned, ordinary, work);
+                    batch.track_nodes = Some(keyed.watched());
+                    batches.push(batch);
+                }
+            }
+            for fragment in keyed.take_ready() {
+                progressed = true;
+                let mut batch = Batch::new(
+                    fragment.planned,
+                    vec![fragment.base],
+                    Work::Planned(std::borrow::Cow::Owned(fragment.phase)),
+                );
+                batch.fragment = Some((fragment.base, fragment.keys));
+                batch.track_nodes = Some(keyed.watched());
+                batches.push(batch);
             }
             // Every step is over: check the output the command returns.
             if !progressed
@@ -319,6 +458,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                 && !returned
                 && stop_at.is_none()
                 && frontier.all_started()
+                && keyed.is_empty()
             {
                 returned = true;
                 progressed = true;

@@ -38,6 +38,12 @@ pub(super) struct Batch<'p> {
     pub(super) windowed: std::collections::HashSet<String>,
     /// The dispatch in flight computes cached steps again (`Work::Recompute`), not its own.
     pub(super) recompute: bool,
+    /// A subset decided after its own folded inputs settled; the key preparer owns node completion.
+    pub(super) fragment: Option<(&'p str, Vec<String>)>,
+    pub(super) fragment_prepared: bool,
+    pub(super) fragment_loaded: bool,
+    pub(super) track_nodes: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    pub(super) key_loads: Vec<(String, String)>,
     /// The dispatch in flight was loaded beside steps it reads, all of them in its first
     /// window (`window::split_beside`), and that window is loaded.
     pub(super) apart: bool,
@@ -70,6 +76,11 @@ impl<'p> Batch<'p> {
             later: HashMap::new(),
             windowed: std::collections::HashSet::new(),
             recompute: false,
+            fragment: None,
+            fragment_prepared: false,
+            fragment_loaded: false,
+            track_nodes: None,
+            key_loads: Vec::new(),
             apart: false,
         }
     }

@@ -321,6 +321,8 @@ pub struct DecideState {
     /// report's preview, for a node's key grid (`GET /assets/{name}/partitions/grid`).
     pub(crate) will_run: ExpandedMembership,
     complete_upstreams: HashSet<String>,
+    /// Nodes whose complete domain was registered before per-key decisions begin.
+    keywise: HashSet<String>,
     validated_refresh: HashSet<String>,
     /// Refreshed display ids: one entry per actual key, or the base for a global asset.
     pub(crate) refreshed_ids: std::collections::HashSet<String>,
@@ -436,6 +438,19 @@ impl DecideState {
 
     /// Register the actual expanded plan, including all worker chunks, before deciding it.
     /// Recovery subsets cannot shrink the identities required by a previous phase.
+    /// Register the full expanded domain before deciding subsets as their folded inputs
+    /// settle. Ordinary phase decisions retain their whole-upstream completeness proof.
+    pub fn register_keywise_phase(&mut self, phase: &Phase) {
+        self.register_phase(phase);
+        self.keywise.extend(
+            phase
+                .streams
+                .iter()
+                .flat_map(|s| &s.steps)
+                .map(|step| step.step_id.base_id().to_owned()),
+        );
+    }
+
     pub fn register_phase(&mut self, phase: &Phase) {
         for step in phase.streams.iter().flat_map(|stream| &stream.steps) {
             if !step.pending_partitions.is_empty() {
@@ -457,9 +472,18 @@ impl DecideState {
         }
     }
 
+    #[cfg(test)]
     fn require_upstream_hashes(
         &mut self,
         step: &barca_compile::planner::StreamStep,
+    ) -> Result<(), barca_model::BarcaError> {
+        self.require_upstream_hashes_for(step, None)
+    }
+
+    fn require_upstream_hashes_for(
+        &mut self,
+        step: &barca_compile::planner::StreamStep,
+        dag: Option<&Dag>,
     ) -> Result<(), barca_model::BarcaError> {
         // Planner inputs are resolved canonical base IDs, not partition display IDs.
         // A '[' may be part of a legitimate source filename or directory.
@@ -474,10 +498,35 @@ impl DecideState {
                     step.step_id.display()
                 ))
             })?;
-            if let Some(missing) = expected
-                .iter()
-                .find(|id| !self.run_hashes.contains_key(*id))
-            {
+            // An aligned key reads that key, not the rest of the domain. A collect(), an
+            // ordering-only parameter, or an absent aligned key still needs the full proof.
+            let eligible = !step.partition_keys.is_empty()
+                && dag
+                    .and_then(|dag| dag.get_node(step.step_id.base_id()))
+                    .is_some_and(|node| {
+                        !node.resolved_collected.values().any(|id| id == upstream)
+                            && node
+                                .resolved_inputs
+                                .iter()
+                                .any(|(param, id)| id == upstream && !param.starts_with('_'))
+                    });
+            let aligned: Vec<String> = if eligible {
+                step.partition_keys
+                    .iter()
+                    .map(|key| key.display_id(upstream))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let keywise = eligible && aligned.iter().all(|id| expected.contains(id));
+            let missing = if keywise {
+                aligned.iter().find(|id| !self.run_hashes.contains_key(*id))
+            } else {
+                expected
+                    .iter()
+                    .find(|id| !self.run_hashes.contains_key(*id))
+            };
+            if let Some(missing) = missing {
                 let detail = if expected.iter().all(|id| !self.run_hashes.contains_key(id)) {
                     "no upstream run hashes are available; first missing"
                 } else {
@@ -489,7 +538,9 @@ impl DecideState {
                 )));
             }
             // Hash keys cannot disappear; check a complete manifest once, shared by consumers.
-            self.complete_upstreams.insert(upstream.to_string());
+            if !keywise || aligned.len() == expected.len() {
+                self.complete_upstreams.insert(upstream.to_string());
+            }
         }
         Ok(())
     }
@@ -642,7 +693,8 @@ pub(crate) fn hash_step(
         step.run_hashes.insert(display_id, run_hash);
         return Ok(step);
     }
-    state.require_upstream_hashes(step)?;
+    let keywise = state.keywise.contains(step.step_id.base_id());
+    state.require_upstream_hashes_for(step, keywise.then_some(dag))?;
     let base_id = step.step_id.base_id();
     let display_id = step.step_id.display();
     let base_node = dag.get_node(base_id);

@@ -2039,3 +2039,24 @@ fn a_deferred_call_retries_its_failed_keys_in_smaller_calls() {
     assert_eq!(c.call_id(id_of(&c, &again[0])), Some("b5-retry-0"));
     assert_eq!(c.call_id(id_of(&c, &again[3])), Some("b5-retry-1"));
 }
+
+#[test]
+fn selected_terminal_keys_are_visible_before_their_node_closes() {
+    let mut c = Coordinator::new();
+    c.watch_settled(["f:feed".to_owned()]);
+    c.load_phase(
+        &partition_stream(&keys(2), &[("f:feed", None), ("f:other", None)]),
+        &HashMap::new(),
+    );
+    let fast = id_of(&c, "f:feed[k=00000]");
+    let other = id_of(&c, "f:other[k=00000]");
+    // Completing a selected key does not close a tag that still has another key.
+    c.on_item_completed(fast);
+    assert!(!c.has_closed());
+    assert!(c.has_settled());
+    assert_eq!(c.take_settled(), vec![fast]);
+    assert!(!c.has_settled());
+    c.on_item_completed(other);
+    assert!(!c.has_settled());
+    assert!(c.holds("f:feed[k=00000]"));
+}

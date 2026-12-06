@@ -225,10 +225,7 @@ impl<W: Schedulable> Coordinator<W> {
     }
 
     /// The recorded output of the item whose display id is `display_id`, if any.
-    pub(crate) fn output_for_display(
-        &self,
-        display_id: &str,
-    ) -> Option<&crate::runtime::ArtifactRef> {
+    pub fn output_for_display(&self, display_id: &str) -> Option<&crate::runtime::ArtifactRef> {
         self.output_by_display
             .get(display_id)
             .and_then(|id| self.outputs.get(id))
