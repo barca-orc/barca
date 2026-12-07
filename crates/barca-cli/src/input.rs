@@ -238,7 +238,7 @@ pub(crate) fn json_output(cli: &Cli) -> bool {
             ..
         } => get_run_mode(*output, *format, fields.as_deref())
             .is_ok_and(|m| matches!(m, OutputMode::Json)),
-        Cli::Plan { .. } => true,
+        Cli::Plan { .. } | Cli::Graph { .. } => true,
         Cli::History { format, fields, .. }
         | Cli::Stats { format, fields, .. }
         | Cli::List { format, fields, .. }
@@ -271,6 +271,7 @@ pub(crate) fn command_name(cli: &Cli) -> &'static str {
         Cli::Get { .. } => "get",
         Cli::Run { .. } => "run",
         Cli::Plan { .. } => "plan",
+        Cli::Graph { .. } => "graph",
         Cli::Doctor { .. } => "doctor",
         Cli::Stats { .. } => "stats",
         Cli::Pin { .. } => "pin",
@@ -297,6 +298,7 @@ pub(crate) fn command_name(cli: &Cli) -> &'static str {
 pub(crate) fn context(cli: &Cli) -> Context {
     let paths = |files: &[PathBuf]| files.iter().map(|p| p.display().to_string()).collect();
     let files = match cli {
+        Cli::Graph { source, .. } => paths(std::slice::from_ref(source)),
         Cli::Get { args, .. } | Cli::Run { args, .. } | Cli::Status { args, .. } => {
             paths(&split_positionals(cli, args.clone()).1)
         }
@@ -661,6 +663,11 @@ pub(crate) fn enter_project_root(cli: &mut Cli) -> Result<(), barca_service::Bar
     };
     let several = several_targets(cli);
     match cli {
+        Cli::Graph { source, .. } => {
+            if source != Path::new("-") {
+                *source = rebase(source);
+            }
+        }
         Cli::Get { args, .. } | Cli::Run { args, .. } | Cli::Status { args, .. } => {
             // The target words stay as typed (the usage checks read them).
             let files: Vec<PathBuf> = args

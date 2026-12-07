@@ -48,6 +48,7 @@ pub mod commands;
 pub mod db;
 pub mod diagnostics;
 pub mod gc;
+pub mod graph_document;
 pub mod loaded;
 pub mod outcome;
 pub mod queries;

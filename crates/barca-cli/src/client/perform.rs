@@ -298,7 +298,11 @@ pub(crate) async fn perform(
             )
             .await
         }
-        Request::Doctor(_) | Request::Plan(_) | Request::State(_) | Request::Serve(_) => {
+        Request::Doctor(_)
+        | Request::Plan(_)
+        | Request::Graph(_)
+        | Request::State(_)
+        | Request::Serve(_) => {
             unreachable!("only the commands a server has a route for reach here")
         }
     }

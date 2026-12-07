@@ -95,6 +95,40 @@ training = group("Training", members=[preparation, total, report], output=total)
 
 """
 
+
+def _graph_asset(node: str) -> dict:
+    return {
+        "id": node,
+        "kind": "asset",
+        "runtime": "python",
+        "content": {
+            "source_file": "graph.py",
+            "function_name": node,
+            "param_types": {},
+            "return_type": None,
+        },
+        "output_format": "json",
+        "code_digest": "fixture-v1",
+    }
+
+
+def _graph_document() -> dict:
+    return {
+        "schema_version": 1,
+        "graph_id": "contract-fixture",
+        "nodes": [
+            {
+                **_graph_asset("result"),
+                "partitions": {"k": {"type": "static", "values": ["a", "b"]}},
+            },
+            _graph_asset("other"),
+        ],
+    }
+
+
+GRAPH_SOURCE = "def result(k): return k\n\ndef other(): return 42\n"
+
+
 # (case, argv, which stream holds the JSON, expected exit code). Run in this order on one
 # project, so the state each command sees (what is cached, the run history) is fixed.
 CASES: list[tuple[str, list[str], str, int]] = [
@@ -225,6 +259,14 @@ CASES: list[tuple[str, list[str], str, int]] = [
     ),
     ("status_overview", ["status", "flaky", "pipeline.py", "--overview", "--json"], "stdout", 0),
     ("status_key", ["status", "flaky", "pipeline.py", "--key", "k=ok", "--json"], "stdout", 0),
+    (
+        "graph_plan",
+        ["graph", "graph.json", "result", "--plan", "--partition", "k=a"],
+        "stdout",
+        0,
+    ),
+    ("graph_run", ["graph", "graph.json", "result"], "stdout", 0),
+    ("graph_multi", ["graph", "graph.json", "result", "other"], "stdout", 0),
 ]
 
 # Cases that need a setup of their own, run after CASES: (case, stream, expected exit code).
@@ -559,6 +601,8 @@ def runs(tmp_path_factory) -> dict:
     binary = _find_binary()
     cwd = tmp_path_factory.mktemp("contract")
     (cwd / "pipeline.py").write_text(PIPELINE)
+    (cwd / "graph.py").write_text(GRAPH_SOURCE)
+    (cwd / "graph.json").write_text(json.dumps(_graph_document()))
     env = _env()
 
     def barca(argv: list[str]) -> subprocess.CompletedProcess:
@@ -1042,6 +1086,9 @@ def test_warnings_is_always_an_array_filled_only_where_the_plan_has_report(runs)
         "run_multi_target_failed",
     }
     without = {
+        "graph_plan",
+        "graph_run",
+        "graph_multi",
         "get_partition_selection",
         "get_partition_selection_dry_run",
         "get_dry_run",
@@ -1178,3 +1225,71 @@ def test_sql_script_schema_includes_success_and_parse_failure(runs):
     fields = runs["sql_script"][0]
     assert fields["failed"] == ("integer|null", True)
     assert fields["error"] == ("null|string", True)
+
+
+def test_graph_file_and_stdin_share_planning_execution_and_cache(tmp_path):
+    (tmp_path / "barca.toml").write_text("")
+    (tmp_path / "graph.py").write_text(GRAPH_SOURCE)
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    source = json.dumps(_graph_document())
+    (nested / "graph.json").write_text(source)
+    env = _env()
+    env["BARCA_SERVER"] = "http://127.0.0.1:1"
+
+    def invoke(path, *args):
+        return subprocess.run(
+            [_find_binary(), "graph", path, "result", "--partition", "k=a", *args],
+            cwd=nested,
+            env=env,
+            input=source if path == "-" else None,
+            capture_output=True,
+            text=True,
+            timeout=RUN,
+        )
+
+    plans = [invoke(path, "--plan") for path in ("graph.json", "-")]
+    for plan in plans:
+        assert plan.returncode == 0, plan.stderr
+    assert plans[0].stdout == plans[1].stdout
+    assert json.loads(plans[0].stdout)["total_steps"] == 1
+    assert not (tmp_path / ".barca").exists()
+
+    first, second = invoke("graph.json"), invoke("-")
+    for run in (first, second):
+        assert run.returncode == 0, run.stderr
+    executed, reused = (json.loads(run.stdout) for run in (first, second))
+    assert executed["steps_executed"] == 1
+    assert reused["steps_executed"] == 0
+    assert executed["final_output"] == reused["final_output"]
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"schema_version": 999}, "schema_version 999"),
+        ({"nodes": [{**_graph_asset("result"), "content": {}}]}, "content: missing field"),
+        (
+            {"nodes": [{**_graph_asset("result"), "runtime": "duckdb"}]},
+            "result is a step of the runtime 'duckdb'",
+        ),
+    ],
+)
+def test_graph_diagnostics_match_for_both_transports(tmp_path, change, error):
+    source = json.dumps({**_graph_document(), **change})
+    (tmp_path / "graph.json").write_text(source)
+    for flags in ([], ["--plan"]):
+        for path in ("graph.json", "-"):
+            proc = subprocess.run(
+                [_find_binary(), "graph", path, "result", *flags],
+                cwd=tmp_path,
+                env=_env(),
+                input=source if path == "-" else None,
+                capture_output=True,
+                text=True,
+                timeout=RUN,
+            )
+            assert proc.returncode == 2, proc.stderr
+            assert proc.stdout == ""
+            assert error in proc.stderr
+    assert not (tmp_path / ".barca" / "metadata.db").exists()

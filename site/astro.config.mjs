@@ -219,7 +219,7 @@ addEventListener('hashchange', markSection);`,
               items: [
                 { label: 'All Commands (CLI Reference)', slug: 'reference/cli' },
                 { slug: 'reference/cli/exit-codes' },
-                { label: 'Run', items: [ { slug: 'reference/cli/get' }, { slug: 'reference/cli/run' }, { slug: 'reference/cli/plan' }, { slug: 'reference/cli/queue' }, ] },
+                { label: 'Run', items: [ { slug: 'reference/cli/get' }, { slug: 'reference/cli/run' }, { slug: 'reference/cli/plan' }, { slug: 'reference/cli/graph' }, { slug: 'reference/cli/queue' }, ] },
                 { label: 'Inspect', items: [ { slug: 'reference/cli/status' }, { slug: 'reference/cli/status-fields' }, { slug: 'reference/cli/history' }, { slug: 'reference/cli/logs' }, { slug: 'reference/cli/list' }, { slug: 'reference/cli/stats' }, { slug: 'reference/cli/sql' }, ] },
                 { label: 'Manage', items: [ { slug: 'reference/cli/pin' }, { slug: 'reference/cli/pause' }, { slug: 'reference/cli/gc' }, { slug: 'reference/cli/state' }, { slug: 'reference/cli/doctor' }, ] },
                 { label: 'Server', items: [ { slug: 'reference/cli/serve' }, { slug: 'reference/cli/tokens' }, ] },

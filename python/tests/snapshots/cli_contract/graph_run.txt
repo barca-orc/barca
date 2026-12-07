@@ -1,0 +1,33 @@
+# barca graph graph.json result  (stdout, exit 0)
+elapsed_seconds : number
+final_output : object
+final_output.<key> : <user value>
+phases : integer
+run_id : string
+status : string
+steps : array
+steps[] : object
+steps[].attempts : integer
+steps[].detail : string
+steps[].elapsed_seconds : number
+steps[].id : string
+steps[].kind : string
+steps[].partitions : object
+steps[].partitions.cached : integer
+steps[].partitions.total : integer
+steps[].partitions.will_run : integer
+steps[].partitions.will_run_keys : array
+steps[].partitions.will_run_keys[] : string
+steps[].reason : string
+steps[].status : string
+steps_executed : integer
+timings : object
+timings.backup_seconds : number
+timings.plan_seconds : number
+timings.publish_seconds : number
+timings.record_seconds : number
+timings.sensor_seconds : number
+timings.sensors : integer
+timings.start_seconds : number
+timings.steps_seconds : number
+warnings : array

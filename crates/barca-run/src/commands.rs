@@ -309,7 +309,41 @@ pub async fn serve_run(frontend: Frontend, run: ServedRun<'_>) -> Result<RunResu
         rules: run.rules,
     })
     .await?;
-    if run.targets.len() > 1 {
+    run_result(executed, run.targets.len())
+}
+
+/// Run a local graph document over the union of the requested targets' upstream cones.
+pub async fn run_graph(
+    frontend: Frontend,
+    dag: std::sync::Arc<barca_model::dag::Dag>,
+    cfg: &barca_model::config::ResolvedConfig,
+    targets: &[String],
+    python: &std::path::Path,
+    partition: Option<barca_compile::selection::PartitionSelection>,
+    interrupt: barca_engine::interrupt::Interrupt,
+) -> Result<RunResult, BarcaError> {
+    let executed = execute(ExecuteRequest {
+        frontend,
+        dag: Some(dag),
+        cfg,
+        target_names: targets,
+        file_args: &[],
+        python,
+        agent_mode: false,
+        policy: CachePolicy::CacheAware,
+        command_label: "graph",
+        interrupt,
+        event_tx: None,
+        partition,
+        options: Default::default(),
+        rules: barca_decide::freshness::RunRules::request(),
+    })
+    .await?;
+    run_result(executed, targets.len())
+}
+
+fn run_result(executed: Executed, target_count: usize) -> Result<RunResult, BarcaError> {
+    if target_count > 1 {
         Ok(RunResult::Multi(executed.into_multi()))
     } else {
         executed.into_single().map(RunResult::Single)

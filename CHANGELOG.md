@@ -12,6 +12,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 - Add a versioned graph document parser with named inputs, keyed partitions, batching,
   and validation against the shared DAG model (#1304).
+- Plan or run an experimental local JSON graph with `barca graph`, using the same document
+  from a file or stdin and selecting targets and partition keys on the command line (#1304).
 
 ## 0.60.0 (2026-12-07)
 

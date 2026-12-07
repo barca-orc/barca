@@ -18,6 +18,7 @@ fn help_and_examples_never_load_a_project_or_require_python() {
         vec![],
         vec!["get"],
         vec!["run"],
+        vec!["graph"],
         vec!["serve"],
         vec!["state", "restore"],
         vec!["state", "reset"],

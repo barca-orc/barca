@@ -42,6 +42,11 @@ pub const TOPICS: &[Topic] = &[
         "discovery.md"
     ),
     topic!(
+        "graph",
+        "Plan or run a local JSON graph document",
+        "graph.md"
+    ),
+    topic!(
         "assets",
         "@asset, inputs, freshness, retries, node ids",
         "assets.md"

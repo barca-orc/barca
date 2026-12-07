@@ -116,6 +116,7 @@ pub(crate) static ROUTES: &[Route] = &[
         here: true,
     },
     local("plan"),
+    local("graph"),
     local("state"),
     local("serve"),
     local("tokens"),

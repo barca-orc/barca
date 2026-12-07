@@ -55,6 +55,7 @@ barca get total pipeline.py      # second time: everything is a cache hit
 | `barca sql "<query>" [files...]` | Query cached results with DuckDB; each asset is a view (`barca docs sql`). Experimental. |
 | `barca pin [target] [--previous \| --run-hash H \| --versions]` / `barca unpin target` | Hold an asset at an earlier materialization: every run reads it and none recomputes it until unpinned (`barca docs pins`). |
 | `barca doctor [files...]` | Check project, Python, cache, metadata and stores without running steps (`barca docs doctor`). |
+| `barca graph SOURCE TARGET...` | Plan or run a local JSON graph document (experimental). See `barca docs graph`. |
 | `barca plan [files...]` | Emit the tiered execution plan as JSON. |
 | `barca gc [--dry-run] [--max-size SIZE]` | Evict cached results to keep `.barca/` under `[cache] max_size` (default 10% of the filesystem; barca also does this after every `get` and `run`) (`barca docs disk`). |
 | `barca state backups` / `barca state restore` | List the metadata backups, or put one back in place of the local database (`barca docs backup`). |

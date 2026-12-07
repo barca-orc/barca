@@ -49,7 +49,7 @@ With a server running here, and neither `--local` nor `--server` on the command 
 | `get`, `run` | join the server's run queue; the command follows the run and prints its result, as with `--server` |
 | `gc` | run by the server (`POST /gc`), between its own writes |
 | `state restore`, `state reset` | refused (exit 3), naming the server: stop it first, or for a reset use `POST /state/reset` or the web UI |
-| `list`, `plan`, `doctor`, `docs`, `tokens`, `state backups`, `history --reconcile` | run here, as without a server |
+| `list`, `plan`, `graph`, `doctor`, `docs`, `tokens`, `state backups`, `history --reconcile` | run here, as without a server |
 
 ```bash
 barca get daily_report            # queued on this project's server; its result prints here
@@ -185,7 +185,7 @@ The server is an ordinary `barca serve` of the project with the same `[remote]` 
 - `--local` ignores the configured server for one command; `--local` with `--server` is a usage
   error.
 - `--server` and `--local` apply to `get`, `run`, `status`, `list`, `history`, `stats`, `logs`,
-  `sql`, `queue`, `pause`, `resume`, `cancel`, `pin`, `unpin`, `gc` and `doctor`. `plan`,
+  `sql`, `queue`, `pause`, `resume`, `cancel`, `pin`, `unpin`, `gc` and `doctor`. `plan`, `graph`,
   `state`, `serve`, `tokens`, `docs` and `version` always run on this machine;
   `--server` or `--local` on them is a usage error. `barca list` without `--server` reads this
   machine's files. `barca sql` runs a query over results on this machine: a server only says

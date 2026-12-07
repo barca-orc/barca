@@ -1,0 +1,30 @@
+Plan or run a local graph document (experimental)
+
+Usage: barca graph [OPTIONS] <SOURCE> <TARGET>...
+
+Arguments:
+  <SOURCE>
+          JSON graph file, or - to read stdin
+
+  <TARGET>...
+          Target node IDs or unambiguous names
+
+Options:
+      --partition <KEY=VALUE[,VALUE]|JSON>
+          Select partition keys in the target cones
+
+      --plan
+          Print the execution plan without running or recording anything
+
+  -h, --help
+          Show concise command help
+
+      --examples
+          Show all command examples without running anything
+
+Examples:
+  barca graph pipeline.json summary --plan
+  barca graph - summary --partition region=emea < pipeline.json
+  barca graph pipeline.json summary publish
+
+More: barca docs graph

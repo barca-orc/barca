@@ -157,6 +157,7 @@ Inspect:
 
 Tools:
   plan      Inspect the execution plan as JSON
+  graph     Plan or run a local JSON graph document (experimental)
   doctor    Check project prerequisites
   stats     Inspect asset execution statistics
   pin       Hold an asset at an earlier result
@@ -290,6 +291,14 @@ Examples:
   barca list pipeline.py                               # not sure of the name? list assets and tasks first
 
 More: barca docs tasks, barca docs cache, barca docs agents";
+
+const GRAPH_HELP: &str = "\
+Examples:
+  barca graph pipeline.json summary --plan
+  barca graph - summary --partition region=emea < pipeline.json
+  barca graph pipeline.json summary publish
+
+More: barca docs graph";
 
 const PLAN_HELP: &str = "\
 Examples:
@@ -837,6 +846,22 @@ pub(crate) enum Cli {
         queue: Option<QueueArg>,
         #[command(flatten)]
         server: ServerFlags,
+    },
+    /// Plan or run a local graph document (experimental)
+    #[command(after_help = quick_help("graph", GRAPH_HELP), after_long_help = GRAPH_HELP, long_about = None)]
+    Graph {
+        /// JSON graph file, or - to read stdin
+        #[arg(value_name = "SOURCE")]
+        source: PathBuf,
+        /// Target node IDs or unambiguous names
+        #[arg(required = true, value_name = "TARGET")]
+        targets: Vec<String>,
+        /// Select partition keys in the target cones
+        #[arg(long, value_name = "KEY=VALUE[,VALUE]|JSON")]
+        partition: Option<String>,
+        /// Print the execution plan without running or recording anything
+        #[arg(long)]
+        plan: bool,
     },
     /// Parse source files and emit the execution plan as JSON
     #[command(after_help = quick_help("plan", PLAN_HELP), after_long_help = PLAN_HELP, long_about = None)]
