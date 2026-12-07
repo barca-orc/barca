@@ -130,9 +130,6 @@ pub async fn write_terminal_ledger(
     ids.sort_unstable();
     let mut recorded = None;
     for node_id in ids {
-        let Some(oref) = l.all_outputs.get(node_id) else {
-            continue;
-        };
         if l.cached_node_ids.contains(node_id) {
             continue;
         }
@@ -164,6 +161,9 @@ pub async fn write_terminal_ledger(
             }
             continue;
         }
+        let Some(oref) = l.all_outputs.get(node_id) else {
+            continue;
+        };
         let base = barca_model::StepId::parse(node_id).base_id().to_string();
         let (cpu, rss) = l.all_timings.get(node_id).copied().unwrap_or((None, None));
         let mut row =

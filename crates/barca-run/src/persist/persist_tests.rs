@@ -208,6 +208,42 @@ async fn owner_marker(db_path: &str, run_id: &str) -> Option<std::path::PathBuf>
 }
 
 #[tokio::test]
+async fn published_sinks_update_a_recorded_row_after_its_output_reference_is_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fresh_db(&dir, "m.db").await;
+    let mut fx = Fixture::new();
+    let node = "f.py:a";
+    let row = fx.row(node);
+    fx.outputs.remove(node);
+    fx.unrecorded.remove(node);
+    let published = r#"[{"status":"ok","path":"out.json"}]"#;
+    let sinks = HashMap::from([(node.to_owned(), published.to_owned())]);
+    let mut ledger = fx.ledger("r1");
+    ledger.unwritten = std::slice::from_ref(&row);
+    ledger.all_sinks = &sinks;
+    persist_run(&path, &ledger).await.unwrap();
+    let _guard = db::db_guard().await;
+    let (_db, conn) = db::open_conn(&path).await.unwrap();
+    let mut rows = conn
+        .query(
+            "SELECT sinks_json FROM materializations WHERE run_id = 'r1' AND node_id = ?1",
+            [node],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap(),
+        published
+    );
+    assert!(rows.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn cancellation_status_write_errors_retain_the_owner_and_previous_status() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = fresh_db(&dir, "m.db").await;
