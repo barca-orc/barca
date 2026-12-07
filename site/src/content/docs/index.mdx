@@ -1,15 +1,14 @@
 ---
-title: Cached Python pipelines, no platform to run
-description: Barca runs Python functions as a dependency graph and reuses every result whose code and inputs have not changed. One package, no daemon or database to set up.
+title: Barca
+description: A Python pipeline runner. Define dependencies between functions, cache their results, and schedule runs.
 template: doc
 tableOfContents: false
 editUrl: false
 hero:
-  title: Cached Python pipelines, no platform to run
+  title: Barca
   tagline: >-
-    For data and ML engineers whose pipelines are plain Python. Decorate functions, declare their
-    inputs, and barca runs only what changed. Everything else comes from the cache. One <code>uv&nbsp;add&nbsp;barca</code>,
-    no daemon or database server to run, no config file needed.
+    Barca runs Python pipelines. Define a function as an asset and declare the assets it reads.
+    Barca saves each result so later runs can reuse it.
   image:
     html: |
       <div class="hero-demo" aria-label="A two-asset pipeline and two runs of barca get">
@@ -28,33 +27,7 @@ hero:
       <span class="p">$</span> barca get pipeline.py   <span class="m"># nothing changed</span>
       <span class="m">Run 7357e7b67d18 | all assets in 0.004s (</span><span class="ok">0 steps</span><span class="m">, 1 phase)</span></code></pre>
       </div>
-  actions:
-    - text: Get started
-      link: /getting-started/
-      icon: right-arrow
-    - text: Compare with other tools
-      link: /comparisons/
-      icon: right-arrow
-      variant: minimal
 ---
-
-import { CardGrid, LinkCard } from '@astrojs/starlight/components';
-
-## From a local run to a scheduled pipeline
-
-<CardGrid>
-  <LinkCard title="Try Barca" href="/getting-started/"
-    description="Run two Python functions, change one, and preview exactly what will run again." />
-  <LinkCard title="Build a pipeline" href="/guide/"
-    description="Track changing files with sensors, reuse results per partition, and retry failed tasks." />
-  <LinkCard title="Operate a pipeline" href="/serve/"
-    description="Start the server, schedule runs, and inspect failures and run history in the web UI." />
-</CardGrid>
-
-![The Barca web UI showing assets, their states, and the time of their last run](../../assets/web-ui/assets-table.png)
-
-Runs execute on the machine that starts them. When you want schedules or a shared run history,
-deploy `barca serve` as one service. [Deploying Barca](/deploying/)
 
 ## Install
 
@@ -62,11 +35,22 @@ deploy `barca serve` as one service. [Deploying Barca](/deploying/)
 uv add barca          # or: pip install barca
 ```
 
-Python 3.12 or later. Wheels are available for Linux (x86-64 and arm64) and macOS on Apple Silicon.
+Barca requires Python 3.12 or later. Wheels are available for Linux (x86-64 and arm64) and macOS on Apple Silicon.
 
-## Looking something up?
+## Learn Barca
 
-[Python decorators](/reference/api/decorators/) · [CLI commands](/reference/cli/) ·
-[Configuration](/reference/config/) · [Partition benchmarks](/comparisons/partition-benchmarks/)
+1. [Run your first pipeline](/getting-started/). Write two assets and run them twice. Edit one function and use a dry run to see which result Barca will recompute.
+2. [Build a pipeline](/guide/). Use a sensor to track an input file and partitions to cache a result for each key.
+3. [Operate a pipeline](/serve/). Start `barca serve` to schedule runs and inspect their history. Each run executes on the machine that starts it.
 
-Press **⌘K** on Mac or **Ctrl+K** to search the documentation.
+![The server’s asset list showing each asset’s state and last run](../../assets/web-ui/assets-table.png)
+
+## Reference
+
+[Python decorators](/reference/api/decorators/) · [CLI commands](/reference/cli/) · [Configuration](/reference/config/)
+
+Press **⌘K** on Mac or **Ctrl+K** to search the manual.
+
+## Project
+
+Read the [release notes](/releases/), explore the [benchmarks](/comparisons/partition-benchmarks/), or see [how to contribute](/contributing/).
