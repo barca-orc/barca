@@ -217,6 +217,7 @@ pub(super) async fn seed_fresh_inputs(
             &mut session.state.results.outputs,
             &mut session.state.cached_node_ids,
             &mut session.state.cached_steps,
+            session.state.pin.as_ref(),
             &mut session.store,
         )
         .await
@@ -255,6 +256,7 @@ pub(super) async fn seed_fresh_targets(
             &mut session.state.results.outputs,
             &mut session.state.cached_node_ids,
             &mut session.state.cached_steps,
+            session.state.pin.as_ref(),
             &mut session.store,
         )
         .await
@@ -499,6 +501,7 @@ pub(super) async fn expand_and_decide<'p>(
         policy: &session.request.policy,
         cfg: session.request.cfg,
         phase_ref,
+        pin: session.state.pin.as_ref(),
         decide_state: &mut session.state.decide_state,
         cost_seeds: &mut session.state.cost_seeds,
         store: &mut session.store,
@@ -517,9 +520,6 @@ pub(super) async fn expand_and_decide<'p>(
         session.state.decide_state.plan_tally.lookup.as_secs_f64() * 1000.0
     );
     record_plan_reasons(session);
-    if let Some(pin) = &session.state.pin {
-        pin.run_hashes(session.state.decide_state.run_hashes().values());
-    }
     // Cache hits removed from `decided` still contribute validated references,
     // including when another step in this phase must execute.
     if let Some(incremental) = &mut session.state.incremental {

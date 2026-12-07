@@ -8,6 +8,7 @@ pub(super) struct DecidePhase<'a> {
     pub(super) policy: &'a CachePolicy,
     pub(super) cfg: &'a barca_model::config::ResolvedConfig,
     pub(super) phase_ref: &'a Phase,
+    pub(super) pin: Option<&'a barca_store::gc::Pin>,
     pub(super) decide_state: &'a mut DecideState,
     pub(super) cost_seeds: &'a mut Vec<(String, barca_model::node_estimate::NodeEstimate)>,
     pub(super) store: &'a mut Option<StoreSync>,
@@ -26,6 +27,7 @@ pub(super) async fn decide_phase(ctx: DecidePhase<'_>) -> Result<Phase, BarcaErr
         policy,
         cfg,
         phase_ref,
+        pin,
         decide_state,
         cost_seeds,
         store,
@@ -92,6 +94,14 @@ pub(super) async fn decide_phase(ctx: DecidePhase<'_>) -> Result<Phase, BarcaErr
             }
         }
         let (step, decision) = decide_step(dag, policy, Some(&cache), decide_state, step).await?;
+        if let Some(pin) = pin {
+            // A held step can read a different version than its computed hash.
+            pin.run_hashes(
+                step.run_hashes
+                    .keys()
+                    .filter_map(|id| decide_state.run_hashes().get(id)),
+            );
+        }
         // With a store: where this machine packed its copies of the cached results
         // (`[cache] pack_small`), read for the rows this step was decided on.
         if let Some(s) = store.as_mut() {

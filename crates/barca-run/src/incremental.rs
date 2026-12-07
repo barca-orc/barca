@@ -575,6 +575,7 @@ impl Incremental {
         outputs: &mut HashMap<String, OutputRef>,
         cached_ids: &mut HashSet<String>,
         cached_steps: &mut barca_decide::recover::CachedSteps,
+        pin: Option<&barca_store::gc::Pin>,
         store: &mut Option<barca_store::store_sync::StoreSync>,
     ) -> Result<(), BarcaError> {
         if self.previous.nodes.is_empty() {
@@ -753,6 +754,9 @@ impl Incremental {
                 }
                 step.keyed.sources = (!sources.is_empty()).then(|| Arc::new(sources));
                 step.pending_partitions.clear();
+            }
+            if let Some(pin) = pin {
+                pin.run_hashes(std::iter::once(&run_hash));
             }
             state.seed_fresh(dag, &step, &display, run_hash, output.content_hash.as_ref());
             outputs.insert(display.clone(), output);
