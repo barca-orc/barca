@@ -150,6 +150,9 @@ implements it issue by issue, and each PR moves its wire shapes into the OpenAPI
 owners. Until then the current HTTP/CLI contracts and [inspection](behavior/inspection.md) are
 authoritative for the rest.
 
+[Submitted graph conformance](proposals/submitted-graph-conformance.md) records the draft
+#1304 fixture and its Python-side evidence.
+
 [API ideas](proposals/api-ideas.md) are unscheduled, unapproved alternatives. Keep them separate
 from both implemented contracts and accepted design.
 [Computed and published](proposals/computed-and-published.md) separates a step being computed
