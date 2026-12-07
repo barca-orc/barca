@@ -53,15 +53,6 @@ codegen-units = 1
 # edit rebuilds in seconds. Wheels and benchmarks keep using `--release`.
 [profile.fast]
 inherits = "release"
-opt-level = "s"
 lto = false
 codegen-units = 16
 incremental = true
-
-# Command parsing and run orchestration favor compact resident code. Keep parsers,
-# hashing, database code and the execution engine at the workspace optimization level.
-[profile.fast.package.barca]
-opt-level = "z"
-
-[profile.fast.package.barca-run]
-opt-level = "z"
