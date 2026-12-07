@@ -417,7 +417,6 @@ impl Incremental {
         outputs: &HashMap<String, OutputRef>,
         hashes: &HashMap<String, String>,
         observations: &HashMap<String, String>,
-        source_observations: &HashMap<String, serde_json::Value>,
     ) {
         let bases: HashSet<_> = phase
             .streams
@@ -425,14 +424,7 @@ impl Incremental {
             .flat_map(|s| &s.steps)
             .map(|s| s.step_id.base_id())
             .collect();
-        self.observe_nodes(
-            dag,
-            bases,
-            outputs,
-            hashes,
-            observations,
-            source_observations,
-        );
+        self.observe_nodes(dag, bases, outputs, hashes, observations, &HashMap::new());
     }
 
     /// [`Self::observe`] for the nodes `bases`: a node is observed when it is over, whatever
@@ -444,7 +436,7 @@ impl Incremental {
         outputs: &HashMap<String, OutputRef>,
         hashes: &HashMap<String, String>,
         observations: &HashMap<String, String>,
-        source_observations: &HashMap<String, serde_json::Value>,
+        source_observations: &HashMap<String, &serde_json::Value>,
     ) {
         for id in bases {
             let Some(proof) = self.next.nodes.get_mut(id) else {

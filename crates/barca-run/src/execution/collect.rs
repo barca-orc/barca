@@ -36,10 +36,11 @@ fn computed_by_other_runs(
     }
 }
 /// Read the outputs of `items`: the items of the nodes that are over.
-fn collect_outputs(
+fn collect_outputs<'a>(
     session: &mut RunSession<'_, '_>,
-    coord: &barca_engine::coordinator::Coordinator,
+    coord: &'a barca_engine::coordinator::Coordinator,
     items: &[barca_engine::coordinator::ItemId],
+    source_observations: &mut HashMap<String, &'a serde_json::Value>,
 ) -> HashMap<String, OutputRef> {
     fold_observations(session, coord, items);
     let mut phase_outputs: HashMap<String, dispatch::OutputRef> = HashMap::new();
@@ -77,6 +78,9 @@ fn collect_outputs(
             planned,
             !others.contains(node_id.as_str()),
         );
+        if let Some(observation) = &artifact.source_observation {
+            source_observations.insert(node_id.clone(), observation);
+        }
         phase_outputs.insert(node_id, oref);
     }
     phase_outputs
@@ -351,7 +355,8 @@ pub(super) async fn collect_items(
     items: &[barca_engine::coordinator::ItemId],
     bases: &[&str],
 ) -> Result<bool, BarcaError> {
-    let phase_outputs = collect_outputs(session, coord, items);
+    let mut source_observations = HashMap::new();
+    let phase_outputs = collect_outputs(session, coord, items, &mut source_observations);
     let estimates = session
         .cost_model
         .take_finished(items.iter().map(|id| coord.item(*id).step_id.display()));
@@ -383,7 +388,7 @@ pub(super) async fn collect_items(
             &session.state.results.outputs,
             session.state.decide_state.run_hashes(),
             &session.state.decide_state.sensor_outputs,
-            &session.state.results.observations,
+            &source_observations,
         );
     }
     Ok(whole)

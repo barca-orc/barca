@@ -31,7 +31,6 @@ pub(super) struct RunResults {
     pub(super) rows: HashMap<String, u64>,
     /// Seconds each executed step spent writing its sinks, outside its own duration (#1004).
     pub(super) sink_seconds: HashMap<String, f64>,
-    pub(super) observations: HashMap<String, serde_json::Value>,
     pub(super) clocks: HashMap<String, (f64, f64)>,
     pub(super) failures: Vec<StepFailure>,
     pub(super) task_skips: Vec<barca_model::step_result::TaskSkip>,
@@ -182,10 +181,6 @@ impl RunResults {
             self.note_attempts(&id, attempts);
         }
         self.record_batch_call(node_id, artifact);
-        if let Some(observation) = &artifact.source_observation {
-            self.observations
-                .insert(node_id.to_string(), observation.clone());
-        }
         let oref = OutputRef {
             path: artifact.path.clone(),
             format: artifact.format.clone(),

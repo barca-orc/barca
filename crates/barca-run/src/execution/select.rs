@@ -516,7 +516,6 @@ pub(super) async fn expand_and_decide<'p>(
             &session.state.results.outputs,
             session.state.decide_state.run_hashes(),
             &session.state.decide_state.sensor_outputs,
-            &session.state.results.observations,
         );
     }
     // The cache hits of steps with sinks: each sink that holds another run hash's output is
