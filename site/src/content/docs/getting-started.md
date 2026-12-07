@@ -1,6 +1,9 @@
 ---
 title: Getting Started
 description: Run cached assets, tasks and partitions locally, then run the same project on a server.
+next:
+  link: /guide/
+  label: Build a pipeline
 ---
 
 This page takes a new project from install to a first cached run, then shows the rest of what

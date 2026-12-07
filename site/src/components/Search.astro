@@ -1,56 +1,158 @@
 ---
-// Starlight's search, plus a "Docs" link that shows only on phones on pages without a sidebar
-// (the splash homepage and 404), where Starlight renders no menu button.
-import Default from '@astrojs/starlight/components/Search.astro';
+import { Icon } from '@astrojs/starlight/components';
 ---
 
-<Default />
-<a class="mobile-docs-link" href="/getting-started/">Get Started</a>
+<docs-palette>
+  <button type="button" class="trigger" aria-label="Search documentation" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K">
+    <Icon name="magnifier" /><span>Search docs</span><kbd>Ctrl K</kbd>
+  </button>
+  <dialog aria-label="Search documentation">
+    <header><Icon name="magnifier" />
+      <input type="search" aria-label="Search pages, commands, and topics" placeholder="Search pages, commands, and topics" />
+      <button type="button" class="close" aria-label="Close search">Esc</button>
+    </header>
+    <p class="sr-only" role="status"></p>
+    <ul aria-label="Search results"></ul>
+    <footer>↑ ↓ to navigate · Enter to open</footer>
+  </dialog>
+</docs-palette>
 
 <script>
-  // When a search finds nothing, say what to try: Pagefind needs every word to match.
-  const HINT =
-    'Try fewer words (a sentence needs every word to match), or start from ' +
-    '<a href="/troubleshooting/">Why Did (or Didn\'t) It Run?</a> or <a href="/all-pages/">All Pages</a>.';
-  new MutationObserver(() => {
-    for (const msg of document.querySelectorAll('.pagefind-ui__message')) {
-      const empty = /^No results/.test(msg.textContent ?? '');
-      const hint = msg.parentElement?.querySelector('.search-hint');
-      if (empty && !hint) {
-        const p = document.createElement('p');
-        p.className = 'search-hint';
-        p.innerHTML = HINT;
-        msg.after(p);
-      } else if (!empty && hint) {
-        hint.remove();
-      }
+  import Fuse from 'fuse.js';
+
+  type Page = { title: string; url: string; description: string };
+  type Hit = { data(): Promise<{ url: string; meta: { title: string }; sub_results?: { url: string; title: string }[] }> };
+  type Pagefind = { search(query: string): Promise<{ results: Hit[] }> };
+  const root = import.meta.env.BASE_URL.replace(/\/$/, '');
+  const pagefindURL = root + '/pagefind/pagefind.js';
+  let titles: Promise<Fuse<Page>> | undefined;
+  let fulltext: Promise<Pagefind> | undefined;
+  function titleIndex() {
+    return titles ??= fetch(root + '/search-pages.json')
+      .then(async response => {
+        if (!response.ok) throw new Error('Search index unavailable');
+        return new Fuse<Page>(await response.json(), {
+          keys: [{ name: 'title', weight: 3 }, { name: 'url', weight: 2 }, 'description'],
+          threshold: 0.35, ignoreLocation: true,
+        });
+      }).catch(error => { titles = undefined; throw error; });
+  }
+
+  const palette = document.querySelector('docs-palette')!;
+  const trigger = palette.querySelector<HTMLButtonElement>('.trigger')!;
+  const dialog = palette.querySelector('dialog')!;
+  const input = dialog.querySelector('input')!;
+  const list = dialog.querySelector('ul')!;
+  const status = dialog.querySelector('[role=status]')!;
+  if (/Mac|iPhone|iPad/.test(navigator.platform)) trigger.querySelector('kbd')!.textContent = '⌘ K';
+  let generation = 0;
+  const shortcuts = [
+    { title: 'Getting Started', url: '/getting-started/' },
+    { title: 'Pipeline Guide', url: '/guide/' },
+    { title: 'Server Overview', url: '/serve/' },
+    { title: 'CLI Reference', url: '/reference/cli/' },
+  ];
+
+  async function search() {
+    const request = ++generation;
+    const query = input.value.trim();
+    let pages: Pick<Page, 'title' | 'url'>[] = shortcuts;
+    let unavailable = false;
+    if (query) {
+      status.textContent = 'Searching…';
+      list.replaceChildren();
+      const [byTitle, byText] = await Promise.allSettled([
+        titleIndex().then(index => index.search(query, { limit: 8 }).map(hit => hit.item)),
+        (async () => {
+          const engine = await (fulltext ??= import(/* @vite-ignore */ pagefindURL).catch(error => {
+            fulltext = undefined; throw error;
+          }));
+          const { results } = await engine.search(query);
+          const hits = await Promise.all(results.slice(0, 8).map(hit => hit.data()));
+          return hits.flatMap(hit => [{ title: hit.meta.title, url: hit.url },
+            ...(hit.sub_results ?? []).filter(sub => sub.url.includes('#')).slice(0, 2)]);
+        })(),
+      ]);
+      if (request !== generation || !dialog.open) return;
+      unavailable = byTitle.status === 'rejected' && byText.status === 'rejected';
+      pages = [byTitle, byText].flatMap(result => result.status === 'fulfilled' ? result.value : []);
     }
-  }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    const seen = new Set<string>();
+    list.replaceChildren();
+    for (const page of pages) {
+      if (seen.has(page.url)) continue;
+      seen.add(page.url);
+      const link = document.createElement('a');
+      link.href = page.url;
+      link.textContent = page.title;
+      const location = document.createElement('small');
+      location.textContent = page.url;
+      link.append(location);
+      const item = document.createElement('li');
+      item.append(link);
+      list.append(item);
+    }
+    status.textContent = unavailable ? 'Search unavailable. Try again.' :
+      seen.size ? `${seen.size} results` : 'No results. Try a shorter search.';
+    status.classList.toggle('sr-only', seen.size > 0);
+  }
+
+  function open() {
+    dialog.showModal();
+    input.value = '';
+    input.focus();
+    void search();
+  }
+  trigger.addEventListener('click', open);
+  dialog.querySelector('.close')!.addEventListener('click', () => dialog.close());
+  dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener('close', () => { generation++; trigger.focus(); });
+  input.addEventListener('input', search);
+  window.addEventListener('keydown', event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      if (dialog.open) dialog.close(); else open();
+    }
+  });
+  dialog.addEventListener('keydown', event => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      dialog.close();
+      return;
+    }
+    const links = Array.from(list.querySelectorAll('a'));
+    if (!links.length) return;
+    if (event.key === 'Enter' && document.activeElement === input) {
+      event.preventDefault(); links[0].click();
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const current = links.findIndex(link => link === document.activeElement);
+      if (event.key === 'ArrowUp' && current === 0) input.focus();
+      else links[event.key === 'ArrowDown' ? (current + 1) % links.length :
+        (current < 0 ? links.length - 1 : current - 1)].focus();
+    }
+  });
 </script>
 
 <style>
-  :global(.search-hint) {
-    margin: 0.5rem 0 0;
-    font-size: var(--sl-text-sm);
-    color: var(--sl-color-gray-2);
-  }
-  :global(.search-hint a) {
-    color: var(--sl-color-text-accent);
-  }
-  .mobile-docs-link {
-    display: none;
-  }
-  @media (max-width: 49.99rem) {
-    :global(:root:not([data-has-sidebar])) .mobile-docs-link {
-      display: inline-flex;
-      align-items: center;
-      margin-inline-start: 0.75rem;
-      padding: 0.3rem 0.75rem;
-      border: 1px solid var(--sl-color-gray-5);
-      border-radius: 3px;
-      font-size: var(--sl-text-sm);
-      color: var(--sl-color-white);
-      text-decoration: none;
-    }
-  }
+  .trigger, header, header button { display: flex; align-items: center; gap: .65rem; }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  .trigger, dialog, .close { border: 1px solid var(--sl-color-gray-5); border-radius: .4rem; background: var(--sl-color-bg); }
+  .trigger { padding: .4rem .7rem; }
+  kbd, footer, .close { font-size: .8rem; }
+  kbd { color: var(--sl-color-gray-3); }
+  dialog { margin: min(12vh, 6rem) auto auto; width: min(38rem, 94vw); padding: 0; color: var(--sl-color-text); }
+  dialog::backdrop { background: rgb(0 0 0 / 60%); }
+  header, footer, [role=status]:not(.sr-only) { padding: .85rem 1rem; }
+  header { border-bottom: 1px solid var(--sl-color-gray-5); }
+  input { flex: 1; min-width: 0; background: transparent; border: 0; }
+  ul { list-style: none; padding: .35rem; margin: 0; max-height: 55dvh; overflow: auto; }
+  ul :global(a) { display: block; padding: .45rem .7rem; color: inherit; text-decoration: none; }
+  ul :global(a:hover), ul :global(a:focus-visible) { background: var(--sl-color-gray-6); }
+  ul :global(small) { display: block; color: var(--sl-color-gray-2); overflow-wrap: anywhere; }
+  footer { border-top: 1px solid var(--sl-color-gray-5); }
+  @media (max-width: 42rem) { .trigger kbd, .trigger span, footer { display: none; } }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 </style>

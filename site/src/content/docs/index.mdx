@@ -38,14 +38,23 @@ hero:
       variant: minimal
 ---
 
-import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-## Partition performance
+## From a local run to a scheduled pipeline
 
-On a local 5,000-key full materialization, Barca 0.60.0 ran two functions per key
-and a source poll in 1.86 seconds. See the
-[partition benchmarks](/comparisons/partition-benchmarks/) for the Dagster and Prefect
-runs, memory measurements, and exact workloads.
+<CardGrid>
+  <LinkCard title="Try Barca" href="/getting-started/"
+    description="Run two Python functions, change one, and preview exactly what will run again." />
+  <LinkCard title="Build a pipeline" href="/guide/"
+    description="Track changing files with sensors, reuse results per partition, and retry failed tasks." />
+  <LinkCard title="Operate a pipeline" href="/serve/"
+    description="Start the server, schedule runs, and inspect failures and run history in the web UI." />
+</CardGrid>
+
+![The Barca web UI showing assets, their states, and the time of their last run](../../assets/web-ui/assets-table.png)
+
+Runs execute on the machine that starts them. When you want schedules or a shared run history,
+deploy `barca serve` as one service. [Deploying Barca](/deploying/)
 
 ## Install
 
@@ -53,88 +62,11 @@ runs, memory measurements, and exact workloads.
 uv add barca          # or: pip install barca
 ```
 
-Python 3.12 or later. Wheels for macOS on Apple Silicon and Linux (x86-64 and arm64).
+Python 3.12 or later. Wheels are available for Linux (x86-64 and arm64) and macOS on Apple Silicon.
 
-## Where to go next
+## Looking something up?
 
-<CardGrid>
-  <LinkCard
-    title="Getting Started"
-    description="New to barca: write two assets, run them, change the code and see what reruns."
-    href="/getting-started/"
-  />
-  <LinkCard
-    title="Compared With Other Tools"
-    description="The same pipelines in barca, Dagster, Prefect and Airflow, with install size and run time measured."
-    href="/comparisons/"
-  />
-  <LinkCard
-    title="Recipes"
-    description="Short recipes: chain assets, run tasks in parallel, retry, read large inputs lazily, rerun changed partitions."
-    href="/recipes/"
-  />
-  <LinkCard
-    title="Scheduling With Cron"
-    description="barca serve runs cron schedules and serves a web UI and the Server API. Deploy it as one service."
-    href="/scheduling/"
-  />
-  <LinkCard
-    title="Scripts and AI Agents"
-    description="JSON on stdout, stable exit codes and an agent skill file."
-    href="/reference/agents/"
-  />
-  <LinkCard
-    title="All Pages (A–Z)"
-    description="Every page A to Z, or press ⌘K / Ctrl+K to search."
-    href="/all-pages/"
-  />
-  <LinkCard
-    title="CLI Reference"
-    description="A table of common tasks, then each command with its flags and output."
-    href="/reference/cli/"
-  />
-  <LinkCard
-    title="Why Did (or Didn't) It Run?"
-    description="The common caching surprises and how to ask barca why."
-    href="/troubleshooting/"
-  />
-</CardGrid>
+[Python decorators](/reference/api/decorators/) · [CLI commands](/reference/cli/) ·
+[Configuration](/reference/config/) · [Partition benchmarks](/comparisons/partition-benchmarks/)
 
-## The ideas
-
-<CardGrid>
-  <Card title="Assets are cached, tasks always run" icon="document">
-    An `@asset` returns a value that barca stores and reuses until its code or an input changes.
-    A `@task` does something (deploy, notify, migrate) and runs every time. `barca get` gets
-    assets, `barca run` runs tasks. See [Assets](/reference/assets/) and
-    [Tasks](/reference/tasks/).
-  </Card>
-  <Card title="Outside data comes in through sensors" icon="information">
-    An asset that reads a file or a bucket in its own body is computed once and then served from
-    cache. Put a `@sensor` in front of it so barca notices when the data changes. See
-    [Sensors](/reference/assets/#sensors).
-  </Card>
-  <Card title="Partitions cache each key on its own" icon="list-format">
-    One function runs once per customer, date or region, and each key reruns only when it
-    changes, even across 200,000 keys. See [Partitions](/reference/partitions/).
-  </Card>
-  <Card title="A server when you want one" icon="setting">
-    Everything above works on your laptop with a local `.barca/` directory. Add `barca serve` for
-    cron schedules, a web UI and a run history the team shares. See
-    [Share Results With a Team](/team-server/).
-  </Card>
-</CardGrid>
-
-![The barca serve web UI: assets grouped by file, each with its state (failing, blocked, fresh), its last run and its next scheduled run](../../assets/web-ui/assets-table.png)
-
-<p class="stat-note">The web UI of <code>barca serve</code>: what failed, what is waiting on it, and what is fresh. See <a href="/web-ui/">The Web UI</a>.</p>
-
-## How it works
-
-The `barca` binary reads your Python source without importing it, builds the dependency graph
-and runs each step in a pool of Python workers. A result is cached by a hash of its code and its
-inputs, so a step reruns only when one of those changes. Because the graph is read statically,
-decorator arguments such as `inputs=` must be written literally. (The one exception to "without
-importing": a partition list or batch grouping computed by code is evaluated in a subprocess.)
-[Architecture](/architecture/#a-run) walks through a run step by step, and
-[Philosophy](/philosophy/) says what each design choice costs.
+Press **⌘K** on Mac or **Ctrl+K** to search the documentation.
