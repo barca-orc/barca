@@ -56,6 +56,7 @@ pub struct PythonConfig {
     /// How many bytes of prepared sinks may wait there (`BARCA_SINK_STAGING_BUDGET` for the
     /// workers); `None` is no limit.
     pub sink_staging_budget: Option<u64>,
+    pub process_memory_budget: Option<u64>,
 }
 
 /// How long a worker may take from being started to connecting.
@@ -720,6 +721,12 @@ pub(crate) fn worker_command(
     cmd.arg("--daemon")
         .env("BARCA_SOCKET", socket_path.to_str().unwrap_or(""))
         .env("BARCA_WORKER", "1")
+        .env(
+            "BARCA_WORKER_CACHE_RSS_BYTES",
+            config
+                .process_memory_budget
+                .map_or_else(|| "off".into(), |n| n.to_string()),
+        )
         .env("BARCA_WORKER_ID", worker_id.to_string())
         .env("BARCA_ARTIFACT_URI", &config.artifact_root)
         // A step's own print() output goes to barca's stderr, never stdout: stdout carries

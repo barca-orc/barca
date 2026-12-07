@@ -80,6 +80,7 @@ impl SensorPoller {
             agent_mode: false,
             upload_snapshot_prefix: None,
             sink_staging: None,
+            process_memory_budget: self.cfg.process_memory_budget,
             sink_staging_budget: None,
         };
         let mut runtimes = barca_engine::runtime::Runtimes::new(sizing.pool_size);

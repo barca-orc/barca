@@ -37,6 +37,7 @@ fn test_config(run_id: &str) -> PythonConfig {
         agent_mode: false,
         upload_snapshot_prefix: None,
         sink_staging: None,
+        process_memory_budget: None,
         sink_staging_budget: None,
     }
 }

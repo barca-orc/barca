@@ -56,6 +56,23 @@ def get(root, *args, **kwargs):
     return run(root, "get", "report", "pipeline.py", *args, **kwargs)
 
 
+def test_process_budget_spills_small_completed_groups_and_reaches_workers(tmp_path):
+    project(tmp_path, 12)
+    (tmp_path / "barca.toml").write_text("[execution]\nprocess_memory_budget = 1\n")
+    pipeline = tmp_path / "pipeline.py"
+    pipeline.write_text(
+        pipeline.read_text().replace(
+            'return {"value": versions}',
+            'assert os.environ["BARCA_WORKER_CACHE_RSS_BYTES"] == "1"\n    return {"value": versions}',
+        )
+    )
+    result, trace = get(tmp_path, "-o", "value")
+    assert "spilled 12 intermediate outputs" in trace
+    assert result["steps_executed"] == 25
+    assert len(result["final_output"]) == 12
+    assert all(value == {"score": 2} for value in result["final_output"].values())
+
+
 def identities(stderr):
     match = re.search(r"incremental identities (\d+)", stderr)
     assert match, stderr

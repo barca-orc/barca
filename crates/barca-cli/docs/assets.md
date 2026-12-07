@@ -427,7 +427,11 @@ barca doctor pipeline.py
 
 ## Memory: estimates and a budget
 
-A worker uses a soft 2 GB process budget for its optional caches. At a step or batched call
+The coordinator and each worker have a soft process budget of 2 GB by default. Configure it
+with `[execution] process_memory_budget` or `BARCA_PROCESS_MEMORY_BUDGET`, which takes
+precedence. Use a byte count, a size such as `512MiB`, or `off`. When the coordinator crosses
+the threshold, it writes completed partition references with no remaining readers to
+temporary storage even for small groups. It can reload them for recovery. At a step or batched call
 boundary, a worker at or above the threshold drops cached artifact values and keyed-source
 snapshots. Later reads can load the same artifacts from disk or the configured store. On Linux
 a worker can resume caching when its next step starts below the threshold. On platforms with

@@ -22,6 +22,13 @@ impl SpilledOutputs {
         if self.pending.len() < 64 {
             return Ok(());
         }
+        self.flush()
+    }
+
+    pub(super) fn flush(&mut self) -> Result<(), BarcaError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
         let scratch = match &mut self.scratch {
             Some(scratch) => scratch,
             slot => slot.insert(barca_store::run_outputs::RunOutputs::new()?),

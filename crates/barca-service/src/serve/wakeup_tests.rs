@@ -102,6 +102,7 @@ impl Run {
             agent_mode: false,
             upload_snapshot_prefix: None,
             sink_staging: None,
+            process_memory_budget: None,
             sink_staging_budget: None,
         };
         let config = IoConfig {

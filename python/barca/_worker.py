@@ -701,7 +701,8 @@ def _call(
 
 
 # Process RSS includes deserialized frames and memory owned by user code and native libraries.
-_WORKER_CACHE_RSS_BYTES = 2_000_000_000
+_cache_budget = os.environ.get("BARCA_WORKER_CACHE_RSS_BYTES", "2000000000")
+_WORKER_CACHE_RSS_BYTES = float("inf") if _cache_budget == "off" else int(_cache_budget)
 
 
 def _trim_caches(lru: _ArtifactLRU, rss_bytes: int) -> None:

@@ -351,6 +351,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             for node in frontier.take_finished() {
                 keyed.finished(node);
             }
+            let previous_keys = consumed_keys;
             for base in frontier.take_consumed() {
                 if let Some(keys) = session.state.intermediate_keys.remove(base) {
                     consumed.insert(base);
@@ -359,7 +360,15 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             }
             // Amortize scans of the shared output map. Small releases accumulate until
             // they account for a substantial fraction of the resident keys.
-            if consumed_keys >= 64 && consumed_keys >= session.state.results.outputs.len() / 2 {
+            let pressure = consumed_keys > previous_keys
+                && session
+                    .request
+                    .cfg
+                    .process_memory_budget
+                    .is_some_and(super::trace::process_memory_pressure);
+            if pressure
+                || (consumed_keys >= 64 && consumed_keys >= session.state.results.outputs.len() / 2)
+            {
                 let state = &mut session.state;
                 let before = state.results.outputs.len();
                 for (id, output) in state.results.outputs.extract_if(|id, _| {
@@ -375,6 +384,12 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                     "spilled {} intermediate outputs",
                     before - state.results.outputs.len()
                 );
+                if pressure {
+                    state.spilled_outputs.flush()?;
+                    if state.results.outputs.len() < state.results.outputs.capacity() / 2 {
+                        state.results.outputs.shrink_to_fit();
+                    }
+                }
                 consumed.clear();
                 consumed_keys = 0;
             }
