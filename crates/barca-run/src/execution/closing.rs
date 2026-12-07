@@ -111,6 +111,7 @@ pub(super) async fn record_and_publish(
     let elapsed = finalize_run(
         FinalizeRun {
             results: &mut session.state.results,
+            leaf_outputs: &mut session.state.leaf_outputs,
             read_paths: &session.state.read_paths,
             returned,
             pool: session.pool.take().expect("workers started"),

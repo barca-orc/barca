@@ -44,6 +44,18 @@ pub(super) async fn select_work<'p>(
             }
         }
         Work::Returned => {
+            // A fully executed local target has no file to recover and no cached keys to seed.
+            // Its leaves can stay on disk while the coordinator and workers shut down.
+            if session.store.is_none()
+                && session.state.cached_node_ids.is_empty()
+                && !session
+                    .state
+                    .incremental
+                    .as_ref()
+                    .is_some_and(|inc| requested.iter().any(|base| inc.can_seed_base(base)))
+            {
+                return Ok(None);
+            }
             session
                 .state
                 .leaf_outputs

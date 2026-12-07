@@ -197,6 +197,7 @@ pub(super) fn returned_paths<'a>(
 
 pub(super) struct FinalizeRun<'a> {
     pub(super) results: &'a mut RunResults,
+    pub(super) leaf_outputs: &'a mut super::collect::LeafOutputs,
     pub(super) incremental: Option<&'a crate::incremental::Incremental>,
     pub(super) proven_cached: usize,
     /// What the run read ([`crate::persist::RunLedger::touched`]): the artifacts handed to
@@ -252,6 +253,7 @@ pub(super) async fn finalize_run(
     trace: impl Fn(&str),
 ) -> Result<f64, BarcaError> {
     let FinalizeRun {
+        leaf_outputs,
         results,
         incremental,
         proven_cached,
@@ -320,6 +322,7 @@ pub(super) async fn finalize_run(
         &trace,
     )
     .await;
+    leaf_outputs.restore(&mut results.outputs)?;
     repair_cached_targets(
         store,
         cancel,
