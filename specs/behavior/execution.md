@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 26. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 28. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -217,13 +217,35 @@ and a miss fails with usage before any reader call runs. Covered ready keys are 
 these decisions remain unknown, then released once without rescanning the domain. Label
 grouping waits for its selected domain's cache decisions, labels only actual misses and
 validates every label before any reader call. Unselected producer keys do not hold this
-preparation. Per-key fragments are bounded by pool capacity; count-cut admission follows the
-known domain prefix. Failed/blocked folded keys notify readers without waiting for unrelated
+preparation. Registered static and dynamic domains remain active until their final fragment
+is read, including while a label reader forms count-cut calls. Known failed keys propagate
+through aligned inputs even before those inputs' skipped items have been collected; absence
+of that intermediate row does not turn a partial failure into a whole-node failure.
+Pool capacity bounds the number of open per-key fragments. Open key membership
+is also bounded per node: two preparation windows, enlarged when necessary to keep twice
+pool capacity in complete count calls. Ordinary and
+count-cut fragments contain at most one execution window of keys; count-cut admission follows
+the known domain prefix and may admit the next fragment before the previous one completes,
+so a call spanning the boundary can obtain all its members. Fixed and label groups retain
+complete potential membership. New definitions, cold domains and full refreshes use this
+preparation for ordinary partitioned nodes too. A known ordinary asset's freshness proof
+retains the early fresh/sparse path before expansion. A registered domain's proof count
+covers the full selected membership, while cached counters and reports accumulate only the
+keys in each disjoint fragment; pruning every key removes the step, never turns it into an
+unpartitioned invocation. Ready fragments retain plan order. Full-domain registration and retained run hashes/output
+references remain outside this preparation bound (#655). Failed/blocked folded keys notify readers without waiting for unrelated
 keys, and settlement notifications are read before their coordinator items are released.
 Conformance: [multi-key preparation](../../python/tests/test_multikey_preparation.py),
 [explicit groups](../../python/tests/test_group_preparation.py),
 [label preparation](../../python/tests/test_label_preparation.py) and
-`count_cut_members_wait_across_loads_and_cached_keys_take_no_place`.
+`count_cut_members_wait_across_loads_and_cached_keys_take_no_place` and
+`a_ready_domain_is_prepared_in_bounded_fragments_without_losing_keys` and
+`disjoint_fragments_account_only_their_keys_and_never_become_unpartitioned` and
+`count_fragments_bound_open_keys_as_well_as_fragment_count`,
+`test_a_slow_first_key_holds_every_call_cut_by_count`,
+`test_calls_cut_by_count_are_what_they_would_be_after_a_failed_key` (static and runtime
+memberships), `a_key_for_key_consumer_loses_only_the_failed_keys_and_a_fan_in_is_whole`, and
+`unrecorded_shared_paths_preserve_keys_and_whole_input_barriers`.
 
 Batch selection groups stale keys without changing their individual result identities.
 Explicit selection narrows keys before grouping. A JSON array passed to `--partition` names
@@ -309,6 +331,10 @@ Conformance: `test_a_stop_signal_drains_the_runs_in_flight_and_exits_0`,
 Retry after a user exception may use the same worker. Crash, timeout, `sys.exit()` and failed
 import retries use a replacement worker. Backoff is enforced, not merely declared.
 These are physical step retries under the declared budget, not new invocation attempts.
+The step report's maximum attempt count includes successful, failed and explicitly skipped
+executions from this run; a synthetic failure before execution adds no physical attempts.
+Conformance: `test_failed_attempts_are_reported_even_beside_a_successful_key` and
+`python/tests/test_retries.py`.
 The approved invocation-recovery intent and its open physical task-retry policy are separated
 in [operations](operations.md#invocation-retry-and-snapshots).
 

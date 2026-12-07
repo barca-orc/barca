@@ -87,8 +87,8 @@ async fn lookups_together_answer_what_lookups_one_by_one_do() {
         let (_db, conn) = open_conn(&path).await.unwrap();
         conn.execute(
             "INSERT INTO materializations (node_id, run_hash, artifact_path, \
-             artifact_format, artifact_size_bytes, status, output_hash) \
-             VALUES (?1, ?2, ?3, ?4, 7, ?5, 'c')",
+             artifact_format, artifact_size_bytes, status, output_hash, last_read_at) \
+             VALUES (?1, ?2, ?3, ?4, 7, ?5, 'c', CASE WHEN ?2 = 'h2' THEN datetime('now') END)",
             libsql::params![node, hash, path_, format, status],
         )
         .await
@@ -99,7 +99,12 @@ async fn lookups_together_answer_what_lookups_one_by_one_do() {
         .collect();
     let pairs: Vec<(&str, &str)> = keys.iter().map(|(n, h)| (n.as_str(), h.as_str())).collect();
     let cache = CacheReader::open(&path).await.unwrap();
-    let together = cache.lookup_many(&pairs).await.expect("answered together");
+    let mut recent = Vec::new();
+    let together = cache
+        .lookup_many_with_read_stamps(&pairs, |path| recent.push(path.to_owned()))
+        .await
+        .expect("answered together");
+    assert_eq!(recent, ["/x/a2.json"]);
     let mut one_by_one = Vec::new();
     for (node, hash) in &pairs {
         one_by_one.push(lookup_cached(&cache, node, hash).await);

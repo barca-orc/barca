@@ -8,6 +8,7 @@
 use super::*;
 use barca_model::step_result::OutputRef;
 use libsql::Connection;
+use std::collections::HashSet;
 
 fn id_list(ids: &[i64]) -> String {
     ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
@@ -513,6 +514,15 @@ pub async fn latest_success_id(cache: &CacheReader, node_id: &str) -> Option<i64
     rows.next().await.ok()??.get::<i64>(0).ok()
 }
 
+// These queries select opaque text as BLOBs because local-driver TEXT reads stop at NUL.
+fn output_text(row: &libsql::Row, index: i32) -> Result<String, BarcaError> {
+    let bytes = row
+        .get::<Vec<u8>>(index)
+        .map_err(|error| BarcaError::Db(format!("failed to read output evidence: {error}")))?;
+    String::from_utf8(bytes)
+        .map_err(|error| BarcaError::Db(format!("invalid output evidence text: {error}")))
+}
+
 /// The output hash of the latest successful materialization of each step of `base_ids` (the
 /// base id itself, or any of its partitions), keyed by display id. Steps never recorded with an
 /// output hash (never ran, or ran before barca recorded sensor outputs) are absent; so is
@@ -528,7 +538,7 @@ pub async fn last_output_hashes(
         let (lo, hi) = key_range(base);
         for (sql, params) in [
             (
-                "SELECT node_id, COALESCE(observation_hash, output_hash) FROM materializations \
+                "SELECT CAST(node_id AS BLOB), CAST(COALESCE(observation_hash, output_hash) AS BLOB) FROM materializations \
                  INDEXED BY idx_mat_output_latest WHERE node_id = ?1 AND status = 'success' \
                  AND output_hash IS NOT NULL ORDER BY id DESC LIMIT 1",
                 vec![base.to_string()],
@@ -542,10 +552,10 @@ pub async fn last_output_hashes(
                  WHERE node_id > nodes.node_id AND node_id < ?2 AND status = 'success' \
                  AND output_hash IS NOT NULL ORDER BY node_id LIMIT 1) \
                  FROM nodes WHERE node_id IS NOT NULL) \
-                 SELECT node_id, (SELECT COALESCE(observation_hash, output_hash) \
+                 SELECT CAST(node_id AS BLOB), CAST((SELECT COALESCE(observation_hash, output_hash) \
                  FROM materializations INDEXED BY idx_mat_output_latest \
                  WHERE node_id = nodes.node_id AND status = 'success' \
-                 AND output_hash IS NOT NULL ORDER BY id DESC LIMIT 1) \
+                 AND output_hash IS NOT NULL ORDER BY id DESC LIMIT 1) AS BLOB) \
                  FROM nodes WHERE node_id IS NOT NULL",
                 vec![lo, hi],
             ),
@@ -554,10 +564,78 @@ pub async fn last_output_hashes(
                 return Ok(HashMap::new());
             };
             while let Ok(Some(row)) = rows.next().await {
-                if let (Ok(node), Ok(hash)) = (row.get::<String>(0), row.get::<String>(1)) {
+                if let (Ok(node), Ok(hash)) = (output_text(&row, 0), output_text(&row, 1)) {
                     out.insert(node, hash);
                 }
             }
+        }
+    }
+    Ok(out)
+}
+
+/// Bases with any recorded successful output, including a partition outside the current
+/// selection or a domain whose source is now unavailable. One indexed existence probe per
+/// base preserves prediction's presence rule without loading its prior output hashes.
+pub async fn output_hash_bases(
+    cache: &CacheReader,
+    bases: &[&str],
+) -> Result<HashSet<String>, BarcaError> {
+    let failure = |error| BarcaError::Db(format!("failed to read output presence: {error}"));
+    let mut out = HashSet::new();
+    if bases.is_empty() {
+        return Ok(out);
+    }
+    let statement = cache
+        .conn()
+        .prepare(
+            "SELECT EXISTS(SELECT 1 FROM materializations INDEXED BY idx_mat_output_latest \
+         WHERE node_id = ?1 AND status = 'success' AND output_hash IS NOT NULL) \
+         OR EXISTS(SELECT 1 FROM materializations INDEXED BY idx_mat_output_latest \
+         WHERE node_id >= ?2 AND node_id < ?3 AND status = 'success' AND output_hash IS NOT NULL)",
+        )
+        .await
+        .map_err(failure)?;
+    for base in bases {
+        let (lo, hi) = key_range(base);
+        statement.reset();
+        let mut rows = statement
+            .query(libsql::params![*base, lo, hi])
+            .await
+            .map_err(failure)?;
+        if let Some(row) = rows.next().await.map_err(failure)?
+            && row.get::<i64>(0).map_err(failure)? != 0
+        {
+            out.insert((*base).to_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// Latest successful output evidence for exactly the supplied window of display ids.
+/// Uses the caller's cache read view; no partition-prefix scan or whole-domain map.
+pub async fn output_hashes_for(
+    cache: &CacheReader,
+    ids: &[String],
+) -> Result<HashMap<String, String>, BarcaError> {
+    let failure = |error| BarcaError::Db(format!("failed to read output evidence: {error}"));
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let statement = cache
+        .conn()
+        .prepare(
+            "SELECT CAST(COALESCE(observation_hash, output_hash) AS BLOB) FROM materializations \
+         INDEXED BY idx_mat_output_latest WHERE node_id = ?1 AND status = 'success' \
+         AND output_hash IS NOT NULL ORDER BY id DESC LIMIT 1",
+        )
+        .await
+        .map_err(failure)?;
+    for id in ids {
+        statement.reset();
+        let mut rows = statement.query([id.as_str()]).await.map_err(failure)?;
+        if let Some(row) = rows.next().await.map_err(failure)? {
+            out.insert(id.clone(), output_text(&row, 0)?);
         }
     }
     Ok(out)
@@ -910,7 +988,7 @@ pub async fn adopt_store_digests(db_path: &str, adopted: &[(String, String)]) {
 }
 
 /// [`touch_read`] on an open connection, in a transaction of its own. Best effort.
-pub async fn touch_read_on(conn: &libsql::Connection, paths: &[String]) {
+pub async fn touch_read_on<S: AsRef<str>>(conn: &libsql::Connection, paths: &[S]) {
     if paths.is_empty() {
         return;
     }
@@ -926,7 +1004,7 @@ pub async fn touch_read_on(conn: &libsql::Connection, paths: &[String]) {
 
 /// Set `last_read_at` of `paths` inside the caller's transaction. Returns whether every update
 /// went through; it stops at the first that does not (the earlier ones stay in the transaction).
-pub async fn touch_read_in(conn: &libsql::Connection, paths: &[String]) -> bool {
+pub async fn touch_read_in<S: AsRef<str>>(conn: &libsql::Connection, paths: &[S]) -> bool {
     if paths.is_empty() {
         return true;
     }
@@ -940,7 +1018,7 @@ pub async fn touch_read_in(conn: &libsql::Connection, paths: &[String]) -> bool 
     {
         Ok(mut touch) => {
             for path in paths {
-                ok &= touch.execute([path.as_str()]).await.is_ok();
+                ok &= touch.execute([path.as_ref()]).await.is_ok();
                 if !ok {
                     break;
                 }

@@ -15,16 +15,20 @@ pub fn merge_partition_reports(reports: Vec<StepReport>) -> Vec<StepReport> {
     let mut out: Vec<StepReport> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for r in reports {
-        let Some(p) = r.partitions.clone() else {
-            out.push(r);
-            continue;
-        };
-        match index.get(&r.id).copied() {
+        match r
+            .partitions
+            .as_ref()
+            .and_then(|_| index.get(&r.id))
+            .copied()
+        {
             None => {
-                index.insert(r.id.clone(), out.len());
+                if r.partitions.is_some() {
+                    index.insert(r.id.clone(), out.len());
+                }
                 out.push(r);
             }
             Some(i) => {
+                let p = r.partitions.expect("a partitioned report");
                 let m = &mut out[i];
                 let mp = m.partitions.get_or_insert_with(PartitionSummary::default);
                 mp.total += p.total;
@@ -217,6 +221,90 @@ pub fn report_for(
     } else {
         r.status = Some(verdict.to_string());
     }
+    r
+}
+
+/// Counts and refresh evidence accumulated across the windows of one reported chunk.
+#[derive(Default)]
+pub(crate) struct PartitionCounts {
+    pub cached: usize,
+    pub missing: usize,
+    pub refresh: Option<RunReason>,
+    pub refreshed: bool,
+    pub stale_root: Option<String>,
+}
+
+/// The dry-run report line [`report_for`] builds for a chunk of a partitioned node's keys
+/// decided from counts instead of the keys: `run` when every key runs
+/// whatever the cache holds ([`Decision::Run`]), else `cached` keys served from cache and
+/// `missing` that run ([`Decision::Partitioned`]). `listed` is the least of the keys that run
+/// ([`key_preview`]). `step` is the node's step; the keys it holds are not read.
+pub(crate) fn report_for_keys(
+    dag: &Dag,
+    step: &barca_compile::planner::StreamStep,
+    run: Option<&RunReason>,
+    counts: &PartitionCounts,
+    listed: Vec<String>,
+) -> StepReport {
+    let PartitionCounts {
+        cached, missing, ..
+    } = counts;
+    let (cached, missing) = (*cached, *missing);
+    let base_id = step.step_id.base_id();
+    let mut r = StepReport {
+        id: base_id.to_string(),
+        kind: kind_str(dag.get_node(base_id).map(|n| n.kind())),
+        env: env_report(dag, base_id),
+        undeclared_env: dag
+            .get_node(base_id)
+            .map(|n| n.undeclared_env())
+            .filter(|names| !names.is_empty()),
+        ..Default::default()
+    };
+    let verdict = match run {
+        Some(reason) => {
+            r.reason = Some(reason.code().to_string());
+            r.detail = Some(reason.detail());
+            r.partitions = Some(PartitionSummary {
+                total: missing,
+                cached: 0,
+                will_run: missing,
+                will_run_keys: listed,
+                changed: None,
+            });
+            "run"
+        }
+        None => {
+            r.partitions = Some(PartitionSummary {
+                total: cached + missing,
+                cached,
+                will_run: missing,
+                will_run_keys: listed,
+                changed: None,
+            });
+            if missing > 0 {
+                let reason = counts
+                    .refresh
+                    .as_ref()
+                    .unwrap_or(&RunReason::NotMaterialized);
+                r.reason = Some(reason.code().to_string());
+                r.detail = Some(reason.detail());
+            }
+            match (cached == 0, missing == 0) {
+                (_, true) => StepStatus::Cached.as_str(),
+                (true, false) => "run",
+                (false, false) => StepStatus::Partial.as_str(),
+            }
+        }
+    };
+    if counts.refreshed && missing == 0 {
+        r.reason = Some("refreshed_by_this_run".to_string());
+        r.detail = Some(super::Held::RefreshedByThisRun.detail().to_string());
+    }
+    if let Some(root) = &counts.stale_root {
+        r.warning = Some(stale_warning(base_id, root, true));
+    }
+    r.action = Some(verdict.to_string());
     r
 }
 

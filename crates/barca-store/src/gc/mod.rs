@@ -276,19 +276,59 @@ struct EnvDb {
     db_path: String,
     /// The artifact store's layout, when it is separate from the local artifact directory.
     layout: Option<ArtifactLayout>,
-    /// The environment's configuration resolves, and it has no separate artifact store and no
-    /// server ([`local_only`]): its results are files of this machine only, which a pack pass
-    /// may move ([`packs`]).
-    local_only: bool,
+    /// What a pack pass may move in it ([`packs`]), when its configuration resolves.
+    packing: Packing,
 }
 
-/// Whether an environment's results are files of this machine only, which a pack pass may
-/// move: it has no separate artifact store, and no server is configured for it (`[server] url`
-/// or `BARCA_SERVER`), whose ledger records results by the location of one object each. What
-/// the configuration says decides, not whether this command attached the ledger: `barca gc`
-/// never does.
-fn local_only(cfg: &ResolvedConfig) -> bool {
-    !cfg.remote_artifacts() && cfg.server_url.is_none() && cfg.ledger.is_none()
+/// What a pack pass ([`packs`]) may move in an environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Packing {
+    /// Nothing: the configuration does not resolve, or a server is configured without a store
+    /// (its ledger then records paths of the server's own disk).
+    No,
+    /// The results themselves: the environment has no separate artifact store and no server,
+    /// so a result is a file of this machine only, and its row is pointed at its place in a
+    /// pack.
+    Rows,
+    /// The local copies of results recorded in a separate artifact store, with or without a
+    /// server: the rows keep the store location of one object per result (what the ledger, the
+    /// backups and other machines read), and the place of a packed copy is kept in
+    /// `mirror_packs`.
+    Mirror,
+}
+
+/// [`Packing`] of an environment, from its configuration: what it says decides, not whether
+/// this command attached the ledger (`barca gc` never does). `mirror` is whether the local
+/// artifact directory of an environment with a store could be resolved.
+fn packing(cfg: &ResolvedConfig, mirror: bool) -> Packing {
+    if cfg.remote_artifacts() {
+        if mirror { Packing::Mirror } else { Packing::No }
+    } else if cfg.server_url.is_none() && cfg.ledger.is_none() {
+        Packing::Rows
+    } else {
+        Packing::No
+    }
+}
+
+/// The layout of an environment with a separate artifact store: its local artifact directory
+/// (which must be there) and the store root.
+fn store_layout(project: &Project, cfg: &ResolvedConfig) -> Option<ArtifactLayout> {
+    if !cfg.remote_artifacts() {
+        return None;
+    }
+    let local = std::fs::canonicalize(project.root.join(&cfg.local_artifact_dir)).ok()?;
+    Some(ArtifactLayout::new(local, &cfg.artifact_root))
+}
+
+impl EnvDb {
+    /// With a store, the local artifact directory, below which the places of packed local
+    /// copies are recorded (`barca_db::db::mirror_packs`); empty without one.
+    pub(super) fn mirror_root(&self) -> String {
+        self.layout
+            .as_ref()
+            .map(|l| l.local_root().to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
 }
 
 /// Every environment with a metadata DB under `.barca/`. An empty `metadata.db` records no
@@ -316,19 +356,15 @@ fn envs(project: &Project) -> Vec<EnvDb> {
         .map(|env| {
             let local = barca_model::layout::env_local_paths(&env);
             let resolved = barca_model::config::resolve_in(Some(&env), &project.root).ok();
-            let local_only = resolved.as_ref().is_some_and(local_only);
-            let layout = resolved
-                .filter(|cfg| cfg.remote_artifacts())
-                .and_then(|cfg| {
-                    let local =
-                        std::fs::canonicalize(project.root.join(&cfg.local_artifact_dir)).ok()?;
-                    Some(ArtifactLayout::new(local, &cfg.artifact_root))
-                });
+            let layout = resolved.as_ref().and_then(|cfg| store_layout(project, cfg));
+            let packing = resolved
+                .as_ref()
+                .map_or(Packing::No, |cfg| packing(cfg, layout.is_some()));
             EnvDb {
                 db_path: project.root.join(local.db_path).display().to_string(),
                 env,
                 layout,
-                local_only,
+                packing,
             }
         })
         .collect()
@@ -1290,10 +1326,15 @@ async fn rows_of(
 ) -> Result<(Vec<plan::Row>, u64), BarcaError> {
     let failed = |e| BarcaError::Db(format!("failed to read {}: {e}", env.db_path));
     let recorded = recorded_bytes(&env.db_path).await?;
+    let mirror_root = env.mirror_root();
     let raw = scan(
         &env.db_path,
+        // The last column: with a store, where this machine packed its copy of the result
+        // (`barca_db::db::mirror_packs`), when the copy is the bytes the row records.
         "node_id, run_hash, COALESCE(artifact_path, ''), COALESCE(created_at, ''), \
-         last_read_at, output_hash IS NOT NULL, evicted_at IS NOT NULL",
+         last_read_at, output_hash IS NOT NULL, evicted_at IS NOT NULL, \
+         (SELECT p.place FROM mirror_packs p WHERE p.store_path = artifact_path \
+          AND p.sha256 = output_hash)",
         "status = 'success'",
         |row| {
             Ok((
@@ -1305,6 +1346,7 @@ async fn rows_of(
                 row.get::<String>(5).ok(),
                 row.get::<i64>(6).unwrap_or(0) != 0,
                 row.get::<i64>(7).unwrap_or(0) != 0,
+                row.get::<String>(8).ok().filter(|p| !p.is_empty()),
             ))
         },
     )
@@ -1312,16 +1354,45 @@ async fn rows_of(
     let rows = raw
         .into_iter()
         .map(
-            |(id, node_id, run_hash, recorded, created_at, last_read_at, digest, evicted)| {
+            |(
+                id,
+                node_id,
+                run_hash,
+                recorded,
+                created_at,
+                last_read_at,
+                digest,
+                evicted,
+                mirror_place,
+            )| {
                 let (file, store_held) = local_file(project, env, &recorded, digest);
                 let seen = file
                     .as_ref()
                     .and_then(|f| walked.and_then(|w| w.get(&project.key(f))).copied());
+                // With a store, a local copy that is a file is evicted as that file, also when
+                // a packed copy is there too (a pass was killed before it removed the file, or
+                // the result was fetched again): both go, the packed one with its entry.
+                let loose_copy = mirror_place.is_some()
+                    && (seen.is_some() || file.as_ref().is_some_and(|f| f.is_file()));
+                let place = match mirror_place
+                    .and_then(|p| barca_db::db::mirror_packs::absolute(&mirror_root, &p))
+                {
+                    Some(place) => Some(place),
+                    None => barca_model::packs::is_packed(&recorded).then(|| recorded.clone()),
+                };
+                let file = match (&place, loose_copy) {
+                    (Some(place), false) => project.owned(Path::new(place)),
+                    _ => file,
+                };
                 // A packed result (`barca_model::packs`) is a range of its pack. Its row's
                 // `file` is the range's own path, which no file has: evicting it deletes
                 // nothing and marks the row, and [`packs::reclaim`] gives the space back. It is
                 // there while its pack holds the range and the row is not marked evicted.
-                let packed = barca_model::packs::packed(&recorded).map(|range| {
+                let range = place
+                    .as_deref()
+                    .filter(|_| !loose_copy)
+                    .and_then(barca_model::packs::packed);
+                let packed = range.map(|range| {
                     let pack = project.owned(Path::new(range.pack));
                     let held = pack
                         .as_ref()
@@ -1358,6 +1429,7 @@ async fn rows_of(
                     node_id,
                     run_hash,
                     recorded,
+                    place,
                     file,
                     bytes,
                     present,
@@ -1430,6 +1502,15 @@ async fn named_of(project: &Project, env: &EnvDb) -> Result<Option<Vec<PathBuf>>
                 return Ok(None);
             }
             None => {}
+        }
+    }
+    // With a store, the packs that hold a packed local copy (`mirror_packs`): named while any
+    // entry names a range of them.
+    if env.layout.is_some() {
+        for pack in barca_db::db::mirror_packs::packs_in(&env.db_path, &env.mirror_root()).await {
+            if let Some(pack) = project.owned(Path::new(&pack)) {
+                out.push(project.key(&pack));
+            }
         }
     }
     Ok(Some(out))
@@ -1575,6 +1656,9 @@ async fn survey(project: &Project, envs: &[EnvDb]) -> Result<Survey, BarcaError>
 pub struct Own {
     pub recorded: HashSet<String>,
     pub run_hashes: HashSet<String>,
+    /// More of both, listed only by a check that finds `.barca/` over its limit and is about
+    /// to choose what to evict ([`OwnResults`]).
+    pub results: Option<OwnResults>,
     /// Current results proven fresh without materializing each key's cache state.
     pub nodes: HashSet<String>,
     pub manual: HashSet<String>,
@@ -1582,6 +1666,35 @@ pub struct Own {
     /// store. Its check is skipped when the last check, under the same limit, found the cache
     /// under it (`State::checked_size`).
     pub wrote_nothing: bool,
+}
+
+/// The recorded paths and the run hashes of a command's results, listed when asked: a run of
+/// 400,000 keys made a second copy of every path and run hash it held, at its end, for a check
+/// that reads them only when `.barca/` is over its limit (#655).
+#[derive(Clone)]
+pub struct OwnResults(std::sync::Arc<dyn Fn() -> OwnListed + Send + Sync>);
+
+/// What [`OwnResults`] lists: recorded paths, and run hashes.
+#[derive(Debug, Default)]
+pub struct OwnListed {
+    pub recorded: Vec<String>,
+    pub run_hashes: Vec<String>,
+}
+
+impl OwnResults {
+    pub fn new(list: impl Fn() -> OwnListed + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(list))
+    }
+
+    fn list(&self) -> OwnListed {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for OwnResults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnResults(..)")
+    }
 }
 
 /// How gc reads the `freshness=Manual` nodes of a project: from the project root and the
@@ -1708,7 +1821,18 @@ async fn protections(
     };
     let manual = manual(&project.root, &named_files(rows));
     let paused = paused_nodes(envs).await;
-    let recorded: HashSet<String> = own.recorded.iter().cloned().chain(pending).collect();
+    let listed = own
+        .results
+        .as_ref()
+        .map(OwnResults::list)
+        .unwrap_or_default();
+    let recorded: HashSet<String> = own
+        .recorded
+        .iter()
+        .cloned()
+        .chain(listed.recorded)
+        .chain(pending)
+        .collect();
     // The same, as files: a file this command read may be one no row of this machine names (a
     // server ledger hit fetched from the store).
     let mut paths = HashSet::new();
@@ -1734,6 +1858,7 @@ async fn protections(
         run_hashes: own
             .run_hashes
             .iter()
+            .chain(&listed.run_hashes)
             .chain(&pinned.run_hashes)
             .chain(&user_pins)
             .cloned()
@@ -1844,6 +1969,11 @@ async fn mark_evicted(db_path: &str, paths: &[&str]) {
                 .await
                 .map_err(|e| BarcaError::Db(format!("failed to mark an eviction: {e}")))?;
         }
+        // With a store: an evicted result has no local copy, packed or not. Its range in the
+        // pack is dead from here, and a later fetch from the store puts a file back.
+        barca_db::db::mirror_packs::remove(&conn, paths)
+            .await
+            .map_err(|e| BarcaError::Db(format!("failed to mark an eviction: {e}")))?;
         Ok(())
     })
     .await;
@@ -1984,10 +2114,14 @@ async fn pack_after(cfg: &ResolvedConfig, own: &Own, pin: Option<&Pin>) {
             .display()
             .to_string(),
         env: cfg.env.clone(),
-        layout: None,
-        local_only: local_only(cfg),
+        layout: store_layout(&project, cfg),
+        packing: Packing::No,
     };
-    if !env.local_only {
+    let env = EnvDb {
+        packing: packing(cfg, env.layout.is_some()),
+        ..env
+    };
+    if env.packing == Packing::No {
         return;
     }
     let started = Instant::now();
@@ -2452,6 +2586,7 @@ async fn check_in(
             own_pin,
             settle: packs::SETTLE,
             deadline: packs::within(AFTER_COMMAND_BUDGET),
+            duplicated: Default::default(),
         };
         let touched = packs::packs_of_evictions(&done.evicted);
         let rest = named.difference(&touched).cloned().collect();
@@ -2829,13 +2964,34 @@ async fn gc_in(
             return Err(BarcaError::Cancelled);
         }
     }
+    // With a store: forget the packed local copies nothing reads any more (their results were
+    // recorded again with other bytes, or their rows are gone), so that their packs are seen
+    // as what they are below; and those whose pack is not on this machine (a database
+    // restored from a backup another machine took), so that their results are packed again
+    // once they have been fetched.
+    if !opts.dry_run {
+        for env in envs.iter().filter(|e| e.packing == Packing::Mirror) {
+            let root = env.mirror_root();
+            let pruned = with_db(&env.db_path, async |conn| {
+                let failed = |e| BarcaError::Db(format!("failed to read {}: {e}", env.db_path));
+                use barca_db::db::mirror_packs;
+                mirror_packs::prune(conn).await.map_err(failed)?;
+                for pack in mirror_packs::packs(conn, &root).await.map_err(failed)? {
+                    if !Path::new(&pack).is_file() {
+                        mirror_packs::remove_of_pack(conn, &root, &pack)
+                            .await
+                            .map_err(failed)?;
+                    }
+                }
+                Ok(())
+            })
+            .await;
+            if let Err(e) = pruned {
+                barca_model::errln!("[barca] warning: {e}");
+            }
+        }
+    }
     let mut packed = GcPacks::default();
-    let pass = packs::Pass {
-        project,
-        own_pin: None,
-        settle: Duration::ZERO,
-        deadline: None,
-    };
     let empty = || Survey {
         total: 0,
         rows: Vec::new(),
@@ -2847,6 +3003,13 @@ async fn gc_in(
         survey(project, &envs).await?
     } else {
         empty()
+    };
+    let pass = packs::Pass {
+        project,
+        own_pin: None,
+        settle: Duration::ZERO,
+        deadline: None,
+        duplicated: packs::duplicated(&survey.rows),
     };
     // With something to evict for space, evicting comes first: a pack is written before the
     // files it replaces are deleted, so packing needs space before it gives any back. With

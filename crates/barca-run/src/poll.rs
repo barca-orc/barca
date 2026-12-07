@@ -4,7 +4,7 @@
 //! readers out of date. A dry run that only assumes each sensor's recorded value cannot say
 //! whether an asset below a sensor is up to date. This runs the sensors' functions on workers,
 //! as a run does, and hands what they returned to the prediction
-//! ([`barca_decide::predict::PollSensors`]), which keeps it in memory.
+//! ([`barca_decide::predict::PollSensors`]), which replays observations from temporary storage if prediction retries.
 //!
 //! Nothing a run records is touched, because none of it is opened here: there is no step
 //! recorder, no run row, no log rows, no cost estimates, no read stamps, no transfer helper,
@@ -80,6 +80,7 @@ impl SensorPoller {
             agent_mode: false,
             upload_snapshot_prefix: None,
             sink_staging: None,
+            process_memory_budget: self.cfg.process_memory_budget,
             sink_staging_budget: None,
         };
         let mut runtimes = barca_engine::runtime::Runtimes::new(sizing.pool_size);
@@ -193,6 +194,11 @@ impl SensorPoller {
                 }
             }
         }
+        // The poller lives across windows, but no completed exact-key estimate is needed
+        // again. Keep only its aggregate sibling prior for scheduling the next window.
+        running
+            .cost
+            .take_finished(polled.keys().map(String::as_str));
         if let Err(error) = ended
             && !polled.values().any(Result::is_err)
         {

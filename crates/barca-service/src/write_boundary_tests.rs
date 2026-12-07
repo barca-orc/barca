@@ -18,6 +18,34 @@ const OWNERS: &[&str] = &["barca-db/src/db/", "sql/"];
 /// Files that still write outside an owner, or whose matches are not SQL, each with why.
 const ALLOWED: &[(&str, &str)] = &[
     (
+        "barca-store/src/pins/snapshot.rs",
+        "Reads metadata through db::visit_pins; SQL writes only its own private TempDir pin roster and first chosen artifact references",
+    ),
+    (
+        "barca-store/src/source_domain/selection.rs",
+        "Private TempDir selected ordinal positions only; accepts no metadata path or connection",
+    ),
+    (
+        "barca-store/src/ledger/replay.rs",
+        "Private TempDir ledger answers for read-only prediction windows; no project metadata or recoverable state",
+    ),
+    (
+        "barca-store/src/run_outputs.rs",
+        "Writes completed outputs to a private TempDir and accepts no metadata path or connection",
+    ),
+    (
+        "barca-store/src/poll_replay.rs",
+        "Writes only its own disposable observations.db: constructs a private TempDir and accepts no metadata path or connection",
+    ),
+    (
+        "barca-store/src/sorted_tokens.rs",
+        "Writes only its own disposable tokens.db: constructs a private TempDir and accepts no metadata path or connection",
+    ),
+    (
+        "barca-store/src/source_index.rs",
+        "Writes only its own disposable keys.db: constructs a private TempDir and accepts no metadata path or connection",
+    ),
+    (
         "barca-cli/src/client/pins.rs",
         "`DELETE {path}` names an HTTP request to a server, not SQL",
     ),

@@ -343,3 +343,90 @@ fn sensor_output_reaches_partitioned_consumers_and_fan_ins() {
         |o: &HashMap<String, String>| compute_run_hash("d", None, ["p"].iter(), &hashes, o, None);
     assert_ne!(fan_in(&out("p[k=a]", "1")), fan_in(&HashMap::new()));
 }
+
+#[test]
+fn disk_fan_in_hashes_match_all_held_hashes_with_mixed_inputs_and_lookup_precedence() {
+    let dag = Dag::from_parts(barca_model::dag::DagParts {
+        nodes: vec![],
+        edges: vec![],
+        groups: vec![],
+        cannot_run: HashMap::new(),
+    })
+    .unwrap();
+    let first = [
+        ("a[k=z]".to_string(), [2; 32]),
+        ("a[k=a]".to_string(), [1; 32]),
+        ("a[k=a[]".to_string(), [2; 32]),
+    ];
+    let second = [
+        ("b[k=z]".to_string(), [3; 32]),
+        ("b[k=y]".to_string(), [0; 32]),
+    ];
+    let mut state = DecideState::default();
+    state.run_hashes.insert("plain".into(), "00".into());
+    state.sensor_outputs.insert("plain".into(), "ff".into());
+    state.hold_fan_in(
+        "a".into(),
+        barca_store::sorted_tokens::SortedTokens::build(first.iter().cloned().map(Ok)).unwrap(),
+    );
+    state.hold_fan_in(
+        "b".into(),
+        barca_store::sorted_tokens::SortedTokens::build(second.iter().cloned().map(Ok)).unwrap(),
+    );
+    let mut all = state.run_hashes.clone();
+    all.extend(
+        first
+            .iter()
+            .chain(&second)
+            .map(|(id, digest)| (id.clone(), barca_model::hash::hex(digest))),
+    );
+    let inputs = ["a", "plain", "b", "a"];
+    let extra = vec!["extra".to_string(), "00+value".to_string()];
+    for partition in [None, Some("k=z"), Some("k=missing")] {
+        if partition == Some("k=z") {
+            // A real window holds every aligned upstream before computing its hashes.
+            state.hold_hash("a[k=z]".into(), barca_model::hash::hex(&[2; 32]));
+            state.hold_hash("b[k=z]".into(), barca_model::hash::hex(&[3; 32]));
+        }
+        let expected = compute_run_hash_with(
+            "definition",
+            partition,
+            inputs.iter(),
+            &all,
+            &state.sensor_outputs,
+            Some("env"),
+            extra.clone(),
+            Some(&dag),
+        );
+        assert_eq!(
+            state
+                .compute_hash(
+                    "definition",
+                    partition,
+                    inputs.iter(),
+                    Some("env"),
+                    extra.clone(),
+                    &dag
+                )
+                .unwrap(),
+            expected
+        );
+    }
+    state.run_hashes.insert("a".into(), "direct".into());
+    all.insert("a".into(), "direct".into());
+    assert_eq!(
+        state
+            .compute_hash("definition", None, inputs.iter(), None, vec![], &dag)
+            .unwrap(),
+        compute_run_hash_with(
+            "definition",
+            None,
+            inputs.iter(),
+            &all,
+            &state.sensor_outputs,
+            None,
+            vec![],
+            Some(&dag)
+        )
+    );
+}

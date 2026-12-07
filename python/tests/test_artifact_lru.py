@@ -64,6 +64,25 @@ def _run_step(project, monkeypatch, body, function_name, art_dir, lru, **step_fi
     raise AssertionError(f"step {step['node_id']} wrote no artifact under {art_dir}")
 
 
+def test_worker_drops_recoverable_values_under_process_memory_pressure(project, monkeypatch):
+    lru = _ArtifactLRU()
+    lru.put("earlier", 17, size_bytes=2)
+    monkeypatch.setattr(_worker, "_KEYED_SOURCES", {"earlier": {"k": 17}})
+    monkeypatch.setattr(_worker, "_WORKER_CACHE_RSS_BYTES", 1)
+    path = _run_step(project, monkeypatch, "def first(): return 42", "first", str(project), lru)
+
+    assert not _worker._KEYED_SOURCES
+    assert lru.get("earlier") is None
+    assert lru.read(path) == 42
+    assert lru.get(path) is None
+
+    monkeypatch.setattr(_worker, "_WORKER_CACHE_RSS_BYTES", 10**15)
+    next_path = _run_step(
+        project, monkeypatch, "def second(): return 7", "second", str(project), lru
+    )
+    assert lru.get(next_path) == 7
+
+
 # ─── Isolation: polars ────────────────────────────────────────────────────────
 
 

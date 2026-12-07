@@ -1,0 +1,1788 @@
+{
+  "date": "2026-12-06",
+  "baseline": {
+    "source_commit": "95ee2a81fb118a32db6343ff8bc3718ea9784b71",
+    "binary_sha256": "bfbba1a0613c4d78cdd2fd7265b579bd87431889abc2bba5712d79976ffb7dcb"
+  },
+  "streamed": {
+    "source_commit": "cb8d0ef7de341caa7118650507a19184a81487c9",
+    "binary_sha256": "690cf40e54147ab6c7f701a9031cc46012253c1be318589e906cf2c11730564e"
+  },
+  "method": {
+    "generator": "benchmarks/scale/generate.py partitions --keys 100000 --batch 1000",
+    "keys": 100000,
+    "steps": 200001,
+    "profile": "fast",
+    "pool": 4,
+    "max_size": "off",
+    "pack_small": false,
+    "store": false,
+    "priority": "ionice -c3 nice -n10",
+    "orders": [
+      [
+        "retained",
+        "streamed"
+      ],
+      [
+        "streamed",
+        "retained"
+      ],
+      [
+        "retained",
+        "streamed"
+      ]
+    ],
+    "phases": "Remove only owned project .barca before each cold run; immediately follow each cold run with get second pipeline.py --json --refresh-all. No global OS cache flush. No other task builds/tests were running during primary measurements; read-only Grok reviews started during the run.",
+    "followups": "After the last refresh, three unchanged runs and one one-key source-version bump per binary against the compatible state format."
+  },
+  "samples": [
+    {
+      "wall_s": 27.453,
+      "coordinator_peak_mib": 570.3,
+      "tree_peak_mib": 758.6,
+      "load": 2.7,
+      "coordinator_cpu_s": 31.696,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 21.651954952,
+      "metadata_seconds": 12.615275261,
+      "timings": {
+        "backup_seconds": 4.7369000000685446e-05,
+        "plan_seconds": 0.001817201,
+        "publish_seconds": 0.00430974300000031,
+        "record_seconds": 5.1232337239999985,
+        "sensor_seconds": 0.08041831664741039,
+        "sensors": 1,
+        "start_seconds": 0.015458047999999999,
+        "steps_seconds": 21.630313722
+      },
+      "outside_steps_s": 5.823,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.002,
+        "load_seconds": 1.407,
+        "compute_seconds": 0.147,
+        "split_seconds": 0.042,
+        "write_seconds": 18.066
+      },
+      "label": "retained",
+      "pair": 1,
+      "phase": "cold",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          200000
+        ]
+      ]
+    },
+    {
+      "wall_s": 31.287,
+      "coordinator_peak_mib": 612.5,
+      "tree_peak_mib": 800.9,
+      "load": 3.2,
+      "coordinator_cpu_s": 38.944,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 24.87627054,
+      "metadata_seconds": 15.656553156000001,
+      "timings": {
+        "backup_seconds": 4.64989999997556e-05,
+        "plan_seconds": 0.00185451,
+        "publish_seconds": 0.004982204000000934,
+        "record_seconds": 5.747608363999998,
+        "sensor_seconds": 0.10244296677410603,
+        "sensors": 1,
+        "start_seconds": 1.9928373959999999,
+        "steps_seconds": 22.869648669
+      },
+      "outside_steps_s": 8.417,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.455,
+        "compute_seconds": 0.133,
+        "split_seconds": 0.044,
+        "write_seconds": 25.73
+      },
+      "label": "retained",
+      "pair": 1,
+      "phase": "refresh",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          7
+        ],
+        [
+          2,
+          199993
+        ]
+      ]
+    },
+    {
+      "wall_s": 24.715,
+      "coordinator_peak_mib": 532.5,
+      "tree_peak_mib": 720.3,
+      "load": 3.2,
+      "coordinator_cpu_s": 32.572,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 22.521003402,
+      "metadata_seconds": 10.272956983,
+      "timings": {
+        "backup_seconds": 4.84689999993293e-05,
+        "plan_seconds": 0.001151929,
+        "publish_seconds": 0.005059681999998844,
+        "record_seconds": 1.6909030370000018,
+        "sensor_seconds": 0.08000448904931545,
+        "sensors": 1,
+        "start_seconds": 0.093060503,
+        "steps_seconds": 22.335134449
+      },
+      "outside_steps_s": 2.38,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.432,
+        "compute_seconds": 0.149,
+        "split_seconds": 0.043,
+        "write_seconds": 18.214
+      },
+      "label": "streamed",
+      "pair": 1,
+      "phase": "cold",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          200000
+        ]
+      ]
+    },
+    {
+      "wall_s": 29.183,
+      "coordinator_peak_mib": 611.0,
+      "tree_peak_mib": 797.5,
+      "load": 3.4,
+      "coordinator_cpu_s": 38.726,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 24.553493388,
+      "metadata_seconds": 14.981124147000001,
+      "timings": {
+        "backup_seconds": 5.095899999929543e-05,
+        "plan_seconds": 0.001285045,
+        "publish_seconds": 0.004300802999999576,
+        "record_seconds": 4.049454424,
+        "sensor_seconds": 0.10754433926194906,
+        "sensors": 1,
+        "start_seconds": 1.3226821340000001,
+        "steps_seconds": 23.216057466
+      },
+      "outside_steps_s": 5.967,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.491,
+        "compute_seconds": 0.125,
+        "split_seconds": 0.041,
+        "write_seconds": 25.788
+      },
+      "label": "streamed",
+      "pair": 1,
+      "phase": "refresh",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          9
+        ],
+        [
+          2,
+          199991
+        ]
+      ]
+    },
+    {
+      "wall_s": 26.266,
+      "coordinator_peak_mib": 537.1,
+      "tree_peak_mib": 719.9,
+      "load": 4.4,
+      "coordinator_cpu_s": 33.962,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 23.735684061,
+      "metadata_seconds": 10.927146671,
+      "timings": {
+        "backup_seconds": 4.725799999860669e-05,
+        "plan_seconds": 0.000924415,
+        "publish_seconds": 0.0036607199999991735,
+        "record_seconds": 1.9470795840000008,
+        "sensor_seconds": 0.07435014471411705,
+        "sensors": 1,
+        "start_seconds": 0.530622275,
+        "steps_seconds": 23.193145911000002
+      },
+      "outside_steps_s": 3.073,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.403,
+        "compute_seconds": 0.156,
+        "split_seconds": 0.042,
+        "write_seconds": 17.912
+      },
+      "label": "streamed",
+      "pair": 2,
+      "phase": "cold",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          200000
+        ]
+      ]
+    },
+    {
+      "wall_s": 31.054,
+      "coordinator_peak_mib": 593.1,
+      "tree_peak_mib": 780.7,
+      "load": 4.2,
+      "coordinator_cpu_s": 37.872,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 23.457517164,
+      "metadata_seconds": 17.650108687,
+      "timings": {
+        "backup_seconds": 4.415899999798967e-05,
+        "plan_seconds": 0.001588097,
+        "publish_seconds": 0.004940695000001938,
+        "record_seconds": 7.024918695,
+        "sensor_seconds": 0.11246627476066351,
+        "sensors": 1,
+        "start_seconds": 1.684392345,
+        "steps_seconds": 21.719766444
+      },
+      "outside_steps_s": 9.334,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.46,
+        "compute_seconds": 0.091,
+        "split_seconds": 0.039,
+        "write_seconds": 27.073
+      },
+      "label": "streamed",
+      "pair": 2,
+      "phase": "refresh",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          9
+        ],
+        [
+          2,
+          199991
+        ]
+      ]
+    },
+    {
+      "wall_s": 28.152,
+      "coordinator_peak_mib": 570.7,
+      "tree_peak_mib": 757.7,
+      "load": 4.3,
+      "coordinator_cpu_s": 35.243,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 24.479979152,
+      "metadata_seconds": 10.851354362,
+      "timings": {
+        "backup_seconds": 4.3578999999738244e-05,
+        "plan_seconds": 0.001425881,
+        "publish_seconds": 0.0038731639999980416,
+        "record_seconds": 2.957705185000002,
+        "sensor_seconds": 0.07735899090766907,
+        "sensors": 1,
+        "start_seconds": 0.305333077,
+        "steps_seconds": 24.169085417
+      },
+      "outside_steps_s": 3.983,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.002,
+        "load_seconds": 1.477,
+        "compute_seconds": 0.135,
+        "split_seconds": 0.045,
+        "write_seconds": 19.275
+      },
+      "label": "retained",
+      "pair": 2,
+      "phase": "cold",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          200000
+        ]
+      ]
+    },
+    {
+      "wall_s": 30.555,
+      "coordinator_peak_mib": 608.5,
+      "tree_peak_mib": 795.7,
+      "load": 4.6,
+      "coordinator_cpu_s": 39.188,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 25.13082771,
+      "metadata_seconds": 15.026009804,
+      "timings": {
+        "backup_seconds": 4.750800000152822e-05,
+        "plan_seconds": 0.002111442,
+        "publish_seconds": 0.003943122999999105,
+        "record_seconds": 4.7172135520000005,
+        "sensor_seconds": 0.1103232828900218,
+        "sensors": 1,
+        "start_seconds": 1.5921938180000001,
+        "steps_seconds": 23.53248513
+      },
+      "outside_steps_s": 7.023,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.459,
+        "compute_seconds": 0.116,
+        "split_seconds": 0.041,
+        "write_seconds": 26.67
+      },
+      "label": "retained",
+      "pair": 2,
+      "phase": "refresh",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          8
+        ],
+        [
+          2,
+          199992
+        ]
+      ]
+    },
+    {
+      "wall_s": 26.635,
+      "coordinator_peak_mib": 547.2,
+      "tree_peak_mib": 732.3,
+      "load": 4.7,
+      "coordinator_cpu_s": 33.875,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 23.388901714,
+      "metadata_seconds": 10.63391132,
+      "timings": {
+        "backup_seconds": 4.549899999872764e-05,
+        "plan_seconds": 0.001272445,
+        "publish_seconds": 0.006267738999998329,
+        "record_seconds": 2.5147754890000016,
+        "sensor_seconds": 0.0764412758871913,
+        "sensors": 1,
+        "start_seconds": 0.075125682,
+        "steps_seconds": 23.30615636
+      },
+      "outside_steps_s": 3.329,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.002,
+        "load_seconds": 1.485,
+        "compute_seconds": 0.102,
+        "split_seconds": 0.043,
+        "write_seconds": 19.39
+      },
+      "label": "retained",
+      "pair": 3,
+      "phase": "cold",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          200000
+        ]
+      ]
+    },
+    {
+      "wall_s": 32.171,
+      "coordinator_peak_mib": 611.0,
+      "tree_peak_mib": 795.4,
+      "load": 5.4,
+      "coordinator_cpu_s": 40.722,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 25.512946964,
+      "metadata_seconds": 16.142217802,
+      "timings": {
+        "backup_seconds": 4.86289999983569e-05,
+        "plan_seconds": 0.001376413,
+        "publish_seconds": 0.005976456999999158,
+        "record_seconds": 5.954395677000001,
+        "sensor_seconds": 0.10575621668249369,
+        "sensors": 1,
+        "start_seconds": 1.374345296,
+        "steps_seconds": 24.126529077
+      },
+      "outside_steps_s": 8.044,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.488,
+        "compute_seconds": 0.115,
+        "split_seconds": 0.04,
+        "write_seconds": 27.212
+      },
+      "label": "retained",
+      "pair": 3,
+      "phase": "refresh",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          8
+        ],
+        [
+          2,
+          199992
+        ]
+      ]
+    },
+    {
+      "wall_s": 25.66,
+      "coordinator_peak_mib": 524.3,
+      "tree_peak_mib": 712.9,
+      "load": 4.9,
+      "coordinator_cpu_s": 33.581,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 23.326123076000002,
+      "metadata_seconds": 10.893418598,
+      "timings": {
+        "backup_seconds": 4.626899999848888e-05,
+        "plan_seconds": 0.001342704,
+        "publish_seconds": 0.0053699139999991985,
+        "record_seconds": 1.7156480619999996,
+        "sensor_seconds": 0.07287992257624865,
+        "sensors": 1,
+        "start_seconds": 0.076424376,
+        "steps_seconds": 23.239618084
+      },
+      "outside_steps_s": 2.42,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.48,
+        "compute_seconds": 0.123,
+        "split_seconds": 0.042,
+        "write_seconds": 19.181
+      },
+      "label": "streamed",
+      "pair": 3,
+      "phase": "cold",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          200000
+        ]
+      ]
+    },
+    {
+      "wall_s": 36.294,
+      "coordinator_peak_mib": 604.9,
+      "tree_peak_mib": 771.1,
+      "load": 6.1,
+      "coordinator_cpu_s": 39.14,
+      "steps_executed": 200001,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 24.54166536,
+      "metadata_seconds": 22.178494723,
+      "timings": {
+        "backup_seconds": 5.18090000056759e-05,
+        "plan_seconds": 0.00109644,
+        "publish_seconds": 0.00466184299999739,
+        "record_seconds": 11.159112489999998,
+        "sensor_seconds": 0.11446706112474203,
+        "sensors": 1,
+        "start_seconds": 1.581742392,
+        "steps_seconds": 22.939566623
+      },
+      "outside_steps_s": 13.354,
+      "batch_execution": {
+        "calls": 200,
+        "keys": 200000,
+        "import_seconds": 0.001,
+        "load_seconds": 1.486,
+        "compute_seconds": 0.107,
+        "split_seconds": 0.042,
+        "write_seconds": 27.019
+      },
+      "label": "streamed",
+      "pair": 3,
+      "phase": "refresh",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          7
+        ],
+        [
+          2,
+          199993
+        ]
+      ]
+    },
+    {
+      "wall_s": 7.839,
+      "coordinator_peak_mib": 531.9,
+      "tree_peak_mib": 528.3,
+      "load": 5.4,
+      "coordinator_cpu_s": 7.72,
+      "steps_executed": 1,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 5.240009991,
+      "metadata_seconds": null,
+      "timings": {
+        "backup_seconds": 4.1309000000211427e-05,
+        "plan_seconds": 0.001654904,
+        "publish_seconds": 0.002526211000000167,
+        "record_seconds": 0.10195097099999995,
+        "sensor_seconds": 0.11286269314587116,
+        "sensors": 1,
+        "start_seconds": 0.0025701900000000004,
+        "steps_seconds": 5.233158928
+      },
+      "outside_steps_s": 2.606,
+      "label": "retained",
+      "pair": 0,
+      "phase": "noop",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          7
+        ],
+        [
+          2,
+          199993
+        ]
+      ]
+    },
+    {
+      "wall_s": 0.148,
+      "coordinator_peak_mib": 18.4,
+      "tree_peak_mib": 17.3,
+      "load": 5.1,
+      "coordinator_cpu_s": 0.011,
+      "steps_executed": 1,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.140039053,
+      "metadata_seconds": null,
+      "timings": {
+        "backup_seconds": 1.129999999988085e-06,
+        "plan_seconds": 0.001230217,
+        "publish_seconds": 0.0023003970000000096,
+        "record_seconds": 0.002163351000000008,
+        "sensor_seconds": 0.10167303867638111,
+        "sensors": 1,
+        "start_seconds": 0.002061394,
+        "steps_seconds": 0.133933329
+      },
+      "outside_steps_s": 0.014,
+      "label": "retained",
+      "pair": 0,
+      "phase": "noop",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          7
+        ],
+        [
+          2,
+          199993
+        ]
+      ]
+    },
+    {
+      "wall_s": 0.154,
+      "coordinator_peak_mib": 18.0,
+      "tree_peak_mib": 17.3,
+      "load": 5.1,
+      "coordinator_cpu_s": 0.012,
+      "steps_executed": 1,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.145313569,
+      "metadata_seconds": null,
+      "timings": {
+        "backup_seconds": 9.699999999890352e-07,
+        "plan_seconds": 0.00111256,
+        "publish_seconds": 0.003551552999999985,
+        "record_seconds": 0.0020674040000000227,
+        "sensor_seconds": 0.10675846040248871,
+        "sensors": 1,
+        "start_seconds": 0.001925517,
+        "steps_seconds": 0.138492795
+      },
+      "outside_steps_s": 0.016,
+      "label": "retained",
+      "pair": 0,
+      "phase": "noop",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          7
+        ],
+        [
+          2,
+          199993
+        ]
+      ]
+    },
+    {
+      "wall_s": 0.181,
+      "coordinator_peak_mib": 18.4,
+      "tree_peak_mib": 16.7,
+      "load": 5.1,
+      "coordinator_cpu_s": 0.013,
+      "steps_executed": 3,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.17280965,
+      "metadata_seconds": 0.001657335,
+      "timings": {
+        "backup_seconds": 9.499999999995623e-07,
+        "plan_seconds": 0.001438901,
+        "publish_seconds": 0.0035216740000000024,
+        "record_seconds": 0.0036241310000000027,
+        "sensor_seconds": 0.11334673035889864,
+        "sensors": 1,
+        "start_seconds": 0.0024638430000000003,
+        "steps_seconds": 0.16526823499999999
+      },
+      "outside_steps_s": 0.016,
+      "batch_execution": {
+        "calls": 2,
+        "keys": 2,
+        "import_seconds": 0,
+        "load_seconds": 0.014,
+        "compute_seconds": 0.001,
+        "split_seconds": 0.0,
+        "write_seconds": 0.001
+      },
+      "label": "retained",
+      "pair": 0,
+      "phase": "one_key",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          6
+        ],
+        [
+          2,
+          199993
+        ],
+        [
+          3,
+          1
+        ]
+      ]
+    },
+    {
+      "wall_s": 0.149,
+      "coordinator_peak_mib": 21.0,
+      "tree_peak_mib": 19.9,
+      "load": 5.1,
+      "coordinator_cpu_s": 0.011,
+      "steps_executed": 1,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.141578021,
+      "metadata_seconds": null,
+      "timings": {
+        "backup_seconds": 1.000000000001e-06,
+        "plan_seconds": 0.000975303,
+        "publish_seconds": 0.002678497000000002,
+        "record_seconds": 0.0017374729999999894,
+        "sensor_seconds": 0.10223834495991468,
+        "sensors": 1,
+        "start_seconds": 0.0018299410000000003,
+        "steps_seconds": 0.13589722499999998
+      },
+      "outside_steps_s": 0.013,
+      "label": "streamed",
+      "pair": 0,
+      "phase": "noop",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          6
+        ],
+        [
+          2,
+          199993
+        ],
+        [
+          3,
+          1
+        ]
+      ]
+    },
+    {
+      "wall_s": 0.157,
+      "coordinator_peak_mib": 21.2,
+      "tree_peak_mib": 20.4,
+      "load": 5.1,
+      "coordinator_cpu_s": 0.012,
+      "steps_executed": 1,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.148887212,
+      "metadata_seconds": null,
+      "timings": {
+        "backup_seconds": 1.61000000001299e-06,
+        "plan_seconds": 0.001011103,
+        "publish_seconds": 0.0022925079999999987,
+        "record_seconds": 0.002097002999999986,
+        "sensor_seconds": 0.10822547879070044,
+        "sensors": 1,
+        "start_seconds": 0.002843982,
+        "steps_seconds": 0.142036678
+      },
+      "outside_steps_s": 0.015,
+      "label": "streamed",
+      "pair": 0,
+      "phase": "noop",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          6
+        ],
+        [
+          2,
+          199993
+        ],
+        [
+          3,
+          1
+        ]
+      ]
+    },
+    {
+      "wall_s": 0.175,
+      "coordinator_peak_mib": 21.7,
+      "tree_peak_mib": 20.3,
+      "load": 5.1,
+      "coordinator_cpu_s": 0.014,
+      "steps_executed": 1,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.165202997,
+      "metadata_seconds": null,
+      "timings": {
+        "backup_seconds": 1.019999999990473e-06,
+        "plan_seconds": 0.001693574,
+        "publish_seconds": 0.002540491000000006,
+        "record_seconds": 0.0027969840000000024,
+        "sensor_seconds": 0.11397305317223072,
+        "sensors": 1,
+        "start_seconds": 0.0032862310000000006,
+        "steps_seconds": 0.157531555
+      },
+      "outside_steps_s": 0.017,
+      "label": "streamed",
+      "pair": 0,
+      "phase": "noop",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          6
+        ],
+        [
+          2,
+          199993
+        ],
+        [
+          3,
+          1
+        ]
+      ]
+    },
+    {
+      "wall_s": 0.187,
+      "coordinator_peak_mib": 21.7,
+      "tree_peak_mib": 20.1,
+      "load": 5.1,
+      "coordinator_cpu_s": 0.015,
+      "steps_executed": 3,
+      "steps_cached": null,
+      "phases": 2,
+      "elapsed_seconds": 0.176845789,
+      "metadata_seconds": 0.0017931700000000002,
+      "timings": {
+        "backup_seconds": 1.0390000000082278e-06,
+        "plan_seconds": 0.001557327,
+        "publish_seconds": 0.004538505999999998,
+        "record_seconds": 0.003762247999999996,
+        "sensor_seconds": 0.10980397835373878,
+        "sensors": 1,
+        "start_seconds": 0.0026891370000000003,
+        "steps_seconds": 0.167938712
+      },
+      "outside_steps_s": 0.019,
+      "batch_execution": {
+        "calls": 2,
+        "keys": 2,
+        "import_seconds": 0,
+        "load_seconds": 0.017,
+        "compute_seconds": 0.001,
+        "split_seconds": 0.0,
+        "write_seconds": 0.0
+      },
+      "label": "streamed",
+      "pair": 0,
+      "phase": "one_key",
+      "exact_estimates": 200000,
+      "minimum_exact_samples": 1,
+      "exact_sample_histogram": [
+        [
+          1,
+          6
+        ],
+        [
+          2,
+          199992
+        ],
+        [
+          3,
+          1
+        ],
+        [
+          4,
+          1
+        ]
+      ]
+    }
+  ],
+  "summary": {
+    "cold": {
+      "retained": {
+        "coordinator_peak_mib": {
+          "median": 570.3,
+          "min": 547.2,
+          "max": 570.7
+        },
+        "wall_s": {
+          "median": 27.453,
+          "min": 26.635,
+          "max": 28.152
+        },
+        "coordinator_cpu_s": {
+          "median": 33.875,
+          "min": 31.696,
+          "max": 35.243
+        }
+      },
+      "streamed": {
+        "coordinator_peak_mib": {
+          "median": 532.5,
+          "min": 524.3,
+          "max": 537.1
+        },
+        "wall_s": {
+          "median": 25.66,
+          "min": 24.715,
+          "max": 26.266
+        },
+        "coordinator_cpu_s": {
+          "median": 33.581,
+          "min": 32.572,
+          "max": 33.962
+        }
+      }
+    },
+    "refresh": {
+      "retained": {
+        "coordinator_peak_mib": {
+          "median": 611.0,
+          "min": 608.5,
+          "max": 612.5
+        },
+        "wall_s": {
+          "median": 31.287,
+          "min": 30.555,
+          "max": 32.171
+        },
+        "coordinator_cpu_s": {
+          "median": 39.188,
+          "min": 38.944,
+          "max": 40.722
+        }
+      },
+      "streamed": {
+        "coordinator_peak_mib": {
+          "median": 604.9,
+          "min": 593.1,
+          "max": 611.0
+        },
+        "wall_s": {
+          "median": 31.054,
+          "min": 29.183,
+          "max": 36.294
+        },
+        "coordinator_cpu_s": {
+          "median": 38.726,
+          "min": 37.872,
+          "max": 39.14
+        }
+      }
+    }
+  },
+  "harness": "\"\"\"Use the scale sampler for paired bootstrap/forced-refresh and warm controls.\"\"\"\nimport hashlib,importlib.util,json,os,shutil,sqlite3,sys\nfrom pathlib import Path\nroot=Path.cwd(); project=root/'bench-tmp/stream-estimates-100000'\nspec=importlib.util.spec_from_file_location('scale_measure',root/'benchmarks/scale/measure.py'); measure=importlib.util.module_from_spec(spec);spec.loader.exec_module(measure)\nbins={'retained':root/'.venv/bin/barca-pre-stream-estimates-baseline','streamed':root/'.venv/bin/barca'}\nassert hashlib.sha256(bins['retained'].read_bytes()).hexdigest()=='bfbba1a0613c4d78cdd2fd7265b579bd87431889abc2bba5712d79976ffb7dcb'\nout=root/'bench-tmp/stream-estimates-paired.jsonl';assert not out.exists()\ndef record(label,pair,phase,flags=()):\n env=dict(os.environ,BARCA_POOL_SIZE='4',BARCA_TRACE_TIMING='1',TMPDIR='/var/tmp')\n for name in ('BARCA_SERVER','BARCA_REMOTE_URI','BARCA_ENV','BARCA_OUTPUT','BARCA_CACHE_MAX_SIZE'):env.pop(name,None)\n row=measure.run([str(bins[label]),'get','second','pipeline.py','--json',*flags],project,env,3600,4)\n assert not row.get('failed'),row\n row.update(measure.get_fields(row));doc=json.loads(row['_stdout'])\n row.pop('_stdout');row.pop('_stderr');row.update(label=label,pair=pair,phase=phase)\n assert row['steps_executed']==(1 if phase=='noop' else 3 if phase=='one_key' else 200001),row\n with sqlite3.connect(project/'.barca/metadata.db') as db:\n  row['exact_estimates'],row['minimum_exact_samples']=db.execute(\"SELECT COUNT(*),MIN(samples) FROM cost_estimates WHERE node_id != base_id\").fetchone()\n assert row['exact_estimates']==200000,row\n with sqlite3.connect(project/'.barca/metadata.db') as db:\n  row['exact_sample_histogram']=db.execute(\"SELECT samples,COUNT(*) FROM cost_estimates WHERE node_id!=base_id GROUP BY samples ORDER BY samples\").fetchall()\n assert row['minimum_exact_samples'] >= 1,row\n with out.open('a') as f:f.write(json.dumps(row)+'\\n')\n print(json.dumps(row),flush=True)\nfor pair,order in enumerate([['retained','streamed'],['streamed','retained'],['retained','streamed']],1):\n for label in order:\n  shutil.rmtree(project/'.barca',ignore_errors=True)\n  record(label,pair,'cold')\n  record(label,pair,'refresh',['--refresh-all'])\nfor label in bins:\n for _ in range(3):record(label,0,'noop')\n keys=json.loads((project/'keys.json').read_text());keys[next(iter(keys))]+=1;(project/'keys.json').write_text(json.dumps(keys))\n record(label,0,'one_key')\n",
+  "pilot_diagnostics": {
+    "invalid_refresh_flag": "{\"wall_s\": 26.65, \"coordinator_peak_mib\": 553.9, \"tree_peak_mib\": 745.5, \"load\": 2.7, \"coordinator_cpu_s\": 33.68, \"steps_executed\": 200001, \"steps_cached\": null, \"phases\": 2, \"elapsed_seconds\": 23.508429381, \"metadata_seconds\": 10.152989037000001, \"timings\": {\"backup_seconds\": 4.3318000003012e-05, \"plan_seconds\": 0.001376501, \"publish_seconds\": 0.0037076049999988925, \"record_seconds\": 2.530814434, \"sensor_seconds\": 0.07379061635583639, \"sensors\": 1, \"start_seconds\": 0.014421993, \"steps_seconds\": 23.402322638}, \"outside_steps_s\": 3.248, \"batch_execution\": {\"calls\": 200, \"keys\": 200000, \"import_seconds\": 0.002, \"load_seconds\": 1.433, \"compute_seconds\": 0.123, \"split_seconds\": 0.043, \"write_seconds\": 18.796}, \"label\": \"retained\", \"pair\": 1, \"phase\": \"cold\", \"exact_estimates\": 200000, \"minimum_exact_samples\": 1}\nTraceback (most recent call last):\n  File \"/home/mukulram/Personal/barca/.worktrees/cold-window-060/bench-tmp/compare-stream-estimates.py\", line 27, in <module>\n    record(label,pair,'refresh',['--refresh'])\n    ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/mukulram/Personal/barca/.worktrees/cold-window-060/bench-tmp/compare-stream-estimates.py\", line 13, in record\n    assert not row.get('failed'),row\n           ^^^^^^^^^^^^^^^^^^^^^\nAssertionError: {'wall_s': 0.003, 'coordinator_peak_mib': 0.7, 'tree_peak_mib': 0.0, 'load': 3.4, 'failed': 'exit 2', 'stderr_tail': ['{\"code\":2,\"error\":\"a value is required for \\'--refresh <REFRESH>\\' but none was supplied\",\"kind\":\"usage\",\"remediation\":\"For more information, try \\'--help\\'.\"}'], '_stdout': '', '_stderr': '{\"code\":2,\"error\":\"a value is required for \\'--refresh <REFRESH>\\' but none was supplied\",\"kind\":\"usage\",\"remediation\":\"For more information, try \\'--help\\'.\"}\\n'}\n",
+    "overstrong_counter_expectation": "{\"wall_s\": 26.274, \"coordinator_peak_mib\": 573.2, \"tree_peak_mib\": 758.8, \"load\": 1.9, \"coordinator_cpu_s\": 33.346, \"steps_executed\": 200001, \"steps_cached\": null, \"phases\": 2, \"elapsed_seconds\": 22.418081299, \"metadata_seconds\": 10.986574605000001, \"timings\": {\"backup_seconds\": 5.369899999863037e-05, \"plan_seconds\": 0.001404522, \"publish_seconds\": 0.003806407000002565, \"record_seconds\": 3.1481785619999982, \"sensor_seconds\": 0.07418174855411053, \"sensors\": 1, \"start_seconds\": 0.017060565, \"steps_seconds\": 22.391256659}, \"outside_steps_s\": 3.883, \"batch_execution\": {\"calls\": 200, \"keys\": 200000, \"import_seconds\": 0.001, \"load_seconds\": 1.425, \"compute_seconds\": 0.098, \"split_seconds\": 0.038, \"write_seconds\": 18.583}, \"label\": \"retained\", \"pair\": 1, \"phase\": \"cold\", \"exact_estimates\": 200000, \"minimum_exact_samples\": 1}\nTraceback (most recent call last):\n  File \"/home/mukulram/Personal/barca/.worktrees/cold-window-060/bench-tmp/compare-stream-estimates.py\", line 27, in <module>\n    record(label,pair,'refresh',['--refresh-all'])\n    ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/mukulram/Personal/barca/.worktrees/cold-window-060/bench-tmp/compare-stream-estimates.py\", line 20, in record\n    assert row['minimum_exact_samples'] >= (2 if phase=='refresh' else 1),row\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: {'wall_s': 31.383, 'coordinator_peak_mib': 606.9, 'tree_peak_mib': 792.0, 'load': 2.9, 'coordinator_cpu_s': 39.8, 'steps_executed': 200001, 'steps_cached': None, 'phases': 2, 'elapsed_seconds': 24.59415257, 'metadata_seconds': 16.353005018, 'timings': {'backup_seconds': 4.874900000118032e-05, 'plan_seconds': 0.001638336, 'publish_seconds': 0.005066871999996891, 'record_seconds': 6.109656115, 'sensor_seconds': 0.1086173290386796, 'sensors': 1, 'start_seconds': 1.662710185, 'steps_seconds': 22.924114404}, 'outside_steps_s': 8.459, 'batch_execution': {'calls': 200, 'keys': 200000, 'import_seconds': 0.001, 'load_seconds': 1.469, 'compute_seconds': 0.102, 'split_seconds': 0.042, 'write_seconds': 26.624}, 'label': 'retained', 'pair': 1, 'phase': 'refresh', 'exact_estimates': 200000, 'minimum_exact_samples': 1}\n",
+    "explanation": "Pilots are excluded from primary paired samples. First pilot used --refresh without its required value and exited 2 before refresh execution. Corrected flag is --refresh-all. Second pilot assumed every exact sample counter becomes two; the PRE-CHANGE baseline already left seven first-wave counters at one. The final harness verifies complete positive per-key histories and records the actual distribution, without imposing a new uniform-counter contract. No production code changed between pilots and primary samples."
+  },
+  "validation": {
+    "engine_native": 144,
+    "run_native": 159,
+    "worker_tests": 251,
+    "extra_real_history_assertion": 1,
+    "clippy": "workspace all targets -D warnings passed (pre-existing unused tokio-stream manifest warning)",
+    "hooks": "passed",
+    "specs": "passed",
+    "changelog": "passed"
+  },
+  "interpretation": [
+    "In these three cold pairs the streamed version has a lower observed coordinator peak-RSS range. This is one synthetic size, not a scaling bound or universal memory guarantee.",
+    "Forced-refresh peak-RSS and wall-time ranges overlap; no general forced-refresh improvement established.",
+    "Every cold/refresh sample retains exactly 200000 partition-key history rows with positive samples. No-op controls execute one sensor; each one-key bump executes three steps.",
+    "The cost model drops finished exact entries, while recorder backlog, output references, run hashes, full domain membership and refresh bookkeeping remain possible whole-domain state. #655 is not complete."
+  ],
+  "next": "Assess remaining retention against the independent 0.60 spec review and the full #655 budget, without treating this scoped improvement as proof of a complete bound.",
+  "fixed_memory_diagnostics": {
+    "initial_gate_run": {
+      "rows": [
+        {
+          "check": "trivial",
+          "runs": 15,
+          "wall_ms_median": 50.0,
+          "wall_ms_range": [
+            44.7,
+            61.4
+          ],
+          "coordinator_cpu_ms_median": 11.8,
+          "coordinator_peak_kib_max": 22288,
+          "limits": {
+            "wall_ms_median": 100.0,
+            "coordinator_cpu_ms_median": 25.0,
+            "coordinator_peak_kib_max": 19531
+          }
+        },
+        {
+          "check": "trivial",
+          "runs": 15,
+          "wall_ms_median": 49.7,
+          "wall_ms_range": [
+            44.9,
+            59.9
+          ],
+          "coordinator_cpu_ms_median": 12.2,
+          "coordinator_peak_kib_max": 21952,
+          "limits": {
+            "wall_ms_median": 100.0,
+            "coordinator_cpu_ms_median": 25.0,
+            "coordinator_peak_kib_max": 19531
+          },
+          "second_attempt": true
+        },
+        {
+          "check": "worker_start",
+          "runs": 25,
+          "worker_cpu_ms_median": 27.2,
+          "python_cpu_ms_median": 11.7,
+          "limits": {
+            "cpu_ratio": 4.7
+          },
+          "cpu_ratio": 2.33
+        },
+        {
+          "check": "fan_out",
+          "steps": 160,
+          "workers": 8,
+          "sleep_ms": 50,
+          "limits": {
+            "busiest_worker": 1.15,
+            "worker_ms_per_step_ratio": 1.25,
+            "coordinator_cpu_us_per_step": 800.0
+          },
+          "busiest_worker_steps": [
+            20,
+            20
+          ],
+          "busiest_worker": 1.0,
+          "worker_ms_per_step": [
+            51.8,
+            51.9
+          ],
+          "worker_ms_per_step_ratio": 1.04,
+          "coordinator_cpu_us_per_step": 422.9
+        },
+        {
+          "check": "incremental",
+          "keys": "5000",
+          "seconds": 1.4,
+          "warm_runs": 1,
+          "coordinator_cpu_ms_max": 15.213,
+          "coordinator_peak_kib_max": 22056,
+          "wall_s_max": 0.063,
+          "limits": {
+            "coordinator_cpu_ms": 40.0,
+            "coordinator_peak_kib": 19531
+          },
+          "error": [
+            "AssertionError: {'keys': 5000, 'implementation': 'incremental', 'case': 'one_key', 'seconds': 0.063, 'coordinator_peak_kib': 22056, 'coordinator_cpu_ms': 15.213, 'worker_peak_kib': 24544, 'worker_cpu_ms': 6.977, 'worker_elapsed_ms': 7.045, 'steps': 3, 'calls': 3, 'identities': 3}"
+          ]
+        },
+        {
+          "check": "incremental",
+          "keys": "5000",
+          "seconds": 1.3,
+          "warm_runs": 1,
+          "coordinator_cpu_ms_max": 16.614,
+          "coordinator_peak_kib_max": 23868,
+          "wall_s_max": 0.072,
+          "limits": {
+            "coordinator_cpu_ms": 40.0,
+            "coordinator_peak_kib": 19531
+          },
+          "error": [
+            "AssertionError: {'keys': 5000, 'implementation': 'incremental', 'case': 'one_key', 'seconds': 0.072, 'coordinator_peak_kib': 23868, 'coordinator_cpu_ms': 16.614, 'worker_peak_kib': 24576, 'worker_cpu_ms': 8.317, 'worker_elapsed_ms': 8.678, 'steps': 3, 'calls': 3, 'identities': 3}"
+          ],
+          "second_attempt": true
+        },
+        {
+          "check": "history",
+          "keys": 300,
+          "rows": 60000,
+          "plan_reasons_ms": [
+            1.4,
+            1.3,
+            1.4
+          ],
+          "limits": {
+            "plan_reasons_ms_median": 25.0
+          },
+          "plan_reasons_ms_median": 1.4
+        },
+        {
+          "check": "unpartitioned",
+          "nodes": 20000,
+          "base_nodes": 2000,
+          "seconds": 24.8,
+          "wall_s": 22.0,
+          "limits": {
+            "work_per_node": 10.0,
+            "cpu_per_node_ratio": 4.0
+          },
+          "work_per_node": [
+            4.98,
+            5.0
+          ],
+          "cpu_us_per_node_base": 68.5,
+          "cpu_us_per_node_first_quarter": 103.2,
+          "cpu_us_per_node": 98.1,
+          "cpu_per_node_ratio": 1.51
+        },
+        {
+          "check": "noop",
+          "keys": 100,
+          "base_keys": 10,
+          "runs": 7,
+          "limits": {
+            "identities": 80,
+            "peak_growth_kib": 2048,
+            "cpu_ratio": 1.75,
+            "wall_ms_median": 1000.0
+          },
+          "seconds": 6.6,
+          "steps": [
+            1727,
+            15047
+          ],
+          "identities_max": 42,
+          "wall_ms_median": 149.4,
+          "coordinator_cpu_ms_median": [
+            75.0,
+            67.3
+          ],
+          "coordinator_peak_kib_min": [
+            28792,
+            29016
+          ],
+          "peak_growth_kib": 224,
+          "cpu_ratio": 0.9
+        },
+        {
+          "check": "inspection",
+          "keys": 20000,
+          "limits": {
+            "peak_kib": 32768,
+            "wall_ms": 3000.0,
+            "keys_held": 16,
+            "predicted_peak_kib": 65536
+          },
+          "seed_seconds": 5.6,
+          "wall_ms": [
+            206.8,
+            201.3
+          ],
+          "peak_kib": [
+            23460,
+            23296
+          ],
+          "expanded": [
+            false,
+            false
+          ],
+          "predicted_wall_ms": [
+            381.5,
+            211.5
+          ],
+          "predicted_peak_kib": [
+            30256,
+            45056
+          ],
+          "keys_held": [
+            1,
+            1
+          ],
+          "windows": [
+            16,
+            16
+          ],
+          "hashes_after_a_window": [
+            1,
+            1
+          ]
+        },
+        {
+          "check": "cold",
+          "keys": [
+            5000,
+            50000
+          ],
+          "steps": [
+            10001,
+            100001
+          ],
+          "coordinator_peak_kib": [
+            92724,
+            366336
+          ],
+          "kib_per_step": 3.04,
+          "wall_s": 12.4,
+          "limits": {
+            "kib_per_step": 3.8
+          }
+        }
+      ],
+      "log": "perf-gate: barca 0.58.1 at /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca\nperf-gate: trivial over budget, measuring again\nperf-gate: incremental over budget, measuring again\nperf-gate: FAIL\n",
+      "result": "failed trivial and incremental native RSS on both attempts; limits unchanged"
+    },
+    "same_harness_baseline_pair": [
+      {
+        "label": "baseline",
+        "passed": true,
+        "check": "trivial",
+        "runs": 15,
+        "wall_ms_median": 52.8,
+        "wall_ms_range": [
+          49.6,
+          60.3
+        ],
+        "coordinator_cpu_ms_median": 13.6,
+        "coordinator_peak_kib_max": 18172,
+        "limits": {
+          "wall_ms_median": 100.0,
+          "coordinator_cpu_ms_median": 25.0,
+          "coordinator_peak_kib_max": 19531
+        }
+      },
+      {
+        "label": "baseline",
+        "passed": true,
+        "check": "incremental",
+        "keys": "5000",
+        "seconds": 1.6,
+        "warm_runs": 4,
+        "coordinator_cpu_ms_max": 17.43,
+        "coordinator_peak_kib_max": 18956,
+        "wall_s_max": 0.067,
+        "limits": {
+          "coordinator_cpu_ms": 40.0,
+          "coordinator_peak_kib": 19531
+        }
+      },
+      {
+        "label": "streamed",
+        "passed": false,
+        "check": "trivial",
+        "runs": 15,
+        "wall_ms_median": 51.8,
+        "wall_ms_range": [
+          47.0,
+          62.9
+        ],
+        "coordinator_cpu_ms_median": 12.3,
+        "coordinator_peak_kib_max": 22088,
+        "limits": {
+          "wall_ms_median": 100.0,
+          "coordinator_cpu_ms_median": 25.0,
+          "coordinator_peak_kib_max": 19531
+        }
+      },
+      {
+        "label": "streamed",
+        "passed": false,
+        "check": "incremental",
+        "keys": "5000",
+        "seconds": 1.4,
+        "warm_runs": 1,
+        "coordinator_cpu_ms_max": 14.46,
+        "coordinator_peak_kib_max": 23452,
+        "wall_s_max": 0.06,
+        "limits": {
+          "coordinator_cpu_ms": 40.0,
+          "coordinator_peak_kib": 19531
+        },
+        "error": [
+          "AssertionError: {'keys': 5000, 'implementation': 'incremental', 'case': 'one_key', 'seconds': 0.06, 'coordinator_peak_kib': 23452, 'coordinator_cpu_ms': 14.46, 'worker_peak_kib': 24596, 'worker_cpu_ms': 7.513, 'worker_elapsed_ms': 7.654, 'steps': 3, 'calls': 3, 'identities': 3}"
+        ]
+      }
+    ],
+    "process_status_samples": [
+      {
+        "label": "baseline",
+        "trace_peak_kib": 17952,
+        "observed_max_kib": {
+          "VmRSS": 18788,
+          "VmHWM": 18788,
+          "RssAnon": 2056,
+          "RssFile": 16736,
+          "RssShmem": 0
+        }
+      },
+      {
+        "label": "streamed",
+        "trace_peak_kib": 21636,
+        "observed_max_kib": {
+          "VmRSS": 21636,
+          "VmHWM": 21636,
+          "RssAnon": 2004,
+          "RssFile": 19632,
+          "RssShmem": 0
+        }
+      },
+      {
+        "label": "baseline",
+        "trace_peak_kib": 18016,
+        "observed_max_kib": {
+          "VmRSS": 18748,
+          "VmHWM": 18748,
+          "RssAnon": 1992,
+          "RssFile": 16756,
+          "RssShmem": 0
+        }
+      },
+      {
+        "label": "streamed",
+        "trace_peak_kib": 21228,
+        "observed_max_kib": {
+          "VmRSS": 22628,
+          "VmHWM": 22628,
+          "RssAnon": 2004,
+          "RssFile": 20624,
+          "RssShmem": 0
+        }
+      },
+      {
+        "label": "baseline",
+        "trace_peak_kib": 18156,
+        "observed_max_kib": {
+          "VmRSS": 18856,
+          "VmHWM": 18856,
+          "RssAnon": 1996,
+          "RssFile": 16860,
+          "RssShmem": 0
+        }
+      },
+      {
+        "label": "streamed",
+        "trace_peak_kib": 21968,
+        "observed_max_kib": {
+          "VmRSS": 21968,
+          "VmHWM": 21968,
+          "RssAnon": 2004,
+          "RssFile": 19964,
+          "RssShmem": 0
+        }
+      }
+    ],
+    "executable_mapping_samples": [
+      {
+        "label": "baseline",
+        "trace_peak_kib": 17932,
+        "observed_total_kib": 17804,
+        "binary_mappings": [
+          {
+            "map": "55868c1a9000-55868cc6a000 r--p 00000000 00:23 497771162                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca-pre-stream-estimates-baseline",
+            "rss_kib": 2576
+          },
+          {
+            "map": "55868cc6a000-55868e226000 r-xp 00ac0000 00:23 497771162                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca-pre-stream-estimates-baseline",
+            "rss_kib": 10520
+          },
+          {
+            "map": "55868e226000-55868e2fa000 r--p 0207b000 00:23 497771162                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca-pre-stream-estimates-baseline",
+            "rss_kib": 848
+          },
+          {
+            "map": "55868e2fa000-55868e300000 rw-p 0214e000 00:23 497771162                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca-pre-stream-estimates-baseline",
+            "rss_kib": 24
+          }
+        ]
+      },
+      {
+        "label": "streamed",
+        "trace_peak_kib": 21648,
+        "observed_total_kib": 22988,
+        "binary_mappings": [
+          {
+            "map": "563a917d5000-563a92297000 r--p 00000000 00:23 497771784                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca",
+            "rss_kib": 3124
+          },
+          {
+            "map": "563a92297000-563a93856000 r-xp 00ac1000 00:23 497771784                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca",
+            "rss_kib": 15188
+          },
+          {
+            "map": "563a93856000-563a9392b000 r--p 0207f000 00:23 497771784                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca",
+            "rss_kib": 852
+          },
+          {
+            "map": "563a9392b000-563a93931000 rw-p 02153000 00:23 497771784                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca",
+            "rss_kib": 24
+          }
+        ]
+      },
+      {
+        "label": "baseline",
+        "trace_peak_kib": 18228,
+        "observed_total_kib": 18880,
+        "binary_mappings": [
+          {
+            "map": "56190a913000-56190b3d4000 r--p 00000000 00:23 497771162                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca-pre-stream-estimates-baseline",
+            "rss_kib": 2628
+          },
+          {
+            "map": "56190b3d4000-56190c990000 r-xp 00ac0000 00:23 497771162                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca-pre-stream-estimates-baseline",
+            "rss_kib": 11552
+          },
+          {
+            "map": "56190c990000-56190ca64000 r--p 0207b000 00:23 497771162                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca-pre-stream-estimates-baseline",
+            "rss_kib": 848
+          },
+          {
+            "map": "56190ca64000-56190ca6a000 rw-p 0214e000 00:23 497771162                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca-pre-stream-estimates-baseline",
+            "rss_kib": 24
+          }
+        ]
+      },
+      {
+        "label": "streamed",
+        "trace_peak_kib": 21612,
+        "observed_total_kib": 21604,
+        "binary_mappings": [
+          {
+            "map": "55a48006a000-55a480b2c000 r--p 00000000 00:23 497771784                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca",
+            "rss_kib": 3016
+          },
+          {
+            "map": "55a480b2c000-55a4820eb000 r-xp 00ac1000 00:23 497771784                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca",
+            "rss_kib": 13868
+          },
+          {
+            "map": "55a4820eb000-55a4821c0000 r--p 0207f000 00:23 497771784                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca",
+            "rss_kib": 852
+          },
+          {
+            "map": "55a4821c0000-55a4821c6000 rw-p 02153000 00:23 497771784                  /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca",
+            "rss_kib": 24
+          }
+        ]
+      }
+    ],
+    "copy_probe": [
+      {
+        "label": "copied-current",
+        "passed": true,
+        "check": "trivial",
+        "runs": 15,
+        "wall_ms_median": 82.7,
+        "wall_ms_range": [
+          69.7,
+          98.9
+        ],
+        "coordinator_cpu_ms_median": 13.7,
+        "coordinator_peak_kib_max": 18180,
+        "limits": {
+          "wall_ms_median": 100.0,
+          "coordinator_cpu_ms_median": 25.0,
+          "coordinator_peak_kib_max": 19531
+        }
+      },
+      {
+        "label": "original-current",
+        "passed": false,
+        "check": "trivial",
+        "runs": 15,
+        "wall_ms_median": 87.3,
+        "wall_ms_range": [
+          57.6,
+          102.3
+        ],
+        "coordinator_cpu_ms_median": 13.9,
+        "coordinator_peak_kib_max": 22356,
+        "limits": {
+          "wall_ms_median": 100.0,
+          "coordinator_cpu_ms_median": 25.0,
+          "coordinator_peak_kib_max": 19531
+        }
+      }
+    ],
+    "cache_control": [
+      {
+        "identical_sha256": "690cf40e54147ab6c7f701a9031cc46012253c1be318589e906cf2c11730564e",
+        "original_inode": 497771784,
+        "copy_inode": 500785543
+      },
+      {
+        "label": "copy-after-full-read",
+        "passed": true,
+        "check": "trivial",
+        "runs": 15,
+        "wall_ms_median": 50.3,
+        "wall_ms_range": [
+          45.0,
+          56.7
+        ],
+        "coordinator_cpu_ms_median": 12.9,
+        "coordinator_peak_kib_max": 18232,
+        "limits": {
+          "wall_ms_median": 100.0,
+          "coordinator_cpu_ms_median": 25.0,
+          "coordinator_peak_kib_max": 19531
+        }
+      },
+      {
+        "label": "original-after-full-read",
+        "passed": false,
+        "check": "trivial",
+        "runs": 15,
+        "wall_ms_median": 49.3,
+        "wall_ms_range": [
+          44.9,
+          56.6
+        ],
+        "coordinator_cpu_ms_median": 12.0,
+        "coordinator_peak_kib_max": 22256,
+        "limits": {
+          "wall_ms_median": 100.0,
+          "coordinator_cpu_ms_median": 25.0,
+          "coordinator_peak_kib_max": 19531
+        }
+      },
+      {
+        "label": "original-after-file-only-DONTNEED",
+        "passed": true,
+        "check": "trivial",
+        "runs": 15,
+        "wall_ms_median": 49.8,
+        "wall_ms_range": [
+          44.2,
+          55.4
+        ],
+        "coordinator_cpu_ms_median": 13.0,
+        "coordinator_peak_kib_max": 18192,
+        "limits": {
+          "wall_ms_median": 100.0,
+          "coordinator_cpu_ms_median": 25.0,
+          "coordinator_peak_kib_max": 19531
+        }
+      }
+    ],
+    "after_owned_binary_cache_reset": {
+      "rows": [
+        {
+          "check": "trivial",
+          "runs": 15,
+          "wall_ms_median": 51.4,
+          "wall_ms_range": [
+            47.3,
+            56.8
+          ],
+          "coordinator_cpu_ms_median": 13.1,
+          "coordinator_peak_kib_max": 18144,
+          "limits": {
+            "wall_ms_median": 100.0,
+            "coordinator_cpu_ms_median": 25.0,
+            "coordinator_peak_kib_max": 19531
+          }
+        },
+        {
+          "check": "worker_start",
+          "runs": 25,
+          "worker_cpu_ms_median": 31.8,
+          "python_cpu_ms_median": 11.7,
+          "limits": {
+            "cpu_ratio": 4.7
+          },
+          "cpu_ratio": 2.71
+        },
+        {
+          "check": "fan_out",
+          "steps": 160,
+          "workers": 8,
+          "sleep_ms": 50,
+          "limits": {
+            "busiest_worker": 1.15,
+            "worker_ms_per_step_ratio": 1.25,
+            "coordinator_cpu_us_per_step": 800.0
+          },
+          "busiest_worker_steps": [
+            20,
+            20
+          ],
+          "busiest_worker": 1.0,
+          "worker_ms_per_step": [
+            52.0,
+            51.6
+          ],
+          "worker_ms_per_step_ratio": 1.04,
+          "coordinator_cpu_us_per_step": 405.9
+        },
+        {
+          "check": "incremental",
+          "keys": "5000",
+          "seconds": 1.7,
+          "warm_runs": 4,
+          "coordinator_cpu_ms_max": 16.473,
+          "coordinator_peak_kib_max": 19064,
+          "wall_s_max": 0.066,
+          "limits": {
+            "coordinator_cpu_ms": 40.0,
+            "coordinator_peak_kib": 19531
+          }
+        },
+        {
+          "check": "history",
+          "keys": 300,
+          "rows": 60000,
+          "plan_reasons_ms": [
+            1.8,
+            1.3,
+            1.4
+          ],
+          "limits": {
+            "plan_reasons_ms_median": 25.0
+          },
+          "plan_reasons_ms_median": 1.4
+        },
+        {
+          "check": "unpartitioned",
+          "nodes": 20000,
+          "base_nodes": 2000,
+          "seconds": 24.6,
+          "wall_s": 21.6,
+          "limits": {
+            "work_per_node": 10.0,
+            "cpu_per_node_ratio": 4.0
+          },
+          "work_per_node": [
+            4.98,
+            5.0
+          ],
+          "cpu_us_per_node_base": 61.9,
+          "cpu_us_per_node_first_quarter": 101.8,
+          "cpu_us_per_node": 96.6,
+          "cpu_per_node_ratio": 1.65
+        },
+        {
+          "check": "noop",
+          "keys": 100,
+          "base_keys": 10,
+          "runs": 7,
+          "limits": {
+            "identities": 80,
+            "peak_growth_kib": 2048,
+            "cpu_ratio": 1.75,
+            "wall_ms_median": 1000.0
+          },
+          "seconds": 6.7,
+          "steps": [
+            1727,
+            15047
+          ],
+          "identities_max": 42,
+          "wall_ms_median": 155.5,
+          "coordinator_cpu_ms_median": [
+            64.8,
+            71.2
+          ],
+          "coordinator_peak_kib_min": [
+            25088,
+            25620
+          ],
+          "peak_growth_kib": 532,
+          "cpu_ratio": 1.1
+        },
+        {
+          "check": "inspection",
+          "keys": 20000,
+          "limits": {
+            "peak_kib": 32768,
+            "wall_ms": 3000.0,
+            "keys_held": 16,
+            "predicted_peak_kib": 65536
+          },
+          "seed_seconds": 5.4,
+          "wall_ms": [
+            233.8,
+            199.7
+          ],
+          "peak_kib": [
+            23728,
+            24180
+          ],
+          "expanded": [
+            false,
+            false
+          ],
+          "predicted_wall_ms": [
+            363.6,
+            210.8
+          ],
+          "predicted_peak_kib": [
+            26220,
+            41832
+          ],
+          "keys_held": [
+            1,
+            1
+          ],
+          "windows": [
+            16,
+            16
+          ],
+          "hashes_after_a_window": [
+            1,
+            1
+          ]
+        },
+        {
+          "check": "cold",
+          "keys": [
+            5000,
+            50000
+          ],
+          "steps": [
+            10001,
+            100001
+          ],
+          "coordinator_peak_kib": [
+            90204,
+            341780
+          ],
+          "kib_per_step": 2.8,
+          "wall_s": 12.4,
+          "limits": {
+            "kib_per_step": 3.8
+          }
+        }
+      ],
+      "log": "perf-gate: barca 0.58.1 at /home/mukulram/Personal/barca/.worktrees/cold-window-060/.venv/bin/barca\nperf-gate: all budgets met\n",
+      "result": "all nine unchanged gates passed"
+    },
+    "interpretation": [
+      "Anonymous RSS remained about 2 MiB. Extra residency was in executable file mappings. A byte-identical copy passed while the original failed. After POSIX_FADV_DONTNEED on only the owned original executable, the original passed without changing bytes, limits or gate code. This isolates executable file-cache state; the specific kernel page/folio mechanism is not established.",
+      "The primary cold/refresh measurements preceded this file-cache diagnosis and were not rerun after cache normalization. They describe that artifact/cache treatment, not a universal heap or RSS bound.",
+      "No global cache flush, product change or performance-limit weakening was used. The initial failures are retained alongside the controlled passing recheck."
+    ]
+  },
+  "review_readiness": {
+    "head_reviewed": "cb8d0ef7de341caa7118650507a19184a81487c9",
+    "spec": "Not release-ready: full key/digest prediction state and full-hold fallbacks remain; cold domain/hash/output/terminal state remains. #655/#656 stay open. Store Stage A matches its scoped requirement.",
+    "standards": "Stale pack statements and recorder channel comment corrected in the next documentation commit. Imported wip commits remain in local source history; the published release integration must use conventional squash history. Naming and duplicated prediction/expansion walks remain judgement calls to address with the full bounded-state design."
+  }
+}

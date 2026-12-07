@@ -2,7 +2,8 @@
 //! Explicit change signals advance the revision even when no data is returned.
 use sha2::{Digest, Sha256};
 
-pub(crate) fn revision(
+/// Compute the revision from the worker’s typed freshness signal and content hash.
+pub fn revision(
     changed: Option<bool>,
     content_hash: &str,
     previous: Option<&str>,

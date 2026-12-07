@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import sys
 
-# What `start_window` returns and `step_peak_bytes` reads: ("hwm", 0) when the Linux high-water
-# mark was reset, ("lifetime", peak before the step) otherwise.
+# What `start_window` returns and `step_peak_bytes` reads: ("hwm", starting RSS) when the Linux
+# high-water mark was reset, ("lifetime", peak before the step) otherwise.
 RssWindow = tuple[str, int]
 
 
@@ -54,8 +54,9 @@ def start_window() -> RssWindow:
     try:
         with open("/proc/self/clear_refs", "w") as refs:
             refs.write("5")
-        if _vm_hwm_bytes() is not None:
-            return ("hwm", 0)
+        before = _vm_hwm_bytes()
+        if before is not None:
+            return ("hwm", before)
     except OSError:
         pass
     return ("lifetime", peak_rss_bytes())

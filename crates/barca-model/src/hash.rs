@@ -68,6 +68,27 @@ pub fn run_hash(
     params: Option<&str>,
     env: Option<&str>,
 ) -> String {
+    let mut sorted = upstream_ids.to_vec();
+    sorted.sort();
+    run_hash_sorted(
+        definition_hash,
+        partition_key,
+        sorted.into_iter().map(Ok::<_, std::convert::Infallible>),
+        params,
+        env,
+    )
+    .unwrap()
+}
+
+/// The same protocol as [`run_hash`], consuming tokens already in sorted order. Errors
+/// stop hashing; callers must preserve duplicate tokens and merge all input streams.
+pub fn run_hash_sorted<E>(
+    definition_hash: &str,
+    partition_key: Option<&str>,
+    upstream_ids: impl IntoIterator<Item = Result<impl AsRef<str>, E>>,
+    params: Option<&str>,
+    env: Option<&str>,
+) -> Result<String, E> {
     let mut hasher = Sha256::new();
     hasher.update(b"run:");
     hasher.update(PROTOCOL_VERSION.as_bytes());
@@ -81,12 +102,10 @@ pub fn run_hash(
         hasher.update(b"\n");
     }
 
-    // Sort upstream IDs for deterministic hashing.
-    let mut sorted_upstream: Vec<&str> = upstream_ids.to_vec();
-    sorted_upstream.sort();
-    for id in sorted_upstream {
+    for id in upstream_ids {
+        let id = id?;
         hasher.update(b"upstream:");
-        hasher.update(id.as_bytes());
+        hasher.update(id.as_ref().as_bytes());
         hasher.update(b"\n");
     }
 
@@ -102,7 +121,7 @@ pub fn run_hash(
         hasher.update(b"\n");
     }
 
-    hex(&hasher.finalize())
+    Ok(hex(&hasher.finalize()))
 }
 
 /// A short digest of `bytes` (the first 16 hex digits of its SHA-256): what a materialization
@@ -139,6 +158,15 @@ pub fn file_sha256(path: &Path) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorted_run_hash_stops_on_an_input_read_error() {
+        let tokens = [Ok("a"), Err("scratch unavailable"), Ok("b")];
+        assert_eq!(
+            run_hash_sorted("definition", Some("k=a"), tokens, None, None),
+            Err("scratch unavailable")
+        );
+    }
 
     #[test]
     fn hex_is_two_lowercase_digits_per_byte() {

@@ -38,12 +38,35 @@ pub(super) async fn select_work<'p>(
             }) {
                 return Err(BarcaError::Usage(barca_decide::freshness::pin_lost(id)));
             }
+            if !ids.is_empty() {
+                // Recovery can reopen a previously finished reader and reuse its inputs.
+                session
+                    .state
+                    .spilled_outputs
+                    .restore(&mut session.state.results.outputs)?;
+            }
             match session.state.cached_steps.phase_for(&ids) {
                 Some(phase) => (phase, true),
                 None => return Ok(None),
             }
         }
         Work::Returned => {
+            // A fully executed local target has no file to recover and no cached keys to seed.
+            // Its leaves can stay on disk while the coordinator and workers shut down.
+            if session.store.is_none()
+                && session.state.cached_node_ids.is_empty()
+                && !session
+                    .state
+                    .incremental
+                    .as_ref()
+                    .is_some_and(|inc| requested.iter().any(|base| inc.can_seed_base(base)))
+            {
+                return Ok(None);
+            }
+            session
+                .state
+                .spilled_outputs
+                .restore(&mut session.state.results.outputs)?;
             seed_fresh_targets(session, requested).await?;
             // A tick returns its targets to nobody (#1129): a target with a recorded result
             // is up to date, and its artifact is needed only by a step that reads it, which
@@ -51,52 +74,69 @@ pub(super) async fn select_work<'p>(
             if session.request.rules.tick.is_some() {
                 return Ok(None);
             }
+            // With no store, this pass can only requeue cached steps. On a cold run
+            // every returned artifact was just written by a worker.
+            if session.store.is_none() && session.state.cached_node_ids.is_empty() {
+                return Ok(None);
+            }
             // The output this command hands back is read by whoever ran it: what it
             // prints is made local, and every part of it must be on disk or in the store.
-            let mut returned_refs: Vec<OutputRef> = final_output_of(
+            // returned_paths includes every selected partition output, including the first.
+            // Only unpartitioned targets need their separate outcome checked here.
+            let unpartitioned: Vec<_> = session
+                .prepared
+                .targets
+                .iter()
+                .filter(|(_, id)| {
+                    session
+                        .prepared
+                        .dag
+                        .get_node(id)
+                        .is_none_or(|node| node.decl.partitions.is_empty())
+                })
+                .cloned()
+                .collect();
+            let singles: Vec<OutputRef> = final_output_of(
                 &session.prepared.exec_plan,
                 &target_ids,
                 session.prepared.keep_going,
                 &session.state.results.outputs,
             )
             .into_iter()
-            .collect();
-            for (_, outcome) in target_outcomes(
-                &session.prepared.dag,
-                &session.prepared.targets,
-                &session.state.results.outputs,
-                &session.state.results.failures,
-                session.request.partition.as_ref(),
-            ) {
-                returned_refs.extend(outcome.final_output);
-                returned_refs.extend(outcome.partitions.into_iter().flatten().map(|(_, o)| o));
-            }
-            returned_refs.extend(
-                returned_partitions(
+            .chain(
+                target_outcomes(
                     &session.prepared.dag,
-                    &session.prepared.exec_plan,
-                    &target_ids,
-                    session.prepared.keep_going,
+                    &unpartitioned,
                     &session.state.results.outputs,
+                    &session.state.results.failures,
                     session.request.partition.as_ref(),
+                    &session.state.cached_node_ids,
                 )
                 .into_iter()
-                .flatten()
-                .map(|(_, o)| o),
+                .filter_map(|(_, outcome)| outcome.final_output),
+            )
+            .collect();
+            // A partitioned target's keys are looked at once each, where they are recorded:
+            // 400,000 of them were copied three times over to be checked (#655).
+            let mut returned: Vec<&str> = returned_paths(
+                &session.prepared.dag,
+                &session.prepared.exec_plan,
+                &session.prepared.targets,
+                session.prepared.keep_going,
+                &session.state.results.outputs,
+                session.request.partition.as_ref(),
             );
-            let mut returned: Vec<String> = returned_refs.into_iter().map(|o| o.path).collect();
-            // A partitioned target's keys arrive through more than one of the lists above:
-            // each file is looked at once (200k keys: 600k lookups otherwise).
+            returned.extend(singles.iter().map(|o| o.path.as_str()));
             returned.sort_unstable();
             returned.dedup();
-            let mut check: Vec<String> = session
+            let mut check: Vec<&str> = session
                 .state
                 .cached_node_ids
                 .iter()
                 .filter(|id| requested.contains(recover::base_of(id)))
                 .filter_map(|id| session.state.results.outputs.get(id))
-                .map(|o| o.path.clone())
-                .chain(returned.iter().cloned())
+                .map(|o| o.path.as_str())
+                .chain(returned.iter().copied())
                 .collect();
             check.sort_unstable();
             check.dedup();
@@ -150,34 +190,49 @@ pub(super) async fn seed_fresh_inputs(
     };
     let dag = &session.prepared.dag;
     let mut needed = Vec::new();
+    let mut whole_inputs = std::collections::HashSet::new();
     for step in phase.streams.iter().flat_map(|s| &s.steps) {
-        let keys = match incremental.filters.get(step.step_id.base_id()) {
-            Some((dim, keys)) if step.partition_keys.is_empty() => keys
-                .iter()
-                .map(|v| barca_model::PartitionKey::single(dim.clone(), v.clone()))
-                .collect(),
-            _ => step.partition_keys.clone(),
-        };
         for up in step
             .inputs
             .values()
             .map(String::as_str)
             .chain(dag.partition_sources(step.step_id.base_id()))
         {
+            if !incremental.can_seed_base(up) {
+                continue;
+            }
             if dag
                 .get_node(up)
                 .is_some_and(|n| n.decl.partitions.is_empty())
             {
-                needed.push((up.to_owned(), None));
+                if whole_inputs.insert(up) {
+                    needed.push((up.to_owned(), None));
+                }
             } else if dag
                 .get_node(step.step_id.base_id())
                 .is_some_and(|n| n.resolved_collected.values().any(|id| id == up))
             {
-                if let Some(all) = incremental.target_keys(dag, up) {
+                if whole_inputs.insert(up)
+                    && let Some(all) = incremental.target_keys(dag, up)
+                {
                     needed.extend(all.into_iter().map(|key| (up.to_owned(), Some(key))));
                 }
+            } else if let Some((dim, keys)) = incremental.filters.get(step.step_id.base_id())
+                && step.partition_keys.is_empty()
+            {
+                needed.extend(keys.iter().map(|v| {
+                    (
+                        up.to_owned(),
+                        Some(barca_model::PartitionKey::single(dim.clone(), v.clone())),
+                    )
+                }));
             } else {
-                needed.extend(keys.iter().cloned().map(|key| (up.to_owned(), Some(key))));
+                needed.extend(
+                    step.partition_keys
+                        .iter()
+                        .cloned()
+                        .map(|key| (up.to_owned(), Some(key))),
+                );
             }
         }
     }
@@ -190,6 +245,7 @@ pub(super) async fn seed_fresh_inputs(
             &mut session.state.results.outputs,
             &mut session.state.cached_node_ids,
             &mut session.state.cached_steps,
+            session.state.pin.as_ref(),
             &mut session.store,
         )
         .await
@@ -205,6 +261,9 @@ pub(super) async fn seed_fresh_targets(
     let dag = &session.prepared.dag;
     let mut needed = Vec::new();
     for target in targets {
+        if !incremental.can_seed_base(target) {
+            continue;
+        }
         if dag
             .get_node(target)
             .is_some_and(|n| n.decl.partitions.is_empty())
@@ -225,6 +284,7 @@ pub(super) async fn seed_fresh_targets(
             &mut session.state.results.outputs,
             &mut session.state.cached_node_ids,
             &mut session.state.cached_steps,
+            session.state.pin.as_ref(),
             &mut session.store,
         )
         .await
@@ -400,7 +460,7 @@ pub(super) async fn expand_and_decide<'p>(
             expanded,
             &targets,
             &session.prepared.user_pins,
-        );
+        )?;
     }
     let phase_ref = expanded_phase.as_ref().unwrap_or(phase);
     // The whole key set of each asset with a dataset sink, before the cache drops the keys
@@ -469,6 +529,7 @@ pub(super) async fn expand_and_decide<'p>(
         policy: &session.request.policy,
         cfg: session.request.cfg,
         phase_ref,
+        pin: session.state.pin.as_ref(),
         decide_state: &mut session.state.decide_state,
         cost_seeds: &mut session.state.cost_seeds,
         store: &mut session.store,
@@ -487,9 +548,6 @@ pub(super) async fn expand_and_decide<'p>(
         session.state.decide_state.plan_tally.lookup.as_secs_f64() * 1000.0
     );
     record_plan_reasons(session);
-    if let Some(pin) = &session.state.pin {
-        pin.run_hashes(session.state.decide_state.run_hashes().values());
-    }
     // Cache hits removed from `decided` still contribute validated references,
     // including when another step in this phase must execute.
     if let Some(incremental) = &mut session.state.incremental {
@@ -499,7 +557,6 @@ pub(super) async fn expand_and_decide<'p>(
             &session.state.results.outputs,
             session.state.decide_state.run_hashes(),
             &session.state.decide_state.sensor_outputs,
-            &session.state.results.observations,
         );
     }
     // The cache hits of steps with sinks: each sink that holds another run hash's output is
@@ -690,13 +747,15 @@ pub(super) async fn recover_phase_inputs<'p>(
         running,
     );
     let check = recover::input_paths(&provided);
-    if let Some(s) = session.store.as_ref() {
+    let fetch = if let Some(s) = session.store.as_ref() {
         s.read_in_place(
             &mut provided,
             &dispatch::lazily_read_inputs(&filtered_phase),
         );
-    }
-    let fetch = recover::input_paths(&provided);
+        recover::input_paths(&provided)
+    } else {
+        Vec::new()
+    };
     let lost = recover::lost(
         &mut session.store,
         &check,

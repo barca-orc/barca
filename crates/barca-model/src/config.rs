@@ -115,6 +115,8 @@ pub struct ExecutionToml {
     /// The memory the estimates of a run's steps running at once may add up to (#1152):
     /// `"12GB"`, `"500MB"`, `"12GiB"`, a number of bytes, or `"off"`. Off when not set.
     pub memory_budget: Option<toml::Value>,
+    /// Per-process soft threshold for releasing optional caches and completed outputs.
+    pub process_memory_budget: Option<toml::Value>,
 }
 
 /// A memory budget that was set, in bytes, and where (#1152).
@@ -620,6 +622,8 @@ pub struct ResolvedConfig {
     /// `BARCA_MEMORY_BUDGET` > `[execution] memory_budget`, when set: the most the memory
     /// estimates of a run's steps running at once may add up to (#1152).
     pub memory_budget: MemoryBudget,
+    /// Process RSS at which finished outputs and optional worker caches are evicted.
+    pub process_memory_budget: Option<u64>,
     /// The ledger this command runs against: attached by the CLI's `get` and `run` from the
     /// configured server unless `--local`, never by `barca serve`, which is the ledger. The
     /// client lives above the config, which holds it opaquely ([`AttachedLedger`]).
@@ -1096,6 +1100,22 @@ pub fn resolve_with(
     let sink_staging_max_size = sink_staging_max_size(vars, file.execution.as_ref())?;
     let capacity = capacity_setting_with(vars, file.execution.as_ref())?;
     let pool_size = pool_setting_with(vars, file.execution.as_ref())?;
+    let file_budget = file
+        .execution
+        .as_ref()
+        .and_then(|e| e.process_memory_budget.as_ref());
+    let process_memory_budget =
+        if file_budget.is_none() && vars.get("BARCA_PROCESS_MEMORY_BUDGET").is_none() {
+            Some(2_000_000_000)
+        } else {
+            memory_budget_with(
+                vars,
+                "BARCA_PROCESS_MEMORY_BUDGET",
+                file_budget,
+                "[execution] process_memory_budget",
+            )?
+            .map(|(bytes, _)| bytes)
+        };
     let memory_budget = execution_memory_budget(vars, file.execution.as_ref())?;
     removed_settings(vars, &remote)?;
     let defer_backup = match vars.var("BARCA_DEFER_BACKUP") {
@@ -1163,6 +1183,7 @@ pub fn resolve_with(
                 }),
                 capacity,
                 pool_size,
+                process_memory_budget,
                 memory_budget,
                 ledger: None,
                 check_store: false,
@@ -1279,6 +1300,7 @@ pub fn resolve_with(
         server_url,
         capacity,
         pool_size,
+        process_memory_budget,
         memory_budget,
         ledger: None,
         check_store: false,

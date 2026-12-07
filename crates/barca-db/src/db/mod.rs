@@ -41,6 +41,7 @@ mod history;
 pub mod ledger_posts;
 mod logs;
 pub mod materializations;
+pub mod mirror_packs;
 pub mod notifications;
 mod online_backup;
 pub mod packs;
@@ -86,7 +87,6 @@ pub use history::{
 pub use history::{NodeHistory, node_histories};
 pub use logs::{LogEntry, get_logs};
 pub use logs::{append_logs, insert_logs};
-pub use materializations::last_output_hashes;
 pub use materializations::persist_outputs;
 use materializations::record_definitions;
 pub use materializations::{
@@ -95,6 +95,7 @@ pub use materializations::{
     key_range, last_success_components, latest_success, latest_success_id,
     partition_artifacts_for_config, step_histories, touch_read, touch_read_in, touch_read_on,
 };
+pub use materializations::{last_output_hashes, output_hash_bases, output_hashes_for};
 pub use materializations::{max_materialization_id, succeeded_since};
 pub use partition_keys::FailedKeys;
 pub use partition_keys::{
@@ -106,7 +107,7 @@ pub use pins::{
     AssetPin, Upload, UploadedArtifact, Version, clear_pin, get_pins, get_versions, record_upload,
     set_pin,
 };
-pub use pins::{pins_on, success_at};
+pub use pins::{pins_on, success_at, visit_pins};
 pub use run_liveness::{AliveRun, alive_running_runs, alive_running_runs_in};
 use run_liveness::{interrupted_runs, mark_interrupted_runs};
 pub use run_liveness::{live_runs, running_run_ids, runs_alive_here};

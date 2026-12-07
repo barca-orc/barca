@@ -26,6 +26,14 @@ pub struct RunLedger<'a> {
     pub steps_cached: usize,
     pub elapsed: f64,
     pub all_outputs: &'a HashMap<String, barca_model::step_result::OutputRef>,
+    /// The rows of finished steps that the run's recorder was handed and had not written
+    /// when it stopped: written first, as it would have written them.
+    pub unwritten: &'a [NewMaterialization],
+    /// The executed steps (keys of `all_outputs`) whose row the recorder was never handed:
+    /// each is written from the maps below, which hold their facts and need hold no other
+    /// step's. A step that is in neither is in the database already: the run does not keep
+    /// what it would take to write it again (#655).
+    pub unrecorded: &'a HashSet<String>,
     /// The batched call (RFC-0013) of each key that ran in one: `batch_id` on its row.
     pub batches: &'a HashMap<String, String>,
     pub all_failures: &'a [barca_model::step_result::StepFailure],
@@ -54,8 +62,9 @@ pub struct RunLedger<'a> {
     pub cost_snapshot: &'a [(String, barca_model::node_estimate::NodeEstimate)],
     /// Recorded artifact paths the run read (its inputs, and the outputs it returns): their
     /// `last_read_at` is set first, on the ledger's connection, so the run's backup carries it
-    /// (RFC-0012). It was a connection of its own (#560).
-    pub touched: &'a [String],
+    /// (RFC-0012). It was a connection of its own (#560). Borrowed where the run holds them:
+    /// a run that returns 400,000 keys makes no copy of their paths for this (#655).
+    pub touched: &'a [&'a str],
     /// Why the run executed what it did (`barca_model::run_explain::PlanReasons` as JSON, #925),
     /// `None` when it executed nothing.
     pub plan_reasons: Option<String>,
@@ -63,32 +72,35 @@ pub struct RunLedger<'a> {
     pub worker_failures: &'a [barca_model::run_explain::WorkerFailure],
 }
 
-/// The steps of `run_id` already recorded, by node id, run hash and outcome: an earlier attempt of a
-/// requeued run may have recorded a different hash or a failure that this attempt successfully retries.
-async fn steps_of_run(
-    conn: &libsql::Connection,
-    run_id: &str,
-) -> Result<HashSet<(String, String, String)>, BarcaError> {
-    let failed = |e| BarcaError::Db(format!("failed to read recorded steps: {e}"));
-    let mut out = HashSet::new();
-    let mut rows = conn
-        .query(
-            "SELECT node_id, COALESCE(run_hash, ''), status FROM materializations WHERE run_id = ?1",
-            [run_id.to_string()],
-        )
-        .await
-        .map_err(failed)?;
-    while let Some(row) = rows.next().await.map_err(failed)? {
-        out.insert((
-            row.get::<String>(0).map_err(failed)?,
-            row.get::<String>(1).map_err(failed)?,
-            row.get::<String>(2).map_err(failed)?,
-        ));
+/// Whether `run_id` already recorded `node_id` under `run_hash` with `status`: an earlier
+/// attempt of a requeued run may have recorded a different hash or a failure that this
+/// attempt successfully retries. One seek of the node's rows for each step asked about; the
+/// rows of the whole run were read into memory to answer it, 800,000 of them after a run of
+/// 400,000 keys (#655).
+struct Recorded(db::Prepared);
+
+impl Recorded {
+    async fn prepare(conn: &libsql::Connection) -> Result<Self, libsql::Error> {
+        let sql = format!(
+            "SELECT 1 FROM materializations {} WHERE node_id = ?1 \
+             AND COALESCE(run_hash, '') = ?2 AND run_id = ?3 AND status = ?4 LIMIT 1",
+            db::BY_NODE_RUN
+        );
+        db::prepare(conn, &sql).await.map(Self)
     }
-    Ok(out)
+
+    async fn holds(
+        &mut self,
+        run_id: &str,
+        node_id: &str,
+        run_hash: &str,
+        status: &str,
+    ) -> Result<bool, libsql::Error> {
+        let mut rows = self.0.query([node_id, run_hash, run_id, status]).await?;
+        Ok(rows.next().await?.is_some())
+    }
 }
 
-/// Required outcome rows and terminal status, inside the caller's transaction.
 pub async fn write_terminal_ledger(
     conn: &libsql::Connection,
     l: &RunLedger<'_>,
@@ -97,20 +109,44 @@ pub async fn write_terminal_ledger(
         .await
         .map_err(|e| BarcaError::Db(format!("failed to create terminal run: {e}")))?;
     db::runs::set_worker_failures(conn, l.run_id, l.worker_failures).await?;
-    // What the [`StepRecorder`] wrote during the run.
-    let already = steps_of_run(conn, l.run_id).await?;
-
+    let failed = |e| BarcaError::Db(format!("failed to record terminal step: {e}"));
+    // What the [`StepRecorder`] was handed and did not get to.
     let mut insert = None;
-    for (node_id, oref) in l.all_outputs {
+    for row in l.unwritten {
+        let insert = match &mut insert {
+            Some(insert) => insert,
+            None => insert.insert(StepInsert::prepare(conn).await.map_err(failed)?),
+        };
+        insert.run(row, l.run_id).await.map_err(failed)?;
+    }
+    // The steps it was never handed, and those with sinks: a row written when its step
+    // finished has its sinks prepared, and they were published after that (#1006). In id
+    // order, so the rows are the same from run to run.
+    let mut ids: Vec<&String> = l
+        .unrecorded
+        .iter()
+        .chain(l.all_sinks.keys().filter(|id| !l.unrecorded.contains(*id)))
+        .collect();
+    ids.sort_unstable();
+    let mut recorded = None;
+    for node_id in ids {
         if l.cached_node_ids.contains(node_id) {
             continue;
         }
         let Some(run_h) = l.run_hashes.get(node_id) else {
             continue;
         };
-        if already.contains(&(node_id.clone(), run_h.clone(), "success".to_string())) {
-            // The row was written when the step finished, with its sinks prepared. They were
-            // published after that (#1006): the row gets what became of them.
+        let recorded = match &mut recorded {
+            Some(recorded) => recorded,
+            None => recorded.insert(Recorded::prepare(conn).await.map_err(failed)?),
+        };
+        if recorded
+            .holds(l.run_id, node_id, run_h, "success")
+            .await
+            .map_err(failed)?
+        {
+            // The row was written when the step finished, with its sinks prepared: it gets
+            // what became of them.
             if let Some(sinks) = l.all_sinks.get(node_id) {
                 db::materializations::set_published_sinks(
                     conn,
@@ -125,6 +161,9 @@ pub async fn write_terminal_ledger(
             }
             continue;
         }
+        let Some(oref) = l.all_outputs.get(node_id) else {
+            continue;
+        };
         let base = barca_model::StepId::parse(node_id).base_id().to_string();
         let (cpu, rss) = l.all_timings.get(node_id).copied().unwrap_or((None, None));
         let mut row =
@@ -148,7 +187,6 @@ pub async fn write_terminal_ledger(
         row.observation_hash = l.output_hashes.get(node_id).cloned();
         row.components = l.components.get(node_id).cloned();
         row.batch = l.batches.get(node_id).cloned();
-        let failed = |e| BarcaError::Db(format!("failed to record terminal step: {e}"));
         let insert = match &mut insert {
             Some(insert) => insert,
             None => insert.insert(StepInsert::prepare(conn).await.map_err(failed)?),
@@ -163,10 +201,18 @@ pub async fn write_terminal_ledger(
     for failure in l.all_failures {
         let node_id = &failure.node_id;
         let run_h = l.run_hashes.get(node_id).cloned().unwrap_or_default();
-        if already.contains(&(node_id.clone(), run_h.clone(), "failed".to_string())) {
+        let failed = |e| BarcaError::Db(format!("failed to record failed step: {e}"));
+        let recorded = match &mut recorded {
+            Some(recorded) => recorded,
+            None => recorded.insert(Recorded::prepare(conn).await.map_err(failed)?),
+        };
+        if recorded
+            .holds(l.run_id, node_id, &run_h, "failed")
+            .await
+            .map_err(failed)?
+        {
             continue;
         }
-        let failed = |e| BarcaError::Db(format!("failed to record failed step: {e}"));
         let insert = match &mut insert_failed {
             Some(insert) => insert,
             None => insert_failed.insert(FailedStepInsert::prepare(conn).await.map_err(failed)?),
@@ -178,6 +224,7 @@ pub async fn write_terminal_ledger(
             .map_err(failed)?;
     }
     drop(insert_failed);
+    drop(recorded);
     for skipped in l.task_skips {
         db::materializations::insert_task_skip(conn, l.run_id, skipped)
             .await

@@ -41,6 +41,24 @@ def test_large_changed_values_stay_in_artifacts_instead_of_protocol_frames(tmp_p
         assert len(json.dumps(observed).encode()) < 200
 
 
+def test_updating_a_large_domain_stops_comparing_after_delta_budget(tmp_path, monkeypatch):
+    from barca import _source_observation
+
+    old = previous(tmp_path, {str(i): 0 for i in range(1000)})
+    visited = []
+    monkeypatch.setattr(_source_observation, "_DELTA_BYTES", 512)
+
+    def changed(before, after):
+        visited.append(after)
+        return False
+
+    monkeypatch.setattr(_source_observation, "same", changed)
+    observed = observe({str(i): i + 1 for i in range(1000)}, old)
+    assert observed["count"] == 1000
+    assert "previous_hash" not in observed
+    assert 0 < len(visited) < 1000
+
+
 def test_large_removed_key_sets_use_full_validation_instead_of_large_frames(tmp_path):
     old = previous(tmp_path, {f"key-{i:06d}": 1 for i in range(20_000)})
     observed = observe({}, old)

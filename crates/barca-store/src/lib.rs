@@ -17,21 +17,38 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod backup;
+#[doc(hidden)]
+pub mod bit_positions;
+#[doc(hidden)]
+pub mod digest_slots;
 pub mod envelope;
 pub mod gc;
 pub mod http;
 #[cfg(test)]
 mod layering_tests;
 pub mod ledger;
+pub mod mirror_packs;
 pub mod pauses;
 pub mod pins;
+#[doc(hidden)]
+pub mod poll_replay;
 pub mod results;
+#[doc(hidden)]
+pub mod run_outputs;
 pub mod run_queue;
+#[doc(hidden)]
+pub mod sorted_tokens;
+#[doc(hidden)]
+pub mod source_domain;
+#[doc(hidden)]
+pub mod source_index;
 #[doc(hidden)]
 pub mod store_inspect;
 #[doc(hidden)]
 pub mod store_sync;
 pub mod text;
+#[doc(hidden)]
+pub mod text_slots;
 pub mod transfer;
 #[doc(hidden)]
 pub mod verified_copies;

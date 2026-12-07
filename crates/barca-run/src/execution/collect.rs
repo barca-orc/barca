@@ -5,23 +5,16 @@ use super::*;
 
 /// Steps another run of the server finished while this run waited for them (#654): cache
 /// hits here. The owner recorded them; this run records no row and uploads nothing. A step
-/// is told when its node is read (`phase_outputs` has it); until then it waits in
+/// is told when its node is read (its path is available); until then it waits in
 /// `from_others`.
 fn computed_by_other_runs(
     session: &mut RunSession<'_, '_>,
-    phase_outputs: &HashMap<String, OutputRef>,
+    completed_paths: &HashMap<String, &str>,
 ) {
-    let Some(pool) = session.pool.as_mut() else {
-        return;
-    };
-    session
-        .state
-        .from_others
-        .extend(pool.take_from_other_runs());
     let (read, waiting): (Vec<String>, Vec<String>) =
         std::mem::take(&mut session.state.from_others)
             .into_iter()
-            .partition(|id| phase_outputs.contains_key(id));
+            .partition(|id| completed_paths.contains_key(id));
     session.state.from_others = waiting;
     for node_id in read {
         session.state.steps_executed = session.state.steps_executed.saturating_sub(1);
@@ -30,7 +23,7 @@ fn computed_by_other_runs(
         barca_decide::cache::computed_by_another_run(
             &mut session.state.results.reports,
             &node_id,
-            phase_outputs.get(&node_id).map(|o| o.path.as_str()),
+            completed_paths.get(&node_id).copied(),
         );
         if session.request.agent_mode {
             barca_model::run_line!(
@@ -43,28 +36,60 @@ fn computed_by_other_runs(
     }
 }
 /// Read the outputs of `items`: the items of the nodes that are over.
-fn collect_outputs(
+fn collect_outputs<'a>(
     session: &mut RunSession<'_, '_>,
-    coord: &barca_engine::coordinator::Coordinator,
+    coord: &'a barca_engine::coordinator::Coordinator,
     items: &[barca_engine::coordinator::ItemId],
-) -> HashMap<String, OutputRef> {
+    source_observations: &mut HashMap<String, &'a serde_json::Value>,
+) {
     fold_observations(session, coord, items);
-    let mut phase_outputs: HashMap<String, dispatch::OutputRef> = HashMap::new();
+    let mut completed_paths = HashMap::new();
+    if let Some(pool) = session.pool.as_mut() {
+        session
+            .state
+            .from_others
+            .extend(pool.take_from_other_runs());
+    }
+    let others: std::collections::HashSet<&str> = session
+        .state
+        .from_others
+        .iter()
+        .map(String::as_str)
+        .collect();
+    // A step whose `cached` line is held back keeps its attempts (`finish_queue`).
+    if session.state.results.watched.len() != session.state.held_cached_lines.len() {
+        session.state.results.watched = session.state.held_cached_lines.iter().cloned().collect();
+    }
     for &item_id in items {
         let Some(artifact) = coord.output(item_id) else {
             continue;
         };
         let item = coord.item(item_id);
         let node_id = item.step_id.display();
-        let artifact_val = &serde_json::to_value(artifact).unwrap_or_default();
-        let oref = session
+        let planned = session
             .state
-            .results
-            .record_output(&node_id, artifact_val, item.attempts);
-        phase_outputs.insert(node_id, oref);
+            .decide_state
+            .run_hashes()
+            .contains_key(&node_id);
+        let oref = session.state.results.record_output(
+            &item.step_id,
+            &node_id,
+            artifact,
+            item.attempts,
+            planned,
+            !others.contains(node_id.as_str()),
+        );
+        if let Some(observation) = &artifact.source_observation {
+            source_observations.insert(node_id.clone(), observation);
+        }
+        if others.contains(node_id.as_str()) {
+            completed_paths.insert(node_id.clone(), artifact.path.as_str());
+        }
+        if planned {
+            session.state.results.outputs.insert(node_id, oref);
+        }
     }
-
-    phase_outputs
+    computed_by_other_runs(session, &completed_paths);
 }
 /// Publish settled folded values for cache decisions without recording an item twice.
 pub(super) fn fold_observations(
@@ -77,30 +102,23 @@ pub(super) fn fold_observations(
             continue;
         };
         let item = coord.item(item_id);
+        let Some(hash) = artifact.content_hash.as_deref() else {
+            continue;
+        };
+        if !barca_decide::cache::folds_output(&session.prepared.dag, item.step_id.base_id()) {
+            continue;
+        }
         let node_id = item.step_id.display();
-        let artifact_val = &serde_json::to_value(artifact).unwrap_or_default();
-        // A sensor's or `Manual` asset's output hash: its consumers, decided once it is over,
-        // fold it into their run hashes (#183, #548).
-        if barca_decide::cache::folds_output(&session.prepared.dag, item.step_id.base_id())
-            && session
-                .state
-                .decide_state
-                .run_hashes()
-                .contains_key(&node_id)
-            && let Some(h) = artifact_val.get("content_hash").and_then(|v| v.as_str())
-        {
-            let revision = barca_engine::observation::from_artifact(
-                artifact_val,
-                session.state.decide_state.sensor_outputs.get(&node_id),
+        let state = &mut session.state.decide_state;
+        if state.run_hashes().contains_key(&node_id) {
+            let revision = barca_engine::observation::revision(
+                artifact.sensor_changed,
+                hash,
+                state.sensor_outputs.get(&node_id).map(String::as_str),
                 &session.started.run_id,
                 &node_id,
-            )
-            .unwrap_or_else(|| h.to_owned());
-            session
-                .state
-                .decide_state
-                .sensor_outputs
-                .insert(node_id.clone(), revision);
+            );
+            state.sensor_outputs.insert(node_id, revision);
         }
     }
 }
@@ -168,6 +186,10 @@ async fn collect_failures(
             continue;
         }
         let node_id = item.step_id.display();
+        session
+            .state
+            .results
+            .note_attempts(&item.step_id, item.attempts);
         session
             .state
             .results
@@ -264,6 +286,10 @@ async fn collect_failures(
             session
                 .state
                 .results
+                .note_attempts(&item.step_id, item.attempts);
+            session
+                .state
+                .results
                 .task_skips
                 .push(barca_model::step_result::TaskSkip {
                     node_id: item.step_id.display(),
@@ -335,7 +361,16 @@ pub(super) async fn collect_items(
     items: &[barca_engine::coordinator::ItemId],
     bases: &[&str],
 ) -> Result<bool, BarcaError> {
-    let phase_outputs = collect_outputs(session, coord, items);
+    let mut source_observations = HashMap::new();
+    collect_outputs(session, coord, items, &mut source_observations);
+    let estimates = session
+        .cost_model
+        .take_finished(items.iter().map(|id| coord.item(*id).step_id.display()));
+    session
+        .recorder
+        .as_ref()
+        .expect("recorder started")
+        .estimates(estimates);
     for attempt in &coord.call_attempts()[session.state.call_attempts_read..] {
         session.state.results.record_call_attempt(attempt);
         if let Some(line) = attempt.line() {
@@ -343,15 +378,8 @@ pub(super) async fn collect_items(
         }
     }
     session.state.call_attempts_read = coord.call_attempts().len();
-    computed_by_other_runs(session, &phase_outputs);
     record_cached_progress(session).await?;
     let whole = collect_failures(session, coord, items).await;
-    // Everything the run keeps of these items is recorded now: their outputs go before the
-    // items are released, not after (#655).
-    session
-        .state
-        .results
-        .merge_plan_outputs(phase_outputs, session.state.decide_state.run_hashes());
     if let Some(incremental) = &mut session.state.incremental {
         incremental.observe_nodes(
             &session.prepared.dag,
@@ -359,7 +387,7 @@ pub(super) async fn collect_items(
             &session.state.results.outputs,
             session.state.decide_state.run_hashes(),
             &session.state.decide_state.sensor_outputs,
-            &session.state.results.observations,
+            &source_observations,
         );
     }
     Ok(whole)
@@ -451,6 +479,28 @@ pub(super) async fn collect_closed(
         if collect_items(session, coord, &items, &[base.as_str()]).await? {
             failed_in =
                 Some(failed_in.map_or(batches[at].planned, |p: usize| p.min(batches[at].planned)));
+        }
+        if dag
+            .get_node(&base)
+            .is_some_and(|node| !node.decl.partitions.is_empty())
+        {
+            if frontier.has_readers(&base) {
+                *session
+                    .state
+                    .intermediate_keys
+                    .entry(base.clone())
+                    .or_default() += items.len();
+            } else {
+                for item in &items {
+                    let step = &coord.item(*item).step_id;
+                    if step.base_id() == base && !step.partition.is_empty() {
+                        let id = step.display();
+                        if let Some(output) = session.state.results.outputs.remove(&id) {
+                            session.state.spilled_outputs.push(&base, id, output)?;
+                        }
+                    }
+                }
+            }
         }
         open.read += 1;
         let batch = &mut batches[at];

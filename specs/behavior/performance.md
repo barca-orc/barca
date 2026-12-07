@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 8. Status: measured regression budgets and approved targets, separated below.
+Specification version: 31. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -82,6 +82,9 @@ about half a minute and the cold one about a quarter. The reference measurements
 | Inspection (#656): a sensor and two partitioned assets of 20,000 keys each, run, run again unchanged, then `barca status --json` by a new process, as recorded and again with one artifact of the last asset deleted: the read reports every key (the deleted one as missing) without expanding the domain (no `dry run: phase` in `BARCA_TRACE_TIMING`'s output) | counted: both reads | both reads on the change; 0.56.0 expanded every key once an artifact was missing |
 | Same reads, the peak memory of the process and its children | <32,768 KiB | 22,608-24,752 KiB over three runs of the check, `fast` and release wheels (2026-12-04, load 11-40; the same at 200,000 keys: 20,732-22,660 KiB); 0.56.0: 42,384 KiB as recorded and 151,132 KiB with the artifact deleted (1,191,900 KiB at 200,000 keys) |
 | Same reads, the backstop: wall time | <3,000 ms | 196-280 ms; 0.56.0: 280 ms and 729 ms |
+| Prediction over many keys (#656): the same project after the code of the last asset is edited, `barca status --json` and `barca get --dry-run --json` by a new process each: both report every key of the edited asset as one that would run, and neither holds the keys (`dry run: decided (N keys held, W windows, H run hashes after a window)` in `BARCA_TRACE_TIMING`'s output: the steps registered one by one, and the windows the keys were decided in) | counted: at most 16 held, at least 1 window, both reads | 1 held (the sensor) and 16 windows in both; 0.57.0 held 40,001 |
+| Same two reads, the fresh command’s measured RSS high-water mark | <65,536 KiB | 24,916-27,036 KiB (`status`) and 39,872-42,396 KiB (dry run) over three runs of the check, `fast` and release builds (2026-12-05, load 24-45); 0.57.0: 86,324 and 109,060 KiB |
+| Same two reads, the backstop: wall time | <3,000 ms | 199-454 ms; 0.57.0: 229-384 ms |
 | Cold run over many keys (the `incremental_dag` pipeline: two keyed steps in calls of 1,000 keys and one step that reads them all), 4 workers, from scratch at 5,000 and at 50,000 keys: what the coordinator's peak grows by between the two, per step the larger run has more of | <3.8 KiB a step | 3.03-3.17 KiB (2026-12-04, `release` build, load 7); 4.62-4.76 KiB on 0.56.0 |
 
 The memory limit is the [resources](resources.md) target itself. It was 20,480 KiB for 0.54.0
@@ -221,17 +224,275 @@ What the compact read covers is narrower than inspection: a graph of sensors and
 single-dimension partitioned assets on this machine's disk, whose recorded proofs are valid.
 Within it a missing artifact is reported per key without expanding the domain (#656: 1.0 to
 1.6 s and 29 MiB at 200,000 keys, against 4.9 to 6.6 s and 1.2 to 2.5 GiB). Outside it the
-full prediction still holds per-key state for the whole domain, about 3.4 KB a key (5 s and
-1.2 GiB at 400,000 partition keys): after a code edit, a failed key, a change of the key set,
-and for any graph with an unpartitioned asset, a task, a cutoff, a remote store or a server's
-ledger. The server returns that memory to the operating system after such a read; it does not
-bound the peak. Cached millisecond responses and the one-second background wait are not
+full prediction answers: after a code edit, a failed key, a change of the key set, and for
+any graph with an unpartitioned asset, a task, a cutoff, a remote store or a server's
+ledger ("Predictions over many keys", below, says what it holds). The server returns the
+memory of such a read to the operating system; it does not bound the peak. Cached millisecond responses and the one-second background wait are not
 completed-validation latencies; expired availability still looks up every file of the
 returned nodes. Native history retention for uncounted results is per logical node;
 counted-key histories, failure history, source bytes and unsupported-proof fallback retain
 their existing scaling limits. `scripts/perf-gate.py` gates the compact read at 20,000 keys
 (Gates, above); the harness at 200,000 keys is measured, not gated, and is not an enforced
 whole-project quota.
+
+### Predictions over many keys
+
+The full prediction (`barca status` and the server's reads where the compact read cannot
+answer, and every `barca get|run --dry-run`) decides a `partitions_from` node a window of
+4,096 keys at a time and keeps counts, the 20 least keys that would run and what changed for
+them (#656). It held every key before, about 1.9 to 3.4 KB a key, for as long as it ran.
+
+Run-hash digests now occupy an anonymous scratch file shared by all partitioned nodes.
+Its read cache holds at most 4,096 digests (128 KiB) across all nodes; each node reserves
+32 bytes on disk per key. The file closes when the prediction releases its last slice.
+Scratch I/O errors fail the command rather than restarting with a full-memory prediction.
+Source JSON is read through a buffered artifact reader, including a packed result's exact
+range. Arrays are consumed one value at a time, so the prediction does not first allocate
+the whole JSON text and array. Each source's keys and value digests are inserted into a
+disposable local SQLite index, shared by all nodes using that artifact. The index requests a
+128 KiB SQLite page cache, disables memory mapping, and retains at most 4,096 entries in
+its read window. A uniqueness tree maintained during insertion detects repeated keys without
+a whole-domain in-memory sort. Repeated object members are normalized on disk to the
+first key position and last value digest, matching the ordinary JSON source reader.
+Lists and literal axes retain repeated positions. Whole-input token indexes replace earlier
+entries for the same display id, matching the held run-hash map; equal tokens from distinct
+ids remain separate contributions. Conformance:
+`repeated_object_keys_keep_first_positions_and_last_value_digests`,
+`repeated_ids_replace_tokens_while_distinct_ids_keep_equal_tokens`, and
+`python/tests/test_predict_duplicate_windows.py`. Its directory is removed when the last source owner drops.
+Index errors propagate as infrastructure failures. Temporary indexes use the configured
+system temporary directory (`TMPDIR` on Unix). Their space grows with the domain, separately
+from coordinator RSS; a memory-backed temporary filesystem uses RAM for that backing.
+Missing-result and recovery membership sets use anonymous sparse bitmaps in one shared file,
+with at most eight 1 KiB pages cached across all sets. Each set retains constant-size range
+and count metadata. Completed sets are shared immutably instead of copied for each reader;
+recovery enumerates at most one lookup window of positions at a time. A node's predicted
+run membership also lives in this arena: recovery excludes those keys even if an old cache
+hit remains, so a coordinate refresh is not counted again as a missing-artifact recomputation.
+Empty sets open no file, and bitmap I/O failures propagate rather than becoming absent members. The logical
+bitmap extent still grows with the highest key position on disk. Conformance:
+`huge_sparse_positions_use_a_fixed_cache_and_empty_sets_open_nothing`,
+`frozen_sets_share_storage_and_interleaved_cursors_keep_their_order`, and
+`read_failure_is_not_a_missing_member_or_a_successful_iteration`, and
+`many_sets_share_a_bounded_cache_without_aliasing_their_positions`. A 100-reader graph
+sharing one source domain matches the full-held report with a 64-descriptor limit while
+actively using prediction windows (`test_a_wide_prediction_does_not_open_one_bitmap_file_per_chunk`).
+Before
+moving source entries and run-hash digests to disk, measurements were about 60 bytes a
+partition key: 45 MiB (`status`) and 77 MiB (dry run) at 400,000 partition keys against 27
+and 59 MiB at 100,000, where 0.57.0 peaked at 735 to 796 MiB and at 193 to 231 MiB. A dry
+run's peak includes a 32 MiB page cache that does not grow with the keys. In that earlier implementation, time grew
+with the keys, about 4 microseconds each (one hash and one lookup of the recorded rows
+a key): 1.5 to 1.6 s of a 2.1 to 3.3 s command at 400,000 keys.
+
+After both scratch-storage changes, a source-only seed and two uncomputed keyed nodes
+measured 26.2 MiB median native peak at 100,000 source keys and 28.5 MiB at 400,000, with
+1.062 s and 4.267 s median wall time (`fast`, pool 4, three samples each). Every prediction
+reported the complete domains, zero unknowns and no full-hold retry. These observations do
+not establish a bound for other shapes or a regression ratio against a previous build.
+[Source index prediction scaling](../../benchmarks/RESULTS.md#source-index-prediction-scaling-2026-12-06)
+records all samples and the reproducer.
+
+A node is decided by window when its dimensions are all literal or all use `partitions_from`, it is an asset, sensor or
+task, and what it reads and what reads it is either
+unpartitioned or another windowed node. Different domains use exact display-id lookups
+on disk, falling back to the whole-input token cursor when no aligned identity exists.
+Missing-artifact recovery maps positions by those same identities, including recursive
+recovery through several domains; a shared domain retains its ordinal shortcut. Coverage
+of written digest slots uses the shared bitmap arena, so repeated static planner chunks
+cannot hide an unwritten slot or falsely make a complete input look unfinished.
+Conformance: `python/tests/test_predict_domain_windows.py`.
+Partitioned Manual assets read prior output evidence for only the current decision window.
+Output revisions are retained in anonymous scratch storage with ordinal descriptors sharing
+the bounded digest cache. Aligned readers restore one window's revisions; whole-input
+readers consume exact run-hash-plus-output tokens from the disk index. Both cache-token
+and display-ID explanation order match full-domain prediction, including when Manual code
+changes or a cached artifact disappears. Conformance:
+`test_manual_output_evidence_survives_windows_for_aligned_and_whole_readers`.
+Cutoff assets also use these windows. A cached cutoff contributes its exact partition and
+content hash; a cutoff predicted to run contributes no assumed old output and marks its
+readers unknown unless they are forced to run. Forced refreshes retain key previews and
+change explanations. Whole-input indexes preserve partition identity when equal bytes
+move between keys. Conformance:
+`test_cutoff_output_tokens_and_unknown_readers_match_by_window`.
+Repeated display IDs share their output evidence until every occurrence in a window has
+saved it, then release that evidence once. Whole-input last-wins tokens therefore preserve
+folded outputs even when duplicate positions share a window. Conformance:
+`test_duplicate_positions_keep_output_evidence_until_the_window_is_released`.
+Partitioned sensors use the same revision storage. Whether a sensor has any recorded output
+is a graph-sized summary populated by indexed existence probes, including when its current
+source is missing or its selected keys have no prior output. Sensor polling remains after
+phase decisions: only run-position masks are retained, and at most one reconstructed window
+is handed to the poller. The persistent poller's cost model releases completed exact-key
+estimates at that boundary and retains aggregate sibling priors. A failed poll invalidates
+all revisions for its base, including earlier windows' scratch entries; later successes do
+not restore them during the same prediction. Duplicate positions share their returned
+polling result. Polling records no metadata or project artifacts. Conformance:
+`released_sensor_presence_is_graph_sized_and_a_poll_failure_invalidates_old_tokens`,
+`output_evidence_reads_only_requested_ids_and_latest_successful_revisions`,
+`output_evidence_keeps_opaque_ids_and_revisions_in_both_read_shapes`,
+`finished_exact_estimates_leave_the_model_but_keep_sibling_priors`, and
+`python/tests/test_predict_sensor_windows.py` and
+`python/tests/test_predict_sensor_opaque_windows.py`. Indexed explanations use the same
+sensor/input labels as ordinary explanations, including parsed identities for opaque keys.
+Both full and windowed metadata reads preserve the complete UTF-8 ID and revision, including
+embedded NULs, by reading their bytes rather than the local driver's truncated text form.
+
+Multiple source
+dimensions form an ordinal Cartesian view: dimension names are sorted and the last varies
+fastest, preserving expansion order without retaining product keys. The view holds only
+per-dimension descriptors, strides and one current source entry per dimension. Slower axes
+sharing a snapshot use point reads without evicting the fast axis's sequential read window.
+A decision window contains only its own compound keys and value hashes. Conformance:
+`a_million_keys_need_only_dimension_metadata_and_current_entries`,
+`empty_sources_and_shared_snapshots_preserve_domain_identity`,
+`slow_shared_axes_do_not_replace_the_fast_axis_read_window`,
+`test_compound_predictions_match_the_full_domain_in_bounded_windows`,
+`test_polled_compound_sources_use_the_current_product_without_recording_it`, and
+`test_shared_source_axes_and_batched_readers_preserve_the_product`.
+Literal domains use ordinal ranges during prediction planning, preserving the original
+phase, chain and chunk order without expanding Cartesian products or retaining a global
+key-order map. Literal axes share disposable indexes by their ordered normalized keys.
+Unsupported plans retry the original planner before deciding any range-backed step.
+Empty-axis behavior is unchanged. Ordinary execution still expands static products.
+Conformance: `range_plans_preserve_static_chunks_chains_and_phase_layout`,
+`a_million_static_product_keys_remain_ordinal_ranges_during_planning`, and
+`python/tests/test_predict_static_windows.py`.
+A step that reads such a node whole (`collect()`)
+is hashed against every key of it through a disposable token index. Insertion maintains both
+display-id and token order on disk. Cache hashing merges sorted cursors (at most 4,096 tokens
+per input cursor), preserving duplicates; explanation components hash tokens in display-id
+order. No complete input hash map or token vector is held for that phase. Each index requests
+a 128 KiB SQLite cache with mapping disabled and is dropped when the phase releases it.
+The [whole-input measurements](../../benchmarks/RESULTS.md#whole-input-prediction-tokens-2026-12-06)
+record a source-only seed, two uncomputed keyed nodes and a collector at 100,000 and 400,000
+source keys (three samples each), plus a complete-document comparison with the test-only
+full-held predictor. RSS still grows in those samples; they do not establish a universal
+bound or a fixed/per-in-flight cost model.
+Aligned readers still hold and release their own window's hashes. Scratch errors propagate
+instead of silently retrying with all keys held. `--refresh` (whole assets or coordinate
+selectors, with or without cascade) and `--refresh-all` use these windows too. A refresh
+naming only whole assets retains its uniform forced roots once per node. Coordinate refresh
+and stale-cache evidence remain per key: 32-byte root codes share the run-hash scratch file
+and its bounded cache, with root strings interned per node. Only the current window's keys
+are loaded into decision state; a whole reader uses the first contributing display id,
+with the same precedence between refresh and stale evidence as the full-held predictor.
+Fresh siblings remain fresh. Selectors are validated once against the complete indexed
+source, one entry at a time, using the same parsed display ids and errors as full-held
+validation. A selector naming a key after the first window is not rejected; empty domains
+still return before selector validation, as before.
+Reports preserve refresh reasons, partial cache hits, accepted-time successes and stale-cache
+warnings. Conformance:
+`whole_asset_refresh_evidence_is_constant_per_node_and_keeps_alignment_and_fan_in`,
+`counted_refresh_reports_preserve_partial_and_accepted_time_successes`,
+`stale_roots_survive_window_release_without_marking_fresh_siblings`,
+`root_codes_keep_only_interned_names_across_many_windows`,
+`test_coordinate_refresh_uses_windows_with_the_same_complete_report`,
+`test_coordinate_refresh_errors_match_the_complete_domain`, and
+`test_whole_asset_refresh_uses_windows_with_the_same_complete_report` (warm, edited and
+missing-artifact projects, including `--no-cascade` and several named assets).
+`--poll-sensors` also decides supported asset/task domains by window, expanding from the
+new sensor outputs. A command-local replay stores observation references, freshness
+revisions, errors and elapsed function times in a private SQLite file (128 KiB page cache,
+mapping disabled); it preserves the internal content hash omitted from public artifact JSON.
+A retry with all keys held reuses these observations instead of executing sensor functions
+again. Overlapping and duplicate requests likewise reuse an observation; absent replies are
+replayed as the same failure. Only the current callback batch is loaded into memory. The
+replay opens nothing until its first observation and removes its directory on drop. Scratch
+errors propagate, and the reported total polling time includes work before a retry. No
+observation is recorded in project metadata or artifacts. Conformance:
+`observations_are_disk_backed_and_preserve_failures_and_byte_keys`,
+`replay_corruption_is_not_a_missing_observation`,
+`retries_and_overlapping_keys_reuse_success_failure_and_missing_reply`,
+`concurrent_requests_and_duplicate_ids_do_not_evaluate_again_or_overwrite_success`,
+`test_polled_sources_are_predicted_in_windows_with_the_same_report`,
+`test_failed_polled_source_preserves_the_same_prediction_and_records_nothing`, and
+`test_polled_source_is_evaluated_once_for_repeated_and_opaque_keys`.
+
+A key whose display id parses as a different coordinate still uses windows. Change
+explanations preserve the ordinary predictor's parsed-key behavior: complete disk-backed
+input indexes supply an exact aligned token and refresh/stale evidence when present,
+otherwise the whole-input component and first refresh/stale root; dictionary source value digests have lazy on-disk key lookups. These indexes
+never add all input hashes or source values to the current decision window. Input indexes
+are released at the phase boundary. Conformance:
+`indexed_components_choose_the_exact_id_before_the_whole_input`,
+`parsed_key_lookups_are_byte_exact_and_do_not_replace_the_read_window`,
+`test_keys_a_step_id_does_not_read_back`, and `python/tests/test_predict_opaque_windows.py`.
+
+With a server ledger, supported predictions also use windows. A private prediction ledger
+scope loads the hashes of each decision or recovery window before reading its answers.
+Only that batch remains in the active answer map. First hits and misses are retained in a
+disposable SQLite replay (128 KiB page cache, mmap disabled), including content digests and
+opaque byte keys, so repeated lookups do not ask a changing server again. Scratch and
+network failures fail the command. No run or refresh is posted by prediction. Normal
+execution retains its existing ledger strategy. Conformance:
+`windows_bound_active_answers_and_replay_first_hits_and_misses`,
+`a_later_unreachable_window_is_an_error_and_not_a_replayed_miss`,
+`replay_storage_errors_are_not_cache_misses`, and `python/tests/test_predict_ledger_windows.py`.
+
+The range planner can compute a selection's static rectangular envelope without cloning
+literal keys or expanding either Cartesian product. It preserves the ordinary pre-filter's
+all-or-nothing handling of absent values, duplicate entries and worker-chunk layout.
+Source indexes can project an axis on disk while preserving source order and value digests.
+Supported predictions with `--partition` use these indexes too. Sparse tuple correlation
+keeps selected ordinal positions in private SQLite storage (128 KiB cache, mmap disabled),
+not a product-sized in-memory mask. Chunk boundaries map from the rectangular envelope to
+selected ordinal ranges, retaining the ordinary plan's ordering and empty-chunk removal.
+The tuple filter still walks that envelope; its time scales with the pre-filtered product.
+Selected/skipped counts, fan-in skips, warnings and selection errors match the full-held
+predictor. Source projection preserves repeated object-member positions and last value
+digests where the ordinary projection does. No project metadata is written by selection.
+Conformance also includes `sparse_coordinates_preserve_order_and_original_chunk_boundaries`,
+`selected_ordinals_cross_index_pages_without_losing_physical_positions`,
+`direct_source_projection_counts_repeated_object_members_and_uses_last_values`,
+`python/tests/test_predict_selection_windows.py`, and selected/polled server-ledger cases in
+`python/tests/test_predict_ledger_windows.py`.
+Conformance: `selected_range_plans_preserve_the_prefiltered_chunk_layout`,
+`a_selected_static_product_is_planned_without_materializing_either_domain`,
+`projected_axes_keep_source_order_duplicate_positions_and_value_digests`, and
+`projection_crosses_read_windows_and_propagates_scratch_failures`.
+
+A request copies pin policy once through the metadata owner into disposable
+SQLite storage (128 KiB page cache, mapping disabled). Graph traversal loads base-node pins
+only; expanded decisions and pruning read exact display IDs from the shared snapshot.
+Pruning memoizes only the current coordinate's graph walk. Supported predictions with user
+pins filter ordinal domains on disk, composing pin demand with partition selections while
+preserving original chunk boundaries and pre-pruning selection counts. Dynamic packing keeps
+the weights from before pin pruning. A chunk clears its inputs only when all its retained
+keys are pinned. Status still inspects every node without pruning. Unknown-source diagnostics name the first
+missing dimension by name, matching expansion order. Each chosen pin hash and
+the first observed artifact reference (including its internal digest) are written to indexed evidence before the output reference leaves the decision window. Recovery replays that reference even if later metadata or ordinary ledger answers
+differ. Missing pinned artifacts remain usage errors when needed by subsequent windows; they are never
+silently recomputed. Scratch errors propagate. A full-held retry shares the captured policy
+and observed references.
+This does not bound ordinary execution's expanded membership or decided-pin outputs.
+Conformance: `snapshot_retains_chosen_versions_and_removes_its_scratch`,
+`demand_keeps_only_the_current_coordinates_and_respects_other_paths`,
+`repeated_filtering_preserves_parent_chunks_and_propagates_policy_errors`,
+`stale_roots_survive_window_release_without_marking_fresh_siblings`,
+`a_released_pin_keeps_its_first_reference_even_when_the_ledger_answers_missing`,
+`a_prediction_retry_keeps_its_captured_pin_policy`,
+`python/tests/test_predict_pin_windows.py`, and `python/tests/test_partition_pins.py`.
+
+The prediction holds every key, as before:
+
+- where the key strategy cannot represent the plan;
+- where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
+  outside the compact read), `barca sql`'s membership, `barca get --cached`;
+- when a window meets an unsupported decision, the prediction starts again holding every
+  key and reports the same.
+
+With a remote store a `partitions_from` node below a sensor or asset source is reported `partitions_unknown`
+by a local `status` or dry run (the source's recorded value is named by a store URI), so
+nothing is expanded there; that is the behavior before this change too.
+
+The two predictions are compared on one project by `python/tests/test_predict_windows.py`
+(`BARCA_TEST_PREDICT_WINDOW`: windows of 1, 2 and 7 keys against every key held, at two pool
+sizes, after code edits, key-set changes, a failed key and deleted result files), and
+`scripts/perf-gate.py` fails a prediction that holds the keys again (Gates, above). Not
+measured: the server's routes on their own (they call the same function as `barca status`),
+a project with a server's ledger, and a heap profile (the machine had no heap profiler; the
+figures are the process's peak resident memory).
 
 ### Cold runs over many keys
 
@@ -253,8 +514,49 @@ the number of keys. What bounds part of it (#655):
   a step the coordinator holds is in the first window, whatever its size (at most what two
   windows of that node hold, for a step that reads it key for key); the other windows read
   recorded results and are cut and loaded as any are.
+- **Preparation.** New/changed ordinary partitioned definitions and full refreshes use
+  indexed key preparation too: ordinary/count-cut fragments decide at most 10,000 keys
+  before loading work, with pool-dependent limits on open fragments and at most two
+  windows of open keys per node (enlarged for twice pool capacity in complete count calls).
+  Deferred count calls
+  can span fragments; fixed/all/label groups retain complete potential membership. Known
+  ordinary freshness proofs preserve early sparse/fresh pruning before domain expansion.
+  When all inputs are known whole and grouping is ordinary/count-based, registration keeps
+  one owned sequence of key locations and consumes it by cursor. It does not build per-key
+  readiness, waiter or suffix-prefix maps. Count cursors retain declared domain order across
+  worker chunks. Unsettled inputs and fixed/label groups retain indexed preparation.
+  `settled_ordinary_domains_do_not_build_per_key_readiness_indexes` and
+  `settled_count_cursor_retains_declared_order_across_worker_chunks` cover that distinction.
+  This bounds each decision fragment, not domain registration, retained hashes or outputs.
+  `test_load_windows.py` compares rows, artifacts, retries and failures and asserts the
+  preparation bound through `BARCA_TRACE_TIMING`'s `key_preparation N keys` points.
+- **Finished scheduling estimates.** Once a partition key's coordinator item is read,
+  its changed exact cost estimate goes to the recorder with progress, and leaves the
+  cost model's exact and observed maps. Active keys keep exact retry priors; sibling/base
+  priors stay in the model. Recorder estimates use the progress transaction with best-effort
+  upserts, matching terminal persistence. Pending estimates return with the recorder tail
+  and join the terminal snapshot before aggregate priors. A failed estimate statement does
+  not roll back step results. This is not a bound on a recorder queue under a write outage.
+  Conformance: `finished_exact_estimates_leave_the_model_but_keep_sibling_priors`,
+  `finished_estimates_share_progress_and_the_unwritten_tail_reaches_the_ledger`, and
+  `a_best_effort_estimate_failure_does_not_rollback_progress`.
 - **Keys.** A partition key's dimensions are one shared allocation, not a map of its own for
   each of the three or more places a step's key is held.
+
+The [ordinary-preparation diagnostic](../../benchmarks/scale/results/fedora-ordinary-preparation-2026-12-06.json)
+records one cold sample over 100,000 keys per pool plus fresh-process no-op and one-key
+follow-ups, with source and binary identities. The
+[settled-cursor paired measurements](../../benchmarks/scale/results/fedora-settled-cursor-paired-2026-12-06.json)
+compare three alternating cold pairs at that size; their total peak-RSS and wall-time ranges
+overlap, and every no-op/one-key follow-up retains the expected step count. It does not establish a scaling slope or an
+improvement; full-domain registration and retained hashes/output references remain a gap.
+
+The [finished-estimate paired measurements](../../benchmarks/scale/results/fedora-stream-estimates-paired-2026-12-06.json)
+record three cold/forced-refresh pairs at 100,000 keys plus warm controls and complete exact
+history-row counts. The cold sample peak-RSS ranges improve in that workload; refresh ranges
+overlap. They are not a scaling budget or fixed/per-in-flight cost measurement. The artifact
+also retains fixed-memory gate failures and an unchanged nine-gate passing recheck after a
+controlled reset of only the owned executable's file cache; no gate limit was changed.
 
 Per-key outputs, run hashes, batch grouping, attempts, progress counts and what the metadata
 database records are those of a run loaded whole (`python/tests/test_load_windows.py` compares

@@ -42,6 +42,7 @@ pub(super) async fn run_pool(
         event_tx: &session.request.event_tx,
         logs_buffer: &mut session.state.logs_buffer,
         step_durations: &mut session.state.results.durations,
+        handed: &mut session.state.results.handed,
         cancel: &session.started.cancel,
     })
     .await;
@@ -72,6 +73,7 @@ fn finish_queue<'p>(session: &mut RunSession<'_, '_>, queue: impl Iterator<Item 
     }
     // A cached step whose `cached` line was held back and that was not computed again after
     // all is announced now.
+    session.state.results.watched.clear();
     for id in std::mem::take(&mut session.state.held_cached_lines) {
         if session.state.cached_node_ids.contains(&id)
             || (session
@@ -274,8 +276,19 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                 .push(step);
         }
     }
-    let mut keyed =
-        key_prep::KeyPrep::new(&prepared.dag, phases, batch_override, prepared.pool_size);
+    let mut keyed = key_prep::KeyPrep::new(
+        &prepared.dag,
+        phases,
+        batch_override,
+        prepared.pool_size,
+        |id| {
+            session
+                .state
+                .incremental
+                .as_ref()
+                .is_none_or(|incremental| incremental.needs_full_preparation(&prepared.dag, id))
+        },
+    );
     let mut frontier = frontier::Frontier::new(&prepared.dag, phases, |up, down| {
         let alone = phase_of.get(down).is_some_and(|mine| {
             prepared
@@ -300,6 +313,8 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
     let mut batches: Vec<Batch<'_>> = Vec::new();
     let mut prepared_count = 0;
     let mut returned = false;
+    let mut consumed = std::collections::HashSet::new();
+    let mut consumed_keys = 0usize;
     // After a step failed whole in a run with one target: the planned phase the run stops at.
     // Steps of that phase and of the phases before it still start; no later one does.
     let mut stop_at: Option<usize> = None;
@@ -335,6 +350,48 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             settled_keys(session, &mut coord, &mut keyed);
             for node in frontier.take_finished() {
                 keyed.finished(node);
+            }
+            let previous_keys = consumed_keys;
+            for base in frontier.take_consumed() {
+                if let Some(keys) = session.state.intermediate_keys.remove(base) {
+                    consumed.insert(base);
+                    consumed_keys += keys;
+                }
+            }
+            // Amortize scans of the shared output map. Small releases accumulate until
+            // they account for a substantial fraction of the resident keys.
+            let pressure = consumed_keys > previous_keys
+                && session
+                    .request
+                    .cfg
+                    .process_memory_budget
+                    .is_some_and(super::trace::process_memory_pressure);
+            if pressure
+                || (consumed_keys >= 64 && consumed_keys >= session.state.results.outputs.len() / 2)
+            {
+                let state = &mut session.state;
+                let before = state.results.outputs.len();
+                for (id, output) in state.results.outputs.extract_if(|id, _| {
+                    id.split_once('[')
+                        .is_some_and(|(base, _)| consumed.contains(base))
+                        && !state.cached_node_ids.contains(id)
+                }) {
+                    let base = recover::base_of(&id).to_owned();
+                    state.spilled_outputs.push(&base, id, output)?;
+                }
+                trace_point!(
+                    session.started.trace,
+                    "spilled {} intermediate outputs",
+                    before - state.results.outputs.len()
+                );
+                if pressure {
+                    state.spilled_outputs.flush()?;
+                    if state.results.outputs.len() < state.results.outputs.capacity() / 2 {
+                        state.results.outputs.shrink_to_fit();
+                    }
+                }
+                consumed.clear();
+                consumed_keys = 0;
             }
             let mut progressed = false;
             let mut at = 0;
@@ -438,14 +495,19 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                             );
                         } else {
                             session.state.decide_state.register_keywise_phase(&phase);
-                            coord.defer_calls_across_loads(keyed.call_domains(
+                            if let Some(incremental) = &mut session.state.incremental {
+                                incremental.register_keywise_phase(&phase);
+                            }
+                            keyed.reserve_count_calls(
                                 node,
                                 &phase,
                                 &mut session.state.next_call,
-                            ));
+                                &mut coord,
+                            );
                             keyed.insert(node, batch.planned, phase, &prepared.dag, |dependency| {
                                 key_ready(dependency, &frontier, &coord, &session.state)
                             });
+                            open.nodes.insert(node.to_owned());
                             frontier.loaded(node, false);
                         }
                     }
@@ -492,8 +554,8 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                     }
                     Advanced::Done => {
                         let batch = batches.remove(at);
-                        if let Some((base, _)) = batch.fragment {
-                            if keyed.complete(base) {
+                        if let Some((base, keys)) = batch.fragment {
+                            if keyed.complete(base, keys.len()) {
                                 open.nodes.remove(base);
                                 frontier.finish(base);
                             }
@@ -578,14 +640,19 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                             continue;
                         }
                         session.state.decide_state.register_keywise_phase(&phase);
-                        coord.defer_calls_across_loads(keyed.call_domains(
+                        if let Some(incremental) = &mut session.state.incremental {
+                            incremental.register_keywise_phase(&phase);
+                        }
+                        keyed.reserve_count_calls(
                             node,
                             &phase,
                             &mut session.state.next_call,
-                        ));
+                            &mut coord,
+                        );
                         keyed.insert(node, planned, phase, &prepared.dag, |dependency| {
                             key_ready(dependency, &frontier, &coord, &session.state)
                         });
+                        open.nodes.insert(node.to_owned());
                         // Its complete domain is known, but only a subset is prepared. Other
                         // keywise readers gate themselves; whole readers retain coverage checks.
                         frontier.loaded(node, false);
@@ -601,6 +668,14 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                 }
             }
             for fragment in keyed.take_ready() {
+                if let Some((group, members)) = fragment.count_members {
+                    coord.append_deferred_members(group, members);
+                }
+                trace_point!(
+                    session.started.trace,
+                    "key_preparation {} keys",
+                    fragment.keys.len()
+                );
                 progressed = true;
                 let mut batch = Batch::new(
                     fragment.planned,
@@ -633,6 +708,11 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
         if session.state.phase_error.is_some() || batches.iter().all(|b| b.open.is_empty()) {
             break;
         }
+        trace_point!(
+            session.started.trace,
+            "worker wait with {} held items",
+            coord.held_items()
+        );
         run_pool(session, &mut coord, true).await;
         trace_point!(session.started.trace, "run_until_closed_done");
         settled_keys(session, &mut coord, &mut keyed);

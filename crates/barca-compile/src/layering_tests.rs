@@ -10,8 +10,8 @@ use std::path::Path;
 
 /// First row first. A new module gets a row here.
 const ROWS: &[&[&str]] = &[
-    // The value of `--partition`.
-    &["partition_selection"],
+    // Partition selectors and access to completed outputs.
+    &["partition_selection", "output_reader"],
     // The execution plan.
     &["planner"],
     // Narrowing a plan to `--partition`; plan-time warnings.

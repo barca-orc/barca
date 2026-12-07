@@ -5,7 +5,7 @@ use super::*;
 use std::collections::HashSet;
 
 pub(super) struct Prepared {
-    pub(super) user_pins: Vec<db::AssetPin>,
+    pub(super) user_pins: std::sync::Arc<barca_store::pins::Snapshot>,
     pub(super) dag: std::sync::Arc<Dag>,
     pub(super) targets: Vec<(String, String)>,
     pub(super) job_name: String,
@@ -185,7 +185,7 @@ pub(super) async fn prepare_run(
         Some(selection) => Some(selection.apply(&dag, &mut exec_plan, &target_ids)?),
         None => None,
     };
-    barca_store::pins::prune_partition_inputs(&dag, &mut exec_plan, &target_ids, &user_pins);
+    barca_store::pins::prune_partition_inputs(&dag, &mut exec_plan, &target_ids, &user_pins)?;
     trace("planned");
 
     if let CachePolicy::RefreshSelective { names, .. } = policy {

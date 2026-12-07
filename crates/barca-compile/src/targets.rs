@@ -1,4 +1,5 @@
 //! Target resolution, cone selection, and per-target outcomes.
+use crate::output_reader::OutputReader;
 use crate::planner::{self, ExecutionPlan, ResourceConfig};
 use barca_model::dag::Dag;
 use barca_model::step_result;
@@ -178,8 +179,34 @@ pub fn plan_for_targets(
     command_label: &str,
     selection: Option<&crate::selection::PartitionSelection>,
 ) -> ExecutionPlan {
+    plan_targets(dag, target_ids, config, command_label, selection, false)
+}
+
+/// The same scope and layout, with ordinal static chunks instead of expanded keys.
+pub fn plan_for_targets_ranges(
+    dag: &Dag,
+    target_ids: &[&str],
+    config: &ResourceConfig,
+    command_label: &str,
+    selection: Option<&crate::selection::PartitionSelection>,
+) -> ExecutionPlan {
+    plan_targets(dag, target_ids, config, command_label, selection, true)
+}
+
+fn plan_targets(
+    dag: &Dag,
+    target_ids: &[&str],
+    config: &ResourceConfig,
+    command_label: &str,
+    selection: Option<&crate::selection::PartitionSelection>,
+    ranges: bool,
+) -> ExecutionPlan {
     if !target_ids.is_empty() {
-        planner::plan_for_nodes(dag, &dag.subgraph_many(target_ids), config, selection)
+        if ranges {
+            planner::plan_for_nodes_ranges(dag, &dag.subgraph_many(target_ids), config, selection)
+        } else {
+            planner::plan_for_nodes(dag, &dag.subgraph_many(target_ids), config, selection)
+        }
     } else if command_label == "get" {
         // A task is never upstream of an asset or sensor, so this is closed under upstream.
         let gettable: Vec<&str> = dag
@@ -187,9 +214,17 @@ pub fn plan_for_targets(
             .into_iter()
             .filter(|id| !is_task(dag, id))
             .collect();
-        planner::plan_for_nodes(dag, &gettable, config, selection)
+        if ranges {
+            planner::plan_for_nodes_ranges(dag, &gettable, config, selection)
+        } else {
+            planner::plan_for_nodes(dag, &gettable, config, selection)
+        }
     } else {
-        planner::plan_from_dag_narrowed(dag, config, selection)
+        if ranges {
+            planner::plan_from_dag_ranges_narrowed(dag, config, selection)
+        } else {
+            planner::plan_from_dag_narrowed(dag, config, selection)
+        }
     }
 }
 
@@ -270,14 +305,26 @@ pub fn blocking_failure<'a>(
 
 /// The output of `target_id` in this run (the first partition, by key, for a partitioned one).
 pub fn output_for(target_id: &str, all_outputs: &HashMap<String, OutputRef>) -> Option<OutputRef> {
-    all_outputs.get(target_id).cloned().or_else(|| {
-        let prefix = format!("{target_id}[");
-        all_outputs
-            .iter()
-            .filter(|(k, _)| k.starts_with(&prefix))
-            .min_by(|a, b| a.0.cmp(b.0))
-            .map(|(_, v)| v.clone())
-    })
+    match output_for_reader(target_id, all_outputs) {
+        Ok(output) => output,
+        Err(never) => match never {},
+    }
+}
+
+fn output_for_reader<R: OutputReader>(
+    target_id: &str,
+    outputs: &R,
+) -> Result<Option<OutputRef>, R::Error> {
+    if let Some(output) = outputs.single(target_id)? {
+        return Ok(Some(output));
+    }
+    let mut first: Option<(String, OutputRef)> = None;
+    outputs.visit_partitions(target_id, |id, output| {
+        if first.as_ref().is_none_or(|(least, _)| id < least.as_str()) {
+            first = Some((id.to_owned(), output.clone()));
+        }
+    })?;
+    Ok(first.map(|(_, output)| output))
 }
 
 /// How each target of a multi-target run ended: `success` with its output, or `failed` with
@@ -288,7 +335,23 @@ pub fn target_outcomes(
     all_outputs: &HashMap<String, OutputRef>,
     failures: &[step_result::StepFailure],
     selection: Option<&crate::selection::PartitionSelection>,
+    cached: &std::collections::HashSet<String>,
 ) -> Vec<(String, TargetOutcome)> {
+    match target_outcomes_from(dag, targets, all_outputs, failures, selection, cached) {
+        Ok(outcomes) => outcomes,
+        Err(never) => match never {},
+    }
+}
+
+/// Read each target outcome from the completed outputs available to this run.
+pub fn target_outcomes_from<R: OutputReader>(
+    dag: &Dag,
+    targets: &[(String, String)],
+    all_outputs: &R,
+    failures: &[step_result::StepFailure],
+    selection: Option<&crate::selection::PartitionSelection>,
+    cached: &std::collections::HashSet<String>,
+) -> Result<Vec<(String, TargetOutcome)>, R::Error> {
     let base =
         |f: &step_result::StepFailure| barca_model::StepId::parse(&f.node_id).base_id().to_string();
     targets
@@ -296,14 +359,20 @@ pub fn target_outcomes(
         .map(|(name, tid)| {
             // Prefer the target's own failure, then the first failed step upstream of it.
             let failure = failures.iter().find(|f| base(f) == *tid).or_else(|| {
+                if failures.is_empty() {
+                    return None;
+                }
                 dag.subgraph(tid)
                     .into_iter()
                     .find_map(|id| failures.iter().find(|f| base(f) == id))
             });
-            let partitions = crate::selection::partition_outputs(dag, tid, all_outputs, selection);
-            let output = match &partitions {
-                Some(keys) => keys.first().map(|(_, o)| o.clone()),
-                None => output_for(tid, all_outputs),
+            // Many keys: `final_output` lists the computed ones and counts the rest (#623),
+            // and `partitions` holds the listed ones only.
+            let returned =
+                crate::selection::returned_keys_from(dag, tid, all_outputs, selection, cached)?;
+            let (output, partitions, key_summary) = match returned {
+                Some(keys) => (keys.first, Some(keys.keys), keys.summary),
+                None => (output_for_reader(tid, all_outputs)?, None, None),
             };
             let outcome = match (failure, output) {
                 (Some(f), _) => TargetOutcome {
@@ -313,7 +382,7 @@ pub fn target_outcomes(
                     failed_node: Some(f.node_id.clone()),
                     failed_phase: f.error.phase,
                     partitions,
-                    key_summary: None,
+                    key_summary,
                 },
                 (None, Some(out)) => TargetOutcome {
                     status: "success".to_string(),
@@ -322,7 +391,7 @@ pub fn target_outcomes(
                     failed_node: None,
                     failed_phase: None,
                     partitions,
-                    key_summary: None,
+                    key_summary,
                 },
                 (None, None) => TargetOutcome {
                     status: "failed".to_string(),
@@ -331,10 +400,10 @@ pub fn target_outcomes(
                     failed_node: None,
                     failed_phase: None,
                     partitions,
-                    key_summary: None,
+                    key_summary,
                 },
             };
-            (name.clone(), outcome)
+            Ok((name.clone(), outcome))
         })
         .collect()
 }
@@ -440,12 +509,11 @@ pub fn final_output_of(
         .map(|s| s.step_id.display())
         .unwrap_or_default();
     all_outputs.get(&last_planned_id).cloned().or_else(|| {
-        let mut matches: Vec<_> = all_outputs
+        all_outputs
             .iter()
             .filter(|(k, _)| k.starts_with(&last_planned_id))
-            .collect();
-        matches.sort_by_key(|(k, _)| (*k).clone());
-        matches.first().map(|(_, v)| (*v).clone())
+            .min_by(|a, b| a.0.cmp(b.0))
+            .map(|(_, output)| output.clone())
     })
 }
 

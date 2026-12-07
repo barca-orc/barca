@@ -6,6 +6,7 @@ Runs the phases named by `--phases` (default `cold,noop,plan,status`), in the or
 and prints one JSON line per measured command (also appended to `--out`):
 
 cold         `barca get TARGET --json` with no `.barca/` (removed first): every step runs.
+refresh      `barca get TARGET --refresh-all --json` on the existing project, `--repeats` times.
 noop         the same command again, `--repeats` times: everything is cached.
 plan         `barca plan FILE`, `--repeats` times.
 dry          `barca get TARGET --dry-run --json`, `--repeats` times.
@@ -304,6 +305,9 @@ def main() -> int:
             shutil.rmtree(project / "store", ignore_errors=True)
             get("cold")
             emit("disk_after_cold", {}, disk(project))
+        elif phase == "refresh":
+            for _ in range(args.repeats):
+                get("refresh", "--refresh-all")
         elif phase == "noop":
             for _ in range(args.repeats):
                 get("noop")

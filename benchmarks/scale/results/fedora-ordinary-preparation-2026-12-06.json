@@ -1,0 +1,441 @@
+{
+  "source_commit": "70a72ec0d0bb93e32c3468d990db134adf8bb4c9",
+  "binary_sha256": "3054a646b459e2c808cb40e780ae03ce6e28356a1bf6998ea8876b093243f339",
+  "profile": "fast",
+  "date": "2026-12-06",
+  "machine": "x86_64",
+  "workload": {
+    "generator": "benchmarks/scale/generate.py partitions --keys 100000 --batch 1000",
+    "keys": 100000,
+    "cold_steps": 200001,
+    "cache_max_size": "off",
+    "pack_small": false,
+    "remote_store": false
+  },
+  "commands": [
+    "python benchmarks/scale/generate.py partitions bench-tmp/ordinary-window-100000 --keys 100000 --batch 1000",
+    "BARCA_BIN=$PWD/.venv/bin/barca TMPDIR=/var/tmp ionice -c3 nice -n10 .venv/bin/python benchmarks/scale/measure.py bench-tmp/ordinary-window-100000 --phases cold,noop,bump --repeats 3 --pool POOL --add 1 --out OUTPUT.jsonl"
+  ],
+  "samples": {
+    "8": [
+      {
+        "label": "",
+        "barca": "barca 0.58.1",
+        "pool": 8,
+        "scenario": "partitions",
+        "keys": 100000,
+        "steps": 200001,
+        "phase": "cold",
+        "wall_s": 25.37,
+        "coordinator_peak_mib": 595.3,
+        "tree_peak_mib": 960.7,
+        "load": 4.2,
+        "coordinator_cpu_s": 32.32,
+        "steps_executed": 200001,
+        "steps_cached": null,
+        "phases": 2,
+        "elapsed_seconds": 22.307606322,
+        "metadata_seconds": 9.851796027,
+        "timings": {
+          "backup_seconds": 5.047799999857716e-05,
+          "plan_seconds": 0.001232065,
+          "publish_seconds": 0.006567974999999393,
+          "record_seconds": 2.4869132580000013,
+          "sensor_seconds": 0.07315733376890421,
+          "sensors": 1,
+          "start_seconds": 0.014925728999999999,
+          "steps_seconds": 22.176185714
+        },
+        "outside_steps_s": 3.194,
+        "batch_execution": {
+          "calls": 200,
+          "keys": 200000,
+          "import_seconds": 0.003,
+          "load_seconds": 1.483,
+          "compute_seconds": 0.122,
+          "split_seconds": 0.04,
+          "write_seconds": 19.136
+        }
+      },
+      {
+        "label": "",
+        "barca": "barca 0.58.1",
+        "pool": 8,
+        "scenario": "partitions",
+        "keys": 100000,
+        "steps": 200001,
+        "phase": "disk_after_cold",
+        "files": 200004,
+        "dirs": 521,
+        "bytes": 249405346,
+        "allocated_bytes": 1066012672,
+        "parts": {
+          ".gitignore": {
+            "files": 1,
+            "bytes": 2
+          },
+          "artifacts": {
+            "files": 200001,
+            "bytes": 4100000
+          },
+          "metadata.db": {
+            "files": 1,
+            "bytes": 245305344
+          },
+          "metadata.db.lock": {
+            "files": 1,
+            "bytes": 0
+          }
+        }
+      },
+      {
+        "label": "",
+        "barca": "barca 0.58.1",
+        "pool": 8,
+        "scenario": "partitions",
+        "keys": 100000,
+        "steps": 200001,
+        "phase": "noop",
+        "wall_s": 0.162,
+        "coordinator_peak_mib": 21.5,
+        "tree_peak_mib": 19.2,
+        "load": 4.4,
+        "coordinator_cpu_s": 0.013,
+        "steps_executed": 1,
+        "steps_cached": null,
+        "phases": 2,
+        "elapsed_seconds": 0.150288004,
+        "metadata_seconds": null,
+        "timings": {
+          "backup_seconds": 1.1600000000000499e-06,
+          "plan_seconds": 0.001533307,
+          "publish_seconds": 0.002900347999999997,
+          "record_seconds": 0.002694903999999998,
+          "sensor_seconds": 0.10778922494500875,
+          "sensors": 1,
+          "start_seconds": 0.004476183,
+          "steps_seconds": 0.141172842
+        },
+        "outside_steps_s": 0.021
+      },
+      {
+        "label": "",
+        "barca": "barca 0.58.1",
+        "pool": 8,
+        "scenario": "partitions",
+        "keys": 100000,
+        "steps": 200001,
+        "phase": "noop",
+        "wall_s": 0.162,
+        "coordinator_peak_mib": 20.6,
+        "tree_peak_mib": 19.4,
+        "load": 4.4,
+        "coordinator_cpu_s": 0.013,
+        "steps_executed": 1,
+        "steps_cached": null,
+        "phases": 2,
+        "elapsed_seconds": 0.152649538,
+        "metadata_seconds": null,
+        "timings": {
+          "backup_seconds": 9.499999999995623e-07,
+          "plan_seconds": 0.001449499,
+          "publish_seconds": 0.0029257580000000005,
+          "record_seconds": 0.0021640689999999907,
+          "sensor_seconds": 0.11034668236970901,
+          "sensors": 1,
+          "start_seconds": 0.004053416,
+          "steps_seconds": 0.143932113
+        },
+        "outside_steps_s": 0.018
+      },
+      {
+        "label": "",
+        "barca": "barca 0.58.1",
+        "pool": 8,
+        "scenario": "partitions",
+        "keys": 100000,
+        "steps": 200001,
+        "phase": "noop",
+        "wall_s": 0.152,
+        "coordinator_peak_mib": 20.6,
+        "tree_peak_mib": 19.2,
+        "load": 4.4,
+        "coordinator_cpu_s": 0.011,
+        "steps_executed": 1,
+        "steps_cached": null,
+        "phases": 2,
+        "elapsed_seconds": 0.142434536,
+        "metadata_seconds": null,
+        "timings": {
+          "backup_seconds": 1.1600000000000499e-06,
+          "plan_seconds": 0.000967543,
+          "publish_seconds": 0.0022835059999999907,
+          "record_seconds": 0.002105410000000002,
+          "sensor_seconds": 0.10260382108390331,
+          "sensors": 1,
+          "start_seconds": 0.003392314,
+          "steps_seconds": 0.135304907
+        },
+        "outside_steps_s": 0.017
+      },
+      {
+        "label": "",
+        "barca": "barca 0.58.1",
+        "pool": 8,
+        "scenario": "partitions",
+        "keys": 100000,
+        "steps": 200001,
+        "phase": "incremental_change",
+        "wall_s": 0.17,
+        "coordinator_peak_mib": 21.1,
+        "tree_peak_mib": 20.3,
+        "load": 4.4,
+        "coordinator_cpu_s": 0.014,
+        "steps_executed": 3,
+        "steps_cached": null,
+        "phases": 2,
+        "elapsed_seconds": 0.157971507,
+        "metadata_seconds": 0.001934175,
+        "timings": {
+          "backup_seconds": 1.140000000010577e-06,
+          "plan_seconds": 0.001013172,
+          "publish_seconds": 0.003317245999999996,
+          "record_seconds": 0.003900500000000001,
+          "sensor_seconds": 0.10330386180430651,
+          "sensors": 1,
+          "start_seconds": 0.0036827860000000004,
+          "steps_seconds": 0.149883345
+        },
+        "outside_steps_s": 0.02,
+        "batch_execution": {
+          "calls": 2,
+          "keys": 2,
+          "import_seconds": 0,
+          "load_seconds": 0.012,
+          "compute_seconds": 0.001,
+          "split_seconds": 0.0,
+          "write_seconds": 0.0
+        }
+      }
+    ],
+    "4": [
+      {
+        "label": "",
+        "barca": "barca 0.58.1",
+        "pool": 4,
+        "scenario": "partitions",
+        "keys": 100000,
+        "steps": 200001,
+        "phase": "cold",
+        "wall_s": 26.228,
+        "coordinator_peak_mib": 589.6,
+        "tree_peak_mib": 772.1,
+        "load": 3.8,
+        "coordinator_cpu_s": 33.234,
+        "steps_executed": 200001,
+        "steps_cached": null,
+        "phases": 2,
+        "elapsed_seconds": 23.292036149,
+        "metadata_seconds": 9.807582585999999,
+        "timings": {
+          "backup_seconds": 4.408799999922053e-05,
+          "plan_seconds": 0.000970883,
+          "publish_seconds": 0.006725830000000599,
+          "record_seconds": 2.3285119939999994,
+          "sensor_seconds": 0.07213479280471802,
+          "sensors": 1,
+          "start_seconds": 0.013817768999999999,
+          "steps_seconds": 23.197948127
+        },
+        "outside_steps_s": 3.03,
+        "batch_execution": {
+          "calls": 200,
+          "keys": 200000,
+          "import_seconds": 0.002,
+          "load_seconds": 1.438,
+          "compute_seconds": 0.122,
+          "split_seconds": 0.041,
+          "write_seconds": 18.25
+        }
+      },
+      {
+        "label": "",
+        "barca": "barca 0.58.1",
+        "pool": 4,
+        "scenario": "partitions",
+        "keys": 100000,
+        "steps": 200001,
+        "phase": "disk_after_cold",
+        "files": 200004,
+        "dirs": 521,
+        "bytes": 245563298,
+        "allocated_bytes": 1062170624,
+        "parts": {
+          ".gitignore": {
+            "files": 1,
+            "bytes": 2
+          },
+          "artifacts": {
+            "files": 200001,
+            "bytes": 4100000
+          },
+          "metadata.db": {
+            "files": 1,
+            "bytes": 241463296
+          },
+          "metadata.db.lock": {
+            "files": 1,
+            "bytes": 0
+          }
+        }
+      },
+      {
+        "label": "",
+        "barca": "barca 0.58.1",
+        "pool": 4,
+        "scenario": "partitions",
+        "keys": 100000,
+        "steps": 200001,
+        "phase": "noop",
+        "wall_s": 0.161,
+        "coordinator_peak_mib": 20.6,
+        "tree_peak_mib": 19.5,
+        "load": 4.0,
+        "coordinator_cpu_s": 0.012,
+        "steps_executed": 1,
+        "steps_cached": null,
+        "phases": 2,
+        "elapsed_seconds": 0.151970056,
+        "metadata_seconds": null,
+        "timings": {
+          "backup_seconds": 9.999999999732445e-07,
+          "plan_seconds": 0.001598024,
+          "publish_seconds": 0.004001747,
+          "record_seconds": 0.0020354020000000195,
+          "sensor_seconds": 0.10555577743798494,
+          "sensors": 1,
+          "start_seconds": 0.003739895,
+          "steps_seconds": 0.142415506
+        },
+        "outside_steps_s": 0.019
+      },
+      {
+        "label": "",
+        "barca": "barca 0.58.1",
+        "pool": 4,
+        "scenario": "partitions",
+        "keys": 100000,
+        "steps": 200001,
+        "phase": "noop",
+        "wall_s": 0.159,
+        "coordinator_peak_mib": 21.3,
+        "tree_peak_mib": 19.1,
+        "load": 4.0,
+        "coordinator_cpu_s": 0.013,
+        "steps_executed": 1,
+        "steps_cached": null,
+        "phases": 2,
+        "elapsed_seconds": 0.149872086,
+        "metadata_seconds": null,
+        "timings": {
+          "backup_seconds": 1.09999999997612e-06,
+          "plan_seconds": 0.001827628,
+          "publish_seconds": 0.0025994360000000105,
+          "record_seconds": 0.0015484070000000016,
+          "sensor_seconds": 0.10854971315711737,
+          "sensors": 1,
+          "start_seconds": 0.004032136,
+          "steps_seconds": 0.141279959
+        },
+        "outside_steps_s": 0.018
+      },
+      {
+        "label": "",
+        "barca": "barca 0.58.1",
+        "pool": 4,
+        "scenario": "partitions",
+        "keys": 100000,
+        "steps": 200001,
+        "phase": "noop",
+        "wall_s": 0.161,
+        "coordinator_peak_mib": 21.7,
+        "tree_peak_mib": 19.9,
+        "load": 4.0,
+        "coordinator_cpu_s": 0.013,
+        "steps_executed": 1,
+        "steps_cached": null,
+        "phases": 2,
+        "elapsed_seconds": 0.151116711,
+        "metadata_seconds": null,
+        "timings": {
+          "backup_seconds": 1.2100000000014877e-06,
+          "plan_seconds": 0.001577685,
+          "publish_seconds": 0.002832489999999993,
+          "record_seconds": 0.0018799270000000035,
+          "sensor_seconds": 0.1090908795595169,
+          "sensors": 1,
+          "start_seconds": 0.004768766000000001,
+          "steps_seconds": 0.141773934
+        },
+        "outside_steps_s": 0.019
+      },
+      {
+        "label": "",
+        "barca": "barca 0.58.1",
+        "pool": 4,
+        "scenario": "partitions",
+        "keys": 100000,
+        "steps": 200001,
+        "phase": "incremental_change",
+        "wall_s": 0.18,
+        "coordinator_peak_mib": 21.0,
+        "tree_peak_mib": 19.4,
+        "load": 4.0,
+        "coordinator_cpu_s": 0.014,
+        "steps_executed": 3,
+        "steps_cached": null,
+        "phases": 2,
+        "elapsed_seconds": 0.168641085,
+        "metadata_seconds": 0.0016392849999999999,
+        "timings": {
+          "backup_seconds": 1.2900000000148903e-06,
+          "plan_seconds": 0.001689522,
+          "publish_seconds": 0.0034097230000000034,
+          "record_seconds": 0.003980157999999984,
+          "sensor_seconds": 0.10792350210249424,
+          "sensors": 1,
+          "start_seconds": 0.0033273160000000003,
+          "steps_seconds": 0.159793486
+        },
+        "outside_steps_s": 0.02,
+        "batch_execution": {
+          "calls": 2,
+          "keys": 2,
+          "import_seconds": 0,
+          "load_seconds": 0.012,
+          "compute_seconds": 0.001,
+          "split_seconds": 0.0,
+          "write_seconds": 0.001
+        }
+      }
+    ]
+  },
+  "limitations": [
+    "One cold sample per pool, three fresh-process no-op samples and one one-key-change sample. These establish behavior and current resource cost, not a scaling slope or a before/after improvement.",
+    "Pool 8 was measured first. Its one-key change remains in keys.json before pool 4 clears the metadata/artifacts and runs cold. No cross-pool speedup claim.",
+    "Pool 4 overlapped a native fixture-sweep build/test for its first 10.75 seconds (four build jobs, low priority). Retained as diagnostic evidence; do not use its wall time as an isolated benchmark.",
+    "Full domain registration, retained run hashes and output references are still proportional to membership. Issue #655 is not complete.",
+    "Tree RSS is sampled and can miss short-lived peaks; coordinator peak uses the command resource trace."
+  ],
+  "validation": {
+    "barca_run_native": 155,
+    "barca_decide_native": 90,
+    "python_partition_readiness_batching_pins_failures": 229,
+    "native_fixture_sweep": 2,
+    "clippy": "barca-run all targets, -D warnings passed",
+    "hooks": "all passed",
+    "specs": "passed",
+    "changelog_guard": "passed"
+  },
+  "next_investigation": "Avoid indexing every key in Pending.keys, Pending.waiting and Pending.ready when an ordinary/count domain has no unsettled aligned inputs; retain cursor-based membership and hydrate decision windows. Preserve this exact binary for paired comparison. Retained outputs and hashes remain a separate requirement."
+}

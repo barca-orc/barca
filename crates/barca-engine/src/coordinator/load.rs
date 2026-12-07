@@ -43,6 +43,7 @@ impl<W: Schedulable> Coordinator<W> {
     ) {
         if let Some(&(call, position)) = self.call_assign.get(&step_id.display()) {
             self.call_of.insert(id, call);
+            self.calls[call].attached += 1;
             self.calls[call].members[position] = Some(id);
         } else {
             self.call_for_unassigned(id, &step_id);
@@ -412,10 +413,11 @@ impl<W: Schedulable> Coordinator<W> {
         }
         self.foreign.insert(id);
         for (upstream, display) in earlier {
-            if let Some(path) = self.outputs.get(&upstream).map(|a| a.path.clone())
+            if let Some(path) = self.outputs.get(&upstream).map(|a| a.path.as_str())
                 && !path.is_empty()
+                && let Some(item) = self.items.get_mut(&id)
             {
-                self.take_input(id, &display, &path);
+                item.spec.input_done(&display, path);
             }
         }
     }

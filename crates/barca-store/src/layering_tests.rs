@@ -12,13 +12,29 @@ use std::path::Path;
 const ROWS: &[&[&str]] = &[
     // Plain data and helpers with no module of this crate below them: text every layer formats
     // the same way, the HTTPS client.
-    &["http", "text"],
+    &[
+        "bit_positions",
+        "digest_slots",
+        "source_index",
+        "poll_replay",
+        "run_outputs",
+        "sorted_tokens",
+        "http",
+        "text",
+    ],
+    &["source_domain", "text_slots"],
     // The error envelope and the API version a client and a server share; the result types a
     // run and a plan return.
     &["envelope", "results"],
-    // What the others are built on: the artifact layout and the transfer helper, and the
-    // tables one feature owns.
-    &["pauses", "run_queue", "transfer", "verified_copies"],
+    // What the others are built on: the artifact layout and the transfer helper, where a packed
+    // local copy of a store's result is, and the tables one feature owns.
+    &[
+        "mirror_packs",
+        "pauses",
+        "run_queue",
+        "transfer",
+        "verified_copies",
+    ],
     // The metadata backups (and the launcher of `barca._state`), and a run's link to the store.
     &["backup", "store_sync"],
     // What the store and this machine hold at a path; what `.barca/` holds and may drop.

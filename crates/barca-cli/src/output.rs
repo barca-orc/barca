@@ -22,7 +22,7 @@ pub enum Format {
     Pretty,
 }
 
-/// `--json` / `--pretty`, flattened into every command that prints results.
+// `--json` / `--pretty`, flattened into every command that prints results.
 #[derive(Args, Clone, Copy, Debug, Default)]
 pub struct FormatFlags {
     /// Emit JSON on stdout (the default when stdout is not a terminal)

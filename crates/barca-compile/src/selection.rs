@@ -37,6 +37,25 @@ impl PartitionSelection {
         plan: &mut ExecutionPlan,
         targets: &[&str],
     ) -> Result<Narrowing, BarcaError> {
+        self.apply_ranges(dag, plan, targets, |_, _| {
+            Err(BarcaError::Other(
+                "ordinal selection requires a range resolver".into(),
+            ))
+        })
+    }
+
+    /// Apply selection to an ordinal plan, resolving each static chunk into its selected
+    /// ordinal range without expanding its keys. Ordinary plans use `apply`.
+    pub fn apply_ranges(
+        &self,
+        dag: &Dag,
+        plan: &mut ExecutionPlan,
+        targets: &[&str],
+        mut resolve: impl FnMut(
+            &str,
+            std::ops::Range<usize>,
+        ) -> Result<std::ops::Range<usize>, BarcaError>,
+    ) -> Result<Narrowing, BarcaError> {
         let planned_set: HashSet<&str> = plan.step_ids().collect();
         let planned: Vec<&str> = dag
             .topo_order()
@@ -153,6 +172,24 @@ impl PartitionSelection {
 
         self.check_values(dag, plan, &narrowed)?;
 
+        let mut resolved = HashMap::new();
+        for phase in &plan.phases {
+            for stream in &phase.streams {
+                for step in &stream.steps {
+                    let base = step.step_id.base_id();
+                    if narrowed.contains(base)
+                        && !skipped_ids.contains(base)
+                        && let Some(range) = &step.partition_range
+                    {
+                        resolved.insert(
+                            (base.to_string(), range.start, range.end),
+                            resolve(base, range.clone())?,
+                        );
+                    }
+                }
+            }
+        }
+
         // Narrow: drop the keys that are not selected and the skipped nodes' steps.
         let mut counts: BTreeMap<String, Option<KeyCounts>> = narrowed
             .iter()
@@ -165,6 +202,17 @@ impl PartitionSelection {
                     let base = step.step_id.base_id();
                     if skipped_ids.contains(base) {
                         return false;
+                    }
+                    if narrowed.contains(base)
+                        && let Some(range) = &mut step.partition_range
+                    {
+                        *range = resolved[&(base.to_string(), range.start, range.end)].clone();
+                        let entry = counts
+                            .entry(base.to_string())
+                            .or_default()
+                            .get_or_insert_with(KeyCounts::default);
+                        entry.selected += range.len();
+                        return range.start < range.end;
                     }
                     if !narrowed.contains(base) || step.partition_keys.is_empty() {
                         return true; // not narrowed, or keys known only once its source ran
@@ -193,7 +241,7 @@ impl PartitionSelection {
             .iter()
             .flat_map(|p| &p.streams)
             .flat_map(|s| &s.steps)
-            .map(|st| st.partition_keys.len().max(1))
+            .map(|st| st.partition_count().max(1))
             .sum();
         Ok(Narrowing {
             selection: self.clone(),
@@ -230,18 +278,35 @@ impl PartitionSelection {
             if late {
                 continue;
             }
-            let mut found: HashSet<&str> = HashSet::new();
+            let mut found: HashSet<String> = HashSet::new();
             for key in carriers().flat_map(|st| &st.partition_keys) {
                 if let Some(v) = key.get(dim)
                     && values.contains(v)
                 {
-                    found.insert(v);
+                    found.insert(v.clone());
+                }
+            }
+            for step in &steps {
+                if step
+                    .partition_range
+                    .as_ref()
+                    .is_some_and(|range| !range.is_empty())
+                    && let Some(node) = dag.get_node(step.step_id.base_id())
+                    && let Some(barca_model::PartitionSpec::Static { values: declared }) =
+                        node.decl.partitions.get(dim)
+                {
+                    found.extend(
+                        declared
+                            .iter()
+                            .map(value_string)
+                            .filter(|value| values.contains(value)),
+                    );
                 }
             }
             let missing: Vec<&str> = values
                 .iter()
                 .map(String::as_str)
-                .filter(|v| !found.contains(v))
+                .filter(|v| !found.contains(*v))
                 .collect();
             if missing.is_empty() {
                 continue;
@@ -436,6 +501,23 @@ impl Narrowing {
         }
     }
 
+    /// Publish a source domain counted without retaining its expanded phase.
+    pub fn counted_domain(&mut self, id: &str, selected: usize, total: usize) {
+        if let Some(counts) = self.nodes.get_mut(id) {
+            if counts.is_none() && selected == 0 && total > 0 {
+                barca_model::run_line!(
+                    Always,
+                    "[barca] warning: --partition: '{}' has none of the selected keys; nothing of it is computed",
+                    short_name(id)
+                );
+            }
+            *counts = Some(KeyCounts {
+                selected,
+                skipped: total.saturating_sub(selected),
+            });
+        }
+    }
+
     /// The step reports of the skipped nodes: status `skipped` (action `skipped` in a dry run,
     /// whose steps have an action), reason `partition_selection`.
     pub fn skipped_reports(
@@ -510,6 +592,49 @@ impl Narrowing {
     }
 }
 
+/// The keys of a partitioned node that a run returns, with their artifacts, in no order:
+/// (the key as `dim=value,...`, the step id, the artifact). `None` when the node is not
+/// partitioned. Keys outside `selection` are left out, and so are keys with no output (a
+/// failed or skipped key). Nothing is copied but a selected key's text, so a caller that
+/// wants one path of each of 400,000 keys holds none of them (#655).
+pub fn partition_refs<'a>(
+    dag: &Dag,
+    node_id: &str,
+    all_outputs: &'a HashMap<String, OutputRef>,
+    selection: Option<&'a PartitionSelection>,
+) -> Option<impl Iterator<Item = (std::borrow::Cow<'a, str>, &'a str, &'a OutputRef)> + 'a> {
+    let node = dag.get_node(node_id)?;
+    if node.decl.partitions.is_empty() {
+        return None;
+    }
+    let prefix = format!("{node_id}[");
+    let key_at = prefix.len();
+    Some(
+        all_outputs
+            .iter()
+            .filter(move |(id, _)| id.starts_with(&prefix))
+            .filter_map(move |(id, oref)| {
+                let key = returned_key(id, key_at, selection)?;
+                Some((key, id.as_str(), oref))
+            }),
+    )
+}
+
+fn returned_key<'a>(
+    id: &'a str,
+    key_at: usize,
+    selection: Option<&PartitionSelection>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if let Some(selection) = selection {
+        let step = barca_model::StepId::parse(id);
+        return (!step.partition.contains_key("_branch") && selection.matches(&step.partition))
+            .then(|| std::borrow::Cow::Owned(step.partition.suffix()));
+    }
+    let suffix = id.get(key_at..)?.strip_suffix(']')?;
+    (!suffix.starts_with("_branch=") && !suffix.contains(",_branch="))
+        .then_some(std::borrow::Cow::Borrowed(suffix))
+}
+
 /// The keys of a partitioned node that a run returns, sorted by key (`dim=value,...`), with
 /// their artifacts. `None` when the node is not partitioned. Keys outside `selection` are
 /// left out, and so are keys with no output (a failed or skipped key).
@@ -519,32 +644,224 @@ pub fn partition_outputs(
     all_outputs: &HashMap<String, OutputRef>,
     selection: Option<&PartitionSelection>,
 ) -> Option<Vec<(String, OutputRef)>> {
-    let node = dag.get_node(node_id)?;
-    if node.decl.partitions.is_empty() {
-        return None;
-    }
-    let prefix = format!("{node_id}[");
-    let mut keyed: Vec<(String, OutputRef)> = all_outputs
-        .iter()
-        .filter(|(id, _)| id.starts_with(&prefix))
-        .filter_map(|(id, oref)| {
-            // Without a selection the key is the id's bracketed suffix as it is: no parse
-            // for each of (say) 200k keys.
-            if selection.is_none() {
-                let suffix = id.get(prefix.len()..id.len().saturating_sub(1))?;
-                let branch = suffix.starts_with("_branch=") || suffix.contains(",_branch=");
-                return (!branch).then(|| (suffix.to_string(), oref.clone()));
-            }
-            let step = barca_model::StepId::parse(id);
-            if step.partition.contains_key("_branch") {
-                return None;
-            }
-            if selection.is_some_and(|s| !s.matches(&step.partition)) {
-                return None;
-            }
-            Some((step.partition.suffix(), oref.clone()))
-        })
+    let mut keyed: Vec<(String, OutputRef)> = partition_refs(dag, node_id, all_outputs, selection)?
+        .map(|(key, _, oref)| (key.into_owned(), oref.clone()))
         .collect();
     keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Some(keyed)
+}
+
+/// What a run returns of a partitioned node ([`returned_keys`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReturnedKeys {
+    /// The artifact of the first key in key order, whether or not the run computed it.
+    pub first: Option<OutputRef>,
+    /// Every returned key and its artifact, sorted by key; with `summary`, the keys it lists
+    /// and no other.
+    pub keys: Vec<(String, OutputRef)>,
+    /// Set when the node returned more than [`barca_model::reports::LISTED_KEYS`] keys and no
+    /// selection named them.
+    pub summary: Option<barca_model::reports::KeySummary>,
+}
+
+/// The keys of the partitioned node `node_id` that a run returns: every one of them
+/// ([`partition_outputs`]) while they are listed in full, and otherwise their count, how many
+/// the run computed and the first [`barca_model::reports::LISTED_KEYS`] of those
+/// ([`barca_model::reports::KeySummary`]). `cached` holds the step ids served from cache.
+///
+/// The summary is made without listing the keys: a target of 400,000 keys was copied whole,
+/// key and artifact, to report a thousand of them, once for the run and once for each target
+/// that named it (#655). What is held here is the thousand.
+pub fn returned_keys(
+    dag: &Dag,
+    node_id: &str,
+    all_outputs: &HashMap<String, OutputRef>,
+    selection: Option<&PartitionSelection>,
+    cached: &HashSet<String>,
+) -> Option<ReturnedKeys> {
+    match returned_keys_from(dag, node_id, all_outputs, selection, cached) {
+        Ok(keys) => keys,
+        Err(never) => match never {},
+    }
+}
+
+/// Summarize partition outputs while the reader visits them. Each borrowed row can be
+/// released as soon as the callback returns.
+pub fn returned_keys_from<R: crate::output_reader::OutputReader>(
+    dag: &Dag,
+    node_id: &str,
+    outputs: &R,
+    selection: Option<&PartitionSelection>,
+    cached: &HashSet<String>,
+) -> Result<Option<ReturnedKeys>, R::Error> {
+    use barca_model::reports::{KeySummary, LISTED_KEYS};
+    if dag
+        .get_node(node_id)
+        .is_none_or(|node| node.decl.partitions.is_empty())
+    {
+        return Ok(None);
+    }
+    let mut total = 0;
+    let mut computed = 0;
+    // Non-computed rows are needed only for a full listing. Computed rows live in kept.
+    let mut full_only = Some(Vec::new());
+    let mut first: Option<ByKey> = None;
+    let mut kept = std::collections::BinaryHeap::<ByKey>::new();
+    outputs.visit_partitions(node_id, |id, output| {
+        let Some(key) = returned_key(id, node_id.len() + 1, selection) else {
+            return;
+        };
+        total += 1;
+        if selection.is_none() && total > LISTED_KEYS {
+            full_only = None;
+        }
+        if first
+            .as_ref()
+            .is_none_or(|least| key.as_ref() < least.0.as_str())
+        {
+            first = Some(ByKey(key.to_string(), output.clone()));
+        }
+        if selection.is_some() || cached.contains(id) {
+            if let Some(keys) = &mut full_only {
+                keys.push((key.into_owned(), output.clone()));
+            }
+            return;
+        }
+        computed += 1;
+        if kept.len() < LISTED_KEYS {
+            kept.push(ByKey(key.into_owned(), output.clone()));
+        } else if kept.peek().is_some_and(|top| key.as_ref() < top.0.as_str()) {
+            *kept.peek_mut().unwrap() = ByKey(key.into_owned(), output.clone());
+        }
+    })?;
+    if let Some(mut keys) = full_only {
+        keys.extend(kept.into_iter().map(|ByKey(k, o)| (k, o)));
+        keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        return Ok(Some(ReturnedKeys {
+            first: keys.first().map(|(_, o)| o.clone()),
+            keys,
+            summary: None,
+        }));
+    }
+    let listed: Vec<_> = kept
+        .into_sorted_vec()
+        .into_iter()
+        .map(|ByKey(k, o)| (k, o))
+        .collect();
+    Ok(Some(ReturnedKeys {
+        first: first.map(|ByKey(_, o)| o),
+        keys: listed.clone(),
+        summary: Some(KeySummary {
+            keys: total,
+            computed,
+            listed,
+        }),
+    }))
+}
+
+/// A key and its artifact, ordered by the key.
+struct ByKey(String, OutputRef);
+
+impl PartialEq for ByKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for ByKey {}
+impl PartialOrd for ByKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ByKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+#[cfg(test)]
+mod returned_keys_tests {
+    use super::*;
+
+    const SRC: &str = r#"
+from barca import asset, partitions
+
+
+@asset(partitions={"k": partitions(["a"])})
+def part(k: str) -> str:
+    return k
+"#;
+
+    fn dag() -> Dag {
+        let nodes = barca_python::parse::extract_nodes(SRC, "p.py").unwrap();
+        barca_python::link::build(&nodes).unwrap()
+    }
+
+    fn oref(path: &str) -> OutputRef {
+        OutputRef {
+            path: path.to_string(),
+            format: "json".to_string(),
+            size_bytes: 1,
+            elapsed_seconds: None,
+            content_hash: None,
+        }
+    }
+
+    /// `n` keys of `p.py:part` and a `parallel()` branch of one of them, which no run
+    /// returns. The keys do not sort as their numbers do (`k=10` is before `k=9`).
+    fn outputs(n: usize) -> HashMap<String, OutputRef> {
+        let mut outputs: HashMap<String, OutputRef> = (0..n)
+            .map(|k| (format!("p.py:part[k={k}]"), oref(&format!("/a/{k}.json"))))
+            .collect();
+        outputs.insert("p.py:part[k=0,_branch=1]".to_string(), oref("/a/branch"));
+        outputs.insert("p.py:other".to_string(), oref("/a/other"));
+        outputs
+    }
+
+    /// The summary of a node with more keys than are listed is the one made from the whole
+    /// sorted listing (`KeySummary::of`), which this replaces (#655): the same count, the
+    /// same computed count and the same first thousand computed keys, in the same order.
+    #[test]
+    fn a_summary_made_without_the_listing_is_the_one_made_from_it() {
+        use barca_model::reports::{KeySummary, LISTED_KEYS};
+        let dag = dag();
+        let n = 3 * LISTED_KEYS + 7;
+        let outputs = outputs(n);
+        for cached in [
+            HashSet::new(),
+            // Every other key was served from cache, the first in key order among them.
+            (0..n)
+                .step_by(2)
+                .map(|k| format!("p.py:part[k={k}]"))
+                .collect::<HashSet<String>>(),
+            // All but a handful: fewer computed keys than are listed.
+            (5..n).map(|k| format!("p.py:part[k={k}]")).collect(),
+        ] {
+            let whole = partition_outputs(&dag, "p.py:part", &outputs, None).unwrap();
+            assert_eq!(whole.len(), n);
+            let expected = KeySummary::of("p.py:part", &whole, false, &cached).unwrap();
+            let got = returned_keys(&dag, "p.py:part", &outputs, None, &cached).unwrap();
+            assert_eq!(got.summary.as_ref(), Some(&expected));
+            assert_eq!(got.keys, expected.listed);
+            assert_eq!(got.first.as_ref(), Some(&whole[0].1));
+        }
+    }
+
+    /// Up to the listed count, and whenever a selection names the keys, every key is
+    /// returned and there is no summary.
+    #[test]
+    fn keys_listed_in_full_are_all_returned() {
+        use barca_model::reports::LISTED_KEYS;
+        let dag = dag();
+        let outputs = outputs(LISTED_KEYS);
+        let whole = partition_outputs(&dag, "p.py:part", &outputs, None).unwrap();
+        let got = returned_keys(&dag, "p.py:part", &outputs, None, &HashSet::new()).unwrap();
+        assert_eq!(got.summary, None);
+        assert_eq!(got.keys, whole);
+        assert_eq!(got.first.as_ref(), Some(&whole[0].1));
+        assert_eq!(
+            returned_keys(&dag, "p.py:other", &outputs, None, &HashSet::new()),
+            None
+        );
+    }
 }

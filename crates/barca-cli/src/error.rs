@@ -121,6 +121,7 @@ fn clap_prose(e: &clap::Error, argv: &[String], root: clap::Command) -> String {
 /// `state reset`; the top-level command (`root`) when none is named.
 fn command_of(argv: &[String], root: clap::Command) -> clap::Command {
     let mut cmd = root;
+    cmd.build();
     for arg in argv.iter().skip(1) {
         if arg == "--" {
             break;

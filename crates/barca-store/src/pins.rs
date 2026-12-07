@@ -5,6 +5,11 @@
 //! run hash, so it is computed again (or served from an earlier cache hit) against the pinned
 //! data. `barca unpin` removes the pin; the next run decides the asset as before.
 
+mod demand;
+pub use demand::Demand;
+mod snapshot;
+pub use snapshot::Snapshot;
+
 use barca_compile::targets::{find_target_id, short_name};
 use barca_db::db::{self, AssetPin, Version};
 use barca_model::BarcaError;
@@ -513,11 +518,10 @@ pub fn prune_partition_inputs(
     dag: &Dag,
     plan: &mut barca_compile::planner::ExecutionPlan,
     targets: &[&str],
-    pins: &[AssetPin],
-) {
+    pins: &Snapshot,
+) -> Result<(), BarcaError> {
     use std::collections::{HashMap, HashSet};
-    let held: HashSet<&str> = pins.iter().map(|p| p.node_id.as_str()).collect();
-    if held.is_empty()
+    if pins.is_empty()
         || plan
             .phases
             .iter()
@@ -525,7 +529,7 @@ pub fn prune_partition_inputs(
             .flat_map(|s| &s.steps)
             .any(|s| !s.pending_partitions.is_empty())
     {
-        return;
+        return Ok(());
     }
     let mut members: HashMap<String, HashSet<String>> = HashMap::new();
     for step in plan
@@ -555,7 +559,7 @@ pub fn prune_partition_inputs(
         };
         let node = dag.get_node(id).expect("topological node exists");
         for display in keys {
-            if held.contains(display.as_str()) {
+            if pins.get(&display)?.is_some() {
                 continue;
             }
             let key = barca_model::StepId::parse(&display).partition;
@@ -584,27 +588,30 @@ pub fn prune_partition_inputs(
     }
     for phase in &mut plan.phases {
         for stream in &mut phase.streams {
-            stream.steps.retain_mut(|step| {
+            retain_result(&mut stream.steps, |step| {
                 let Some(wanted) = needed.get(step.step_id.base_id()) else {
-                    return false;
+                    return Ok(false);
                 };
                 if step.partition_keys.is_empty() {
-                    return wanted.contains(&step.step_id.display());
+                    return Ok(wanted.contains(&step.step_id.display()));
                 }
                 step.partition_keys
                     .retain(|k| wanted.contains(&k.display_id(step.step_id.base_id())));
                 if step.partition_keys.is_empty() {
-                    return false;
+                    return Ok(false);
                 }
-                if step
-                    .partition_keys
-                    .iter()
-                    .all(|k| held.contains(k.display_id(step.step_id.base_id()).as_str()))
-                {
+                let mut all_pinned = true;
+                for key in &step.partition_keys {
+                    if pins.get(&key.display_id(step.step_id.base_id()))?.is_none() {
+                        all_pinned = false;
+                        break;
+                    }
+                }
+                if all_pinned {
                     step.inputs.clear();
                 }
-                true
-            });
+                Ok(true)
+            })?;
         }
         phase.streams.retain(|s| !s.steps.is_empty());
     }
@@ -616,6 +623,7 @@ pub fn prune_partition_inputs(
         .flat_map(|s| &s.steps)
         .map(|s| s.partition_keys.len().max(1))
         .sum();
+    Ok(())
 }
 
 /// Prune expanded runtime keys whose every path to a requested target stops at a pin.
@@ -624,83 +632,57 @@ pub fn prune_expanded_inputs(
     dag: &Dag,
     phase: &mut barca_compile::planner::Phase,
     targets: &[&str],
-    pins: &[AssetPin],
-) {
-    use std::collections::{HashMap, HashSet};
-    struct Demand<'a> {
-        dag: &'a Dag,
-        targets: HashSet<&'a str>,
-        held: HashSet<&'a str>,
-        memo: HashMap<String, bool>,
-        relevant: HashSet<String>,
-    }
-    impl Demand<'_> {
-        fn needed(&mut self, id: &str, key: &barca_model::PartitionKey) -> bool {
-            let display = key.display_id(id);
-            if let Some(needed) = self.memo.get(&display) {
-                return *needed;
-            }
-            let needed = self.targets.contains(id)
-                || self.dag.downstream(id).into_iter().any(|down| {
-                    if !self.relevant.contains(down) {
-                        return false;
-                    }
-                    let node = self.dag.get_node(down).expect("downstream node exists");
-                    // A dimension not carried by this input may fan out to unpinned keys.
-                    if !node.decl.partitions.keys().all(|dim| key.contains_key(dim)) {
-                        return true;
-                    }
-                    let projected = barca_model::PartitionKey::from_iter(
-                        node.decl
-                            .partitions
-                            .keys()
-                            .map(|dim| (dim.clone(), key[dim].clone())),
-                    );
-                    !self.held.contains(projected.display_id(down).as_str())
-                        && self.needed(down, &projected)
-                });
-            self.memo.insert(display, needed);
-            needed
-        }
-    }
+    pins: &Snapshot,
+) -> Result<(), BarcaError> {
     if pins.is_empty() {
-        return;
+        return Ok(());
     }
-    let mut relevant = HashSet::new();
-    let mut pending: Vec<String> = targets.iter().map(|id| id.to_string()).collect();
-    while let Some(id) = pending.pop() {
-        if relevant.insert(id.clone()) {
-            pending.extend(dag.upstream(&id).into_iter().map(str::to_string));
-        }
-    }
-    let mut demand = Demand {
-        relevant,
-        dag,
-        targets: targets.iter().copied().collect(),
-        held: pins.iter().map(|p| p.node_id.as_str()).collect(),
-        memo: HashMap::new(),
-    };
+    let mut demand = Demand::new(dag, targets, pins);
     for stream in &mut phase.streams {
-        stream.steps.retain_mut(|step| {
+        retain_result(&mut stream.steps, |step| {
             if step.partition_keys.is_empty() {
-                return true;
+                return Ok(true);
             }
             let base = step.step_id.base_id();
-            step.partition_keys.retain(|key| demand.needed(base, key));
+            retain_result(&mut step.partition_keys, |key| demand.needed(base, key))?;
             if step.partition_keys.is_empty() {
-                return false;
+                return Ok(false);
             }
-            if step
-                .partition_keys
-                .iter()
-                .all(|key| demand.held.contains(key.display_id(base).as_str()))
-            {
+            let mut all_pinned = true;
+            for key in &step.partition_keys {
+                if pins.get(&key.display_id(base))?.is_none() {
+                    all_pinned = false;
+                    break;
+                }
+            }
+            if all_pinned {
                 step.inputs.clear();
             }
-            true
-        });
+            Ok(true)
+        })?;
     }
     phase.streams.retain(|stream| !stream.steps.is_empty());
+    Ok(())
+}
+
+fn retain_result<T>(
+    values: &mut Vec<T>,
+    mut keep: impl FnMut(&mut T) -> Result<bool, BarcaError>,
+) -> Result<(), BarcaError> {
+    let mut error = None;
+    values.retain_mut(|value| {
+        if error.is_some() {
+            return true;
+        }
+        match keep(value) {
+            Ok(keep) => keep,
+            Err(why) => {
+                error = Some(why);
+                true
+            }
+        }
+    });
+    error.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

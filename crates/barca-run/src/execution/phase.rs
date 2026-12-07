@@ -8,6 +8,7 @@ pub(super) struct DecidePhase<'a> {
     pub(super) policy: &'a CachePolicy,
     pub(super) cfg: &'a barca_model::config::ResolvedConfig,
     pub(super) phase_ref: &'a Phase,
+    pub(super) pin: Option<&'a barca_store::gc::Pin>,
     pub(super) decide_state: &'a mut DecideState,
     pub(super) cost_seeds: &'a mut Vec<(String, barca_model::node_estimate::NodeEstimate)>,
     pub(super) store: &'a mut Option<StoreSync>,
@@ -26,6 +27,7 @@ pub(super) async fn decide_phase(ctx: DecidePhase<'_>) -> Result<Phase, BarcaErr
         policy,
         cfg,
         phase_ref,
+        pin,
         decide_state,
         cost_seeds,
         store,
@@ -91,7 +93,31 @@ pub(super) async fn decide_phase(ctx: DecidePhase<'_>) -> Result<Phase, BarcaErr
                 decide_state.sensor_previous.insert(id, output);
             }
         }
-        let (step, decision) = decide_step(dag, policy, Some(&cache), decide_state, step).await?;
+        let (mut step, decision) =
+            decide_step(dag, policy, Some(&cache), decide_state, step).await?;
+        if let Some(pin) = pin {
+            // A held step can read a different version than its computed hash.
+            pin.run_hashes(
+                step.run_hashes
+                    .keys()
+                    .filter_map(|id| decide_state.run_hashes().get(id)),
+            );
+        }
+        // With a store: where this machine packed its copies of the cached results
+        // (`[cache] pack_small`), read for the rows this step was decided on.
+        if let Some(s) = store.as_mut() {
+            match &decision {
+                Decision::Cached { oref, .. } => {
+                    s.prepare_packed(cache.conn(), std::iter::once(oref.path.as_str()))
+                        .await;
+                }
+                Decision::Partitioned { cached, .. } => {
+                    s.prepare_packed(cache.conn(), cached.iter().map(|(_, o)| o.path.as_str()))
+                        .await;
+                }
+                Decision::Run(_) => {}
+            }
+        }
         let decision = localize_decision(decision, &step, store);
         step_reports.push(report_for(dag, &step, &decision, false));
         let display_id = step.step_id.display();
@@ -224,15 +250,23 @@ pub(super) async fn decide_phase(ctx: DecidePhase<'_>) -> Result<Phase, BarcaErr
                             .iter()
                             .map(|key| key.display_id(step.step_id.base_id())),
                     );
+                    if !any_cached && missing.len() == step.run_hashes.len() {
+                        step.partition_range = None;
+                        step.partition_keys = missing;
+                        uncached_steps.push(step);
+                        continue;
+                    }
                     let mut partial = step.with_keys(missing);
-                    partial.run_hashes = partial
-                        .partition_keys
-                        .iter()
-                        .filter_map(|k| {
-                            let id = k.display_id(&step.step_id.base);
-                            step.run_hashes.get(&id).map(|h| (id, h.clone()))
-                        })
-                        .collect();
+                    for key in &partial.partition_keys {
+                        let id = key.display_id(&step.step_id.base);
+                        if let Some((id, hash)) = step.run_hashes.remove_entry(&id) {
+                            partial.run_hashes.insert(id, hash);
+                        }
+                    }
+                    step.partition_keys.retain(|key| {
+                        step.run_hashes
+                            .contains_key(&key.display_id(&step.step_id.base))
+                    });
                     uncached_steps.push(partial);
                 }
                 if any_cached {
@@ -303,6 +337,8 @@ pub(super) struct DispatchPhase<'a> {
     pub(super) store: &'a mut Option<StoreSync>,
     pub(super) publisher: &'a mut super::publisher::SinkPublisher,
     pub(super) recorder: &'a StepRecorder,
+    /// The steps whose row the recorder was handed (`RunResults::handed`).
+    pub(super) handed: &'a mut std::collections::HashSet<String>,
     pub(super) run_id: &'a str,
     pub(super) store_paths: &'a mut HashMap<String, String>,
     pub(super) dag: &'a Dag,
@@ -471,6 +507,7 @@ pub(super) async fn dispatch_phase(
         store,
         publisher,
         recorder,
+        handed,
         run_id,
         store_paths,
         dag,
@@ -519,6 +556,7 @@ pub(super) async fn dispatch_phase(
                             node_id,
                         )),
                 );
+                handed.insert(node_id.to_string());
             }
             if let Some(warning) = sensor_warning(node_id, artifact) {
                 note(pb, &warning);
@@ -568,6 +606,8 @@ pub(super) async fn dispatch_phase(
                     .map(str::to_string);
                 let source = snapshot.as_deref().unwrap_or(path);
                 let cleanup = snapshot.clone();
+                // Either way below the recorder has the row.
+                handed.insert(node_id.to_string());
                 let digest = artifact.get("content_hash").and_then(|v| v.as_str());
                 if let Some(digest) = digest
                     && s.holds_already(node_id, &at, digest)

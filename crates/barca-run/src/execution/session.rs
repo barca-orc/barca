@@ -114,6 +114,8 @@ impl RunStart {
 }
 #[derive(Default)]
 pub(super) struct RunState {
+    pub(super) intermediate_keys: HashMap<String, usize>,
+    pub(super) spilled_outputs: super::spilled_outputs::SpilledOutputs,
     pub(super) results: RunResults,
     pub(super) incremental: Option<crate::incremental::Incremental>,
     pub(super) cached_node_ids: std::collections::HashSet<String>,

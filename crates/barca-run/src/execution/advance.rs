@@ -263,11 +263,6 @@ pub(super) async fn advance<'p>(
         Front::Again => return Ok(Advanced::Again),
         Front::Stopped => return Ok(Advanced::Stopped),
     };
-    session.state.results.batches.extend(
-        calls
-            .iter()
-            .flat_map(|(id, keys)| keys.iter().map(move |k| (k.clone(), id.clone()))),
-    );
     session.state.steps_executed += phase_step_count(&phase);
     // A large dispatch is handed over a window at a time (#655). Not one that computes
     // cached steps again, and not one whose calls the coordinator cuts, over one load. Of a
@@ -337,6 +332,14 @@ fn load_window(
             }
         }
     }
+    // A key's call is kept from the load of its window until its row is the recorder's
+    // (`RunResults::record_output`), not for every key of the dispatch from its start (#655).
+    session.state.results.batches.extend(
+        window
+            .calls
+            .iter()
+            .flat_map(|(id, keys)| keys.iter().map(move |k| (k.clone(), id.clone()))),
+    );
     let tags = load_phase(
         coord,
         LoadPhase {

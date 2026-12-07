@@ -445,6 +445,34 @@ fn the_capacity_is_unset_by_default_and_the_env_var_wins_over_the_toml() {
 }
 
 #[test]
+fn process_memory_budget_defaults_to_two_gb_and_accepts_project_and_environment_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        resolve_none(None, dir.path())
+            .unwrap()
+            .process_memory_budget,
+        Some(2_000_000_000)
+    );
+    write_toml(
+        dir.path(),
+        "[execution]\nprocess_memory_budget = '128MiB'\n",
+    );
+    assert_eq!(
+        resolve_none(None, dir.path())
+            .unwrap()
+            .process_memory_budget,
+        Some(128 << 20)
+    );
+    assert_eq!(
+        resolve_vars(None, dir.path(), &[("BARCA_PROCESS_MEMORY_BUDGET", "off")])
+            .unwrap()
+            .process_memory_budget,
+        None
+    );
+    assert!(resolve_vars(None, dir.path(), &[("BARCA_PROCESS_MEMORY_BUDGET", "50%")]).is_err());
+}
+
+#[test]
 fn memory_budgets_are_off_by_default_take_sizes_and_the_env_vars_win() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = resolve_none(None, dir.path()).unwrap();

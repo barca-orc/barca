@@ -31,13 +31,33 @@ pub(super) struct RunResults {
     pub(super) rows: HashMap<String, u64>,
     /// Seconds each executed step spent writing its sinks, outside its own duration (#1004).
     pub(super) sink_seconds: HashMap<String, f64>,
-    pub(super) observations: HashMap<String, serde_json::Value>,
     pub(super) clocks: HashMap<String, (f64, f64)>,
     pub(super) failures: Vec<StepFailure>,
     pub(super) task_skips: Vec<barca_model::step_result::TaskSkip>,
     pub(super) worker_failures: Vec<barca_model::run_explain::WorkerFailure>,
-    /// Attempts belong to the exact step identity, including its partition key.
+    /// Attempts belong to the exact step identity, including its partition key. Kept for an
+    /// unpartitioned step, a failed one and one in `unrecorded`; a key whose row the recorder
+    /// has counts in `attempts_by_base` only.
     pub(super) attempts: HashMap<String, u32>,
+    /// The most attempts a step of each node took (`parallel()` branches apart), for its
+    /// report.
+    pub(super) attempts_by_base: HashMap<String, u32>,
+    /// The executed steps whose row the recorder was not handed: the end of the run writes
+    /// it, from the facts kept here for these steps only (`RunLedger::unrecorded`). Every
+    /// other executed step's row is the recorder's from the moment the step finished, and
+    /// nothing of it stays here but its output reference: a run of 400,000 keys kept each
+    /// key's attempts, times, call and row count in a map of its own to the end, to write
+    /// rows that were already written (#655).
+    pub(super) unrecorded: HashSet<String>,
+    /// The steps whose row the recorder was handed since their node was last read
+    /// (`phase::dispatch_phase`): taken out as each is read.
+    pub(super) handed: HashSet<String>,
+    /// The steps whose `cached` line waits to know whether they are computed after all
+    /// (`RunState::held_cached_lines`): their attempts say so, whoever has their row.
+    pub(super) watched: HashSet<String>,
+    /// A telemetry integration reports every step at the end of the run, with its times:
+    /// they are then kept for every step, as before.
+    pub(super) keep_evidence: bool,
     /// Worker-reported active duration and slow import duration, including failed attempts.
     pub(super) durations: HashMap<String, (f64, f64)>,
     /// Each executed key's run-local batched call identity (RFC-0013).
@@ -54,6 +74,15 @@ pub(super) struct RunEvidence {
 }
 
 impl RunEvidence {
+    pub(super) fn with_unwritten_estimates(
+        mut self,
+        estimates: Vec<(String, barca_model::node_estimate::NodeEstimate)>,
+    ) -> Self {
+        // Base priors in the terminal snapshot follow exact key estimates.
+        self.cost_snapshot.splice(0..0, estimates);
+        self
+    }
+
     pub(super) fn new(
         results: &RunResults,
         dag: &Dag,
@@ -65,10 +94,12 @@ impl RunEvidence {
             .persistence_snapshot()
             .map(|(node_id, estimate)| (node_id.clone(), *estimate))
             .collect();
+        // Only for the rows the end of the run writes: a row the recorder was handed has
+        // its components.
         let components = results
-            .outputs
-            .keys()
-            .filter(|id| !cached.contains(*id))
+            .unrecorded
+            .iter()
+            .filter(|id| results.outputs.contains_key(*id) && !cached.contains(*id))
             .filter_map(|id| {
                 barca_decide::changes::step_components_json(dag, decisions, id)
                     .map(|components| (id.clone(), components))
@@ -97,67 +128,88 @@ pub(super) struct LedgerContext<'a> {
     pub(super) cached_node_ids: &'a HashSet<String>,
     pub(super) decisions: &'a DecideState,
     pub(super) store_paths: &'a HashMap<String, String>,
-    pub(super) touched: &'a [String],
+    pub(super) touched: &'a [&'a str],
+    /// The rows the recorder had not written when it stopped.
+    pub(super) unwritten: &'a [barca_db::db::materializations::NewMaterialization],
 }
 
 impl RunResults {
+    /// Fold physical attempts from this run into the node's report, including failed or
+    /// explicitly skipped keys. Parallel branches are reported through their parent.
+    pub(super) fn note_attempts(&mut self, step: &barca_model::StepId, attempts: u32) {
+        if attempts == 0 || step.partition.contains_key("_branch") {
+            return;
+        }
+        match self.attempts_by_base.get_mut(step.base_id()) {
+            Some(most) => *most = (*most).max(attempts),
+            None => {
+                self.attempts_by_base
+                    .insert(step.base_id().to_string(), attempts);
+            }
+        }
+    }
+
+    /// Record the output of `node_id`. `planned`: it is a step of the plan (it has a run
+    /// hash), not a `parallel()` branch, whose artifact is never recorded. `here`: this run
+    /// computed it, not another run of the server it waited for (#654), whose row and
+    /// attempts are that run's.
     pub(super) fn record_output(
         &mut self,
+        step: &barca_model::StepId,
         node_id: &str,
-        artifact_val: &serde_json::Value,
+        artifact: &barca_proc::protocol::ArtifactRef,
         attempts: u32,
+        planned: bool,
+        here: bool,
     ) -> OutputRef {
-        // Attempts belong to this exact lease, including its partition key.
-        self.attempts.insert(node_id.to_string(), attempts);
-        self.record_batch_call(node_id, artifact_val);
-        if let Some(observation) = artifact_val.get("source_observation") {
-            self.observations
-                .insert(node_id.to_string(), observation.clone());
+        // Whether the end of the run needs this step's facts: to write its row, or to report
+        // it to a telemetry integration.
+        let handed = self.handed.remove(node_id);
+        let unrecorded = planned && here && !handed;
+        if unrecorded {
+            self.unrecorded.insert(node_id.to_string());
+        } else {
+            // Its call is on the row the recorder has.
+            self.batches.remove(node_id);
         }
+        let keep = unrecorded || self.keep_evidence;
+        // Attempts belong to this exact lease, including its partition key.
+        if here && (keep || step.partition.is_empty() || self.watched.contains(node_id)) {
+            self.attempts.insert(node_id.to_string(), attempts);
+        }
+        if here {
+            self.note_attempts(step, attempts);
+        }
+        self.record_batch_call(step.base_id(), artifact);
         let oref = OutputRef {
-            path: artifact_val
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            format: artifact_val
-                .get("format")
-                .and_then(|v| v.as_str())
-                .unwrap_or("json")
-                .to_string(),
-            size_bytes: artifact_val
-                .get("size_bytes")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            elapsed_seconds: artifact_val.get("elapsed_seconds").and_then(|v| v.as_f64()),
-            content_hash: artifact_val
-                .get("content_hash")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
+            path: artifact.path.clone(),
+            format: artifact.format.clone(),
+            size_bytes: artifact.size_bytes,
+            elapsed_seconds: artifact.elapsed_seconds,
+            content_hash: artifact.content_hash.clone(),
         };
-        if let Some(sinks) = artifact_val.get("sinks").and_then(|v| v.as_array())
-            && !sinks.is_empty()
-        {
+        if !artifact.sinks.is_empty() {
             self.sinks.insert(
                 node_id.to_string(),
-                serde_json::Value::from(sinks.clone()).to_string(),
+                serde_json::to_value(&artifact.sinks)
+                    .expect("sink outcomes serialize")
+                    .to_string(),
             );
         }
-        let cpu = artifact_val.get("cpu_seconds").and_then(|v| v.as_f64());
-        let rss = artifact_val.get("max_rss_bytes").and_then(|v| v.as_u64());
-        if cpu.is_some() || rss.is_some() {
+        let cpu = artifact.cpu_seconds;
+        let rss = artifact.max_rss_bytes;
+        if keep && (cpu.is_some() || rss.is_some()) {
             self.timings.insert(node_id.to_string(), (cpu, rss));
         }
-        if let Some(rows) = artifact_val.get("rows").and_then(|v| v.as_u64()) {
+        if keep && let Some(rows) = artifact.rows {
             self.rows.insert(node_id.to_string(), rows);
         }
-        if let Some(seconds) = artifact_val.get("sink_seconds").and_then(|v| v.as_f64()) {
+        if let Some(seconds) = artifact.sink_seconds {
             self.sink_seconds.insert(node_id.to_string(), seconds);
         }
-        if let (Some(finished), Some(wall)) = (
-            artifact_val.get("finished_at").and_then(|v| v.as_f64()),
-            artifact_val.get("wall_seconds").and_then(|v| v.as_f64()),
-        ) {
+        if self.keep_evidence
+            && let (Some(finished), Some(wall)) = (artifact.finished_at, artifact.wall_seconds)
+        {
             self.clocks.insert(node_id.to_string(), (finished, wall));
         }
         oref
@@ -234,20 +286,14 @@ impl RunResults {
 
     /// Add a written key of a batched call to its node's totals. The call's own phases come
     /// once, on the first key it wrote, so that key also counts the call.
-    fn record_batch_call(&mut self, node_id: &str, artifact_val: &serde_json::Value) {
-        if artifact_val.get("batch").is_none() {
+    fn record_batch_call(&mut self, base: &str, artifact: &barca_proc::protocol::ArtifactRef) {
+        if artifact.batch.is_none() {
             return;
         }
-        let base = barca_model::StepId::parse(node_id).base_id().to_string();
-        let total = self.batch_execution.entry(base).or_default();
+        let total = self.batch_execution.entry(base.to_owned()).or_default();
         total.keys += 1;
-        total.write_seconds += artifact_val
-            .get("write_seconds")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let Some(phases) = artifact_val.get("batch_phases").and_then(|v| {
-            serde_json::from_value::<barca_proc::protocol::BatchPhases>(v.clone()).ok()
-        }) else {
+        total.write_seconds += artifact.write_seconds.unwrap_or(0.0);
+        let Some(phases) = artifact.batch_phases.as_ref() else {
             return;
         };
         total.calls += 1;
@@ -385,32 +431,8 @@ impl RunResults {
         self.failures.last().expect("just pushed")
     }
 
-    /// Run hashes identify plan steps. Other coordinator outputs are parallel children,
-    /// whose facts may be observed but whose artifacts are never terminal materializations.
-    pub(super) fn merge_plan_outputs(
-        &mut self,
-        phase_outputs: HashMap<String, OutputRef>,
-        run_hashes: &HashMap<String, String>,
-    ) {
-        for (node_id, output) in phase_outputs {
-            if run_hashes.contains_key(&node_id) {
-                self.outputs.insert(node_id, output);
-            }
-        }
-    }
-
     /// Apply physical attempt and worker timing evidence to the final logical reports.
     pub(super) fn annotate_reports(&self, step_reports: &mut [StepReport]) {
-        let mut attempts_by_base: HashMap<String, u32> = HashMap::new();
-        for (node, attempts) in &self.attempts {
-            let id = barca_model::StepId::parse(node);
-            if id.partition.contains_key("_branch") {
-                continue;
-            }
-            let base = id.base_id().to_string();
-            let count = attempts_by_base.entry(base).or_default();
-            *count = (*count).max(*attempts);
-        }
         let mut sinks_by_base: HashMap<String, f64> = HashMap::new();
         for (node, seconds) in &self.sink_seconds {
             let id = barca_model::StepId::parse(node);
@@ -420,7 +442,7 @@ impl RunResults {
         }
         for report in step_reports {
             report.sink_seconds = sinks_by_base.get(&report.id).copied();
-            if let Some(attempts) = attempts_by_base.get(&report.id) {
+            if let Some(attempts) = self.attempts_by_base.get(&report.id) {
                 report.attempts = Some(*attempts);
             }
             if let Some((elapsed, imports)) = self.durations.get(&report.id) {
@@ -448,6 +470,8 @@ impl RunResults {
             steps_cached: run.steps_cached,
             elapsed: run.elapsed,
             all_outputs: &self.outputs,
+            unwritten: run.unwritten,
+            unrecorded: &self.unrecorded,
             all_failures: &self.failures,
             all_sinks: &self.sinks,
             sink_publications: &self.publications,
@@ -478,8 +502,9 @@ mod sink_tests {
     fn results() -> RunResults {
         let mut results = RunResults::default();
         results.record_output(
+            &barca_model::StepId::parse("p.py:scored[r=r1]"),
             "p.py:scored[r=r1]",
-            &serde_json::json!({
+            &serde_json::from_value(serde_json::json!({
                 "path": "/a/r1.parquet",
                 "format": "parquet",
                 "size_bytes": 10,
@@ -492,8 +517,11 @@ mod sink_tests {
                      "seconds": 0.25, "size_bytes": 3,
                      "publish": {"kind": "file", "staged": "/s/file-1.json"}},
                 ],
-            }),
+            }))
+            .unwrap(),
             1,
+            true,
+            true,
         );
         results
     }

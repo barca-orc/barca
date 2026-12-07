@@ -56,6 +56,23 @@ def get(root, *args, **kwargs):
     return run(root, "get", "report", "pipeline.py", *args, **kwargs)
 
 
+def test_process_budget_spills_small_completed_groups_and_reaches_workers(tmp_path):
+    project(tmp_path, 12)
+    (tmp_path / "barca.toml").write_text("[execution]\nprocess_memory_budget = 1\n")
+    pipeline = tmp_path / "pipeline.py"
+    pipeline.write_text(
+        pipeline.read_text().replace(
+            'return {"value": versions}',
+            'assert os.environ["BARCA_WORKER_CACHE_RSS_BYTES"] == "1"\n    return {"value": versions}',
+        )
+    )
+    result, trace = get(tmp_path, "-o", "value")
+    assert "spilled 12 intermediate outputs" in trace
+    assert result["steps_executed"] == 25
+    assert len(result["final_output"]) == 12
+    assert all(value == {"score": 2} for value in result["final_output"].values())
+
+
 def identities(stderr):
     match = re.search(r"incremental identities (\d+)", stderr)
     assert match, stderr
@@ -335,11 +352,12 @@ def test_large_source_proofs_and_updates_retain_only_compact_observations(tmp_pa
 
 
 def test_cached_list_source_keeps_whole_list_inputs_during_artifact_recovery(tmp_path):
+    # The last leaf is recovered after the first 500 cached rows have been consumed.
     source = """from barca import asset, sensor, partitions_from, collect
 
 @sensor()
 def keys():
-    return ["a", "b"]
+    return [f"k{i:03d}" for i in range(501)]
 
 @asset(inputs={"keys": keys}, partitions={"k": partitions_from(keys)})
 def leaf(k: str, keys):
@@ -352,16 +370,16 @@ def total(values):
     pipeline = tmp_path / "pipeline.py"
     pipeline.write_text(source.replace("FACTOR", "1"))
     result, _ = run(tmp_path, "get", "total", "pipeline.py", "-o", "value")
-    assert result["final_output"] == 4
+    assert result["final_output"] == 501 * 501
     with closing(sqlite3.connect(tmp_path / ".barca/metadata.db")) as db:
         path = db.execute(
-            "SELECT artifact_path FROM materializations WHERE node_id LIKE '%:leaf[k=a]' "
+            "SELECT artifact_path FROM materializations WHERE node_id LIKE '%:leaf[k=k500]' "
             "ORDER BY id DESC LIMIT 1"
         ).fetchone()[0]
     (tmp_path / path).unlink()
     pipeline.write_text(source.replace("FACTOR", "2"))
     result, _ = run(tmp_path, "get", "total", "pipeline.py", "-o", "value")
-    assert result["final_output"] == 8
+    assert result["final_output"] == 2 * 501 * 501
     assert result["steps_executed"] == 3  # Sensor, one recovered key, and total.
 
 

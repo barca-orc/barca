@@ -288,6 +288,7 @@ pub(super) async fn open_run<'a, 'r>(
         &request.cfg.db_path,
         &started.run_id,
     ));
+    state.results.keep_evidence = !started.telemetry.is_empty();
     state.incremental = crate::incremental::Incremental::open(
         &prepared.dag,
         &prepared.exec_plan,
@@ -311,6 +312,9 @@ pub(super) async fn open_run<'a, 'r>(
     )
     .await?;
     state.decide_state.pinned = prepared.pinned.clone();
+    state
+        .decide_state
+        .use_pin_snapshot(prepared.user_pins.clone());
     state.decide_state.tick = request.rules.tick.clone();
     if let Some(polling) = &request.options.polling
         && request.rules.tick.is_none()

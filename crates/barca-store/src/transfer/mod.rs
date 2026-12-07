@@ -72,7 +72,17 @@ impl ArtifactLayout {
 
     /// Store location of a local artifact path, or None when the path is not
     /// under the local root.
+    ///
+    /// A packed local copy (`barca_model::packs`: a range of a pack file) is the copy of the
+    /// object its file was: the pack names the run hash, and with it the file's path.
     pub fn store_for(&self, local: &str) -> Option<String> {
+        let unpacked;
+        let local = if barca_model::packs::is_packed(local) {
+            unpacked = barca_model::packs::loose_path(local)?;
+            unpacked.as_str()
+        } else {
+            local
+        };
         let rel = Path::new(local).strip_prefix(&self.local_root).ok()?;
         let parts: Vec<&str> = rel
             .components()

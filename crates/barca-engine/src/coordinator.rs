@@ -120,7 +120,7 @@ pub struct ItemSpec {
     /// determinism (mirrors `dispatch::build_provided_inputs`). Kept separate
     /// from `dag_inputs` (which is one artifact path per param) because a
     /// collected param resolves to a *list* of artifacts.
-    pub collected_inputs: HashMap<String, Vec<barca_compile::dispatch::OutputRef>>,
+    pub collected_inputs: HashMap<String, std::sync::Arc<Vec<barca_compile::dispatch::OutputRef>>>,
     /// A dict `partitions_from` source's value for this key (`barca_model::keyed`): param ->
     /// (the source's JSON artifact, the key). The worker reads the value from the artifact.
     pub keyed_inputs: HashMap<String, (String, String)>,
@@ -461,7 +461,7 @@ pub struct Coordinator<W = ItemSpec> {
     output_by_display: HashMap<String, ItemId>,
     /// Batched calls (RFC-0013): the call each item belongs to, and each call's state.
     call_of: HashMap<ItemId, usize>,
-    calls: Vec<Call>,
+    calls: slab::Slab<Call>,
     /// The attempts of calls in which a key failed (#1181), in the order they ended, and how
     /// many of them the I/O loop has printed.
     call_attempts: Vec<CallAttempt>,
@@ -480,8 +480,8 @@ pub struct Coordinator<W = ItemSpec> {
     unassigned: Vec<(String, String)>,
     /// The number the next such call's id is made from.
     next_unassigned: u64,
-    /// How many calls [`Self::settle_calls`] has settled: the calls of earlier loads.
-    calls_settled: usize,
+    /// Assigned calls whose missing members must be settled after the current load.
+    unsettled_calls: Vec<usize>,
     /// Groups of keys whose calls are formed as the run goes ([`Self::defer_calls`]), the
     /// place of each of their keys before it is loaded (display id) and after (item), how
     /// many groups earlier loads settled, and the calls formed and not yet taken.
@@ -529,6 +529,8 @@ pub struct Coordinator<W = ItemSpec> {
 struct Call {
     /// The call's id, unique in the run (`batch` on its keys' materializations).
     id: String,
+    /// Items still mapped to this call, including members held by other loads.
+    attached: usize,
     /// Its keys, in key order.
     members: Vec<Option<ItemId>>,
     /// How many members are not yet ready (nor terminal).
@@ -660,7 +662,7 @@ impl<W: Schedulable> Coordinator<W> {
             member_gates: HashMap::new(),
             output_by_display: HashMap::new(),
             call_of: HashMap::new(),
-            calls: Vec::new(),
+            calls: slab::Slab::new(),
             call_attempts: Vec::new(),
             call_attempts_told: 0,
             drop_extra: HashSet::new(),
@@ -669,7 +671,7 @@ impl<W: Schedulable> Coordinator<W> {
             batched: HashSet::new(),
             unassigned: Vec::new(),
             next_unassigned: 0,
-            calls_settled: 0,
+            unsettled_calls: Vec::new(),
             deferred: Vec::new(),
             deferred_assign: HashMap::new(),
             deferred_later: HashMap::new(),
@@ -939,6 +941,11 @@ impl<W: Schedulable> Coordinator<W> {
         self.tag_work
     }
 
+    /// Loaded items, including finished items waiting for their window to be read.
+    pub fn held_items(&self) -> usize {
+        self.items.len()
+    }
+
     /// Whether a tag is open: something loaded is not over.
     pub fn has_open(&self) -> bool {
         !self.tag_open.is_empty()
@@ -1002,9 +1009,7 @@ impl<W: Schedulable> Coordinator<W> {
                 self.member_gates.remove(&id);
                 self.deferred_of.remove(&id);
                 if let Some(call) = self.call_of.remove(&id) {
-                    let call = &mut self.calls[call];
-                    call.members = Vec::new();
-                    call.counted = HashSet::new();
+                    self.detach_call_member(call);
                 }
             }
         }

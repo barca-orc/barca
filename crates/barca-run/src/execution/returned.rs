@@ -14,6 +14,7 @@ pub(super) async fn return_outputs(
             session.prepared.keep_going,
             session.request.partition.as_ref(),
             &session.state.results.outputs,
+            &session.state.spilled_outputs,
             &session.state.results.failures,
             std::mem::take(&mut session.state.results.reports),
             &session.state.failed_bases,
@@ -43,9 +44,12 @@ pub(super) async fn return_outputs(
             &session.prepared.exec_plan,
             &ids,
             session.prepared.keep_going,
-        ) && let Some(summary) =
-            incremental.summary(&node, partitions.as_deref(), &session.state.cached_node_ids)
-        {
+        ) && let Some(summary) = incremental.summary(
+            &node,
+            partitions.as_deref(),
+            key_summary.as_ref(),
+            &session.state.cached_node_ids,
+        ) {
             key_summary = Some(summary);
             partitions.get_or_insert_with(Vec::new);
         }
@@ -53,6 +57,7 @@ pub(super) async fn return_outputs(
             if let Some(summary) = incremental.summary(
                 id,
                 outcome.partitions.as_deref(),
+                outcome.key_summary.as_ref(),
                 &session.state.cached_node_ids,
             ) {
                 if outcome.error.as_deref() == Some("did not run") {

@@ -1,5 +1,5 @@
 use super::*;
-use clap::{CommandFactory, Parser};
+use clap::Parser;
 
 fn argv(s: &str) -> Vec<String> {
     s.split_whitespace().map(String::from).collect()
@@ -51,7 +51,7 @@ fn the_refusal_names_the_commands_in_the_tables_order() {
 /// The table and clap agree on which commands exist and which take `--server` and `--local`.
 #[test]
 fn every_command_has_one_row_and_the_flags_it_says() {
-    let root = Cli::command();
+    let root = Cli::schema();
     let mut seen = Vec::new();
     for sub in root.get_subcommands() {
         let name = sub.get_name();

@@ -26,7 +26,7 @@ async fn existing_cache(
 /// error; under a tick it blocks the targets that read it instead, which are moved to the
 /// returned list. Stale ones get a note on stderr (not under a tick).
 pub struct Planned<'a> {
-    pub user_pins: Vec<db::AssetPin>,
+    pub user_pins: std::sync::Arc<barca_store::pins::Snapshot>,
     pub cone: Option<Vec<&'a str>>,
     pub pinned: HashMap<String, crate::freshness::Pin>,
     pub blocked: Vec<(String, TargetOutcome)>,
@@ -54,8 +54,32 @@ pub async fn pin_manual<'a>(
     rules: &crate::freshness::RunRules,
     file_args: &[String],
 ) -> Result<Planned<'a>, BarcaError> {
+    let pins = capture_pins(cfg).await?;
+    pin_manual_with_snapshot(dag, targets, cfg, policy, rules, file_args, pins).await
+}
+
+pub(crate) async fn capture_pins(
+    cfg: &barca_model::config::ResolvedConfig,
+) -> Result<std::sync::Arc<barca_store::pins::Snapshot>, BarcaError> {
+    // The reader and its metadata lock close before pause handling or another attempt.
+    let cache = existing_cache(cfg).await?;
+    Ok(std::sync::Arc::new(match &cache {
+        Some(cache) => barca_store::pins::Snapshot::read(cache.conn()).await?,
+        None => barca_store::pins::Snapshot::default(),
+    }))
+}
+
+pub(crate) async fn pin_manual_with_snapshot<'a>(
+    dag: &'a Dag,
+    targets: &mut Vec<(String, String)>,
+    cfg: &barca_model::config::ResolvedConfig,
+    policy: &CachePolicy,
+    rules: &crate::freshness::RunRules,
+    file_args: &[String],
+    user_pins: std::sync::Arc<barca_store::pins::Snapshot>,
+) -> Result<Planned<'a>, BarcaError> {
     let mut planned = Planned {
-        user_pins: Vec::new(),
+        user_pins,
         cone: None,
         pinned: HashMap::new(),
         blocked: Vec::new(),
@@ -90,13 +114,15 @@ pub async fn pin_manual<'a>(
         }
     }
     let cache = existing_cache(cfg).await?;
-    // Assets pinned with `barca pin`: read as their pinned materialization by every run.
-    let user = match &cache {
-        Some(cache) => db::pins_on(cache.conn()).await?,
-        None => Default::default(),
-    };
+    // Graph traversal only asks about base node pins. Partition pins remain on disk and
+    // are resolved after expansion; they must not stop traversal of the whole base node.
+    let mut user = std::collections::BTreeMap::new();
+    for id in dag.topo_order() {
+        if let Some(pin) = planned.user_pins.get(id)? {
+            user.insert(id.to_owned(), pin);
+        }
+    }
     let user_ids: HashSet<String> = user.keys().cloned().collect();
-    planned.user_pins = user.values().cloned().collect();
     if !rules.pin_manual && user.is_empty() && planned.paused.is_empty() {
         return Ok(planned);
     }
@@ -112,7 +138,9 @@ pub async fn pin_manual<'a>(
     if walk.stops.is_empty() {
         return Ok(planned);
     }
-    let mut pins = crate::freshness::load_pins(cache.as_ref(), dag, &walk.stops, &user).await;
+    let mut pins =
+        crate::freshness::load_pins(cache.as_ref(), dag, &walk.stops, &user, &planned.user_pins)
+            .await?;
     for (id, pin) in &mut pins.pinned {
         pin.paused = planned.paused.contains(id);
     }
@@ -227,4 +255,114 @@ pub async fn pin_manual<'a>(
     planned.cone = Some(cone);
     planned.pinned = pins.pinned;
     Ok(planned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_prediction_retry_keeps_its_captured_pin_policy() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut cfg = barca_model::config::resolve_in(None, directory.path()).unwrap();
+        cfg.db_path = directory.path().join("metadata.db").display().to_string();
+        cfg.remote_off = false;
+        db::init_db(&cfg.db_path).await.unwrap();
+        let dag = barca_python::link::build(&barca_python::parse::extract_nodes(
+            "from barca import asset\n@asset()\ndef raw(): return 1\n@asset(inputs={'raw': raw})\ndef result(raw): return raw\n", "p.py",
+        ).unwrap()).unwrap();
+        for (hash, name) in [("a".repeat(64), "first"), ("b".repeat(64), "second")] {
+            let path = directory.path().join(format!("{name}.json"));
+            std::fs::write(&path, "1").unwrap();
+            db::persist_outputs(
+                &cfg.db_path,
+                &HashMap::from([(
+                    "p.py:raw".into(),
+                    barca_model::step_result::OutputRef {
+                        path: path.display().to_string(),
+                        format: "json".into(),
+                        size_bytes: 1,
+                        elapsed_seconds: None,
+                        content_hash: None,
+                    },
+                )]),
+                &HashMap::from([("p.py:raw".into(), hash)]),
+            )
+            .await
+            .unwrap();
+        }
+        let mut pin = db::AssetPin {
+            node_id: "p.py:raw".into(),
+            run_hash: "a".repeat(64),
+            pinned_at: "when".into(),
+            pinned_by: None,
+            reason: None,
+            run_id: None,
+            upload: None,
+        };
+        db::set_pin(&cfg.db_path, &pin).await.unwrap();
+        let captured = capture_pins(&cfg).await.unwrap();
+        pin.run_hash = "b".repeat(64);
+        db::set_pin(&cfg.db_path, &pin).await.unwrap();
+        let targets = vec![("result".to_owned(), "p.py:result".to_owned())];
+        let retry = pin_manual_with_snapshot(
+            &dag,
+            &mut targets.clone(),
+            &cfg,
+            &CachePolicy::CacheAware,
+            &RunRules::request(),
+            &[],
+            captured,
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry.pinned["p.py:raw"].run_hash, "a".repeat(64));
+        let next = pin_manual(
+            &dag,
+            &mut targets.clone(),
+            &cfg,
+            &CachePolicy::CacheAware,
+            &RunRules::request(),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(next.pinned["p.py:raw"].run_hash, "b".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn capturing_pins_releases_the_metadata_lock_before_pause_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut cfg = barca_model::config::resolve_in(None, directory.path()).unwrap();
+        cfg.db_path = directory.path().join("metadata.db").display().to_string();
+        db::init_db(&cfg.db_path).await.unwrap();
+        let dag = barca_python::link::build(
+            &barca_python::parse::extract_nodes(
+                "from barca import asset\n@asset()\ndef one():\n    return 1\n",
+                "p.py",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut rules = RunRules::request();
+        rules.hold_paused = true;
+        let mut targets = vec![("one".to_owned(), "p.py:one".to_owned())];
+        let planned = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            pin_manual(
+                &dag,
+                &mut targets,
+                &cfg,
+                &CachePolicy::CacheAware,
+                &rules,
+                &[],
+            ),
+        )
+        .await
+        .expect("pin capture must not keep a lock that pause reads need")
+        .unwrap();
+        assert!(planned.user_pins.is_empty());
+        assert!(planned.paused.is_empty());
+        assert_eq!(targets.len(), 1);
+    }
 }

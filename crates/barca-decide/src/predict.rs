@@ -11,9 +11,10 @@ use crate::cache::{
     CachePolicy, DecideState, Decision, RunReason, decide_step, has_sensor_output,
     in_dependency_order, merge_partition_reports, report_for, sensor_inputs,
 };
-use crate::freshness::{Planned, pin_manual};
+use crate::freshness::{Planned, pin_manual_with_snapshot};
 use crate::recover;
 use crate::sizing::{planned_weights, sizing_for, warn_over_capacity};
+use crate::stream::{self, Item, Needs, Streamed};
 use barca_compile::dispatch;
 use barca_compile::planner::{Phase, ResourceConfig};
 use barca_compile::targets::{
@@ -40,7 +41,7 @@ pub async fn explain_dag(
 ) -> Result<ExplainResult, BarcaError> {
     // A dry run predicts `barca get` / `barca run`, which read a stale `Manual` upstream as it is.
     let rules = crate::freshness::RunRules::request();
-    Ok(explain_dag_with_membership(
+    explain_dag_polled(
         dag,
         cfg,
         target_names,
@@ -49,14 +50,29 @@ pub async fn explain_dag(
         partition,
         &rules,
         file_args,
+        None,
     )
-    .await?
-    .0)
+    .await
 }
 
-/// Full actual prediction membership, moved without changing public reports.
+/// What a prediction holds of the keys of a `partitions_from` node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keys {
+    /// Every key, for as long as the prediction runs: what a caller that is handed the keys
+    /// (the membership, the keys that would run, the run hashes) needs.
+    Held,
+    /// This many at a time ([`crate::stream`], #656), where the plan allows it
+    /// ([`crate::stream::plan`]); the keys handed back are then those of the other nodes only.
+    Windows(usize),
+}
+
+/// The prediction of [`explain_dag_with_keys`] without the keys: the report and the
+/// [`HeldNodes`], which is all `barca status` and the server's read routes use. `keys` says
+/// what is held meanwhile ([`Keys::Windows`] of [`stream::WINDOW`] for a command); the report
+/// is the same either way, which `python/tests/test_predict_windows.py` compares on one
+/// project (`BARCA_TEST_PREDICT_WINDOW`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn explain_dag_with_membership(
+pub async fn explain_dag_report(
     dag: &Dag,
     cfg: &barca_model::config::ResolvedConfig,
     target_names: &[String],
@@ -65,8 +81,9 @@ pub(crate) async fn explain_dag_with_membership(
     partition: Option<&barca_compile::selection::PartitionSelection>,
     rules: &crate::freshness::RunRules,
     file_args: &[String],
-) -> Result<(ExplainResult, crate::cache::ExpandedMembership), BarcaError> {
-    let (explained, members, _, _) = explain_dag_with_keys(
+    keys: Keys,
+) -> Result<(ExplainResult, HeldNodes), BarcaError> {
+    let (explained, _, _, held) = explain_dag_inner(
         dag,
         cfg,
         target_names,
@@ -75,33 +92,31 @@ pub(crate) async fn explain_dag_with_membership(
         partition,
         rules,
         file_args,
+        None,
+        None,
+        None,
+        keys,
     )
     .await?;
-    Ok((explained, members))
+    Ok((explained, held))
 }
 
 /// The nodes a status prediction decided on their own that a run reads as they are, by id
 /// ([`crate::cache::read_as_held`]). Empty under any other rules.
 pub type HeldNodes = HashMap<String, crate::cache::ReadAsIs>;
 
-/// What one sensor step returned when a dry run evaluated it ([`PollSensors`]).
-pub struct PolledSensor {
-    /// Its freshness revision, as a run would record it: what its readers' run hashes fold in.
-    pub revision: String,
-    /// What it wrote, in the dry run's own scratch directory (or, when it returned "no
-    /// change", its last recorded output).
-    pub output: OutputRef,
-    /// The seconds its function took.
-    pub seconds: f64,
-}
+mod poll_once;
+
+/// What one sensor step returned during this dry run, including its scratch output.
+pub use barca_store::poll_replay::PolledSensor;
 
 /// The sensor steps a dry run evaluated, by display id: what each returned, or its error.
 pub type Polled = HashMap<String, Result<PolledSensor, String>>;
 
 /// Evaluates sensors for a dry run (`--dry-run --poll-sensors`, #1160): runs their functions
-/// as a run does first, and records nothing. The prediction holds what they returned in
-/// memory. Implemented by the run orchestrator, which drives the engine; this crate does not
-/// name it.
+/// as a run does first, and records nothing. The prediction consumes one batch at a time;
+/// a private replay preserves observations on disk if its key strategy has to retry.
+/// Implemented by the run orchestrator, which drives the engine; this crate does not name it.
 pub trait PollSensors: Send + Sync {
     /// Run `steps` (sensor steps a run would run, keys expanded). `previous` is each one's
     /// last recorded observation by display id: its revision and output.
@@ -120,7 +135,7 @@ struct Evaluated {
     error: Option<String>,
 }
 
-/// [`explain_dag_with_membership`], the keys of each partitioned node the dry run predicts
+/// The prediction with its membership, the keys of each partitioned node the dry run predicts
 /// would run (every one, where the report previews a few), and the [`HeldNodes`].
 #[allow(clippy::too_many_arguments)]
 pub async fn explain_dag_with_keys(
@@ -182,6 +197,7 @@ pub async fn explain_dag_polled(
         None,
         None,
         poll,
+        Keys::Windows(stream::WINDOW),
     )
     .await?
     .0)
@@ -224,10 +240,15 @@ pub async fn explain_dag_with_hashes(
         hashes,
         phases,
         None,
+        Keys::Held,
     )
     .await
 }
 
+/// The prediction, a window of keys at a time where `keys` asks for it and the request allows
+/// it (a plain cache-aware prediction of every key, whose caller is handed no key), and
+/// holding every key otherwise, or when the windows had to stop on the way
+/// ([`Streamed::stop`]): nothing was reported by then, and nothing is recorded by either.
 #[allow(clippy::too_many_arguments)]
 async fn explain_dag_inner(
     dag: &Dag,
@@ -239,8 +260,115 @@ async fn explain_dag_inner(
     rules: &crate::freshness::RunRules,
     file_args: &[String],
     hashes: Option<&mut HashMap<String, String>>,
+    mut phases: Option<&mut usize>,
+    poll: Option<&dyn PollSensors>,
+    keys: Keys,
+) -> Result<
+    (
+        ExplainResult,
+        crate::cache::ExpandedMembership,
+        crate::cache::ExpandedMembership,
+        HeldNodes,
+    ),
+    BarcaError,
+> {
+    let started = std::time::Instant::now();
+    // A test compares the windows of a few keys with every key held.
+    let keys = match (keys, barca_model::test_hooks::predict_window()) {
+        (Keys::Windows(_), Some(0)) => Keys::Held,
+        (Keys::Windows(_), Some(window)) => Keys::Windows(window),
+        (keys, _) => keys,
+    };
+    let mut prediction_cfg = cfg.clone();
+    if matches!(keys, Keys::Windows(_))
+        && let Some(ledger) = barca_store::ledger::attached(cfg)
+    {
+        prediction_cfg.ledger = Some(ledger.for_prediction().attach());
+    }
+    let cfg = &prediction_cfg;
+    let user_pins = crate::freshness::capture_pins(cfg).await?;
+    let replay = poll.map(poll_once::Once::new);
+    let poll = replay.as_ref().map(|replay| replay as &dyn PollSensors);
+    if let Keys::Windows(window) = keys
+        && hashes.is_none()
+    {
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = explain_dag_once(
+            dag,
+            cfg,
+            target_names,
+            policy.clone(),
+            command_label,
+            partition,
+            rules,
+            file_args,
+            None,
+            phases.as_deref_mut(),
+            poll,
+            Some((window, stopped.clone())),
+            user_pins.clone(),
+        )
+        .await;
+        if !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            return poll_timing(result, replay.as_ref());
+        }
+        // Stopped on the way: decided again below, holding every key.
+        let why = result.err().map(|e| e.to_string()).unwrap_or_default();
+        barca_store::text::trace_since(&format!("dry run: windows stopped ({why})"), started);
+    }
+    let result = explain_dag_once(
+        dag,
+        cfg,
+        target_names,
+        policy,
+        command_label,
+        partition,
+        rules,
+        file_args,
+        hashes,
+        phases,
+        poll,
+        None,
+        user_pins,
+    )
+    .await;
+    poll_timing(result, replay.as_ref())
+}
+
+type Explanation = (
+    ExplainResult,
+    crate::cache::ExpandedMembership,
+    crate::cache::ExpandedMembership,
+    HeldNodes,
+);
+
+fn poll_timing(
+    result: Result<Explanation, BarcaError>,
+    replay: Option<&poll_once::Once<'_>>,
+) -> Result<Explanation, BarcaError> {
+    result.map(|mut result| {
+        if let (Some(replay), Some(sensors)) = (replay, result.0.sensors.as_mut()) {
+            sensors.seconds = Some(replay.seconds());
+        }
+        result
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn explain_dag_once(
+    dag: &Dag,
+    cfg: &barca_model::config::ResolvedConfig,
+    target_names: &[String],
+    policy: CachePolicy,
+    command_label: &str,
+    partition: Option<&barca_compile::selection::PartitionSelection>,
+    rules: &crate::freshness::RunRules,
+    file_args: &[String],
+    hashes: Option<&mut HashMap<String, String>>,
     phases: Option<&mut usize>,
     poll: Option<&dyn PollSensors>,
+    by_window: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    user_pins: std::sync::Arc<barca_store::pins::Snapshot>,
 ) -> Result<
     (
         ExplainResult,
@@ -253,25 +381,76 @@ async fn explain_dag_inner(
     let t0 = std::time::Instant::now();
     let mut targets = resolve_targets(dag, target_names, command_label)?;
     // The `Manual` nodes a real run would read as they are, and the cone it would plan.
-    let Planned { cone, pinned, .. } =
-        pin_manual(dag, &mut targets, cfg, &policy, rules, file_args).await?;
+    let Planned {
+        cone,
+        pinned,
+        user_pins,
+        ..
+    } = pin_manual_with_snapshot(dag, &mut targets, cfg, &policy, rules, file_args, user_pins)
+        .await?;
     let target_ids: Vec<&str> = targets.iter().map(|(_, id)| id.as_str()).collect();
     let pool_size = sizing_for(cfg, None).pool_size;
     let config = ResourceConfig {
         pool_size,
         concurrency_groups: HashMap::new(),
     };
-    let mut exec_plan = match &cone {
-        Some(cone) => filter_plan_to_subgraph(
-            barca_compile::planner::plan_from_dag_narrowed(dag, &config, partition),
-            cone,
-        ),
-        None => plan_for_targets(dag, &target_ids, &config, command_label, partition),
+    let range_plan = by_window.is_some();
+    let mut exec_plan = if range_plan {
+        match &cone {
+            Some(cone) => filter_plan_to_subgraph(
+                barca_compile::planner::plan_from_dag_ranges_narrowed(dag, &config, partition),
+                cone,
+            ),
+            None => barca_compile::targets::plan_for_targets_ranges(
+                dag,
+                &target_ids,
+                &config,
+                command_label,
+                partition,
+            ),
+        }
+    } else {
+        match &cone {
+            Some(cone) => filter_plan_to_subgraph(
+                barca_compile::planner::plan_from_dag_narrowed(dag, &config, partition),
+                cone,
+            ),
+            None => plan_for_targets(dag, &target_ids, &config, command_label, partition),
+        }
+    };
+    let has_ranges = exec_plan
+        .phases
+        .iter()
+        .flat_map(|phase| &phase.streams)
+        .flat_map(|stream| &stream.steps)
+        .any(|step| step.partition_range.is_some());
+    let mut stream_bases = range_plan.then(|| stream::plan(dag, &exec_plan)).flatten();
+    if has_ranges && stream_bases.is_none() {
+        if let Some((_, stopped)) = &by_window {
+            stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Err(BarcaError::Other(
+            "static ranges require the held predictor for this plan".into(),
+        ));
+    }
+    let static_domains = match partition {
+        Some(selection) if range_plan => stream::StaticDomains::build(dag, &exec_plan, selection)?,
+        _ => stream::StaticDomains::default(),
     };
     let mut narrowing = match partition {
+        Some(selection) if range_plan => Some(selection.apply_ranges(
+            dag,
+            &mut exec_plan,
+            &target_ids,
+            |base, range| static_domains.range(base, range),
+        )?),
         Some(selection) => Some(selection.apply(dag, &mut exec_plan, &target_ids)?),
         None => None,
     };
+    if let Some(bases) = &mut stream_bases {
+        let planned: std::collections::HashSet<&str> = exec_plan.step_ids().collect();
+        bases.retain(|base| planned.contains(base.as_str()));
+    }
     if let Some(phases) = phases {
         *phases = exec_plan.phases.len();
     }
@@ -293,13 +472,16 @@ async fn explain_dag_inner(
     barca_store::text::trace_since("dry run: plan", t0);
 
     // With a server, the dry run is decided against its ledger: check the server (a dry run
-    // posts nothing) and ask once for every run hash known before anything runs. The ledger's
-    // answers are read through a cache reader, so the database is created if there is none.
+    // posts nothing). Held plans prefetch their known cone; windowed plans ask as each
+    // window is hashed. Answers are read through a cache reader, so the database is created
+    // if there is none.
     if let Some(ledger) = barca_store::ledger::attached(cfg) {
         ledger.prepare(cfg, false).await?;
-        ledger
-            .prefetch(crate::cache::cone_keys(dag, &exec_plan.phases))
-            .await?;
+        if by_window.is_none() {
+            ledger
+                .prefetch(crate::cache::cone_keys(dag, &exec_plan.phases))
+                .await?;
+        }
         barca_model::layout::ensure_env_dirs(&cfg.env)?;
         db::init_db(&cfg.db_path).await?;
     }
@@ -312,6 +494,7 @@ async fn explain_dag_inner(
 
     let mut state = DecideState::default();
     state.pinned = pinned;
+    state.use_pin_snapshot(user_pins.clone());
     // A dry run executes nothing, so it cannot know what a sensor will return. It predicts with
     // each sensor's last recorded output (#183); a consumer of a sensor with none is unknown.
     // A `Manual` asset it would refresh is predicted the same way (#548).
@@ -325,8 +508,24 @@ async fn explain_dag_inner(
             // A cutoff asset is not predicted: what reads it is decided by the bytes it wrote
             // when it is cached, and is unknown when it would run (`cutoff_pending`, #628).
             .filter(|id| crate::cache::folds_output(dag, id) && !crate::cache::is_cutoff(dag, id))
+            .filter(|id| {
+                !stream_bases
+                    .as_ref()
+                    .is_some_and(|bases| bases.contains(*id))
+            })
             .collect();
         state.sensor_outputs = db::last_output_hashes(cache, &sensors).await?;
+        if let Some(bases) = &stream_bases {
+            let sensors: Vec<&str> = bases
+                .iter()
+                .map(String::as_str)
+                .filter(|base| {
+                    dag.get_node(base)
+                        .is_some_and(|node| node.kind() == barca_model::NodeKind::Sensor)
+                })
+                .collect();
+            state.sensor_output_bases = db::output_hash_bases(cache, &sensors).await?;
+        }
     }
     let mut all_outputs: HashMap<String, OutputRef> = HashMap::new();
     // A sensor a `partitions_from(...)` reads for keys is predicted the same way: its consumers
@@ -371,11 +570,23 @@ async fn explain_dag_inner(
     let mut failed_below: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut poll_seconds = 0.0;
 
-    let user_pins: Vec<db::AssetPin> = match &cache {
-        Some(cache) => db::pins_on(cache.conn()).await?.into_values().collect(),
-        None => Vec::new(),
+    let mut streamed = match by_window {
+        Some((window, stopped)) => stream_bases.map(|bases| Streamed::new(bases, window, stopped)),
+        _ => None,
     };
+    if let Some(streamed) = streamed.as_mut() {
+        streamed.select(partition, static_domains);
+        if !rules.status {
+            streamed.prune_pins(&target_ids, user_pins.clone());
+        }
+    }
+    if let Some(streamed) = &streamed {
+        state.streamed = streamed.bases().clone();
+        state.uniform_refresh = !matches!(&policy, CachePolicy::RefreshSelective { names, .. }
+            if names.iter().any(|name| name.contains('[')));
+    }
     let mut prediction = Prediction {
+        stream: streamed.as_mut(),
         targets: &target_ids,
         user_pins: &user_pins,
         dag,
@@ -404,7 +615,17 @@ async fn explain_dag_inner(
         predict_phase(&mut prediction, phase).await?;
         barca_store::text::trace_since(&format!("dry run: phase {}", i + 1), tp);
     }
-    barca_store::text::trace_since("dry run: decided", t0);
+    // The keys this prediction holds one by one, and the windows it decided the others in:
+    // `scripts/perf-gate.py` reads this line.
+    barca_store::text::trace_since(
+        &format!(
+            "dry run: decided ({} keys held, {} windows, {} run hashes after a window)",
+            state.registered_steps(),
+            streamed.as_ref().map_or(0, |s| s.windows),
+            streamed.as_ref().map_or(0, |s| s.hashes)
+        ),
+        t0,
+    );
 
     // The outputs the command was asked for are read by whoever ran it.
     let returned = all_outputs
@@ -412,8 +633,18 @@ async fn explain_dag_inner(
         .filter(|(id, _)| requested.contains(recover::base_of(id)))
         .map(|(_, o)| o.path.clone())
         .collect();
-    recover::predict_recomputes(
-        returned,
+    let needs = Needs {
+        paths: returned,
+        all_of: requested
+            .iter()
+            .filter(|id| streamed.as_ref().is_some_and(|s| s.is_streamed(id)))
+            .cloned()
+            .collect(),
+        ..Needs::default()
+    };
+    predict_lost(
+        streamed.as_mut(),
+        needs,
         &mut cached_steps,
         &mut all_outputs,
         layout.as_ref(),
@@ -421,6 +652,7 @@ async fn explain_dag_inner(
         &mut steps,
         &mut summary,
         &state.pinned,
+        &user_pins,
     )
     .await?;
     // The memory estimates a run would admit its steps by (#1152), per node: the persisted
@@ -528,9 +760,58 @@ async fn explain_dag_inner(
     ))
 }
 
+/// [`recover::predict_recomputes`] of what `needs` names; with streamed nodes, their keys too
+/// ([`stream::recompute`]).
+#[allow(clippy::too_many_arguments)]
+async fn predict_lost(
+    streamed: Option<&mut Streamed>,
+    needs: Needs,
+    cached_steps: &mut recover::CachedSteps,
+    all_outputs: &mut HashMap<String, OutputRef>,
+    layout: Option<&ArtifactLayout>,
+    cache: Option<&crate::cache::CacheReader>,
+    steps: &mut [StepReport],
+    summary: &mut ExplainSummary,
+    pins: &HashMap<String, crate::freshness::Pin>,
+    user_pins: &barca_store::pins::Snapshot,
+) -> Result<(), BarcaError> {
+    match streamed {
+        Some(streamed) => {
+            stream::recompute(
+                streamed,
+                needs,
+                cached_steps,
+                all_outputs,
+                layout,
+                cache,
+                steps,
+                summary,
+                pins,
+                user_pins,
+            )
+            .await
+        }
+        None => {
+            recover::predict_recomputes(
+                needs.paths,
+                cached_steps,
+                all_outputs,
+                layout,
+                cache,
+                steps,
+                summary,
+                pins,
+            )
+            .await
+        }
+    }
+}
+
 struct Prediction<'a> {
+    /// The nodes decided a window of keys at a time, when the prediction does that.
+    stream: Option<&'a mut Streamed>,
     targets: &'a [&'a str],
-    user_pins: &'a [db::AssetPin],
+    user_pins: &'a barca_store::pins::Snapshot,
     dag: &'a Dag,
     policy: &'a CachePolicy,
     cache: Option<&'a crate::cache::CacheReader>,
@@ -575,8 +856,13 @@ async fn expand_prediction(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<Ph
         .into_iter()
         .map(|o| o.path.clone())
         .collect();
-    recover::predict_recomputes(
-        sources,
+    let needs = Needs {
+        paths: sources,
+        ..Needs::default()
+    };
+    predict_lost(
+        ctx.stream.as_deref_mut(),
+        needs,
         ctx.cached_steps,
         ctx.all_outputs,
         ctx.layout,
@@ -584,6 +870,7 @@ async fn expand_prediction(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<Ph
         ctx.steps,
         ctx.summary,
         &ctx.state.pinned,
+        ctx.user_pins,
     )
     .await?;
 
@@ -592,11 +879,18 @@ async fn expand_prediction(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<Ph
     let mut ready = phase.clone();
     for stream in &mut ready.streams {
         stream.steps.retain(|st| {
-            let missing_source = st.pending_partitions.values().find(|src| {
-                !ctx.all_outputs
-                    .keys()
-                    .any(|k| k.ends_with(&format!(":{src}")) || k.as_str() == src.as_str())
-            });
+            // Expansion visits dimensions by name too. Hash-map order must not choose a
+            // different diagnostic between the held and windowed predictions.
+            let missing_source = st
+                .pending_partitions
+                .iter()
+                .filter(|(_, src)| {
+                    !ctx.all_outputs
+                        .keys()
+                        .any(|k| k.ends_with(&format!(":{src}")) || k.as_str() == src.as_str())
+                })
+                .min_by_key(|(dimension, _)| *dimension)
+                .map(|(_, source)| source);
             match missing_source {
                 Some(src) => {
                     let base = st.step_id.base_id();
@@ -633,7 +927,7 @@ async fn predict_steps(
         phase_ref
     } else {
         pruned = phase_ref.clone();
-        barca_store::pins::prune_expanded_inputs(ctx.dag, &mut pruned, ctx.targets, ctx.user_pins);
+        barca_store::pins::prune_expanded_inputs(ctx.dag, &mut pruned, ctx.targets, ctx.user_pins)?;
         &pruned
     };
     ctx.state.register_phase(phase_ref);
@@ -644,30 +938,66 @@ async fn predict_steps(
     }
     let mut to_run = Vec::new();
     for (_, step) in in_dependency_order(ctx.dag, phase_ref) {
-        let base = step.step_id.base_id();
-        let up_base = |up: &str| up.split('[').next().unwrap_or(up).to_string();
-        let unknown_dep = step
-            .inputs
-            .values()
-            .find(|up| ctx.unknown_ids.get(&up_base(up)) == Some(&"partitions_unknown"));
-        if let Some(up) = unknown_dep {
-            ctx.steps.push(unknown_report(
-                ctx.dag,
-                base,
-                "partitions_unknown",
-                format!(
-                    "depends on '{}', whose partitions are not known until it runs",
-                    short_name(up)
-                ),
-            ));
-            ctx.unknown_ids
-                .insert(base.to_string(), "partitions_unknown");
-            ctx.summary.unknown += 1;
-            continue;
-        }
+        predict_step(ctx, step, &mut to_run).await?;
+    }
 
-        // Sensors this step reads, and whether the dry run knows their output.
-        let read_sensors = sensor_inputs(ctx.dag, step);
+    Ok(to_run)
+}
+
+/// The base id of an input (`pipeline.py:a[k=x]` is `pipeline.py:a`).
+fn up_base(up: &str) -> String {
+    up.split('[').next().unwrap_or(up).to_string()
+}
+
+/// A step below a node whose partitions are not known is not known either: reported so, and
+/// `true`. The node named is the least such input, so two predictions name the same one.
+fn partitions_unknown_above(
+    ctx: &mut Prediction<'_>,
+    base: &str,
+    step: &barca_compile::planner::StreamStep,
+) -> bool {
+    let unknown_dep = step
+        .inputs
+        .values()
+        .filter(|up| ctx.unknown_ids.get(&up_base(up)) == Some(&"partitions_unknown"))
+        .min();
+    let Some(up) = unknown_dep else {
+        return false;
+    };
+    ctx.steps.push(unknown_report(
+        ctx.dag,
+        base,
+        "partitions_unknown",
+        format!(
+            "depends on '{}', whose partitions are not known until it runs",
+            short_name(up)
+        ),
+    ));
+    ctx.unknown_ids
+        .insert(base.to_string(), "partitions_unknown");
+    ctx.summary.unknown += 1;
+    true
+}
+
+/// What a prediction cannot tell of a step before it is decided: what it reads whose value
+/// is not known. Each names the least input it applies to.
+struct Above {
+    /// A sensor it reads that has no recorded output.
+    missing_sensor: Option<String>,
+    /// An input whose own run hash is not known.
+    hash_unknown_dep: Option<String>,
+    /// An input that is (or depends on) a cutoff asset that would run, and that asset
+    /// (short names).
+    cutoff_dep: Option<(String, String)>,
+}
+
+impl Above {
+    fn of(
+        ctx: &Prediction<'_>,
+        base: &str,
+        step: &barca_compile::planner::StreamStep,
+        read_sensors: &[&str],
+    ) -> Self {
         // A node read as it is (a `Manual` or pinned one) is not hashed from its sensors: one
         // with no recorded output leaves nothing unknown. A run does not even plan the
         // sensors above a pinned asset.
@@ -679,54 +1009,41 @@ async fn predict_steps(
         let hash_unknown_dep = step
             .inputs
             .values()
-            .find(|up| ctx.hash_unknown.contains(&up_base(up)))
+            .filter(|up| ctx.hash_unknown.contains(&up_base(up)))
+            .min()
             .cloned();
-        // The first input that is (or depends on) a cutoff asset that would run, and that
-        // asset (short names).
-        let cutoff_dep = step.inputs.values().find_map(|up| {
-            let up = up_base(up);
-            ctx.cutoff_unknown
-                .get(&up)
-                .map(|root| (short_name(&up).to_string(), root.clone()))
-        });
+        let cutoff_dep = step
+            .inputs
+            .values()
+            .map(|up| up_base(up))
+            .filter(|up| ctx.cutoff_unknown.contains_key(up))
+            .min()
+            .map(|up| {
+                let root = ctx.cutoff_unknown[&up].clone();
+                (short_name(&up).to_string(), root)
+            });
+        Above {
+            missing_sensor,
+            hash_unknown_dep,
+            cutoff_dep,
+        }
+    }
 
-        let (step, decision) = decide_step(ctx.dag, ctx.policy, ctx.cache, ctx.state, step).await?;
-        // The status prediction: a `Manual` or pinned node is decided on its own, and what
-        // reads it is decided against the result a run reads (#985). So nothing this node's
-        // own prediction cannot tell (a sensor with no output, a cutoff asset that would run)
-        // passes to its readers.
-        let read_as_is = match ctx.held.as_deref_mut() {
-            Some(held) => {
-                let found = crate::cache::read_as_held(
-                    ctx.dag,
-                    ctx.cache,
-                    ctx.state,
-                    &step,
-                    &decision,
-                    ctx.user_pins,
-                )
-                .await;
-                if let Some(found) = found {
-                    held.insert(base.to_string(), found);
-                }
-                found.is_some()
-            }
-            None => false,
-        };
-        // Forced to run whatever the cache holds (task, sensor, refresh).
-        let forced = matches!(
-            &decision,
-            Decision::Run(reason) if *reason != RunReason::NotMaterialized
-        ) || matches!(
-            &decision,
-            Decision::Partitioned {
-                refresh: Some(_),
-                ..
-            }
-        );
+    /// Records what the step passes to its readers (unless it is `read_as_is`), and, unless
+    /// it is `forced` to run whatever the cache holds, reports its `keys` unknown: `true`
+    /// then, and the step is decided no further.
+    fn reported(
+        &self,
+        ctx: &mut Prediction<'_>,
+        base: &str,
+        read_as_is: bool,
+        forced: bool,
+        keys: usize,
+    ) -> bool {
+        let (missing_sensor, hash_unknown_dep) = (&self.missing_sensor, &self.hash_unknown_dep);
         if missing_sensor.is_some() || hash_unknown_dep.is_some() {
             // Under `--poll-sensors`: the sensor was evaluated and failed, here or above.
-            let failed = match (&missing_sensor, &hash_unknown_dep) {
+            let failed = match (missing_sensor, hash_unknown_dep) {
                 (Some(s), _) => ctx.evaluated.get(s).is_some_and(|e| e.error.is_some()),
                 (None, Some(up)) => ctx.failed_below.contains(&up_base(up)),
                 (None, None) => false,
@@ -740,7 +1057,7 @@ async fn predict_steps(
             // Refresh bypasses the cache, not a failed prerequisite. A failed evaluated
             // sensor prevents this computation even when it was explicitly requested.
             if !forced || failed {
-                let detail = match (&missing_sensor, &hash_unknown_dep) {
+                let detail = match (missing_sensor, hash_unknown_dep) {
                     (Some(s), _) if failed => format!(
                         "reads sensor '{}', which failed when it was evaluated: a run would \
                          stop there",
@@ -774,13 +1091,13 @@ async fn predict_steps(
                         .push(unknown_report(ctx.dag, base, reason, detail));
                 }
                 ctx.unknown_ids.insert(base.to_string(), reason);
-                ctx.summary.unknown += step.partition_keys.len().max(1);
-                continue;
+                ctx.summary.unknown += keys.max(1);
+                return true;
             }
         }
         // It reads a cutoff asset that would run, or depends on one (#628): whether it runs
         // depends on the bytes that asset writes, which only running it tells.
-        if let Some((up, root)) = cutoff_dep {
+        if let Some((up, root)) = &self.cutoff_dep {
             if !read_as_is {
                 ctx.cutoff_unknown.insert(base.to_string(), root.clone());
             }
@@ -801,220 +1118,302 @@ async fn predict_steps(
                         .push(unknown_report(ctx.dag, base, "cutoff_pending", detail));
                 }
                 ctx.unknown_ids.insert(base.to_string(), "cutoff_pending");
-                ctx.summary.unknown += step.partition_keys.len().max(1);
-                continue;
+                ctx.summary.unknown += keys.max(1);
+                return true;
             }
         }
-        // A cutoff asset that would run: what reads it is unknown until it has (#628).
-        let runs_any = match &decision {
-            Decision::Run(_) => true,
-            Decision::Partitioned { missing, .. } => !missing.is_empty(),
-            Decision::Cached { .. } => false,
-        };
-        if runs_any && !read_as_is && crate::cache::is_cutoff(ctx.dag, base) {
-            ctx.cutoff_unknown
-                .insert(base.to_string(), short_name(base).to_string());
-        }
+        false
+    }
+}
 
-        let mut report = report_for(ctx.dag, &step, &decision, true);
-        // What changed since the last success (#558): the step, or its first key that runs.
-        let missed = match &decision {
-            Decision::Run(RunReason::NotMaterialized) if step.partition_keys.is_empty() => {
-                Some(step.step_id.display())
+/// Decide one step as planned (a node, or a chunk of a partitioned node's keys) and report
+/// it. A step that would run joins `to_run`.
+async fn predict_step(
+    ctx: &mut Prediction<'_>,
+    step: &barca_compile::planner::StreamStep,
+    to_run: &mut Vec<barca_compile::planner::StreamStep>,
+) -> Result<(), BarcaError> {
+    let base = step.step_id.base_id();
+    if partitions_unknown_above(ctx, base, step) {
+        return Ok(());
+    }
+
+    // Sensors this step reads, and whether the dry run knows their output.
+    let read_sensors = sensor_inputs(ctx.dag, step);
+    // A node read as it is (a `Manual` or pinned one) is not hashed from its sensors: one
+    // with no recorded output leaves nothing unknown. A run does not even plan the
+    // sensors above a pinned asset.
+    let above = Above::of(ctx, base, step, &read_sensors);
+
+    let (step, decision) = decide_step(ctx.dag, ctx.policy, ctx.cache, ctx.state, step).await?;
+    // The status prediction: a `Manual` or pinned node is decided on its own, and what
+    // reads it is decided against the result a run reads (#985). So nothing this node's
+    // own prediction cannot tell (a sensor with no output, a cutoff asset that would run)
+    // passes to its readers.
+    let read_as_is = match ctx.held.as_deref_mut() {
+        Some(held) => {
+            let found = crate::cache::read_as_held(
+                ctx.dag,
+                ctx.cache,
+                ctx.state,
+                &step,
+                &decision,
+                ctx.user_pins,
+            )
+            .await?;
+            if let Some(found) = found {
+                held.insert(base.to_string(), found);
             }
-            Decision::Partitioned { missing, .. } => {
-                missing.first().map(|k| k.display_id(&step.step_id.base))
-            }
-            _ => None,
-        };
-        if let Some(id) = missed
-            && let Some(changed) =
+            found.is_some()
+        }
+        None => false,
+    };
+    // Forced to run whatever the cache holds (task, sensor, refresh).
+    let forced = matches!(
+        &decision,
+        Decision::Run(reason) if *reason != RunReason::NotMaterialized
+    ) || matches!(
+        &decision,
+        Decision::Partitioned {
+            refresh: Some(_),
+            ..
+        }
+    );
+    if above.reported(ctx, base, read_as_is, forced, step.partition_keys.len()) {
+        return Ok(());
+    }
+    // A cutoff asset that would run: what reads it is unknown until it has (#628).
+    let runs_any = match &decision {
+        Decision::Run(_) => true,
+        Decision::Partitioned { missing, .. } => !missing.is_empty(),
+        Decision::Cached { .. } => false,
+    };
+    if runs_any && !read_as_is && crate::cache::is_cutoff(ctx.dag, base) {
+        ctx.cutoff_unknown
+            .insert(base.to_string(), short_name(base).to_string());
+    }
+
+    let mut report = report_for(ctx.dag, &step, &decision, true);
+    // What changed since the last success (#558): the step, or its first key that runs.
+    let missed = match &decision {
+        Decision::Run(RunReason::NotMaterialized) if step.partition_keys.is_empty() => {
+            Some(step.step_id.display())
+        }
+        Decision::Partitioned { missing, .. } => {
+            missing.first().map(|k| k.display_id(&step.step_id.base))
+        }
+        _ => None,
+    };
+    if let Some(id) = missed
+        && let Some(changed) =
+            crate::changes::since_last_success(ctx.cache, ctx.dag, ctx.state, &id).await
+    {
+        report.detail = Some(format!("changed: {}", crate::changes::summary(&changed)));
+        report.changed = Some(changed);
+    }
+    // And per key, for the keys the report previews: a changed value of a dict
+    // `partitions_from` source, a new key (none), an edited upstream key.
+    if let (Decision::Partitioned { missing, .. }, Some(summary)) =
+        (&decision, report.partitions.as_mut())
+    {
+        let mut per_key = std::collections::BTreeMap::new();
+        for pk in missing
+            .iter()
+            .filter(|k| summary.will_run_keys.contains(&k.suffix()))
+        {
+            let id = pk.display_id(&step.step_id.base);
+            if let Some(changed) =
                 crate::changes::since_last_success(ctx.cache, ctx.dag, ctx.state, &id).await
-        {
-            report.detail = Some(format!("changed: {}", crate::changes::summary(&changed)));
-            report.changed = Some(changed);
-        }
-        // And per key, for the keys the report previews: a changed value of a dict
-        // `partitions_from` source, a new key (none), an edited upstream key.
-        if let (Decision::Partitioned { missing, .. }, Some(summary)) =
-            (&decision, report.partitions.as_mut())
-        {
-            let mut per_key = std::collections::BTreeMap::new();
-            for pk in missing
-                .iter()
-                .filter(|k| summary.will_run_keys.contains(&k.suffix()))
             {
-                let id = pk.display_id(&step.step_id.base);
-                if let Some(changed) =
-                    crate::changes::since_last_success(ctx.cache, ctx.dag, ctx.state, &id).await
-                {
-                    per_key.insert(pk.suffix(), changed);
-                }
-            }
-            // The step's own `changed`: its first key that ran before, when the first key
-            // that runs is new.
-            if report.changed.is_none()
-                && let Some(changed) = per_key.values().next()
-            {
-                report.changed = Some(changed.clone());
-                if !forced {
-                    report.detail = Some(format!("changed: {}", crate::changes::summary(changed)));
-                }
-            }
-            if !per_key.is_empty() {
-                summary.changed = Some(per_key);
+                per_key.insert(pk.suffix(), changed);
             }
         }
-        // (Not for an asset pinned with `barca pin`: its sensors decide nothing about it.)
-        let user_pinned = ctx
-            .state
-            .pinned
-            .get(base)
-            .is_some_and(|pin| pin.user.is_some());
-        if !forced && !read_sensors.is_empty() && !user_pinned {
-            let note = read_sensors
-                .iter()
-                .map(|s| match ctx.evaluated.get(*s) {
-                    Some(e) if e.changed => format!(
-                        "sensor '{}' was evaluated: its value changed since its last run",
-                        short_name(s)
-                    ),
-                    Some(_) => format!(
-                        "sensor '{}' was evaluated: the same value as its last run",
-                        short_name(s)
-                    ),
-                    None => format!(
-                        "assumes sensor '{}' returns the same value as its last run",
-                        short_name(s)
-                    ),
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            report.detail = Some(match report.detail.take() {
-                Some(d) => format!("{d}; {note}"),
-                None => note,
-            });
+        // The step's own `changed`: its first key that ran before, when the first key
+        // that runs is new.
+        if report.changed.is_none()
+            && let Some(changed) = per_key.values().next()
+        {
+            report.changed = Some(changed.clone());
+            if !forced {
+                report.detail = Some(format!("changed: {}", crate::changes::summary(changed)));
+            }
         }
-        ctx.steps.push(report);
-        match decision {
-            Decision::Run(_) => {
-                ctx.summary.will_run += step.partition_keys.len().max(1);
-                if !step.partition_keys.is_empty() {
-                    ctx.state
-                        .will_run
-                        .entry(step.step_id.base.to_string())
-                        .or_default()
-                        .extend(
-                            step.partition_keys
-                                .iter()
-                                .map(|k| k.display_id(&step.step_id.base)),
-                        );
-                }
-                to_run.push(step);
+        if !per_key.is_empty() {
+            summary.changed = Some(per_key);
+        }
+    }
+    // (Not for an asset pinned with `barca pin`: its sensors decide nothing about it.)
+    let user_pinned = ctx
+        .state
+        .pinned
+        .get(base)
+        .is_some_and(|pin| pin.user.is_some());
+    if !forced && !read_sensors.is_empty() && !user_pinned {
+        let note = sensor_note(ctx.evaluated, &read_sensors);
+        report.detail = Some(match report.detail.take() {
+            Some(d) => format!("{d}; {note}"),
+            None => note,
+        });
+    }
+    ctx.steps.push(report);
+    match decision {
+        Decision::Run(_) => {
+            ctx.summary.will_run += step.partition_keys.len().max(1);
+            if !step.partition_keys.is_empty() {
+                ctx.state
+                    .will_run
+                    .entry(step.step_id.base.to_string())
+                    .or_default()
+                    .extend(
+                        step.partition_keys
+                            .iter()
+                            .map(|k| k.display_id(&step.step_id.base)),
+                    );
             }
-            Decision::Cached { oref, held, .. } => {
-                ctx.summary.cached += 1;
-                ctx.all_outputs.insert(step.step_id.display(), oref);
-                if !matches!(
-                    held,
-                    Some(
-                        crate::cache::Held::Manual { .. }
-                            | crate::cache::Held::Pinned
-                            | crate::cache::Held::Paused
-                    )
-                ) {
-                    ctx.cached_steps.remember(step);
-                }
+            to_run.push(step);
+        }
+        Decision::Cached { oref, held, .. } => {
+            ctx.summary.cached += 1;
+            ctx.all_outputs.insert(step.step_id.display(), oref);
+            if !matches!(
+                held,
+                Some(
+                    crate::cache::Held::Manual { .. }
+                        | crate::cache::Held::Pinned
+                        | crate::cache::Held::Paused
+                )
+            ) {
+                ctx.cached_steps.remember(step);
             }
-            Decision::Partitioned {
-                cached, missing, ..
-            } => {
-                ctx.summary.cached += cached.len();
-                ctx.summary.will_run += missing.len();
-                let any_cached = !cached.is_empty();
-                for (pdisplay, oref) in cached {
-                    ctx.all_outputs.insert(pdisplay, oref);
-                }
-                if !missing.is_empty() {
-                    ctx.state
-                        .will_run
-                        .entry(step.step_id.base.to_string())
-                        .or_default()
-                        .extend(missing.iter().map(|k| k.display_id(&step.step_id.base)));
-                    // Its run hashes, for the keys that run only; not a copy of every key.
-                    let mut partial = step.with_keys(missing);
-                    partial.run_hashes = partial
-                        .partition_keys
-                        .iter()
-                        .filter_map(|k| {
-                            let id = k.display_id(&step.step_id.base);
-                            step.run_hashes.get(&id).map(|h| (id, h.clone()))
-                        })
-                        .collect();
-                    to_run.push(partial);
-                }
-                if any_cached {
-                    ctx.cached_steps.remember(step);
-                }
+        }
+        Decision::Partitioned {
+            cached, missing, ..
+        } => {
+            ctx.summary.cached += cached.len();
+            ctx.summary.will_run += missing.len();
+            let any_cached = !cached.is_empty();
+            for (pdisplay, oref) in cached {
+                ctx.all_outputs.insert(pdisplay, oref);
+            }
+            if !missing.is_empty() {
+                ctx.state
+                    .will_run
+                    .entry(step.step_id.base.to_string())
+                    .or_default()
+                    .extend(missing.iter().map(|k| k.display_id(&step.step_id.base)));
+                // Its run hashes, for the keys that run only; not a copy of every key.
+                let mut partial = step.with_keys(missing);
+                partial.run_hashes = partial
+                    .partition_keys
+                    .iter()
+                    .filter_map(|k| {
+                        let id = k.display_id(&step.step_id.base);
+                        step.run_hashes.get(&id).map(|h| (id, h.clone()))
+                    })
+                    .collect();
+                to_run.push(partial);
+            }
+            if any_cached {
+                ctx.cached_steps.remember(step);
             }
         }
     }
-
-    Ok(to_run)
+    Ok(())
 }
 
 async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), BarcaError> {
     let ready = expand_prediction(ctx, phase).await?;
-    let expansion = dispatch::expand_pending_partitions_filtered(
-        ctx.dag,
-        &ready,
-        ctx.all_outputs,
-        ctx.pool_size,
-        |_, dim, source| {
-            dispatch::selected_source(
-                ctx.all_outputs,
-                ctx.narrowing.as_ref().map(|n| &n.selection),
-                dim,
-                source,
-            )
-        },
-        |_, dims| {
-            if let Some(narrowing) = ctx.narrowing.as_ref() {
-                narrowing.selection.prefilter(dims);
-            }
-        },
-    );
-    for (base, message) in expansion.failures {
-        ctx.steps.push(unknown_report(
+    let pending = ready
+        .streams
+        .iter()
+        .flat_map(|s| &s.steps)
+        .any(|st| !st.pending_partitions.is_empty() || st.partition_range.is_some());
+    let to_run = if ctx.stream.is_some() && pending {
+        predict_streamed(ctx, &ready).await?
+    } else {
+        let expansion = dispatch::expand_pending_partitions_filtered(
             ctx.dag,
-            &base,
-            "partitions_unknown",
-            message,
-        ));
-        ctx.unknown_ids.insert(base, "partitions_unknown");
-        ctx.summary.unknown += 1;
-    }
-    let mut expanded = expansion.phase;
-    if let (Some(narrowing), Some(phase)) = (ctx.narrowing.as_deref_mut(), expanded.as_mut()) {
-        narrowing.narrow_projected(phase, &expansion.key_counts);
-    }
-    let phase_ref = expanded.as_ref().unwrap_or(&ready);
+            &ready,
+            ctx.all_outputs,
+            ctx.pool_size,
+            |_, dim, source| {
+                dispatch::selected_source(
+                    ctx.all_outputs,
+                    ctx.narrowing.as_ref().map(|n| &n.selection),
+                    dim,
+                    source,
+                )
+            },
+            |_, dims| {
+                if let Some(narrowing) = ctx.narrowing.as_ref() {
+                    narrowing.selection.prefilter(dims);
+                }
+            },
+        );
+        for (base, message) in expansion.failures {
+            ctx.steps.push(unknown_report(
+                ctx.dag,
+                &base,
+                "partitions_unknown",
+                message,
+            ));
+            ctx.unknown_ids.insert(base, "partitions_unknown");
+            ctx.summary.unknown += 1;
+        }
+        let mut expanded = expansion.phase;
+        if let (Some(narrowing), Some(phase)) = (ctx.narrowing.as_deref_mut(), expanded.as_mut()) {
+            narrowing.narrow_projected(phase, &expansion.key_counts);
+        }
+        let phase_ref = expanded.as_ref().unwrap_or(&ready);
+        // A step that reads a streamed node whole (a `collect()`) is hashed against every
+        // key of it.
+        if let Some(streamed) = ctx.stream.as_deref_mut() {
+            streamed.hold_all(ctx.state, phase_ref.streams.iter().flat_map(|s| &s.steps))?;
+        }
+        let to_run = predict_steps(ctx, phase_ref).await?;
+        if let Some(streamed) = ctx.stream.as_deref_mut() {
+            streamed.release_all(ctx.state);
+        }
+        to_run
+    };
     // The steps of this phase that would execute: what they read has to be there.
-
-    let to_run = predict_steps(ctx, phase_ref).await?;
     if let Some(poll) = ctx.poll {
         evaluate_sensors(ctx, poll, &to_run).await?;
+        poll_streamed_sensors(ctx, poll).await?;
     }
     let running = Phase {
-        reason: phase_ref.reason.clone(),
+        reason: ready.reason.clone(),
         streams: vec![barca_compile::planner::WorkerStream {
             stream_id: "dry-run".to_string(),
             steps: to_run,
         }],
     };
-    let inputs = recover::input_paths(&dispatch::build_provided_inputs(&running, ctx.all_outputs));
-    recover::predict_recomputes(
-        inputs,
+    let mut needs = match ctx.stream.as_deref_mut() {
+        Some(streamed) => streamed.take_needs(ctx.all_outputs),
+        None => Needs::default(),
+    };
+    needs
+        .paths
+        .extend(recover::input_paths(&dispatch::build_provided_inputs(
+            &running,
+            ctx.all_outputs,
+        )));
+    if let Some(streamed) = ctx.stream.as_deref() {
+        let steps = || running.streams.iter().flat_map(|s| &s.steps);
+        needs
+            .in_phase
+            .extend(steps().map(|st| st.step_id.base_id().to_string()));
+        // A step that runs and reads a streamed node whole reads every cached key of it.
+        for up in steps().flat_map(|st| st.inputs.values()) {
+            let up = recover::base_of(up);
+            if streamed.is_streamed(up) && !needs.in_phase.contains(up) {
+                needs.all_of.push(up.to_string());
+            }
+        }
+    }
+    predict_lost(
+        ctx.stream.as_deref_mut(),
+        needs,
         ctx.cached_steps,
         ctx.all_outputs,
         ctx.layout,
@@ -1022,15 +1421,402 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
         ctx.steps,
         ctx.summary,
         &ctx.state.pinned,
+        ctx.user_pins,
     )
     .await?;
     Ok(())
+}
+
+/// [`predict_steps`] of a phase with streamed nodes: their keys are read from their sources
+/// and decided a window at a time, in the order an expansion of the phase gives its steps.
+async fn predict_streamed(
+    ctx: &mut Prediction<'_>,
+    ready: &Phase,
+) -> Result<Vec<barca_compile::planner::StreamStep>, BarcaError> {
+    let Some(streamed) = ctx.stream.take() else {
+        return Ok(Vec::new());
+    };
+    let result = predict_streamed_with(ctx, streamed, ready).await;
+    ctx.stream = Some(streamed);
+    result
+}
+
+async fn predict_streamed_with(
+    ctx: &mut Prediction<'_>,
+    streamed: &mut Streamed,
+    ready: &Phase,
+) -> Result<Vec<barca_compile::planner::StreamStep>, BarcaError> {
+    let mut expanded: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for step in ready.streams.iter().flat_map(|s| &s.steps) {
+        let base = step.step_id.base_id();
+        if !streamed.is_streamed(base) || !seen.insert(base) {
+            continue;
+        }
+        match streamed.expand(ctx.dag, step, ctx.all_outputs)? {
+            Ok(()) => {
+                if let Some(narrowing) = ctx.narrowing.as_deref_mut()
+                    && let Some((selected, total)) = streamed.counts(base)
+                {
+                    narrowing.counted_domain(base, selected, total);
+                }
+                if streamed.omit_empty_selection(base) {
+                    ctx.state.streamed.remove(base);
+                }
+                expanded.push(base.to_string());
+            }
+            Err(message) => {
+                ctx.steps
+                    .push(unknown_report(ctx.dag, base, "partitions_unknown", message));
+                ctx.unknown_ids
+                    .insert(base.to_string(), "partitions_unknown");
+                ctx.summary.unknown += 1;
+            }
+        }
+    }
+    let items = streamed.order(ctx.dag, ready, &expanded, ctx.pool_size)?;
+    // The steps planned with their keys are registered as an expanded phase's are.
+    let planned = items.iter().filter_map(|item| match item {
+        Item::Step(step) => Some(*step),
+        Item::Chunk { .. } => None,
+    });
+    streamed.hold_all(ctx.state, planned.clone())?;
+    ctx.state.register_steps(planned);
+    let mut to_run = Vec::new();
+    for item in &items {
+        match item {
+            Item::Step(step) => predict_step(ctx, step, &mut to_run).await?,
+            Item::Chunk {
+                base,
+                range,
+                pinned,
+            } => predict_chunk(ctx, streamed, base, range.clone(), *pinned).await?,
+        }
+    }
+    streamed.release_all(ctx.state);
+    streamed.decided(expanded);
+    Ok(to_run)
+}
+
+/// What the windows of one chunk of a streamed node's keys add up to: what
+/// [`crate::cache::Decision`] says of the chunk decided at once, in counts.
+#[derive(Default)]
+struct ChunkDecision {
+    /// Every key runs whatever the cache holds, and why (a task; an input unknown).
+    run: Option<RunReason>,
+    counts: crate::cache::PartitionCounts,
+    cutoff_stopped: bool,
+    /// The least of the keys that run, as many as a report lists.
+    listed: Vec<String>,
+    /// What changed since the last success of the chunk's first key that runs; `None` until
+    /// a key runs.
+    first: Option<Option<Vec<String>>>,
+    /// The same for each listed key that has an earlier success.
+    changed: std::collections::BTreeMap<String, Vec<String>>,
+    /// The positions of the keys that run.
+    runs: stream::Bits,
+}
+
+/// [`predict_step`] of one chunk of a streamed node (`range` of its keys): each window of it
+/// is decided as a step is, and the chunk is reported from what the windows add up to.
+async fn predict_chunk(
+    ctx: &mut Prediction<'_>,
+    streamed: &mut Streamed,
+    base: &str,
+    range: std::ops::Range<usize>,
+    pinned: bool,
+) -> Result<(), BarcaError> {
+    let Some(node) = streamed.node(base) else {
+        return Err(streamed.stop("a chunk of a node whose keys were not read"));
+    };
+    // The node's step with no key: what does not depend on the keys reads this.
+    let mut probe = node.window_step(range.start..range.start)?;
+    if pinned {
+        probe.inputs.clear();
+    }
+    if partitions_unknown_above(ctx, base, &probe) {
+        return Ok(());
+    }
+    // Empty domains return before selector validation in the full-held decider too.
+    if node.len() > 0 {
+        ctx.state
+            .validate_indexed_refresh(base, ctx.policy, |selected| {
+                node.matches_selection(selected)
+            })?;
+    }
+    let read_sensors = sensor_inputs(ctx.dag, &probe);
+    let above = Above::of(ctx, base, &probe, &read_sensors);
+    // A forced refresh is reported even when an upstream cutoff's future bytes are unknown.
+    // Its change evidence is still computed, as in the full-domain predictor.
+
+    let mut found = ChunkDecision {
+        runs: streamed.positions(range.end)?,
+        ..Default::default()
+    };
+    let mut start = range.start;
+    loop {
+        let window = start..(start + streamed.window()).min(range.end);
+        start = window.end;
+        if !pinned {
+            streamed.hold_inputs(ctx.state, base, window.clone())?;
+        }
+        let mut step = match streamed.node(base) {
+            Some(node) => node.window_step(window.clone())?,
+            None => return Err(streamed.stop("a chunk of a node whose keys were not read")),
+        };
+        if pinned {
+            step.inputs.clear();
+        }
+        if crate::cache::folds_output(ctx.dag, base)
+            && !crate::cache::is_cutoff(ctx.dag, base)
+            && let Some(cache) = ctx.cache
+        {
+            let ids: Vec<String> = step
+                .partition_keys
+                .iter()
+                .map(|key| key.display_id(base))
+                .collect();
+            ctx.state
+                .sensor_outputs
+                .extend(db::output_hashes_for(cache, &ids).await?);
+        }
+        let (step, decision) =
+            decide_step(ctx.dag, ctx.policy, ctx.cache, ctx.state, &step).await?;
+        match decision {
+            Decision::Run(reason) => {
+                found.counts.missing += window.len();
+                found.listed = barca_store::results::key_preview(
+                    std::mem::take(&mut found.listed)
+                        .into_iter()
+                        .chain(step.partition_keys.iter().map(|k| k.suffix())),
+                );
+                for i in window.clone() {
+                    found.runs.set(i)?;
+                }
+                found.run.get_or_insert(reason);
+            }
+            Decision::Partitioned {
+                cached,
+                missing,
+                refresh,
+                cutoff_stopped,
+                refreshed,
+                stale_root,
+            } => {
+                found.cutoff_stopped |= cutoff_stopped;
+                if found.counts.refresh.is_none() {
+                    found.counts.refresh = refresh;
+                }
+                found.counts.refreshed |= refreshed;
+                if found.counts.stale_root.is_none() {
+                    found.counts.stale_root = stale_root;
+                }
+                found.counts.cached += cached.len();
+                found.counts.missing += missing.len();
+                let before = std::mem::take(&mut found.listed);
+                found.listed = barca_store::results::key_preview(
+                    before.into_iter().chain(missing.iter().map(|k| k.suffix())),
+                );
+                if !missing.is_empty() {
+                    // What changed is told from a key's display id read back
+                    // ([`crate::changes`]), and a key the id does not read back as itself
+                    // (one ending in `]`, say) may read another aligned key or every input
+                    // key. Indexed components preserve that rule outside the window.
+                    let read_back = |pk: &barca_model::PartitionKey| {
+                        let id = pk.display_id(&step.step_id.base);
+                        let parsed = barca_model::StepId::parse(&id);
+                        parsed.base_id() == base && parsed.partition.suffix() == pk.suffix()
+                    };
+                    if found.first.is_none() {
+                        let id = missing[0].display_id(&step.step_id.base);
+                        found.first = Some(if read_back(&missing[0]) {
+                            crate::changes::since_last_success(ctx.cache, ctx.dag, ctx.state, &id)
+                                .await
+                        } else {
+                            let current =
+                                streamed.explanation_components(ctx.dag, ctx.state, base, &id)?;
+                            crate::changes::since_last_success_components(ctx.cache, &id, || {
+                                current
+                            })
+                            .await
+                        });
+                    }
+                    for pk in &missing {
+                        let suffix = pk.suffix();
+                        if !found.listed.contains(&suffix) {
+                            continue;
+                        }
+                        let id = pk.display_id(&step.step_id.base);
+                        let changed = if read_back(pk) {
+                            crate::changes::since_last_success(ctx.cache, ctx.dag, ctx.state, &id)
+                                .await
+                        } else {
+                            let current =
+                                streamed.explanation_components(ctx.dag, ctx.state, base, &id)?;
+                            crate::changes::since_last_success_components(ctx.cache, &id, || {
+                                current
+                            })
+                            .await
+                        };
+                        if let Some(changed) = changed {
+                            found.changed.insert(suffix, changed);
+                        }
+                    }
+                    let listed = &found.listed;
+                    found.changed.retain(|key, _| listed.contains(key));
+                }
+                // The keys that run, by position: the window's keys are in order.
+                let mut at = window.clone();
+                for pk in &missing {
+                    let suffix = pk.suffix();
+                    let node = streamed.node(base);
+                    let mut position = None;
+                    for i in at.by_ref() {
+                        if let Some(node) = node
+                            && node.suffix(i)? == suffix
+                        {
+                            position = Some(i);
+                            break;
+                        }
+                    }
+                    match position {
+                        Some(i) => {
+                            found.runs.set(i)?;
+                        }
+                        None => return Err(streamed.stop("a key that is not of its window")),
+                    }
+                }
+            }
+            // A result held as it is must not enter the partition-window path.
+            _ => return Err(streamed.stop("a decision a window does not add up")),
+        }
+        streamed.release(ctx.state, base, window, &step)?;
+        if start >= range.end {
+            break;
+        }
+    }
+
+    let keys = range.len();
+    // Forced to run whatever the cache holds (a task or a refresh).
+    let forced = matches!(&found.run, Some(reason) if *reason != RunReason::NotMaterialized)
+        || found.counts.refresh.is_some();
+    if above.reported(ctx, base, false, forced, keys) {
+        return Ok(());
+    }
+
+    if found.counts.missing > 0 && crate::cache::is_cutoff(ctx.dag, base) {
+        ctx.cutoff_unknown
+            .insert(base.to_owned(), short_name(base).to_owned());
+    }
+
+    let mut report = crate::cache::report_for_keys(
+        ctx.dag,
+        &probe,
+        found.run.as_ref(),
+        &found.counts,
+        found.listed,
+    );
+    if found.cutoff_stopped && found.counts.missing == 0 && !found.counts.refreshed {
+        report.detail = Some("unchanged cutoff bytes: refresh propagation stopped".to_owned());
+    }
+    if let Some(Some(changed)) = found.first {
+        report.detail = Some(format!("changed: {}", crate::changes::summary(&changed)));
+        report.changed = Some(changed);
+    }
+    if found.run.is_none()
+        && let Some(summary) = report.partitions.as_mut()
+    {
+        let per_key = found.changed;
+        if report.changed.is_none()
+            && let Some(changed) = per_key.values().next()
+        {
+            report.changed = Some(changed.clone());
+            if !forced {
+                report.detail = Some(format!("changed: {}", crate::changes::summary(changed)));
+            }
+        }
+        if !per_key.is_empty() {
+            summary.changed = Some(per_key);
+        }
+    }
+    let user_pinned = ctx
+        .state
+        .pinned
+        .get(base)
+        .is_some_and(|pin| pin.user.is_some());
+    if !forced && !read_sensors.is_empty() && !user_pinned {
+        let note = sensor_note(ctx.evaluated, &read_sensors);
+        report.detail = Some(match report.detail.take() {
+            Some(d) => format!("{d}; {note}"),
+            None => note,
+        });
+    }
+    ctx.steps.push(report);
+    ctx.summary.cached += found.counts.cached;
+    ctx.summary.will_run += found.counts.missing;
+    if found.counts.missing > 0 {
+        streamed.runs(&probe, found.runs)?;
+    }
+    Ok(())
+}
+
+/// What a report says of the sensors a step reads: evaluated, or assumed unchanged.
+fn sensor_note(evaluated: &HashMap<String, Evaluated>, read_sensors: &[&str]) -> String {
+    read_sensors
+        .iter()
+        .map(|s| match evaluated.get(*s) {
+            Some(e) if e.changed => format!(
+                "sensor '{}' was evaluated: its value changed since its last run",
+                short_name(s)
+            ),
+            Some(_) => format!(
+                "sensor '{}' was evaluated: the same value as its last run",
+                short_name(s)
+            ),
+            None => format!(
+                "assumes sensor '{}' returns the same value as its last run",
+                short_name(s)
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// `--poll-sensors`: run the sensors among `to_run` (the steps of a phase a run would run) and
 /// decide what is below them with what they returned. A sensor's readers are in a later
 /// phase, so this is before any of them is decided. Nothing is recorded: the values live in
 /// `ctx.state` for this prediction only.
+async fn poll_streamed_sensors(
+    ctx: &mut Prediction<'_>,
+    poll: &dyn PollSensors,
+) -> Result<(), BarcaError> {
+    let Some(streamed) = ctx.stream.take() else {
+        return Ok(());
+    };
+    let result = async {
+        for base in streamed.take_polls() {
+            let len = streamed.node(&base).expect("polled node").len();
+            let mut start = 0;
+            while start < len {
+                let range = start..(start + streamed.window()).min(len);
+                start = range.end;
+                if let Some(step) = streamed.poll_step(&base, range.clone())? {
+                    evaluate_sensors(ctx, poll, std::slice::from_ref(&step)).await?;
+                    let failed = ctx
+                        .evaluated
+                        .get(&base)
+                        .is_some_and(|entry| entry.error.is_some());
+                    streamed.save_polled(ctx.state, &base, range, failed)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    ctx.stream = Some(streamed);
+    result
+}
+
 async fn evaluate_sensors(
     ctx: &mut Prediction<'_>,
     poll: &dyn PollSensors,
@@ -1063,25 +1849,27 @@ async fn evaluate_sensors(
         }
     }
     let started = std::time::Instant::now();
-    let mut polled = poll.poll(&sensors, &previous).await?;
+    let polled = poll.poll(&sensors, &previous).await?;
     *ctx.poll_seconds += started.elapsed().as_secs_f64();
     for st in &sensors {
         let base = st.step_id.base_id();
         let entry = ctx.evaluated.entry(base.to_string()).or_default();
         for id in ids(st) {
-            match polled.remove(&id) {
+            match polled.get(&id) {
                 Some(Ok(found)) => {
                     entry.seconds += found.seconds;
                     entry.changed |= previous.get(&id).map(|(rev, _)| rev) != Some(&found.revision);
-                    ctx.state.sensor_outputs.insert(id.clone(), found.revision);
+                    ctx.state
+                        .sensor_outputs
+                        .insert(id.clone(), found.revision.clone());
                     // A `partitions_from` source: its consumers are expanded from what it
                     // returned now.
                     if st.keyed.is_source && barca_model::packs::is_file(&found.output.path) {
-                        ctx.all_outputs.insert(id, found.output);
+                        ctx.all_outputs.insert(id, found.output.clone());
                     }
                 }
                 Some(Err(error)) => {
-                    entry.error.get_or_insert(error);
+                    entry.error.get_or_insert_with(|| error.clone());
                 }
                 None => {
                     entry
@@ -1093,6 +1881,7 @@ async fn evaluate_sensors(
         // A sensor that failed has no value: what reads it cannot be decided, and the keys a
         // `partitions_from` takes from it are not known.
         if entry.error.is_some() {
+            ctx.state.sensor_output_bases.remove(base);
             let prefix = format!("{base}[");
             ctx.state
                 .sensor_outputs
@@ -1198,14 +1987,8 @@ pub fn filter_plan_to_subgraph(
             .iter()
             .flat_map(|p| &p.streams)
             .flat_map(|s| &s.steps)
-            .map(|st| {
-                if st.partition_keys.is_empty() {
-                    1
-                } else {
-                    st.partition_keys.len()
-                }
-            })
-            .sum(),
+            .map(|step| step.partition_count().max(1))
+            .fold(0usize, usize::saturating_add),
         ..exec_plan
     }
 }

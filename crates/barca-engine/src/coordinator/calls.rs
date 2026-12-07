@@ -35,7 +35,8 @@ pub(super) enum Slot {
 pub(super) struct Deferred {
     size: usize,
     next_id: u64,
-    slots: Vec<Slot>,
+    slots: VecDeque<Slot>,
+    total: usize,
     /// The first key not yet known to run or not.
     cursor: usize,
     /// The keys before `cursor` that run and are in no call yet: fewer than `size`.
@@ -51,40 +52,51 @@ impl<W: Schedulable> Coordinator<W> {
     /// the group is (#1192). The calls are those a grouping made after every input was over
     /// would have given. They are listed by [`Self::take_formed_calls`].
     pub fn defer_calls(&mut self, groups: Vec<DeferredCalls>) {
-        self.register_deferred(groups, false);
-    }
-
-    /// Register a complete domain before its cache decisions arrive. Missing members stay
-    /// pending across loads until loaded or explicitly omitted as cached/blocked.
-    pub fn defer_calls_across_loads(&mut self, groups: Vec<DeferredCalls>) {
-        self.register_deferred(groups, true);
-    }
-
-    fn register_deferred(&mut self, groups: Vec<DeferredCalls>, later: bool) {
         for group in groups {
-            let index = self.deferred.len();
-            self.deferred.push(Deferred {
-                size: group.size.max(1),
-                next_id: group.first_id,
-                slots: vec![Slot::Waiting; group.members.len()],
-                cursor: 0,
-                pending: Vec::new(),
-            });
-            for (position, m) in group.members.into_iter().enumerate() {
-                let pending = if later {
-                    &mut self.deferred_later
-                } else {
-                    &mut self.deferred_assign
-                };
-                assert!(pending.insert(m, (index, position)).is_none());
-            }
+            let index = self.begin_deferred_calls(group.size, group.first_id, group.members.len());
+            self.register_members(index, group.members, false);
+        }
+    }
+
+    /// Reserve call numbers for a count-cut domain. Only admitted members occupy slots.
+    pub fn begin_deferred_calls(&mut self, size: usize, first_id: u64, total: usize) -> usize {
+        let index = self.deferred.len();
+        self.deferred.push(Deferred {
+            size: size.max(1),
+            next_id: first_id,
+            slots: VecDeque::new(),
+            total,
+            cursor: 0,
+            pending: Vec::new(),
+        });
+        index
+    }
+
+    /// Append the next preparation fragment in declared key order, before its cache decisions.
+    pub fn append_deferred_members(&mut self, group: usize, members: Vec<String>) {
+        self.register_members(group, members, true);
+    }
+
+    fn register_members(&mut self, index: usize, members: Vec<String>, across_loads: bool) {
+        let group = &mut self.deferred[index];
+        let start = group.cursor + group.slots.len();
+        assert!(members.len() <= group.total - start);
+        let pending = if across_loads {
+            &mut self.deferred_later
+        } else {
+            &mut self.deferred_assign
+        };
+        for (offset, member) in members.into_iter().enumerate() {
+            group.slots.push_back(Slot::Waiting);
+            assert!(pending.insert(member, (index, start + offset)).is_none());
         }
     }
 
     /// A prepared member that was cached or blocked takes no place in the count cut.
     pub fn omit_deferred_member(&mut self, display: &str) {
         if let Some((group, position)) = self.deferred_later.remove(display) {
-            self.deferred[group].slots[position] = Slot::Off;
+            let group_state = &mut self.deferred[group];
+            group_state.slots[position - group_state.cursor] = Slot::Off;
             self.advance_deferred(group);
         }
     }
@@ -105,8 +117,12 @@ impl<W: Schedulable> Coordinator<W> {
             return false;
         };
         let group = &mut self.deferred[d];
-        if group.slots.get(position) == Some(&Slot::Waiting) {
-            group.slots[position] = if ready { Slot::Ready(id) } else { Slot::Off };
+        if let Some(slot) = position
+            .checked_sub(group.cursor)
+            .and_then(|at| group.slots.get_mut(at))
+            && *slot == Slot::Waiting
+        {
+            *slot = if ready { Slot::Ready(id) } else { Slot::Off };
             self.advance_deferred(d);
         }
         true
@@ -116,27 +132,26 @@ impl<W: Schedulable> Coordinator<W> {
     fn advance_deferred(&mut self, d: usize) {
         loop {
             let group = &mut self.deferred[d];
-            while group.pending.len() < group.size && group.cursor < group.slots.len() {
-                match group.slots[group.cursor] {
-                    Slot::Waiting => break,
-                    Slot::Ready(id) => group.pending.push(id),
-                    Slot::Off => {}
+            while group.pending.len() < group.size {
+                match group.slots.front().copied() {
+                    None | Some(Slot::Waiting) => break,
+                    Some(Slot::Ready(id)) => group.pending.push(id),
+                    Some(Slot::Off) => {}
                 }
+                group.slots.pop_front();
                 group.cursor += 1;
             }
-            let over = group.cursor == group.slots.len();
+            let over = group.cursor == group.total;
             if group.pending.is_empty() || (group.pending.len() < group.size && !over) {
                 if over {
                     // Nothing is read of it again.
-                    group.slots = Vec::new();
-                    group.cursor = 0;
+                    group.slots = VecDeque::new();
                 }
                 return;
             }
             let members = std::mem::take(&mut group.pending);
             let id = format!("b{}", group.next_id);
             group.next_id += 1;
-            let index = self.calls.len();
             self.formed.push((
                 id.clone(),
                 members
@@ -145,8 +160,9 @@ impl<W: Schedulable> Coordinator<W> {
                     .map(|item| item.step_id.display())
                     .collect(),
             ));
-            self.calls.push(Call {
+            let index = self.calls.insert(Call {
                 id,
+                attached: members.len(),
                 members: members.iter().copied().map(Some).collect(),
                 counted: members.iter().copied().collect(),
                 ..Default::default()
@@ -164,9 +180,8 @@ impl<W: Schedulable> Coordinator<W> {
         // Loading removes assigned members. Only this load's missing members are left;
         // domains spanning future loads live separately and are never rescanned here.
         for (_, (group, position)) in std::mem::take(&mut self.deferred_assign) {
-            if self.deferred[group].slots.get(position) == Some(&Slot::Waiting) {
-                self.deferred[group].slots[position] = Slot::Off;
-            }
+            let group = &mut self.deferred[group];
+            group.slots[position - group.cursor] = Slot::Off;
         }
         for group in first..self.deferred.len() {
             self.advance_deferred(group);
@@ -178,13 +193,13 @@ impl<W: Schedulable> Coordinator<W> {
     /// with the rest of its call, once every one of them is ready.
     pub fn assign_calls(&mut self, calls: Vec<(String, Vec<String>)>) {
         for (id, members) in calls {
-            let index = self.calls.len();
-            self.calls.push(Call {
+            let index = self.calls.insert(Call {
                 id,
                 unreleased: members.len(),
                 members: vec![None; members.len()],
                 ..Default::default()
             });
+            self.unsettled_calls.push(index);
             for (position, m) in members.into_iter().enumerate() {
                 self.call_assign.insert(m, (index, position));
             }
@@ -230,9 +245,9 @@ impl<W: Schedulable> Coordinator<W> {
         let call = format!("u{}", self.next_unassigned);
         self.next_unassigned += 1;
         self.unassigned.push((call.clone(), step_id.display()));
-        let index = self.calls.len();
-        self.calls.push(Call {
+        let index = self.calls.insert(Call {
             id: call,
+            attached: 1,
             unreleased: 1,
             members: vec![Some(id)],
             ..Default::default()
@@ -252,8 +267,11 @@ impl<W: Schedulable> Coordinator<W> {
     /// After loading: a call whose keys were not all loaded waits only for the ones that were.
     pub(super) fn settle_calls(&mut self) {
         // The calls of earlier loads are settled, and may be in flight.
-        let first = std::mem::replace(&mut self.calls_settled, self.calls.len());
-        for c in first..self.calls.len() {
+        for c in std::mem::take(&mut self.unsettled_calls) {
+            if self.calls[c].attached == 0 {
+                self.calls.remove(c);
+                continue;
+            }
             let loaded = self.calls[c].members.iter().flatten().count();
             let call = &mut self.calls[c];
             let missing = call
@@ -269,6 +287,13 @@ impl<W: Schedulable> Coordinator<W> {
         // Its table is read only while loading: give its memory back, not just its keys.
         self.call_assign = HashMap::new();
         self.settle_deferred();
+    }
+
+    pub(super) fn detach_call_member(&mut self, c: usize) {
+        self.calls[c].attached -= 1;
+        if self.calls[c].attached == 0 {
+            self.calls.remove(c);
+        }
     }
 
     /// The id of the call `item` belongs to, if it is a key of a batched call.
@@ -388,15 +413,17 @@ impl<W: Schedulable> Coordinator<W> {
         let size = self.calls[c].members.iter().flatten().count();
         if size > 1 {
             let limit = size.div_ceil(2);
+            let parent_id = self.calls[c].id.clone();
             for (part, members) in retry.chunks(limit).enumerate() {
-                let index = self.calls.len();
-                self.calls.push(Call {
-                    id: format!("{}-retry-{part}", self.calls[c].id),
+                let index = self.calls.insert(Call {
+                    attached: members.len(),
+                    id: format!("{parent_id}-retry-{part}"),
                     members: members.iter().copied().map(Some).collect(),
                     ..Default::default()
                 });
                 for &m in members {
                     self.call_of.insert(m, index);
+                    self.detach_call_member(c);
                     self.ready.push_back(m);
                 }
             }

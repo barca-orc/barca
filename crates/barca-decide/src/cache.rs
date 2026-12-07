@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod sorted_inputs;
+
 #[cfg(test)]
 /// Compute the run_hash for a step given its context. `env` is the step's declared env values
 /// ([`barca_model::envdeps::hash_input`]); `None` leaves the hash exactly as a node without `env=`.
@@ -118,6 +120,7 @@ pub(crate) fn cutoff_token(partition: &str, content_hash: &str) -> String {
 use barca_compile::planner::Phase;
 use barca_compile::targets::{refresh_name_matches, short_name};
 use barca_db::db;
+use barca_model::BarcaError;
 use barca_model::dag::Dag;
 use barca_model::step_result::OutputRef;
 use barca_store::store_sync::StoreSync;
@@ -258,34 +261,37 @@ pub(crate) async fn read_as_held(
     state: &mut DecideState,
     step: &barca_compile::planner::StreamStep,
     decision: &Decision,
-    user_pins: &[db::AssetPin],
-) -> Option<ReadAsIs> {
+    pins: &barca_store::pins::Snapshot,
+) -> Result<Option<ReadAsIs>, barca_model::BarcaError> {
     if !step.partition_keys.is_empty() || !step.step_id.partition.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let cache = cache?;
+    let Some(cache) = cache else {
+        return Ok(None);
+    };
     let base = step.step_id.base_id();
-    let pin = user_pins.iter().find(|p| p.node_id == base);
-    let (run_hash, output) = match pin {
-        Some(pin) => (
-            pin.run_hash.clone(),
-            db::success_at(cache, base, &pin.run_hash).await?,
-        ),
-        None if crate::pin::pins_itself(dag, base) => {
-            let latest = db::latest_success(cache, base).await?;
-            (latest.run_hash, latest.output)
-        }
-        None => return None,
+    let pin = pins.get(base)?;
+    let found = match pin.as_ref() {
+        Some(pin) => crate::pin::materialization(Some(cache), pins, pin)
+            .await?
+            .map(|output| (pin.run_hash.clone(), output)),
+        None if crate::pin::pins_itself(dag, base) => db::latest_success(cache, base)
+            .await
+            .map(|latest| (latest.run_hash, latest.output)),
+        None => None,
+    };
+    let Some((run_hash, output)) = found else {
+        return Ok(None);
     };
     let display_id = step.step_id.display();
     let stale = !matches!(decision, Decision::Cached { .. })
         || step.run_hashes.get(&display_id) != Some(&run_hash);
     state.run_hashes.insert(display_id.clone(), run_hash);
     record_output(dag, state, &display_id, output.content_hash.as_ref());
-    Some(ReadAsIs {
+    Ok(Some(ReadAsIs {
         pinned: pin.is_some(),
         stale,
-    })
+    }))
 }
 
 pub enum Decision {
@@ -312,8 +318,11 @@ pub enum Decision {
 /// refreshed in this run, and cached assets downstream of a refreshed one.
 #[derive(Default, Clone)]
 pub struct DecideState {
-    // Monotonic: only this component can insert, and no key is removed during a run.
+    // Ordinary execution keeps hashes monotonically. A streamed prediction holds and
+    // releases only the hashes needed by its current window.
     run_hashes: HashMap<String, String>,
+    /// Completed streamed domains read whole in this phase, with bounded disk cursors.
+    fan_in: HashMap<String, std::sync::Arc<barca_store::sorted_tokens::SortedTokens>>,
     /// Why the steps decided to run so far run (#925, [`crate::plan_reasons`]).
     pub plan_tally: crate::plan_tally::PlanTally,
     expected_steps: BTreeMap<String, BTreeSet<String>>,
@@ -324,17 +333,24 @@ pub struct DecideState {
     /// Nodes whose complete domain was registered before per-key decisions begin.
     keywise: HashSet<String>,
     validated_refresh: HashSet<String>,
-    /// Refreshed display ids: one entry per actual key, or the base for a global asset.
+    /// Whole-asset-only refreshes share roots by base; coordinate refreshes spill per key.
+    pub(crate) uniform_refresh: bool,
+    /// Refreshed display ids, or one base for a uniform whole-asset streamed refresh.
     pub(crate) refreshed_ids: std::collections::HashSet<String>,
     /// Refreshed display id -> the `--refresh` name it was refreshed for (itself, or the named
-    /// upstream it cascaded from).
+    /// upstream it cascaded from). Streamed whole-asset refreshes keep one root per base.
     pub(crate) cascade_roots: HashMap<String, String>,
     pub(crate) stale_cached: HashMap<String, String>,
+    /// First refresh/stale contributor of each streamed whole input held for this phase.
+    pub(crate) whole_stale: HashMap<String, String>,
+    pub(crate) whole_refresh: HashMap<String, String>,
     /// Sensor or `Manual` asset step (display id, [`folds_output`]) -> content hash of its
     /// output, folded into each consumer's run hash (#183, #548). A real run fills it as such a
     /// step finishes (it runs in an earlier phase than its consumers) or is served from cache;
     /// a dry run seeds it from each one's last recorded output.
     pub sensor_outputs: HashMap<String, String>,
+    /// Streamed sensor bases with output evidence retained on disposable storage.
+    pub(crate) sensor_output_bases: HashSet<String>,
     pub sensor_previous: HashMap<String, OutputRef>,
     /// On a server whose scheduler is running, for a run it did not start: when a tick that
     /// polls each sensor was last due ([`crate::schedule::last_due`]), by base id.
@@ -344,7 +360,7 @@ pub struct DecideState {
     pub read_sensors: HashMap<String, OutputRef>,
     /// `Manual` nodes read as they are in this run (RFC-0008), by base id.
     pub pinned: HashMap<String, crate::pin::Pin>,
-    partition_pins: Option<BTreeMap<String, db::AssetPin>>,
+    partition_pins: Option<std::sync::Arc<barca_store::pins::Snapshot>>,
     /// Under a tick: the scheduled node. Every other task fires only when it is out of date.
     pub tick: Option<String>,
     /// Under a tick: the tasks decided to run in this run (base ids). A task reading one fires.
@@ -356,6 +372,11 @@ pub struct DecideState {
     /// the node's rows read together say ([`db::KeyRows`]): a read of them need not be stamped
     /// again (RFC-0012).
     pub recently_read: HashSet<String>,
+    /// Nodes a prediction decides a window of keys at a time ([`crate::stream`], #656), by
+    /// base id. Their keys are not registered and their run hashes are in `run_hashes` only
+    /// while something is hashed against them: the prediction puts there what a step reads
+    /// before it is decided ([`Self::hold_hash`]) and takes it away after.
+    pub(crate) streamed: HashSet<String>,
 }
 
 /// How old a result's `last_read_at` may be before a read of it is stamped again.
@@ -373,6 +394,11 @@ pub(crate) struct KeyedHashes {
 }
 
 impl DecideState {
+    /// Use the request's immutable pin policy for every expanded window.
+    pub fn use_pin_snapshot(&mut self, pins: std::sync::Arc<barca_store::pins::Snapshot>) {
+        self.partition_pins = Some(pins);
+    }
+
     /// The token a dict source's value adds to the run hash of `partition` (a partition key's
     /// dimensions) of step `base`, by source id. Empty for a step without a dict source.
     pub(crate) fn keyed_tokens(
@@ -416,14 +442,7 @@ impl DecideState {
         hash: String,
         content: Option<&String>,
     ) {
-        let phase = Phase {
-            reason: barca_compile::planner::PhaseReason::Initial,
-            streams: vec![barca_compile::planner::WorkerStream {
-                stream_id: "fresh".into(),
-                steps: vec![step.clone()],
-            }],
-        };
-        self.register_phase(&phase);
+        self.register_steps(std::iter::once(step));
         self.run_hashes.insert(id.to_owned(), hash);
         record_output(dag, self, id, content);
     }
@@ -432,8 +451,118 @@ impl DecideState {
         (self.expected_steps, self.will_run)
     }
 
+    /// Drop the expanded membership and refresh propagation evidence after the last
+    /// execution decision. Terminal recording still reads hashes and input components.
+    pub fn finish_decisions(&mut self) {
+        self.expected_steps.clear();
+        self.refreshed_ids = Default::default();
+        self.cascade_roots = Default::default();
+        self.stale_cached = Default::default();
+        self.pinned = Default::default();
+        self.partition_pins = None;
+        self.sensor_previous = Default::default();
+        self.read_sensors = Default::default();
+    }
+
+    /// Consume a finished run's decisions, keeping only the hashes protected during GC.
+    pub fn into_run_hashes(self) -> HashMap<String, String> {
+        self.run_hashes
+    }
+
     pub fn run_hashes(&self) -> &HashMap<String, String> {
         &self.run_hashes
+    }
+
+    /// Put the run hash of `id`, a step of a [`Self::streamed`] node, where what reads it is
+    /// hashed against it.
+    pub(crate) fn hold_hash(&mut self, id: String, hash: String) {
+        self.run_hashes.insert(id, hash);
+    }
+
+    /// Take away the run hash of a step of a [`Self::streamed`] node once nothing more is
+    /// hashed against it in this window.
+    pub(crate) fn release_hash(&mut self, id: &str) {
+        self.run_hashes.remove(id);
+    }
+
+    pub(crate) fn hold_fan_in(
+        &mut self,
+        base: String,
+        tokens: std::sync::Arc<barca_store::sorted_tokens::SortedTokens>,
+    ) {
+        self.fan_in.insert(base, tokens);
+    }
+
+    pub(crate) fn release_fan_in(&mut self, base: &str) {
+        self.fan_in.remove(base);
+    }
+
+    /// A disk-backed whole input applies only when the ordinary direct/aligned lookup
+    /// does not supply the input; this preserves upstream_tokens' precedence.
+    pub(crate) fn whole_input(
+        &self,
+        uid: &str,
+        partition: Option<&str>,
+    ) -> Option<&std::sync::Arc<barca_store::sorted_tokens::SortedTokens>> {
+        if self.run_hashes.contains_key(uid)
+            || partition.is_some_and(|p| self.run_hashes.contains_key(&format!("{uid}[{p}]")))
+        {
+            return None;
+        }
+        self.fan_in.get(uid)
+    }
+
+    /// Aligned streamed inputs must already be held for the current window.
+    fn compute_hash(
+        &self,
+        def: &str,
+        partition: Option<&str>,
+        inputs: impl Iterator<Item = impl AsRef<str>>,
+        env: Option<&str>,
+        mut extra: Vec<String>,
+        dag: &Dag,
+    ) -> Result<String, barca_model::BarcaError> {
+        if self.fan_in.is_empty() {
+            return Ok(compute_run_hash_with(
+                def,
+                partition,
+                inputs,
+                &self.run_hashes,
+                &self.sensor_outputs,
+                env,
+                extra,
+                Some(dag),
+            ));
+        }
+        let mut cursors: Vec<sorted_inputs::Cursor> = Vec::new();
+        for uid in inputs {
+            let uid = uid.as_ref();
+            if let Some(index) = self.whole_input(uid, partition) {
+                cursors.push(Box::new(index.iter()));
+            } else {
+                extra.extend(upstream_tokens(
+                    uid,
+                    partition,
+                    &self.run_hashes,
+                    &self.sensor_outputs,
+                    is_cutoff(dag, uid),
+                ));
+            }
+        }
+        extra.sort();
+        cursors.push(Box::new(extra.into_iter().map(Ok)));
+        barca_model::hash::run_hash_sorted(
+            def,
+            partition,
+            sorted_inputs::merge(cursors)?,
+            None,
+            env,
+        )
+    }
+
+    /// How many steps are registered by key: what a prediction holds for every key (#656).
+    pub(crate) fn registered_steps(&self) -> usize {
+        self.expected_steps.values().map(BTreeSet::len).sum()
     }
 
     /// Register the actual expanded plan, including all worker chunks, before deciding it.
@@ -452,7 +581,14 @@ impl DecideState {
     }
 
     pub fn register_phase(&mut self, phase: &Phase) {
-        for step in phase.streams.iter().flat_map(|stream| &stream.steps) {
+        self.register_steps(phase.streams.iter().flat_map(|stream| &stream.steps));
+    }
+
+    pub(crate) fn register_steps<'a>(
+        &mut self,
+        steps: impl Iterator<Item = &'a barca_compile::planner::StreamStep>,
+    ) {
+        for step in steps {
             if !step.pending_partitions.is_empty() {
                 continue;
             }
@@ -489,7 +625,9 @@ impl DecideState {
         // A '[' may be part of a legitimate source filename or directory.
         let upstreams: BTreeSet<&str> = step.inputs.values().map(String::as_str).collect();
         for upstream in upstreams {
-            if self.complete_upstreams.contains(upstream) {
+            // A streamed node's keys are not registered: the prediction holds the hashes this
+            // step reads of it, and checks that it has one for each.
+            if self.complete_upstreams.contains(upstream) || self.streamed.contains(upstream) {
                 continue;
             }
             let expected = self.expected_steps.get(upstream).ok_or_else(|| {
@@ -510,22 +648,24 @@ impl DecideState {
                                 .iter()
                                 .any(|(param, id)| id == upstream && !param.starts_with('_'))
                     });
-            let aligned: Vec<String> = if eligible {
-                step.partition_keys
-                    .iter()
-                    .map(|key| key.display_id(upstream))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let keywise = eligible && aligned.iter().all(|id| expected.contains(id));
-            let missing = if keywise {
-                aligned.iter().find(|id| !self.run_hashes.contains_key(*id))
-            } else {
-                expected
+            let mut missing = None;
+            let keywise = eligible
+                && step.partition_keys.iter().all(|key| {
+                    let id = key.display_id(upstream);
+                    if !expected.contains(&id) {
+                        return false;
+                    }
+                    if missing.is_none() && !self.run_hashes.contains_key(&id) {
+                        missing = Some(id);
+                    }
+                    true
+                });
+            if !keywise {
+                missing = expected
                     .iter()
                     .find(|id| !self.run_hashes.contains_key(*id))
-            };
+                    .cloned();
+            }
             if let Some(missing) = missing {
                 let detail = if expected.iter().all(|id| !self.run_hashes.contains_key(id)) {
                     "no upstream run hashes are available; first missing"
@@ -538,7 +678,10 @@ impl DecideState {
                 )));
             }
             // Hash keys cannot disappear; check a complete manifest once, shared by consumers.
-            if !keywise || aligned.len() == expected.len() {
+            if !keywise
+                || (step.partition_keys.len() >= expected.len()
+                    && expected.iter().all(|id| self.run_hashes.contains_key(id)))
+            {
                 self.complete_upstreams.insert(upstream.to_string());
             }
         }
@@ -613,10 +756,11 @@ pub(crate) fn sensor_inputs<'a>(
 /// True when `sensor` (a base id) has an output hash for this run (any partition of it).
 pub(crate) fn has_sensor_output(state: &DecideState, sensor: &str) -> bool {
     let prefix = format!("{sensor}[");
-    state
-        .sensor_outputs
-        .keys()
-        .any(|k| k == sensor || k.starts_with(&prefix))
+    state.sensor_output_bases.contains(sensor)
+        || state
+            .sensor_outputs
+            .keys()
+            .any(|k| k == sensor || k.starts_with(&prefix))
 }
 
 pub(crate) async fn lookup_in(
@@ -715,16 +859,14 @@ pub(crate) fn hash_step(
         } else {
             Some(step.step_id.partition.suffix())
         };
-        let run_h = compute_run_hash_with(
+        let run_h = state.compute_hash(
             def_hash,
             partition_key.as_deref(),
             step.inputs.values(),
-            &state.run_hashes,
-            &state.sensor_outputs,
             env_input.as_deref(),
             Vec::new(),
-            Some(dag),
-        );
+            dag,
+        )?;
         state.run_hashes.insert(display_id.clone(), run_h.clone());
         step.run_hashes.insert(display_id.clone(), run_h);
     } else {
@@ -751,21 +893,20 @@ pub(crate) fn hash_step(
                 .into_iter()
                 .map(|(_, token)| token)
                 .collect();
-            let run_h = compute_run_hash_with(
+            let run_h = shared.compute_hash(
                 def_hash,
                 Some(&suffix),
                 step.inputs.values(),
-                &shared.run_hashes,
-                &shared.sensor_outputs,
                 env_input.as_deref(),
                 extra,
-                Some(dag),
-            );
-            (format!("{}[{suffix}]", step.step_id.base), run_h)
+                dag,
+            )?;
+            Ok::<_, barca_model::BarcaError>((format!("{}[{suffix}]", step.step_id.base), run_h))
         });
         state.run_hashes.reserve(hashed.len());
         step.run_hashes.reserve(hashed.len());
-        for (pdisplay, mut run_h) in hashed {
+        for result in hashed {
+            let (pdisplay, mut run_h) = result?;
             if let Some(pin) = state.pinned.get(&pdisplay) {
                 run_h = pin.run_hash.clone();
                 let content_hash = pin.output.content_hash.clone();
@@ -860,6 +1001,43 @@ pub fn phase_keys(dag: &Dag, phase: &Phase, state: &DecideState) -> Vec<(String,
     keys
 }
 
+fn validate_refresh_keys(
+    base: &str,
+    names: &[String],
+    mut matches: impl FnMut(&barca_model::PartitionKey) -> Result<bool, BarcaError>,
+) -> Result<(), BarcaError> {
+    for name in names
+        .iter()
+        .filter(|name| name.contains('[') && refresh_name_matches(base, name))
+    {
+        let (_, selected) = barca_model::PartitionKey::parse_from_id(name);
+        if !matches(&selected)? {
+            return Err(BarcaError::Usage(format!(
+                "--refresh: selector '{name}' matches no planned partition keys of '{}'.",
+                short_name(base)
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl DecideState {
+    /// Validate against the indexed complete domain, not just its first decision window.
+    pub(crate) fn validate_indexed_refresh(
+        &mut self,
+        base: &str,
+        policy: &CachePolicy,
+        matches: impl FnMut(&barca_model::PartitionKey) -> Result<bool, BarcaError>,
+    ) -> Result<(), BarcaError> {
+        if let CachePolicy::RefreshSelective { names, .. } = policy
+            && self.validated_refresh.insert(base.to_string())
+        {
+            validate_refresh_keys(base, names, matches)?;
+        }
+        Ok(())
+    }
+}
+
 /// How many keys of one step make [`decide_step`] look them up together
 /// ([`db::CacheReader::lookup_many`]) when their rows are not read in one pass.
 const KEYS_LOOKED_UP_TOGETHER: usize = 32;
@@ -883,19 +1061,23 @@ pub async fn decide_step(
     // A missing pinned artifact must never silently fall back to computation.
     if !step.partition_keys.is_empty() {
         if state.partition_pins.is_none() {
-            state.partition_pins = Some(match cache {
-                Some(cache) => db::pins_on(cache.conn()).await?,
-                None => BTreeMap::new(),
-            });
+            state.partition_pins = Some(std::sync::Arc::new(match cache {
+                Some(cache) => barca_store::pins::Snapshot::read(cache.conn()).await?,
+                None => barca_store::pins::Snapshot::default(),
+            }));
         }
         for key in &step.partition_keys {
             let id = key.display_id(step.step_id.base_id());
-            if let Some(pin) = state.partition_pins.as_ref().and_then(|pins| pins.get(&id)) {
-                let output = match cache {
-                    Some(cache) => db::success_at(cache, &id, &pin.run_hash).await,
-                    None => None,
-                }
-                .ok_or_else(|| barca_model::BarcaError::Usage(crate::pin::pin_lost(&id)))?;
+            if let Some(pin) = state
+                .partition_pins
+                .as_ref()
+                .expect("initialized above")
+                .get(&id)?
+            {
+                let pins = state.partition_pins.as_ref().expect("initialized above");
+                let output = crate::pin::materialization(cache, pins, &pin)
+                    .await?
+                    .ok_or_else(|| barca_model::BarcaError::Usage(crate::pin::pin_lost(&id)))?;
                 state.pinned.insert(
                     id,
                     crate::pin::Pin {
@@ -910,6 +1092,19 @@ pub async fn decide_step(
         }
     }
     let step = hash_step(dag, state, step)?;
+    if let Some(ledger) = cache
+        .and_then(|cache| cache.ledger())
+        .filter(|ledger| ledger.is_windowed())
+    {
+        ledger
+            .prefetch(
+                step.run_hashes
+                    .iter()
+                    .map(|(id, hash)| (id.clone(), hash.clone()))
+                    .collect(),
+            )
+            .await?;
+    }
     // Its `partitions_from` source returned no key: nothing to run, nothing cached.
     if step.keyed.no_keys {
         return Ok((
@@ -946,23 +1141,14 @@ pub async fn decide_step(
     if let CachePolicy::RefreshSelective { names, .. } = policy
         && state.validated_refresh.insert(base_id.to_string())
     {
-        for name in names
-            .iter()
-            .filter(|n| n.contains('[') && refresh_name_matches(base_id, n))
-        {
-            let (_, selected) = barca_model::model::PartitionKey::parse_from_id(name);
-            if !state.expected_steps.get(base_id).is_some_and(|ids| {
+        validate_refresh_keys(base_id, names, |selected| {
+            Ok(state.expected_steps.get(base_id).is_some_and(|ids| {
                 ids.iter().any(|id| {
                     let (_, key) = barca_model::model::PartitionKey::parse_from_id(id);
                     selected.iter().all(|(d, v)| key.get(d) == Some(v))
                 })
-            }) {
-                return Err(barca_model::BarcaError::Usage(format!(
-                    "--refresh: selector '{name}' matches no planned partition keys of '{}'.",
-                    short_name(base_id)
-                )));
-            }
-        }
+            }))
+        })?;
     }
     let kind = base_node.map(|n| n.kind());
     // Sensors and tasks always re-run — never cached. Under a tick, a task other than the
@@ -1044,7 +1230,13 @@ pub async fn decide_step(
         let mut stale_root = None;
         // Many keys: their rows in one pass, when that is cheaper than a lookup per key.
         let rows = match cache {
-            Some(cache) if step.partition_keys.len() >= KEYS_READ_TOGETHER => {
+            // Not for a window of a streamed node: the rows of all its keys are what a
+            // window is there not to hold.
+            Some(cache)
+                if step.partition_keys.len() >= KEYS_READ_TOGETHER
+                    && !state.streamed.contains(base_id)
+                    && !state.keywise.contains(base_id) =>
+            {
                 let keys = state
                     .expected_steps
                     .get(base_id)
@@ -1071,7 +1263,14 @@ pub async fn decide_step(
                         (id.as_str(), run_h.as_str())
                     })
                     .collect();
-                cache.lookup_many(&keys).await.map(Vec::into_iter)
+                cache
+                    .lookup_many_with_read_stamps(&keys, |path| {
+                        if !state.streamed.contains(base_id) {
+                            state.recently_read.insert(path.to_owned());
+                        }
+                    })
+                    .await
+                    .map(Vec::into_iter)
             }
             _ => None,
         };
@@ -1181,14 +1380,25 @@ fn stale_refresh_root(
     step: &barca_compile::planner::StreamStep,
     display: &str,
 ) -> Option<String> {
-    if state.cascade_roots.is_empty() && state.stale_cached.is_empty() {
+    if state.cascade_roots.is_empty()
+        && state.stale_cached.is_empty()
+        && state.whole_stale.is_empty()
+    {
         return None;
     }
     let (_, key) = barca_model::model::PartitionKey::parse_from_id(display);
     let root_for = |id: &str| {
+        let base = id.split('[').next().unwrap_or(id);
         state
             .cascade_roots
             .get(id)
+            .or_else(|| {
+                state
+                    .streamed
+                    .contains(base)
+                    .then(|| state.cascade_roots.get(base))
+                    .flatten()
+            })
             .or_else(|| state.stale_cached.get(id))
             .cloned()
     };
@@ -1204,12 +1414,19 @@ fn stale_refresh_root(
         if state.run_hashes.contains_key(&aligned) {
             return root_for(&aligned);
         }
+        if state.streamed.contains(up) {
+            return state
+                .cascade_roots
+                .get(up)
+                .or_else(|| state.whole_stale.get(up))
+                .cloned();
+        }
         let prefix = format!("{up}[");
         state
             .cascade_roots
             .iter()
             .chain(state.stale_cached.iter())
-            .filter(|(id, _)| id.starts_with(&prefix))
+            .filter(|(id, _)| id.as_str() == up || id.starts_with(&prefix))
             .min_by_key(|(id, _)| *id)
             .map(|(_, root)| root.clone())
     })
@@ -1282,6 +1499,12 @@ fn refresh_reason(
                         .get(&aligned)
                         .map(|root| RunReason::RefreshCascade { root: root.clone() });
                 }
+                if state.streamed.contains(up) {
+                    return state
+                        .whole_refresh
+                        .get(up)
+                        .map(|root| RunReason::RefreshCascade { root: root.clone() });
+                }
                 let prefix = format!("{up}[");
                 state
                     .cascade_roots
@@ -1302,7 +1525,7 @@ pub async fn refresh_scope(
     plan: &barca_compile::planner::ExecutionPlan,
     cache: &CacheReader,
     held: &HashMap<String, crate::pin::Pin>,
-    pins: &[db::AssetPin],
+    pins: &barca_store::pins::Snapshot,
     selection: Option<&barca_compile::selection::PartitionSelection>,
 ) -> Result<Vec<String>, barca_model::BarcaError> {
     if matches!(policy, CachePolicy::CacheAware) {
@@ -1423,10 +1646,7 @@ pub async fn refresh_scope(
             continue;
         }
         for (step, id) in candidates {
-            if pins
-                .iter()
-                .any(|pin| pin.node_id == base || pin.node_id == id)
-            {
+            if pins.get(base)?.is_some() || pins.get(&id)?.is_some() {
                 continue;
             }
             if let Some(reason) = refresh_reason(
@@ -1452,8 +1672,15 @@ fn remember_refresh(state: &mut DecideState, display: &str, base: &str, reason: 
         RunReason::RefreshCascade { root } => root.clone(),
         _ => short_name(base).to_string(),
     };
-    state.refreshed_ids.insert(display.to_string());
-    state.cascade_roots.insert(display.to_string(), root);
+    // Uniform whole-asset refreshes need only one root. Coordinate evidence is kept
+    // by display id for this window, then saved in the shared scratch arena.
+    let id = if state.uniform_refresh && state.streamed.contains(base) {
+        base
+    } else {
+        display
+    };
+    state.refreshed_ids.insert(id.to_string());
+    state.cascade_roots.insert(id.to_string(), root);
 }
 
 /// Under a tick (RFC-0008 rule 3), the result of a task that need not fire: not the scheduled
@@ -1530,7 +1757,7 @@ pub fn resolve_cache_hit(oref: OutputRef, layout: Option<&ArtifactLayout>) -> Ca
 }
 
 /// Apply this run's artifact store to a cache row: the output to read, with
-/// a store-backed row registered for fetching.
+/// a store-backed row registered for fetching, unless this machine holds its packed copy.
 pub fn accept_cache_hit(
     store: &mut Option<StoreSync>,
     node_id: &str,
@@ -1540,6 +1767,15 @@ pub fn accept_cache_hit(
         CacheHit::Local(o) => o,
         CacheHit::Store { local, store: at } => {
             if let Some(s) = store.as_mut() {
+                // Packed on this machine with the recorded digest (`barca gc`, `[cache]
+                // pack_small`): read from its pack. It is the recorded bytes, so there is
+                // nothing to check against the store and nothing to fetch.
+                if let Some(place) = s.packed.place(&at, local.content_hash.as_deref()) {
+                    return OutputRef {
+                        path: place,
+                        ..local
+                    };
+                }
                 s.fetchable.insert(
                     local.path.clone(),
                     (node_id.to_string(), at, local.content_hash.clone()),
@@ -1614,6 +1850,7 @@ pub enum CachePolicy {
 pub use barca_store::store_sync::BLOCKED_ARTIFACT_PATH;
 
 mod step_report;
+pub(crate) use step_report::{PartitionCounts, report_for_keys};
 pub use step_report::{
     computed_by_another_run, env_report, merge_partition_reports, report_for, stale_warning,
 };

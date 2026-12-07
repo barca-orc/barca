@@ -1,6 +1,7 @@
 # Artifact formats
 
-Status: implemented. Specification version: 7 (sinks are prepared in their step and published by the run, and a sink
+Status: implemented. Specification version: 8 (packed local copies with an artifact store, #1218;
+version 7: sinks are prepared in their step and published by the run, and a sink
 that is not published is owed instead of failing its step, #1006 and #1158; version 6: input readers retain their annotated type through optional wrappers
 and remote-only batched reads, #1103 and #814; version 5: a file sink in its artifact's format holds the
 artifact's bytes, and sink time is reported beside the step's, #1005 and #1004; version 4: the
@@ -97,8 +98,10 @@ other results to a new one. A reader takes a place as present when the pack file
 
 A result is packed only when all of these hold: it is a successful result of one key of a
 partitioned asset; its format is json or pickle; it is at most 16 KiB; its file's bytes hash to
-its row's `output_hash`; its environment's configuration has no artifact store and no server
-URL (`[server] url` or `BARCA_SERVER`, whether or not the command attached the ledger); no other
+its row's `output_hash`; its environment's configuration has no server URL without an artifact
+store (`[server] url` or `BARCA_SERVER`, whether or not the command attached the ledger), and
+with an artifact store it is the local copy of a result recorded in that store whose upload is
+not pending ("Packed local copies with a store" below); no other
 process has a run in progress, and no run of this process holds it (checked inside the
 transaction that repoints the rows, which also checks that the pack is still the file that was
 written and repoints nothing otherwise). The loose file is deleted only after that transaction
@@ -112,6 +115,38 @@ written out as a file (`.barca/sql-cache/unpacked/`) is not evicted while a run 
 on the `.barca/`. Conformance: `crates/barca-model/src/packs.rs` (the format),
 `crates/barca-store/src/gc/tests/packs.rs` (the pass) and `python/tests/test_packs.py` (every
 reader, and a pass killed at each step).
+
+### Packed local copies with a store
+
+Version 8 (0.60). In an environment with an artifact store a result's
+recorded path is its object in the store, `<store>/<asset>/<hh>/<run_hash><ext>`, and stays so:
+the store holds one object per result and a pack is never a store object. What is packed is the
+local copy of such a result (the file at the same relative path under the local artifact
+directory), and its place is recorded in the `mirror_packs` table (`metadata-schema.md`), keyed
+by the store location, as `<asset>/packs/<id>.pack#<offset>+<length><ext>` **relative to the
+environment's local artifact directory**, with the SHA-256 of the packed bytes.
+
+- A local copy is packed only when the conditions above hold for its row, the row has an
+  `output_hash`, the copy's bytes hash to it, and no `pending_uploads` row names the store
+  location; the last is checked again inside the transaction that records the place, which also
+  records nothing when a row was recorded at the location after the rows the pass read.
+- A reader uses a recorded place only when it resolves below the environment's local artifact
+  directory (an absolute place, or one with a `..` segment, is never read), the pack file is at
+  least `<offset> + <length>` bytes long, and the recorded SHA-256 equals the `output_hash` of
+  the non-evicted row being read. Before the command first uses the entry, it reads the range
+  and checks its full SHA-256 against the row's digest. Otherwise the result has no packed copy: the reader takes the copy's own
+  file, and where that is missing the result is fetched from the store as that file.
+- Evicting the result deletes its `mirror_packs` row with marking `evicted_at`. A pack is live
+  while a row of `materializations` or a `mirror_packs` row whose result is live names a range
+  of it.
+- Uploads, pending uploads, receipts, the ledger, signed URLs and metadata backups name store
+  locations only and are unchanged.
+
+Conformance: `crates/barca-db/src/db/mirror_packs.rs`, `crates/barca-store/src/mirror_packs.rs`,
+the `with_a_store_*` tests of `crates/barca-store/src/gc/tests/packs.rs`,
+`python/tests/test_packs_store.py` (a directory store, a real `barca serve`),
+`python/tests/test_packs_store_guards.py` (damage, eviction and pending-upload races), and
+`python/tests/test_packs_backends.py` (MinIO, fake-gcs-server, Azurite).
 
 ## File sinks
 

@@ -30,11 +30,29 @@ pub fn load_window() -> Option<usize> {
     var("BARCA_TEST_LOAD_WINDOW")?.parse().ok()
 }
 
+/// `BARCA_TEST_PREDICT_WINDOW`: how many keys of a `partitions_from` node a prediction decides at
+/// a time (`barca_decide::stream`), so a test of a few keys goes through several windows; `0`
+/// holds every key, which is the prediction the windows are compared with. `None` unless a
+/// whole number.
+pub fn predict_window() -> Option<usize> {
+    var("BARCA_TEST_PREDICT_WINDOW")?.parse().ok()
+}
+
 /// `BARCA_TEST_PACK_CRASH`: the step of `barca gc`'s pack pass at which the process aborts
 /// (`after-pack-written`, `after-repoint`, `after-first-unlink`, `after-rewrite-written`,
 /// `after-rewrite-repoint`), so a test can look at what a crash there leaves.
 pub fn pack_crash() -> Option<String> {
     var("BARCA_TEST_PACK_CRASH")
+}
+
+/// `BARCA_TEST_PACK_HOLD=<step>:<dir>`: the step of the pack pass (as for
+/// [`pack_crash`]) at which the process writes `<dir>/<step>.started` and waits, for at most a
+/// minute, until `<dir>/release` exists, so a test can change the database between a pack being
+/// written and its places being recorded.
+pub fn pack_hold() -> Option<(String, std::path::PathBuf)> {
+    let spec = var("BARCA_TEST_PACK_HOLD")?;
+    let (step, dir) = spec.split_once(':')?;
+    Some((step.to_string(), dir.into()))
 }
 
 /// `BARCA_TEST_PACK_SETTLE_SECS`: how long a result stays a file before the check after a

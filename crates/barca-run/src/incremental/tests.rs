@@ -47,6 +47,7 @@ fn incremental_for(phase: &Phase) -> Incremental {
         cached: HashMap::new(),
         cached_total: 0,
         filters: HashMap::new(),
+        keywise_domains: HashMap::new(),
         seeded: HashSet::new(),
         held: HashSet::new(),
     }
@@ -108,4 +109,72 @@ fn a_recorded_node_removed_from_the_dag_is_not_cached() {
         .map(|s| s.step_id.base_id().to_owned())
         .collect();
     assert_eq!(left, ["p.py:gone"], "the removed node's step stays planned");
+}
+
+#[test]
+fn disjoint_fragments_account_only_their_keys_and_never_become_unpartitioned() {
+    let dag = dag_of(
+        r#"
+from barca import asset, partitions
+@asset(partitions={"k": partitions(["a", "b", "c"])})
+def up(k):
+    return k
+@asset(partitions={"k": partitions(["a", "b", "c"])}, inputs={"value": up})
+def reader(k, value):
+    return value + k
+"#,
+    );
+    let mut domain = barca_compile::planner::plan_from_dag(
+        &dag,
+        &ResourceConfig {
+            pool_size: 2,
+            concurrency_groups: HashMap::new(),
+        },
+    )
+    .phases
+    .remove(0);
+    for stream in &mut domain.streams {
+        stream
+            .steps
+            .retain(|s| s.step_id.base_id() == "p.py:reader");
+    }
+    domain.streams.retain(|s| !s.steps.is_empty());
+    let mut inc = incremental_for(&domain);
+    inc.changes.insert(
+        "p.py:up".into(),
+        Change::Keys("k".into(), Arc::new(HashSet::from(["b".into()]))),
+    );
+    inc.register_keywise_phase(&domain);
+    for (values, expected_cached, expected_run) in [(vec!["a", "c"], 2, 0), (vec!["b"], 0, 1)] {
+        let mut fragment = domain.clone();
+        for step in fragment.streams.iter_mut().flat_map(|s| &mut s.steps) {
+            step.partition_keys
+                .retain(|key| values.contains(&key["k"].as_str()));
+        }
+        for stream in &mut fragment.streams {
+            stream.steps.retain(|step| !step.partition_keys.is_empty());
+        }
+        fragment.streams.retain(|stream| !stream.steps.is_empty());
+        let (pruned, _, omitted) = inc.prune(&dag, &fragment);
+        assert_eq!(omitted, expected_cached);
+        assert_eq!(
+            pruned
+                .streams
+                .iter()
+                .flat_map(|s| &s.steps)
+                .map(|s| s.partition_keys.len())
+                .sum::<usize>(),
+            expected_run
+        );
+        assert!(
+            pruned
+                .streams
+                .iter()
+                .flat_map(|s| &s.steps)
+                .all(|s| !s.partition_keys.is_empty())
+        );
+    }
+    assert_eq!(inc.cached_total, 2);
+    assert_eq!(inc.cached["p.py:reader"], 2);
+    assert_eq!(inc.next.nodes["p.py:reader"].count, 3);
 }

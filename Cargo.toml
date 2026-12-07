@@ -42,25 +42,26 @@ ts-rs = "12"
 [profile.release]
 # Jobs run in worker processes; compact coordinator code keeps resident instruction
 # pages small without changing its data structures or limiting worker parallelism.
-opt-level = "s"
+opt-level = "z"
 strip = true
 lto = true
 codegen-units = 1
 
 # Local builds for development and the Python tests (`maturin develop --uv --profile fast`):
-# the release optimization level without whole-program LTO and a single codegen unit, which
+# size optimization without whole-program LTO and a single codegen unit, which
 # alone take over a minute of every release build and are not cacheable. Incremental, so an
 # edit rebuilds in seconds. Wheels and benchmarks keep using `--release`.
 [profile.fast]
 inherits = "release"
+opt-level = "s"
 lto = false
 codegen-units = 16
 incremental = true
 
 # Command parsing and run orchestration favor compact resident code. Keep parsers,
 # hashing, database code and the execution engine at the workspace optimization level.
-[profile.release.package.barca]
+[profile.fast.package.barca]
 opt-level = "z"
 
-[profile.release.package.barca-run]
+[profile.fast.package.barca-run]
 opt-level = "z"

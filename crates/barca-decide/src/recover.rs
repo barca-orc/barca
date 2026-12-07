@@ -274,6 +274,7 @@ impl CachedSteps {
                     retries: found.retries,
                     weight: found.weight,
                     retry_backoff_seconds: found.retry_backoff_seconds,
+                    partition_range: None,
                     partition_keys: Vec::new(),
                     ranged_inputs: found.ranged_inputs.clone(),
                     keyed: found.keyed.clone(),
@@ -311,20 +312,28 @@ impl CachedSteps {
 /// anything is recomputed the store is confirmed to be there and listable (once per run). A
 /// store that is gone, misnamed or unreachable is an error, as is any fetch that fails for
 /// another reason; the run then fails without computing or uploading anything on its account.
-pub async fn lost(
+pub async fn lost<S: AsRef<str>>(
     store: &mut Option<StoreSync>,
-    check: &[String],
-    fetch: &[String],
+    check: &[S],
+    fetch: &[S],
     pb: Option<&indicatif::ProgressBar>,
     all_outputs: &HashMap<String, OutputRef>,
     cached_ids: &HashSet<String>,
     cached_steps: &mut CachedSteps,
 ) -> Result<Vec<String>, String> {
+    // A store can still need to fetch inputs when there are no cached steps to requeue.
+    if cached_ids.is_empty() {
+        if let Some(s) = store.as_mut() {
+            s.ensure_local(fetch.iter().map(AsRef::as_ref), pb).await?;
+            s.take_missing();
+        }
+        return Ok(Vec::new());
+    }
     let separate_store = store.is_some();
     let in_store = |path: &str| store.as_ref().is_some_and(|s| s.holds(path));
     let local: Vec<&str> = check
         .iter()
-        .map(String::as_str)
+        .map(AsRef::as_ref)
         .filter(|path| !in_store(path))
         .collect();
     let here = flags(&local, |path| on_disk(path, separate_store));
@@ -336,15 +345,26 @@ pub async fn lost(
         .collect();
     let missing_from_store = match store.as_mut() {
         Some(s) => {
-            s.ensure_local(fetch.iter().map(String::as_str), pb).await?;
+            s.ensure_local(fetch.iter().map(AsRef::as_ref), pb).await?;
             s.take_missing()
         }
         None => Vec::new(),
     };
     gone.extend(missing_from_store.iter().map(String::as_str));
-    let lost = outputs_at(&gone, all_outputs, |id| {
-        cached_ids.contains(id) && cached_steps.knows(id)
-    });
+    if gone.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut lost: Vec<_> = cached_ids
+        .iter()
+        .filter(|id| {
+            all_outputs
+                .get(*id)
+                .is_some_and(|o| gone.contains(o.path.as_str()))
+        })
+        .filter(|id| cached_steps.knows(id))
+        .cloned()
+        .collect();
+    lost.sort_unstable();
     if !lost.is_empty()
         && let Some(s) = store.as_mut()
     {
@@ -398,7 +418,7 @@ pub fn recompute_warnings(lost: &[(String, String)], evicted: &HashSet<String>) 
 /// available whether or not its local copy is here, so a real run that finds the object gone
 /// computes a step the dry run reported as cached. A store that is a directory is looked at,
 /// and as in a real run its artifact is missing only if the store directory itself is there.
-fn predicted_gone(oref: &OutputRef, layout: Option<&ArtifactLayout>) -> bool {
+pub(crate) fn predicted_gone(oref: &OutputRef, layout: Option<&ArtifactLayout>) -> bool {
     match layout.and_then(|l| l.local_for(&oref.path).map(|mirror| (l, mirror))) {
         // Recorded in the store: read from its local mirror, or fetched from the store.
         Some((layout, mirror)) => {
@@ -429,7 +449,7 @@ pub(crate) async fn predict_recomputes(
     let gone = |oref: &&OutputRef| predicted_gone(oref, layout);
     // Each lost output's path is taken as it leaves `all_outputs`: copying every path first
     // cost a string per output per phase, 200k for a 200k-key node.
-    let lost = lose(cached_steps, all_outputs, &needed, gone);
+    let lost = lose(cached_steps, all_outputs, needed, gone);
     if let Some((id, _)) = lost
         .iter()
         .find(|(id, _)| pins.get(id).is_some_and(|pin| pin.user.is_some()))
@@ -468,7 +488,7 @@ pub(crate) fn predict_lost(
     needed: &[String],
     gone: impl Fn(&&OutputRef) -> bool + Sync,
 ) -> Vec<String> {
-    lose(cached, outputs, needed, gone)
+    lose(cached, outputs, needed.to_vec(), gone)
         .into_iter()
         .map(|(id, _)| id)
         .collect()
@@ -478,44 +498,50 @@ pub(crate) fn predict_lost(
 fn lose(
     cached: &mut CachedSteps,
     outputs: &mut HashMap<String, OutputRef>,
-    needed: &[String],
+    needed: Vec<String>,
     gone: impl Fn(&&OutputRef) -> bool + Sync,
 ) -> Vec<(String, String)> {
     let mut lost: Vec<(String, String)> = Vec::new();
-    let mut needed: HashSet<String> = needed.iter().cloned().collect();
+    let mut needed: HashSet<String> = needed.into_iter().collect();
     loop {
         if needed.is_empty() {
             return lost;
         }
-        let read: Vec<&OutputRef> = outputs
+        let mut read = outputs
             .values()
-            .filter(|o| needed.contains(&o.path))
-            .collect();
-        let gone_paths: HashSet<&str> = read
-            .iter()
-            .zip(flags(&read, &gone))
-            .filter(|(_, gone)| *gone)
-            .map(|(o, _)| o.path.as_str())
-            .collect();
+            .filter(|output| needed.contains(&output.path));
+        let mut gone_paths = HashSet::new();
+        loop {
+            let batch: Vec<_> = read.by_ref().take(1024).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let missing = flags(&batch, &gone);
+            for (output, missing) in batch.into_iter().zip(missing) {
+                if missing {
+                    gone_paths.insert(output.path.as_str());
+                }
+            }
+        }
         let layer = outputs_at(&gone_paths, outputs, |_| true);
         if layer.is_empty() {
             return lost;
         }
-        let mut removed = Vec::with_capacity(layer.len());
-        for id in &layer {
-            let path = outputs.remove(id).map(|o| o.path).unwrap_or_default();
-            removed.push((id.clone(), path));
+        let recover = cached.phase_for(&layer);
+        for id in layer {
+            let output = outputs
+                .remove(&id)
+                .expect("selected from completed outputs");
+            lost.push((id, output.path));
         }
         // What the steps now due to run read is needed in turn.
-        needed = cached
-            .phase_for(&layer)
+        needed = recover
             .map(|phase| {
                 input_paths(&build_provided_inputs(&phase, outputs))
                     .into_iter()
                     .collect()
             })
             .unwrap_or_default();
-        lost.extend(removed);
     }
 }
 
@@ -583,6 +609,58 @@ pub fn mark_recomputed(reports: &mut [StepReport], id: &str, dry: bool, evicted:
     r.warning = None;
     verdict(r, run);
     true
+}
+
+/// [`mark_recomputed`] for `count` more keys of `base` at once, after the first of them was
+/// marked on its own: the lines of the node (one per chunk of its keys) give up `count`
+/// cached keys in their order, as that many calls would take them, and `keys` (the least of
+/// those keys, at most as many as a line lists) join the keys the first such line lists. The
+/// node's line once its chunks are merged ([`crate::cache::merge_partition_reports`]) is the
+/// one those calls leave. Returns how many keys a line gave up.
+pub(crate) fn mark_recomputed_keys(
+    reports: &mut [StepReport],
+    base: &str,
+    count: usize,
+    keys: &[String],
+    evicted: bool,
+) -> usize {
+    let reason = if evicted {
+        RunReason::Evicted
+    } else {
+        RunReason::ArtifactMissing
+    };
+    let mut left = count;
+    let mut keys = Some(keys);
+    for r in reports.iter_mut().filter(|r| r.id == base) {
+        if left == 0 {
+            break;
+        }
+        let Some(p) = r.partitions.as_mut().filter(|p| p.cached > 0) else {
+            continue;
+        };
+        let taken = left.min(p.cached);
+        p.cached -= taken;
+        p.will_run += taken;
+        left -= taken;
+        if let Some(keys) = keys.take() {
+            p.will_run_keys = barca_store::results::key_preview(
+                std::mem::take(&mut p.will_run_keys)
+                    .into_iter()
+                    .chain(keys.iter().cloned()),
+            );
+        }
+        let word = if p.cached == 0 {
+            "run"
+        } else {
+            StepStatus::Partial.as_str()
+        };
+        if r.reason.is_none() {
+            r.reason = Some(reason.code().to_string());
+            r.detail = Some(reason.detail());
+        }
+        r.action = Some(word.to_string());
+    }
+    count - left
 }
 
 #[cfg(test)]

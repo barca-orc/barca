@@ -43,3 +43,22 @@ pub fn pin_lost(id: &str) -> String {
          (`barca pin {name} --versions`)."
     )
 }
+
+/// Resolve a user pin once and replay its exact first reference across windows and retries.
+/// Ordinary ledger authority cannot substitute a hit or miss for the chosen materialization.
+pub(crate) async fn materialization(
+    cache: Option<&barca_store::ledger::CacheReader>,
+    pins: &barca_store::pins::Snapshot,
+    pin: &db::AssetPin,
+) -> Result<Option<OutputRef>, barca_model::BarcaError> {
+    if let Some(output) = pins.materialization(pin)? {
+        return Ok(Some(output));
+    }
+    let output = match cache {
+        Some(cache) => db::success_at(cache, &pin.node_id, &pin.run_hash).await,
+        None => None,
+    };
+    output
+        .map(|output| pins.remember_materialization(pin, &output))
+        .transpose()
+}

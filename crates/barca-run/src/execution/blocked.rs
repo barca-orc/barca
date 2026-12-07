@@ -54,6 +54,91 @@ pub(super) enum Blocked {
     Whole,
 }
 
+impl Failures<'_> {
+    fn tainted(&self, up: &str, dropped: &HashSet<String>) -> bool {
+        self.failed_bases.contains(up)
+            || self
+                .blocked_keys
+                .get(up)
+                .is_some_and(|keys| !keys.is_empty())
+            || self.skipped.contains(up)
+            || dropped.contains(up)
+            || blocking_failure(self.dag, up, self.failed_bases).is_some()
+    }
+}
+
+/// Find the known key evidence behind an aligned input whose skip is not recorded yet.
+/// References point into the existing failure maps; a shared ancestor is visited once.
+fn unrecorded_keys<'a>(
+    f: &Failures<'a>,
+    base: &str,
+    dropped: &HashSet<String>,
+) -> Option<HashSet<&'a str>> {
+    let mut pending = vec![base];
+    let mut visited = HashSet::new();
+    let mut keys = HashSet::new();
+    while let Some(current) = pending.pop() {
+        if !visited.insert(current) {
+            continue;
+        }
+        let mut known = false;
+        for source in [f.failed_keys.get(current), f.blocked_keys.get(current)]
+            .into_iter()
+            .flatten()
+        {
+            if !source.is_empty() {
+                keys.extend(source.iter().map(String::as_str));
+                known = true;
+            }
+        }
+        if known {
+            continue;
+        }
+        if f.failed_bases.contains(current)
+            || f.skipped.contains(current)
+            || dropped.contains(current)
+        {
+            return None;
+        }
+        let node = f.dag.get_node(current)?;
+        if node.decl.partitions.is_empty()
+            || node
+                .resolved_collected
+                .values()
+                .any(|up| f.tainted(up, dropped))
+        {
+            return None;
+        }
+        let mut tainted = false;
+        for up in node
+            .resolved_inputs
+            .values()
+            .map(String::as_str)
+            .chain(f.dag.partition_sources(current))
+        {
+            if !f.tainted(up, dropped) {
+                continue;
+            }
+            tainted = true;
+            let input = f.dag.get_node(up)?;
+            if node.decl.partitions.len() != input.decl.partitions.len()
+                || !node
+                    .decl
+                    .partitions
+                    .keys()
+                    .all(|dim| input.decl.partitions.contains_key(dim))
+            {
+                return None;
+            }
+            pending.push(up);
+        }
+        if !tainted {
+            return None;
+        }
+    }
+    (!keys.is_empty()).then_some(keys)
+}
+
 /// How the failures reach `base`, a node [`blocking_failure`] says is below one. `dropped` are
 /// the bases of the same phase already decided to be blocked whole.
 pub(super) fn how(f: &Failures<'_>, base: &str, dropped: &HashSet<String>) -> Blocked {
@@ -63,13 +148,7 @@ pub(super) fn how(f: &Failures<'_>, base: &str, dropped: &HashSet<String>) -> Bl
     if node.decl.partitions.is_empty() {
         return Blocked::Whole;
     }
-    let tainted = |up: &str| {
-        f.failed_bases.contains(up)
-            || f.blocked_keys.get(up).is_some_and(|k| !k.is_empty())
-            || f.skipped.contains(up)
-            || dropped.contains(up)
-            || blocking_failure(f.dag, up, f.failed_bases).is_some()
-    };
+    let tainted = |up: &str| f.tainted(up, dropped);
     if node.resolved_collected.values().any(|up| tainted(up)) {
         return Blocked::Whole;
     }
@@ -100,8 +179,26 @@ pub(super) fn how(f: &Failures<'_>, base: &str, dropped: &HashSet<String>) -> Bl
         let failed = f.failed_keys.get(up).filter(|k| !k.is_empty());
         let blocked = f.blocked_keys.get(up).filter(|k| !k.is_empty());
         if failed.is_none() && blocked.is_none() {
-            // Nothing of it ran (failed before it had keys, or skipped whole).
-            return Blocked::Whole;
+            if f.failed_bases.contains(up) || f.skipped.contains(up) || dropped.contains(up) {
+                // An explicit whole failure/skip has no key evidence to propagate.
+                return Blocked::Whole;
+            }
+            // An aligned input's skipped item may still wait for another producer key
+            // before it is collected. Derive its blocked keys from the known ancestor
+            // failure instead of treating the absence of a recorded skip as a whole failure.
+            let Some(inherited) = unrecorded_keys(f, up, dropped) else {
+                return Blocked::Whole;
+            };
+            for key in inherited {
+                if seen.insert(key) {
+                    out.push(BlockedKey {
+                        key: key.to_owned(),
+                        upstream: format!("{up}[{key}]"),
+                        failed: false,
+                    });
+                }
+            }
+            continue;
         }
         for (keys, failed) in [(failed, true), (blocked, false)] {
             for key in keys.into_iter().flatten() {
@@ -290,6 +387,17 @@ def other_dim(region: str, forecast: dict) -> dict:
         assert_eq!(how(&f, "p.py:whole", &dropped), Blocked::Whole);
         assert_eq!(how(&f, "p.py:other_dim", &dropped), Blocked::Whole);
 
+        // Its input's skipped item need not have been collected yet. The aligned chain
+        // still blocks only this key, not the healthy keys in later preparation windows.
+        assert_eq!(
+            how(&f, "p.py:orders", &dropped),
+            Blocked::Keys(vec![BlockedKey {
+                key: "account=b".into(),
+                upstream: "p.py:promo[account=b]".into(),
+                failed: false,
+            }])
+        );
+
         // Below the narrowed consumer: the blocked key carries, and names the step skipped.
         let blocked = keys("p.py:promo", &["account=b"]);
         let f = Failures {
@@ -321,6 +429,56 @@ def other_dim(region: str, forecast: dict) -> dict:
             ..f
         };
         assert_eq!(how(&f, "p.py:summary", &dropped), Blocked::Whole);
+    }
+
+    #[test]
+    fn unrecorded_shared_paths_preserve_keys_and_whole_input_barriers() {
+        for collected in [false, true] {
+            let mut source = String::from(
+                "from barca import asset, partitions, collect\n@asset(partitions={'k': partitions(['bad', 'good'])})\ndef root(k): return k\n",
+            );
+            let mut previous = "root".to_owned();
+            for at in 0..12 {
+                for branch in ["left", "right"] {
+                    source.push_str(&format!("@asset(partitions={{'k': partitions(['bad', 'good'])}}, inputs={{'value': {previous}}})\ndef {branch}{at}(k, value): return value\n"));
+                }
+                let left = if collected && at == 4 {
+                    format!("collect(left{at})")
+                } else {
+                    format!("left{at}")
+                };
+                source.push_str(&format!("@asset(partitions={{'k': partitions(['bad', 'good'])}}, inputs={{'left': {left}, 'right': right{at}}})\ndef joined{at}(k, left, right): return 1\n"));
+                previous = format!("joined{at}");
+            }
+            let dag = barca_python::link::build(
+                &barca_python::parse::extract_nodes(&source, "p.py").unwrap(),
+            )
+            .unwrap();
+            let failed_bases = HashSet::from(["p.py:root".to_owned()]);
+            let failed_keys = keys("p.py:root", &["k=bad"]);
+            let none = Keys::new();
+            let skipped = HashSet::new();
+            let failures = Failures {
+                dag: &dag,
+                failed_bases: &failed_bases,
+                failed_keys: &failed_keys,
+                blocked_keys: &none,
+                skipped: &skipped,
+            };
+            let found = how(&failures, "p.py:joined11", &HashSet::new());
+            if collected {
+                assert_eq!(found, Blocked::Whole);
+            } else {
+                assert_eq!(
+                    found,
+                    Blocked::Keys(vec![BlockedKey {
+                        key: "k=bad".into(),
+                        upstream: "p.py:left11[k=bad]".into(),
+                        failed: false
+                    }])
+                );
+            }
+        }
     }
 
     fn how_keys(f: &Failures<'_>, base: &str, dropped: &HashSet<String>) -> Vec<BlockedKey> {

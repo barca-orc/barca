@@ -260,6 +260,9 @@ async fn read(
         path_scope: "local".into(),
         error: None,
     };
+    // With a store: where `barca gc` packed this machine's copies (`[cache] pack_small`),
+    // read for each key as it is answered.
+    let packed = tokio::sync::Mutex::new(barca_store::mirror_packs::Index::new(&local_root));
     let reader = Reader {
         cfg: &cfg,
         python,
@@ -267,6 +270,8 @@ async fn read(
         local_root: &local_root,
         layout: &layout,
         pending: &pending,
+        packed: &packed,
+        cache: cache.as_ref(),
     };
     let mut values: BTreeMap<String, Vec<(Option<String>, Value)>> = BTreeMap::new();
     let mut reads = Vec::new();
@@ -702,6 +707,10 @@ struct Reader<'a> {
     layout: &'a ArtifactLayout,
     /// Uploads not finished yet: the store does not have these.
     pending: &'a [barca_db::pending_uploads::PendingUpload],
+    /// With a store, the packed local copies of this machine, and the connection their
+    /// places are read through.
+    packed: &'a tokio::sync::Mutex<barca_store::mirror_packs::Index>,
+    cache: Option<&'a db::CacheReader>,
 }
 
 /// How one key was answered.
@@ -753,9 +762,24 @@ impl Reader<'_> {
             )));
         }
         let absolute = self.local_file(&stored)?;
+        // With a store, this machine's copy may be packed (`barca_store::mirror_packs`): it is
+        // read from its pack when the pack holds the recorded bytes, and fetched from the
+        // store as a file like any other copy that is not here.
+        let place = match self.cache {
+            Some(cache) if self.cfg.remote_artifacts() => {
+                let mut packed = self.packed.lock().await;
+                packed.prepare(cache.conn(), &[stored.as_str()]).await;
+                packed.place(&stored, row.output.content_hash.as_deref())
+            }
+            _ => None,
+        };
+        let absolute = match place {
+            Some(place) => PathBuf::from(place),
+            None => absolute,
+        };
         let mut source = "disk";
-        // A packed result (`barca_model::packs`) is a range of its pack, never fetched: with a
-        // separate store nothing is packed.
+        // A packed result (`barca_model::packs`) is a range of its pack, which holds it or
+        // does not: only a file is fetched.
         let packed = absolute.to_str().is_some_and(barca_model::packs::is_packed);
         let present = if packed {
             absolute.to_str().is_some_and(barca_model::packs::is_file)

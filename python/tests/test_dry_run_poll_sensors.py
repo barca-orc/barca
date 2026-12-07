@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from .helpers import barca, write_module
+from .helpers import barca, clean_env, write_module
 
 PIPELINE = """
     import json
@@ -406,3 +406,45 @@ def test_a_task_waits_on_a_failed_evaluated_sensor_even_when_forced(tmp_path):
         step = by_name(result)[name]
         assert (step["action"], step["reason"]) == ("unknown", "sensor_failed")
     assert files_under(tmp_path / ".barca") == before
+
+
+@pytest.mark.parametrize("keys", [["a", "a", "b"], ["a]", "b"]])
+def test_polled_source_is_evaluated_once_for_repeated_and_opaque_keys(tmp_path, keys):
+    from .test_predict_windows import scrub
+
+    write_module(
+        tmp_path,
+        "pipeline.py",
+        r"""
+        from pathlib import Path
+        from barca import asset, partitions_from, sensor
+
+        @sensor()
+        def source():
+            with Path("calls").open("a") as out:
+                out.write("source\n")
+            return KEYS
+
+        @asset(partitions={"k": partitions_from(source)})
+        def value(k: str) -> str:
+            return k
+    """.replace("KEYS", repr(keys)),
+    )
+    documents = []
+    for window in ("0", "1"):
+        (tmp_path / "calls").unlink(missing_ok=True)
+        proc = barca(
+            tmp_path,
+            "get",
+            "pipeline.py",
+            "--dry-run",
+            "--poll-sensors",
+            "--json",
+            env=clean_env(BARCA_TEST_PREDICT_WINDOW=window, BARCA_TRACE_TIMING="1"),
+        )
+        documents.append(scrub(result_of(proc)))
+        assert (tmp_path / "calls").read_text().splitlines() == ["source"]
+        assert not (tmp_path / ".barca").exists()
+        if window != "0":
+            assert "windows stopped" not in proc.stderr
+    assert documents[0] == documents[1]

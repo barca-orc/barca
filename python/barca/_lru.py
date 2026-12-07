@@ -167,6 +167,13 @@ class _ArtifactLRU:
         self._max = max_entries
         self._max_total_bytes = max_total_bytes
         self._total_bytes = 0
+        self._under_pressure = False
+
+    def set_memory_pressure(self, under_pressure: bool) -> None:
+        self._under_pressure = under_pressure
+        if under_pressure:
+            self._entries.clear()
+            self._total_bytes = 0
 
     @staticmethod
     def _key(path: str, frame_type: str | None) -> tuple[str, str]:
@@ -203,7 +210,7 @@ class _ArtifactLRU:
             raise ValueError(f"size_bytes must not be negative, got {size_bytes}")
         key = self._key(path, frame_type)
         self._drop(key)
-        if size_bytes > self._max_total_bytes:
+        if self._under_pressure or size_bytes > self._max_total_bytes:
             return False  # can never fit: don't evict the others to find that out
         try:
             if not _cacheable(value):
@@ -232,6 +239,8 @@ class _ArtifactLRU:
         asked. An artifact whose size is unknown or over `_LRU_MAX_ARTIFACT_BYTES` is not
         cached, and an entry already held for it is dropped.
         """
+        if self._under_pressure:
+            return False
         if size_bytes is None:
             size_bytes = artifact_size(path)
         if size_bytes is None or size_bytes > _LRU_MAX_ARTIFACT_BYTES:

@@ -63,6 +63,7 @@ mod returned;
 mod select;
 mod session;
 mod sinks;
+mod spilled_outputs;
 mod trace;
 mod window;
 mod workers;
@@ -311,6 +312,9 @@ async fn execute_started(
         .accepted_at
         .map(|at| (barca_model::time::now_secs_f64() - at - opened).max(0.0));
     drive_phases(&mut session).await?;
+    // Recovery has finished, including checks of the artifacts returned to the caller.
+    session.state.cached_steps = Default::default();
+    session.state.decide_state.finish_decisions();
     session.state.timed_to = session.started.trace.start.elapsed().as_secs_f64();
     session.state.timings.steps_seconds = session.state.timed_to - opened;
     if request.options.host.shared_capacity().is_some() {
@@ -336,37 +340,48 @@ async fn execute_started(
     // the run is recorded, so that the run's backup carries it and nothing is written locally
     // after it (RFC-0012).
     // A tick returns its targets to nobody, so it reads none of them by returning them (#1129).
-    let returned: Vec<String> = if request.rules.tick.is_some() {
-        Vec::new()
-    } else {
-        let ids: Vec<&str> = prepared.targets.iter().map(|(_, id)| id.as_str()).collect();
-        let requested = recover::requested(&prepared.exec_plan, &ids);
-        session
-            .state
-            .results
-            .outputs
-            .iter()
-            .filter(|(id, _)| requested.contains(recover::base_of(id)))
-            .map(|(_, o)| o.path.clone())
-            .collect()
-    };
-    session.state.read_paths.extend(returned);
-    // A result read within the last hour keeps its stamp (`cache::READ_STAMP_REFRESH`).
-    let recent = &session.state.decide_state.recently_read;
-    let mut read: Vec<String> = session
-        .state
-        .read_paths
-        .iter()
-        .filter(|p| !recent.contains(*p))
-        .cloned()
-        .collect();
-    read.sort();
+    let returned: Option<std::collections::HashSet<String>> =
+        request.rules.tick.is_none().then(|| {
+            let ids: Vec<&str> = prepared.targets.iter().map(|(_, id)| id.as_str()).collect();
+            recover::requested(&prepared.exec_plan, &ids)
+        });
     // Their `last_read_at` is written with the run's ledger, on its connection.
-    let elapsed = record_and_publish(&mut session, &read).await?;
+    let elapsed = record_and_publish(&mut session, returned.as_ref()).await?;
     if let Some(error) = session.state.usage_error.take() {
         return Err(BarcaError::Usage(error));
     }
+    // Once the ledger has consumed intermediate results, explicit target outcomes and their
+    // store fetches need only exact target IDs and their partitions. GC still protects paths.
+    let mut protected_paths =
+        (request.cfg.cache_max_size != barca_model::cache_size::MaxSize::Off).then(Vec::new);
+    if let Some(paths) = &mut protected_paths {
+        session
+            .state
+            .spilled_outputs
+            .protect_paths(&session.state.results.outputs, paths)?;
+    }
+    if !prepared.targets.is_empty() {
+        let target_ids: std::collections::HashSet<&str> =
+            prepared.targets.iter().map(|(_, id)| id.as_str()).collect();
+        let outputs = &mut session.state.results.outputs;
+        for (_, output) in outputs.extract_if(|id, _| {
+            !target_ids.contains(id.as_str())
+                && !id
+                    .match_indices('[')
+                    .any(|(i, _)| target_ids.contains(&id[..i]))
+        }) {
+            if let Some(paths) = &mut protected_paths {
+                paths.push(output.path);
+            }
+        }
+    }
     let mut executed = return_outputs(&mut session, elapsed).await?;
+    let outputs = std::mem::take(&mut session.state.results.outputs);
+    if let Some(paths) = &mut protected_paths {
+        paths.extend(outputs.into_values().map(|output| output.path));
+    } else {
+        drop(outputs);
+    }
     if session.state.phase_error.is_none()
         && session.state.step_failure.is_none()
         && session.state.transfer_error.is_none()
@@ -387,7 +402,7 @@ async fn execute_started(
             )
             .await?;
     }
-    let own = cache_check_inputs(&session, &executed);
+    let own = cache_check_inputs(&mut session, protected_paths);
     let pin = session.state.pin.take();
     let cfg = request.cfg;
     drop(session);

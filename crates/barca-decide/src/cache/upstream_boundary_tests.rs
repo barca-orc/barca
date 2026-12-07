@@ -499,6 +499,12 @@ async fn a_registered_keywise_domain_decides_only_complete_aligned_keys() {
             .cloned()
             .collect(),
     );
+    // Three positions can name one key. Their count cannot certify the full three-key input.
+    let repeated = own.with_keys(vec![own.partition_keys[0].clone(); 3]);
+    state
+        .require_upstream_hashes_for(&repeated, Some(&dag))
+        .unwrap();
+    assert!(!state.complete_upstreams.contains("t.py:part"));
     assert_eq!(own.partition_keys.len(), 1);
     decide_step(&dag, &CachePolicy::CacheAware, None, &mut state, &own)
         .await
@@ -519,4 +525,101 @@ async fn a_registered_keywise_domain_decides_only_complete_aligned_keys() {
             .is_err()
     );
     assert!(!state.run_hashes.contains_key("t.py:aligned[k=b]"));
+}
+
+#[test]
+fn whole_asset_refresh_evidence_is_constant_per_node_and_keeps_alignment_and_fan_in() {
+    let (dag, phases) = planned(2);
+    let consumer = step(&phases, "t.py:report");
+    let mut held = DecideState::default();
+    let mut windowed = DecideState::default();
+    windowed.streamed.insert("t.py:part".into());
+    windowed.uniform_refresh = true;
+    for i in 0..100_000 {
+        let id = format!("t.py:part[k={i}]");
+        remember_refresh(&mut held, &id, "t.py:part", &RunReason::RefreshAll);
+        remember_refresh(&mut windowed, &id, "t.py:part", &RunReason::RefreshAll);
+    }
+    assert_eq!(windowed.cascade_roots.len(), 1);
+    assert_eq!(windowed.refreshed_ids.len(), 1);
+    assert_eq!(held.cascade_roots.len(), 100_000);
+    // A whole-input consumer has no current aligned hash; it reads any refreshed key.
+    assert_eq!(
+        stale_refresh_root(&dag, &windowed, &consumer, "t.py:report"),
+        stale_refresh_root(&dag, &held, &consumer, "t.py:report")
+    );
+    // An aligned consumer reads the current window's hash. Its root is the same.
+    for state in [&mut held, &mut windowed] {
+        state
+            .run_hashes
+            .insert("t.py:part[k=99999]".into(), "hash".into());
+    }
+    assert_eq!(
+        stale_refresh_root(&dag, &windowed, &consumer, "t.py:report[k=99999]"),
+        stale_refresh_root(&dag, &held, &consumer, "t.py:report[k=99999]")
+    );
+    let policy = CachePolicy::RefreshSelective {
+        names: vec!["part".into()],
+        cascade: true,
+        since: 0.0,
+    };
+    assert_eq!(
+        refresh_reason(&dag, &policy, &windowed, &consumer, "t.py:report", true),
+        refresh_reason(&dag, &policy, &held, &consumer, "t.py:report", true)
+    );
+}
+
+#[test]
+fn counted_refresh_reports_preserve_partial_and_accepted_time_successes() {
+    let (dag, phases) = planned(1);
+    let step = step(&phases, "t.py:part");
+    let output = OutputRef {
+        path: "artifact".into(),
+        format: "json".into(),
+        size_bytes: 1,
+        elapsed_seconds: None,
+        content_hash: None,
+    };
+    for cached_count in 0..=step.partition_keys.len() {
+        for refreshed in [false, true] {
+            for stale_root in [None, Some("upstream".to_string())] {
+                let missing = step.partition_keys[cached_count..].to_vec();
+                let refresh = (!missing.is_empty()).then_some(RunReason::RefreshAll);
+                let counts = PartitionCounts {
+                    cached: cached_count,
+                    missing: missing.len(),
+                    refresh: refresh.clone(),
+                    refreshed,
+                    stale_root: stale_root.clone(),
+                };
+                let counted = report_for_keys(
+                    &dag,
+                    &step,
+                    None,
+                    &counts,
+                    missing.iter().map(|key| key.suffix()).collect(),
+                );
+                let held = report_for(
+                    &dag,
+                    &step,
+                    &Decision::Partitioned {
+                        cached: step.partition_keys[..cached_count]
+                            .iter()
+                            .map(|key| (key.display_id(&step.step_id.base), output.clone()))
+                            .collect(),
+                        missing,
+                        refresh,
+                        cutoff_stopped: false,
+                        refreshed,
+                        stale_root,
+                    },
+                    true,
+                );
+                assert_eq!(
+                    serde_json::to_value(counted).unwrap(),
+                    serde_json::to_value(held).unwrap()
+                );
+            }
+        }
+    }
 }

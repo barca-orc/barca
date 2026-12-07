@@ -1,0 +1,203 @@
+{
+  "source_commit": "b061c8caa9d192c0eec9189ca696a30b21e5f74a",
+  "binary_sha256": "1335aacf3ffadea93545e354924b7ae567926c6a6f4377591bdfe480d5917634",
+  "profile": "fast",
+  "date": "2026-12-06",
+  "host": "shared Fedora, 32 logical CPUs, 62 GiB RAM",
+  "load_at_capture": [
+    3.3486328125,
+    3.68212890625,
+    3.78515625
+  ],
+  "command": "TMPDIR=/var/tmp PERF_GATE_DIR=OWNED_DIR BARCA_BIN=PRIVATE_BINARY PATH=PRIVATE_VENV_BIN:$PATH python scripts/perf-gate.py",
+  "scope": "All nine existing budgets, including newly integrated bounded-prediction inspection controls. The cold budget remains the existing slope guard, not proof that #655 is complete.",
+  "checks": [
+    {
+      "check": "trivial",
+      "runs": 15,
+      "wall_ms_median": 52.3,
+      "wall_ms_range": [
+        47.1,
+        57.5
+      ],
+      "coordinator_cpu_ms_median": 12.9,
+      "coordinator_peak_kib_max": 17924,
+      "limits": {
+        "wall_ms_median": 100.0,
+        "coordinator_cpu_ms_median": 25.0,
+        "coordinator_peak_kib_max": 19531
+      }
+    },
+    {
+      "check": "worker_start",
+      "runs": 25,
+      "worker_cpu_ms_median": 27.1,
+      "python_cpu_ms_median": 10.6,
+      "limits": {
+        "cpu_ratio": 4.7
+      },
+      "cpu_ratio": 2.57
+    },
+    {
+      "check": "fan_out",
+      "steps": 160,
+      "workers": 8,
+      "sleep_ms": 50,
+      "limits": {
+        "busiest_worker": 1.15,
+        "worker_ms_per_step_ratio": 1.25,
+        "coordinator_cpu_us_per_step": 800.0
+      },
+      "busiest_worker_steps": [
+        20,
+        20
+      ],
+      "busiest_worker": 1.0,
+      "worker_ms_per_step": [
+        51.8,
+        51.8
+      ],
+      "worker_ms_per_step_ratio": 1.04,
+      "coordinator_cpu_us_per_step": 387.9
+    },
+    {
+      "check": "incremental",
+      "keys": "5000",
+      "seconds": 1.5,
+      "warm_runs": 4,
+      "coordinator_cpu_ms_max": 17.982,
+      "coordinator_peak_kib_max": 18852,
+      "wall_s_max": 0.065,
+      "limits": {
+        "coordinator_cpu_ms": 40.0,
+        "coordinator_peak_kib": 19531
+      }
+    },
+    {
+      "check": "history",
+      "keys": 300,
+      "rows": 60000,
+      "plan_reasons_ms": [
+        1.8,
+        1.6,
+        1.6
+      ],
+      "limits": {
+        "plan_reasons_ms_median": 25.0
+      },
+      "plan_reasons_ms_median": 1.6
+    },
+    {
+      "check": "unpartitioned",
+      "nodes": 20000,
+      "base_nodes": 2000,
+      "seconds": 25.2,
+      "wall_s": 22.4,
+      "limits": {
+        "work_per_node": 10.0,
+        "cpu_per_node_ratio": 4.0
+      },
+      "work_per_node": [
+        4.98,
+        5.0
+      ],
+      "cpu_us_per_node_base": 63.8,
+      "cpu_us_per_node_first_quarter": 98.6,
+      "cpu_us_per_node": 94.6,
+      "cpu_per_node_ratio": 1.54
+    },
+    {
+      "check": "noop",
+      "keys": 100,
+      "base_keys": 10,
+      "runs": 7,
+      "limits": {
+        "identities": 80,
+        "peak_growth_kib": 2048,
+        "cpu_ratio": 1.75,
+        "wall_ms_median": 1000.0
+      },
+      "seconds": 6.2,
+      "steps": [
+        1727,
+        15047
+      ],
+      "identities_max": 42,
+      "wall_ms_median": 147.4,
+      "coordinator_cpu_ms_median": [
+        67.2,
+        66.4
+      ],
+      "coordinator_peak_kib_min": [
+        25128,
+        25316
+      ],
+      "peak_growth_kib": 188,
+      "cpu_ratio": 0.99
+    },
+    {
+      "check": "inspection",
+      "keys": 20000,
+      "limits": {
+        "peak_kib": 32768,
+        "wall_ms": 3000.0,
+        "keys_held": 16,
+        "predicted_peak_kib": 65536
+      },
+      "seed_seconds": 5.5,
+      "wall_ms": [
+        196.8,
+        207.9
+      ],
+      "peak_kib": [
+        23756,
+        23504
+      ],
+      "expanded": [
+        false,
+        false
+      ],
+      "predicted_wall_ms": [
+        355.3,
+        252.1
+      ],
+      "predicted_peak_kib": [
+        26384,
+        42588
+      ],
+      "keys_held": [
+        1,
+        1
+      ],
+      "windows": [
+        16,
+        16
+      ],
+      "hashes_after_a_window": [
+        1,
+        1
+      ]
+    },
+    {
+      "check": "cold",
+      "keys": [
+        5000,
+        50000
+      ],
+      "steps": [
+        10001,
+        100001
+      ],
+      "coordinator_peak_kib": [
+        84364,
+        319460
+      ],
+      "kib_per_step": 2.61,
+      "wall_s": 11.0,
+      "limits": {
+        "kib_per_step": 3.8
+      }
+    }
+  ],
+  "result": "all nine existing budgets met"
+}

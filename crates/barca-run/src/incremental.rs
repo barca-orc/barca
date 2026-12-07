@@ -52,6 +52,9 @@ pub(crate) struct Incremental {
     /// (`unseeded_cached`), and summing 50,000 counts each time is the walk #1237 removed.
     cached_total: usize,
     pub(crate) filters: HashMap<String, (String, Arc<HashSet<String>>)>,
+    /// Complete selected counts for nodes prepared through disjoint key fragments.
+    /// The proof keeps this count while cache counters accumulate fragment-local counts.
+    keywise_domains: HashMap<String, usize>,
     seeded: HashSet<String>,
     /// Nodes this run reads as they are because of a pin (`barca pin`) or, under a tick, a
     /// pause. What holds one is outside the proof's signature and can be lifted without a
@@ -155,6 +158,7 @@ impl Incremental {
             cached: HashMap::new(),
             cached_total: 0,
             filters: HashMap::new(),
+            keywise_domains: HashMap::new(),
             seeded: HashSet::new(),
             held,
         }))
@@ -253,6 +257,30 @@ impl Incremental {
         }
     }
 
+    /// A known proof keeps the sparse/fresh path ahead of domain expansion. New or
+    /// changed definitions and always-run nodes need full decisions, made in windows.
+    pub(crate) fn needs_full_preparation(&self, dag: &Dag, id: &str) -> bool {
+        self.previous
+            .nodes
+            .get(id)
+            .is_none_or(|old| old.signature != self.signatures[id])
+            || self.held.contains(id)
+            || dag.get_node(id).is_some_and(|node| {
+                node.kind() != NodeKind::Asset || matches!(node.decl.freshness, Freshness::Manual)
+            })
+    }
+
+    /// Register the complete selected domain once, before disjoint preparation fragments.
+    /// Proof counts describe that domain; cached accounting accumulates only each fragment.
+    pub(crate) fn register_keywise_phase(&mut self, phase: &Phase) {
+        let mut counts = HashMap::new();
+        for step in phase.streams.iter().flat_map(|s| &s.steps) {
+            *counts.entry(step.step_id.base_id().to_owned()).or_default() +=
+                step.partition_keys.len();
+        }
+        self.keywise_domains.extend(counts);
+    }
+
     /// Remove proven fresh steps before partition expansion and cache lookup.
     pub(crate) fn prune(&mut self, dag: &Dag, original: &Phase) -> (Phase, Vec<StepReport>, usize) {
         let planned: HashSet<_> = original
@@ -264,7 +292,10 @@ impl Incremental {
         let mut reports = Vec::new();
         let mut omitted = 0;
         for id in dag.order_for(planned.iter().copied()) {
-            if let Some(was) = self.cached.remove(id) {
+            let domain_count = self.keywise_domains.get(id).copied();
+            if domain_count.is_none()
+                && let Some(was) = self.cached.remove(id)
+            {
                 self.cached_total -= was;
             }
             self.filters.remove(id);
@@ -279,8 +310,18 @@ impl Incremental {
                     ..old
                 },
             );
-            let count = self.count(dag, id, original);
-            self.next.nodes.get_mut(id).unwrap().count = count;
+            let count = if domain_count.is_some() {
+                original
+                    .streams
+                    .iter()
+                    .flat_map(|s| &s.steps)
+                    .filter(|s| s.step_id.base_id() == id)
+                    .map(|s| s.partition_keys.len())
+                    .sum()
+            } else {
+                self.count(dag, id, original)
+            };
+            self.next.nodes.get_mut(id).unwrap().count = domain_count.unwrap_or(count);
             let kept = match &change {
                 Change::Fresh => 0,
                 Change::Keys(dim, values) => {
@@ -294,7 +335,18 @@ impl Incremental {
                             )
                         },
                     );
-                    let kept = active.len().min(count);
+                    let kept = if domain_count.is_some() {
+                        original
+                            .streams
+                            .iter()
+                            .flat_map(|s| &s.steps)
+                            .filter(|s| s.step_id.base_id() == id)
+                            .flat_map(|s| &s.partition_keys)
+                            .filter(|key| key.get(dim).is_some_and(|v| active.contains(v)))
+                            .count()
+                    } else {
+                        active.len().min(count)
+                    };
                     self.filters.insert(id.to_owned(), (dim.clone(), active));
                     kept
                 }
@@ -303,7 +355,9 @@ impl Incremental {
             let cached = count.saturating_sub(kept);
             if cached > 0 || (count == 0 && matches!(change, Change::Fresh)) {
                 self.cached_total += cached;
-                if let Some(was) = self.cached.insert(id.to_owned(), cached) {
+                if domain_count.is_some() {
+                    *self.cached.entry(id.to_owned()).or_default() += cached;
+                } else if let Some(was) = self.cached.insert(id.to_owned(), cached) {
                     self.cached_total -= was;
                 }
                 omitted += cached;
@@ -342,8 +396,12 @@ impl Incremental {
                     return false;
                 }
                 if let Some((dim, values)) = self.filters.get(id) {
+                    let had_keys = !step.partition_keys.is_empty();
                     step.partition_keys
                         .retain(|k| k.get(dim).is_some_and(|v| values.contains(v)));
+                    if had_keys && step.partition_keys.is_empty() {
+                        return false;
+                    }
                 }
                 true
             });
@@ -359,7 +417,6 @@ impl Incremental {
         outputs: &HashMap<String, OutputRef>,
         hashes: &HashMap<String, String>,
         observations: &HashMap<String, String>,
-        source_observations: &HashMap<String, serde_json::Value>,
     ) {
         let bases: HashSet<_> = phase
             .streams
@@ -367,14 +424,7 @@ impl Incremental {
             .flat_map(|s| &s.steps)
             .map(|s| s.step_id.base_id())
             .collect();
-        self.observe_nodes(
-            dag,
-            bases,
-            outputs,
-            hashes,
-            observations,
-            source_observations,
-        );
+        self.observe_nodes(dag, bases, outputs, hashes, observations, &HashMap::new());
     }
 
     /// [`Self::observe`] for the nodes `bases`: a node is observed when it is over, whatever
@@ -386,7 +436,7 @@ impl Incremental {
         outputs: &HashMap<String, OutputRef>,
         hashes: &HashMap<String, String>,
         observations: &HashMap<String, String>,
-        source_observations: &HashMap<String, serde_json::Value>,
+        source_observations: &HashMap<String, &serde_json::Value>,
     ) {
         for id in bases {
             let Some(proof) = self.next.nodes.get_mut(id) else {
@@ -453,6 +503,15 @@ impl Incremental {
         }
     }
 
+    /// Whether this base has a prior proof with any reusable outputs.
+    pub(crate) fn can_seed_base(&self, base: &str) -> bool {
+        self.previous.nodes.contains_key(base)
+            && matches!(
+                self.changes.get(base),
+                Some(Change::Fresh | Change::Keys(_, _))
+            )
+    }
+
     pub(crate) fn can_seed(&self, base: &str, key: Option<&PartitionKey>) -> bool {
         match self.changes.get(base) {
             Some(Change::Fresh) => true,
@@ -481,8 +540,8 @@ impl Incremental {
                 source
                     .keys()
                     .ok()?
-                    .iter()
-                    .map(|v| PartitionKey::single(dim.clone(), v.clone()))
+                    .into_iter()
+                    .map(|v| PartitionKey::single(dim.clone(), v))
                     .collect(),
             );
         }
@@ -516,6 +575,7 @@ impl Incremental {
         outputs: &mut HashMap<String, OutputRef>,
         cached_ids: &mut HashSet<String>,
         cached_steps: &mut barca_decide::recover::CachedSteps,
+        pin: Option<&barca_store::gc::Pin>,
         store: &mut Option<barca_store::store_sync::StoreSync>,
     ) -> Result<(), BarcaError> {
         if self.previous.nodes.is_empty() {
@@ -540,38 +600,6 @@ impl Incremental {
             Some(barca_decide::cache::CacheReader::for_config(cfg).await?)
         } else {
             None
-        };
-        let mut rows = match &cache {
-            Some(cache) => {
-                let needed: Vec<_> = ids
-                    .iter()
-                    .filter(|(_, key)| cfg.remote_artifacts() || key.is_some())
-                    .map(|(base, key)| {
-                        key.as_ref()
-                            .map_or_else(|| base.clone(), |key| key.display_id(base))
-                    })
-                    .collect();
-                latest_many(
-                    cache,
-                    &needed,
-                    self.generation,
-                    &needed
-                        .iter()
-                        .filter_map(|id| {
-                            let step = barca_model::model::StepId::parse(id);
-                            self.previous
-                                .nodes
-                                .get(step.base_id())?
-                                .selected
-                                .get(id)
-                                .map(|hash| (id.clone(), hash.clone()))
-                        })
-                        .collect(),
-                    &mut state.recently_read,
-                )
-                .await?
-            }
-            None => HashMap::new(),
         };
         // Recovery needs source fingerprints only for direct keyed inputs. Project all
         // requested values once per source; a per-key scan makes returned refs quadratic.
@@ -609,91 +637,138 @@ impl Incremental {
                 Some((id, Arc::new(hashes)))
             })
             .collect();
-        for (base, key) in ids {
-            let display = key
-                .as_ref()
-                .map_or_else(|| base.clone(), |k| k.display_id(&base));
-            if outputs.contains_key(&display)
-                || self.seeded.contains(&display)
-                || !self.can_seed(&base, key.as_ref())
-            {
-                continue;
+        let mut remaining = ids.into_iter();
+        loop {
+            let window: Vec<_> = remaining.by_ref().take(LOOKUP_WINDOW).collect();
+            if window.is_empty() {
+                break;
             }
-            if !self.previous.nodes.contains_key(&base) {
-                continue;
-            }
-            let known = (key.is_none() && !cfg.remote_artifacts())
-                .then(|| self.previous.nodes.get(&base))
-                .flatten()
-                .and_then(|p| {
-                    Some((p.run_hash.clone()?, {
-                        let mut output = p.output.clone()?;
-                        output.content_hash = p.output_hash.clone();
-                        output
-                    }))
-                });
-            let Some((run_hash, output)) = (match known {
-                Some(v) => Some(v),
-                None => rows.remove(&display),
-            }) else {
-                continue;
-            };
-            let output = barca_decide::cache::accept_cache_hit(store, &display, output);
-            self.seeded.insert(display.clone());
-            let template = &self.templates[&base];
-            let mut step = template.with_keys(key.into_iter().collect());
-            step.run_hashes.insert(display.clone(), run_hash.clone());
-            if !step.pending_partitions.is_empty()
-                && !step.partition_keys.is_empty()
-                && let Some(node) = dag.get_node(&base)
-            {
-                let mut sources = Vec::new();
-                for dim in step.pending_partitions.keys() {
-                    if let Some((source_id, source)) = self.source_for(dag, &base) {
-                        if !source.is_keyed() {
-                            continue;
-                        }
-                        let inherited = node.decl.inherited_partitions.contains(dim);
-                        let named = step
-                            .inputs
+            let mut rows = match &cache {
+                Some(cache) => {
+                    let needed: Vec<_> = window
+                        .iter()
+                        .filter(|(_, key)| cfg.remote_artifacts() || key.is_some())
+                        .map(|(base, key)| {
+                            key.as_ref()
+                                .map_or_else(|| base.clone(), |key| key.display_id(base))
+                        })
+                        .collect();
+                    latest_many(
+                        cache,
+                        &needed,
+                        self.generation,
+                        &needed
                             .iter()
-                            .find(|(_, up)| *up == source_id)
-                            .map(|(p, _)| p.clone());
-                        let param = if inherited {
-                            None
-                        } else {
-                            Some(named.unwrap_or_else(|| {
-                                barca_compile::targets::short_name(source_id).to_owned()
-                            }))
-                        };
-                        if let Some(param) = &param {
-                            step.inputs.remove(param);
-                        }
-                        sources.push(barca_model::keyed::KeyedSource {
-                            dim: dim.clone(),
-                            source_id: source_id.to_owned(),
-                            path: self.next.nodes[source_id]
-                                .output
-                                .as_ref()
-                                .unwrap()
-                                .path
-                                .clone(),
-                            param,
-                            hashes: if inherited {
-                                Arc::default()
-                            } else {
-                                fingerprints.get(source_id).cloned().unwrap_or_default()
-                            },
-                        });
-                    }
+                            .filter_map(|id| {
+                                let step = barca_model::model::StepId::parse(id);
+                                self.previous
+                                    .nodes
+                                    .get(step.base_id())?
+                                    .selected
+                                    .get(id)
+                                    .map(|hash| (id.clone(), hash.clone()))
+                            })
+                            .collect(),
+                        &mut state.recently_read,
+                    )
+                    .await?
                 }
-                step.keyed.sources = (!sources.is_empty()).then(|| Arc::new(sources));
-                step.pending_partitions.clear();
+                None => HashMap::new(),
+            };
+            // With a store: where this machine packed its copies of these results.
+            if let (Some(s), Some(cache)) = (store.as_mut(), &cache) {
+                s.prepare_packed(cache.conn(), rows.values().map(|(_, o)| o.path.as_str()))
+                    .await;
             }
-            state.seed_fresh(dag, &step, &display, run_hash, output.content_hash.as_ref());
-            outputs.insert(display.clone(), output);
-            cached_ids.insert(display);
-            cached_steps.remember(step);
+            for (base, key) in window {
+                let display = key
+                    .as_ref()
+                    .map_or_else(|| base.clone(), |k| k.display_id(&base));
+                if outputs.contains_key(&display)
+                    || self.seeded.contains(&display)
+                    || !self.can_seed(&base, key.as_ref())
+                {
+                    continue;
+                }
+                if !self.previous.nodes.contains_key(&base) {
+                    continue;
+                }
+                let known = (key.is_none() && !cfg.remote_artifacts())
+                    .then(|| self.previous.nodes.get(&base))
+                    .flatten()
+                    .and_then(|p| {
+                        Some((p.run_hash.clone()?, {
+                            let mut output = p.output.clone()?;
+                            output.content_hash = p.output_hash.clone();
+                            output
+                        }))
+                    });
+                let Some((run_hash, output)) = (match known {
+                    Some(v) => Some(v),
+                    None => rows.remove(&display),
+                }) else {
+                    continue;
+                };
+                let output = barca_decide::cache::accept_cache_hit(store, &display, output);
+                self.seeded.insert(display.clone());
+                let template = &self.templates[&base];
+                let mut step = template.with_keys(key.into_iter().collect());
+                step.run_hashes.insert(display.clone(), run_hash.clone());
+                if !step.pending_partitions.is_empty()
+                    && !step.partition_keys.is_empty()
+                    && let Some(node) = dag.get_node(&base)
+                {
+                    let mut sources = Vec::new();
+                    for dim in step.pending_partitions.keys() {
+                        if let Some((source_id, source)) = self.source_for(dag, &base) {
+                            if !source.is_keyed() {
+                                continue;
+                            }
+                            let inherited = node.decl.inherited_partitions.contains(dim);
+                            let named = step
+                                .inputs
+                                .iter()
+                                .find(|(_, up)| *up == source_id)
+                                .map(|(p, _)| p.clone());
+                            let param = if inherited {
+                                None
+                            } else {
+                                Some(named.unwrap_or_else(|| {
+                                    barca_compile::targets::short_name(source_id).to_owned()
+                                }))
+                            };
+                            if let Some(param) = &param {
+                                step.inputs.remove(param);
+                            }
+                            sources.push(barca_model::keyed::KeyedSource {
+                                dim: dim.clone(),
+                                source_id: source_id.to_owned(),
+                                path: self.next.nodes[source_id]
+                                    .output
+                                    .as_ref()
+                                    .unwrap()
+                                    .path
+                                    .clone(),
+                                param,
+                                hashes: if inherited {
+                                    Arc::default()
+                                } else {
+                                    fingerprints.get(source_id).cloned().unwrap_or_default()
+                                },
+                            });
+                        }
+                    }
+                    step.keyed.sources = (!sources.is_empty()).then(|| Arc::new(sources));
+                    step.pending_partitions.clear();
+                }
+                if let Some(pin) = pin {
+                    pin.run_hashes(std::iter::once(&run_hash));
+                }
+                state.seed_fresh(dag, &step, &display, run_hash, output.content_hash.as_ref());
+                outputs.insert(display.clone(), output);
+                cached_ids.insert(display);
+                cached_steps.remember(step);
+            }
         }
         Ok(())
     }
@@ -709,10 +784,14 @@ impl Incremental {
             .is_none_or(|old| old.membership_hash != source.membership_hash)
     }
 
+    /// `keys` are the keys the run returned of `id`, or, when they were summarized already
+    /// (`summarized`: more than [`LISTED_KEYS`] of them were read), the ones that summary
+    /// lists.
     pub(crate) fn summary(
         &self,
         id: &str,
         keys: Option<&[(String, OutputRef)]>,
+        summarized: Option<&KeySummary>,
         cached: &HashSet<String>,
     ) -> Option<KeySummary> {
         let total = self.next.nodes.get(id)?.count;
@@ -721,6 +800,15 @@ impl Incremental {
             || !self.cached.contains_key(id)
         {
             return None;
+        }
+        if let Some(read) = summarized {
+            // Its computed keys are this node's: the first of them in key order, and their
+            // count.
+            return Some(KeySummary {
+                keys: total,
+                computed: read.computed,
+                listed: read.listed.clone(),
+            });
         }
         let mut computed: Vec<_> = keys
             .unwrap_or_default()
@@ -808,50 +896,60 @@ impl Incremental {
         // A cache hit can select an older successful result. MAX(materialization.id)
         // is then history, not the current result. Keep only these exceptions, bounded
         // per logical node; a larger set falls back to normal cache validation.
-        let candidates: Vec<_> = cached
-            .iter()
-            .filter(|id| !self.seeded.contains(*id))
-            .cloned()
-            .collect();
-        let latest = latest_many(
-            &cache,
-            &candidates,
-            generation,
-            &HashMap::new(),
-            &mut HashSet::new(),
-        )
-        .await?;
-        let entry_size = |id: &String, hash: &String| {
-            serde_json::to_vec(&(id, hash)).map_or(usize::MAX, |bytes| bytes.len())
-        };
-        let mut selection_bytes: HashMap<_, _> = proofs
-            .iter()
-            .map(|(base, proof)| {
-                (
-                    base.clone(),
-                    proof
-                        .selected
-                        .iter()
-                        .map(|(id, hash)| entry_size(id, hash))
-                        .sum::<usize>(),
-                )
-            })
-            .collect();
-        for (id, hash) in hashes.iter().filter(|(id, _)| !self.seeded.contains(*id)) {
-            let base = barca_model::model::StepId::parse(id).base_id().to_owned();
-            let Some(proof) = proofs.get_mut(&base) else {
-                continue;
+        // A wholly computed run with no prior selections already names the latest rows.
+        if !cached.is_empty() || proofs.values().any(|proof| !proof.selected.is_empty()) {
+            let entry_size = |id: &String, hash: &String| {
+                serde_json::to_vec(&(id, hash)).map_or(usize::MAX, |bytes| bytes.len())
             };
-            let bytes = selection_bytes.get_mut(&base).unwrap();
-            if let Some(previous) = proof.selected.remove(id) {
-                *bytes = bytes.saturating_sub(entry_size(id, &previous));
-            }
-            if cached.contains(id) && latest.get(id).is_some_and(|(last, _)| last != hash) {
-                *bytes = bytes.saturating_add(entry_size(id, hash));
-                proof.selected.insert(id.clone(), hash.clone());
-            }
-            if *bytes > 256 * 1024 - 2 {
-                proofs.remove(&base);
+            let mut selection_bytes: HashMap<_, _> = proofs
+                .iter()
+                .map(|(base, proof)| {
+                    (
+                        base.clone(),
+                        proof
+                            .selected
+                            .iter()
+                            .map(|(id, hash)| entry_size(id, hash))
+                            .sum::<usize>(),
+                    )
+                })
+                .collect();
+            let mut decisions = hashes.iter().filter(|(id, _)| !self.seeded.contains(*id));
+            loop {
+                let window: Vec<_> = decisions.by_ref().take(LOOKUP_WINDOW).collect();
+                if window.is_empty() {
+                    break;
+                }
+                let candidates: Vec<_> = window
+                    .iter()
+                    .filter(|(id, _)| cached.contains(*id))
+                    .map(|(id, _)| (*id).clone())
+                    .collect();
+                let latest = latest_many(
+                    &cache,
+                    &candidates,
+                    generation,
+                    &HashMap::new(),
+                    &mut HashSet::new(),
+                )
+                .await?;
+                for (id, hash) in window {
+                    let base = barca_model::model::StepId::parse(id).base_id().to_owned();
+                    let Some(proof) = proofs.get_mut(&base) else {
+                        continue;
+                    };
+                    let bytes = selection_bytes.get_mut(&base).unwrap();
+                    if let Some(previous) = proof.selected.remove(id) {
+                        *bytes = bytes.saturating_sub(entry_size(id, &previous));
+                    }
+                    if cached.contains(id) && latest.get(id).is_some_and(|(last, _)| last != hash) {
+                        *bytes = bytes.saturating_add(entry_size(id, hash));
+                        proof.selected.insert(id.clone(), hash.clone());
+                    }
+                    if *bytes > 256 * 1024 - 2 {
+                        proofs.remove(&base);
+                    }
+                }
             }
         }
         let discarded: Vec<_> = self
@@ -892,6 +990,8 @@ async fn generation(conn: &libsql::Connection) -> Result<i64, BarcaError> {
         .get::<i64>(0)
         .map_err(db_error)
 }
+const LOOKUP_WINDOW: usize = 500;
+
 /// Fetch only needed identities, in bounded SQL calls rather than one call per returned key.
 async fn latest_many(
     cache: &barca_decide::cache::CacheReader,
@@ -901,7 +1001,7 @@ async fn latest_many(
     recently_read: &mut HashSet<String>,
 ) -> Result<HashMap<String, (String, OutputRef)>, BarcaError> {
     let mut found = HashMap::new();
-    for chunk in ids.chunks(500) {
+    for chunk in ids.chunks(LOOKUP_WINDOW) {
         let wanted = (0..chunk.len())
             .map(|i| format!("(?{}, ?{})", 2 * i + 2, 2 * i + 3))
             .collect::<Vec<_>>()

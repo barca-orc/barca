@@ -541,6 +541,7 @@ fn partition_stream(
             retries: 0,
             weight: 1,
             retry_backoff_seconds: 0.0,
+            partition_range: None,
             partition_keys: pks.clone(),
             ranged_inputs: Default::default(),
             keyed: Default::default(),
@@ -591,6 +592,34 @@ fn drain(c: &mut Coordinator) -> Vec<String> {
         out.push(c.item(id).step_id.display());
     }
     out
+}
+
+#[test]
+fn scheduler_reuses_call_storage_after_each_load() {
+    let mut c = Coordinator::new();
+    let phase = partition_stream(&keys(2), &[("f:a", None)]);
+    let mut capacity = None;
+    for n in 0..128 {
+        let name = format!("batch-{n}");
+        c.assign_calls(vec![
+            ("unused".into(), vec!["f:a[k=missing]".into()]),
+            (name.clone(), vec!["f:a[k=00000]".into()]),
+        ]);
+        c.require_calls(["f:a".into()].into_iter().collect(), n);
+        c.load_phase(&phase, &HashMap::new());
+        assert_eq!(c.calls.len(), 2);
+        assert_eq!(c.call_id(id_of(&c, "f:a[k=00000]")), Some(name.as_str()));
+        while let Some(id) = c.next_ready() {
+            c.on_item_completed(id);
+        }
+        let tags = c.take_closed();
+        c.release(&tags);
+        assert!(c.calls.is_empty());
+        assert_eq!(
+            c.calls.capacity(),
+            *capacity.get_or_insert(c.calls.capacity())
+        );
+    }
 }
 
 /// #1100: bin packing can append a second chunk of a chain to the same stream.
@@ -1030,6 +1059,7 @@ fn load_phase_assigns_run_hashes_per_item_and_partition() {
         retries: 1,
         weight: 1,
         retry_backoff_seconds: 0.0,
+        partition_range: None,
         partition_keys: pks,
         ranged_inputs: Default::default(),
         keyed: Default::default(),
@@ -1097,6 +1127,7 @@ fn a_partition_key_is_dispatched_with_its_values_and_its_keyed_input() {
         retries: 1,
         weight: 1,
         retry_backoff_seconds: 0.0,
+        partition_range: None,
         partition_keys: vec![pk("r1"), pk("r2")],
         ranged_inputs: Default::default(),
         keyed: StepKeyed {
@@ -1174,6 +1205,7 @@ fn load_phase_wires_partition_aligned_deps_regardless_of_stream_order() {
         retries: 1,
         weight: 1,
         retry_backoff_seconds: 0.0,
+        partition_range: None,
         partition_keys: pks,
         ranged_inputs: Default::default(),
         keyed: Default::default(),
@@ -1268,6 +1300,7 @@ fn load_phase_resolves_unpartitioned_upstream_of_partitioned_step() {
         retries: 1,
         weight: 1,
         retry_backoff_seconds: 0.0,
+        partition_range: None,
         partition_keys: pks,
         ranged_inputs: Default::default(),
         keyed: Default::default(),
@@ -1348,6 +1381,7 @@ fn load_phase_delivers_full_collected_list_cross_phase() {
         retries: 1,
         weight: 1,
         retry_backoff_seconds: 0.0,
+        partition_range: None,
         partition_keys: vec![],
         ranged_inputs: Default::default(),
         keyed: Default::default(),
@@ -1376,9 +1410,10 @@ fn load_phase_delivers_full_collected_list_cross_phase() {
         elapsed_seconds: None,
         content_hash: None,
     };
+    let refs = std::sync::Arc::new(vec![oref_a.clone(), oref_b.clone()]);
     let provided = HashMap::from([(
         "f:source".to_string(),
-        ProvidedInput::Collected(vec![oref_a.clone(), oref_b.clone()]),
+        ProvidedInput::Collected(refs.clone()),
     )]);
 
     let mut c = Coordinator::new();
@@ -1394,9 +1429,13 @@ fn load_phase_delivers_full_collected_list_cross_phase() {
         !item.spec.dag_inputs.contains_key("data"),
         "a collected param must not be truncated into dag_inputs as a single path"
     );
+    assert!(std::sync::Arc::ptr_eq(
+        &refs,
+        &item.spec.collected_inputs["data"]
+    ));
     assert_eq!(
-        item.spec.collected_inputs.get("data"),
-        Some(&vec![oref_a, oref_b])
+        item.spec.collected_inputs.get("data").map(|v| v.as_slice()),
+        Some([oref_a, oref_b].as_slice())
     );
 }
 
@@ -1507,6 +1546,7 @@ fn every_partition_key_takes_its_nodes_weight() {
         retries: 1,
         weight: 2,
         retry_backoff_seconds: 0.0,
+        partition_range: None,
         partition_keys: vec![pk("a"), pk("b"), pk("c")],
         ranged_inputs: Default::default(),
         keyed: Default::default(),
@@ -1585,6 +1625,7 @@ fn a_sensor_without_a_weight_is_not_counted_against_the_capacity() {
         retries: 0,
         weight,
         retry_backoff_seconds: 0.0,
+        partition_range: None,
         partition_keys: vec![],
         ranged_inputs: Default::default(),
         keyed: Default::default(),
@@ -1641,6 +1682,7 @@ fn a_node_closes_when_its_keys_are_terminal_and_a_load_is_released_alone() {
         retries: 1,
         weight: 1,
         retry_backoff_seconds: 0.0,
+        partition_range: None,
         partition_keys: pks,
         ranged_inputs: Default::default(),
         keyed: Default::default(),
@@ -2065,11 +2107,11 @@ fn selected_terminal_keys_are_visible_before_their_node_closes() {
 fn count_cut_members_wait_across_loads_and_cached_keys_take_no_place() {
     let ks = keys(5);
     let mut c = Coordinator::new();
-    c.defer_calls_across_loads(vec![DeferredCalls {
-        size: 2,
-        first_id: 5,
-        members: ks.iter().map(|k| format!("f:b[k={k}]")).collect(),
-    }]);
+    let group = c.begin_deferred_calls(2, 5, ks.len());
+    c.append_deferred_members(
+        group,
+        ks[..4].iter().map(|k| format!("f:b[k={k}]")).collect(),
+    );
     c.require_calls(["f:b".to_string()].into_iter().collect(), 100);
     for index in [1, 3] {
         c.load_phase(
@@ -2086,6 +2128,9 @@ fn count_cut_members_wait_across_loads_and_cached_keys_take_no_place() {
         &HashMap::new(),
     );
     assert_eq!(drain(&mut c), ["f:b[k=00001]", "f:b[k=00002]"]);
+    assert!(c.deferred_later.is_empty());
+    assert_eq!(c.ready_count(), 0);
+    c.append_deferred_members(group, vec!["f:b[k=00004]".into()]);
     c.omit_deferred_member("f:b[k=00004]");
     assert_eq!(drain(&mut c), ["f:b[k=00003]"]);
     assert!(c.deferred_later.is_empty());

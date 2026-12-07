@@ -8,6 +8,79 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- **Store-backed environments now pack local copies by default (#1218).** The existing
+  `pack_small = true` default also applies when an artifact store is configured. Set
+  `[cache] pack_small = false` or `BARCA_CACHE_PACK_SMALL=0` to keep loose local files.
+  Only confirmed local JSON and pickle copies are packed; pending uploads stay loose.
+  Missing or damaged copies fall back to the store, and evicted copies are fetched loose.
+  Restores do not reuse another directory's packs. Rows, backups, signed URLs and the
+  server ledger keep naming one store object per result. Packs as store objects are
+  deferred. `barca docs disk`, "With an artifact store".
+
+### Bug Fixes
+
+- Repeated aligned keys can no longer mark an entire upstream complete while another key
+  still lacks a run hash. Each execution window looks up cache rows for its own keys (#655).
+
+- Keep static and dynamic windowed inputs active until their final fragment finishes, so
+  label batches with a size cap wait for the correct key prefix and regroup correctly after
+  an input key fails. Propagate known failures through aligned inputs whose skipped items
+  have not yet been collected, preserving healthy later keys. Failed and explicitly skipped
+  executions also contribute to the reported maximum attempt count, including all-failed
+  runs (#655, #1192).
+
+### Performance
+
+- Workers drop cached artifact values and keyed-source snapshots at 2 GB of resident memory.
+  Local runs spill finished partition references after their readers finish and can stream
+  those references from disk when reporting a target (#655).
+
+- Skip returned-artifact recovery scans on local runs with no cached results. Checking
+  whether a Manual node is stale copies only its direct inputs’ output revisions (#655).
+
+- Summarize returned partition keys in one pass and skip building a second partition
+  report when checking which returned artifacts need recovery (#655).
+
+- Reserve count-batch call numbers once per node and register member IDs as each
+  preparation window opens. Cached and blocked keys still take no place in the batch,
+  and partial calls carry across windows in declared key order (#655).
+- Keep one readiness entry per unresolved dependency and release it as soon as its
+  readers can proceed. Refreshing an input visits only its remaining waiters (#655).
+- Release scheduler call records once their last key leaves the coordinator, including
+  calls divided for retry. Reuse completed execution-window slots while an earlier window is still running.
+  Read sensor revisions directly from worker receipts during execution, avoiding a JSON
+  copy of each completed artifact when checking downstream freshness (#655).
+
+- **Partitioned sensors use prediction windows (#656).** Status and dry runs retain their
+  revisions on disposable storage, including when `--poll-sensors` evaluates them. Polling
+  stays after phase decisions, records nothing, and releases completed per-key scheduling
+  estimates. Failed polls invalidate the whole sensor's predicted value; duplicate key
+  positions share their successful polling result instead of reporting it missing. Output
+  evidence preserves opaque partition IDs and revisions.
+
+- **Partitioned cutoffs use prediction windows (#656).** Status and dry-run predictions
+  retain output evidence on disposable disk and preserve exact cutoff tokens for aligned
+  and collected readers. A cutoff predicted to run leaves its readers unknown; forced
+  refreshes preserve key previews and change explanations.
+
+- **Partitioned Manual assets use prediction windows (#656).** Status and dry-run predictions
+  read prior output evidence for the current window and retain it on disposable disk.
+  Aligned and collected readers preserve the existing output-sensitive hashes and explanations.
+
+- Supported predictions with user pins now decide keys in windows, composing pin pruning with partition selections on disk while preserving counts, chunks, refresh errors and chosen materializations. Pin outputs leave memory after their chosen hashes and first artifact references are indexed; a needed missing pin remains an error. Request preparation, pruning and decisions share a disk-backed pin snapshot. When several partition sources are unavailable, the diagnostic consistently names the first missing dimension. Ordinary execution still retains expanded membership and decided pin outputs (#656, partial).
+- Record finished partition scheduling estimates with progress and release their exact in-memory histories, while retaining active retry and sibling priors. Unwritten estimates still reach terminal persistence (#655).
+- Avoid per-key readiness maps and copied key suffixes when an ordinary/count domain's inputs are already settled; consume its owned key locations through the same bounded preparation windows (#655).
+- Limit ordinary and count-cut key-preparation fragments to one execution window while preserving complete fixed/label groups and count calls across fragments (#655). Full-domain registration and retained decisions remain unbounded.
+- Prepare cold/new ordinary partitioned domains and full refreshes through those windows before cache decisions. Known ordinary freshness proofs keep the early sparse path; disjoint fragments preserve full-domain proof counts and count only their own cached keys (#655). Retained hashes and output references still grow with the domain.
+
+- **Supported predictions decide expanded keys in windows (#656, partial).** `barca status` (and the server's `/state` and `/nodes`) after a code edit, a failed key or a change of the key set, in any project with an unpartitioned asset or a task, and every `barca get|run --dry-run` expanded each `partitions_from` node into its keys and kept about 2 to 3.4 KB for each while it ran. They now decide such a node 4,096 keys at a time and keep counts, the 20 least keys that would run and what changed for them; the JSON is the same. On one machine (release build, three runs each): at 200,000 keys an asset (400,000 partition keys) a `status` after a code edit goes from 735 MiB to 45 MiB and a dry run from 766-796 MiB to 75-77 MiB; with an unpartitioned asset, a `collect()` and a task at 100,000 keys an asset, `status` from 373 MiB and 2.3 s to 59 MiB and 1.2 s; on a generated project of 245,270 steps a dry run of one end output from 2.0-2.2 s and 295 MiB to 0.8 s and 55-60 MiB. Those measurements precede moving per-node run-hash digests to one anonymous scratch file with a shared 128 KiB read cache, and reading source artifacts one JSON entry at a time. Source keys and value digests now use a disposable SQLite index with one cached window per source; whole-reader hashes use bounded disk cursors with unchanged cache hashes and change explanations. Membership markers use paged anonymous bitmaps, and recovery enumerates their positions by window. Refreshes of whole assets or selected keys (including `--no-cascade` and `--refresh-all`) also use windows, with uniform forced roots retained once per node and per-key refresh and stale-cache evidence paged through the shared scratch file. Coordinate selectors are validated against the complete indexed source, preserving late-key matches and usage errors. Decision time and scratch space still grow with the keys. Polled sensor sources also use decision windows; a temporary replay retains their observations on disk so a prediction retry never evaluates them again. Compound source dimensions use an ordinal Cartesian view, keeping only dimension descriptors and current entries instead of expanding the product in memory. Literal partition products now remain ordinal ranges during prediction planning, preserving phase and chunk order without materializing the product. Repeated source and literal keys also stay in windows: objects retain the first position and last value, lists retain duplicate positions, and whole-input hashes keep one token per display id. Keys whose display ids parse as different coordinates also use indexed change explanations without retaining complete input hashes. Inputs with different partition domains also use disk-backed exact-id lookups and whole-input cursors, with missing-artifact recovery mapped by identity. Server-ledger predictions also load one answer window at a time, replaying earlier hits and misses from private disk. Partition selection also uses bounded axis projection and disk-backed sparse-tuple ordinals, preserving counts, skipped fan-ins, errors and chunk layout. Still holding every key: unsupported plan or decision shapes, the partitions grid, `barca sql`'s membership and cached-only value reads. `specs/behavior/performance.md`, "Predictions over many keys".
+
+- Hash transient result receipts without cloning each receipt into a JSON tree and byte buffer (#655).
+
+- Reduce duplicate per-key row evidence once the recorder owns it, and avoid loading every recorded row again at shutdown (#655). Output references and whole-domain decisions still grow with the domain; this is a bookkeeping reduction, not the completed cold-window bound.
+
 ## 0.59.0 (2026-12-06)
 
 ### Breaking

@@ -22,6 +22,7 @@ mod planned;
 pub(crate) use crate::pin::pins_itself;
 pub use crate::pin::{Pin, pin_lost};
 pub use planned::{Planned, pin_manual};
+pub(crate) use planned::{capture_pins, pin_manual_with_snapshot};
 
 /// `Schedule(cron)` without `max_failures=`: consecutive failed ticks before the schedule is
 /// skipped and reported `failing`.
@@ -361,14 +362,12 @@ pub(crate) async fn load_pins(
     dag: &Dag,
     stops: &[String],
     user: &std::collections::BTreeMap<String, db::AssetPin>,
-) -> Pins {
+    snapshot: &barca_store::pins::Snapshot,
+) -> Result<Pins, barca_model::BarcaError> {
     let mut pins = Pins::default();
     for id in stops {
         if let Some(pin) = user.get(id) {
-            let found = match cache {
-                Some(cache) => db::success_at(cache, id, &pin.run_hash).await,
-                None => None,
-            };
+            let found = crate::pin::materialization(cache, snapshot, pin).await?;
             match found {
                 Some(output) => {
                     pins.pinned.insert(
@@ -408,7 +407,7 @@ pub(crate) async fn load_pins(
             _ => pins.never.push(id.clone()),
         }
     }
-    pins
+    Ok(pins)
 }
 
 /// Whether the `Manual` node `id`, last computed with `run_hash`, would hash differently against
@@ -433,6 +432,7 @@ pub async fn is_stale(
         .chain(node.resolved_collected.values())
         .collect();
     let mut hashes: HashMap<String, String> = HashMap::new();
+    let mut input_outputs = HashMap::new();
     let mut sensors: Vec<&str> = Vec::new();
     for up in &inputs {
         let Some(up_node) = dag.get_node(up) else {
@@ -452,12 +452,13 @@ pub async fn is_stale(
                 hashes.insert(up.to_string(), latest.run_hash);
             }
         }
-        if crate::cache::folds_output(dag, up) && !outputs.contains_key(up.as_str()) {
+        if let Some(output) = outputs.get(up.as_str()) {
+            input_outputs.insert(up.to_string(), output.clone());
+        } else if crate::cache::folds_output(dag, up) {
             sensors.push(up.as_str());
         }
     }
-    let mut outputs = outputs.clone();
-    outputs.extend(
+    input_outputs.extend(
         db::last_output_hashes(cache, &sensors)
             .await
             .unwrap_or_default(),
@@ -468,7 +469,7 @@ pub async fn is_stale(
         None,
         inputs.iter(),
         &hashes,
-        &outputs,
+        &input_outputs,
         env.as_deref(),
         Vec::new(),
         Some(dag),

@@ -14,6 +14,7 @@
 pub mod dispatch;
 #[cfg(test)]
 mod layering_tests;
+pub mod output_reader;
 #[doc(hidden)]
 pub mod partition_selection;
 #[doc(hidden)]

@@ -37,6 +37,7 @@ fn test_config(run_id: &str) -> PythonConfig {
         agent_mode: false,
         upload_snapshot_prefix: None,
         sink_staging: None,
+        process_memory_budget: None,
         sink_staging_budget: None,
     }
 }
@@ -302,7 +303,8 @@ fn build_step_json_sends_collected_param_as_artifact_list() {
                 elapsed_seconds: None,
                 content_hash: None,
             },
-        ],
+        ]
+        .into(),
     );
     let id = coord.add_item(
         barca_model::StepId::unpartitioned("f.py:sink"),
@@ -959,6 +961,7 @@ fn a_step_of_another_runtime_is_an_item_and_its_content_is_not_read() {
         retries: 2,
         weight: 4,
         retry_backoff_seconds: 0.0,
+        partition_range: None,
         partition_keys: Vec::new(),
         ranged_inputs: Default::default(),
         keyed: Default::default(),

@@ -4,7 +4,7 @@
 use barca_compile::planner::{Phase, WorkerStream};
 use barca_engine::batch::Grouping;
 use barca_model::dag::Dag;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -45,9 +45,14 @@ impl PreparationGroups {
             ready: Vec::new(),
         }
     }
-    fn release(&mut self, key: String, ready: &mut HashSet<String>) -> bool {
+    fn release(
+        &mut self,
+        key: String,
+        ready: &mut BTreeSet<(usize, String)>,
+        locations: &HashMap<String, KeyLocation>,
+    ) -> bool {
         if self.members.is_empty() {
-            ready.insert(key);
+            ready.insert((locations[&key].ordinal, key));
             return true;
         }
         let group = self.by_key.remove(&key).expect("pending group member");
@@ -55,7 +60,11 @@ impl PreparationGroups {
         if self.waiting[group] != 0 {
             return false;
         }
-        ready.extend(self.members[group].iter().cloned());
+        ready.extend(
+            self.members[group]
+                .iter()
+                .map(|key| (locations[key].ordinal, key.clone())),
+        );
         self.ready.push(group);
         true
     }
@@ -113,8 +122,11 @@ struct Pending<'p> {
     planned: usize,
     phase: Phase,
     keys: HashMap<String, KeyLocation>,
+    /// Already-settled ordinary/count domains need only one owned sequence, not readiness
+    /// maps or another string per key. Consumed locations leave with their fragment.
+    settled: Option<std::vec::IntoIter<KeyLocation>>,
     waiting: HashMap<String, usize>,
-    ready: HashSet<String>,
+    ready: BTreeSet<(usize, String)>,
     /// Covered keys ready to prepare after strict ungrouped keys prove cached/blocked.
     held_ready: HashSet<String>,
     validation: HashSet<String>,
@@ -124,17 +136,60 @@ struct Pending<'p> {
     cursor: usize,
     limit: usize,
     active: usize,
+    active_keys: usize,
+    key_limit: usize,
     unloaded: usize,
 }
 
 impl Pending<'_> {
-    fn take_ready(&mut self) -> HashSet<String> {
+    fn has_ready(&self) -> bool {
+        !self.ready.is_empty() || self.settled.as_ref().is_some_and(|keys| keys.len() > 0)
+    }
+    fn has_keys(&self) -> bool {
+        !self.keys.is_empty() || self.settled.as_ref().is_some_and(|keys| keys.len() > 0)
+    }
+    fn take_ready(&mut self) -> Vec<KeyLocation> {
+        let limit = super::window::Limit::of(1)
+            .steps
+            .min(self.key_limit.saturating_sub(self.active_keys));
+        if let Some(keys) = &mut self.settled {
+            return keys.by_ref().take(limit).collect();
+        }
+        self.take_ready_suffixes()
+            .into_iter()
+            .map(|suffix| {
+                self.waiting.remove(&suffix);
+                self.keys.remove(&suffix).expect("ready pending key")
+            })
+            .collect()
+    }
+    fn take_ready_suffixes(&mut self) -> HashSet<String> {
+        // Fixed and label calls need their complete potential membership together.
+        // Ordinary keys and count cuts can decide one execution window at a time;
+        // the coordinator's deferred call domain carries count cuts across fragments.
+        let limit = if self.groups.members.is_empty() {
+            super::window::Limit::of(1)
+                .steps
+                .min(self.key_limit.saturating_sub(self.active_keys))
+        } else {
+            usize::MAX
+        };
         if self.prefix.is_empty() {
-            return std::mem::take(&mut self.ready);
+            let mut chosen = HashSet::new();
+            while chosen.len() < limit {
+                let Some((_, key)) = self.ready.pop_first() else {
+                    break;
+                };
+                chosen.insert(key);
+            }
+            return chosen;
         }
         let mut out = HashSet::new();
-        while let Some(key) = self.prefix.get(self.cursor) {
-            if !self.ready.remove(key) {
+        while out.len() < limit {
+            let Some(key) = self.prefix.get(self.cursor) else {
+                break;
+            };
+            if !self.ready.remove(&(self.keys[key].ordinal, key.clone())) {
                 break;
             }
             out.insert(key.clone());
@@ -147,7 +202,7 @@ impl Pending<'_> {
             self.held_ready.insert(key);
             false
         } else {
-            self.groups.release(key, &mut self.ready)
+            self.groups.release(key, &mut self.ready, &self.keys)
         }
     }
 }
@@ -157,19 +212,22 @@ pub(super) struct Fragment<'p> {
     pub(super) planned: usize,
     pub(super) phase: Phase,
     pub(super) keys: Vec<String>,
+    pub(super) count_members: Option<(usize, Vec<String>)>,
     pub(super) strict_validation: bool,
     pub(super) closed_groups: Vec<Vec<String>>,
 }
 
+type InputWaiters<'p> = HashMap<Dependency, Vec<(&'p str, String)>>;
+
 pub(super) struct KeyPrep<'p> {
     candidates: HashSet<String>,
     call_layouts: HashMap<String, Grouping>,
+    count_domains: HashMap<String, usize>,
     parallelism: usize,
     watched: Arc<HashSet<String>>,
     values: HashSet<String>,
     nodes: HashMap<&'p str, Pending<'p>>,
-    waiters: HashMap<Dependency, Vec<(&'p str, String)>>,
-    by_input: HashMap<String, Vec<Dependency>>,
+    waiters: HashMap<String, InputWaiters<'p>>,
     dirty: HashSet<&'p str>,
 }
 
@@ -179,6 +237,7 @@ impl<'p> KeyPrep<'p> {
         phases: &[Phase],
         over: &barca_engine::batch::BatchOverride,
         parallelism: usize,
+        whole_domain: impl Fn(&str) -> bool,
     ) -> Self {
         use barca_engine::batch::effective;
         let mut eligible_nodes = HashSet::new();
@@ -195,12 +254,14 @@ impl<'p> KeyPrep<'p> {
         }
         let mut candidates = HashSet::new();
         for down in dag.order_for(eligible_nodes.iter().map(String::as_str)) {
-            if dag.upstream(down).into_iter().any(|up| {
-                barca_compile::planner::reads_settled_key(dag, up, down)
-                    && (barca_model::dag::folds_output(dag, up)
-                        || candidates.contains(up)
-                        || !barca_compile::planner::reads_in_step(dag, up, down))
-            }) {
+            if whole_domain(down)
+                || dag.upstream(down).into_iter().any(|up| {
+                    barca_compile::planner::reads_settled_key(dag, up, down)
+                        && (barca_model::dag::folds_output(dag, up)
+                            || candidates.contains(up)
+                            || !barca_compile::planner::reads_in_step(dag, up, down))
+                })
+            {
                 candidates.insert(down.to_owned());
             }
         }
@@ -228,12 +289,12 @@ impl<'p> KeyPrep<'p> {
         Self {
             candidates,
             call_layouts,
+            count_domains: HashMap::new(),
             parallelism: parallelism.max(1),
             watched: Arc::new(watched),
             values,
             nodes: HashMap::new(),
             waiters: HashMap::new(),
-            by_input: HashMap::new(),
             dirty: HashSet::new(),
         }
     }
@@ -258,28 +319,26 @@ impl<'p> KeyPrep<'p> {
             .is_some_and(|layout| !matches!(layout, Grouping::By { .. }))
     }
 
-    /// Reserve complete selected call domains before per-key pruning. Fixed groups keep
-    /// membership; count cuts consume running keys in domain order across later loads.
-    pub(super) fn call_domains(
-        &self,
+    /// Reserve stable call numbers at domain discovery. Member IDs arrive with their fragment.
+    pub(super) fn reserve_count_calls(
+        &mut self,
         base: &str,
         phase: &Phase,
         next_call: &mut u64,
-    ) -> Vec<barca_engine::coordinator::DeferredCalls> {
+        coord: &mut barca_engine::coordinator::Coordinator,
+    ) {
         let Some(Grouping::Size(size)) = self.call_layouts.get(base) else {
-            return Vec::new();
+            return;
         };
-        let members = ordered_keys(phase);
-        let first_id = *next_call + 1;
-        *next_call += members.len().div_ceil(*size) as u64;
-        vec![barca_engine::coordinator::DeferredCalls {
-            size: *size,
-            first_id,
-            members: members
-                .into_iter()
-                .map(|key| format!("{base}[{key}]"))
-                .collect(),
-        }]
+        let count = phase
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .map(|s| s.partition_keys.len())
+            .sum::<usize>();
+        let group = coord.begin_deferred_calls(*size, *next_call + 1, count);
+        *next_call += count.div_ceil(*size) as u64;
+        self.count_domains.insert(base.to_owned(), group);
     }
 
     fn preparation_groups(&self, base: &str, phase: &Phase) -> PreparationGroups {
@@ -314,6 +373,25 @@ impl<'p> KeyPrep<'p> {
         ready: impl Fn(&Dependency) -> bool,
     ) {
         assert!(!self.nodes.contains_key(base));
+        // Whole readiness proves every key, including aligned inputs that have finished.
+        // Incomplete aligned inputs still use the dependency index below.
+        let settled = self
+            .call_layouts
+            .get(base)
+            .is_none_or(|layout| matches!(layout, Grouping::Size(_)))
+            && phase
+                .streams
+                .iter()
+                .flat_map(|stream| &stream.steps)
+                .all(|step| {
+                    step.inputs.values().all(|up| {
+                        ready(&Dependency {
+                            kind: Need::Whole,
+                            node: up.clone(),
+                            display: up.clone(),
+                        })
+                    })
+                });
         let validation = match self.call_layouts.get(base) {
             Some(Grouping::Groups {
                 groups,
@@ -332,7 +410,7 @@ impl<'p> KeyPrep<'p> {
             _ => HashSet::new(),
         };
         let groups = self.preparation_groups(base, &phase);
-        let prefix = if matches!(self.call_layouts.get(base), Some(Grouping::Size(_))) {
+        let prefix = if !settled && matches!(self.call_layouts.get(base), Some(Grouping::Size(_))) {
             ordered_keys(&phase)
         } else {
             Vec::new()
@@ -342,8 +420,9 @@ impl<'p> KeyPrep<'p> {
             planned,
             phase,
             keys: HashMap::new(),
+            settled: None,
             waiting: HashMap::new(),
-            ready: HashSet::new(),
+            ready: BTreeSet::new(),
             held_ready: HashSet::new(),
             validation,
             groups,
@@ -355,8 +434,60 @@ impl<'p> KeyPrep<'p> {
                 _ => self.parallelism.saturating_mul(2),
             },
             active: 0,
+            active_keys: 0,
+            key_limit: super::window::Limit::of(1)
+                .steps
+                .saturating_mul(super::window::LOADED)
+                .max(match self.call_layouts.get(base) {
+                    Some(Grouping::Size(size)) => {
+                        size.saturating_mul(self.parallelism).saturating_mul(2)
+                    }
+                    _ => 0,
+                }),
             unloaded: 0,
         };
+        if settled {
+            let count = pending
+                .phase
+                .streams
+                .iter()
+                .flat_map(|stream| &stream.steps)
+                .map(|step| step.partition_keys.len())
+                .sum();
+            let mut locations = Vec::with_capacity(count);
+            let count_order = matches!(self.call_layouts.get(base), Some(Grouping::Size(_)));
+            for (stream_at, stream) in pending.phase.streams.iter_mut().enumerate() {
+                for (step_at, step) in stream.steps.iter_mut().enumerate() {
+                    for key in std::mem::take(&mut step.partition_keys) {
+                        let ordinal = if count_order {
+                            step.keyed
+                                .order
+                                .as_ref()
+                                .and_then(|order| order.get(&key.suffix()))
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                        } else {
+                            locations.len()
+                        };
+                        locations.push(KeyLocation {
+                            stream: stream_at,
+                            step: step_at,
+                            ordinal,
+                            key,
+                        });
+                    }
+                }
+            }
+            if count_order && !locations.is_sorted_by_key(|location| location.ordinal) {
+                locations.sort_by_key(|location| location.ordinal);
+            }
+            pending.settled = Some(locations.into_iter());
+            if pending.has_ready() {
+                self.dirty.insert(base);
+            }
+            self.nodes.insert(base, pending);
+            return;
+        }
         let mut initially_ready = Vec::new();
         for step in pending.phase.streams.iter().flat_map(|s| &s.steps) {
             let ups: HashSet<&str> = step.inputs.values().map(String::as_str).collect();
@@ -383,13 +514,9 @@ impl<'p> KeyPrep<'p> {
                     if ready(&dependency) {
                         continue;
                     }
-                    if !self.waiters.contains_key(&dependency) {
-                        self.by_input
-                            .entry((*up).to_owned())
-                            .or_default()
-                            .push(dependency.clone());
-                    }
                     self.waiters
+                        .entry((*up).to_owned())
+                        .or_default()
                         .entry(dependency)
                         .or_default()
                         .push((base, suffix.clone()));
@@ -399,11 +526,6 @@ impl<'p> KeyPrep<'p> {
                     initially_ready.push(suffix.clone());
                 }
                 pending.waiting.insert(suffix, count);
-            }
-        }
-        for key in initially_ready {
-            if pending.release(key) {
-                self.dirty.insert(base);
             }
         }
         let mut ordinal = 0;
@@ -423,11 +545,29 @@ impl<'p> KeyPrep<'p> {
                 }
             }
         }
+        for key in initially_ready {
+            if pending.release(key) {
+                self.dirty.insert(base);
+            }
+        }
         self.nodes.insert(base, pending);
     }
 
     fn resolve(&mut self, dependency: &Dependency) {
-        for (node, key) in self.waiters.remove(dependency).unwrap_or_default() {
+        let Some(input) = self.waiters.get_mut(&dependency.node) else {
+            return;
+        };
+        let waiting = input.remove(dependency);
+        if input.is_empty() {
+            self.waiters.remove(&dependency.node);
+        }
+        if let Some(keys) = waiting {
+            self.release_waiters(keys);
+        }
+    }
+
+    fn release_waiters(&mut self, keys: Vec<(&'p str, String)>) {
+        for (node, key) in keys {
             let pending = self.nodes.get_mut(node).expect("registered waiter");
             let count = pending.waiting.get_mut(&key).expect("registered key");
             *count -= 1;
@@ -453,29 +593,52 @@ impl<'p> KeyPrep<'p> {
         });
     }
     pub(super) fn refresh(&mut self, node: &str, ready: impl Fn(&Dependency) -> bool) {
-        for dependency in self.by_input.get(node).cloned().unwrap_or_default() {
-            if ready(&dependency) {
-                self.resolve(&dependency);
+        if let Some((base, mut input)) = self.waiters.remove_entry(node) {
+            for (_, keys) in input.extract_if(|dep, _| ready(dep)) {
+                self.release_waiters(keys);
+            }
+            if !input.is_empty() {
+                self.waiters.insert(base, input);
             }
         }
     }
     pub(super) fn finished(&mut self, node: &str) {
-        for dependency in self.by_input.remove(node).unwrap_or_default() {
-            self.resolve(&dependency);
+        if let Some(input) = self.waiters.remove(node) {
+            for keys in input.into_values() {
+                self.release_waiters(keys);
+            }
         }
     }
 
     pub(super) fn take_ready(&mut self) -> Vec<Fragment<'p>> {
         let mut out = Vec::new();
-        for base in self.dirty.drain() {
+        for base in std::mem::take(&mut self.dirty) {
             let pending = self.nodes.get_mut(base).expect("dirty registered node");
-            if pending.ready.is_empty() || pending.active >= pending.limit {
+            if !pending.has_ready()
+                || pending.active >= pending.limit
+                || pending.active_keys >= pending.key_limit
+            {
                 continue;
             }
+            let prefix_start = pending.cursor;
             let ready = pending.take_ready();
             if ready.is_empty() {
                 continue;
             }
+            let count_members = self.count_domains.get(base).map(|&group| {
+                let members = if pending.settled.is_some() {
+                    ready
+                        .iter()
+                        .map(|location| location.key.display_id(base))
+                        .collect()
+                } else {
+                    pending.prefix[prefix_start..pending.cursor]
+                        .iter()
+                        .map(|suffix| format!("{base}[{suffix}]"))
+                        .collect()
+                };
+                (group, members)
+            });
             let mut phase = Phase {
                 reason: pending.phase.reason.clone(),
                 streams: Vec::new(),
@@ -485,14 +648,13 @@ impl<'p> KeyPrep<'p> {
                 (usize, usize),
                 Vec<(usize, barca_model::PartitionKey)>,
             >::new();
-            for suffix in ready {
-                let KeyLocation {
-                    stream,
-                    step,
-                    ordinal,
-                    key,
-                } = pending.keys.remove(&suffix).expect("ready pending key");
-                pending.waiting.remove(&suffix);
+            for KeyLocation {
+                stream,
+                step,
+                ordinal,
+                key,
+            } in ready
+            {
                 groups
                     .entry((stream, step))
                     .or_default()
@@ -522,12 +684,20 @@ impl<'p> KeyPrep<'p> {
                 phase.streams.last_mut().unwrap().steps.push(step);
             }
             pending.active += 1;
+            pending.active_keys += keys.len();
             pending.unloaded += 1;
+            if pending.has_ready()
+                && pending.active < pending.limit
+                && pending.active_keys < pending.key_limit
+            {
+                self.dirty.insert(base);
+            }
             out.push(Fragment {
                 base: pending.base,
                 planned: pending.planned,
                 phase,
                 keys,
+                count_members,
                 strict_validation: !pending.validation.is_empty(),
                 closed_groups: pending.groups.take_fixed_groups(base, pending.needs_labels),
             });
@@ -552,7 +722,10 @@ impl<'p> KeyPrep<'p> {
         }
         if pending.validation.is_empty() {
             for key in std::mem::take(&mut pending.held_ready) {
-                if pending.groups.release(key, &mut pending.ready) {
+                if pending
+                    .groups
+                    .release(key, &mut pending.ready, &pending.keys)
+                {
                     self.dirty.insert(pending.base);
                 }
             }
@@ -565,17 +738,18 @@ impl<'p> KeyPrep<'p> {
         let node = self.nodes.get_mut(base).expect("active fragment");
         assert!(node.unloaded > 0);
         node.unloaded -= 1;
-        node.keys.is_empty() && node.unloaded == 0
+        !node.has_keys() && node.unloaded == 0
     }
 
     /// A prepared fragment has finished all of its work, including cached/blocked keys.
-    pub(super) fn complete(&mut self, base: &str) -> bool {
+    pub(super) fn complete(&mut self, base: &str, keys: usize) -> bool {
         let node = self.nodes.get_mut(base).expect("active fragment");
         node.active -= 1;
-        let done = node.active == 0 && node.unloaded == 0 && node.keys.is_empty();
+        node.active_keys -= keys;
+        let done = node.active == 0 && node.unloaded == 0 && !node.has_keys();
         if done {
             self.nodes.remove(base);
-        } else if !node.ready.is_empty() {
+        } else if node.has_ready() {
             self.dirty.insert(node.base);
         }
         done
@@ -653,9 +827,181 @@ def tail(k: str, value: str) -> str:
         }
     }
     #[test]
+    fn settled_ordinary_domains_do_not_build_per_key_readiness_indexes() {
+        for batch in [None, Some("3")] {
+            let (dag, phases) = match batch {
+                Some(batch) => batched_fixture(batch),
+                None => fixture(),
+            };
+            let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 2, |_| true);
+            keyed.insert(
+                "t.py:reader",
+                1,
+                phase(&phases, "t.py:reader"),
+                &dag,
+                |_| true,
+            );
+            let pending = &keyed.nodes["t.py:reader"];
+            assert!(pending.keys.is_empty(), "indexed already-settled keys");
+            assert!(pending.waiting.is_empty());
+            assert!(pending.ready.is_empty());
+            assert!(pending.prefix.is_empty());
+            assert!(keyed.waiters.is_empty());
+            assert_eq!(keyed.take_ready()[0].keys.len(), 3);
+            assert!(keyed.fragment_loaded("t.py:reader"));
+            assert!(keyed.complete("t.py:reader", 3));
+        }
+    }
+
+    #[test]
+    fn settled_count_cursor_retains_declared_order_across_worker_chunks() {
+        let (dag, phases) = batched_fixture("2");
+        let mut selected = phase(&phases, "t.py:reader");
+        let template = selected.streams[0].steps[0].clone();
+        let order = Arc::new(HashMap::from([
+            ("k=a".into(), 0),
+            ("k=b".into(), 1),
+            ("k=c".into(), 2),
+        ]));
+        selected.streams[0].steps = vec![
+            template.with_keys(vec![
+                barca_model::PartitionKey::single("k", "a"),
+                barca_model::PartitionKey::single("k", "c"),
+            ]),
+            template.with_keys(vec![barca_model::PartitionKey::single("k", "b")]),
+        ];
+        for step in &mut selected.streams[0].steps {
+            step.keyed.order = Some(order.clone());
+        }
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 2, |_| true);
+        let mut coord = barca_engine::coordinator::Coordinator::new();
+        let mut next_call = 7;
+        keyed.reserve_count_calls("t.py:reader", &selected, &mut next_call, &mut coord);
+        assert_eq!(next_call, 9);
+        keyed.insert("t.py:reader", 1, selected, &dag, |_| true);
+        let mut fragments = keyed.take_ready();
+        let (group, members) = fragments.remove(0).count_members.unwrap();
+        assert_eq!(
+            members,
+            ["t.py:reader[k=a]", "t.py:reader[k=b]", "t.py:reader[k=c]"]
+        );
+        coord.append_deferred_members(group, members);
+    }
+
+    #[test]
+    fn ordinary_partition_domains_use_preparation_windows_too() {
+        let source = SOURCE.replace("@sensor(", "@asset(");
+        let (dag, phases) = fixture_with(&source);
+        let keyed = KeyPrep::new(&dag, &phases, &Default::default(), 2, |_| true);
+        for base in ["t.py:first", "t.py:second", "t.py:reader", "t.py:tail"] {
+            assert!(keyed.contains(base), "whole-domain preparation for {base}");
+        }
+        let sparse = KeyPrep::new(&dag, &phases, &Default::default(), 2, |_| false);
+        for base in ["t.py:first", "t.py:second", "t.py:reader", "t.py:tail"] {
+            assert!(
+                !sparse.contains(base),
+                "expanded a known sparse/fresh domain {base}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ready_domain_is_prepared_in_bounded_fragments_without_losing_keys() {
+        for batch in [None, Some("3")] {
+            let (dag, phases) = match batch {
+                Some(batch) => batched_fixture(batch),
+                None => fixture(),
+            };
+            let mut selected = phase(&phases, "t.py:reader");
+            let count = super::super::window::STEPS + 3;
+            // Distinct values of the fixture's single partition dimension.
+            let keys = (0..count)
+                .map(|i| barca_model::PartitionKey::single("k", format!("{i:05}")))
+                .collect();
+            selected.streams[0].steps[0] = selected.streams[0].steps[0].with_keys(keys);
+            let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 1, |_| true);
+            keyed.insert("t.py:reader", 1, selected, &dag, |_| true);
+            let first = keyed.take_ready();
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].keys.len(), super::super::window::STEPS);
+            assert_eq!(first[0].keys.first().unwrap(), "t.py:reader[k=00000]");
+            assert_eq!(first[0].keys.last().unwrap(), "t.py:reader[k=09999]");
+            assert!(!keyed.fragment_loaded("t.py:reader"));
+            // A count cut can straddle the boundary: admit its remaining members
+            // before waiting for the first fragment to complete.
+            let second = keyed.take_ready();
+            assert_eq!(second.len(), 1);
+            assert_eq!(second[0].keys.len(), 3);
+            assert!(!keyed.complete("t.py:reader", first[0].keys.len()));
+            let unique = first[0]
+                .keys
+                .iter()
+                .chain(&second[0].keys)
+                .collect::<HashSet<_>>();
+            assert_eq!(unique.len(), count);
+            assert!(keyed.fragment_loaded("t.py:reader"));
+            assert!(keyed.complete("t.py:reader", second[0].keys.len()));
+            assert!(keyed.is_empty());
+        }
+    }
+
+    #[test]
+    fn count_fragments_bound_open_keys_as_well_as_fragment_count() {
+        let (dag, phases) = batched_fixture("3");
+        let mut selected = phase(&phases, "t.py:reader");
+        let window = super::super::window::STEPS;
+        selected.streams[0].steps[0] = selected.streams[0].steps[0].with_keys(
+            (0..window * 2 + 3)
+                .map(|i| barca_model::PartitionKey::single("k", format!("{i:05}")))
+                .collect(),
+        );
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 4, |_| true);
+        keyed.insert("t.py:reader", 1, selected, &dag, |_| true);
+        for _ in 0..2 {
+            assert_eq!(keyed.take_ready()[0].keys.len(), window);
+            assert!(!keyed.fragment_loaded("t.py:reader"));
+        }
+        assert!(
+            keyed.take_ready().is_empty(),
+            "count grouping bypassed the open-key budget"
+        );
+        assert!(!keyed.complete("t.py:reader", window));
+        assert_eq!(keyed.take_ready()[0].keys.len(), 3);
+        assert!(keyed.fragment_loaded("t.py:reader"));
+        assert!(!keyed.complete("t.py:reader", window));
+        assert!(keyed.complete("t.py:reader", 3));
+    }
+
+    #[test]
+    fn refreshing_an_input_only_checks_unresolved_dependencies() {
+        let (dag, phases) = fixture();
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 1, |_| true);
+        keyed.insert(
+            "t.py:reader",
+            1,
+            phase(&phases, "t.py:reader"),
+            &dag,
+            |_| false,
+        );
+        keyed.value("t.py:first", "t.py:first[k=a]");
+        keyed.refresh("t.py:first", |dep| {
+            assert_ne!(dep.display, "t.py:first[k=a]");
+            dep.display == "t.py:first[k=b]"
+        });
+        keyed.refresh("t.py:first", |dep| {
+            assert_eq!(dep.display, "t.py:first[k=c]");
+            true
+        });
+        assert!(!keyed.waiters.contains_key("t.py:first"));
+        keyed.finished("t.py:second");
+        assert!(keyed.waiters.is_empty());
+        assert_eq!(keyed.take_ready()[0].keys.len(), 3);
+    }
+
+    #[test]
     fn per_key_preparation_limits_open_fragments_until_one_completes() {
         let (dag, phases) = fixture();
-        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 1);
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 1, |_| true);
         keyed.insert(
             "t.py:reader",
             1,
@@ -675,14 +1021,14 @@ def tail(k: str, value: str) -> str:
             keyed.take_ready().is_empty(),
             "open fragments exceeded admission capacity"
         );
-        assert!(!keyed.complete("t.py:reader"));
+        assert!(!keyed.complete("t.py:reader", 1));
         assert_eq!(keyed.take_ready()[0].keys, ["t.py:reader[k=c]"]);
     }
 
     #[test]
     fn count_preparation_waits_for_the_known_prefix_instead_of_loading_later_keys() {
         let (dag, phases) = batched_fixture("2");
-        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 4);
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 4, |_| true);
         keyed.insert(
             "t.py:reader",
             1,
@@ -709,7 +1055,7 @@ def tail(k: str, value: str) -> str:
     #[test]
     fn a_fixed_call_waits_for_its_members_without_accumulating_fragments() {
         let (dag, phases) = batched_fixture("\"all\"");
-        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 4);
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 4, |_| true);
         keyed.insert(
             "t.py:reader",
             1,
@@ -738,7 +1084,7 @@ def tail(k: str, value: str) -> str:
     #[test]
     fn strict_covered_keys_wait_for_ungrouped_cache_validation() {
         let (dag, phases) = batched_fixture("batches([[\"a\", \"b\"]], strict=True)");
-        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 4);
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 4, |_| true);
         keyed.insert(
             "t.py:reader",
             1,
@@ -752,19 +1098,19 @@ def tail(k: str, value: str) -> str:
         assert_eq!(validation[0].keys, ["t.py:reader[k=c]"]);
         keyed.prepared("t.py:reader", &validation[0].keys);
         assert!(!keyed.fragment_loaded("t.py:reader"));
-        assert!(!keyed.complete("t.py:reader"));
+        assert!(!keyed.complete("t.py:reader", 1));
         let covered = keyed.take_ready();
         assert_eq!(covered.len(), 1);
         assert!(!covered[0].strict_validation);
         assert_eq!(covered[0].keys, ["t.py:reader[k=a]", "t.py:reader[k=b]"]);
         assert!(keyed.fragment_loaded("t.py:reader"));
-        assert!(keyed.complete("t.py:reader"));
+        assert!(keyed.complete("t.py:reader", 2));
     }
 
     #[test]
     fn a_key_waits_for_each_own_value_and_node_completion_waits_for_all_fragments() {
         let (dag, phases) = fixture();
-        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 4);
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 4, |_| true);
         assert!(keyed.contains("t.py:reader"));
         assert!(keyed.contains("t.py:tail"));
         keyed.insert(
@@ -782,7 +1128,7 @@ def tail(k: str, value: str) -> str:
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].keys, vec!["t.py:reader[k=a]"]);
         assert!(!keyed.fragment_loaded("t.py:reader"));
-        assert!(!keyed.complete("t.py:reader"));
+        assert!(!keyed.complete("t.py:reader", 1));
         // A failed/missing key becomes decidable after the producer finishes, so the
         // normal blocked-key/fallback preparation handles it rather than inventing a value.
         keyed.finished("t.py:first");
@@ -793,24 +1139,24 @@ def tail(k: str, value: str) -> str:
         assert_eq!(third[0].keys, vec!["t.py:reader[k=c]"]);
         assert!(!keyed.fragment_loaded("t.py:reader"));
         assert!(keyed.fragment_loaded("t.py:reader"));
-        assert!(!keyed.complete("t.py:reader"));
-        assert!(keyed.complete("t.py:reader"));
+        assert!(!keyed.complete("t.py:reader", 1));
+        assert!(keyed.complete("t.py:reader", 1));
         assert!(keyed.is_empty());
     }
     #[test]
     fn ordinary_descendants_wait_for_held_input_keys_without_waiting_for_the_node() {
         let (dag, phases) = fixture();
-        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 4);
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 4, |_| true);
         keyed.insert("t.py:tail", 1, phase(&phases, "t.py:tail"), &dag, |_| false);
         keyed.loaded("t.py:reader", "t.py:reader[k=b]");
         let ready = keyed.take_ready();
         assert_eq!(ready[0].keys, vec!["t.py:tail[k=b]"]);
         assert!(!keyed.fragment_loaded("t.py:tail"));
-        assert!(!keyed.complete("t.py:tail"));
+        assert!(!keyed.complete("t.py:tail", 1));
         keyed.finished("t.py:reader");
         let rest = keyed.take_ready();
         assert_eq!(rest[0].keys, vec!["t.py:tail[k=a]", "t.py:tail[k=c]"]);
         assert!(keyed.fragment_loaded("t.py:tail"));
-        assert!(keyed.complete("t.py:tail"));
+        assert!(keyed.complete("t.py:tail", 2));
     }
 }

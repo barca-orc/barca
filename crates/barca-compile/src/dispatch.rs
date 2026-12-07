@@ -56,6 +56,101 @@ fn source_id_of(dag: &barca_model::dag::Dag, node: &str, source_name: &str) -> O
         .map(str::to_string)
 }
 
+/// The node id of the source `source_name` that `base` takes a dimension's keys from: its
+/// `partitions_from` source of that name in the graph, else the first recorded output named so.
+pub fn partition_source_id(
+    dag: &barca_model::dag::Dag,
+    all_outputs: &HashMap<String, OutputRef>,
+    base: &str,
+    source_name: &str,
+) -> Option<String> {
+    source_id_of(dag, base, source_name).or_else(|| {
+        all_outputs
+            .keys()
+            .find(|k| k.ends_with(&format!(":{source_name}")) || *k == source_name)
+            .cloned()
+    })
+}
+
+/// What an expansion says of a source with nothing recorded to read keys from.
+pub fn no_source_output(source_name: &str) -> String {
+    format!("partitions_from source '{source_name}' has no output to read keys from")
+}
+
+/// The recorded output of source `source_id` that keys are read from, or why they cannot be:
+/// it has none, or it was not written as JSON.
+pub fn source_output<'a>(
+    all_outputs: &'a HashMap<String, OutputRef>,
+    source_id: &str,
+    source_name: &str,
+) -> Result<&'a OutputRef, String> {
+    let oref = all_outputs
+        .get(source_id)
+        .ok_or_else(|| no_source_output(source_name))?;
+    if oref.format != "json" {
+        return Err(format!(
+            "partitions_from source '{source_name}' was written as {}, not JSON; \
+             a source must return a list of keys or a dict of key -> value that \
+             JSON can write",
+            oref.format
+        ));
+    }
+    Ok(oref)
+}
+
+/// The text of a source's artifact. Always local: a store-backed cache hit is fetched before
+/// expansion.
+pub fn source_text(oref: &OutputRef, source_name: &str) -> Result<String, String> {
+    barca_model::packs::read_to_string(&oref.path).map_err(|e| {
+        format!(
+            "partitions_from source '{source_name}': cannot read {}: {e}",
+            oref.path
+        )
+    })
+}
+
+/// What an expansion says of a source whose artifact is not a list or a dict of keys (`why`
+/// from [`barca_model::keyed::read_source`]).
+pub fn source_unreadable(source_name: &str, why: &str) -> String {
+    format!("partitions_from source '{source_name}' {why}")
+}
+
+/// How many keys each chunk of a step of `total` keys holds when it is cut for `pool_size`
+/// workers, in key order: none for a step with no key.
+pub fn chunk_sizes(total: usize, pool_size: usize) -> Vec<usize> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let chunk_size = total.div_ceil(pool_size.max(1));
+    let mut sizes = vec![chunk_size; total / chunk_size];
+    if !total.is_multiple_of(chunk_size) {
+        sizes.push(total % chunk_size);
+    }
+    sizes
+}
+
+/// The stream each work unit of an expanded phase goes to, given the units' weights in the
+/// order they were built, and how many streams that makes: each unit to the stream that
+/// holds the least so far, the first of them on a tie.
+pub fn pack_units(weights: &[usize], pool_size: usize) -> (Vec<usize>, usize) {
+    let num_streams = weights.len().min(pool_size).max(1);
+    let mut sizes: Vec<usize> = vec![0; num_streams];
+    let streams = weights
+        .iter()
+        .map(|weight| {
+            let target = sizes
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| *s)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            sizes[target] += weight;
+            target
+        })
+        .collect();
+    (streams, num_streams)
+}
+
 /// Expand steps with pending_partitions using materialized source outputs.
 ///
 /// A source that returned a list gives its values as keys; one that returned a dict gives its
@@ -155,54 +250,42 @@ pub fn expand_pending_partitions_filtered(
             let mut dims: Vec<(&String, &String)> = step.pending_partitions.iter().collect();
             dims.sort();
             for (dim, source_name) in dims {
-                let source_id = source_id_of(dag, &base, source_name).or_else(|| {
-                    all_outputs
-                        .keys()
-                        .find(|k| k.ends_with(&format!(":{source_name}")) || *k == source_name)
-                        .cloned()
-                });
+                let source_id = partition_source_id(dag, all_outputs, &base, source_name);
                 let Some(source_id) = source_id else {
-                    failure = Some(format!(
-                        "partitions_from source '{source_name}' has no output to read keys from"
-                    ));
+                    failure = Some(no_source_output(source_name));
                     break;
                 };
-                let entry = read.entry((base.clone(), dim.clone(), source_id.clone())).or_insert_with(|| {
-                    let oref = all_outputs.get(&source_id).ok_or_else(|| {
-                        format!(
-                            "partitions_from source '{source_name}' has no output to read keys \
-                             from"
-                        )
-                    })?;
-                    if oref.format != "json" {
-                        return Err(format!(
-                            "partitions_from source '{source_name}' was written as {}, not JSON; \
-                             a source must return a list of keys or a dict of key -> value that \
-                             JSON can write",
-                            oref.format
-                        ));
-                    }
-                    if let Some((count, source)) = project(&base, dim, &source_id) {
-                        return match source {
-                            SourceKeys::List(keys) => Ok((oref.path.clone(), count, Arc::new(keys), None)),
-                            SourceKeys::Keyed(keys, hashes) => Ok((oref.path.clone(), count, Arc::new(keys), Some(Arc::new(hashes)))),
-                        };
-                    }
-                    // Always local: a store-backed cache hit is fetched before expansion.
-                    let text = barca_model::packs::read_to_string(&oref.path).map_err(|e| {
-                        format!(
-                            "partitions_from source '{source_name}': cannot read {}: {e}",
-                            oref.path
-                        )
-                    })?;
-                    match barca_model::keyed::read_source(&text) {
-                        Ok(SourceKeys::List(keys)) => Ok((oref.path.clone(), keys.len(), Arc::new(keys), None)),
-                        Ok(SourceKeys::Keyed(keys, hashes)) => {
-                            Ok((oref.path.clone(), keys.len(), Arc::new(keys), Some(Arc::new(hashes))))
+                let entry = read
+                    .entry((base.clone(), dim.clone(), source_id.clone()))
+                    .or_insert_with(|| {
+                        let oref = source_output(all_outputs, &source_id, source_name)?;
+                        if let Some((count, source)) = project(&base, dim, &source_id) {
+                            return match source {
+                                SourceKeys::List(keys) => {
+                                    Ok((oref.path.clone(), count, Arc::new(keys), None))
+                                }
+                                SourceKeys::Keyed(keys, hashes) => Ok((
+                                    oref.path.clone(),
+                                    count,
+                                    Arc::new(keys),
+                                    Some(Arc::new(hashes)),
+                                )),
+                            };
                         }
-                        Err(why) => Err(format!("partitions_from source '{source_name}' {why}")),
-                    }
-                });
+                        let text = source_text(oref, source_name)?;
+                        match barca_model::keyed::read_source(&text) {
+                            Ok(SourceKeys::List(keys)) => {
+                                Ok((oref.path.clone(), keys.len(), Arc::new(keys), None))
+                            }
+                            Ok(SourceKeys::Keyed(keys, hashes)) => Ok((
+                                oref.path.clone(),
+                                keys.len(),
+                                Arc::new(keys),
+                                Some(Arc::new(hashes)),
+                            )),
+                            Err(why) => Err(source_unreadable(source_name, &why)),
+                        }
+                    });
                 match entry {
                     Err(why) => {
                         failure = Some(why.clone());
@@ -274,6 +357,7 @@ pub fn expand_pending_partitions_filtered(
                 retries: step.retries,
                 weight: step.weight,
                 retry_backoff_seconds: step.retry_backoff_seconds,
+                partition_range: None,
                 partition_keys: pks,
                 ranged_inputs: step.ranged_inputs.clone(),
                 keyed: step_keyed,
@@ -292,15 +376,11 @@ pub fn expand_pending_partitions_filtered(
         if total_pks == 0 {
             work_units.push(vec![step]);
         } else {
-            let chunk_size = total_pks.div_ceil(pool_size);
             // The keys move into their chunks: no second copy of 200k keys.
             let mut keys = std::mem::take(&mut step.partition_keys).into_iter();
-            loop {
+            for chunk_size in chunk_sizes(total_pks, pool_size) {
                 let chunk: Vec<barca_model::PartitionKey> =
                     keys.by_ref().take(chunk_size).collect();
-                if chunk.is_empty() {
-                    break;
-                }
                 work_units.push(vec![StreamStep {
                     step_id: step.step_id.clone(),
                     kind: step.kind,
@@ -314,6 +394,7 @@ pub fn expand_pending_partitions_filtered(
                     retries: step.retries,
                     weight: step.weight,
                     retry_backoff_seconds: step.retry_backoff_seconds,
+                    partition_range: None,
                     partition_keys: chunk,
                     ranged_inputs: step.ranged_inputs.clone(),
                     keyed: step.keyed.clone(),
@@ -323,28 +404,23 @@ pub fn expand_pending_partitions_filtered(
     }
 
     // Distribute work units across streams via bin-packing.
-    let num_streams = work_units.len().min(pool_size).max(1);
+    let weights: Vec<usize> = work_units
+        .iter()
+        .map(|unit| {
+            unit.iter()
+                .map(|st| {
+                    if st.partition_keys.is_empty() {
+                        1
+                    } else {
+                        st.partition_keys.len()
+                    }
+                })
+                .sum()
+        })
+        .collect();
+    let (targets, num_streams) = pack_units(&weights, pool_size);
     let mut streams: Vec<Vec<StreamStep>> = vec![Vec::new(); num_streams];
-    let mut sizes: Vec<usize> = vec![0; num_streams];
-
-    for unit in work_units {
-        let weight: usize = unit
-            .iter()
-            .map(|st| {
-                if st.partition_keys.is_empty() {
-                    1
-                } else {
-                    st.partition_keys.len()
-                }
-            })
-            .sum();
-        let target = sizes
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, s)| *s)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        sizes[target] += weight;
+    for (unit, target) in work_units.into_iter().zip(targets) {
         streams[target].extend(unit);
     }
 
@@ -388,6 +464,38 @@ pub fn build_provided_inputs_beside(
     all_outputs: &HashMap<String, OutputRef>,
     running: &HashSet<String>,
 ) -> HashMap<String, ProvidedInput> {
+    match provided_from(phase, all_outputs, running) {
+        Ok(inputs) => inputs,
+        Err(never) => match never {},
+    }
+}
+
+pub use crate::output_reader::OutputReader;
+
+fn provide_single<R: OutputReader>(
+    provided: &mut HashMap<String, ProvidedInput>,
+    outputs: &R,
+    id: &str,
+) -> Result<bool, R::Error> {
+    if matches!(provided.get(id), Some(ProvidedInput::Single(_))) {
+        return Ok(true);
+    }
+    let Some(output) = outputs.single(id)? else {
+        return Ok(false);
+    };
+    provided
+        .entry(id.to_owned())
+        .or_insert(ProvidedInput::Single(output));
+    Ok(true)
+}
+
+/// Resolve a phase against its completed outputs. A running producer can supply exact
+/// keys, but its current prefix cannot satisfy a whole-input read.
+pub fn provided_from<R: OutputReader>(
+    phase: &Phase,
+    outputs: &R,
+    running: &HashSet<String>,
+) -> Result<HashMap<String, ProvidedInput>, R::Error> {
     let mut provided: HashMap<String, ProvidedInput> = HashMap::new();
     // Nodes this phase produces: a reader in the same phase gets their keys at dispatch time,
     // never a fan-in of what is cached (a `collect()` runs in a later phase than what it reads).
@@ -408,35 +516,25 @@ pub fn build_provided_inputs_beside(
 
             for upstream_id in step.inputs.values() {
                 // Direct base match.
-                if let Some(output) = all_outputs.get(upstream_id) {
-                    provided
-                        .entry(upstream_id.clone())
-                        .or_insert_with(|| ProvidedInput::Single(output.clone()));
+                if provide_single(&mut provided, outputs, upstream_id)? {
                     continue;
                 }
                 // Partition-aligned match (old-style: step_id has partition suffix).
-                if !suffix.is_empty() {
-                    let aligned_id = format!("{upstream_id}{suffix}");
-                    if let Some(output) = all_outputs.get(&aligned_id) {
-                        provided
-                            .entry(aligned_id)
-                            .or_insert_with(|| ProvidedInput::Single(output.clone()));
-                        continue;
-                    }
+                if !suffix.is_empty()
+                    && provide_single(&mut provided, outputs, &format!("{upstream_id}{suffix}"))?
+                {
+                    continue;
                 }
                 // Late expansion: step has partition_keys — provide all aligned upstream
                 // outputs so the worker can resolve per-partition inputs.
                 if !step.partition_keys.is_empty() {
                     let mut found_any = false;
                     for pk in &step.partition_keys {
-                        let pk_suffix = format!("[{}]", pk.suffix());
-                        let aligned_id = format!("{upstream_id}{pk_suffix}");
-                        if let Some(output) = all_outputs.get(&aligned_id) {
-                            provided
-                                .entry(aligned_id)
-                                .or_insert_with(|| ProvidedInput::Single(output.clone()));
-                            found_any = true;
-                        }
+                        found_any |= provide_single(
+                            &mut provided,
+                            outputs,
+                            &format!("{upstream_id}[{}]", pk.suffix()),
+                        )?;
                     }
                     if found_any {
                         continue;
@@ -447,31 +545,22 @@ pub fn build_provided_inputs_beside(
                 if in_phase.contains(upstream_id.as_str()) || running.contains(upstream_id) {
                     continue;
                 }
-                let prefix = format!("{upstream_id}[");
-                // In the order of the keys' directory names, which is the order the paths had
-                // when each key had a directory of its own (`{node}_{key}/{run_hash}`). A path
-                // is now `{asset}/{hh}/{run_hash}`: sorting by it would hand a `collect()`
-                // reader its keys in the order of their run hashes, which changes with the code.
-                let mut keyed: Vec<(String, &String, &OutputRef)> = all_outputs
-                    .iter()
-                    .filter(|(k, _)| k.starts_with(&prefix))
-                    .map(|(k, v)| (barca_model::safe_node_id(k), k, v))
-                    .collect();
-                keyed.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-                let collected: Vec<OutputRef> =
-                    keyed.into_iter().map(|(_, _, v)| v.clone()).collect();
+                if provided.contains_key(upstream_id) {
+                    continue;
+                }
+                let collected = outputs.collected(upstream_id)?;
                 // An unpartitioned reader of a node with no key at all (its `partitions_from`
                 // source returned none) gets an empty list.
                 if !collected.is_empty() || step.partition_keys.is_empty() && suffix.is_empty() {
                     provided
                         .entry(upstream_id.clone())
-                        .or_insert(ProvidedInput::Collected(collected));
+                        .or_insert(ProvidedInput::Collected(collected.into()));
                 }
             }
         }
     }
 
-    provided
+    Ok(provided)
 }
 
 /// Upstream ids that every consumer in this phase reads by range

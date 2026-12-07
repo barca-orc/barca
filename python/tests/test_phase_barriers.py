@@ -15,6 +15,8 @@ import subprocess
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from .helpers import _find_binary, barca, clean_env, wait_until
 from .served import Serve
 
@@ -951,8 +953,13 @@ def total(a: list, b: list) -> int:
 """
 
 
-def counted(root: Path, slow: float = 3.0, slow_keys=(), fail_keys=()) -> Path:
-    write(root, f"SLOW = {slow}\n" + COUNTED)
+def counted(root: Path, slow: float = 3.0, slow_keys=(), fail_keys=(), runtime=False) -> Path:
+    body = COUNTED
+    if runtime:
+        body = "@asset()\ndef key_source(): return KEYS\n" + body.replace(
+            "partitions(KEYS)", "partitions_from(key_source)"
+        )
+    write(root, f"SLOW = {slow}\n" + body)
     for key in slow_keys:
         (root / f"slow-{key}").write_text("")
     for key in fail_keys:
@@ -1025,9 +1032,10 @@ def test_a_call_cut_by_count_starts_when_the_keys_up_to_its_last_are_done(tmp_pa
     assert set(statuses(get(root, "total", "p.py")).values()) == {"cached"}
 
 
-def test_a_slow_first_key_holds_every_call_cut_by_count(tmp_path):
+@pytest.mark.parametrize("runtime", [False, True], ids=["static", "runtime"])
+def test_a_slow_first_key_holds_every_call_cut_by_count(tmp_path, runtime):
     # Whether `k0` runs decides where every later call begins.
-    root = counted(tmp_path, slow=1.5, slow_keys=["k0"])
+    root = counted(tmp_path, slow=1.5, slow_keys=["k0"], runtime=runtime)
     get(root, "total", "p.py")
     s = spans(root)
     slow_end = s["base[k0]"][1]
@@ -1038,7 +1046,8 @@ def test_a_slow_first_key_holds_every_call_cut_by_count(tmp_path):
     assert s["capped[k0,k1]"][0] >= slow_end and s["capped[k2]"][0] >= slow_end, s
 
 
-def test_calls_cut_by_count_are_what_they_would_be_after_a_failed_key(tmp_path):
+@pytest.mark.parametrize("runtime", [False, True], ids=["static", "runtime"])
+def test_calls_cut_by_count_are_what_they_would_be_after_a_failed_key(tmp_path, runtime):
     # `k1` fails while `k5` is still running: the calls are those of the keys that run, as a
     # grouping made once `base` was over gives them (here: the run loaded in windows, whose
     # readers start when the windowed node is over).
@@ -1046,9 +1055,13 @@ def test_calls_cut_by_count_are_what_they_would_be_after_a_failed_key(tmp_path):
         "pairs": ["k0,k2", "k3,k4", "k5"],
         "capped": ["k0,k2", "k3,k4", "k5"],
     }
-    after = counted(tmp_path / "after", slow=1.5, slow_keys=["k5"], fail_keys=["k1"])
+    after = counted(
+        tmp_path / "after", slow=1.5, slow_keys=["k5"], fail_keys=["k1"], runtime=runtime
+    )
     after_doc = get(after, "total", "p.py", code=1, BARCA_TEST_LOAD_WINDOW="2")
-    root = counted(tmp_path / "beside", slow=1.5, slow_keys=["k5"], fail_keys=["k1"])
+    root = counted(
+        tmp_path / "beside", slow=1.5, slow_keys=["k5"], fail_keys=["k1"], runtime=runtime
+    )
     doc = get(root, "total", "p.py", code=1)
     assert doc["failed_node"] == after_doc["failed_node"] == "p.py:base[key=k1]"
     s = spans(root)

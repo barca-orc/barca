@@ -700,6 +700,18 @@ def _call(
         return fn(*args, **kwargs)
 
 
+# Process RSS includes deserialized frames and memory owned by user code and native libraries.
+_cache_budget = os.environ.get("BARCA_WORKER_CACHE_RSS_BYTES", "2000000000")
+_WORKER_CACHE_RSS_BYTES = float("inf") if _cache_budget == "off" else int(_cache_budget)
+
+
+def _trim_caches(lru: _ArtifactLRU, rss_bytes: int) -> None:
+    pressure = rss_bytes >= _WORKER_CACHE_RSS_BYTES
+    lru.set_memory_pressure(pressure)
+    if pressure:
+        _KEYED_SOURCES.clear()
+
+
 class _Run:
     """One step, or one batched call, running in this worker: its clock, its trace, where it
     is, and how it ends. Both runners do their work inside `with _Run(...) as run:`.
@@ -718,6 +730,7 @@ class _Run:
 
     __slots__ = (
         "bound_views",
+        "lru",
         "c0",
         "cleanup",
         "import_seconds",
@@ -737,6 +750,7 @@ class _Run:
         self,
         step: Step,
         report: Callable[[BaseException, float], None],
+        lru: _ArtifactLRU,
         cleanup: Callable[[], None] | None = None,
         call_id: str | None = None,
         keys: int = 0,
@@ -749,6 +763,8 @@ class _Run:
         self.t0 = time.perf_counter()
         self.c0 = time.process_time()
         self.rss_window: RssWindow = _rss.start_window()
+        self.lru = lru
+        _trim_caches(lru, self.rss_window[1])
         self.bound_views: list[str] = []
         self.import_seconds: float | None = None
         # Whether the step's module is imported and its function found: a failure before that
@@ -822,6 +838,9 @@ class _Run:
             _duckdb.unbind_inputs(self.bound_views)
             if self.cleanup is not None:
                 self.cleanup()
+            peak = _rss.step_peak_bytes(self.rss_window)
+            if peak is not None and peak >= _WORKER_CACHE_RSS_BYTES:
+                _trim_caches(self.lru, peak)
 
 
 # Numbers the calls a worker makes of a batched key that arrived with none.
@@ -869,7 +888,7 @@ def _run_daemon_step(step: Step, modules: Modules, art_dir: str, lru: _ArtifactL
             **run.failure(exc),
         )
 
-    with _Run(step, report) as run:
+    with _Run(step, report, lru) as run:
         begun = run.begin(step, modules, node_id)
 
         run.phase = LOAD_INPUTS
@@ -955,6 +974,8 @@ def _run_daemon_step(step: Step, modules: Modules, art_dir: str, lru: _ArtifactL
         # reader it is equivalent to so a consumer never gets a different frame type.
         # (Not a branch's result: no step of this worker reads it, and its file is removed
         # when the calling step ends.)
+        if (peak := artifact.get("max_rss_bytes", 0)) >= _WORKER_CACHE_RSS_BYTES:
+            _trim_caches(lru, peak)
         result_type = cacheable_frame_type(result)
         # Keyed sources have a separate snapshot cache; this copy is never used by it.
         if result_type is not False and not step.get("branch") and not step.get("partition_source"):
@@ -1008,7 +1029,7 @@ def _run_daemon_call(
 
         shutil.rmtree(staging, ignore_errors=True)
 
-    with _Run(first, fail_all, cleanup, call_id=call_id, keys=n) as run:
+    with _Run(first, fail_all, lru, cleanup, call_id=call_id, keys=n) as run:
         begun = run.begin(first, modules, log_id)
 
         run.phase = LOAD_INPUTS

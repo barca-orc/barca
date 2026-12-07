@@ -27,6 +27,15 @@ use crate::cache::DecideState;
 use barca_model::dag::Dag;
 use std::collections::BTreeMap;
 
+/// The persisted explanation name for an upstream's contribution.
+pub(crate) fn upstream_label(dag: &Dag, up: &str) -> String {
+    let word = match dag.get_node(up).map(|node| node.kind()) {
+        Some(barca_model::NodeKind::Sensor) => "sensor",
+        _ => "input",
+    };
+    format!("{word} {up}")
+}
+
 /// Every component of the run hash of `display_id` (`pipeline.py:p` or `pipeline.py:p[k=a]`)
 /// as this run computed it, as a JSON object. `None` for a node not in the DAG. The upstream
 /// run hashes and sensor outputs are read from `state`, which holds them once the step is
@@ -63,6 +72,12 @@ pub(crate) fn own_components(
     upstreams.sort();
     upstreams.dedup();
     for up in upstreams {
+        if let Some(index) = state.whole_input(up, partition.as_deref()) {
+            if let Some(component) = index.component() {
+                out.insert(upstream_label(dag, up), component.to_string());
+            }
+            continue;
+        }
         let tokens = crate::cache::upstream_tokens(
             up,
             partition.as_deref(),
@@ -73,12 +88,8 @@ pub(crate) fn own_components(
         if tokens.is_empty() {
             continue;
         }
-        let word = match dag.get_node(up).map(|n| n.kind()) {
-            Some(barca_model::NodeKind::Sensor) => "sensor",
-            _ => "input",
-        };
         out.insert(
-            format!("{word} {up}"),
+            upstream_label(dag, up),
             barca_model::hash::short_digest(tokens.join("\n").as_bytes()),
         );
     }
@@ -178,13 +189,24 @@ pub(crate) async fn since_last_success(
     state: &DecideState,
     display_id: &str,
 ) -> Option<Vec<String>> {
+    since_last_success_components(cache, display_id, || {
+        step_components(dag, state, display_id)
+    })
+    .await
+}
+
+/// Compare a bounded predictor's indexed components with the same recorded row.
+pub(crate) async fn since_last_success_components(
+    cache: Option<&crate::cache::CacheReader>,
+    display_id: &str,
+    current: impl FnOnce() -> Option<BTreeMap<String, String>>,
+) -> Option<Vec<String>> {
     let cache = cache?;
     if cache.ledger().is_some() {
         return None;
     }
     let recorded = barca_db::db::last_success_components(cache, display_id).await?;
-    let current = step_components(dag, state, display_id)?;
-    diff(&recorded, &current)
+    diff(&recorded, &current()?)
 }
 
 /// The words for a list of changed components: the first, and how many more.

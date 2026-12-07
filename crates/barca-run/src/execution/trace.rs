@@ -1,6 +1,40 @@
 //! `BARCA_TRACE_TIMING`: the coordinator's CPU time for a trace point and its resources at the
 //! end of a run.
 
+/// Current process RSS on Linux, lifetime peak on other Unix platforms.
+pub(super) fn process_memory_pressure(budget: u64) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix("VmRSS:")?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                })
+            })
+            .is_some_and(|kib| kib.saturating_mul(1024) >= budget)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // SAFETY: getrusage initializes this plain C output struct.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+            return false;
+        }
+        let scale = if cfg!(target_os = "macos") { 1 } else { 1024 };
+        (usage.ru_maxrss as u64).saturating_mul(scale) >= budget
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = budget;
+        false
+    }
+}
+
 #[cfg(unix)]
 pub(super) fn trace_cpu_ms() -> f64 {
     // SAFETY: getrusage writes only this initialized output struct.

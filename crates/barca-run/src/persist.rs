@@ -41,8 +41,8 @@ const RECORD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50
 /// Writes finished steps to the local metadata DB while a run is still going (#214), so
 /// `barca status` in another process sees them and a killed run keeps them.
 ///
-/// The run loop only sends rows down a channel; a background task batches whatever has
-/// arrived and writes it with a short-lived connection, at most once per [`RECORD_INTERVAL`].
+/// The run loop hands rows and exact estimates to a shared recorder queue; a background
+/// task batches whatever has arrived and writes it with a short-lived connection, at most once per [`RECORD_INTERVAL`].
 /// The loop therefore never waits on the database (another barca process may be holding it),
 /// and a phase of thousands of quick steps costs a few writes, not thousands.
 ///
@@ -76,9 +76,12 @@ pub(crate) struct BackupCheckpoints {
 }
 
 /// What the recorder is told as a run goes on.
+#[derive(Clone)]
 pub(crate) enum Note {
     /// A finished step whose row is complete as it is.
     Step(NewMaterialization),
+    /// Exact scheduling observations of keys whose coordinator items are finished.
+    Estimates(Vec<(String, barca_model::node_estimate::NodeEstimate)>),
     /// A step that is computed and whose upload to the store was just queued (#1006): its row
     /// is written now, at its store location, after the pending upload that says the object
     /// is not known to be there yet.
@@ -123,8 +126,42 @@ impl ReceiptLog {
     }
 }
 
+/// What the recorder was told and has not written: the one place a finished step's row is
+/// held until it is in the database (#655). The run thread adds to it; the recorder writes
+/// what it holds and takes out what it wrote, so whatever is here when the recorder stops,
+/// however it stopped, is what the end of the run still has to write
+/// ([`StepRecorder::finish`]). The run itself keeps no second copy of a row it handed over.
+#[derive(Clone, Default)]
+struct Notes {
+    held: Arc<std::sync::Mutex<Vec<Note>>>,
+    arrived: Arc<tokio::sync::Notify>,
+}
+
+impl Notes {
+    fn held(&self) -> std::sync::MutexGuard<'_, Vec<Note>> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn push(&self, note: Note) {
+        self.held().push(note);
+        self.arrived.notify_one();
+    }
+}
+
+/// What the recorder had not written when it stopped ([`StepRecorder::finish`]): the rows of
+/// finished steps, their exact scheduling estimates, and pending uploads that go before
+/// the rows recorded at a store location.
+#[derive(Default)]
+pub(crate) struct Unwritten {
+    pub(crate) owed: Vec<barca_db::pending_uploads::PendingUpload>,
+    pub(crate) rows: Vec<NewMaterialization>,
+    pub(crate) estimates: Vec<(String, barca_model::node_estimate::NodeEstimate)>,
+}
+
 pub(crate) struct StepRecorder {
-    tx: tokio::sync::mpsc::UnboundedSender<Note>,
+    notes: Notes,
     /// Every receipt of the run, and how many the recorder wrote: [`Self::receipt_log`].
     receipts: ReceiptLog,
     /// The run's plan reasons as JSON (#925), written with the next batch.
@@ -285,7 +322,8 @@ impl StepRecorder {
         record_interval: std::time::Duration,
         checkpoint_interval: std::time::Duration,
     ) -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Note>();
+        let notes = Notes::default();
+        let told = notes.clone();
         let (plan, mut plan_rx) = tokio::sync::watch::channel::<Option<String>>(None);
         let checkpoint_interval = backups
             .as_ref()
@@ -318,7 +356,8 @@ impl StepRecorder {
             backups.is_some(),
             async move {
                 let mut next_write = started + record_interval;
-                let mut pending = Vec::new();
+                // Whether `told` may hold a note not written yet.
+                let mut pending = false;
                 let mut plan_pending: Option<String> = None;
                 let mut generation = 0u64;
                 let mut backed_up = 0u64;
@@ -338,12 +377,18 @@ impl StepRecorder {
                     tokio::select! {
                         biased;
                         _ = stopped.cancelled() => break,
-                        _ = tokio::time::sleep_until(next_write), if !pending.is_empty() || plan_pending.is_some() => {
-                            while let Ok(note) = rx.try_recv() { pending.push(note); }
+                        _ = tokio::time::sleep_until(next_write), if pending || plan_pending.is_some() => {
+                            // The notes stay where they are until they are written: a copy
+                            // is written, and exactly those are then taken out.
+                            let batch: Vec<Note> = told.held().clone();
+                            if batch.is_empty() && plan_pending.is_none() {
+                                pending = false;
+                                continue;
+                            }
                             // A successful no-op replay never marks unchanged state dirty.
                             let writing = std::time::Instant::now();
                             let recorded = record_notes(
-                                &db_path, &run_id, &pending, plan_pending.as_deref(),
+                                &db_path, &run_id, &batch, plan_pending.as_deref(),
                                 barca_model::process::Until::cancelled(&stopped),
                             ).await;
                             add_busy(&writes, writing);
@@ -351,7 +396,7 @@ impl StepRecorder {
                                 generation += inserted;
                                 // Counted while every batch before was written, so the count
                                 // is of the first receipts and the end settles the rest.
-                                let confirmed = pending
+                                let confirmed = batch
                                     .iter()
                                     .filter(|n| matches!(n, Note::Confirmed(..)))
                                     .count() as u64;
@@ -360,7 +405,14 @@ impl StepRecorder {
                                 } else if confirmed > 0 {
                                     receipts_in_order = false;
                                 }
-                                pending.clear();
+                                let mut held = told.held();
+                                held.drain(..batch.len());
+                                pending = !held.is_empty();
+                                // A long run's largest batch is not kept as capacity.
+                                if held.capacity() > 4 * held.len().max(1024) {
+                                    held.shrink_to_fit();
+                                }
+                                drop(held);
                                 plan_pending = None;
                             }
                             next_write = tokio::time::Instant::now() + record_interval;
@@ -391,11 +443,8 @@ impl StepRecorder {
                         _ = early_asked.notified(), if backups.is_some() && uploading.is_none() => {
                             request = barca_store::backup::Request::Early;
                         }
-                        row = rx.recv() => {
-                            match row {
-                                Some(row) => pending.push(row),
-                                None => break,
-                            }
+                        _ = told.arrived.notified() => {
+                            pending = true;
                             continue;
                         }
                         Ok(()) = plan_rx.changed() => {
@@ -433,7 +482,7 @@ impl StepRecorder {
             },
         );
         Self {
-            tx,
+            notes,
             wake: Some(wake),
             receipts,
             plan,
@@ -472,7 +521,18 @@ impl StepRecorder {
 
     /// Queue a finished step. Never blocks.
     pub(crate) fn record(&self, row: NewMaterialization) {
-        self.tx.send(Note::Step(row)).ok();
+        self.notes.push(Note::Step(row));
+    }
+
+    /// Hand off changed exact estimates with finished rows, without another connection or
+    /// commit on the run thread. Pending estimates return with the recorder's unwritten tail.
+    pub(crate) fn estimates(
+        &self,
+        estimates: Vec<(String, barca_model::node_estimate::NodeEstimate)>,
+    ) {
+        if !estimates.is_empty() {
+            self.notes.push(Note::Estimates(estimates));
+        }
     }
 
     /// Record a computed step whose upload to `pending.store_path` was just queued (#1006):
@@ -487,15 +547,15 @@ impl StepRecorder {
     ) -> impl FnOnce(Option<String>) + Send + 'static {
         let store = pending.store_path.clone();
         row.path = store.clone();
-        self.tx.send(Note::Owed(row, pending)).ok();
-        let tx = self.tx.clone();
+        self.notes.push(Note::Owed(row, pending));
+        let notes = self.notes.clone();
         let receipts = self.receipts.receipts.clone();
         move |hash| {
             receipts
                 .lock()
                 .expect("receipts lock")
                 .push((store.clone(), hash.clone()));
-            tx.send(Note::Confirmed(store, hash)).ok();
+            notes.push(Note::Confirmed(store, hash));
         }
     }
 
@@ -513,7 +573,7 @@ impl StepRecorder {
         mut row: NewMaterialization,
         store: String,
     ) -> impl FnOnce(Option<String>) + Send + 'static {
-        let tx = self.tx.clone();
+        let notes = self.notes.clone();
         move |hash| {
             row.path = store;
             // Match terminal persistence: a sensor already has its worker content hash.
@@ -521,40 +581,77 @@ impl StepRecorder {
             if row.output_hash.is_none() {
                 row.output_hash = hash;
             }
-            tx.send(Note::Step(row)).ok();
+            notes.push(Note::Step(row));
         }
     }
 
     /// Stop the background task and wait for it, so no connection is left open. Rows it had
     /// not written yet are left to [`persist_run`]. A checkpoint under way is stopped.
     #[cfg(test)]
-    pub(crate) async fn finish(self) -> Result<(), BarcaError> {
-        self.finish_keeping_checkpoint().await?.stop().await;
-        Ok(())
+    pub(crate) async fn finish(self) -> (Unwritten, Result<(), BarcaError>) {
+        let (unwritten, checkpoint) = self.finish_keeping_checkpoint().await;
+        let result = match checkpoint {
+            Ok(checkpoint) => {
+                checkpoint.stop().await;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        (unwritten, result)
     }
 
-    /// Stop recording and wait until the task has written its last row. Rows it had not
-    /// written yet are left to [`persist_run`]. A checkpoint under way goes on: the caller
-    /// waits for it or stops it ([`InFlight`]).
-    pub(crate) async fn finish_keeping_checkpoint(mut self) -> Result<InFlight, BarcaError> {
+    /// Stop row writes, return their unwritten tail and keep a checkpoint already under way.
+    /// The caller records the tail before completing the run, then waits for or stops the checkpoint.
+    pub(crate) async fn finish_keeping_checkpoint(
+        mut self,
+    ) -> (Unwritten, Result<InFlight, BarcaError>) {
         self.stop.cancel();
         self.wake.take();
         let task = self.task.take().expect("recorder task owned");
         let abort = self.abort.take().expect("recorder abort owned");
         let failed = |e| BarcaError::Other(format!("progress recorder stopped unexpectedly: {e}"));
-        match self.rows_done.take().expect("recorder signal owned").await {
+        let checkpoint = match self.rows_done.take().expect("recorder signal owned").await {
             Ok(()) => Ok(InFlight {
                 task: Some(task),
                 abort,
             }),
-            // The task never ran (the run ended before its first write) or its thread
-            // ended some other way: the thread's end says which.
             Err(_) => {
                 abort.cancel();
-                task.await.map_err(failed)?;
-                Ok(InFlight { task: None, abort })
+                match task.await {
+                    Ok(()) => Ok(InFlight { task: None, abort }),
+                    Err(e) => Err(failed(e)),
+                }
+            }
+        };
+        let held = std::mem::take(&mut *self.notes.held());
+        let confirmed: HashMap<&str, Option<&str>> = held
+            .iter()
+            .filter_map(|note| match note {
+                Note::Confirmed(store, hash) => Some((store.as_str(), hash.as_deref())),
+                _ => None,
+            })
+            .collect();
+        let mut unwritten = Unwritten::default();
+        for note in &held {
+            match note {
+                Note::Step(row) => unwritten.rows.push(row.clone()),
+                Note::Estimates(estimates) => unwritten.estimates.extend(estimates.iter().cloned()),
+                Note::Owed(row, pending) => {
+                    let mut row = row.clone();
+                    match confirmed.get(pending.store_path.as_str()) {
+                        Some(hash) => {
+                            if row.output_hash.is_none() {
+                                row.output_hash = hash.map(str::to_string);
+                            }
+                        }
+                        None => unwritten.owed.push(pending.clone()),
+                    }
+                    unwritten.rows.push(row);
+                }
+                Note::Confirmed(..) => {}
             }
         }
+        (unwritten, checkpoint)
     }
 }
 
@@ -596,7 +693,6 @@ impl Drop for InFlight {
         self.abort.cancel();
     }
 }
-
 impl Drop for StepRecorder {
     fn drop(&mut self) {
         // Cancellation lets an in-flight backup helper clean its staged copy.
@@ -619,6 +715,7 @@ async fn record_steps(
         db_path,
         run_id,
         rows,
+        &[],
         None,
         barca_model::process::Until::done(),
     )
@@ -639,9 +736,11 @@ async fn record_notes(
     let mut owed = Vec::new();
     let mut rows = Vec::new();
     let mut confirmed = Vec::new();
+    let mut estimates = Vec::new();
     for note in notes {
         match note {
             Note::Step(row) => rows.push(row.clone()),
+            Note::Estimates(values) => estimates.extend(values.iter().cloned()),
             Note::Owed(row, pending) => {
                 owed.push(pending.clone());
                 rows.push(row.clone());
@@ -653,7 +752,7 @@ async fn record_notes(
         }
     }
     barca_db::pending_uploads::record(db_path, &owed).await?;
-    let written = record_steps_with_until(db_path, run_id, &rows, plan, until).await?;
+    let written = record_steps_with_until(db_path, run_id, &rows, &estimates, plan, until).await?;
     let settled = barca_db::pending_uploads::settle(db_path, &confirmed)
         .await
         .is_ok();
@@ -664,6 +763,7 @@ async fn record_steps_with_until(
     db_path: &str,
     run_id: &str,
     rows: &[NewMaterialization],
+    estimates: &[(String, barca_model::node_estimate::NodeEstimate)],
     plan: Option<&str>,
     until: barca_model::process::Until<'_>,
 ) -> Result<u64, BarcaError> {
@@ -692,6 +792,9 @@ async fn record_steps_with_until(
                 .await
                 .map_err(|e| BarcaError::Db(format!("failed to record plan reasons: {e}")))?;
         }
+        // Scheduling estimates are best effort, as in terminal persistence. Their failure
+        // must not roll back correctly recorded results or progress counters.
+        upsert_cost_estimates(&conn, estimates).await;
         Ok(written)
     })
     .await
