@@ -94,7 +94,8 @@ inspection
 cold      a cold run over many partition keys (#655): the pipeline of
           benchmarks/incremental_dag (two keyed steps in batched calls of 1,000 keys and one
           step that reads them all) run from scratch at COLD_BASE_KEYS keys and at COLD_KEYS,
-          on COLD_POOL workers. What the coordinator's peak memory grows by between the two,
+          on COLD_POOL workers, then refreshed in full on the same projects. For each run type,
+          what the coordinator's peak memory grows by between the two,
           over the steps the larger run has more of, must be under COLD_MAX_KIB_PER_STEP.
           The difference of two runs of one binary, so what a run costs whatever its size is
           not in it; PERF_GATE_DIR puts the projects somewhere other than the temporary
@@ -873,8 +874,8 @@ def inspection(binary: str) -> tuple[bool, dict]:
     return ok, row
 
 
-def cold_run(binary: str, root: Path, keys: int) -> tuple[int, int, float]:
-    """A cold run over `keys` keys: (steps executed, coordinator peak KiB, seconds)."""
+def cold_and_refresh(binary: str, root: Path, keys: int) -> dict:
+    """Measure both first materialization and full refresh with the same key domain."""
     spec = importlib.util.spec_from_file_location(
         "batched_fixture", ROOT / "benchmarks/batched_partitions/bench.py"
     )
@@ -887,40 +888,48 @@ def cold_run(binary: str, root: Path, keys: int) -> tuple[int, int, float]:
     (project / "versions.json").write_text(json.dumps({f"r{i}": 1 for i in range(keys)}))
     env = clean_env()
     env["BARCA_POOL_SIZE"] = COLD_POOL
-    start = time.perf_counter()
-    done = subprocess.run(
-        [binary, "get", "scored", "pipeline.py", "--json"],
-        cwd=project,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    seconds = time.perf_counter() - start
-    assert done.returncode == 0, done.stderr[-2000:]
-    steps = json.loads(done.stdout)["steps_executed"]
-    expected = 1 + 2 * keys  # The sensor and two keyed stages.
-    assert steps == expected, f"cold run executed {steps} steps, expected {expected}"
+    samples = {}
+    for phase, args in (("cold", []), ("refresh", ["--refresh-all"])):
+        start = time.perf_counter()
+        done = subprocess.run(
+            [binary, "get", "scored", "pipeline.py", "--json", *args],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        seconds = time.perf_counter() - start
+        assert done.returncode == 0, done.stderr[-2000:]
+        steps = json.loads(done.stdout)["steps_executed"]
+        expected = 1 + 2 * keys  # The sensor and two keyed stages.
+        assert steps == expected, f"{phase} executed {steps} steps, expected {expected}"
+        samples[phase] = steps, resources(done.stderr)[0], seconds
     shutil.rmtree(project)
-    return steps, resources(done.stderr)[0], seconds
+    return samples
 
 
 def cold(binary: str) -> tuple[bool, dict]:
     with tempfile.TemporaryDirectory(
         prefix="barca-cold-", dir=os.environ.get("PERF_GATE_DIR")
     ) as tmp:
-        runs = [cold_run(binary, Path(tmp), keys) for keys in (COLD_BASE_KEYS, COLD_KEYS)]
-    (base_steps, base_kib, _), (steps, kib, seconds) = runs
-    kib_per_step = (kib - base_kib) / (steps - base_steps)
-    row = {
-        "check": "cold",
-        "keys": [COLD_BASE_KEYS, COLD_KEYS],
-        "steps": [base_steps, steps],
-        "coordinator_peak_kib": [base_kib, kib],
-        "kib_per_step": round(kib_per_step, 2),
-        "wall_s": round(seconds, 1),
-        "limits": {"kib_per_step": COLD_MAX_KIB_PER_STEP},
-    }
-    return kib_per_step < COLD_MAX_KIB_PER_STEP, row
+        runs = [cold_and_refresh(binary, Path(tmp), keys) for keys in (COLD_BASE_KEYS, COLD_KEYS)]
+    measurements = {}
+    passed = True
+    for phase in ("cold", "refresh"):
+        (base_steps, base_kib, _), (steps, kib, seconds) = (run[phase] for run in runs)
+        kib_per_step = (kib - base_kib) / (steps - base_steps)
+        row = {
+            "check": phase,
+            "keys": [COLD_BASE_KEYS, COLD_KEYS],
+            "steps": [base_steps, steps],
+            "coordinator_peak_kib": [base_kib, kib],
+            "kib_per_step": round(kib_per_step, 2),
+            "wall_s": round(seconds, 1),
+            "limits": {"kib_per_step": COLD_MAX_KIB_PER_STEP},
+        }
+        measurements[phase] = row
+        passed &= kib_per_step < COLD_MAX_KIB_PER_STEP
+    return passed, {**measurements["cold"], "refresh": measurements["refresh"]}
 
 
 def main() -> int:
