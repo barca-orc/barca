@@ -246,3 +246,27 @@ def test_default_is_single_attempt(tmp_path, state):
     status, attempts, _ = query_db(f, "one_shot")
     assert status == "failed"
     assert attempts == 1
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_failed_attempts_are_reported_even_beside_a_successful_key(tmp_path, partitioned):
+    import json
+
+    source = tmp_path / "p.py"
+    declaration = ', partitions={"k": partitions(["good", "bad"])}' if partitioned else ""
+    parameters = "k: str" if partitioned else ""
+    condition = 'k == "bad"' if partitioned else "True"
+    source.write_text(f"""
+from barca import asset, partitions
+@asset(retries=3, retry_backoff=0.01{declaration})
+def work({parameters}):
+    if {condition}:
+        raise ValueError("failed after retries")
+    return 1
+""")
+    result = helpers.barca(
+        tmp_path, "get", "p.py", "--json", env=helpers.clean_env(BARCA_POOL_SIZE="2")
+    )
+    assert result.returncode == 1, result.stderr
+    report = next(step for step in json.loads(result.stdout)["steps"] if step["id"] == "p.py:work")
+    assert report.get("attempts") == 3, report

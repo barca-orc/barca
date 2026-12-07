@@ -71,6 +71,15 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   server, polling is a usage error (exit 2); the ordinary dry run reports recorded values.
   `barca status` has no polling flag. `barca docs refresh`, "Evaluating the sensors".
 
+### Bug Fixes
+
+- Keep static and dynamic windowed inputs active until their final fragment finishes, so
+  label batches with a size cap wait for the correct key prefix and regroup correctly after
+  an input key fails. Propagate known failures through aligned inputs whose skipped items
+  have not yet been collected, preserving healthy later keys. Failed and explicitly skipped
+  executions also contribute to the reported maximum attempt count, including all-failed
+  runs (#655, #1192).
+
 ### Performance
 
 - Supported predictions with user pins now decide keys in windows, composing pin pruning with partition selections on disk while preserving counts, chunks, refresh errors and chosen materializations. Pin outputs leave memory after their chosen hashes and first artifact references are indexed; a needed missing pin remains an error. Request preparation, pruning and decisions share a disk-backed pin snapshot. When several partition sources are unavailable, the diagnostic consistently names the first missing dimension. Ordinary execution still retains expanded membership and decided pin outputs (#656, partial).

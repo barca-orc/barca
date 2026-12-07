@@ -187,6 +187,10 @@ async fn collect_failures(
         session
             .state
             .results
+            .note_attempts(&item.step_id, item.attempts);
+        session
+            .state
+            .results
             .attempts
             .insert(node_id.clone(), item.attempts);
         if error_msg.starts_with(BLOCKED_ARTIFACT_PATH) {
@@ -277,6 +281,10 @@ async fn collect_failures(
             continue;
         }
         if let Some((reason, elapsed)) = coord.explicit_skips().get(&item_id) {
+            session
+                .state
+                .results
+                .note_attempts(&item.step_id, item.attempts);
             session
                 .state
                 .results

@@ -462,6 +462,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                             keyed.insert(node, batch.planned, phase, &prepared.dag, |dependency| {
                                 key_ready(dependency, &frontier, &coord, &session.state)
                             });
+                            open.nodes.insert(node.to_owned());
                             frontier.loaded(node, false);
                         }
                     }
@@ -605,6 +606,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                         keyed.insert(node, planned, phase, &prepared.dag, |dependency| {
                             key_ready(dependency, &frontier, &coord, &session.state)
                         });
+                        open.nodes.insert(node.to_owned());
                         // Its complete domain is known, but only a subset is prepared. Other
                         // keywise readers gate themselves; whole readers retain coverage checks.
                         frontier.loaded(node, false);

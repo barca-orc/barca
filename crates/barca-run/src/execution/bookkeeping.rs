@@ -135,6 +135,21 @@ pub(super) struct LedgerContext<'a> {
 }
 
 impl RunResults {
+    /// Fold physical attempts from this run into the node's report, including failed or
+    /// explicitly skipped keys. Parallel branches are reported through their parent.
+    pub(super) fn note_attempts(&mut self, step: &barca_model::StepId, attempts: u32) {
+        if attempts == 0 || step.partition.contains_key("_branch") {
+            return;
+        }
+        match self.attempts_by_base.get_mut(step.base_id()) {
+            Some(most) => *most = (*most).max(attempts),
+            None => {
+                self.attempts_by_base
+                    .insert(step.base_id().to_string(), attempts);
+            }
+        }
+    }
+
     /// Record the output of `node_id`. `planned`: it is a step of the plan (it has a run
     /// hash), not a `parallel()` branch, whose artifact is never recorded. `here`: this run
     /// computed it, not another run of the server it waited for (#654), whose row and
@@ -163,14 +178,8 @@ impl RunResults {
         if here && (keep || id.partition.is_empty() || self.watched.contains(node_id)) {
             self.attempts.insert(node_id.to_string(), attempts);
         }
-        if here && !id.partition.contains_key("_branch") {
-            match self.attempts_by_base.get_mut(id.base_id()) {
-                Some(most) => *most = (*most).max(attempts),
-                None => {
-                    self.attempts_by_base
-                        .insert(id.base_id().to_string(), attempts);
-                }
-            }
+        if here {
+            self.note_attempts(&id, attempts);
         }
         self.record_batch_call(node_id, artifact_val);
         if let Some(observation) = artifact_val.get("source_observation") {
