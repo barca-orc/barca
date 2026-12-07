@@ -189,24 +189,22 @@ pub(super) async fn seed_fresh_inputs(
                 if let Some(all) = incremental.target_keys(dag, up) {
                     needed.extend(all.into_iter().map(|key| (up.to_owned(), Some(key))));
                 }
+            } else if let Some((dim, keys)) = incremental.filters.get(step.step_id.base_id())
+                && step.partition_keys.is_empty()
+            {
+                needed.extend(keys.iter().map(|v| {
+                    (
+                        up.to_owned(),
+                        Some(barca_model::PartitionKey::single(dim.clone(), v.clone())),
+                    )
+                }));
             } else {
-                if let Some((dim, keys)) = incremental.filters.get(step.step_id.base_id())
-                    && step.partition_keys.is_empty()
-                {
-                    needed.extend(keys.iter().map(|v| {
-                        (
-                            up.to_owned(),
-                            Some(barca_model::PartitionKey::single(dim.clone(), v.clone())),
-                        )
-                    }));
-                } else {
-                    needed.extend(
-                        step.partition_keys
-                            .iter()
-                            .cloned()
-                            .map(|key| (up.to_owned(), Some(key))),
-                    );
-                }
+                needed.extend(
+                    step.partition_keys
+                        .iter()
+                        .cloned()
+                        .map(|key| (up.to_owned(), Some(key))),
+                );
             }
         }
     }
