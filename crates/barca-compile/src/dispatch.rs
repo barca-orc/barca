@@ -557,8 +557,11 @@ pub fn provided_from<R: OutputReader>(
                 if !step.partition_keys.is_empty() {
                     let mut found_any = false;
                     for pk in &step.partition_keys {
-                        found_any |=
-                            provide_single(&mut provided, outputs, &pk.display_id(upstream_id))?;
+                        found_any |= provide_single(
+                            &mut provided,
+                            outputs,
+                            &format!("{upstream_id}[{}]", pk.suffix()),
+                        )?;
                     }
                     if found_any {
                         continue;
