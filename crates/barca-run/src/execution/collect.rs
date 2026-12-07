@@ -72,6 +72,7 @@ fn collect_outputs<'a>(
             .run_hashes()
             .contains_key(&node_id);
         let oref = session.state.results.record_output(
+            &item.step_id,
             &node_id,
             artifact,
             item.attempts,

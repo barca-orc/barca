@@ -155,6 +155,7 @@ impl RunResults {
     /// attempts are that run's.
     pub(super) fn record_output(
         &mut self,
+        step: &barca_model::StepId,
         node_id: &str,
         artifact: &barca_proc::protocol::ArtifactRef,
         attempts: u32,
@@ -172,15 +173,14 @@ impl RunResults {
             self.batches.remove(node_id);
         }
         let keep = unrecorded || self.keep_evidence;
-        let id = barca_model::StepId::parse(node_id);
         // Attempts belong to this exact lease, including its partition key.
-        if here && (keep || id.partition.is_empty() || self.watched.contains(node_id)) {
+        if here && (keep || step.partition.is_empty() || self.watched.contains(node_id)) {
             self.attempts.insert(node_id.to_string(), attempts);
         }
         if here {
-            self.note_attempts(&id, attempts);
+            self.note_attempts(step, attempts);
         }
-        self.record_batch_call(node_id, artifact);
+        self.record_batch_call(step.base_id(), artifact);
         let oref = OutputRef {
             path: artifact.path.clone(),
             format: artifact.format.clone(),
@@ -286,12 +286,11 @@ impl RunResults {
 
     /// Add a written key of a batched call to its node's totals. The call's own phases come
     /// once, on the first key it wrote, so that key also counts the call.
-    fn record_batch_call(&mut self, node_id: &str, artifact: &barca_proc::protocol::ArtifactRef) {
+    fn record_batch_call(&mut self, base: &str, artifact: &barca_proc::protocol::ArtifactRef) {
         if artifact.batch.is_none() {
             return;
         }
-        let base = barca_model::StepId::parse(node_id).base_id().to_string();
-        let total = self.batch_execution.entry(base).or_default();
+        let total = self.batch_execution.entry(base.to_owned()).or_default();
         total.keys += 1;
         total.write_seconds += artifact.write_seconds.unwrap_or(0.0);
         let Some(phases) = artifact.batch_phases.as_ref() else {
@@ -517,6 +516,7 @@ mod sink_tests {
     fn results() -> RunResults {
         let mut results = RunResults::default();
         results.record_output(
+            &barca_model::StepId::parse("p.py:scored[r=r1]"),
             "p.py:scored[r=r1]",
             &serde_json::from_value(serde_json::json!({
                 "path": "/a/r1.parquet",
