@@ -53,7 +53,6 @@ mod finalize;
 mod frontier;
 mod in_flight;
 mod key_prep;
-mod leaf_outputs;
 mod open;
 mod phase;
 mod prepare;
@@ -64,6 +63,7 @@ mod returned;
 mod select;
 mod session;
 mod sinks;
+mod spilled_outputs;
 mod trace;
 mod window;
 mod workers;
@@ -357,7 +357,7 @@ async fn execute_started(
     if let Some(paths) = &mut protected_paths {
         session
             .state
-            .leaf_outputs
+            .spilled_outputs
             .protect_paths(&session.state.results.outputs, paths)?;
     }
     if !prepared.targets.is_empty() {

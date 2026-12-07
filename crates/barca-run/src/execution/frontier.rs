@@ -61,6 +61,7 @@ struct Node<'p> {
     /// read it.
     ups: Vec<(usize, InStep)>,
     downs: Vec<usize>,
+    readers_left: usize,
     stage: Stage,
     /// Loaded in one piece, not in windows.
     whole: bool,
@@ -75,6 +76,7 @@ pub(super) struct Frontier<'p> {
     /// How many nodes of each phase have not been started.
     waiting: Vec<usize>,
     finished: Vec<&'p str>,
+    consumed: Vec<&'p str>,
     /// Phases where a node may have become startable since they were last looked at.
     dirty: Vec<bool>,
 }
@@ -100,6 +102,7 @@ impl<'p> Frontier<'p> {
                         order: usize::MAX,
                         ups: Vec::new(),
                         downs: Vec::new(),
+                        readers_left: 0,
                         stage: Stage::Waiting,
                         whole: false,
                     });
@@ -126,6 +129,7 @@ impl<'p> Frontier<'p> {
             ups.dedup();
             for &up in &ups {
                 nodes[up].downs.push(i);
+                nodes[up].readers_left += 1;
             }
             nodes[i].ups = ups
                 .into_iter()
@@ -148,6 +152,7 @@ impl<'p> Frontier<'p> {
             by_phase,
             waiting,
             finished: Vec::new(),
+            consumed: Vec::new(),
         }
     }
 
@@ -271,10 +276,27 @@ impl<'p> Frontier<'p> {
         }
         self.nodes[i].stage = Stage::Finished;
         self.finished.push(self.nodes[i].id);
+        if self.nodes[i].readers_left == 0 && !self.nodes[i].downs.is_empty() {
+            self.consumed.push(self.nodes[i].id);
+        }
+        for at in 0..self.nodes[i].ups.len() {
+            let up = self.nodes[i].ups[at].0;
+            let producer = &mut self.nodes[up];
+            producer.readers_left -= 1;
+            if producer.readers_left == 0 && producer.stage == Stage::Finished {
+                self.consumed.push(producer.id);
+            }
+        }
         for d in 0..self.nodes[i].downs.len() {
             let down = self.nodes[i].downs[d];
             self.dirty[self.nodes[down].phase] = true;
         }
+    }
+
+    pub(super) fn has_readers(&self, id: &str) -> bool {
+        self.index
+            .get(id)
+            .is_some_and(|&i| !self.nodes[i].downs.is_empty())
     }
 
     pub(super) fn is_finished(&self, id: &str) -> bool {
@@ -285,6 +307,11 @@ impl<'p> Frontier<'p> {
 
     pub(super) fn take_finished(&mut self) -> Vec<&'p str> {
         std::mem::take(&mut self.finished)
+    }
+
+    /// Intermediate nodes that finished and whose last planned reader finished too.
+    pub(super) fn take_consumed(&mut self) -> Vec<&'p str> {
+        std::mem::take(&mut self.consumed)
     }
 
     /// Whether every node of the plan has been started.
@@ -370,6 +397,7 @@ def last(t, s):
         // `part` is over while `slow` still runs: the fan-in starts, `last` waits for `slow`.
         let part = first[0].1.iter().find(|id| id.ends_with(":part")).unwrap();
         frontier.finish(part);
+        assert!(frontier.take_consumed().is_empty());
         let second = frontier.take_startable(None);
         assert_eq!(short(&second), vec![(1, vec!["total"])]);
         // Only that step of the phase: its other steps are not copied.
@@ -382,6 +410,7 @@ def last(t, s):
             .collect();
         assert_eq!(ids.len(), 1);
         frontier.finish(second[0].1[0]);
+        assert_eq!(frontier.take_consumed(), vec![*part]);
         assert!(frontier.take_startable(None).is_empty());
         assert!(!frontier.all_started());
         let slow = first[0].1.iter().find(|id| id.ends_with(":slow")).unwrap();

@@ -1,17 +1,17 @@
-//! Run-local storage for completed partitioned leaf outputs.
+//! Run-local storage for completed partition outputs once their readers have finished.
 
 use super::*;
 
-/// Partitioned leaves have no execution reader. Batch their output references across
+/// Batch output references with no remaining execution reader across
 /// scheduler fragments so even a sequence of single-key completions can release memory.
 #[derive(Default)]
-pub(super) struct LeafOutputs {
+pub(super) struct SpilledOutputs {
     pending: Vec<(String, String, OutputRef)>,
     scratch: Option<barca_store::run_outputs::RunOutputs>,
     bases: std::collections::HashSet<String>,
 }
 
-impl LeafOutputs {
+impl SpilledOutputs {
     pub(super) fn push(
         &mut self,
         base: &str,
@@ -95,7 +95,7 @@ impl LeafOutputs {
 /// Final reports read the current in-memory value first when an ID was computed again.
 pub(super) struct ReportOutputs<'a> {
     pub(super) resident: &'a HashMap<String, OutputRef>,
-    pub(super) leaves: &'a LeafOutputs,
+    pub(super) spilled: &'a SpilledOutputs,
 }
 
 impl dispatch::OutputReader for ReportOutputs<'_> {
@@ -104,7 +104,7 @@ impl dispatch::OutputReader for ReportOutputs<'_> {
         if let Some(output) = self.resident.get(id) {
             return Ok(Some(output.clone()));
         }
-        match &self.leaves.scratch {
+        match &self.spilled.scratch {
             Some(scratch) => scratch.get(id),
             None => Ok(None),
         }
@@ -115,8 +115,8 @@ impl dispatch::OutputReader for ReportOutputs<'_> {
         mut visit: impl FnMut(&str, &OutputRef),
     ) -> Result<(), BarcaError> {
         let Ok(()) = self.resident.visit_partitions(base, &mut visit);
-        if self.leaves.bases.contains(base)
-            && let Some(scratch) = &self.leaves.scratch
+        if self.spilled.bases.contains(base)
+            && let Some(scratch) = &self.spilled.scratch
         {
             scratch.visit(base, |id, output| {
                 if !self.resident.contains_key(id) {
@@ -129,7 +129,7 @@ impl dispatch::OutputReader for ReportOutputs<'_> {
     }
 }
 
-impl LeafOutputs {
+impl SpilledOutputs {
     pub(super) fn protect_paths(
         &self,
         resident: &HashMap<String, OutputRef>,
@@ -164,18 +164,20 @@ mod tests {
             elapsed_seconds: None,
             content_hash: Some("digest".into()),
         };
-        let mut leaves = LeafOutputs::default();
+        let mut spilled = SpilledOutputs::default();
         for key in 0..128 {
-            leaves.push(base, id(key), output(key.to_string())).unwrap();
+            spilled
+                .push(base, id(key), output(key.to_string()))
+                .unwrap();
         }
-        assert!(leaves.pending.is_empty());
+        assert!(spilled.pending.is_empty());
         for path in ["retry1", "retry2"] {
-            leaves.push(base, id(5), output(path.into())).unwrap();
+            spilled.push(base, id(5), output(path.into())).unwrap();
         }
         let mut results = RunResults::default();
         results.outputs.insert(id(7), output("latest".into()));
         results.unrecorded.insert(id(6));
-        let paths = leaves
+        let paths = spilled
             .ledger_paths(
                 &mut results,
                 Some(&[base.to_owned()].into()),
@@ -187,18 +189,18 @@ mod tests {
         assert_eq!(results.outputs[&id(6)].path, "6");
         let reader = ReportOutputs {
             resident: &results.outputs,
-            leaves: &leaves,
+            spilled: &spilled,
         };
         let keyed = dispatch::OutputReader::collected(&reader, base).unwrap();
         assert_eq!(keyed.len(), 128);
         assert!(keyed.iter().any(|output| output.path == "retry2"));
         assert!(!keyed.iter().any(|output| output.path == "5"));
         let mut completed = results.outputs;
-        leaves.restore(&mut completed).unwrap();
+        spilled.restore(&mut completed).unwrap();
         assert_eq!(completed.len(), 128);
         assert_eq!(completed[&id(5)].path, "retry2");
         assert_eq!(completed[&id(7)].path, "latest");
         assert_eq!(completed[&id(127)].content_hash.as_deref(), Some("digest"));
-        assert!(leaves.scratch.is_none());
+        assert!(spilled.scratch.is_none());
     }
 }

@@ -14,7 +14,7 @@ pub(super) async fn return_outputs(
             session.prepared.keep_going,
             session.request.partition.as_ref(),
             &session.state.results.outputs,
-            &session.state.leaf_outputs,
+            &session.state.spilled_outputs,
             &session.state.results.failures,
             std::mem::take(&mut session.state.results.reports),
             &session.state.failed_bases,

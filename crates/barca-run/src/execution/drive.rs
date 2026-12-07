@@ -313,6 +313,8 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
     let mut batches: Vec<Batch<'_>> = Vec::new();
     let mut prepared_count = 0;
     let mut returned = false;
+    let mut consumed = std::collections::HashSet::new();
+    let mut consumed_keys = 0usize;
     // After a step failed whole in a run with one target: the planned phase the run stops at.
     // Steps of that phase and of the phases before it still start; no later one does.
     let mut stop_at: Option<usize> = None;
@@ -348,6 +350,33 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             settled_keys(session, &mut coord, &mut keyed);
             for node in frontier.take_finished() {
                 keyed.finished(node);
+            }
+            for base in frontier.take_consumed() {
+                if let Some(keys) = session.state.intermediate_keys.remove(base) {
+                    consumed.insert(base);
+                    consumed_keys += keys;
+                }
+            }
+            // Amortize scans of the shared output map. Small releases accumulate until
+            // they account for a substantial fraction of the resident keys.
+            if consumed_keys >= 64 && consumed_keys >= session.state.results.outputs.len() / 2 {
+                let state = &mut session.state;
+                let before = state.results.outputs.len();
+                for (id, output) in state.results.outputs.extract_if(|id, _| {
+                    id.split_once('[')
+                        .is_some_and(|(base, _)| consumed.contains(base))
+                        && !state.cached_node_ids.contains(id)
+                }) {
+                    let base = recover::base_of(&id).to_owned();
+                    state.spilled_outputs.push(&base, id, output)?;
+                }
+                trace_point!(
+                    session.started.trace,
+                    "spilled {} intermediate outputs",
+                    before - state.results.outputs.len()
+                );
+                consumed.clear();
+                consumed_keys = 0;
             }
             let mut progressed = false;
             let mut at = 0;

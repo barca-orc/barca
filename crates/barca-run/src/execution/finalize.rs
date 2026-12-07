@@ -12,7 +12,7 @@ pub(super) async fn finalize_outputs(
     keep_going: bool,
     selection: Option<&barca_compile::selection::PartitionSelection>,
     all_outputs: &HashMap<String, dispatch::OutputRef>,
-    leaves: &super::leaf_outputs::LeafOutputs,
+    spilled: &super::spilled_outputs::SpilledOutputs,
     all_failures: &[dispatch::StepFailure],
     step_reports: Vec<StepReport>,
     failed_bases: &std::collections::HashSet<String>,
@@ -82,9 +82,9 @@ pub(super) async fn finalize_outputs(
 
     // Many keys: `final_output` lists the computed ones and counts the rest (#623). The
     // summary is made from the outputs as they are, not from a list of every key (#655).
-    let reader = super::leaf_outputs::ReportOutputs {
+    let reader = super::spilled_outputs::ReportOutputs {
         resident: all_outputs,
-        leaves,
+        spilled,
     };
     let outcomes = barca_compile::targets::target_outcomes_from(
         dag,
@@ -212,7 +212,7 @@ pub(super) fn returned_paths<'a>(
 
 pub(super) struct FinalizeRun<'a> {
     pub(super) results: &'a mut RunResults,
-    pub(super) leaf_outputs: &'a mut super::leaf_outputs::LeafOutputs,
+    pub(super) spilled_outputs: &'a mut super::spilled_outputs::SpilledOutputs,
     pub(super) incremental: Option<&'a crate::incremental::Incremental>,
     pub(super) proven_cached: usize,
     /// What the run read ([`crate::persist::RunLedger::touched`]): the artifacts handed to
@@ -268,7 +268,7 @@ pub(super) async fn finalize_run(
     trace: impl Fn(&str),
 ) -> Result<f64, BarcaError> {
     let FinalizeRun {
-        leaf_outputs,
+        spilled_outputs,
         results,
         incremental,
         proven_cached,
@@ -338,7 +338,7 @@ pub(super) async fn finalize_run(
     )
     .await;
     if store.is_some() || !telemetry.is_empty() || !results.task_skips.is_empty() {
-        leaf_outputs.restore(&mut results.outputs)?;
+        spilled_outputs.restore(&mut results.outputs)?;
     }
     repair_cached_targets(
         store,
@@ -410,7 +410,7 @@ pub(super) async fn finalize_run(
     // last hour keeps its stamp (`cache::READ_STAMP_REFRESH`). The paths are borrowed: a run
     // that returns 400,000 keys made three copies of them for this (#655).
     let recent = &decide_state.recently_read;
-    let spilled_paths = leaf_outputs.ledger_paths(results, returned, recent)?;
+    let spilled_paths = spilled_outputs.ledger_paths(results, returned, recent)?;
     let mut touched: Vec<&str> = read_paths
         .iter()
         .map(String::as_str)

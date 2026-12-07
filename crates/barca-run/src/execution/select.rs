@@ -38,6 +38,13 @@ pub(super) async fn select_work<'p>(
             }) {
                 return Err(BarcaError::Usage(barca_decide::freshness::pin_lost(id)));
             }
+            if !ids.is_empty() {
+                // Recovery can reopen a previously finished reader and reuse its inputs.
+                session
+                    .state
+                    .spilled_outputs
+                    .restore(&mut session.state.results.outputs)?;
+            }
             match session.state.cached_steps.phase_for(&ids) {
                 Some(phase) => (phase, true),
                 None => return Ok(None),
@@ -58,7 +65,7 @@ pub(super) async fn select_work<'p>(
             }
             session
                 .state
-                .leaf_outputs
+                .spilled_outputs
                 .restore(&mut session.state.results.outputs)?;
             seed_fresh_targets(session, requested).await?;
             // A tick returns its targets to nobody (#1129): a target with a recorded result

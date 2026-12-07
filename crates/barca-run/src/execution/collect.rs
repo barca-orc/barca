@@ -483,14 +483,21 @@ pub(super) async fn collect_closed(
         if dag
             .get_node(&base)
             .is_some_and(|node| !node.decl.partitions.is_empty())
-            && dag.downstream(&base).is_empty()
         {
-            for item in &items {
-                let step = &coord.item(*item).step_id;
-                if step.base_id() == base && !step.partition.is_empty() {
-                    let id = step.display();
-                    if let Some(output) = session.state.results.outputs.remove(&id) {
-                        session.state.leaf_outputs.push(&base, id, output)?;
+            if frontier.has_readers(&base) {
+                *session
+                    .state
+                    .intermediate_keys
+                    .entry(base.clone())
+                    .or_default() += items.len();
+            } else {
+                for item in &items {
+                    let step = &coord.item(*item).step_id;
+                    if step.base_id() == base && !step.partition.is_empty() {
+                        let id = step.display();
+                        if let Some(output) = session.state.results.outputs.remove(&id) {
+                            session.state.spilled_outputs.push(&base, id, output)?;
+                        }
                     }
                 }
             }
