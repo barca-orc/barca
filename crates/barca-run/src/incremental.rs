@@ -503,6 +503,15 @@ impl Incremental {
         }
     }
 
+    /// Whether this base has a prior proof with any reusable outputs.
+    pub(crate) fn can_seed_base(&self, base: &str) -> bool {
+        self.previous.nodes.contains_key(base)
+            && matches!(
+                self.changes.get(base),
+                Some(Change::Fresh | Change::Keys(_, _))
+            )
+    }
+
     pub(crate) fn can_seed(&self, base: &str, key: Option<&PartitionKey>) -> bool {
         match self.changes.get(base) {
             Some(Change::Fresh) => true,

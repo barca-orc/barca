@@ -168,19 +168,15 @@ pub(super) async fn seed_fresh_inputs(
     let dag = &session.prepared.dag;
     let mut needed = Vec::new();
     for step in phase.streams.iter().flat_map(|s| &s.steps) {
-        let keys = match incremental.filters.get(step.step_id.base_id()) {
-            Some((dim, keys)) if step.partition_keys.is_empty() => keys
-                .iter()
-                .map(|v| barca_model::PartitionKey::single(dim.clone(), v.clone()))
-                .collect(),
-            _ => step.partition_keys.clone(),
-        };
         for up in step
             .inputs
             .values()
             .map(String::as_str)
             .chain(dag.partition_sources(step.step_id.base_id()))
         {
+            if !incremental.can_seed_base(up) {
+                continue;
+            }
             if dag
                 .get_node(up)
                 .is_some_and(|n| n.decl.partitions.is_empty())
@@ -194,7 +190,23 @@ pub(super) async fn seed_fresh_inputs(
                     needed.extend(all.into_iter().map(|key| (up.to_owned(), Some(key))));
                 }
             } else {
-                needed.extend(keys.iter().cloned().map(|key| (up.to_owned(), Some(key))));
+                if let Some((dim, keys)) = incremental.filters.get(step.step_id.base_id())
+                    && step.partition_keys.is_empty()
+                {
+                    needed.extend(keys.iter().map(|v| {
+                        (
+                            up.to_owned(),
+                            Some(barca_model::PartitionKey::single(dim.clone(), v.clone())),
+                        )
+                    }));
+                } else {
+                    needed.extend(
+                        step.partition_keys
+                            .iter()
+                            .cloned()
+                            .map(|key| (up.to_owned(), Some(key))),
+                    );
+                }
             }
         }
     }
@@ -222,6 +234,9 @@ pub(super) async fn seed_fresh_targets(
     let dag = &session.prepared.dag;
     let mut needed = Vec::new();
     for target in targets {
+        if !incremental.can_seed_base(target) {
+            continue;
+        }
         if dag
             .get_node(target)
             .is_some_and(|n| n.decl.partitions.is_empty())
