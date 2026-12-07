@@ -93,30 +93,23 @@ pub(super) fn fold_observations(
             continue;
         };
         let item = coord.item(item_id);
+        let Some(hash) = artifact.content_hash.as_deref() else {
+            continue;
+        };
+        if !barca_decide::cache::folds_output(&session.prepared.dag, item.step_id.base_id()) {
+            continue;
+        }
         let node_id = item.step_id.display();
-        let artifact_val = &serde_json::to_value(artifact).unwrap_or_default();
-        // A sensor's or `Manual` asset's output hash: its consumers, decided once it is over,
-        // fold it into their run hashes (#183, #548).
-        if barca_decide::cache::folds_output(&session.prepared.dag, item.step_id.base_id())
-            && session
-                .state
-                .decide_state
-                .run_hashes()
-                .contains_key(&node_id)
-            && let Some(h) = artifact_val.get("content_hash").and_then(|v| v.as_str())
-        {
-            let revision = barca_engine::observation::from_artifact(
-                artifact_val,
-                session.state.decide_state.sensor_outputs.get(&node_id),
+        let state = &mut session.state.decide_state;
+        if state.run_hashes().contains_key(&node_id) {
+            let revision = barca_engine::observation::revision(
+                artifact.sensor_changed,
+                hash,
+                state.sensor_outputs.get(&node_id).map(String::as_str),
                 &session.started.run_id,
                 &node_id,
-            )
-            .unwrap_or_else(|| h.to_owned());
-            session
-                .state
-                .decide_state
-                .sensor_outputs
-                .insert(node_id.clone(), revision);
+            );
+            state.sensor_outputs.insert(node_id, revision);
         }
     }
 }

@@ -30,6 +30,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- Reuse completed execution-window slots while an earlier window is still running.
+  Read sensor revisions directly from worker receipts during execution, avoiding a JSON
+  copy of each completed artifact when checking downstream freshness (#655).
+
 - **Partitioned sensors use prediction windows (#656).** Status and dry runs retain their
   revisions on disposable storage, including when `--poll-sensors` evaluates them. Polling
   stays after phase decisions, records nothing, and releases completed per-key scheduling

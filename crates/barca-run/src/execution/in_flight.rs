@@ -19,8 +19,8 @@ pub(super) struct Batch<'p> {
     /// What the coordinator holds of that dispatch: each load's tags are released from it
     /// together, when the last of them is read. One load, or the windows of a large dispatch
     /// that are loaded now (`window`, #655).
-    /// A released load leaves its place empty, so `load_of` stays valid; the list is
-    /// emptied when none is held.
+    /// Reuse each released slot so an early, slow window can keep its index while
+    /// later windows finish without growing the list.
     loads: Vec<Option<Load>>,
     /// How many of `loads` the coordinator holds now.
     held: usize,
@@ -101,17 +101,24 @@ impl<'p> Batch<'p> {
 
     /// `tags` were handed to the coordinator together, each with its node.
     pub(super) fn loaded(&mut self, tags: Vec<(barca_engine::coordinator::Tag, String)>) {
-        let at = self.loads.len();
+        let at = self
+            .loads
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or_else(|| {
+                self.loads.push(None);
+                self.loads.len() - 1
+            });
         let mut unread: HashMap<String, usize> = HashMap::new();
         for (tag, base) in &tags {
             *unread.entry(base.clone()).or_default() += 1;
             self.load_of.insert(*tag, at);
         }
-        self.loads.push(Some(Load {
+        self.loads[at] = Some(Load {
             tags: tags.iter().map(|(tag, _)| *tag).collect(),
             unread,
             apart: self.apart,
-        }));
+        });
         self.held += 1;
         self.open.extend(tags);
     }
@@ -256,4 +263,26 @@ pub(super) struct OpenNodes {
     /// with the coordinator's own count as `run_loop_work` (`BARCA_TRACE_TIMING`), which
     /// `scripts/perf-gate.py` and `test_phase_barriers.py` hold to a multiple of `read`.
     pub(super) work: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barca_engine::coordinator::Tag;
+
+    #[test]
+    fn a_slow_window_keeps_its_slot_while_later_windows_reuse_theirs() {
+        let mut batch = Batch::new(0, vec!["node"], Work::Returned);
+        batch.loaded(vec![(Tag(0), "node".into())]);
+        for next in 1..100 {
+            batch.loaded(vec![(Tag(next), "node".into())]);
+            assert_eq!(batch.loads.len(), 2);
+            assert_eq!(
+                batch.read(Tag(next), "node"),
+                (Some(vec![Tag(next)]), false)
+            );
+        }
+        assert_eq!(batch.read(Tag(0), "node"), (Some(vec![Tag(0)]), true));
+        assert!(batch.loads.is_empty());
+    }
 }
