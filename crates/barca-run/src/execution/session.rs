@@ -114,7 +114,7 @@ impl RunStart {
 }
 #[derive(Default)]
 pub(super) struct RunState {
-    pub(super) leaf_outputs: super::collect::LeafOutputs,
+    pub(super) leaf_outputs: super::leaf_outputs::LeafOutputs,
     pub(super) results: RunResults,
     pub(super) incremental: Option<crate::incremental::Incremental>,
     pub(super) cached_node_ids: std::collections::HashSet<String>,

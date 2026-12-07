@@ -393,56 +393,6 @@ pub(super) async fn collect_items(
     Ok(whole)
 }
 
-/// Partitioned leaves have no execution reader. Batch their output references across
-/// scheduler fragments so even a sequence of single-key completions can release memory.
-#[derive(Default)]
-pub(super) struct LeafOutputs {
-    pending: Vec<(String, String, OutputRef)>,
-    scratch: Option<barca_store::run_outputs::RunOutputs>,
-    bases: std::collections::HashSet<String>,
-}
-
-impl LeafOutputs {
-    fn push(&mut self, base: &str, id: String, output: OutputRef) -> Result<(), BarcaError> {
-        self.pending.push((base.to_owned(), id, output));
-        if self.pending.len() < 64 {
-            return Ok(());
-        }
-        let scratch = match &mut self.scratch {
-            Some(scratch) => scratch,
-            slot => slot.insert(barca_store::run_outputs::RunOutputs::new()?),
-        };
-        scratch.record(
-            self.pending
-                .iter()
-                .map(|(base, id, output)| (base.as_str(), id.as_str(), output)),
-        )?;
-        for (base, _, _) in self.pending.drain(..) {
-            self.bases.insert(base);
-        }
-        Ok(())
-    }
-
-    pub(super) fn restore(
-        &mut self,
-        outputs: &mut HashMap<String, OutputRef>,
-    ) -> Result<(), BarcaError> {
-        // Prefer the latest value if a step completed again after an earlier spill.
-        for (_, id, output) in self.pending.drain(..).rev() {
-            outputs.entry(id).or_insert(output);
-        }
-        if let Some(scratch) = self.scratch.take() {
-            for base in self.bases.drain() {
-                scratch.visit(&base, |id, output| {
-                    outputs.entry(id.to_owned()).or_insert(output);
-                    Ok(())
-                })?;
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Read the nodes that are over, in dependency order, and tell the frontier. Returns the
 /// planned phase of the earliest batch in which a step failed whole. `open` has the nodes
 /// loaded and not read yet (`drive_phases` keeps it): a node read here leaves it.
@@ -557,37 +507,4 @@ pub(super) async fn collect_closed(
         }
     }
     Ok(failed_in)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn leaf_results_restore_the_latest_completion_across_spill_boundaries() {
-        let base = "p.py:leaf";
-        let id = |key| format!("{base}[k={key}]");
-        let output = |path: String| OutputRef {
-            path,
-            format: "json".into(),
-            size_bytes: 1,
-            elapsed_seconds: None,
-            content_hash: Some("digest".into()),
-        };
-        let mut leaves = LeafOutputs::default();
-        for key in 0..128 {
-            leaves.push(base, id(key), output(key.to_string())).unwrap();
-        }
-        assert!(leaves.pending.is_empty());
-        for path in ["retry1", "retry2"] {
-            leaves.push(base, id(5), output(path.into())).unwrap();
-        }
-        let mut completed = HashMap::from([(id(7), output("latest".into()))]);
-        leaves.restore(&mut completed).unwrap();
-        assert_eq!(completed.len(), 128);
-        assert_eq!(completed[&id(5)].path, "retry2");
-        assert_eq!(completed[&id(7)].path, "latest");
-        assert_eq!(completed[&id(127)].content_hash.as_deref(), Some("digest"));
-        assert!(leaves.scratch.is_none());
-    }
 }

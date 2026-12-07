@@ -12,6 +12,7 @@ pub(super) async fn finalize_outputs(
     keep_going: bool,
     selection: Option<&barca_compile::selection::PartitionSelection>,
     all_outputs: &HashMap<String, dispatch::OutputRef>,
+    leaves: &super::leaf_outputs::LeafOutputs,
     all_failures: &[dispatch::StepFailure],
     step_reports: Vec<StepReport>,
     failed_bases: &std::collections::HashSet<String>,
@@ -81,12 +82,26 @@ pub(super) async fn finalize_outputs(
 
     // Many keys: `final_output` lists the computed ones and counts the rest (#623). The
     // summary is made from the outputs as they are, not from a list of every key (#655).
-    let outcomes = target_outcomes(dag, targets, all_outputs, all_failures, selection, cached);
+    let reader = super::leaf_outputs::ReportOutputs {
+        resident: all_outputs,
+        leaves,
+    };
+    let outcomes = barca_compile::targets::target_outcomes_from(
+        dag,
+        targets,
+        &reader,
+        all_failures,
+        selection,
+        cached,
+    )?;
 
     let returned_node = returned_node(exec_plan, &target_ids, keep_going);
-    let returned = returned_node.as_deref().and_then(|node| {
-        barca_compile::selection::returned_keys(dag, node, all_outputs, selection, cached)
-    });
+    let returned = match returned_node.as_deref() {
+        Some(node) => {
+            barca_compile::selection::returned_keys_from(dag, node, &reader, selection, cached)?
+        }
+        None => None,
+    };
     let (final_output, partitions, key_summary) = match returned {
         Some(keys) => (keys.first, Some(keys.keys), keys.summary),
         None => (
@@ -197,7 +212,7 @@ pub(super) fn returned_paths<'a>(
 
 pub(super) struct FinalizeRun<'a> {
     pub(super) results: &'a mut RunResults,
-    pub(super) leaf_outputs: &'a mut super::collect::LeafOutputs,
+    pub(super) leaf_outputs: &'a mut super::leaf_outputs::LeafOutputs,
     pub(super) incremental: Option<&'a crate::incremental::Incremental>,
     pub(super) proven_cached: usize,
     /// What the run read ([`crate::persist::RunLedger::touched`]): the artifacts handed to
@@ -322,7 +337,9 @@ pub(super) async fn finalize_run(
         &trace,
     )
     .await;
-    leaf_outputs.restore(&mut results.outputs)?;
+    if store.is_some() || !telemetry.is_empty() || !results.task_skips.is_empty() {
+        leaf_outputs.restore(&mut results.outputs)?;
+    }
     repair_cached_targets(
         store,
         cancel,
@@ -393,6 +410,7 @@ pub(super) async fn finalize_run(
     // last hour keeps its stamp (`cache::READ_STAMP_REFRESH`). The paths are borrowed: a run
     // that returns 400,000 keys made three copies of them for this (#655).
     let recent = &decide_state.recently_read;
+    let spilled_paths = leaf_outputs.ledger_paths(results, returned, recent)?;
     let mut touched: Vec<&str> = read_paths
         .iter()
         .map(String::as_str)
@@ -405,6 +423,7 @@ pub(super) async fn finalize_run(
         )
         .filter(|path| !recent.contains(*path))
         .collect();
+    touched.extend(spilled_paths.iter().map(String::as_str));
     touched.sort_unstable();
     touched.dedup();
     let touched = &touched[..];

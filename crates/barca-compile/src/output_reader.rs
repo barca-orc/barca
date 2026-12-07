@@ -6,7 +6,14 @@ use std::collections::HashMap;
 pub trait OutputReader {
     type Error;
     fn single(&self, id: &str) -> Result<Option<OutputRef>, Self::Error>;
-    fn collected(&self, base: &str) -> Result<Vec<OutputRef>, Self::Error>;
+    fn collected(&self, base: &str) -> Result<Vec<OutputRef>, Self::Error> {
+        let mut keyed = Vec::new();
+        self.visit_partitions(base, |id, output| {
+            keyed.push((barca_model::safe_node_id(id), id.to_owned(), output.clone()));
+        })?;
+        keyed.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        Ok(keyed.into_iter().map(|(_, _, output)| output).collect())
+    }
     fn visit_partitions(
         &self,
         base: &str,

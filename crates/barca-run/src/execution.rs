@@ -53,6 +53,7 @@ mod finalize;
 mod frontier;
 mod in_flight;
 mod key_prep;
+mod leaf_outputs;
 mod open;
 mod phase;
 mod prepare;
@@ -353,6 +354,12 @@ async fn execute_started(
     // store fetches need only exact target IDs and their partitions. GC still protects paths.
     let mut protected_paths =
         (request.cfg.cache_max_size != barca_model::cache_size::MaxSize::Off).then(Vec::new);
+    if let Some(paths) = &mut protected_paths {
+        session
+            .state
+            .leaf_outputs
+            .protect_paths(&session.state.results.outputs, paths)?;
+    }
     if !prepared.targets.is_empty() {
         let target_ids: std::collections::HashSet<&str> =
             prepared.targets.iter().map(|(_, id)| id.as_str()).collect();
