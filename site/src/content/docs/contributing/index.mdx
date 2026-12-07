@@ -1,14 +1,28 @@
 ---
 pagefind: false
 title: Contributing
-description: Build barca from source, run its tests, and see how releases are cut.
+description: Share feedback from a pipeline, report a bug, or work on Barca itself.
 tableOfContents: false
 ---
 
 import PageIndex from '../../../components/PageIndex.astro';
 
-Barca is developed at [github.com/barca-orc/barca](https://github.com/barca-orc/barca). These
-pages are for people changing barca itself; to use barca, start at
-[Getting Started](/getting-started/).
+## Feedback
+
+What were you trying to run? Where did you have to change your Python code to fit Barca?
+A few lines about your workload and the decision you found awkward are enough to
+[start a design discussion in GitHub Issues](https://github.com/barca-orc/barca/issues/new).
+Reports from a first attempt are welcome, including the point where you stopped.
+
+If a result looks wrong, include the command, the output of `barca --version`, and what
+you expected to happen. For a cache problem, the most helpful example is a small pipeline
+with two runs: show what you changed between them and which steps actually ran.
+[Browse existing reports](https://github.com/barca-orc/barca/issues).
+
+Barca is pre-1.0. Breaking CLI changes ship in a minor release and appear under
+**Breaking** in the [release notes](/releases/). The [CLI contract](/reference/cli-contract/)
+describes which interfaces are stable and which are experimental.
+
+## Working on Barca
 
 <PageIndex prefix="contributing/" />

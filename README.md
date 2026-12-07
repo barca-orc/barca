@@ -7,6 +7,7 @@ Start locally; add one server to manage runs across machines.</strong></p>
   <a href="https://barca.sh">Docs</a> ·
   <a href="https://barca.sh/guide/">Guide</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="https://barca.sh/contributing/#feedback">Feedback</a> ·
   <a href="https://barca.sh/contributing/development/">Contributing</a>
 </p>
 
