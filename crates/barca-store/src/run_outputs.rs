@@ -31,8 +31,9 @@ impl RunOutputs {
         block_on(connection.execute_batch(
             "PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF; PRAGMA cache_size=-128;
              PRAGMA mmap_size=0;
-             CREATE TABLE outputs (id BLOB PRIMARY KEY, base BLOB NOT NULL, output BLOB NOT NULL) WITHOUT ROWID;
-             CREATE INDEX outputs_by_base ON outputs(base,id);"
+             CREATE TABLE outputs (id BLOB PRIMARY KEY, base BLOB NOT NULL, name BLOB NOT NULL, output BLOB NOT NULL) WITHOUT ROWID;
+             CREATE INDEX outputs_by_base ON outputs(base,id);
+             CREATE INDEX collect_order ON outputs(base,name,id);"
         )).map_err(error)?;
         Ok(Self {
             connection,
@@ -48,14 +49,19 @@ impl RunOutputs {
         block_on(async {
             let tx = self.connection.transaction().await.map_err(error)?;
             let insert = tx
-                .prepare("INSERT OR REPLACE INTO outputs VALUES (?1,?2,?3)")
+                .prepare("INSERT OR REPLACE INTO outputs VALUES (?1,?2,?3,?4)")
                 .await
                 .map_err(error)?;
             for (base, id, output) in entries {
                 let bytes = serde_json::to_vec(&(output, &output.content_hash)).map_err(error)?;
                 insert.reset();
                 insert
-                    .execute(params![id.as_bytes(), base.as_bytes(), bytes])
+                    .execute(params![
+                        id.as_bytes(),
+                        base.as_bytes(),
+                        barca_model::safe_node_id(id).into_bytes(),
+                        bytes
+                    ])
                     .await
                     .map_err(error)?;
             }
@@ -109,9 +115,68 @@ impl RunOutputs {
     }
 }
 
+impl barca_compile::dispatch::OutputReader for RunOutputs {
+    type Error = BarcaError;
+
+    fn single(&self, id: &str) -> Result<Option<OutputRef>, BarcaError> {
+        self.get(id)
+    }
+
+    fn collected(&self, base: &str) -> Result<Vec<OutputRef>, BarcaError> {
+        block_on(async {
+            let mut rows = self
+                .connection
+                .query(
+                    "SELECT output FROM outputs WHERE base=?1 AND id<>?1 ORDER BY name,id",
+                    params![base.as_bytes()],
+                )
+                .await
+                .map_err(error)?;
+            let mut outputs = Vec::new();
+            while let Some(row) = rows.next().await.map_err(error)? {
+                outputs.push(decode(&row.get::<Vec<u8>>(0).map_err(error)?)?);
+            }
+            Ok(outputs)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collected_outputs_match_dispatch_order_for_opaque_keys() {
+        use barca_compile::dispatch::OutputReader;
+        use std::collections::HashMap;
+        let base = "p.py:source";
+        let entries: HashMap<_, _> = ["a/b", "a_b", "a:b", "a\0b", "z", "a["]
+            .into_iter()
+            .map(|key| {
+                (
+                    format!("{base}[k={key}]"),
+                    OutputRef {
+                        path: key.into(),
+                        format: "json".into(),
+                        size_bytes: 1,
+                        elapsed_seconds: None,
+                        content_hash: Some(key.into()),
+                    },
+                )
+            })
+            .collect();
+        let mut scratch = RunOutputs::new().unwrap();
+        scratch
+            .record(entries.iter().map(|(id, o)| (base, id.as_str(), o)))
+            .unwrap();
+        assert_eq!(
+            scratch.collected(base).unwrap(),
+            entries.collected(base).unwrap()
+        );
+        for id in entries.keys() {
+            assert_eq!(scratch.single(id).unwrap(), entries.single(id).unwrap());
+        }
+    }
 
     #[test]
     fn replacement_is_visible_to_aligned_and_collected_reads() {

@@ -464,6 +464,65 @@ pub fn build_provided_inputs_beside(
     all_outputs: &HashMap<String, OutputRef>,
     running: &HashSet<String>,
 ) -> HashMap<String, ProvidedInput> {
+    match provided_from(phase, all_outputs, running) {
+        Ok(inputs) => inputs,
+        Err(never) => match never {},
+    }
+}
+
+/// Completed outputs read by a phase. Collected outputs use the worker protocol's
+/// stable order: safe artifact name, then exact display ID as the tie breaker.
+pub trait OutputReader {
+    type Error;
+    fn single(&self, id: &str) -> Result<Option<OutputRef>, Self::Error>;
+    fn collected(&self, base: &str) -> Result<Vec<OutputRef>, Self::Error>;
+}
+
+impl OutputReader for HashMap<String, OutputRef> {
+    type Error = std::convert::Infallible;
+    fn single(&self, id: &str) -> Result<Option<OutputRef>, Self::Error> {
+        Ok(self.get(id).cloned())
+    }
+    fn collected(&self, base: &str) -> Result<Vec<OutputRef>, Self::Error> {
+        let prefix = format!("{base}[");
+        // In the order of the keys' directory names, which is the order the paths had
+        // when each key had a directory of its own (`{node}_{key}/{run_hash}`). A path
+        // is now `{asset}/{hh}/{run_hash}`: sorting by it would hand a `collect()`
+        // reader its keys in the order of their run hashes, which changes with the code.
+        let mut keyed: Vec<(String, &String, &OutputRef)> = self
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, v)| (barca_model::safe_node_id(k), k, v))
+            .collect();
+        keyed.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        Ok(keyed.into_iter().map(|(_, _, v)| v.clone()).collect())
+    }
+}
+
+fn provide_single<R: OutputReader>(
+    provided: &mut HashMap<String, ProvidedInput>,
+    outputs: &R,
+    id: &str,
+) -> Result<bool, R::Error> {
+    if matches!(provided.get(id), Some(ProvidedInput::Single(_))) {
+        return Ok(true);
+    }
+    let Some(output) = outputs.single(id)? else {
+        return Ok(false);
+    };
+    provided
+        .entry(id.to_owned())
+        .or_insert(ProvidedInput::Single(output));
+    Ok(true)
+}
+
+/// Resolve a phase against its completed outputs. A running producer can supply exact
+/// keys, but its current prefix cannot satisfy a whole-input read.
+pub fn provided_from<R: OutputReader>(
+    phase: &Phase,
+    outputs: &R,
+    running: &HashSet<String>,
+) -> Result<HashMap<String, ProvidedInput>, R::Error> {
     let mut provided: HashMap<String, ProvidedInput> = HashMap::new();
     // Nodes this phase produces: a reader in the same phase gets their keys at dispatch time,
     // never a fan-in of what is cached (a `collect()` runs in a later phase than what it reads).
@@ -484,35 +543,22 @@ pub fn build_provided_inputs_beside(
 
             for upstream_id in step.inputs.values() {
                 // Direct base match.
-                if let Some(output) = all_outputs.get(upstream_id) {
-                    provided
-                        .entry(upstream_id.clone())
-                        .or_insert_with(|| ProvidedInput::Single(output.clone()));
+                if provide_single(&mut provided, outputs, upstream_id)? {
                     continue;
                 }
                 // Partition-aligned match (old-style: step_id has partition suffix).
-                if !suffix.is_empty() {
-                    let aligned_id = format!("{upstream_id}{suffix}");
-                    if let Some(output) = all_outputs.get(&aligned_id) {
-                        provided
-                            .entry(aligned_id)
-                            .or_insert_with(|| ProvidedInput::Single(output.clone()));
-                        continue;
-                    }
+                if !suffix.is_empty()
+                    && provide_single(&mut provided, outputs, &format!("{upstream_id}{suffix}"))?
+                {
+                    continue;
                 }
                 // Late expansion: step has partition_keys — provide all aligned upstream
                 // outputs so the worker can resolve per-partition inputs.
                 if !step.partition_keys.is_empty() {
                     let mut found_any = false;
                     for pk in &step.partition_keys {
-                        let pk_suffix = format!("[{}]", pk.suffix());
-                        let aligned_id = format!("{upstream_id}{pk_suffix}");
-                        if let Some(output) = all_outputs.get(&aligned_id) {
-                            provided
-                                .entry(aligned_id)
-                                .or_insert_with(|| ProvidedInput::Single(output.clone()));
-                            found_any = true;
-                        }
+                        found_any |=
+                            provide_single(&mut provided, outputs, &pk.display_id(upstream_id))?;
                     }
                     if found_any {
                         continue;
@@ -523,19 +569,10 @@ pub fn build_provided_inputs_beside(
                 if in_phase.contains(upstream_id.as_str()) || running.contains(upstream_id) {
                     continue;
                 }
-                let prefix = format!("{upstream_id}[");
-                // In the order of the keys' directory names, which is the order the paths had
-                // when each key had a directory of its own (`{node}_{key}/{run_hash}`). A path
-                // is now `{asset}/{hh}/{run_hash}`: sorting by it would hand a `collect()`
-                // reader its keys in the order of their run hashes, which changes with the code.
-                let mut keyed: Vec<(String, &String, &OutputRef)> = all_outputs
-                    .iter()
-                    .filter(|(k, _)| k.starts_with(&prefix))
-                    .map(|(k, v)| (barca_model::safe_node_id(k), k, v))
-                    .collect();
-                keyed.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-                let collected: Vec<OutputRef> =
-                    keyed.into_iter().map(|(_, _, v)| v.clone()).collect();
+                if provided.contains_key(upstream_id) {
+                    continue;
+                }
+                let collected = outputs.collected(upstream_id)?;
                 // An unpartitioned reader of a node with no key at all (its `partitions_from`
                 // source returned none) gets an empty list.
                 if !collected.is_empty() || step.partition_keys.is_empty() && suffix.is_empty() {
@@ -547,7 +584,7 @@ pub fn build_provided_inputs_beside(
         }
     }
 
-    provided
+    Ok(provided)
 }
 
 /// Upstream ids that every consumer in this phase reads by range
