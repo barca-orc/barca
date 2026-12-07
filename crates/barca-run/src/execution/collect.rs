@@ -393,6 +393,20 @@ pub(super) async fn collect_items(
     Ok(whole)
 }
 
+impl RunState {
+    pub(super) fn restore_leaf_outputs(&mut self) -> Result<(), BarcaError> {
+        if let Some(scratch) = self.leaf_outputs.take() {
+            for base in self.spilled_leaves.drain() {
+                scratch.visit(&base, |id, output| {
+                    self.results.outputs.entry(id.to_owned()).or_insert(output);
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Read the nodes that are over, in dependency order, and tell the frontier. Returns the
 /// planned phase of the earliest batch in which a step failed whole. `open` has the nodes
 /// loaded and not read yet (`drive_phases` keeps it): a node read here leaves it.
@@ -479,6 +493,35 @@ pub(super) async fn collect_closed(
         if collect_items(session, coord, &items, &[base.as_str()]).await? {
             failed_in =
                 Some(failed_in.map_or(batches[at].planned, |p: usize| p.min(batches[at].planned)));
+        }
+        // Large keyed leaves have no remaining execution reader. Commit this window
+        // before dropping references so a partial run can still return its successful keys.
+        if items.len() >= 64 && dag.downstream(&base).is_empty() {
+            let state = &mut session.state;
+            let ids: Vec<_> = items
+                .iter()
+                .map(|id| &coord.item(*id).step_id)
+                .filter(|step| step.base_id() == base && !step.partition.is_empty())
+                .map(|step| step.display())
+                .filter(|id| state.results.outputs.contains_key(id))
+                .collect();
+            if !ids.is_empty() {
+                if state.leaf_outputs.is_none() {
+                    state.leaf_outputs = Some(barca_store::run_outputs::RunOutputs::new()?);
+                }
+                let scratch = state
+                    .leaf_outputs
+                    .as_mut()
+                    .expect("leaf output store opened");
+                scratch.record(
+                    ids.iter()
+                        .map(|id| (base.as_str(), id.as_str(), &state.results.outputs[id])),
+                )?;
+                for id in ids {
+                    state.results.outputs.remove(&id);
+                }
+                state.spilled_leaves.insert(base.clone());
+            }
         }
         open.read += 1;
         let batch = &mut batches[at];

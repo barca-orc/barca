@@ -44,6 +44,7 @@ pub(super) async fn select_work<'p>(
             }
         }
         Work::Returned => {
+            session.state.restore_leaf_outputs()?;
             seed_fresh_targets(session, requested).await?;
             // A tick returns its targets to nobody (#1129): a target with a recorded result
             // is up to date, and its artifact is needed only by a step that reads it, which

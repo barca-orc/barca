@@ -720,6 +720,7 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
         collect_items(session, &coord, &items, &bases).await?;
     }
     drop(coord);
+    session.state.restore_leaf_outputs()?;
     finish_queue(session, batches.into_iter().flat_map(|b| b.queue));
     Ok(())
 }
