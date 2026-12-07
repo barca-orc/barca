@@ -5,16 +5,16 @@ use super::*;
 
 /// Steps another run of the server finished while this run waited for them (#654): cache
 /// hits here. The owner recorded them; this run records no row and uploads nothing. A step
-/// is told when its node is read (`phase_outputs` has it); until then it waits in
+/// is told when its node is read (its path is available); until then it waits in
 /// `from_others`.
 fn computed_by_other_runs(
     session: &mut RunSession<'_, '_>,
-    phase_outputs: &HashMap<String, OutputRef>,
+    completed_paths: &HashMap<String, &str>,
 ) {
     let (read, waiting): (Vec<String>, Vec<String>) =
         std::mem::take(&mut session.state.from_others)
             .into_iter()
-            .partition(|id| phase_outputs.contains_key(id));
+            .partition(|id| completed_paths.contains_key(id));
     session.state.from_others = waiting;
     for node_id in read {
         session.state.steps_executed = session.state.steps_executed.saturating_sub(1);
@@ -23,7 +23,7 @@ fn computed_by_other_runs(
         barca_decide::cache::computed_by_another_run(
             &mut session.state.results.reports,
             &node_id,
-            phase_outputs.get(&node_id).map(|o| o.path.as_str()),
+            completed_paths.get(&node_id).copied(),
         );
         if session.request.agent_mode {
             barca_model::run_line!(
@@ -41,9 +41,9 @@ fn collect_outputs<'a>(
     coord: &'a barca_engine::coordinator::Coordinator,
     items: &[barca_engine::coordinator::ItemId],
     source_observations: &mut HashMap<String, &'a serde_json::Value>,
-) -> HashMap<String, OutputRef> {
+) {
     fold_observations(session, coord, items);
-    let mut phase_outputs: HashMap<String, dispatch::OutputRef> = HashMap::new();
+    let mut completed_paths = HashMap::new();
     if let Some(pool) = session.pool.as_mut() {
         session
             .state
@@ -82,9 +82,14 @@ fn collect_outputs<'a>(
         if let Some(observation) = &artifact.source_observation {
             source_observations.insert(node_id.clone(), observation);
         }
-        phase_outputs.insert(node_id, oref);
+        if others.contains(node_id.as_str()) {
+            completed_paths.insert(node_id.clone(), artifact.path.as_str());
+        }
+        if planned {
+            session.state.results.outputs.insert(node_id, oref);
+        }
     }
-    phase_outputs
+    computed_by_other_runs(session, &completed_paths);
 }
 /// Publish settled folded values for cache decisions without recording an item twice.
 pub(super) fn fold_observations(
@@ -357,7 +362,7 @@ pub(super) async fn collect_items(
     bases: &[&str],
 ) -> Result<bool, BarcaError> {
     let mut source_observations = HashMap::new();
-    let phase_outputs = collect_outputs(session, coord, items, &mut source_observations);
+    collect_outputs(session, coord, items, &mut source_observations);
     let estimates = session
         .cost_model
         .take_finished(items.iter().map(|id| coord.item(*id).step_id.display()));
@@ -373,15 +378,8 @@ pub(super) async fn collect_items(
         }
     }
     session.state.call_attempts_read = coord.call_attempts().len();
-    computed_by_other_runs(session, &phase_outputs);
     record_cached_progress(session).await?;
     let whole = collect_failures(session, coord, items).await;
-    // Everything the run keeps of these items is recorded now: their outputs go before the
-    // items are released, not after (#655).
-    session
-        .state
-        .results
-        .merge_plan_outputs(phase_outputs, session.state.decide_state.run_hashes());
     if let Some(incremental) = &mut session.state.incremental {
         incremental.observe_nodes(
             &session.prepared.dag,

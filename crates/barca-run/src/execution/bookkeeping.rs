@@ -431,20 +431,6 @@ impl RunResults {
         self.failures.last().expect("just pushed")
     }
 
-    /// Run hashes identify plan steps. Other coordinator outputs are parallel children,
-    /// whose facts may be observed but whose artifacts are never terminal materializations.
-    pub(super) fn merge_plan_outputs(
-        &mut self,
-        phase_outputs: HashMap<String, OutputRef>,
-        run_hashes: &HashMap<String, String>,
-    ) {
-        for (node_id, output) in phase_outputs {
-            if run_hashes.contains_key(&node_id) {
-                self.outputs.insert(node_id, output);
-            }
-        }
-    }
-
     /// Apply physical attempt and worker timing evidence to the final logical reports.
     pub(super) fn annotate_reports(&self, step_reports: &mut [StepReport]) {
         let mut sinks_by_base: HashMap<String, f64> = HashMap::new();
