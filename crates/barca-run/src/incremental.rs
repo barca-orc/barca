@@ -540,8 +540,8 @@ impl Incremental {
                 source
                     .keys()
                     .ok()?
-                    .iter()
-                    .map(|v| PartitionKey::single(dim.clone(), v.clone()))
+                    .into_iter()
+                    .map(|v| PartitionKey::single(dim.clone(), v))
                     .collect(),
             );
         }

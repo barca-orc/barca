@@ -167,6 +167,7 @@ pub(super) async fn seed_fresh_inputs(
     };
     let dag = &session.prepared.dag;
     let mut needed = Vec::new();
+    let mut whole_inputs = std::collections::HashSet::new();
     for step in phase.streams.iter().flat_map(|s| &s.steps) {
         for up in step
             .inputs
@@ -181,12 +182,16 @@ pub(super) async fn seed_fresh_inputs(
                 .get_node(up)
                 .is_some_and(|n| n.decl.partitions.is_empty())
             {
-                needed.push((up.to_owned(), None));
+                if whole_inputs.insert(up) {
+                    needed.push((up.to_owned(), None));
+                }
             } else if dag
                 .get_node(step.step_id.base_id())
                 .is_some_and(|n| n.resolved_collected.values().any(|id| id == up))
             {
-                if let Some(all) = incremental.target_keys(dag, up) {
+                if whole_inputs.insert(up)
+                    && let Some(all) = incremental.target_keys(dag, up)
+                {
                     needed.extend(all.into_iter().map(|key| (up.to_owned(), Some(key))));
                 }
             } else if let Some((dim, keys)) = incremental.filters.get(step.step_id.base_id())
