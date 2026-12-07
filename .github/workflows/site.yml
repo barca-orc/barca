@@ -18,10 +18,10 @@ name: Site
 on:
   push:
     branches: [main]
-    paths: ["site/**", "benchmarks/framework_partitions/0.60.0.md", "CHANGELOG.md", ".github/workflows/site.yml"]
+    paths: ["site/**", "benchmarks/framework_partitions/0.60.0.md", "benchmarks/framework_partitions/results/0.60.0/charts/**", "CHANGELOG.md", ".github/workflows/site.yml"]
   pull_request:
     branches: [main]
-    paths: ["site/**", "benchmarks/framework_partitions/0.60.0.md", "CHANGELOG.md", ".github/workflows/site.yml"]
+    paths: ["site/**", "benchmarks/framework_partitions/0.60.0.md", "benchmarks/framework_partitions/results/0.60.0/charts/**", "CHANGELOG.md", ".github/workflows/site.yml"]
   workflow_dispatch:
 
 permissions:
