@@ -179,6 +179,15 @@ fn validates_references_modes_and_formats_with_field_context() {
     }
 
     let mut document = fixture();
+    document["nodes"][4]["execution"]["retry_backoff_seconds"] = json!(1e30);
+    assert!(
+        parse(&document)
+            .unwrap_err()
+            .to_string()
+            .contains("publish'.execution.retry_backoff_seconds: retry delay is too large")
+    );
+
+    let mut document = fixture();
     document["nodes"][1]["output_format"] = json!("pickle");
     document["nodes"][2]["inputs"]["decoded"]["format"] = Value::Null;
     assert!(

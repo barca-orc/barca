@@ -16,7 +16,7 @@
       "id": "decode",
       "kind": "asset",
       "runtime": "python",
-      "content": {"source_file": "pipeline.py", "function_name": "decode", "param_types": {}, "return_type": "arrow"},
+      "content": {"source_file": "pipeline.py", "function_name": "decode", "param_types": {}, "return_type": "pyarrow"},
       "code_digest": "decode-v1",
       "output_format": "parquet",
       "inputs": {"revision": {"node": "manifest", "mode": "keyed"}},

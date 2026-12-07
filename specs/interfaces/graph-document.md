@@ -42,11 +42,11 @@ The DAG orders nodes by ID independently of submission order.
 | `inputs`, `partitions` | Objects keyed by input and dimension name, both empty by default. Names use the same characters as node IDs. |
 | `output_format` | Optional explicit serializer. The names are `json`, `parquet`, `csv`, `pickle`, `text` and `yaml`. Omission delegates serialization to the runtime. |
 | `freshness` | `{"type":"Always"}`, `{"type":"Manual"}` or `{"type":"Schedule","value":"* * * * *"}`. Sensors default to Manual. Assets and tasks default to Always. |
-| `schedule` | Optional for Schedule freshness. Fields are `max_failures` (unsigned 32-bit integer), `timeout_seconds` (unsigned 64-bit integer, zero means unlimited) and `batch` (the per-run batch override string). Omitted values use scheduler defaults. |
+| `schedule` | Optional for Schedule freshness. Fields are `max_failures` (positive 32-bit integer), `timeout_seconds` (unsigned 64-bit integer, zero means unlimited) and `batch` (the per-run batch override string). Omitted values use scheduler defaults. |
 | `batch` | `{"type":"size","size":64}`, `{"type":"all"}` or `{"type":"groups","groups":[["delivery=A","delivery=B"]],"strict":false}`. Sizes are positive. Groups contain distinct key labels. Omission gives one key per call. |
 | `sinks` | Array of objects with `path` and optional `serializer`, `partition_by` (column names) and `rows_per_file` (positive integer). Dataset paths end in `/` and use Parquet. The model fills dataset dimension order alphabetically. |
 | `env` | List of declared environment names, empty by default. The run hash incorporates resolved values. |
-| `execution` | Object with `weight` (default 1), `retries` (total attempts, default 1), `retry_backoff_seconds` (default 0), `timeout_seconds` (default 0). Weight and attempts are positive integers. Retry backoff is a nonnegative number. Timeout is a nonnegative integer in seconds. |
+| `execution` | Object with `weight` (default 1), `retries` (total attempts, default 1), `retry_backoff_seconds` (default 0), `timeout_seconds` (default 0). Weight and attempts are positive integers. Retry backoff is a nonnegative number whose attempt-scaled delay must fit a duration. Timeout is a nonnegative integer in seconds. |
 | `deterministic`, `cutoff` | Booleans, default `true` and `false` respectively. The DAG applies the existing determinism warning and downstream content-cutoff policy. |
 | `drop_extra_keys`, `sort_by` | Batched output controls. Defaults are `false` and an empty list of sort columns. |
 

@@ -367,6 +367,9 @@ impl Node {
         } else if self.schedule.is_some() {
             return Err(self.error("schedule", "requires freshness type Schedule"));
         }
+        if self.schedule.as_ref().and_then(|s| s.max_failures) == Some(0) {
+            return Err(self.error("schedule.max_failures", "expected at least 1"));
+        }
         if let Some(batch) = self
             .schedule
             .as_ref()
@@ -385,6 +388,13 @@ impl Node {
             return Err(self.error(
                 "execution.retry_backoff_seconds",
                 "expected a nonnegative duration",
+            ));
+        }
+        let last_backoff = self.execution.retry_backoff_seconds * f64::from(self.execution.retries);
+        if std::time::Duration::try_from_secs_f64(last_backoff).is_err() {
+            return Err(self.error(
+                "execution.retry_backoff_seconds",
+                "retry delay is too large",
             ));
         }
         if self.batch.is_some() && (self.partitions.is_empty() || self.kind == NodeKind::Sensor) {
