@@ -889,56 +889,59 @@ impl Incremental {
         // A cache hit can select an older successful result. MAX(materialization.id)
         // is then history, not the current result. Keep only these exceptions, bounded
         // per logical node; a larger set falls back to normal cache validation.
-        let entry_size = |id: &String, hash: &String| {
-            serde_json::to_vec(&(id, hash)).map_or(usize::MAX, |bytes| bytes.len())
-        };
-        let mut selection_bytes: HashMap<_, _> = proofs
-            .iter()
-            .map(|(base, proof)| {
-                (
-                    base.clone(),
-                    proof
-                        .selected
-                        .iter()
-                        .map(|(id, hash)| entry_size(id, hash))
-                        .sum::<usize>(),
-                )
-            })
-            .collect();
-        let mut decisions = hashes.iter().filter(|(id, _)| !self.seeded.contains(*id));
-        loop {
-            let window: Vec<_> = decisions.by_ref().take(500).collect();
-            if window.is_empty() {
-                break;
-            }
-            let candidates: Vec<_> = window
+        // A wholly computed run with no prior selections already names the latest rows.
+        if !cached.is_empty() || proofs.values().any(|proof| !proof.selected.is_empty()) {
+            let entry_size = |id: &String, hash: &String| {
+                serde_json::to_vec(&(id, hash)).map_or(usize::MAX, |bytes| bytes.len())
+            };
+            let mut selection_bytes: HashMap<_, _> = proofs
                 .iter()
-                .filter(|(id, _)| cached.contains(*id))
-                .map(|(id, _)| (*id).clone())
+                .map(|(base, proof)| {
+                    (
+                        base.clone(),
+                        proof
+                            .selected
+                            .iter()
+                            .map(|(id, hash)| entry_size(id, hash))
+                            .sum::<usize>(),
+                    )
+                })
                 .collect();
-            let latest = latest_many(
-                &cache,
-                &candidates,
-                generation,
-                &HashMap::new(),
-                &mut HashSet::new(),
-            )
-            .await?;
-            for (id, hash) in window {
-                let base = barca_model::model::StepId::parse(id).base_id().to_owned();
-                let Some(proof) = proofs.get_mut(&base) else {
-                    continue;
-                };
-                let bytes = selection_bytes.get_mut(&base).unwrap();
-                if let Some(previous) = proof.selected.remove(id) {
-                    *bytes = bytes.saturating_sub(entry_size(id, &previous));
+            let mut decisions = hashes.iter().filter(|(id, _)| !self.seeded.contains(*id));
+            loop {
+                let window: Vec<_> = decisions.by_ref().take(LOOKUP_WINDOW).collect();
+                if window.is_empty() {
+                    break;
                 }
-                if cached.contains(id) && latest.get(id).is_some_and(|(last, _)| last != hash) {
-                    *bytes = bytes.saturating_add(entry_size(id, hash));
-                    proof.selected.insert(id.clone(), hash.clone());
-                }
-                if *bytes > 256 * 1024 - 2 {
-                    proofs.remove(&base);
+                let candidates: Vec<_> = window
+                    .iter()
+                    .filter(|(id, _)| cached.contains(*id))
+                    .map(|(id, _)| (*id).clone())
+                    .collect();
+                let latest = latest_many(
+                    &cache,
+                    &candidates,
+                    generation,
+                    &HashMap::new(),
+                    &mut HashSet::new(),
+                )
+                .await?;
+                for (id, hash) in window {
+                    let base = barca_model::model::StepId::parse(id).base_id().to_owned();
+                    let Some(proof) = proofs.get_mut(&base) else {
+                        continue;
+                    };
+                    let bytes = selection_bytes.get_mut(&base).unwrap();
+                    if let Some(previous) = proof.selected.remove(id) {
+                        *bytes = bytes.saturating_sub(entry_size(id, &previous));
+                    }
+                    if cached.contains(id) && latest.get(id).is_some_and(|(last, _)| last != hash) {
+                        *bytes = bytes.saturating_add(entry_size(id, hash));
+                        proof.selected.insert(id.clone(), hash.clone());
+                    }
+                    if *bytes > 256 * 1024 - 2 {
+                        proofs.remove(&base);
+                    }
                 }
             }
         }
@@ -980,6 +983,8 @@ async fn generation(conn: &libsql::Connection) -> Result<i64, BarcaError> {
         .get::<i64>(0)
         .map_err(db_error)
 }
+const LOOKUP_WINDOW: usize = 500;
+
 /// Fetch only needed identities, in bounded SQL calls rather than one call per returned key.
 async fn latest_many(
     cache: &barca_decide::cache::CacheReader,
@@ -989,7 +994,7 @@ async fn latest_many(
     recently_read: &mut HashSet<String>,
 ) -> Result<HashMap<String, (String, OutputRef)>, BarcaError> {
     let mut found = HashMap::new();
-    for chunk in ids.chunks(500) {
+    for chunk in ids.chunks(LOOKUP_WINDOW) {
         let wanted = (0..chunk.len())
             .map(|i| format!("(?{}, ?{})", 2 * i + 2, 2 * i + 3))
             .collect::<Vec<_>>()
