@@ -1,4 +1,5 @@
 //! Target resolution, cone selection, and per-target outcomes.
+use crate::output_reader::OutputReader;
 use crate::planner::{self, ExecutionPlan, ResourceConfig};
 use barca_model::dag::Dag;
 use barca_model::step_result;
@@ -304,14 +305,26 @@ pub fn blocking_failure<'a>(
 
 /// The output of `target_id` in this run (the first partition, by key, for a partitioned one).
 pub fn output_for(target_id: &str, all_outputs: &HashMap<String, OutputRef>) -> Option<OutputRef> {
-    all_outputs.get(target_id).cloned().or_else(|| {
-        let prefix = format!("{target_id}[");
-        all_outputs
-            .iter()
-            .filter(|(k, _)| k.starts_with(&prefix))
-            .min_by(|a, b| a.0.cmp(b.0))
-            .map(|(_, v)| v.clone())
-    })
+    match output_for_reader(target_id, all_outputs) {
+        Ok(output) => output,
+        Err(never) => match never {},
+    }
+}
+
+fn output_for_reader<R: OutputReader>(
+    target_id: &str,
+    outputs: &R,
+) -> Result<Option<OutputRef>, R::Error> {
+    if let Some(output) = outputs.single(target_id)? {
+        return Ok(Some(output));
+    }
+    let mut first: Option<(String, OutputRef)> = None;
+    outputs.visit_partitions(target_id, |id, output| {
+        if first.as_ref().is_none_or(|(least, _)| id < least.as_str()) {
+            first = Some((id.to_owned(), output.clone()));
+        }
+    })?;
+    Ok(first.map(|(_, output)| output))
 }
 
 /// How each target of a multi-target run ended: `success` with its output, or `failed` with
@@ -324,6 +337,21 @@ pub fn target_outcomes(
     selection: Option<&crate::selection::PartitionSelection>,
     cached: &std::collections::HashSet<String>,
 ) -> Vec<(String, TargetOutcome)> {
+    match target_outcomes_from(dag, targets, all_outputs, failures, selection, cached) {
+        Ok(outcomes) => outcomes,
+        Err(never) => match never {},
+    }
+}
+
+/// Read each target outcome from the completed outputs available to this run.
+pub fn target_outcomes_from<R: OutputReader>(
+    dag: &Dag,
+    targets: &[(String, String)],
+    all_outputs: &R,
+    failures: &[step_result::StepFailure],
+    selection: Option<&crate::selection::PartitionSelection>,
+    cached: &std::collections::HashSet<String>,
+) -> Result<Vec<(String, TargetOutcome)>, R::Error> {
     let base =
         |f: &step_result::StepFailure| barca_model::StepId::parse(&f.node_id).base_id().to_string();
     targets
@@ -341,10 +369,10 @@ pub fn target_outcomes(
             // Many keys: `final_output` lists the computed ones and counts the rest (#623),
             // and `partitions` holds the listed ones only.
             let returned =
-                crate::selection::returned_keys(dag, tid, all_outputs, selection, cached);
+                crate::selection::returned_keys_from(dag, tid, all_outputs, selection, cached)?;
             let (output, partitions, key_summary) = match returned {
                 Some(keys) => (keys.first, Some(keys.keys), keys.summary),
-                None => (output_for(tid, all_outputs), None, None),
+                None => (output_for_reader(tid, all_outputs)?, None, None),
             };
             let outcome = match (failure, output) {
                 (Some(f), _) => TargetOutcome {
@@ -375,7 +403,7 @@ pub fn target_outcomes(
                     key_summary,
                 },
             };
-            (name.clone(), outcome)
+            Ok((name.clone(), outcome))
         })
         .collect()
 }
