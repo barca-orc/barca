@@ -9,11 +9,13 @@ from barca._wire import same
 
 def _membership(keys):
     digest = hashlib.sha256()
+    count = 0
     for key in keys:
+        count += 1
         raw = key.encode("utf-8")
         digest.update(len(raw).to_bytes(8, "big"))
         digest.update(raw)
-    return digest.hexdigest()
+    return count, digest.hexdigest()
 
 
 # Bound protocol metadata independently of the producer's artifact size. An oversized
@@ -21,14 +23,13 @@ def _membership(keys):
 _DELTA_BYTES = 256 * 1024
 
 
-def _fits_wire(value):
-    remaining = _DELTA_BYTES
+def _remaining_budget(value, remaining):
     pending = [value]
     while pending:
         value = pending.pop()
         if isinstance(value, str):
             if len(value) > remaining:
-                return False
+                return -1
             remaining -= len(json.dumps(value, ensure_ascii=True))
         elif value is None:
             remaining -= 4
@@ -48,17 +49,18 @@ def _fits_wire(value):
             if remaining >= 0:
                 pending.extend(value)
         else:
-            return False
+            return -1
         if remaining < 0:
-            return False
-    return True
+            return -1
+    return remaining
 
 
 def observe(value, previous):
     """The previous snapshot is evidence only when its bytes match the recorded digest."""
     keyed = isinstance(value, dict)
-    keys = list(value) if keyed else [str(k) for k in value if type(k) in (str, int, float)]
-    summary = {"count": len(keys), "keyed": keyed, "membership_hash": _membership(keys)}
+    keys = value if keyed else (str(k) for k in value if type(k) in (str, int, float))
+    count, membership_hash = _membership(keys)
+    summary = {"count": count, "keyed": keyed, "membership_hash": membership_hash}
     if not keyed or not previous or not previous.get("content_hash"):
         return summary
     try:
@@ -66,16 +68,37 @@ def observe(value, previous):
         if hashlib.sha256(raw).hexdigest() != previous["content_hash"]:
             return summary
         old = json.loads(raw)
+        del raw
     except (OSError, ValueError, TypeError):
         return summary
     if not isinstance(old, dict):
         return summary
-    changed = {k: v for k, v in value.items() if k not in old or not same(old[k], v)}
+    changed = {}
+    order = []
+    removed = []
     delta = {
         **summary,
         "previous_hash": previous["content_hash"],
         "changed": changed,
-        "changed_order": list(changed),
-        "removed": [k for k in old if k not in value],
+        "changed_order": order,
+        "removed": removed,
     }
-    return delta if _fits_wire(delta) else summary
+    remaining = _remaining_budget(delta, _DELTA_BYTES)
+    for key, current in value.items():
+        if key in old and same(old[key], current):
+            continue
+        # The key appears in both the changed object and its order array.
+        remaining = _remaining_budget(key, remaining - 8)
+        remaining = _remaining_budget(key, remaining)
+        remaining = _remaining_budget(current, remaining)
+        if remaining < 0:
+            return summary
+        changed[key] = current
+        order.append(key)
+    for key in old:
+        if key not in value:
+            remaining = _remaining_budget(key, remaining - 2)
+            if remaining < 0:
+                return summary
+            removed.append(key)
+    return delta if remaining >= 0 else summary
