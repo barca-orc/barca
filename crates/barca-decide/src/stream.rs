@@ -57,6 +57,7 @@ pub(crate) struct Node {
     /// Each key's run hash, once decided.
     digests: barca_store::digest_slots::DigestSlice,
     outputs: Option<barca_store::text_slots::TextSlice>,
+    cutoff: bool,
     /// The keys whose cached result a run would compute again: their artifact is gone and
     /// something reads it.
     lost: Bits,
@@ -159,6 +160,10 @@ impl Node {
             barca_store::sorted_tokens::SortedTokens::build_tokens((0..self.len()).map(|at| {
                 let hash = self.hash(at)?;
                 let token = match outputs.get(at)? {
+                    Some(output) if self.cutoff => crate::cache::cutoff_token(
+                        &self.id(at)?[self.template.step_id.base.len()..],
+                        &output,
+                    ),
                     Some(output) => format!("{hash}+output:{output}"),
                     None => hash,
                 };
@@ -309,7 +314,7 @@ fn literal_keys(values: &[barca_model::PartitionValue]) -> impl Iterator<Item = 
 /// The nodes of `plan` a prediction decides a window at a time: every node whose keys come
 /// from literal axes or `partitions_from` sources, when each of them
 ///
-/// - takes all dimensions from sources, is an asset or a task, and is not `cutoff=True`;
+/// - is an asset or a task, with literal axes or dimensions from sources;
 /// - reads only unpartitioned nodes or other windowed nodes; exact display ids take
 ///   precedence over whole-input tokens, including across different domains;
 /// - is read only by such nodes and by unpartitioned ones (a `collect()`, which is hashed
@@ -369,7 +374,6 @@ pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
         dims.sort_by(|a, b| a.0.cmp(&b.0));
         if (step.partition_range.is_none() && node.decl.partitions.len() != dims.len())
             || !matches!(node.kind(), NodeKind::Asset | NodeKind::Task)
-            || crate::cache::is_cutoff(dag, base)
             || !step.partition_keys.is_empty()
             || !step.step_id.partition.is_empty()
         {
@@ -1006,6 +1010,7 @@ impl Streamed {
                 written: 0,
                 written_positions: self.positions.allocate(keys.len())?,
                 outputs,
+                cutoff: crate::cache::is_cutoff(dag, step.step_id.base_id()),
                 digests: self.digests.allocate(keys.len())?,
                 lost: self.positions.allocate(keys.len())?,
                 will_run: self.positions.allocate(keys.len())?,
@@ -1313,17 +1318,17 @@ impl Streamed {
                     return Err(self.stop("a run hash that is not a SHA-256"));
                 };
                 if let Some(outputs) = &node.outputs {
-                    outputs.set(i, state.sensor_outputs.remove(&id).as_deref())?;
+                    outputs.set(i, state.sensor_outputs.get(&id).map(String::as_str))?;
                 }
                 digests.push(digest);
                 state.release_hash(&id);
-                state.sensor_outputs.remove(&id);
                 state.pinned.remove(&id);
                 stale.push(state.stale_cached.get(&id).cloned());
                 refreshed.push(state.cascade_roots.get(&id).cloned());
                 ids.push(id);
             }
             for id in &ids {
+                state.sensor_outputs.remove(id);
                 state.stale_cached.remove(id);
                 state.cascade_roots.remove(id);
                 state.refreshed_ids.remove(id);

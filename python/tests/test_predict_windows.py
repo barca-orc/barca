@@ -622,3 +622,44 @@ def total(values: list) -> str:
     result = barca(tmp_path, "pin", "manual[key=a]", "--from-file", str(replacement), "--json")
     assert result.returncode == 0, result.stderr
     same(tmp_path, commands)
+
+
+@pytest.mark.parametrize("different_domain", [False, True])
+def test_cutoff_output_tokens_and_unknown_readers_match_by_window(tmp_path, different_domain):
+    source = tmp_path / "pipeline.py"
+    source.write_text("""
+from barca import asset, collect, partitions
+
+@asset(partitions={"key": partitions(["a", "b", "c", "d", "e"])}, cutoff=True)
+def boundary(key: str) -> str:
+    return key + "-original"
+
+@asset(partitions={"key": partitions(["a", "b", "c", "d", "e"])}, inputs={"value": boundary})
+def aligned(key: str, value: str) -> str:
+    return str(value) + key
+
+@asset(inputs={"values": collect(boundary)})
+def total(values: list) -> str:
+    return str(values)
+""")
+    if different_domain:
+        edit(
+            tmp_path,
+            'partitions(["a", "b", "c", "d", "e"])}, inputs=',
+            'partitions(["e", "c", "a", "other"])}, inputs=',
+        )
+    commands = (
+        ("status", "pipeline.py", "--json"),
+        ("get", "pipeline.py", "--dry-run", "--json"),
+        ("get", "pipeline.py", "--dry-run", "--refresh-all", "--json"),
+        ("get", "pipeline.py", "--dry-run", "--refresh=boundary[key=a]", "--json"),
+    )
+    same(tmp_path, commands)
+    get(tmp_path, "pipeline.py")
+    same(tmp_path, commands)
+    edit(tmp_path, 'key + "-original"', 'key + "-changed"')
+    same(tmp_path, commands)
+    get(tmp_path, "pipeline.py")
+    same(tmp_path, commands)
+    assert lose(tmp_path, "boundary", 2) > 0
+    same(tmp_path, commands)

@@ -1018,12 +1018,6 @@ impl Above {
         }
     }
 
-    fn any(&self) -> bool {
-        self.missing_sensor.is_some()
-            || self.hash_unknown_dep.is_some()
-            || self.cutoff_dep.is_some()
-    }
-
     /// Records what the step passes to its readers (unless it is `read_as_is`), and, unless
     /// it is `forced` to run whatever the cache holds, reports its `keys` unknown: `true`
     /// then, and the step is decided no further.
@@ -1508,6 +1502,7 @@ struct ChunkDecision {
     /// Every key runs whatever the cache holds, and why (a task; an input unknown).
     run: Option<RunReason>,
     counts: crate::cache::PartitionCounts,
+    cutoff_stopped: bool,
     /// The least of the keys that run, as many as a report lists.
     listed: Vec<String>,
     /// What changed since the last success of the chunk's first key that runs; `None` until
@@ -1548,8 +1543,8 @@ async fn predict_chunk(
     }
     let read_sensors = sensor_inputs(ctx.dag, &probe);
     let above = Above::of(ctx, base, &probe, &read_sensors);
-    // A chunk reported unknown below says nothing of its keys: what changed is not asked.
-    let unknown = above.any();
+    // A forced refresh is reported even when an upstream cutoff's future bytes are unknown.
+    // Its change evidence is still computed, as in the full-domain predictor.
 
     let mut found = ChunkDecision {
         runs: streamed.positions(range.end)?,
@@ -1570,6 +1565,7 @@ async fn predict_chunk(
             step.inputs.clear();
         }
         if crate::cache::folds_output(ctx.dag, base)
+            && !crate::cache::is_cutoff(ctx.dag, base)
             && let Some(cache) = ctx.cache
         {
             let ids: Vec<String> = step
@@ -1600,10 +1596,11 @@ async fn predict_chunk(
                 cached,
                 missing,
                 refresh,
-                cutoff_stopped: false,
+                cutoff_stopped,
                 refreshed,
                 stale_root,
             } => {
+                found.cutoff_stopped |= cutoff_stopped;
                 if found.counts.refresh.is_none() {
                     found.counts.refresh = refresh;
                 }
@@ -1613,7 +1610,11 @@ async fn predict_chunk(
                 }
                 found.counts.cached += cached.len();
                 found.counts.missing += missing.len();
-                if !missing.is_empty() && !unknown {
+                let before = std::mem::take(&mut found.listed);
+                found.listed = barca_store::results::key_preview(
+                    before.into_iter().chain(missing.iter().map(|k| k.suffix())),
+                );
+                if !missing.is_empty() {
                     // What changed is told from a key's display id read back
                     // ([`crate::changes`]), and a key the id does not read back as itself
                     // (one ending in `]`, say) may read another aligned key or every input
@@ -1637,10 +1638,6 @@ async fn predict_chunk(
                             .await
                         });
                     }
-                    let before = std::mem::take(&mut found.listed);
-                    found.listed = barca_store::results::key_preview(
-                        before.into_iter().chain(missing.iter().map(|k| k.suffix())),
-                    );
                     for pk in &missing {
                         let suffix = pk.suffix();
                         if !found.listed.contains(&suffix) {
@@ -1687,8 +1684,7 @@ async fn predict_chunk(
                     }
                 }
             }
-            // A cutoff asset above or a result held as it is: not decided by window
-            // ([`stream::plan`] and the request rule them out).
+            // A result held as it is must not enter the partition-window path.
             _ => return Err(streamed.stop("a decision a window does not add up")),
         }
         streamed.release(ctx.state, base, window, &step)?;
@@ -1705,6 +1701,11 @@ async fn predict_chunk(
         return Ok(());
     }
 
+    if found.counts.missing > 0 && crate::cache::is_cutoff(ctx.dag, base) {
+        ctx.cutoff_unknown
+            .insert(base.to_owned(), short_name(base).to_owned());
+    }
+
     let mut report = crate::cache::report_for_keys(
         ctx.dag,
         &probe,
@@ -1712,6 +1713,9 @@ async fn predict_chunk(
         &found.counts,
         found.listed,
     );
+    if found.cutoff_stopped && found.counts.missing == 0 && !found.counts.refreshed {
+        report.detail = Some("unchanged cutoff bytes: refresh propagation stopped".to_owned());
+    }
     if let Some(Some(changed)) = found.first {
         report.detail = Some(format!("changed: {}", crate::changes::summary(&changed)));
         report.changed = Some(changed);
