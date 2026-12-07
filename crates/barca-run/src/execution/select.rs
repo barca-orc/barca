@@ -51,6 +51,11 @@ pub(super) async fn select_work<'p>(
             if session.request.rules.tick.is_some() {
                 return Ok(None);
             }
+            // With no store, this pass can only requeue cached steps. On a cold run
+            // every returned artifact was just written by a worker.
+            if session.store.is_none() && session.state.cached_node_ids.is_empty() {
+                return Ok(None);
+            }
             // The output this command hands back is read by whoever ran it: what it
             // prints is made local, and every part of it must be on disk or in the store.
             // returned_paths includes every selected partition output, including the first.

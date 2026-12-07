@@ -432,6 +432,7 @@ pub async fn is_stale(
         .chain(node.resolved_collected.values())
         .collect();
     let mut hashes: HashMap<String, String> = HashMap::new();
+    let mut input_outputs = HashMap::new();
     let mut sensors: Vec<&str> = Vec::new();
     for up in &inputs {
         let Some(up_node) = dag.get_node(up) else {
@@ -451,12 +452,13 @@ pub async fn is_stale(
                 hashes.insert(up.to_string(), latest.run_hash);
             }
         }
-        if crate::cache::folds_output(dag, up) && !outputs.contains_key(up.as_str()) {
+        if let Some(output) = outputs.get(up.as_str()) {
+            input_outputs.insert(up.to_string(), output.clone());
+        } else if crate::cache::folds_output(dag, up) {
             sensors.push(up.as_str());
         }
     }
-    let mut outputs = outputs.clone();
-    outputs.extend(
+    input_outputs.extend(
         db::last_output_hashes(cache, &sensors)
             .await
             .unwrap_or_default(),
@@ -467,7 +469,7 @@ pub async fn is_stale(
         None,
         inputs.iter(),
         &hashes,
-        &outputs,
+        &input_outputs,
         env.as_deref(),
         Vec::new(),
         Some(dag),

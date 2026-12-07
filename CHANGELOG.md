@@ -33,6 +33,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- Skip returned-artifact recovery scans on local runs with no cached results. Checking
+  whether a Manual node is stale copies only its direct inputs’ output revisions (#655).
+
 - Summarize returned partition keys in one pass and skip building a second partition
   report when checking which returned artifacts need recovery (#655).
 
