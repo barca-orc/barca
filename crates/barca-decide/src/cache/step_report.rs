@@ -15,16 +15,20 @@ pub fn merge_partition_reports(reports: Vec<StepReport>) -> Vec<StepReport> {
     let mut out: Vec<StepReport> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for r in reports {
-        let Some(p) = r.partitions.clone() else {
-            out.push(r);
-            continue;
-        };
-        match index.get(&r.id).copied() {
+        match r
+            .partitions
+            .as_ref()
+            .and_then(|_| index.get(&r.id))
+            .copied()
+        {
             None => {
-                index.insert(r.id.clone(), out.len());
+                if r.partitions.is_some() {
+                    index.insert(r.id.clone(), out.len());
+                }
                 out.push(r);
             }
             Some(i) => {
+                let p = r.partitions.expect("a partitioned report");
                 let m = &mut out[i];
                 let mp = m.partitions.get_or_insert_with(PartitionSummary::default);
                 mp.total += p.total;
