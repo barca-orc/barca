@@ -3,9 +3,12 @@ import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
 import cloudflare from '@astrojs/cloudflare';
+import { satteri } from '@astrojs/markdown-satteri';
+import benchmarkCharts from './src/components/benchmark-charts.mjs';
 
 export default defineConfig({
   site: 'https://barca.sh',
+  markdown: { processor: satteri({ mdastPlugins: [benchmarkCharts] }) },
 
   // Old addresses of pages that moved, so shared links keep working.
   redirects: {
