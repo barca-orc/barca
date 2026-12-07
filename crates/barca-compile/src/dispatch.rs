@@ -476,12 +476,30 @@ pub trait OutputReader {
     type Error;
     fn single(&self, id: &str) -> Result<Option<OutputRef>, Self::Error>;
     fn collected(&self, base: &str) -> Result<Vec<OutputRef>, Self::Error>;
+    fn visit_partitions(
+        &self,
+        base: &str,
+        visit: impl FnMut(&str, &OutputRef),
+    ) -> Result<(), Self::Error>;
 }
 
 impl OutputReader for HashMap<String, OutputRef> {
     type Error = std::convert::Infallible;
     fn single(&self, id: &str) -> Result<Option<OutputRef>, Self::Error> {
         Ok(self.get(id).cloned())
+    }
+    fn visit_partitions(
+        &self,
+        base: &str,
+        mut visit: impl FnMut(&str, &OutputRef),
+    ) -> Result<(), Self::Error> {
+        let prefix = format!("{base}[");
+        for (id, output) in self {
+            if id.starts_with(&prefix) {
+                visit(id, output);
+            }
+        }
+        Ok(())
     }
     fn collected(&self, base: &str) -> Result<Vec<OutputRef>, Self::Error> {
         let prefix = format!("{base}[");

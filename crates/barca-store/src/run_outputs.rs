@@ -122,6 +122,19 @@ impl barca_compile::dispatch::OutputReader for RunOutputs {
         self.get(id)
     }
 
+    fn visit_partitions(
+        &self,
+        base: &str,
+        mut visit: impl FnMut(&str, &OutputRef),
+    ) -> Result<(), BarcaError> {
+        self.visit(base, |id, output| {
+            if id != base {
+                visit(id, &output);
+            }
+            Ok(())
+        })
+    }
+
     fn collected(&self, base: &str) -> Result<Vec<OutputRef>, BarcaError> {
         block_on(async {
             let mut rows = self
@@ -173,6 +186,17 @@ mod tests {
             scratch.collected(base).unwrap(),
             entries.collected(base).unwrap()
         );
+        // The unpartitioned output for the same base is never a returned key.
+        scratch
+            .record([(base, base, entries.values().next().unwrap())])
+            .unwrap();
+        let mut visited = HashMap::new();
+        scratch
+            .visit_partitions(base, |id, output| {
+                visited.insert(id.to_owned(), output.clone());
+            })
+            .unwrap();
+        assert_eq!(visited, entries);
         for id in entries.keys() {
             assert_eq!(scratch.single(id).unwrap(), entries.single(id).unwrap());
         }

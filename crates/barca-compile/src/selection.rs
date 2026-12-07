@@ -614,31 +614,25 @@ pub fn partition_refs<'a>(
             .iter()
             .filter(move |(id, _)| id.starts_with(&prefix))
             .filter_map(move |(id, oref)| {
-                // Without a selection the key is the id's bracketed suffix as it is: no parse
-                // for each of (say) 200k keys.
-                if selection.is_none() {
-                    let suffix = id.get(key_at..id.len().saturating_sub(1))?;
-                    let branch = suffix.starts_with("_branch=") || suffix.contains(",_branch=");
-                    return (!branch).then_some((
-                        std::borrow::Cow::Borrowed(suffix),
-                        id.as_str(),
-                        oref,
-                    ));
-                }
-                let step = barca_model::StepId::parse(id);
-                if step.partition.contains_key("_branch") {
-                    return None;
-                }
-                if selection.is_some_and(|s| !s.matches(&step.partition)) {
-                    return None;
-                }
-                Some((
-                    std::borrow::Cow::Owned(step.partition.suffix()),
-                    id.as_str(),
-                    oref,
-                ))
+                let key = returned_key(id, key_at, selection)?;
+                Some((key, id.as_str(), oref))
             }),
     )
+}
+
+fn returned_key<'a>(
+    id: &'a str,
+    key_at: usize,
+    selection: Option<&PartitionSelection>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if let Some(selection) = selection {
+        let step = barca_model::StepId::parse(id);
+        return (!step.partition.contains_key("_branch") && selection.matches(&step.partition))
+            .then(|| std::borrow::Cow::Owned(step.partition.suffix()));
+    }
+    let suffix = id.get(key_at..)?.strip_suffix(']')?;
+    (!suffix.starts_with("_branch=") && !suffix.contains(",_branch="))
+        .then_some(std::borrow::Cow::Borrowed(suffix))
 }
 
 /// The keys of a partitioned node that a run returns, sorted by key (`dim=value,...`), with
@@ -685,74 +679,101 @@ pub fn returned_keys(
     selection: Option<&PartitionSelection>,
     cached: &HashSet<String>,
 ) -> Option<ReturnedKeys> {
+    match returned_keys_from(dag, node_id, all_outputs, selection, cached) {
+        Ok(keys) => keys,
+        Err(never) => match never {},
+    }
+}
+
+/// Summarize partition outputs while the reader visits them. Each borrowed row can be
+/// released as soon as the callback returns.
+pub fn returned_keys_from<R: crate::dispatch::OutputReader>(
+    dag: &Dag,
+    node_id: &str,
+    outputs: &R,
+    selection: Option<&PartitionSelection>,
+    cached: &HashSet<String>,
+) -> Result<Option<ReturnedKeys>, R::Error> {
     use barca_model::reports::{KeySummary, LISTED_KEYS};
-    let mut rows = partition_refs(dag, node_id, all_outputs, selection)?;
-    let initial: Vec<_> = rows.by_ref().take(LISTED_KEYS + 1).collect();
-    if selection.is_some() || initial.len() <= LISTED_KEYS {
-        let mut keys: Vec<_> = initial
-            .into_iter()
-            .chain(rows)
-            .map(|(key, _, output)| (key.into_owned(), output.clone()))
-            .collect();
-        keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        return Some(ReturnedKeys {
-            first: keys.first().map(|(_, oref)| oref.clone()),
-            keys,
-            summary: None,
-        });
+    if dag
+        .get_node(node_id)
+        .is_none_or(|node| node.decl.partitions.is_empty())
+    {
+        return Ok(None);
     }
     let mut total = 0;
-    let mut first: Option<ByKey<'_>> = None;
     let mut computed = 0;
-    let mut kept: std::collections::BinaryHeap<ByKey<'_>> =
-        std::collections::BinaryHeap::with_capacity(LISTED_KEYS + 1);
-    for (key, id, oref) in initial.into_iter().chain(rows) {
+    // Non-computed rows are needed only for a full listing. Computed rows live in kept.
+    let mut full_only = Some(Vec::new());
+    let mut first: Option<ByKey> = None;
+    let mut kept = std::collections::BinaryHeap::<ByKey>::new();
+    outputs.visit_partitions(node_id, |id, output| {
+        let Some(key) = returned_key(id, node_id.len() + 1, selection) else {
+            return;
+        };
         total += 1;
-        if first.as_ref().is_none_or(|least| key < least.0) {
-            first = Some(ByKey(key.clone(), oref));
+        if selection.is_none() && total > LISTED_KEYS {
+            full_only = None;
         }
-        if cached.contains(id) {
-            continue;
+        if first
+            .as_ref()
+            .is_none_or(|least| key.as_ref() < least.0.as_str())
+        {
+            first = Some(ByKey(key.to_string(), output.clone()));
+        }
+        if selection.is_some() || cached.contains(id) {
+            if let Some(keys) = &mut full_only {
+                keys.push((key.into_owned(), output.clone()));
+            }
+            return;
         }
         computed += 1;
         if kept.len() < LISTED_KEYS {
-            kept.push(ByKey(key, oref));
-        } else if kept.peek().is_some_and(|top| key < top.0) {
-            kept.pop();
-            kept.push(ByKey(key, oref));
+            kept.push(ByKey(key.into_owned(), output.clone()));
+        } else if kept.peek().is_some_and(|top| key.as_ref() < top.0.as_str()) {
+            *kept.peek_mut().unwrap() = ByKey(key.into_owned(), output.clone());
         }
+    })?;
+    if let Some(mut keys) = full_only {
+        keys.extend(kept.into_iter().map(|ByKey(k, o)| (k, o)));
+        keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        return Ok(Some(ReturnedKeys {
+            first: keys.first().map(|(_, o)| o.clone()),
+            keys,
+            summary: None,
+        }));
     }
-    let listed: Vec<(String, OutputRef)> = kept
+    let listed: Vec<_> = kept
         .into_sorted_vec()
         .into_iter()
-        .map(|ByKey(key, oref)| (key.into_owned(), oref.clone()))
+        .map(|ByKey(k, o)| (k, o))
         .collect();
-    Some(ReturnedKeys {
-        first: first.map(|ByKey(_, oref)| oref.clone()),
+    Ok(Some(ReturnedKeys {
+        first: first.map(|ByKey(_, o)| o),
         keys: listed.clone(),
         summary: Some(KeySummary {
             keys: total,
             computed,
             listed,
         }),
-    })
+    }))
 }
 
 /// A key and its artifact, ordered by the key.
-struct ByKey<'a>(std::borrow::Cow<'a, str>, &'a OutputRef);
+struct ByKey(String, OutputRef);
 
-impl PartialEq for ByKey<'_> {
+impl PartialEq for ByKey {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
-impl Eq for ByKey<'_> {}
-impl PartialOrd for ByKey<'_> {
+impl Eq for ByKey {}
+impl PartialOrd for ByKey {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
-impl Ord for ByKey<'_> {
+impl Ord for ByKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.0.cmp(&other.0)
     }

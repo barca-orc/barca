@@ -30,6 +30,10 @@ const ALLOWED: &[(&str, &str)] = &[
         "Private TempDir ledger answers for read-only prediction windows; no project metadata or recoverable state",
     ),
     (
+        "barca-store/src/run_outputs.rs",
+        "Writes completed outputs to a private TempDir and accepts no metadata path or connection",
+    ),
+    (
         "barca-store/src/poll_replay.rs",
         "Writes only its own disposable observations.db: constructs a private TempDir and accepts no metadata path or connection",
     ),
