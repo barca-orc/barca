@@ -350,6 +350,10 @@ async fn execute_started(
         return Err(BarcaError::Usage(error));
     }
     let mut executed = return_outputs(&mut session, elapsed).await?;
+    // No further reader needs an output reference. The cache limit only protects its path.
+    let outputs = std::mem::take(&mut session.state.results.outputs);
+    let protected_paths = (request.cfg.cache_max_size != barca_model::cache_size::MaxSize::Off)
+        .then(move || outputs.into_values().map(|output| output.path).collect());
     if session.state.phase_error.is_none()
         && session.state.step_failure.is_none()
         && session.state.transfer_error.is_none()
@@ -370,7 +374,7 @@ async fn execute_started(
             )
             .await?;
     }
-    let own = cache_check_inputs(&mut session);
+    let own = cache_check_inputs(&mut session, protected_paths);
     let pin = session.state.pin.take();
     let cfg = request.cfg;
     drop(session);

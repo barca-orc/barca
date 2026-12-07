@@ -10,8 +10,10 @@ use super::*;
 /// the check finds `.barca/` over its limit (`gc::OwnResults`): they were copied here for
 /// every run, a second copy of each at the run's peak (#655). What the command returns is
 /// among what it produced or read from cache, so it is in the outputs.
-pub(super) fn cache_check_inputs(session: &mut RunSession<'_, '_>) -> barca_store::gc::Own {
-    let outputs = std::mem::take(&mut session.state.results.outputs);
+pub(super) fn cache_check_inputs(
+    session: &mut RunSession<'_, '_>,
+    output_paths: Option<Vec<String>>,
+) -> barca_store::gc::Own {
     let store_paths = std::mem::take(&mut session.state.store_paths);
     let read_paths = std::mem::take(&mut session.state.read_paths);
     let run_hashes = std::mem::take(&mut session.state.decide_state).into_run_hashes();
@@ -24,17 +26,17 @@ pub(super) fn cache_check_inputs(session: &mut RunSession<'_, '_>) -> barca_stor
             .unwrap_or_default(),
         recorded: Default::default(),
         run_hashes: Default::default(),
-        results: Some(barca_store::gc::OwnResults::new(move || {
-            barca_store::gc::OwnListed {
+        results: output_paths.map(|paths| {
+            barca_store::gc::OwnResults::new(move || barca_store::gc::OwnListed {
                 recorded: read_paths
                     .iter()
                     .cloned()
-                    .chain(outputs.values().map(|o| o.path.clone()))
+                    .chain(paths.iter().cloned())
                     .chain(store_paths.values().cloned())
                     .collect(),
                 run_hashes: run_hashes.values().cloned().collect(),
-            }
-        })),
+            })
+        }),
         manual: session
             .prepared
             .dag
