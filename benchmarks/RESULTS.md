@@ -1193,3 +1193,35 @@ indexes were removed after measurement.
 The earlier pre-byte-key diagnostic is retained in the raw data directory; the table above
 uses the rebuilt BLOB-key implementation. The byte-key correction is covered by source
 lookup and cursor-boundary tests containing embedded NULs and UTF-8.
+
+## Coordinator memory with a fixed domain and varying in-flight keys (2026-12-06)
+
+With one worker paused in its first batch of 16 keys and the domain fixed at 8,192,
+the coordinator held two load windows. Each held item corresponded to one partition
+key in this single-asset fixture. Three runs per setting gave these medians:
+
+| Held keys | Coordinator RSS (KiB) | Anonymous RSS (KiB) |
+|---:|---:|---:|
+| 128 | 22,568 | 6,580 |
+| 512 | 22,960 | 7,016 |
+| 2,048 | 25,092 | 9,276 |
+| 8,192 | 36,436 | 20,308 |
+
+A least-squares fit to the four RSS medians gives a fixed cost of **21.5 MiB plus
+1.75 KiB per held key** at that point in execution. The anonymous portion fits
+6.0 MiB plus 1.72 KiB per held key. The intercept includes preparation of this fixed
+domain and the coordinator executable. The worker's address space is excluded.
+Varying total domain size, the number of DAG nodes, or batch shape can change both costs.
+
+Separately, the release binary at `38fcafac` completed 400,001 steps with 200,000
+source keys, batch size 1,000 and pool size 4. The coordinator peaked at 977 MiB
+cold (74.2 s) and 817 MiB on full refresh (98.7 s). These are single samples with
+other local work running. The 5,000/50,000-key release gate measured growth of 2.39
+and 2.56 KiB per additional logical step respectively. Those slopes include retained
+domain state throughout the run, whereas the table varies only the number held
+at the first worker call.
+
+[Run the held-key probe](incremental_dag/held_items.py) with `BARCA_BIN` pointing
+to the binary. [Raw samples and binary hashes](scale/results/fedora-held-items-2026-12-06.json)
+record the build profiles. For the 200,000-key pair, use
+`scripts/perf-gate.py`'s `cold_and_refresh(binary, fresh_directory, 200000)`.

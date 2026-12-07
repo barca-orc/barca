@@ -708,6 +708,11 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
         if session.state.phase_error.is_some() || batches.iter().all(|b| b.open.is_empty()) {
             break;
         }
+        trace_point!(
+            session.started.trace,
+            "worker wait with {} held items",
+            coord.held_items()
+        );
         run_pool(session, &mut coord, true).await;
         trace_point!(session.started.trace, "run_until_closed_done");
         settled_keys(session, &mut coord, &mut keyed);

@@ -1,0 +1,121 @@
+{
+  "platform": "Linux-7.2.8-200.fc44.x86_64-x86_64-with-glibc2.44",
+  "release_source": "38fcafac",
+  "release_binary_sha256": "76ce88e15f84767bdf70e31aef4db714a6e12dd11557540af0ff52fc7b523b63",
+  "release_200000": {
+    "cold": {
+      "steps": 400001,
+      "coordinator_peak_kib": 1000460,
+      "wall_seconds": 74.16860044002533
+    },
+    "refresh": {
+      "steps": 400001,
+      "coordinator_peak_kib": 836084,
+      "wall_seconds": 98.72020285390317
+    }
+  },
+  "held_binary_sha256": "702d23fc8894a543d7cba0c199965514c2df1c2c512f2ecb4d4ce7bc069fd14f",
+  "held_profile": "fast; barca-compile, barca-decide and barca-service had opt-level=z release package overrides during the build",
+  "held_source": "d30eab39 plus held item trace",
+  "held_samples": [
+    {
+      "window": 64,
+      "held": 128,
+      "rss_kib": 22568,
+      "anonymous_kib": 6576
+    },
+    {
+      "window": 1024,
+      "held": 2048,
+      "rss_kib": 25408,
+      "anonymous_kib": 9280
+    },
+    {
+      "window": 256,
+      "held": 512,
+      "rss_kib": 22700,
+      "anonymous_kib": 7012
+    },
+    {
+      "window": 4096,
+      "held": 8192,
+      "rss_kib": 35996,
+      "anonymous_kib": 20308
+    },
+    {
+      "window": 4096,
+      "held": 8192,
+      "rss_kib": 36436,
+      "anonymous_kib": 20308
+    },
+    {
+      "window": 256,
+      "held": 512,
+      "rss_kib": 23032,
+      "anonymous_kib": 7032
+    },
+    {
+      "window": 1024,
+      "held": 2048,
+      "rss_kib": 24884,
+      "anonymous_kib": 9268
+    },
+    {
+      "window": 64,
+      "held": 128,
+      "rss_kib": 22512,
+      "anonymous_kib": 6584
+    },
+    {
+      "window": 256,
+      "held": 512,
+      "rss_kib": 22960,
+      "anonymous_kib": 7016
+    },
+    {
+      "window": 64,
+      "held": 128,
+      "rss_kib": 22712,
+      "anonymous_kib": 6580
+    },
+    {
+      "window": 4096,
+      "held": 8192,
+      "rss_kib": 36680,
+      "anonymous_kib": 20552
+    },
+    {
+      "window": 1024,
+      "held": 2048,
+      "rss_kib": 25092,
+      "anonymous_kib": 9276
+    }
+  ],
+  "held_counts": [
+    128,
+    512,
+    2048,
+    8192
+  ],
+  "held_rss_fit": {
+    "medians_kib": [
+      22568,
+      22960,
+      25092,
+      36436
+    ],
+    "slope_kib_per_held": 1.7463052385133158,
+    "intercept_kib": 22014.04975124378
+  },
+  "held_anonymous_fit": {
+    "medians_kib": [
+      6580,
+      7016,
+      9276,
+      20308
+    ],
+    "slope_kib_per_held": 1.722993488440152,
+    "intercept_kib": 6108.457711442787
+  },
+  "concurrency": "Local validation and benchmark processes overlapped these samples."
+}

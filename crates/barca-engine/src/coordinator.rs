@@ -941,6 +941,11 @@ impl<W: Schedulable> Coordinator<W> {
         self.tag_work
     }
 
+    /// Loaded items, including finished items waiting for their window to be read.
+    pub fn held_items(&self) -> usize {
+        self.items.len()
+    }
+
     /// Whether a tag is open: something loaded is not over.
     pub fn has_open(&self) -> bool {
         !self.tag_open.is_empty()
