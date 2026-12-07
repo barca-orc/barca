@@ -33,6 +33,8 @@ pub mod pins;
 #[doc(hidden)]
 pub mod poll_replay;
 pub mod results;
+#[doc(hidden)]
+pub mod run_outputs;
 pub mod run_queue;
 #[doc(hidden)]
 pub mod sorted_tokens;
