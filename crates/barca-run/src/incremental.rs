@@ -601,43 +601,6 @@ impl Incremental {
         } else {
             None
         };
-        let mut rows = match &cache {
-            Some(cache) => {
-                let needed: Vec<_> = ids
-                    .iter()
-                    .filter(|(_, key)| cfg.remote_artifacts() || key.is_some())
-                    .map(|(base, key)| {
-                        key.as_ref()
-                            .map_or_else(|| base.clone(), |key| key.display_id(base))
-                    })
-                    .collect();
-                latest_many(
-                    cache,
-                    &needed,
-                    self.generation,
-                    &needed
-                        .iter()
-                        .filter_map(|id| {
-                            let step = barca_model::model::StepId::parse(id);
-                            self.previous
-                                .nodes
-                                .get(step.base_id())?
-                                .selected
-                                .get(id)
-                                .map(|hash| (id.clone(), hash.clone()))
-                        })
-                        .collect(),
-                    &mut state.recently_read,
-                )
-                .await?
-            }
-            None => HashMap::new(),
-        };
-        // With a store: where this machine packed its copies of these results.
-        if let (Some(s), Some(cache)) = (store.as_mut(), &cache) {
-            s.prepare_packed(cache.conn(), rows.values().map(|(_, o)| o.path.as_str()))
-                .await;
-        }
         // Recovery needs source fingerprints only for direct keyed inputs. Project all
         // requested values once per source; a per-key scan makes returned refs quadratic.
         let mut selected: HashMap<String, HashSet<String>> = HashMap::new();
@@ -674,94 +637,138 @@ impl Incremental {
                 Some((id, Arc::new(hashes)))
             })
             .collect();
-        for (base, key) in ids {
-            let display = key
-                .as_ref()
-                .map_or_else(|| base.clone(), |k| k.display_id(&base));
-            if outputs.contains_key(&display)
-                || self.seeded.contains(&display)
-                || !self.can_seed(&base, key.as_ref())
-            {
-                continue;
+        let mut remaining = ids.into_iter();
+        loop {
+            let window: Vec<_> = remaining.by_ref().take(LOOKUP_WINDOW).collect();
+            if window.is_empty() {
+                break;
             }
-            if !self.previous.nodes.contains_key(&base) {
-                continue;
-            }
-            let known = (key.is_none() && !cfg.remote_artifacts())
-                .then(|| self.previous.nodes.get(&base))
-                .flatten()
-                .and_then(|p| {
-                    Some((p.run_hash.clone()?, {
-                        let mut output = p.output.clone()?;
-                        output.content_hash = p.output_hash.clone();
-                        output
-                    }))
-                });
-            let Some((run_hash, output)) = (match known {
-                Some(v) => Some(v),
-                None => rows.remove(&display),
-            }) else {
-                continue;
-            };
-            let output = barca_decide::cache::accept_cache_hit(store, &display, output);
-            self.seeded.insert(display.clone());
-            let template = &self.templates[&base];
-            let mut step = template.with_keys(key.into_iter().collect());
-            step.run_hashes.insert(display.clone(), run_hash.clone());
-            if !step.pending_partitions.is_empty()
-                && !step.partition_keys.is_empty()
-                && let Some(node) = dag.get_node(&base)
-            {
-                let mut sources = Vec::new();
-                for dim in step.pending_partitions.keys() {
-                    if let Some((source_id, source)) = self.source_for(dag, &base) {
-                        if !source.is_keyed() {
-                            continue;
-                        }
-                        let inherited = node.decl.inherited_partitions.contains(dim);
-                        let named = step
-                            .inputs
+            let mut rows = match &cache {
+                Some(cache) => {
+                    let needed: Vec<_> = window
+                        .iter()
+                        .filter(|(_, key)| cfg.remote_artifacts() || key.is_some())
+                        .map(|(base, key)| {
+                            key.as_ref()
+                                .map_or_else(|| base.clone(), |key| key.display_id(base))
+                        })
+                        .collect();
+                    latest_many(
+                        cache,
+                        &needed,
+                        self.generation,
+                        &needed
                             .iter()
-                            .find(|(_, up)| *up == source_id)
-                            .map(|(p, _)| p.clone());
-                        let param = if inherited {
-                            None
-                        } else {
-                            Some(named.unwrap_or_else(|| {
-                                barca_compile::targets::short_name(source_id).to_owned()
-                            }))
-                        };
-                        if let Some(param) = &param {
-                            step.inputs.remove(param);
-                        }
-                        sources.push(barca_model::keyed::KeyedSource {
-                            dim: dim.clone(),
-                            source_id: source_id.to_owned(),
-                            path: self.next.nodes[source_id]
-                                .output
-                                .as_ref()
-                                .unwrap()
-                                .path
-                                .clone(),
-                            param,
-                            hashes: if inherited {
-                                Arc::default()
-                            } else {
-                                fingerprints.get(source_id).cloned().unwrap_or_default()
-                            },
-                        });
-                    }
+                            .filter_map(|id| {
+                                let step = barca_model::model::StepId::parse(id);
+                                self.previous
+                                    .nodes
+                                    .get(step.base_id())?
+                                    .selected
+                                    .get(id)
+                                    .map(|hash| (id.clone(), hash.clone()))
+                            })
+                            .collect(),
+                        &mut state.recently_read,
+                    )
+                    .await?
                 }
-                step.keyed.sources = (!sources.is_empty()).then(|| Arc::new(sources));
-                step.pending_partitions.clear();
+                None => HashMap::new(),
+            };
+            // With a store: where this machine packed its copies of these results.
+            if let (Some(s), Some(cache)) = (store.as_mut(), &cache) {
+                s.prepare_packed(cache.conn(), rows.values().map(|(_, o)| o.path.as_str()))
+                    .await;
             }
-            if let Some(pin) = pin {
-                pin.run_hashes(std::iter::once(&run_hash));
+            for (base, key) in window {
+                let display = key
+                    .as_ref()
+                    .map_or_else(|| base.clone(), |k| k.display_id(&base));
+                if outputs.contains_key(&display)
+                    || self.seeded.contains(&display)
+                    || !self.can_seed(&base, key.as_ref())
+                {
+                    continue;
+                }
+                if !self.previous.nodes.contains_key(&base) {
+                    continue;
+                }
+                let known = (key.is_none() && !cfg.remote_artifacts())
+                    .then(|| self.previous.nodes.get(&base))
+                    .flatten()
+                    .and_then(|p| {
+                        Some((p.run_hash.clone()?, {
+                            let mut output = p.output.clone()?;
+                            output.content_hash = p.output_hash.clone();
+                            output
+                        }))
+                    });
+                let Some((run_hash, output)) = (match known {
+                    Some(v) => Some(v),
+                    None => rows.remove(&display),
+                }) else {
+                    continue;
+                };
+                let output = barca_decide::cache::accept_cache_hit(store, &display, output);
+                self.seeded.insert(display.clone());
+                let template = &self.templates[&base];
+                let mut step = template.with_keys(key.into_iter().collect());
+                step.run_hashes.insert(display.clone(), run_hash.clone());
+                if !step.pending_partitions.is_empty()
+                    && !step.partition_keys.is_empty()
+                    && let Some(node) = dag.get_node(&base)
+                {
+                    let mut sources = Vec::new();
+                    for dim in step.pending_partitions.keys() {
+                        if let Some((source_id, source)) = self.source_for(dag, &base) {
+                            if !source.is_keyed() {
+                                continue;
+                            }
+                            let inherited = node.decl.inherited_partitions.contains(dim);
+                            let named = step
+                                .inputs
+                                .iter()
+                                .find(|(_, up)| *up == source_id)
+                                .map(|(p, _)| p.clone());
+                            let param = if inherited {
+                                None
+                            } else {
+                                Some(named.unwrap_or_else(|| {
+                                    barca_compile::targets::short_name(source_id).to_owned()
+                                }))
+                            };
+                            if let Some(param) = &param {
+                                step.inputs.remove(param);
+                            }
+                            sources.push(barca_model::keyed::KeyedSource {
+                                dim: dim.clone(),
+                                source_id: source_id.to_owned(),
+                                path: self.next.nodes[source_id]
+                                    .output
+                                    .as_ref()
+                                    .unwrap()
+                                    .path
+                                    .clone(),
+                                param,
+                                hashes: if inherited {
+                                    Arc::default()
+                                } else {
+                                    fingerprints.get(source_id).cloned().unwrap_or_default()
+                                },
+                            });
+                        }
+                    }
+                    step.keyed.sources = (!sources.is_empty()).then(|| Arc::new(sources));
+                    step.pending_partitions.clear();
+                }
+                if let Some(pin) = pin {
+                    pin.run_hashes(std::iter::once(&run_hash));
+                }
+                state.seed_fresh(dag, &step, &display, run_hash, output.content_hash.as_ref());
+                outputs.insert(display.clone(), output);
+                cached_ids.insert(display);
+                cached_steps.remember(step);
             }
-            state.seed_fresh(dag, &step, &display, run_hash, output.content_hash.as_ref());
-            outputs.insert(display.clone(), output);
-            cached_ids.insert(display);
-            cached_steps.remember(step);
         }
         Ok(())
     }
