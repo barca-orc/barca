@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.60.0 (2026-12-07)
+
 ### Breaking
 
 - **Store-backed environments now pack local copies by default (#1218).** The existing
