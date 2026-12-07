@@ -1,15 +1,14 @@
 ---
-title: Cached Python pipelines, no platform to run
-description: Barca runs Python functions as a dependency graph and reuses every result whose code and inputs have not changed. One package, no daemon or database to set up.
+title: Barca
+description: A Python pipeline runner. Define dependencies between functions, cache their results, and schedule runs.
 template: doc
 tableOfContents: false
 editUrl: false
 hero:
-  title: Cached Python pipelines, no platform to run
+  title: Barca
   tagline: >-
-    For data and ML engineers whose pipelines are plain Python. Decorate functions, declare their
-    inputs, and barca runs only what changed. Everything else comes from the cache. One <code>uv&nbsp;add&nbsp;barca</code>,
-    no daemon or database server to run, no config file needed.
+    Barca runs Python pipelines. Define a function as an asset and declare the assets it reads.
+    Barca saves each result so later runs can reuse it.
   image:
     html: |
       <div class="hero-demo" aria-label="A two-asset pipeline and two runs of barca get">
@@ -28,24 +27,7 @@ hero:
       <span class="p">$</span> barca get pipeline.py   <span class="m"># nothing changed</span>
       <span class="m">Run 7357e7b67d18 | all assets in 0.004s (</span><span class="ok">0 steps</span><span class="m">, 1 phase)</span></code></pre>
       </div>
-  actions:
-    - text: Get started
-      link: /getting-started/
-      icon: right-arrow
-    - text: Compare with other tools
-      link: /comparisons/
-      icon: right-arrow
-      variant: minimal
 ---
-
-import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
-
-## Partition performance
-
-On a local 5,000-key full materialization, Barca 0.60.0 ran two functions per key
-and a source poll in 1.86 seconds. See the
-[partition benchmarks](/comparisons/partition-benchmarks/) for the Dagster and Prefect
-runs, memory measurements, and exact workloads.
 
 ## Install
 
@@ -53,88 +35,22 @@ runs, memory measurements, and exact workloads.
 uv add barca          # or: pip install barca
 ```
 
-Python 3.12 or later. Wheels for macOS on Apple Silicon and Linux (x86-64 and arm64).
+Barca requires Python 3.12 or later. Wheels are available for Linux (x86-64 and arm64) and macOS on Apple Silicon.
 
-## Where to go next
+## Learn Barca
 
-<CardGrid>
-  <LinkCard
-    title="Getting Started"
-    description="New to barca: write two assets, run them, change the code and see what reruns."
-    href="/getting-started/"
-  />
-  <LinkCard
-    title="Compared With Other Tools"
-    description="The same pipelines in barca, Dagster, Prefect and Airflow, with install size and run time measured."
-    href="/comparisons/"
-  />
-  <LinkCard
-    title="Recipes"
-    description="Short recipes: chain assets, run tasks in parallel, retry, read large inputs lazily, rerun changed partitions."
-    href="/recipes/"
-  />
-  <LinkCard
-    title="Scheduling With Cron"
-    description="barca serve runs cron schedules and serves a web UI and the Server API. Deploy it as one service."
-    href="/scheduling/"
-  />
-  <LinkCard
-    title="Scripts and AI Agents"
-    description="JSON on stdout, stable exit codes and an agent skill file."
-    href="/reference/agents/"
-  />
-  <LinkCard
-    title="All Pages (A–Z)"
-    description="Every page A to Z, or press ⌘K / Ctrl+K to search."
-    href="/all-pages/"
-  />
-  <LinkCard
-    title="CLI Reference"
-    description="A table of common tasks, then each command with its flags and output."
-    href="/reference/cli/"
-  />
-  <LinkCard
-    title="Why Did (or Didn't) It Run?"
-    description="The common caching surprises and how to ask barca why."
-    href="/troubleshooting/"
-  />
-</CardGrid>
+1. [Run your first pipeline](/getting-started/). Write two assets and run them twice. Edit one function and use a dry run to see which result Barca will recompute.
+2. [Build a pipeline](/guide/). Use a sensor to track an input file and partitions to cache a result for each key.
+3. [Operate a pipeline](/serve/). Start `barca serve` to schedule runs and inspect their history. Each run executes on the machine that starts it.
 
-## The ideas
+![The server’s asset list showing each asset’s state and last run](../../assets/web-ui/assets-table.png)
 
-<CardGrid>
-  <Card title="Assets are cached, tasks always run" icon="document">
-    An `@asset` returns a value that barca stores and reuses until its code or an input changes.
-    A `@task` does something (deploy, notify, migrate) and runs every time. `barca get` gets
-    assets, `barca run` runs tasks. See [Assets](/reference/assets/) and
-    [Tasks](/reference/tasks/).
-  </Card>
-  <Card title="Outside data comes in through sensors" icon="information">
-    An asset that reads a file or a bucket in its own body is computed once and then served from
-    cache. Put a `@sensor` in front of it so barca notices when the data changes. See
-    [Sensors](/reference/assets/#sensors).
-  </Card>
-  <Card title="Partitions cache each key on its own" icon="list-format">
-    One function runs once per customer, date or region, and each key reruns only when it
-    changes, even across 200,000 keys. See [Partitions](/reference/partitions/).
-  </Card>
-  <Card title="A server when you want one" icon="setting">
-    Everything above works on your laptop with a local `.barca/` directory. Add `barca serve` for
-    cron schedules, a web UI and a run history the team shares. See
-    [Share Results With a Team](/team-server/).
-  </Card>
-</CardGrid>
+## Reference
 
-![The barca serve web UI: assets grouped by file, each with its state (failing, blocked, fresh), its last run and its next scheduled run](../../assets/web-ui/assets-table.png)
+[Python decorators](/reference/api/decorators/) · [CLI commands](/reference/cli/) · [Configuration](/reference/config/)
 
-<p class="stat-note">The web UI of <code>barca serve</code>: what failed, what is waiting on it, and what is fresh. See <a href="/web-ui/">The Web UI</a>.</p>
+Press **⌘K** on Mac or **Ctrl+K** to search the manual.
 
-## How it works
+## Project
 
-The `barca` binary reads your Python source without importing it, builds the dependency graph
-and runs each step in a pool of Python workers. A result is cached by a hash of its code and its
-inputs, so a step reruns only when one of those changes. Because the graph is read statically,
-decorator arguments such as `inputs=` must be written literally. (The one exception to "without
-importing": a partition list or batch grouping computed by code is evaluated in a subprocess.)
-[Architecture](/architecture/#a-run) walks through a run step by step, and
-[Philosophy](/philosophy/) says what each design choice costs.
+Read the [release notes](/releases/), explore the [benchmarks](/comparisons/partition-benchmarks/), or see [how to contribute](/contributing/).
