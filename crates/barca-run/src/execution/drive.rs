@@ -454,11 +454,12 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                             if let Some(incremental) = &mut session.state.incremental {
                                 incremental.register_keywise_phase(&phase);
                             }
-                            coord.defer_calls_across_loads(keyed.call_domains(
+                            keyed.reserve_count_calls(
                                 node,
                                 &phase,
                                 &mut session.state.next_call,
-                            ));
+                                &mut coord,
+                            );
                             keyed.insert(node, batch.planned, phase, &prepared.dag, |dependency| {
                                 key_ready(dependency, &frontier, &coord, &session.state)
                             });
@@ -598,11 +599,12 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                         if let Some(incremental) = &mut session.state.incremental {
                             incremental.register_keywise_phase(&phase);
                         }
-                        coord.defer_calls_across_loads(keyed.call_domains(
+                        keyed.reserve_count_calls(
                             node,
                             &phase,
                             &mut session.state.next_call,
-                        ));
+                            &mut coord,
+                        );
                         keyed.insert(node, planned, phase, &prepared.dag, |dependency| {
                             key_ready(dependency, &frontier, &coord, &session.state)
                         });
@@ -622,6 +624,9 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
                 }
             }
             for fragment in keyed.take_ready() {
+                if let Some((group, members)) = fragment.count_members {
+                    coord.append_deferred_members(group, members);
+                }
                 trace_point!(
                     session.started.trace,
                     "key_preparation {} keys",

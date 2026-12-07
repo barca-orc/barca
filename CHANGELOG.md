@@ -30,6 +30,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- Reserve count-batch call numbers once per node and register member IDs as each
+  preparation window opens. Cached and blocked keys still take no place in the batch,
+  and partial calls carry across windows in declared key order (#655).
 - Keep one readiness entry per unresolved dependency and release it as soon as its
   readers can proceed. Refreshing an input visits only its remaining waiters (#655).
 - Release scheduler call records once their last key leaves the coordinator, including

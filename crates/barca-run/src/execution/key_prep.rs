@@ -212,6 +212,7 @@ pub(super) struct Fragment<'p> {
     pub(super) planned: usize,
     pub(super) phase: Phase,
     pub(super) keys: Vec<String>,
+    pub(super) count_members: Option<(usize, Vec<String>)>,
     pub(super) strict_validation: bool,
     pub(super) closed_groups: Vec<Vec<String>>,
 }
@@ -221,6 +222,7 @@ type InputWaiters<'p> = HashMap<Dependency, Vec<(&'p str, String)>>;
 pub(super) struct KeyPrep<'p> {
     candidates: HashSet<String>,
     call_layouts: HashMap<String, Grouping>,
+    count_domains: HashMap<String, usize>,
     parallelism: usize,
     watched: Arc<HashSet<String>>,
     values: HashSet<String>,
@@ -287,6 +289,7 @@ impl<'p> KeyPrep<'p> {
         Self {
             candidates,
             call_layouts,
+            count_domains: HashMap::new(),
             parallelism: parallelism.max(1),
             watched: Arc::new(watched),
             values,
@@ -316,28 +319,26 @@ impl<'p> KeyPrep<'p> {
             .is_some_and(|layout| !matches!(layout, Grouping::By { .. }))
     }
 
-    /// Reserve complete selected call domains before per-key pruning. Fixed groups keep
-    /// membership; count cuts consume running keys in domain order across later loads.
-    pub(super) fn call_domains(
-        &self,
+    /// Reserve stable call numbers at domain discovery. Member IDs arrive with their fragment.
+    pub(super) fn reserve_count_calls(
+        &mut self,
         base: &str,
         phase: &Phase,
         next_call: &mut u64,
-    ) -> Vec<barca_engine::coordinator::DeferredCalls> {
+        coord: &mut barca_engine::coordinator::Coordinator,
+    ) {
         let Some(Grouping::Size(size)) = self.call_layouts.get(base) else {
-            return Vec::new();
+            return;
         };
-        let members = ordered_keys(phase);
-        let first_id = *next_call + 1;
-        *next_call += members.len().div_ceil(*size) as u64;
-        vec![barca_engine::coordinator::DeferredCalls {
-            size: *size,
-            first_id,
-            members: members
-                .into_iter()
-                .map(|key| format!("{base}[{key}]"))
-                .collect(),
-        }]
+        let count = phase
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .map(|s| s.partition_keys.len())
+            .sum::<usize>();
+        let group = coord.begin_deferred_calls(*size, *next_call + 1, count);
+        *next_call += count.div_ceil(*size) as u64;
+        self.count_domains.insert(base.to_owned(), group);
     }
 
     fn preparation_groups(&self, base: &str, phase: &Phase) -> PreparationGroups {
@@ -619,10 +620,25 @@ impl<'p> KeyPrep<'p> {
             {
                 continue;
             }
+            let prefix_start = pending.cursor;
             let ready = pending.take_ready();
             if ready.is_empty() {
                 continue;
             }
+            let count_members = self.count_domains.get(base).map(|&group| {
+                let members = if pending.settled.is_some() {
+                    ready
+                        .iter()
+                        .map(|location| location.key.display_id(base))
+                        .collect()
+                } else {
+                    pending.prefix[prefix_start..pending.cursor]
+                        .iter()
+                        .map(|suffix| format!("{base}[{suffix}]"))
+                        .collect()
+                };
+                (group, members)
+            });
             let mut phase = Phase {
                 reason: pending.phase.reason.clone(),
                 streams: Vec::new(),
@@ -681,6 +697,7 @@ impl<'p> KeyPrep<'p> {
                 planned: pending.planned,
                 phase,
                 keys,
+                count_members,
                 strict_validation: !pending.validation.is_empty(),
                 closed_groups: pending.groups.take_fixed_groups(base, pending.needs_labels),
             });
@@ -857,16 +874,18 @@ def tail(k: str, value: str) -> str:
             step.keyed.order = Some(order.clone());
         }
         let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 2, |_| true);
+        let mut coord = barca_engine::coordinator::Coordinator::new();
+        let mut next_call = 7;
+        keyed.reserve_count_calls("t.py:reader", &selected, &mut next_call, &mut coord);
+        assert_eq!(next_call, 9);
         keyed.insert("t.py:reader", 1, selected, &dag, |_| true);
-        let pending = keyed.nodes.get_mut("t.py:reader").unwrap();
+        let mut fragments = keyed.take_ready();
+        let (group, members) = fragments.remove(0).count_members.unwrap();
         assert_eq!(
-            pending
-                .take_ready()
-                .iter()
-                .map(|key| key.key.suffix())
-                .collect::<Vec<_>>(),
-            ["k=a", "k=b", "k=c"]
+            members,
+            ["t.py:reader[k=a]", "t.py:reader[k=b]", "t.py:reader[k=c]"]
         );
+        coord.append_deferred_members(group, members);
     }
 
     #[test]
