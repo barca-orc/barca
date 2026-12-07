@@ -1410,9 +1410,10 @@ fn load_phase_delivers_full_collected_list_cross_phase() {
         elapsed_seconds: None,
         content_hash: None,
     };
+    let refs = std::sync::Arc::new(vec![oref_a.clone(), oref_b.clone()]);
     let provided = HashMap::from([(
         "f:source".to_string(),
-        ProvidedInput::Collected(vec![oref_a.clone(), oref_b.clone()]),
+        ProvidedInput::Collected(refs.clone()),
     )]);
 
     let mut c = Coordinator::new();
@@ -1428,9 +1429,13 @@ fn load_phase_delivers_full_collected_list_cross_phase() {
         !item.spec.dag_inputs.contains_key("data"),
         "a collected param must not be truncated into dag_inputs as a single path"
     );
+    assert!(std::sync::Arc::ptr_eq(
+        &refs,
+        &item.spec.collected_inputs["data"]
+    ));
     assert_eq!(
-        item.spec.collected_inputs.get("data"),
-        Some(&vec![oref_a, oref_b])
+        item.spec.collected_inputs.get("data").map(|v| v.as_slice()),
+        Some([oref_a, oref_b].as_slice())
     );
 }
 

@@ -302,7 +302,8 @@ fn build_step_json_sends_collected_param_as_artifact_list() {
                 elapsed_seconds: None,
                 content_hash: None,
             },
-        ],
+        ]
+        .into(),
     );
     let id = coord.add_item(
         barca_model::StepId::unpartitioned("f.py:sink"),

@@ -554,7 +554,7 @@ pub fn provided_from<R: OutputReader>(
                 if !collected.is_empty() || step.partition_keys.is_empty() && suffix.is_empty() {
                     provided
                         .entry(upstream_id.clone())
-                        .or_insert(ProvidedInput::Collected(collected));
+                        .or_insert(ProvidedInput::Collected(collected.into()));
                 }
             }
         }

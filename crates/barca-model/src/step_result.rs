@@ -35,7 +35,7 @@ pub struct TaskSkip {
 #[serde(untagged)]
 pub enum ProvidedInput {
     Single(OutputRef),
-    Collected(Vec<OutputRef>),
+    Collected(std::sync::Arc<Vec<OutputRef>>),
 }
 
 /// Where a step failed, as its worker reported it (the `phase` of a step error). Only

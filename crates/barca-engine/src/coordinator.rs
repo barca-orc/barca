@@ -120,7 +120,7 @@ pub struct ItemSpec {
     /// determinism (mirrors `dispatch::build_provided_inputs`). Kept separate
     /// from `dag_inputs` (which is one artifact path per param) because a
     /// collected param resolves to a *list* of artifacts.
-    pub collected_inputs: HashMap<String, Vec<barca_compile::dispatch::OutputRef>>,
+    pub collected_inputs: HashMap<String, std::sync::Arc<Vec<barca_compile::dispatch::OutputRef>>>,
     /// A dict `partitions_from` source's value for this key (`barca_model::keyed`): param ->
     /// (the source's JSON artifact, the key). The worker reads the value from the artifact.
     pub keyed_inputs: HashMap<String, (String, String)>,
