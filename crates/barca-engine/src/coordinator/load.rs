@@ -413,10 +413,11 @@ impl<W: Schedulable> Coordinator<W> {
         }
         self.foreign.insert(id);
         for (upstream, display) in earlier {
-            if let Some(path) = self.outputs.get(&upstream).map(|a| a.path.clone())
+            if let Some(path) = self.outputs.get(&upstream).map(|a| a.path.as_str())
                 && !path.is_empty()
+                && let Some(item) = self.items.get_mut(&id)
             {
-                self.take_input(id, &display, &path);
+                item.spec.input_done(&display, path);
             }
         }
     }

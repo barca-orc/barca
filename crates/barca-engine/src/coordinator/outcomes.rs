@@ -54,31 +54,19 @@ impl<W: Schedulable> Coordinator<W> {
         if self.foreign.is_empty() {
             return;
         }
-        let Some(path) = self.outputs.get(&item_id).map(|a| a.path.clone()) else {
+        let Some(path) = self.outputs.get(&item_id).map(|a| a.path.as_str()) else {
             return;
         };
         if path.is_empty() {
             return;
         }
         let display = self.items[&item_id].step_id.display();
-        let readers: Vec<ItemId> = self
-            .dependents
-            .get(&item_id)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|d| self.foreign.contains(d))
-            .collect();
-        for reader in readers {
-            self.take_input(reader, &display, &path);
-        }
-    }
-
-    /// Tell `reader`'s work that `path` is the artifact of the item `display`, which it
-    /// depends on ([`Schedulable::input_done`]).
-    pub(super) fn take_input(&mut self, reader: ItemId, display: &str, path: &str) {
-        if let Some(item) = self.items.get_mut(&reader) {
-            item.spec.input_done(display, path);
+        for reader in self.dependents.get(&item_id).into_iter().flatten() {
+            if self.foreign.contains(reader)
+                && let Some(item) = self.items.get_mut(reader)
+            {
+                item.spec.input_done(&display, path);
+            }
         }
     }
 
