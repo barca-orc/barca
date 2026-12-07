@@ -687,7 +687,7 @@ pub fn returned_keys(
 
 /// Summarize partition outputs while the reader visits them. Each borrowed row can be
 /// released as soon as the callback returns.
-pub fn returned_keys_from<R: crate::dispatch::OutputReader>(
+pub fn returned_keys_from<R: crate::output_reader::OutputReader>(
     dag: &Dag,
     node_id: &str,
     outputs: &R,

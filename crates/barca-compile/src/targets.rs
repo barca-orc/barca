@@ -331,6 +331,9 @@ pub fn target_outcomes(
         .map(|(name, tid)| {
             // Prefer the target's own failure, then the first failed step upstream of it.
             let failure = failures.iter().find(|f| base(f) == *tid).or_else(|| {
+                if failures.is_empty() {
+                    return None;
+                }
                 dag.subgraph(tid)
                     .into_iter()
                     .find_map(|id| failures.iter().find(|f| base(f) == id))
@@ -478,12 +481,11 @@ pub fn final_output_of(
         .map(|s| s.step_id.display())
         .unwrap_or_default();
     all_outputs.get(&last_planned_id).cloned().or_else(|| {
-        let mut matches: Vec<_> = all_outputs
+        all_outputs
             .iter()
             .filter(|(k, _)| k.starts_with(&last_planned_id))
-            .collect();
-        matches.sort_by_key(|(k, _)| (*k).clone());
-        matches.first().map(|(_, v)| (*v).clone())
+            .min_by(|a, b| a.0.cmp(b.0))
+            .map(|(_, output)| output.clone())
     })
 }
 
