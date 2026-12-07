@@ -889,19 +889,6 @@ impl Incremental {
         // A cache hit can select an older successful result. MAX(materialization.id)
         // is then history, not the current result. Keep only these exceptions, bounded
         // per logical node; a larger set falls back to normal cache validation.
-        let candidates: Vec<_> = cached
-            .iter()
-            .filter(|id| !self.seeded.contains(*id))
-            .cloned()
-            .collect();
-        let latest = latest_many(
-            &cache,
-            &candidates,
-            generation,
-            &HashMap::new(),
-            &mut HashSet::new(),
-        )
-        .await?;
         let entry_size = |id: &String, hash: &String| {
             serde_json::to_vec(&(id, hash)).map_or(usize::MAX, |bytes| bytes.len())
         };
@@ -918,21 +905,41 @@ impl Incremental {
                 )
             })
             .collect();
-        for (id, hash) in hashes.iter().filter(|(id, _)| !self.seeded.contains(*id)) {
-            let base = barca_model::model::StepId::parse(id).base_id().to_owned();
-            let Some(proof) = proofs.get_mut(&base) else {
-                continue;
-            };
-            let bytes = selection_bytes.get_mut(&base).unwrap();
-            if let Some(previous) = proof.selected.remove(id) {
-                *bytes = bytes.saturating_sub(entry_size(id, &previous));
+        let mut decisions = hashes.iter().filter(|(id, _)| !self.seeded.contains(*id));
+        loop {
+            let window: Vec<_> = decisions.by_ref().take(500).collect();
+            if window.is_empty() {
+                break;
             }
-            if cached.contains(id) && latest.get(id).is_some_and(|(last, _)| last != hash) {
-                *bytes = bytes.saturating_add(entry_size(id, hash));
-                proof.selected.insert(id.clone(), hash.clone());
-            }
-            if *bytes > 256 * 1024 - 2 {
-                proofs.remove(&base);
+            let candidates: Vec<_> = window
+                .iter()
+                .filter(|(id, _)| cached.contains(*id))
+                .map(|(id, _)| (*id).clone())
+                .collect();
+            let latest = latest_many(
+                &cache,
+                &candidates,
+                generation,
+                &HashMap::new(),
+                &mut HashSet::new(),
+            )
+            .await?;
+            for (id, hash) in window {
+                let base = barca_model::model::StepId::parse(id).base_id().to_owned();
+                let Some(proof) = proofs.get_mut(&base) else {
+                    continue;
+                };
+                let bytes = selection_bytes.get_mut(&base).unwrap();
+                if let Some(previous) = proof.selected.remove(id) {
+                    *bytes = bytes.saturating_sub(entry_size(id, &previous));
+                }
+                if cached.contains(id) && latest.get(id).is_some_and(|(last, _)| last != hash) {
+                    *bytes = bytes.saturating_add(entry_size(id, hash));
+                    proof.selected.insert(id.clone(), hash.clone());
+                }
+                if *bytes > 256 * 1024 - 2 {
+                    proofs.remove(&base);
+                }
             }
         }
         let discarded: Vec<_> = self
