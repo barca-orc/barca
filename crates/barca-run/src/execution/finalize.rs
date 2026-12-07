@@ -101,22 +101,24 @@ pub(super) async fn finalize_outputs(
     // return an earlier output, so make sure of it. Then stop the transfer helper.
     if let Some(mut s) = store.take() {
         // Every key the command returns, listed in its output or not.
-        let paths: Vec<&str> = final_output
-            .iter()
-            .chain(outcomes.iter().flat_map(|(_, o)| o.final_output.iter()))
-            .map(|o| o.path.as_str())
-            .chain(returned_paths(
-                dag,
-                exec_plan,
-                targets,
-                keep_going,
-                all_outputs,
-                selection,
-            ))
-            // A tick's targets are returned to nobody: none is fetched for it (#1129).
-            .filter(|_| returned_to_a_caller)
-            .collect();
-        let fetched = s.ensure_local(paths.iter().copied(), None).await;
+        let fetched = if returned_to_a_caller {
+            let paths = final_output
+                .iter()
+                .chain(outcomes.iter().flat_map(|(_, o)| o.final_output.iter()))
+                .map(|o| o.path.as_str())
+                .chain(returned_paths(
+                    dag,
+                    exec_plan,
+                    targets,
+                    keep_going,
+                    all_outputs,
+                    selection,
+                ));
+            s.ensure_local(paths, None).await
+        } else {
+            // A tick has no caller to fetch returned outputs for (#1129).
+            Ok(())
+        };
         if fetched.is_err() && cancel.is_cancelled() {
             // Ctrl-C while the returned output was being fetched. The run itself is over:
             // its record is written (and, with a store, backed up), and it stays as it is.

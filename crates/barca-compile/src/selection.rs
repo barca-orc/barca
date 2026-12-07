@@ -686,27 +686,30 @@ pub fn returned_keys(
     cached: &HashSet<String>,
 ) -> Option<ReturnedKeys> {
     use barca_model::reports::{KeySummary, LISTED_KEYS};
-    let total = partition_refs(dag, node_id, all_outputs, selection)?.count();
-    if selection.is_some() || total <= LISTED_KEYS {
-        let keys = partition_outputs(dag, node_id, all_outputs, selection)?;
+    let mut rows = partition_refs(dag, node_id, all_outputs, selection)?;
+    let initial: Vec<_> = rows.by_ref().take(LISTED_KEYS + 1).collect();
+    if selection.is_some() || initial.len() <= LISTED_KEYS {
+        let mut keys: Vec<_> = initial
+            .into_iter()
+            .chain(rows)
+            .map(|(key, _, output)| (key.into_owned(), output.clone()))
+            .collect();
+        keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         return Some(ReturnedKeys {
             first: keys.first().map(|(_, oref)| oref.clone()),
             keys,
             summary: None,
         });
     }
-    // The first key of all, and the first `LISTED_KEYS` computed ones: a heap whose top is
-    // the largest key kept.
-    let mut first: Option<(&str, &OutputRef)> = None;
+    let mut total = 0;
+    let mut first: Option<ByKey<'_>> = None;
     let mut computed = 0;
     let mut kept: std::collections::BinaryHeap<ByKey<'_>> =
         std::collections::BinaryHeap::with_capacity(LISTED_KEYS + 1);
-    for (id, oref) in all_outputs {
-        let Some(key) = unselected_key(node_id, id) else {
-            continue;
-        };
-        if first.is_none_or(|(least, _)| key < least) {
-            first = Some((key, oref));
+    for (key, id, oref) in initial.into_iter().chain(rows) {
+        total += 1;
+        if first.as_ref().is_none_or(|least| key < least.0) {
+            first = Some(ByKey(key.clone(), oref));
         }
         if cached.contains(id) {
             continue;
@@ -722,10 +725,10 @@ pub fn returned_keys(
     let listed: Vec<(String, OutputRef)> = kept
         .into_sorted_vec()
         .into_iter()
-        .map(|ByKey(key, oref)| (key.to_string(), oref.clone()))
+        .map(|ByKey(key, oref)| (key.into_owned(), oref.clone()))
         .collect();
     Some(ReturnedKeys {
-        first: first.map(|(_, oref)| oref.clone()),
+        first: first.map(|ByKey(_, oref)| oref.clone()),
         keys: listed.clone(),
         summary: Some(KeySummary {
             keys: total,
@@ -735,19 +738,8 @@ pub fn returned_keys(
     })
 }
 
-/// The key of step `id` when it is a key of `node_id` that a run with no selection returns
-/// (not a `parallel()` branch).
-fn unselected_key<'a>(node_id: &str, id: &'a str) -> Option<&'a str> {
-    let suffix = id
-        .strip_prefix(node_id)?
-        .strip_prefix('[')?
-        .strip_suffix(']')?;
-    let branch = suffix.starts_with("_branch=") || suffix.contains(",_branch=");
-    (!branch).then_some(suffix)
-}
-
 /// A key and its artifact, ordered by the key.
-struct ByKey<'a>(&'a str, &'a OutputRef);
+struct ByKey<'a>(std::borrow::Cow<'a, str>, &'a OutputRef);
 
 impl PartialEq for ByKey<'_> {
     fn eq(&self, other: &Self) -> bool {
@@ -762,7 +754,7 @@ impl PartialOrd for ByKey<'_> {
 }
 impl Ord for ByKey<'_> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.cmp(other.0)
+        self.0.cmp(&other.0)
     }
 }
 

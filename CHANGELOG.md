@@ -33,6 +33,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- Summarize returned partition keys in one pass and skip building a second partition
+  report when checking which returned artifacts need recovery (#655).
+
 - Reserve count-batch call numbers once per node and register member IDs as each
   preparation window opens. Cached and blocked keys still take no place in the batch,
   and partial calls carry across windows in declared key order (#655).

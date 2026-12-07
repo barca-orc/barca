@@ -53,6 +53,21 @@ pub(super) async fn select_work<'p>(
             }
             // The output this command hands back is read by whoever ran it: what it
             // prints is made local, and every part of it must be on disk or in the store.
+            // returned_paths includes every selected partition output, including the first.
+            // Only unpartitioned targets need their separate outcome checked here.
+            let unpartitioned: Vec<_> = session
+                .prepared
+                .targets
+                .iter()
+                .filter(|(_, id)| {
+                    session
+                        .prepared
+                        .dag
+                        .get_node(id)
+                        .is_none_or(|node| node.decl.partitions.is_empty())
+                })
+                .cloned()
+                .collect();
             let singles: Vec<OutputRef> = final_output_of(
                 &session.prepared.exec_plan,
                 &target_ids,
@@ -63,7 +78,7 @@ pub(super) async fn select_work<'p>(
             .chain(
                 target_outcomes(
                     &session.prepared.dag,
-                    &session.prepared.targets,
+                    &unpartitioned,
                     &session.state.results.outputs,
                     &session.state.results.failures,
                     session.request.partition.as_ref(),
