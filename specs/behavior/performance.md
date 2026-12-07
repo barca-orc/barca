@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 28. Status: measured regression budgets and approved targets, separated below.
+Specification version: 29. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -294,7 +294,7 @@ not establish a bound for other shapes or a regression ratio against a previous 
 records all samples and the reproducer.
 
 A node is decided by window when its dimensions are all literal or all use `partitions_from`, it is an asset or a
-task without `cutoff=True`, `freshness=Manual()` or a folded output, and what it reads and what reads it is either
+task without `cutoff=True`, and what it reads and what reads it is either
 unpartitioned or another windowed node. Different domains use exact display-id lookups
 on disk, falling back to the whole-input token cursor when no aligned identity exists.
 Missing-artifact recovery maps positions by those same identities, including recursive
@@ -302,6 +302,14 @@ recovery through several domains; a shared domain retains its ordinal shortcut. 
 of written digest slots uses the shared bitmap arena, so repeated static planner chunks
 cannot hide an unwritten slot or falsely make a complete input look unfinished.
 Conformance: `python/tests/test_predict_domain_windows.py`.
+Partitioned Manual assets read prior output evidence for only the current decision window.
+Output revisions are retained in anonymous scratch storage with ordinal descriptors sharing
+the bounded digest cache. Aligned readers restore one window's revisions; whole-input
+readers consume exact run-hash-plus-output tokens from the disk index. Both cache-token
+and display-ID explanation order match full-domain prediction, including when Manual code
+changes or a cached artifact disappears. Conformance:
+`test_manual_output_evidence_survives_windows_for_aligned_and_whole_readers`.
+
 Multiple source
 dimensions form an ordinal Cartesian view: dimension names are sorted and the last varies
 fastest, preserving expansion order without retaining product keys. The view holds only
@@ -440,7 +448,7 @@ Conformance: `snapshot_retains_chosen_versions_and_removes_its_scratch`,
 
 The prediction holds every key, as before:
 
-- for a partitioned cutoff or Manual asset, or a partitioned node whose output is folded,
+- for a partitioned cutoff or sensor,
   for the whole plan: one such node and every node of the plan is held;
 - where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
   outside the compact read), `barca sql`'s membership, `barca get --cached`;

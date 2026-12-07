@@ -575,3 +575,50 @@ def test_failed_polled_source_preserves_the_same_prediction_and_records_nothing(
     assert windows > 0
     assert found == held
     assert files_under(project / ".barca") == before
+
+
+@pytest.mark.parametrize("different_domain", [False, True])
+def test_manual_output_evidence_survives_windows_for_aligned_and_whole_readers(
+    tmp_path, different_domain
+):
+    source = tmp_path / "pipeline.py"
+    source.write_text("""
+from barca import Manual, asset, collect, partitions
+
+@asset(partitions={"key": partitions(["a", "b", "c", "d", "e"])}, freshness=Manual)
+def manual(key: str) -> str:
+    return key + "-original"
+
+@asset(partitions={"key": partitions(["a", "b", "c", "d", "e"])}, inputs={"value": manual})
+def aligned(key: str, value: str) -> str:
+    return str(value) + key
+
+@asset(inputs={"values": collect(manual)})
+def total(values: list) -> str:
+    return str(values)
+""")
+    if different_domain:
+        edit(
+            tmp_path,
+            'partitions(["a", "b", "c", "d", "e"])}, inputs=',
+            'partitions(["e", "c", "a", "other"])}, inputs=',
+        )
+    commands = (
+        ("status", "pipeline.py", "--json"),
+        ("get", "pipeline.py", "--dry-run", "--json"),
+        ("get", "pipeline.py", "--dry-run", "--refresh-all", "--json"),
+    )
+    same(tmp_path, commands)
+    get(tmp_path, "pipeline.py")
+    same(tmp_path, commands)
+    edit(tmp_path, 'key + "-original"', 'key + "-changed"')
+    same(tmp_path, commands)
+    get(tmp_path, "pipeline.py", "--refresh-all")
+    same(tmp_path, commands)
+    assert lose(tmp_path, "manual", 2) > 0
+    same(tmp_path, commands)
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text('"pinned-output"')
+    result = barca(tmp_path, "pin", "manual[key=a]", "--from-file", str(replacement), "--json")
+    assert result.returncode == 0, result.stderr
+    same(tmp_path, commands)

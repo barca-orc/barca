@@ -508,6 +508,11 @@ async fn explain_dag_once(
             // A cutoff asset is not predicted: what reads it is decided by the bytes it wrote
             // when it is cached, and is unknown when it would run (`cutoff_pending`, #628).
             .filter(|id| crate::cache::folds_output(dag, id) && !crate::cache::is_cutoff(dag, id))
+            .filter(|id| {
+                !stream_bases
+                    .as_ref()
+                    .is_some_and(|bases| bases.contains(*id))
+            })
             .collect();
         state.sensor_outputs = db::last_output_hashes(cache, &sensors).await?;
     }
@@ -1563,6 +1568,18 @@ async fn predict_chunk(
         };
         if pinned {
             step.inputs.clear();
+        }
+        if crate::cache::folds_output(ctx.dag, base)
+            && let Some(cache) = ctx.cache
+        {
+            let ids: Vec<String> = step
+                .partition_keys
+                .iter()
+                .map(|key| key.display_id(base))
+                .collect();
+            ctx.state
+                .sensor_outputs
+                .extend(db::output_hashes_for(cache, &ids).await?);
         }
         let (step, decision) =
             decide_step(ctx.dag, ctx.policy, ctx.cache, ctx.state, &step).await?;

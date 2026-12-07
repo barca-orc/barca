@@ -82,6 +82,12 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- **Partitioned Manual assets use prediction windows (#656).** Status and dry-run predictions
+  read prior output evidence for the current window and retain it on disposable disk.
+  Aligned and collected readers preserve the existing output-sensitive hashes and explanations.
+  Partitioned sensors and cutoffs still require the full-domain prediction path.
+
+
 - Supported predictions with user pins now decide keys in windows, composing pin pruning with partition selections on disk while preserving counts, chunks, refresh errors and chosen materializations. Pin outputs leave memory after their chosen hashes and first artifact references are indexed; a needed missing pin remains an error. Request preparation, pruning and decisions share a disk-backed pin snapshot. When several partition sources are unavailable, the diagnostic consistently names the first missing dimension. Ordinary execution still retains expanded membership and decided pin outputs (#656, partial).
 - Record finished partition scheduling estimates with progress and release their exact in-memory histories, while retaining active retry and sibling priors. Unwritten estimates still reach terminal persistence (#655).
 - Avoid per-key readiness maps and copied key suffixes when an ordinary/count domain's inputs are already settled; consume its owned key locations through the same bounded preparation windows (#655).

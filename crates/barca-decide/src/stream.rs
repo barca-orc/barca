@@ -56,6 +56,7 @@ pub(crate) struct Node {
     written_positions: Bits,
     /// Each key's run hash, once decided.
     digests: barca_store::digest_slots::DigestSlice,
+    outputs: Option<barca_store::text_slots::TextSlice>,
     /// The keys whose cached result a run would compute again: their artifact is gone and
     /// something reads it.
     lost: Bits,
@@ -144,6 +145,32 @@ impl RootSlots {
 }
 
 impl Node {
+    fn hold_output(&self, state: &mut DecideState, id: &str, at: usize) -> Result<(), BarcaError> {
+        if let Some(outputs) = &self.outputs
+            && let Some(value) = outputs.get(at)?
+        {
+            state.sensor_outputs.insert(id.to_owned(), value);
+        }
+        Ok(())
+    }
+
+    fn token_index(&self) -> Result<Arc<barca_store::sorted_tokens::SortedTokens>, BarcaError> {
+        if let Some(outputs) = &self.outputs {
+            barca_store::sorted_tokens::SortedTokens::build_tokens((0..self.len()).map(|at| {
+                let hash = self.hash(at)?;
+                let token = match outputs.get(at)? {
+                    Some(output) => format!("{hash}+output:{output}"),
+                    None => hash,
+                };
+                Ok((self.id(at)?, token))
+            }))
+        } else {
+            barca_store::sorted_tokens::SortedTokens::build(
+                (0..self.len()).map(|at| Ok((self.id(at)?, self.digests.get(at)?))),
+            )
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.keys.len()
     }
@@ -282,9 +309,7 @@ fn literal_keys(values: &[barca_model::PartitionValue]) -> impl Iterator<Item = 
 /// The nodes of `plan` a prediction decides a window at a time: every node whose keys come
 /// from literal axes or `partitions_from` sources, when each of them
 ///
-/// - takes all dimensions from sources, is an asset or a task, and is neither `cutoff=True` nor one whose
-///   output is folded into what reads it (what such a node hands its readers depends on
-///   every key's decision);
+/// - takes all dimensions from sources, is an asset or a task, and is not `cutoff=True`;
 /// - reads only unpartitioned nodes or other windowed nodes; exact display ids take
 ///   precedence over whole-input tokens, including across different domains;
 /// - is read only by such nodes and by unpartitioned ones (a `collect()`, which is hashed
@@ -345,7 +370,6 @@ pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
         if (step.partition_range.is_none() && node.decl.partitions.len() != dims.len())
             || !matches!(node.kind(), NodeKind::Asset | NodeKind::Task)
             || crate::cache::is_cutoff(dag, base)
-            || crate::cache::folds_output(dag, base)
             || !step.partition_keys.is_empty()
             || !step.step_id.partition.is_empty()
         {
@@ -534,6 +558,7 @@ pub(crate) struct Streamed {
     bases: HashSet<String>,
     nodes: HashMap<String, Node>,
     digests: barca_store::digest_slots::DigestSlots,
+    texts: barca_store::text_slots::TextSlots,
     positions: barca_store::bit_positions::PositionArena,
     /// A source's keys by its artifact's path.
     sources: HashMap<String, Arc<barca_store::source_index::SourceIndex>>,
@@ -571,6 +596,7 @@ impl Streamed {
             bases,
             nodes: HashMap::new(),
             digests: Default::default(),
+            texts: Default::default(),
             positions: Default::default(),
             sources: HashMap::new(),
             literals: HashMap::new(),
@@ -722,9 +748,7 @@ impl Streamed {
         if input.written != input.len() {
             return Err(self.stop("an indexed input is unfinished"));
         }
-        let index = barca_store::sorted_tokens::SortedTokens::build(
-            (0..input.len()).map(|at| Ok((input.id(at)?, input.digests.get(at)?))),
-        )?;
+        let index = input.token_index()?;
         self.indexed_inputs.insert(up.to_string(), index.clone());
         Ok(index)
     }
@@ -757,6 +781,7 @@ impl Streamed {
             for id in [key.display_id(up), parsed.partition.display_id(up)] {
                 if let Some(position) = index.position(&id)? {
                     state.hold_hash(id.clone(), input.hash(position)?);
+                    input.hold_output(state, &id, position)?;
                     if let Some(root) = input.stale.get(position)? {
                         state.stale_cached.insert(id.clone(), root);
                     }
@@ -967,6 +992,11 @@ impl Streamed {
         template.inputs = inputs;
         template.pending_partitions = HashMap::new();
         template.run_hashes = step.run_hashes.clone();
+        let outputs = if crate::cache::folds_output(dag, &base) {
+            Some(self.texts.allocate(&self.digests, keys.len())?)
+        } else {
+            None
+        };
         self.nodes.insert(
             base,
             Node {
@@ -975,6 +1005,7 @@ impl Streamed {
                 literal,
                 written: 0,
                 written_positions: self.positions.allocate(keys.len())?,
+                outputs,
                 digests: self.digests.allocate(keys.len())?,
                 lost: self.positions.allocate(keys.len())?,
                 will_run: self.positions.allocate(keys.len())?,
@@ -1132,9 +1163,7 @@ impl Streamed {
                 if input.written != input.len() {
                     return Err(self.stop("an explanation reads an unfinished input"));
                 }
-                let index = barca_store::sorted_tokens::SortedTokens::build(
-                    (0..input.len()).map(|at| Ok((input.id(at)?, input.digests.get(at)?))),
-                )?;
+                let index = input.token_index()?;
                 self.indexed_inputs.insert(up.clone(), index);
             }
             let aligned = (!parsed.partition.is_empty()).then(|| parsed.partition.display_id(up));
@@ -1216,14 +1245,13 @@ impl Streamed {
                         if input.written != input.len() {
                             return Err(self.stop("a parsed key reads an unfinished input"));
                         }
-                        let index = barca_store::sorted_tokens::SortedTokens::build(
-                            (0..input.len()).map(|at| Ok((input.id(at)?, input.digests.get(at)?))),
-                        )?;
+                        let index = input.token_index()?;
                         self.indexed_inputs.insert(up.to_string(), index);
                     }
                     let aligned = parsed.partition.display_id(up);
                     if let Some(at) = self.indexed_inputs[up].position(&aligned)? {
                         state.hold_hash(aligned.clone(), input.hash(at)?);
+                        input.hold_output(state, &aligned, at)?;
                         if let Some(root) = input.stale.get(at)? {
                             state.stale_cached.insert(aligned.clone(), root);
                         }
@@ -1249,6 +1277,7 @@ impl Streamed {
                     }
                 }
                 state.hold_hash(id.clone(), input.hash(i)?);
+                input.hold_output(state, &id, i)?;
                 if let Some(root) = input.stale.get(i)? {
                     state.stale_cached.insert(id.clone(), root);
                 }
@@ -1283,8 +1312,12 @@ impl Streamed {
                 let Some(digest) = step.run_hashes.get(&id).and_then(|h| digest_of(h)) else {
                     return Err(self.stop("a run hash that is not a SHA-256"));
                 };
+                if let Some(outputs) = &node.outputs {
+                    outputs.set(i, state.sensor_outputs.remove(&id).as_deref())?;
+                }
                 digests.push(digest);
                 state.release_hash(&id);
+                state.sensor_outputs.remove(&id);
                 state.pinned.remove(&id);
                 stale.push(state.stale_cached.get(&id).cloned());
                 refreshed.push(state.cascade_roots.get(&id).cloned());
@@ -1303,6 +1336,7 @@ impl Streamed {
                     for i in range.clone() {
                         let id = input.id(i)?;
                         state.release_hash(&id);
+                        state.sensor_outputs.remove(&id);
                         state.stale_cached.remove(&id);
                         state.cascade_roots.remove(&id);
                         state.refreshed_ids.remove(&id);
@@ -1312,6 +1346,7 @@ impl Streamed {
         }
         for id in std::mem::take(&mut self.extra_inputs) {
             state.release_hash(&id);
+            state.sensor_outputs.remove(&id);
             state.stale_cached.remove(&id);
             state.cascade_roots.remove(&id);
             state.refreshed_ids.remove(&id);
@@ -1366,9 +1401,7 @@ impl Streamed {
                 if !self.complete.contains(up) {
                     return Err(self.stop("a node is read whole in the phase that decides it"));
                 }
-                let index = barca_store::sorted_tokens::SortedTokens::build(
-                    (0..node.len()).map(|i| Ok((node.id(i)?, node.digests.get(i)?))),
-                )?;
+                let index = node.token_index()?;
                 state.hold_fan_in(up.to_string(), index);
                 if let Some((_, root)) = &node.refreshed.first {
                     state.whole_refresh.insert(up.to_string(), root.clone());
