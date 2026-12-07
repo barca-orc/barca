@@ -520,9 +520,8 @@ jobs:
 
   build:
     needs: [changes]
-    # Builds the wheel once, for both checks: the integration tests, the Python shards and
-    # the proxy tests. It waits for scope classification. The wheel is built with the `fast`
-    # profile (no whole-program LTO); release wheels (release workflow) keep `--release`.
+    # All wheel checks share one artifact. The full tier tests the release profile that
+    # ships to users; ordinary merge groups use the incremental fast profile.
     # Tier merge and up.
     if: ${{ needs.changes.outputs.tier != 'fast' && needs.changes.outputs.tier != 'site' && needs.changes.outputs.tier != 'site-merge' }}
     runs-on: depot-ubuntu-24.04-16
@@ -532,7 +531,8 @@ jobs:
       CARGO_TARGET_DIR: target
       # Incremental: rustc reuses the unchanged parts of barca's own crates from the restored
       # target dir (checkout makes every file look modified, but rustc compares content).
-      CARGO_INCREMENTAL: 1
+      CARGO_INCREMENTAL: ${{ needs.changes.outputs.tier == 'full' && '0' || '1' }}
+      WHEEL_PROFILE: ${{ needs.changes.outputs.tier == 'full' && 'release' || 'fast' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -579,12 +579,12 @@ jobs:
         id: rust-cache
         uses: ./.depot/actions/rust-cache-restore
         with:
-          name: wheel
+          name: wheel-${{ env.WHEEL_PROFILE }}
           toolchain: ${{ steps.toolchain.outputs.cachekey }}
       - name: Build the barca wheel
         run: |
           mkdir -p dist-wheel
-          uvx maturin build --profile fast --out dist-wheel
+          uvx maturin build --profile "$WHEEL_PROFILE" --out dist-wheel
 
       - name: Upload the wheel
         uses: actions/upload-artifact@v7
