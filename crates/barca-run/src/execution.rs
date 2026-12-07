@@ -349,11 +349,32 @@ async fn execute_started(
     if let Some(error) = session.state.usage_error.take() {
         return Err(BarcaError::Usage(error));
     }
+    // Once the ledger has consumed intermediate results, explicit target outcomes and their
+    // store fetches need only exact target IDs and their partitions. GC still protects paths.
+    let mut protected_paths =
+        (request.cfg.cache_max_size != barca_model::cache_size::MaxSize::Off).then(Vec::new);
+    if !prepared.targets.is_empty() {
+        let target_ids: std::collections::HashSet<&str> =
+            prepared.targets.iter().map(|(_, id)| id.as_str()).collect();
+        let outputs = &mut session.state.results.outputs;
+        for (_, output) in outputs.extract_if(|id, _| {
+            !target_ids.contains(id.as_str())
+                && !id
+                    .match_indices('[')
+                    .any(|(i, _)| target_ids.contains(&id[..i]))
+        }) {
+            if let Some(paths) = &mut protected_paths {
+                paths.push(output.path);
+            }
+        }
+    }
     let mut executed = return_outputs(&mut session, elapsed).await?;
-    // No further reader needs an output reference. The cache limit only protects its path.
     let outputs = std::mem::take(&mut session.state.results.outputs);
-    let protected_paths = (request.cfg.cache_max_size != barca_model::cache_size::MaxSize::Off)
-        .then(move || outputs.into_values().map(|output| output.path).collect());
+    if let Some(paths) = &mut protected_paths {
+        paths.extend(outputs.into_values().map(|output| output.path));
+    } else {
+        drop(outputs);
+    }
     if session.state.phase_error.is_none()
         && session.state.step_failure.is_none()
         && session.state.transfer_error.is_none()
