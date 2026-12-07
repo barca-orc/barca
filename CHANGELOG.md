@@ -8,6 +8,11 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- Add a versioned graph document parser with named inputs, keyed partitions, batching,
+  and validation against the shared DAG model (#1304).
+
 ## 0.60.0 (2026-12-07)
 
 ### Breaking
