@@ -30,6 +30,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- Keep one readiness entry per unresolved dependency and release it as soon as its
+  readers can proceed. Refreshing an input visits only its remaining waiters (#655).
 - Release scheduler call records once their last key leaves the coordinator, including
   calls divided for retry. Reuse completed execution-window slots while an earlier window is still running.
   Read sensor revisions directly from worker receipts during execution, avoiding a JSON

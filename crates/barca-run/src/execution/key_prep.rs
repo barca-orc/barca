@@ -216,6 +216,8 @@ pub(super) struct Fragment<'p> {
     pub(super) closed_groups: Vec<Vec<String>>,
 }
 
+type InputWaiters<'p> = HashMap<Dependency, Vec<(&'p str, String)>>;
+
 pub(super) struct KeyPrep<'p> {
     candidates: HashSet<String>,
     call_layouts: HashMap<String, Grouping>,
@@ -223,8 +225,7 @@ pub(super) struct KeyPrep<'p> {
     watched: Arc<HashSet<String>>,
     values: HashSet<String>,
     nodes: HashMap<&'p str, Pending<'p>>,
-    waiters: HashMap<Dependency, Vec<(&'p str, String)>>,
-    by_input: HashMap<String, Vec<Dependency>>,
+    waiters: HashMap<String, InputWaiters<'p>>,
     dirty: HashSet<&'p str>,
 }
 
@@ -291,7 +292,6 @@ impl<'p> KeyPrep<'p> {
             values,
             nodes: HashMap::new(),
             waiters: HashMap::new(),
-            by_input: HashMap::new(),
             dirty: HashSet::new(),
         }
     }
@@ -513,13 +513,9 @@ impl<'p> KeyPrep<'p> {
                     if ready(&dependency) {
                         continue;
                     }
-                    if !self.waiters.contains_key(&dependency) {
-                        self.by_input
-                            .entry((*up).to_owned())
-                            .or_default()
-                            .push(dependency.clone());
-                    }
                     self.waiters
+                        .entry((*up).to_owned())
+                        .or_default()
                         .entry(dependency)
                         .or_default()
                         .push((base, suffix.clone()));
@@ -557,7 +553,20 @@ impl<'p> KeyPrep<'p> {
     }
 
     fn resolve(&mut self, dependency: &Dependency) {
-        for (node, key) in self.waiters.remove(dependency).unwrap_or_default() {
+        let Some(input) = self.waiters.get_mut(&dependency.node) else {
+            return;
+        };
+        let waiting = input.remove(dependency);
+        if input.is_empty() {
+            self.waiters.remove(&dependency.node);
+        }
+        if let Some(keys) = waiting {
+            self.release_waiters(keys);
+        }
+    }
+
+    fn release_waiters(&mut self, keys: Vec<(&'p str, String)>) {
+        for (node, key) in keys {
             let pending = self.nodes.get_mut(node).expect("registered waiter");
             let count = pending.waiting.get_mut(&key).expect("registered key");
             *count -= 1;
@@ -583,15 +592,20 @@ impl<'p> KeyPrep<'p> {
         });
     }
     pub(super) fn refresh(&mut self, node: &str, ready: impl Fn(&Dependency) -> bool) {
-        for dependency in self.by_input.get(node).cloned().unwrap_or_default() {
-            if ready(&dependency) {
-                self.resolve(&dependency);
+        if let Some((base, mut input)) = self.waiters.remove_entry(node) {
+            for (_, keys) in input.extract_if(|dep, _| ready(dep)) {
+                self.release_waiters(keys);
+            }
+            if !input.is_empty() {
+                self.waiters.insert(base, input);
             }
         }
     }
     pub(super) fn finished(&mut self, node: &str) {
-        for dependency in self.by_input.remove(node).unwrap_or_default() {
-            self.resolve(&dependency);
+        if let Some(input) = self.waiters.remove(node) {
+            for keys in input.into_values() {
+                self.release_waiters(keys);
+            }
         }
     }
 
@@ -937,6 +951,32 @@ def tail(k: str, value: str) -> str:
         assert!(keyed.fragment_loaded("t.py:reader"));
         assert!(!keyed.complete("t.py:reader", window));
         assert!(keyed.complete("t.py:reader", 3));
+    }
+
+    #[test]
+    fn refreshing_an_input_only_checks_unresolved_dependencies() {
+        let (dag, phases) = fixture();
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 1, |_| true);
+        keyed.insert(
+            "t.py:reader",
+            1,
+            phase(&phases, "t.py:reader"),
+            &dag,
+            |_| false,
+        );
+        keyed.value("t.py:first", "t.py:first[k=a]");
+        keyed.refresh("t.py:first", |dep| {
+            assert_ne!(dep.display, "t.py:first[k=a]");
+            dep.display == "t.py:first[k=b]"
+        });
+        keyed.refresh("t.py:first", |dep| {
+            assert_eq!(dep.display, "t.py:first[k=c]");
+            true
+        });
+        assert!(!keyed.waiters.contains_key("t.py:first"));
+        keyed.finished("t.py:second");
+        assert!(keyed.waiters.is_empty());
+        assert_eq!(keyed.take_ready()[0].keys.len(), 3);
     }
 
     #[test]
