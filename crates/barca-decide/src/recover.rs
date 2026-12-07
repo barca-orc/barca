@@ -321,8 +321,12 @@ pub async fn lost<S: AsRef<str>>(
     cached_ids: &HashSet<String>,
     cached_steps: &mut CachedSteps,
 ) -> Result<Vec<String>, String> {
-    // Recovery can only requeue cached steps. A store may still need to fetch inputs.
-    if store.is_none() && cached_ids.is_empty() {
+    // A store can still need to fetch inputs when there are no cached steps to requeue.
+    if cached_ids.is_empty() {
+        if let Some(s) = store.as_mut() {
+            s.ensure_local(fetch.iter().map(AsRef::as_ref), pb).await?;
+            s.take_missing();
+        }
         return Ok(Vec::new());
     }
     let separate_store = store.is_some();
@@ -347,9 +351,20 @@ pub async fn lost<S: AsRef<str>>(
         None => Vec::new(),
     };
     gone.extend(missing_from_store.iter().map(String::as_str));
-    let lost = outputs_at(&gone, all_outputs, |id| {
-        cached_ids.contains(id) && cached_steps.knows(id)
-    });
+    if gone.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut lost: Vec<_> = cached_ids
+        .iter()
+        .filter(|id| {
+            all_outputs
+                .get(*id)
+                .is_some_and(|o| gone.contains(o.path.as_str()))
+        })
+        .filter(|id| cached_steps.knows(id))
+        .cloned()
+        .collect();
+    lost.sort_unstable();
     if !lost.is_empty()
         && let Some(s) = store.as_mut()
     {
