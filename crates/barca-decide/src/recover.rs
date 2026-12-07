@@ -321,6 +321,10 @@ pub async fn lost<S: AsRef<str>>(
     cached_ids: &HashSet<String>,
     cached_steps: &mut CachedSteps,
 ) -> Result<Vec<String>, String> {
+    // Recovery can only requeue cached steps. A store may still need to fetch inputs.
+    if store.is_none() && cached_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let separate_store = store.is_some();
     let in_store = |path: &str| store.as_ref().is_some_and(|s| s.holds(path));
     let local: Vec<&str> = check

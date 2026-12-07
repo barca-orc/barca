@@ -707,13 +707,15 @@ pub(super) async fn recover_phase_inputs<'p>(
         running,
     );
     let check = recover::input_paths(&provided);
-    if let Some(s) = session.store.as_ref() {
+    let fetch = if let Some(s) = session.store.as_ref() {
         s.read_in_place(
             &mut provided,
             &dispatch::lazily_read_inputs(&filtered_phase),
         );
-    }
-    let fetch = recover::input_paths(&provided);
+        recover::input_paths(&provided)
+    } else {
+        Vec::new()
+    };
     let lost = recover::lost(
         &mut session.store,
         &check,
