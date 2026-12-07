@@ -124,3 +124,26 @@ In decorated Python, the same dependencies use
 `partitions_from(decode)` with a direct input and `batch=64` for score, and
 `collect(score)` for summary. The planner and runtime remain responsible for
 membership changes, reuse, and the effects of running the publish task.
+
+## Submitting a document to a server
+
+Send the entire version 1 document as the body of `POST /dynamic`. For example:
+
+    curl -H 'Content-Type: application/json' --data-binary @graph.json http://localhost:8274/dynamic
+
+A successful response contains the graph ID, node count and revision (SHA-256 of
+the exact submitted bytes). First submission returns 201 and a byte-identical
+retry returns 200. Retrieve the original document with `GET /dynamic/{revision}`.
+Whitespace or node reordering creates a distinct document revision; node computation
+fingerprints still follow the rules above. Revisions survive server restart.
+
+Submission validates graph structure and stores runtime content as data. It does
+not execute code, register schedules, or replace the server's project. The project
+authentication policy applies to both routes. A read-only server can retrieve
+existing revisions. Documents use the standard 2 MiB request limit.
+
+The optional top-level `groups` array preserves organizational groups in the
+resolved IR. Each group has a unique `id`, human-readable `name` and
+`description`, ordered `members` (node or group IDs), and an `output` ID
+among its members or descendants. Each member has at most one parent. Group
+membership is independent of dataflow and computation fingerprints.

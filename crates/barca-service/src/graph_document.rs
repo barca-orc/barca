@@ -8,6 +8,7 @@ use crate::results::PlanResult;
 use crate::selection::PartitionSelection;
 use barca_engine::interrupt::Interrupt;
 use barca_model::dag::Dag;
+pub use barca_model::graph_document::parse_document;
 use barca_model::ir::DagNode;
 use serde::Deserialize;
 use std::collections::HashMap;

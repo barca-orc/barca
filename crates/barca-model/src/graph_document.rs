@@ -37,6 +37,8 @@ fn invalid(field: impl Into<String>, message: impl Into<String>) -> GraphDocumen
 struct Envelope<'a> {
     schema_version: u64,
     graph_id: String,
+    #[serde(default)]
+    groups: Vec<crate::ir::NodeGroup>,
     #[serde(borrow)]
     nodes: &'a RawValue,
 }
@@ -177,6 +179,16 @@ fn identifier(name: &str) -> bool {
 /// Decode and validate a version 1 graph document, then compile its resolved nodes to a DAG.
 /// Runtime availability and runtime-specific payload validation belong to the caller.
 pub fn parse_json(text: &str) -> Result<Dag, GraphDocumentError> {
+    Ok(parse_document(text)?.dag)
+}
+
+/// The graph identity and the resolved DAG from a single validated envelope.
+pub struct ParsedDocument {
+    pub graph_id: String,
+    pub dag: Dag,
+}
+
+pub fn parse_document(text: &str) -> Result<ParsedDocument, GraphDocumentError> {
     let envelope: Envelope<'_> = serde_json::from_str(text)?;
     if envelope.schema_version != 1 {
         return Err(GraphDocumentError::UnsupportedVersion(
@@ -211,7 +223,80 @@ pub fn parse_json(text: &str) -> Result<Dag, GraphDocumentError> {
             ));
         }
     }
-    compile(&envelope.graph_id, nodes.into_values().collect())
+    validate_groups(&envelope.groups, &nodes)?;
+    let mut dag = compile(&envelope.graph_id, nodes.into_values().collect())?;
+    dag.groups = envelope.groups;
+    Ok(ParsedDocument {
+        graph_id: envelope.graph_id,
+        dag,
+    })
+}
+
+/// Assign entry/exit positions in the membership forest. Descendant checks are then
+/// constant time, including for deeply nested submissions.
+fn validate_groups(
+    groups: &[crate::ir::NodeGroup],
+    nodes: &BTreeMap<String, Node>,
+) -> Result<(), GraphDocumentError> {
+    let mut by_id = HashMap::new();
+    for group in groups {
+        if !identifier(&group.id)
+            || nodes.contains_key(&group.id)
+            || by_id.insert(group.id.as_str(), group).is_some()
+        {
+            return Err(invalid(
+                "groups.id",
+                format!("invalid or duplicate group ID '{}'", group.id),
+            ));
+        }
+    }
+    let mut owned = HashSet::new();
+    for group in groups {
+        for member in &group.members {
+            if !(nodes.contains_key(member) || by_id.contains_key(member.as_str()))
+                || !owned.insert(member.as_str())
+            {
+                return Err(invalid(
+                    format!("group '{}'.members", group.id),
+                    format!("unknown or repeated member '{member}'"),
+                ));
+            }
+        }
+    }
+    let mut stack: Vec<_> = groups
+        .iter()
+        .filter(|g| !owned.contains(g.id.as_str()))
+        .map(|g| (g.id.as_str(), false))
+        .collect();
+    let mut spans: HashMap<&str, (usize, usize)> = HashMap::new();
+    let mut position = 0usize;
+    while let Some((id, exiting)) = stack.pop() {
+        if exiting {
+            spans.get_mut(id).expect("entered group before exit").1 = position;
+        } else {
+            spans.insert(id, (position, position));
+            if let Some(group) = by_id.get(id) {
+                stack.push((id, true));
+                stack.extend(group.members.iter().map(|m| (m.as_str(), false)));
+            }
+        }
+        position += 1;
+    }
+    for group in groups {
+        let (start, end) = spans
+            .get(group.id.as_str())
+            .ok_or_else(|| invalid("groups.members", "membership cycle"))?;
+        if !spans
+            .get(group.output.as_str())
+            .is_some_and(|(pos, _)| start < pos && pos < end)
+        {
+            return Err(invalid(
+                format!("group '{}'.output", group.id),
+                "expected a member or descendant",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn compile(graph_id: &str, nodes: Vec<Node>) -> Result<Dag, GraphDocumentError> {

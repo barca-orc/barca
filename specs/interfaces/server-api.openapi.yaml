@@ -32,6 +32,59 @@ x-project-socket: 'A server that holds its environment (serve.lock) also listens
   killed server left refuses connections. barca commands run in the project use it (barca docs
   server-mode). Conformance: crates/barca-server/src/project_socket.rs, python/tests/test_project_socket.py.'
 paths:
+  /dynamic:
+    post:
+      operationId: submitDynamicGraph
+      summary: Validate and store a complete graph document
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: &dynamicDocument
+              type: object
+              required: [schema_version, graph_id, nodes]
+              properties:
+                schema_version: {const: 1}
+                graph_id: {type: string}
+                groups: {type: array, items: {type: object}}
+                nodes: {type: array, items: {type: object}}
+              additionalProperties: false
+      responses:
+        '201': &dynamicReceipt
+          description: Immutable graph revision receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [graph_id, revision, nodes]
+                properties:
+                  graph_id: {type: string}
+                  revision: {type: string, pattern: '^[0-9a-f]{64}$'}
+                  nodes: {type: integer, minimum: 0}
+        '200': *dynamicReceipt
+        '400': {description: Invalid graph document}
+        '403': {description: Read-only server}
+        '413': {description: Document exceeds the request size limit}
+        '503': {description: Server is draining}
+  /dynamic/{revision}:
+    get:
+      operationId: readDynamicGraph
+      summary: Retrieve the exact submitted graph document
+      parameters: &dynamicRevision
+        - {in: path, name: revision, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: Submitted document
+          content: {application/json: {schema: *dynamicDocument}}
+        '400': {description: Invalid revision}
+        '404': {description: Unknown revision}
+    head:
+      operationId: headDynamicGraph
+      parameters: *dynamicRevision
+      responses:
+        '200': {description: Revision exists}
+        '400': {description: Invalid revision}
+        '404': {description: Unknown revision}
   /cached:
     post:
       summary: Read latest completed results without executing or enqueueing work
