@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 /// Subcommands that must carry runnable examples in help or --examples.
 const DOCUMENTED: &[&str] = &[
-    "get", "run", "plan", "doctor", "logs", "history", "gc", "stats", "serve", "queue", "cancel",
-    "list", "status", "sql", "state", "docs",
+    "get", "run", "plan", "graph", "doctor", "logs", "history", "gc", "stats", "serve", "queue",
+    "cancel", "list", "status", "sql", "state", "docs",
 ];
 
 fn after_help(cmd: &clap::Command) -> String {

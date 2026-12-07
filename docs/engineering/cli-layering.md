@@ -66,6 +66,7 @@ the test fails when this copy is out of date.
 | `doctor` | checked too | not used | checked too | runs here |
 | `history --reconcile` | usage error (records a run here) | not used | not used | runs here |
 | `plan` | usage error | not used | not used | runs here |
+| `graph` | usage error | not used | not used | runs here |
 | `state` | usage error | not used | not used | runs here |
 | `serve` | usage error | not used | not used | runs here |
 | `tokens` | usage error | not used | not used | runs here |

@@ -62,6 +62,7 @@ command is experimental with it):
 <!-- BEGIN GENERATED experimental -->
 | Command or argument | Why it is experimental |
 |---|---|
+| `barca graph` | local graph document syntax and execution capabilities may evolve |
 | `barca get --poll-sensors` | new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use |
 | `barca run --poll-sensors` | new in 0.59 (#1160): as `get --poll-sensors` |
 | `barca get --cached-only` | new in 0.47: completed-result reads and per-key outcome shapes may evolve |
@@ -233,6 +234,8 @@ own row above.
 - `barca state reset`: graduates in 0.40.0. Shipped since 0.28.0; its JSON
   `{database, moved_to, moved, undo}` is unchanged since 0.28.0 and pinned by
   `python/tests/test_state_reset.py`. `POST /state/reset` stays with `serve`.
+- `barca graph`: experimental local JSON graph execution. `--plan` uses the plan schema,
+  and execution uses the single- or multi-target run schema. See [barca graph](/reference/cli/graph/).
 - `barca plan`: stays experimental. Its JSON (unchanged since 0.31.0) is the planner's internal
   phase and stream layout, which the bounded-scheduling work in #655 is expected to change.
 - `barca gc`: stays experimental. Its JSON changed in 0.36.0, and the eviction order is
@@ -264,6 +267,7 @@ as `barca state restore --examples`. Detailed semantics live in `barca docs <top
 | `barca tokens bootstrap` | - | experimental: prints a one-use bootstrap credential; token formats may evolve | Print a one-use 15-minute bootstrap code; replaces any unconsumed grant |
 | `barca get` | `[<ARGS>...]` | stable | Get assets; reuse unchanged results and print their artifact paths |
 | `barca run` | `<ARGS>...` | stable | Run a task and its dependencies; the task runs every time |
+| `barca graph` | `<SOURCE> <TARGET>...` | experimental: local graph document syntax and execution capabilities may evolve | Plan or run a local graph document (experimental) |
 | `barca plan` | `[<FILES>...]` | experimental: prints the planner's internal phase/stream layout, which changes with scheduling work | Parse source files and emit the execution plan as JSON |
 | `barca doctor` | `[<FILES>...]` | experimental: new prerequisite report; check names and provider-specific data may evolve | Diagnose project prerequisites without running pipeline steps |
 | `barca logs` | `[<RUN_ID>]` | stable | Read a run's recorded step output (stdout and stderr), without progress messages |
@@ -390,6 +394,16 @@ default, and any aliases.
 | `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Use a server (URL or configured); get/run execute its deployed code |
 | `--local` | - | default `false` | experimental: server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) | Run on this machine; ignore a configured server and this project's barca serve |
 | `--examples` | - | - | stable | Show all command examples without running anything |
+
+#### barca graph
+
+| Argument | Value | Notes | Stability | Description |
+|---|---|---|---|---|
+| `<SOURCE>` | - | required | experimental (with the command) | JSON graph file, or - to read stdin |
+| `<TARGET>...` | - | required | experimental (with the command) | Target node IDs or unambiguous names |
+| `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | experimental (with the command) | Select partition keys in the target cones |
+| `--plan` | - | default `false` | experimental (with the command) | Print the execution plan without running or recording anything |
+| `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
 
 #### barca plan
 
@@ -721,7 +735,7 @@ one rule, first match wins:
 2. `BARCA_OUTPUT=json|pretty`;
 3. the terminal: stdout is a TTY, human output; anything else, JSON.
 
-`plan` always prints JSON. `docs` prints markdown unless `--json` or `--fields` is given. Errors
+`plan` and `graph` always print JSON. `docs` prints markdown unless `--json` or `--fields` is given. Errors
 follow the same rule: in JSON mode they are the envelope on stderr (see Errors).
 
 ### What `get` returns (stable)
@@ -1728,6 +1742,87 @@ A partitioned task returns keyed values:
 | `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema run_partitioned -->
+
+#### Run a local graph document
+
+<!-- BEGIN GENERATED schema graph_run -->
+| Key | Type | Present |
+|---|---|---|
+| `elapsed_seconds` | number | always |
+| `final_output` | object | always |
+| `final_output.<key>` | `<user value>` | always |
+| `phases` | integer | always |
+| `run_id` | string | always |
+| `status` | string | always |
+| `steps` | array | always |
+| `steps[]` | object | always |
+| `steps[].attempts` | integer | always |
+| `steps[].detail` | string | always |
+| `steps[].elapsed_seconds` | number | always |
+| `steps[].id` | string | always |
+| `steps[].kind` | string | always |
+| `steps[].partitions` | object | always |
+| `steps[].partitions.cached` | integer | always |
+| `steps[].partitions.total` | integer | always |
+| `steps[].partitions.will_run` | integer | always |
+| `steps[].partitions.will_run_keys` | array | always |
+| `steps[].partitions.will_run_keys[]` | string | always |
+| `steps[].reason` | string | always |
+| `steps[].status` | string | always |
+| `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
+| `warnings` | array | always |
+<!-- END GENERATED schema graph_run -->
+
+#### Run several targets from one graph document
+
+<!-- BEGIN GENERATED schema graph_multi -->
+| Key | Type | Present |
+|---|---|---|
+| `elapsed_seconds` | number | always |
+| `phases` | integer | always |
+| `run_id` | string | always |
+| `status` | string | always |
+| `steps` | array | always |
+| `steps[]` | object | always |
+| `steps[].attempts` | integer | sometimes |
+| `steps[].detail` | string | sometimes |
+| `steps[].elapsed_seconds` | number | sometimes |
+| `steps[].id` | string | always |
+| `steps[].kind` | string | always |
+| `steps[].partitions` | object | sometimes |
+| `steps[].partitions.cached` | integer | always |
+| `steps[].partitions.total` | integer | always |
+| `steps[].partitions.will_run` | integer | always |
+| `steps[].partitions.will_run_keys` | array | always |
+| `steps[].reason` | string | sometimes |
+| `steps[].run_hash` | string | sometimes |
+| `steps[].status` | string | always |
+| `steps_executed` | integer | always |
+| `targets` | object | always |
+| `targets.<name>` | object | always |
+| `targets.<name>.final_output` | `<user value>` \| object | always |
+| `targets.<name>.final_output.<key>` | `<user value>` | always |
+| `targets.<name>.status` | string | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
+| `warnings` | array | always |
+<!-- END GENERATED schema graph_multi -->
 
 ### get and run: a failed step
 
@@ -4681,6 +4776,40 @@ stderr. These keys are experimental (0.29, #436).
 | `warnings[].param` | string | always |
 | `weights` | object | always |
 <!-- END GENERATED schema plan_partition_selection -->
+
+#### Plan selected keys of a local graph document
+
+<!-- BEGIN GENERATED schema graph_plan -->
+| Key | Type | Present |
+|---|---|---|
+| `capacity` | integer | always |
+| `capacity_source` | string | always |
+| `partition_selection` | object | always |
+| `partition_selection.nodes` | array | always |
+| `partition_selection.nodes[]` | object | always |
+| `partition_selection.nodes[].id` | string | always |
+| `partition_selection.nodes[].selected` | integer | always |
+| `partition_selection.nodes[].skipped` | integer | always |
+| `partition_selection.selection` | object | always |
+| `partition_selection.selection.k` | array | always |
+| `partition_selection.selection.k[]` | string | always |
+| `partition_selection.skipped_nodes` | array | always |
+| `phases` | array | always |
+| `phases[]` | object | always |
+| `phases[].reason` | object | always |
+| `phases[].reason.type` | string | always |
+| `phases[].streams` | array | always |
+| `phases[].streams[]` | object | always |
+| `phases[].streams[].steps` | array | always |
+| `phases[].streams[].steps[]` | string | always |
+| `phases[].streams[].stream_id` | string | always |
+| `plan_version` | integer | always |
+| `pool_size` | integer | always |
+| `pool_source` | string | always |
+| `total_steps` | integer | always |
+| `warnings` | array | always |
+| `weights` | object | always |
+<!-- END GENERATED schema graph_plan -->
 
 ### docs
 

@@ -89,6 +89,7 @@ use select::*;
 use session::*;
 use sinks::*;
 use trace::*;
+pub use workers::refuse_other_runtimes;
 pub(crate) use workers::upload_pending;
 use workers::*;
 

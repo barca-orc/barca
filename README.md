@@ -186,6 +186,7 @@ runnable example collection, and `barca docs <topic>` for detailed behavior.
 | `barca tokens bootstrap` | Print a one-use 15-minute bootstrap code; replaces any unconsumed grant (experimental) |
 | `barca get [<ARGS>...]` | Get assets; reuse unchanged results and print their artifact paths |
 | `barca run <ARGS>...` | Run a task and its dependencies; the task runs every time |
+| `barca graph <SOURCE> <TARGET>...` | Plan or run a local graph document (experimental) |
 | `barca plan [<FILES>...]` | Parse source files and emit the execution plan as JSON (experimental) |
 | `barca doctor [<FILES>...]` | Diagnose project prerequisites without running pipeline steps (experimental) |
 | `barca logs [<RUN_ID>]` | Read a run's recorded step output (stdout and stderr), without progress messages |
