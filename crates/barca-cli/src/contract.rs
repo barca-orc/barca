@@ -360,7 +360,7 @@ fn normalize(text: &str) -> String {
 /// argv path).
 fn help_targets() -> Vec<(String, Vec<String>)> {
     let mut out = vec![("barca".to_string(), Vec::new())];
-    for sub in Cli::command().get_subcommands() {
+    for sub in Cli::schema().get_subcommands() {
         let name = sub.get_name().to_string();
         out.push((format!("barca-{name}"), vec![name.clone()]));
         for nested in sub.get_subcommands() {
@@ -616,9 +616,12 @@ fn flags_block() -> String {
         out.push_str(&format!(
             "#### {title}\n\n| Argument | Value | Notes | Stability | Description |\n|---|---|---|---|---|\n"
         ));
-        let mut any = false;
-        for arg in cmd.get_arguments().filter(|a| !is_implicit(a)) {
-            any = true;
+        let mut args: Vec<_> = cmd.get_arguments().filter(|a| !is_implicit(a)).collect();
+        // Keep inherited flags after the arguments declared on the command.
+        if key != "barca" {
+            args.sort_by_key(|arg| arg.is_global_set());
+        }
+        for arg in &args {
             let k = format!("{key} {}", arg_key(arg));
             out.push_str(&format!(
                 "| `{}` | {} | {} | {} | {} |\n",
@@ -629,7 +632,7 @@ fn flags_block() -> String {
                 cell(&one_line(arg.get_help()))
             ));
         }
-        if !any {
+        if args.is_empty() {
             out.push_str("| - | - | - | - | no arguments besides `-h, --help` |\n");
         }
         out.push('\n');

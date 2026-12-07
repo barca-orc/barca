@@ -92,10 +92,10 @@ impl From<LogStreamArg> for barca_service::LogStream {
     }
 }
 
-/// `--server [<URL>]` and `--local`: where a command runs (RFC-0007 §3.1; the project socket,
-/// #1056). On the commands whose row in `route::ROUTES` takes them (`doctor` declares its own
-/// pair, with its own help); the other commands always run here. A test in `route` holds the
-/// table and these flags to each other.
+// `--server [<URL>]` and `--local`: where a command runs (RFC-0007 §3.1; the project socket,
+// #1056). On the commands whose row in `route::ROUTES` takes them (`doctor` declares its own
+// pair, with its own help); the other commands always run here. A test in `route` holds the
+// table and these flags to each other.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub(crate) struct ServerFlags {
     /// Run this command on a barca server (`barca serve`) and print its result here: the URL
@@ -632,6 +632,7 @@ More: barca docs";
 
 #[derive(Parser)]
 #[command(
+    defer = true,
     name = "barca",
     about = "Run Python tasks and cache assets, locally or on a server.",
     disable_help_flag = true,
@@ -1481,7 +1482,7 @@ pub(crate) enum QueueAction {
     Resume,
 }
 
-/// `barca state ...`.
+// `barca state ...`.
 #[derive(clap::Subcommand)]
 pub(crate) enum StateCommand {
     /// List the metadata backups, local and in the store, newest first
@@ -1546,4 +1547,15 @@ fn parse_capacity(value: &str) -> Result<usize, String> {
 
 fn parse_timezone(value: &str) -> Result<String, String> {
     barca_service::schedule::Zone::parse(value).map(|_| value.to_string())
+}
+
+#[cfg(test)]
+impl Cli {
+    /// Expand every deferred subcommand for contract and schema inspection.
+    pub(crate) fn schema() -> clap::Command {
+        use clap::CommandFactory;
+        let mut command = Self::command().disable_help_subcommand(true);
+        command.build();
+        command
+    }
 }

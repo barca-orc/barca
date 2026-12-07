@@ -66,7 +66,7 @@ fn help_is_concise_and_all_examples_remain_discoverable() {
             check(next, sub);
         }
     }
-    let root = Cli::command();
+    let root = Cli::schema();
     check(vec![], &root);
     let text = root
         .clone()
@@ -137,7 +137,7 @@ fn assert_parses(cmd_line: &str, ctx: &str) {
 
 #[test]
 fn every_documented_subcommand_has_examples_and_a_docs_pointer() {
-    let root = Cli::command();
+    let root = Cli::schema();
     for name in DOCUMENTED {
         let sub = root
             .find_subcommand(name)
@@ -169,7 +169,7 @@ fn top_level_help_points_at_the_manual() {
 
 #[test]
 fn every_help_example_parses_against_the_real_cli() {
-    let root = Cli::command();
+    let root = Cli::schema();
     for name in DOCUMENTED {
         let sub = root.find_subcommand(name).unwrap();
         let help = after_help(sub);
@@ -206,7 +206,7 @@ fn every_docs_topic_command_parses_against_the_real_cli() {
 
 #[test]
 fn docs_pointers_in_help_text_resolve_to_topics() {
-    let root = Cli::command();
+    let root = Cli::schema();
     let mut texts = vec![after_help(&root)];
     for name in DOCUMENTED {
         texts.push(after_help(root.find_subcommand(name).unwrap()));
@@ -238,12 +238,12 @@ fn every_flag_and_argument_has_help_text() {
             check(sub, &format!("{path} {}", sub.get_name()));
         }
     }
-    check(&Cli::command(), "barca");
+    check(&Cli::schema(), "barca");
 }
 
 #[test]
 fn every_subcommand_has_a_one_line_description() {
-    for sub in Cli::command().get_subcommands() {
+    for sub in Cli::schema().get_subcommands() {
         assert!(
             sub.get_about().is_some(),
             "`barca {}` has no description",
@@ -467,7 +467,7 @@ fn top_level_help_explains_discovery() {
 
 #[test]
 fn fields_flag_exists_on_every_command_with_json_output() {
-    let root = Cli::command();
+    let root = Cli::schema();
     for name in ["get", "run", "list", "history", "stats", "docs"] {
         let sub = root.find_subcommand(name).unwrap();
         assert!(
@@ -479,7 +479,7 @@ fn fields_flag_exists_on_every_command_with_json_output() {
 
 #[test]
 fn list_shaped_commands_take_limit_and_all() {
-    let root = Cli::command();
+    let root = Cli::schema();
     for name in ["list", "history"] {
         let sub = root.find_subcommand(name).unwrap();
         for flag in ["limit", "all"] {
@@ -528,7 +528,7 @@ fn several_targets_split_from_the_files() {
 
 #[test]
 fn json_flags_exist_on_inspection_commands() {
-    let root = Cli::command();
+    let root = Cli::schema();
     for name in ["list", "history", "stats", "status", "docs"] {
         let sub = root.find_subcommand(name).unwrap();
         assert!(
@@ -542,7 +542,7 @@ fn json_flags_exist_on_inspection_commands() {
 /// `--json` and `--pretty` (see output.rs), and the manual explains the rule.
 #[test]
 fn tty_aware_commands_take_json_and_pretty_and_the_rule_is_documented() {
-    let root = Cli::command();
+    let root = Cli::schema();
     for name in ["get", "run", "list", "history", "stats"] {
         let sub = root.find_subcommand(name).unwrap();
         for flag in ["json", "pretty"] {
@@ -582,7 +582,7 @@ fn readme_commands_table_matches_the_cli() {
         .lines()
         .filter(|l| l.starts_with("| `barca "))
         .collect();
-    for sub in Cli::command().get_subcommands() {
+    for sub in Cli::schema().get_subcommands() {
         let name = sub.get_name();
         if name == "help" {
             continue;
