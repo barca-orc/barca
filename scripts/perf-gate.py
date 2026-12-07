@@ -898,6 +898,8 @@ def cold_run(binary: str, root: Path, keys: int) -> tuple[int, int, float]:
     seconds = time.perf_counter() - start
     assert done.returncode == 0, done.stderr[-2000:]
     steps = json.loads(done.stdout)["steps_executed"]
+    expected = 1 + 2 * keys  # The sensor and two keyed stages.
+    assert steps == expected, f"cold run executed {steps} steps, expected {expected}"
     shutil.rmtree(project)
     return steps, resources(done.stderr)[0], seconds
 
@@ -908,16 +910,17 @@ def cold(binary: str) -> tuple[bool, dict]:
     ) as tmp:
         runs = [cold_run(binary, Path(tmp), keys) for keys in (COLD_BASE_KEYS, COLD_KEYS)]
     (base_steps, base_kib, _), (steps, kib, seconds) = runs
+    kib_per_step = (kib - base_kib) / (steps - base_steps)
     row = {
         "check": "cold",
         "keys": [COLD_BASE_KEYS, COLD_KEYS],
         "steps": [base_steps, steps],
         "coordinator_peak_kib": [base_kib, kib],
-        "kib_per_step": round((kib - base_kib) / (steps - base_steps), 2),
+        "kib_per_step": round(kib_per_step, 2),
         "wall_s": round(seconds, 1),
         "limits": {"kib_per_step": COLD_MAX_KIB_PER_STEP},
     }
-    return row["kib_per_step"] < COLD_MAX_KIB_PER_STEP, row
+    return kib_per_step < COLD_MAX_KIB_PER_STEP, row
 
 
 def main() -> int:
