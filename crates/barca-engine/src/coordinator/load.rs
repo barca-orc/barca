@@ -43,6 +43,7 @@ impl<W: Schedulable> Coordinator<W> {
     ) {
         if let Some(&(call, position)) = self.call_assign.get(&step_id.display()) {
             self.call_of.insert(id, call);
+            self.calls[call].attached += 1;
             self.calls[call].members[position] = Some(id);
         } else {
             self.call_for_unassigned(id, &step_id);

@@ -594,6 +594,34 @@ fn drain(c: &mut Coordinator) -> Vec<String> {
     out
 }
 
+#[test]
+fn scheduler_reuses_call_storage_after_each_load() {
+    let mut c = Coordinator::new();
+    let phase = partition_stream(&keys(2), &[("f:a", None)]);
+    let mut capacity = None;
+    for n in 0..128 {
+        let name = format!("batch-{n}");
+        c.assign_calls(vec![
+            ("unused".into(), vec!["f:a[k=missing]".into()]),
+            (name.clone(), vec!["f:a[k=00000]".into()]),
+        ]);
+        c.require_calls(["f:a".into()].into_iter().collect(), n);
+        c.load_phase(&phase, &HashMap::new());
+        assert_eq!(c.calls.len(), 2);
+        assert_eq!(c.call_id(id_of(&c, "f:a[k=00000]")), Some(name.as_str()));
+        while let Some(id) = c.next_ready() {
+            c.on_item_completed(id);
+        }
+        let tags = c.take_closed();
+        c.release(&tags);
+        assert!(c.calls.is_empty());
+        assert_eq!(
+            c.calls.capacity(),
+            *capacity.get_or_insert(c.calls.capacity())
+        );
+    }
+}
+
 /// #1100: bin packing can append a second chunk of a chain to the same stream.
 /// Calls span those chunks; incidental stream order must not become a dependency.
 #[test]
