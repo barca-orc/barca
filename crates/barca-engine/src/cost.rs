@@ -312,12 +312,13 @@ impl CostModel {
     /// Hand finished partition-key observations to the recorder. In-flight keys retain
     /// exact priors for retries; aggregate sibling priors remain available for new keys.
     /// A later recompute seeds its exact history from storage before admission.
-    pub fn take_finished<'a>(
+    pub fn take_finished(
         &mut self,
-        ids: impl IntoIterator<Item = &'a str>,
+        ids: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Vec<(String, NodeEstimate)> {
         let mut out = Vec::new();
         for id in ids {
+            let id = id.as_ref();
             if barca_model::StepId::parse(id).partition.is_empty() {
                 continue;
             }

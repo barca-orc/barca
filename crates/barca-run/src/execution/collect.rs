@@ -352,13 +352,9 @@ pub(super) async fn collect_items(
     bases: &[&str],
 ) -> Result<bool, BarcaError> {
     let phase_outputs = collect_outputs(session, coord, items);
-    let ids: Vec<_> = items
-        .iter()
-        .map(|id| coord.item(*id).step_id.display())
-        .collect();
     let estimates = session
         .cost_model
-        .take_finished(ids.iter().map(String::as_str));
+        .take_finished(items.iter().map(|id| coord.item(*id).step_id.display()));
     session
         .recorder
         .as_ref()
