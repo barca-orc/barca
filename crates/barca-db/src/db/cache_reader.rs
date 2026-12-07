@@ -198,23 +198,38 @@ impl CacheReader {
     /// server's ledger answers lookups, or the table predates output hashes); the caller then
     /// looks them up one by one.
     pub async fn lookup_many(&self, keys: &[(&str, &str)]) -> Option<Vec<Option<OutputRef>>> {
+        self.lookup_many_with_read_stamps(keys, |_| {}).await
+    }
+
+    /// The same ordered lookups, also reporting paths whose selected row was recently read.
+    pub async fn lookup_many_with_read_stamps(
+        &self,
+        keys: &[(&str, &str)],
+        mut recently_read: impl FnMut(&str),
+    ) -> Option<Vec<Option<OutputRef>>> {
         if self.ledger_answers {
             return None;
         }
         const CHUNK: usize = 4096;
         const SQL: &str = concat!(
             "SELECT k.key, m.artifact_path, m.artifact_format, \
-             m.artifact_size_bytes, m.output_hash FROM json_each(?1) AS k \
+             m.artifact_size_bytes, m.output_hash, {} FROM json_each(?1) AS k \
              JOIN materializations m ",
             by_node_run!(),
             " ON m.node_id = json_extract(k.value, '$[0]') \
              AND m.run_hash = json_extract(k.value, '$[1]') \
              WHERE m.status = 'success' AND m.refresh_invalidated_by IS NULL ORDER BY k.key, m.id DESC"
         );
+        let recent = format!(
+            "m.evicted_at IS NULL AND m.last_read_at >= datetime('now', '{READ_STAMP_REFRESH}')"
+        );
+        let sql = SQL.replace("{}", &recent);
+        let legacy = SQL.replace("{}", "0");
         let mut out: Vec<Option<OutputRef>> = Vec::with_capacity(keys.len());
         for chunk in keys.chunks(CHUNK) {
             let pairs = serde_json::to_string(chunk).ok()?;
-            let statement = Self::kept_statement(&self.conn, &self.lookup_many, &[SQL]).await?;
+            let statement =
+                Self::kept_statement(&self.conn, &self.lookup_many, &[&sql, &legacy]).await?;
             let mut rows = statement.query([pairs]).await.ok()?;
             // Each key's rows newest first: its first row with an artifact this run may read
             // decides, as in a lookup.
@@ -234,13 +249,17 @@ impl CacheReader {
                     continue;
                 }
                 *slot = Some((|| {
-                    Some(OutputRef {
+                    let output = OutputRef {
                         path,
                         format: row.get::<String>(2).ok()?,
                         size_bytes: row.get::<i64>(3).ok()? as u64,
                         elapsed_seconds: None,
                         content_hash: row.get::<String>(4).ok().filter(|h| !h.is_empty()),
-                    })
+                    };
+                    if row.get::<i64>(5).is_ok_and(|recent| recent == 1) {
+                        recently_read(&output.path);
+                    }
+                    Some(output)
                 })());
             }
             drop(rows);

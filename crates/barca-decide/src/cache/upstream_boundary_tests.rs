@@ -499,6 +499,12 @@ async fn a_registered_keywise_domain_decides_only_complete_aligned_keys() {
             .cloned()
             .collect(),
     );
+    // Three positions can name one key. Their count cannot certify the full three-key input.
+    let repeated = own.with_keys(vec![own.partition_keys[0].clone(); 3]);
+    state
+        .require_upstream_hashes_for(&repeated, Some(&dag))
+        .unwrap();
+    assert!(!state.complete_upstreams.contains("t.py:part"));
     assert_eq!(own.partition_keys.len(), 1);
     decide_step(&dag, &CachePolicy::CacheAware, None, &mut state, &own)
         .await

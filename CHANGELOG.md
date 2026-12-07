@@ -21,6 +21,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Bug Fixes
 
+- Repeated aligned keys can no longer mark an entire upstream complete while another key
+  still lacks a run hash. Each execution window looks up cache rows for its own keys (#655).
+
 - Keep static and dynamic windowed inputs active until their final fragment finishes, so
   label batches with a size cap wait for the correct key prefix and regroup correctly after
   an input key fails. Propagate known failures through aligned inputs whose skipped items

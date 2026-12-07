@@ -630,22 +630,24 @@ impl DecideState {
                                 .iter()
                                 .any(|(param, id)| id == upstream && !param.starts_with('_'))
                     });
-            let aligned: Vec<String> = if eligible {
-                step.partition_keys
-                    .iter()
-                    .map(|key| key.display_id(upstream))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let keywise = eligible && aligned.iter().all(|id| expected.contains(id));
-            let missing = if keywise {
-                aligned.iter().find(|id| !self.run_hashes.contains_key(*id))
-            } else {
-                expected
+            let mut missing = None;
+            let keywise = eligible
+                && step.partition_keys.iter().all(|key| {
+                    let id = key.display_id(upstream);
+                    if !expected.contains(&id) {
+                        return false;
+                    }
+                    if missing.is_none() && !self.run_hashes.contains_key(&id) {
+                        missing = Some(id);
+                    }
+                    true
+                });
+            if !keywise {
+                missing = expected
                     .iter()
                     .find(|id| !self.run_hashes.contains_key(*id))
-            };
+                    .cloned();
+            }
             if let Some(missing) = missing {
                 let detail = if expected.iter().all(|id| !self.run_hashes.contains_key(id)) {
                     "no upstream run hashes are available; first missing"
@@ -658,7 +660,10 @@ impl DecideState {
                 )));
             }
             // Hash keys cannot disappear; check a complete manifest once, shared by consumers.
-            if !keywise || aligned.len() == expected.len() {
+            if !keywise
+                || (step.partition_keys.len() >= expected.len()
+                    && expected.iter().all(|id| self.run_hashes.contains_key(id)))
+            {
                 self.complete_upstreams.insert(upstream.to_string());
             }
         }
@@ -1211,7 +1216,8 @@ pub async fn decide_step(
             // window is there not to hold.
             Some(cache)
                 if step.partition_keys.len() >= KEYS_READ_TOGETHER
-                    && !state.streamed.contains(base_id) =>
+                    && !state.streamed.contains(base_id)
+                    && !state.keywise.contains(base_id) =>
             {
                 let keys = state
                     .expected_steps
@@ -1239,7 +1245,14 @@ pub async fn decide_step(
                         (id.as_str(), run_h.as_str())
                     })
                     .collect();
-                cache.lookup_many(&keys).await.map(Vec::into_iter)
+                cache
+                    .lookup_many_with_read_stamps(&keys, |path| {
+                        if !state.streamed.contains(base_id) {
+                            state.recently_read.insert(path.to_owned());
+                        }
+                    })
+                    .await
+                    .map(Vec::into_iter)
             }
             _ => None,
         };
