@@ -14,7 +14,7 @@ pub(super) fn cache_check_inputs(session: &mut RunSession<'_, '_>) -> barca_stor
     let outputs = std::mem::take(&mut session.state.results.outputs);
     let store_paths = std::mem::take(&mut session.state.store_paths);
     let read_paths = std::mem::take(&mut session.state.read_paths);
-    let decisions = std::mem::take(&mut session.state.decide_state);
+    let run_hashes = std::mem::take(&mut session.state.decide_state).into_run_hashes();
     barca_store::gc::Own {
         nodes: session
             .state
@@ -32,7 +32,7 @@ pub(super) fn cache_check_inputs(session: &mut RunSession<'_, '_>) -> barca_stor
                     .chain(outputs.values().map(|o| o.path.clone()))
                     .chain(store_paths.values().cloned())
                     .collect(),
-                run_hashes: decisions.run_hashes().values().cloned().collect(),
+                run_hashes: run_hashes.values().cloned().collect(),
             }
         })),
         manual: session

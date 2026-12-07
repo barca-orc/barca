@@ -458,6 +458,11 @@ impl DecideState {
         (self.expected_steps, self.will_run)
     }
 
+    /// Consume a finished run's decisions, keeping only the hashes protected during GC.
+    pub fn into_run_hashes(self) -> HashMap<String, String> {
+        self.run_hashes
+    }
+
     pub fn run_hashes(&self) -> &HashMap<String, String> {
         &self.run_hashes
     }
