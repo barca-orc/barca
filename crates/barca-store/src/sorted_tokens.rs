@@ -7,14 +7,34 @@
 use barca_model::BarcaError;
 use futures::executor::block_on;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 const WINDOW: usize = 4096;
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    Digest,
+    Text,
+}
+
+impl Encoding {
+    fn text<'a>(self, bytes: &'a [u8]) -> Result<Cow<'a, str>, BarcaError> {
+        match self {
+            Self::Digest if bytes.len() == 32 => Ok(Cow::Owned(barca_model::hash::hex(bytes))),
+            Self::Digest => Err(scratch("invalid token width")),
+            Self::Text => std::str::from_utf8(bytes)
+                .map(Cow::Borrowed)
+                .map_err(scratch),
+        }
+    }
+}
 
 pub struct SortedTokens {
     connection: Mutex<libsql::Connection>,
     _directory: tempfile::TempDir,
     component: Option<String>,
+    encoding: Encoding,
 }
 
 fn scratch(error: impl std::fmt::Display) -> BarcaError {
@@ -28,6 +48,31 @@ impl SortedTokens {
     /// calls and need no Tokio runtime scheduling.
     pub fn build(
         entries: impl IntoIterator<Item = Result<(String, [u8; 32]), BarcaError>>,
+    ) -> Result<Arc<Self>, BarcaError> {
+        Self::build_encoded(
+            entries
+                .into_iter()
+                .map(|entry| entry.map(|(id, token)| (id, token.to_vec()))),
+            Encoding::Digest,
+        )
+    }
+
+    /// Exact variable-width tokens, such as a run hash plus an output revision or a cutoff
+    /// token. Their bytes and both ordering rules match the ordinary in-memory protocol.
+    pub fn build_tokens(
+        entries: impl IntoIterator<Item = Result<(String, String), BarcaError>>,
+    ) -> Result<Arc<Self>, BarcaError> {
+        Self::build_encoded(
+            entries
+                .into_iter()
+                .map(|entry| entry.map(|(id, token)| (id, token.into_bytes()))),
+            Encoding::Text,
+        )
+    }
+
+    fn build_encoded(
+        entries: impl IntoIterator<Item = Result<(String, Vec<u8>), BarcaError>>,
+        encoding: Encoding,
     ) -> Result<Arc<Self>, BarcaError> {
         let directory = tempfile::tempdir()?;
         let database =
@@ -47,12 +92,8 @@ impl SortedTokens {
         for (ordinal, entry) in entries.into_iter().enumerate() {
             let (id, token) = entry?;
             insert.reset();
-            block_on(insert.execute(libsql::params![
-                id.into_bytes(),
-                token.to_vec(),
-                ordinal as i64
-            ]))
-            .map_err(scratch)?;
+            block_on(insert.execute(libsql::params![id.into_bytes(), token, ordinal as i64]))
+                .map_err(scratch)?;
         }
         drop(insert);
         block_on(connection.execute_batch("COMMIT")).map_err(scratch)?;
@@ -69,7 +110,7 @@ impl SortedTokens {
                 }
                 any = true;
                 let bytes: Vec<u8> = row.get(0).map_err(scratch)?;
-                hash.update(barca_model::hash::hex(&bytes).as_bytes());
+                hash.update(encoding.text(&bytes)?.as_bytes());
             }
             Ok::<_, BarcaError>(
                 any.then(|| barca_model::hash::hex(&hash.finalize())[..16].to_string()),
@@ -79,6 +120,7 @@ impl SortedTokens {
             connection: Mutex::new(connection),
             _directory: directory,
             component,
+            encoding,
         }))
     }
 
@@ -114,7 +156,7 @@ impl SortedTokens {
             if let Some(row) = block_on(rows.next()).map_err(scratch)? {
                 let token: Vec<u8> = row.get(0).map_err(scratch)?;
                 return Ok(Some(barca_model::hash::short_digest(
-                    barca_model::hash::hex(&token).as_bytes(),
+                    self.encoding.text(&token)?.as_bytes(),
                 )));
             }
         }
@@ -154,10 +196,7 @@ impl Tokens {
             let mut after = None;
             while let Some(row) = rows.next().await.map_err(scratch)? {
                 let token: Vec<u8> = row.get(0).map_err(scratch)?;
-                if token.len() != 32 {
-                    return Err(scratch("invalid token width"));
-                }
-                page.push(barca_model::hash::hex(&token));
+                page.push(self.index.encoding.text(&token)?.into_owned());
                 after = Some((token, row.get::<Vec<u8>>(1).map_err(scratch)?));
             }
             Ok::<_, BarcaError>((page, after))
@@ -243,6 +282,77 @@ mod tests {
                 .as_str()
             )
         );
+    }
+
+    #[test]
+    fn folded_and_cutoff_tokens_preserve_exact_bytes_and_both_orders() {
+        let entries = [
+            ("z", "hash+output:revision\0雪"),
+            ("a", "cutoff[k=a]:old"),
+            ("b\0", ""),
+            ("a", "cutoff[k=a]:new"),
+            ("same", "hash+output:revision\0雪"),
+        ];
+        let index = SortedTokens::build_tokens(
+            entries
+                .iter()
+                .map(|(id, token)| Ok((id.to_string(), token.to_string()))),
+        )
+        .unwrap();
+        let held: std::collections::BTreeMap<_, _> = entries.into_iter().collect();
+        let mut tokens = held
+            .values()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>();
+        tokens.sort();
+        assert_eq!(index.iter().collect::<Result<Vec<_>, _>>().unwrap(), tokens);
+        let component = barca_model::hash::short_digest(
+            held.values()
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n")
+                .as_bytes(),
+        );
+        assert_eq!(index.component(), Some(component.as_str()));
+        assert_eq!(
+            index.component_for(Some("a")).unwrap(),
+            Some(barca_model::hash::short_digest(b"cutoff[k=a]:new"))
+        );
+        assert_eq!(
+            index.component_for(Some("b\0")).unwrap(),
+            Some(barca_model::hash::short_digest(b""))
+        );
+        assert_eq!(index.position("a").unwrap(), Some(3));
+    }
+
+    #[test]
+    fn folded_token_cursors_cross_pages_and_fail_on_corrupt_text() {
+        let index = SortedTokens::build_tokens((0..10_000).map(|at| {
+            Ok((
+                format!("id-{at:05}"),
+                format!("hash-{at:05}+output:revision-{at}"),
+            ))
+        }))
+        .unwrap();
+        let mut first = index.iter();
+        let mut second = index.iter();
+        for at in 0..10_000 {
+            let expected = format!("hash-{at:05}+output:revision-{at}");
+            assert_eq!(first.next().unwrap().unwrap(), expected);
+            if at % 2 == 0 {
+                assert_eq!(
+                    second.next().unwrap().unwrap(),
+                    format!("hash-{:05}+output:revision-{}", at / 2, at / 2)
+                );
+            }
+        }
+        assert!(first.next().is_none());
+        block_on(index.connection.lock().unwrap().execute(
+            "UPDATE tokens SET token = ?1 WHERE id = ?2",
+            libsql::params![vec![255u8], b"id-00000".to_vec()],
+        ))
+        .unwrap();
+        assert!(index.component_for(Some("id-00000")).is_err());
     }
 
     #[tokio::test]

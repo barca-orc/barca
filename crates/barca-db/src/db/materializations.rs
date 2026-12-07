@@ -563,6 +563,36 @@ pub async fn last_output_hashes(
     Ok(out)
 }
 
+/// Latest successful output evidence for exactly the supplied window of display ids.
+/// Uses the caller's cache read view; no partition-prefix scan or whole-domain map.
+pub async fn output_hashes_for(
+    cache: &CacheReader,
+    ids: &[String],
+) -> Result<HashMap<String, String>, BarcaError> {
+    let failure = |error| BarcaError::Db(format!("failed to read output evidence: {error}"));
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let statement = cache
+        .conn()
+        .prepare(
+            "SELECT COALESCE(observation_hash, output_hash) FROM materializations \
+         INDEXED BY idx_mat_output_latest WHERE node_id = ?1 AND status = 'success' \
+         AND output_hash IS NOT NULL ORDER BY id DESC LIMIT 1",
+        )
+        .await
+        .map_err(failure)?;
+    for id in ids {
+        statement.reset();
+        let mut rows = statement.query([id.as_str()]).await.map_err(failure)?;
+        if let Some(row) = rows.next().await.map_err(failure)? {
+            out.insert(id.clone(), row.get::<String>(0).map_err(failure)?);
+        }
+    }
+    Ok(out)
+}
+
 /// Record `outputs` as materializations with no run (the legacy, run-less row), one connection
 /// for all of them; a row that cannot be written is skipped.
 pub async fn persist_outputs(

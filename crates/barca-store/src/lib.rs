@@ -45,6 +45,8 @@ pub mod store_inspect;
 #[doc(hidden)]
 pub mod store_sync;
 pub mod text;
+#[doc(hidden)]
+pub mod text_slots;
 pub mod transfer;
 #[doc(hidden)]
 pub mod verified_copies;

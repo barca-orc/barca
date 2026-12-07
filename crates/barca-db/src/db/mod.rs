@@ -87,7 +87,6 @@ pub use history::{
 pub use history::{NodeHistory, node_histories};
 pub use logs::{LogEntry, get_logs};
 pub use logs::{append_logs, insert_logs};
-pub use materializations::last_output_hashes;
 pub use materializations::persist_outputs;
 use materializations::record_definitions;
 pub use materializations::{
@@ -96,6 +95,7 @@ pub use materializations::{
     key_range, last_success_components, latest_success, latest_success_id,
     partition_artifacts_for_config, step_histories, touch_read, touch_read_in, touch_read_on,
 };
+pub use materializations::{last_output_hashes, output_hashes_for};
 pub use materializations::{max_materialization_id, succeeded_since};
 pub use partition_keys::FailedKeys;
 pub use partition_keys::{

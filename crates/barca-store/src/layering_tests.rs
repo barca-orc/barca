@@ -21,7 +21,7 @@ const ROWS: &[&[&str]] = &[
         "http",
         "text",
     ],
-    &["source_domain"],
+    &["source_domain", "text_slots"],
     // The error envelope and the API version a client and a server share; the result types a
     // run and a plan return.
     &["envelope", "results"],

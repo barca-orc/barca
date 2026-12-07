@@ -365,3 +365,36 @@ async fn cache_lookup_returns_output_ref() {
     assert_eq!(output_ref.format, "parquet");
     assert_eq!(output_ref.size_bytes, 4096);
 }
+
+#[tokio::test]
+async fn output_evidence_reads_only_requested_ids_and_latest_successful_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.db").display().to_string();
+    super::init_db(&path).await.unwrap();
+    let database = libsql::Builder::new_local(&path).build().await.unwrap();
+    let connection = database.connect().unwrap();
+    connection
+        .execute(
+            "INSERT INTO materializations(node_id, output_hash, observation_hash, status) VALUES \
+         ('manual[key=a]', 'old', NULL, 'success'), \
+         ('manual[key=a]', 'bytes', 'revision', 'success'), \
+         ('manual[key=a]', 'failed', NULL, 'failed'), \
+         ('manual[key=b]', 'b', NULL, 'success'), \
+         ('manual[key=c]', NULL, 'no-bytes', 'success')",
+            (),
+        )
+        .await
+        .unwrap();
+    let cache = super::CacheReader::open(&path).await.unwrap();
+    let ids = ["manual[key=a]", "manual[key=c]", "missing"].map(str::to_owned);
+    assert_eq!(
+        super::output_hashes_for(&cache, &ids).await.unwrap(),
+        HashMap::from([("manual[key=a]".into(), "revision".into())])
+    );
+    assert!(
+        super::output_hashes_for(&cache, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
