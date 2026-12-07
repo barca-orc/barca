@@ -95,7 +95,7 @@ pub use materializations::{
     key_range, last_success_components, latest_success, latest_success_id,
     partition_artifacts_for_config, step_histories, touch_read, touch_read_in, touch_read_on,
 };
-pub use materializations::{last_output_hashes, output_hashes_for};
+pub use materializations::{last_output_hashes, output_hash_bases, output_hashes_for};
 pub use materializations::{max_materialization_id, succeeded_since};
 pub use partition_keys::FailedKeys;
 pub use partition_keys::{

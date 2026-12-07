@@ -515,6 +515,17 @@ async fn explain_dag_once(
             })
             .collect();
         state.sensor_outputs = db::last_output_hashes(cache, &sensors).await?;
+        if let Some(bases) = &stream_bases {
+            let sensors: Vec<&str> = bases
+                .iter()
+                .map(String::as_str)
+                .filter(|base| {
+                    dag.get_node(base)
+                        .is_some_and(|node| node.kind() == barca_model::NodeKind::Sensor)
+                })
+                .collect();
+            state.sensor_output_bases = db::output_hash_bases(cache, &sensors).await?;
+        }
     }
     let mut all_outputs: HashMap<String, OutputRef> = HashMap::new();
     // A sensor a `partitions_from(...)` reads for keys is predicted the same way: its consumers
@@ -1368,6 +1379,7 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
     // The steps of this phase that would execute: what they read has to be there.
     if let Some(poll) = ctx.poll {
         evaluate_sensors(ctx, poll, &to_run).await?;
+        poll_streamed_sensors(ctx, poll).await?;
     }
     let running = Phase {
         reason: ready.reason.clone(),
@@ -1783,6 +1795,37 @@ fn sensor_note(evaluated: &HashMap<String, Evaluated>, read_sensors: &[&str]) ->
 /// decide what is below them with what they returned. A sensor's readers are in a later
 /// phase, so this is before any of them is decided. Nothing is recorded: the values live in
 /// `ctx.state` for this prediction only.
+async fn poll_streamed_sensors(
+    ctx: &mut Prediction<'_>,
+    poll: &dyn PollSensors,
+) -> Result<(), BarcaError> {
+    let Some(streamed) = ctx.stream.take() else {
+        return Ok(());
+    };
+    let result = async {
+        for base in streamed.take_polls() {
+            let len = streamed.node(&base).expect("polled node").len();
+            let mut start = 0;
+            while start < len {
+                let range = start..(start + streamed.window()).min(len);
+                start = range.end;
+                if let Some(step) = streamed.poll_step(&base, range.clone())? {
+                    evaluate_sensors(ctx, poll, std::slice::from_ref(&step)).await?;
+                    let failed = ctx
+                        .evaluated
+                        .get(&base)
+                        .is_some_and(|entry| entry.error.is_some());
+                    streamed.save_polled(ctx.state, &base, range, failed)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    ctx.stream = Some(streamed);
+    result
+}
+
 async fn evaluate_sensors(
     ctx: &mut Prediction<'_>,
     poll: &dyn PollSensors,
@@ -1815,25 +1858,27 @@ async fn evaluate_sensors(
         }
     }
     let started = std::time::Instant::now();
-    let mut polled = poll.poll(&sensors, &previous).await?;
+    let polled = poll.poll(&sensors, &previous).await?;
     *ctx.poll_seconds += started.elapsed().as_secs_f64();
     for st in &sensors {
         let base = st.step_id.base_id();
         let entry = ctx.evaluated.entry(base.to_string()).or_default();
         for id in ids(st) {
-            match polled.remove(&id) {
+            match polled.get(&id) {
                 Some(Ok(found)) => {
                     entry.seconds += found.seconds;
                     entry.changed |= previous.get(&id).map(|(rev, _)| rev) != Some(&found.revision);
-                    ctx.state.sensor_outputs.insert(id.clone(), found.revision);
+                    ctx.state
+                        .sensor_outputs
+                        .insert(id.clone(), found.revision.clone());
                     // A `partitions_from` source: its consumers are expanded from what it
                     // returned now.
                     if st.keyed.is_source && barca_model::packs::is_file(&found.output.path) {
-                        ctx.all_outputs.insert(id, found.output);
+                        ctx.all_outputs.insert(id, found.output.clone());
                     }
                 }
                 Some(Err(error)) => {
-                    entry.error.get_or_insert(error);
+                    entry.error.get_or_insert_with(|| error.clone());
                 }
                 None => {
                     entry
@@ -1845,6 +1890,7 @@ async fn evaluate_sensors(
         // A sensor that failed has no value: what reads it cannot be decided, and the keys a
         // `partitions_from` takes from it are not known.
         if entry.error.is_some() {
+            ctx.state.sensor_output_bases.remove(base);
             let prefix = format!("{base}[");
             ctx.state
                 .sensor_outputs

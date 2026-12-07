@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 30. Status: measured regression budgets and approved targets, separated below.
+Specification version: 31. Status: measured regression budgets and approved targets, separated below.
 Scope: orchestration resource cost, excluding application computation and Python interpreter cost.
 [Results and methodology](../../benchmarks/RESULTS.md) own recorded measurements; this document
 states what a measurement can establish. These are controlled workload budgets, not a
@@ -293,7 +293,7 @@ not establish a bound for other shapes or a regression ratio against a previous 
 [Source index prediction scaling](../../benchmarks/RESULTS.md#source-index-prediction-scaling-2026-12-06)
 records all samples and the reproducer.
 
-A node is decided by window when its dimensions are all literal or all use `partitions_from`, it is an asset or a
+A node is decided by window when its dimensions are all literal or all use `partitions_from`, it is an asset, sensor or
 task, and what it reads and what reads it is either
 unpartitioned or another windowed node. Different domains use exact display-id lookups
 on disk, falling back to the whole-input token cursor when no aligned identity exists.
@@ -319,6 +319,24 @@ Repeated display IDs share their output evidence until every occurrence in a win
 saved it, then release that evidence once. Whole-input last-wins tokens therefore preserve
 folded outputs even when duplicate positions share a window. Conformance:
 `test_duplicate_positions_keep_output_evidence_until_the_window_is_released`.
+Partitioned sensors use the same revision storage. Whether a sensor has any recorded output
+is a graph-sized summary populated by indexed existence probes, including when its current
+source is missing or its selected keys have no prior output. Sensor polling remains after
+phase decisions: only run-position masks are retained, and at most one reconstructed window
+is handed to the poller. The persistent poller's cost model releases completed exact-key
+estimates at that boundary and retains aggregate sibling priors. A failed poll invalidates
+all revisions for its base, including earlier windows' scratch entries; later successes do
+not restore them during the same prediction. Duplicate positions share their returned
+polling result. Polling records no metadata or project artifacts. Conformance:
+`released_sensor_presence_is_graph_sized_and_a_poll_failure_invalidates_old_tokens`,
+`output_evidence_reads_only_requested_ids_and_latest_successful_revisions`,
+`output_evidence_keeps_opaque_ids_and_revisions_in_both_read_shapes`,
+`finished_exact_estimates_leave_the_model_but_keep_sibling_priors`, and
+`python/tests/test_predict_sensor_windows.py` and
+`python/tests/test_predict_sensor_opaque_windows.py`. Indexed explanations use the same
+sensor/input labels as ordinary explanations, including parsed identities for opaque keys.
+Both full and windowed metadata reads preserve the complete UTF-8 ID and revision, including
+embedded NULs, by reading their bytes rather than the local driver's truncated text form.
 
 Multiple source
 dimensions form an ordinal Cartesian view: dimension names are sorted and the last varies
@@ -458,8 +476,7 @@ Conformance: `snapshot_retains_chosen_versions_and_removes_its_scratch`,
 
 The prediction holds every key, as before:
 
-- for a partitioned sensor,
-  for the whole plan: one such node and every node of the plan is held;
+- where the key strategy cannot represent the plan;
 - where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
   outside the compact read), `barca sql`'s membership, `barca get --cached`;
 - when a window meets an unsupported decision, the prediction starts again holding every

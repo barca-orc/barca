@@ -349,6 +349,8 @@ pub struct DecideState {
     /// step finishes (it runs in an earlier phase than its consumers) or is served from cache;
     /// a dry run seeds it from each one's last recorded output.
     pub sensor_outputs: HashMap<String, String>,
+    /// Streamed sensor bases with output evidence retained on disposable storage.
+    pub(crate) sensor_output_bases: HashSet<String>,
     pub sensor_previous: HashMap<String, OutputRef>,
     /// On a server whose scheduler is running, for a run it did not start: when a tick that
     /// polls each sensor was last due ([`crate::schedule::last_due`]), by base id.
@@ -731,10 +733,11 @@ pub(crate) fn sensor_inputs<'a>(
 /// True when `sensor` (a base id) has an output hash for this run (any partition of it).
 pub(crate) fn has_sensor_output(state: &DecideState, sensor: &str) -> bool {
     let prefix = format!("{sensor}[");
-    state
-        .sensor_outputs
-        .keys()
-        .any(|k| k == sensor || k.starts_with(&prefix))
+    state.sensor_output_bases.contains(sensor)
+        || state
+            .sensor_outputs
+            .keys()
+            .any(|k| k == sensor || k.starts_with(&prefix))
 }
 
 pub(crate) async fn lookup_in(

@@ -391,10 +391,51 @@ async fn output_evidence_reads_only_requested_ids_and_latest_successful_revision
         super::output_hashes_for(&cache, &ids).await.unwrap(),
         HashMap::from([("manual[key=a]".into(), "revision".into())])
     );
+    assert_eq!(
+        super::output_hash_bases(&cache, &["manual", "missing", "manual[key=b]"])
+            .await
+            .unwrap(),
+        HashSet::from(["manual".into(), "manual[key=b]".into()])
+    );
+    assert!(
+        super::output_hash_bases(&cache, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         super::output_hashes_for(&cache, &[])
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn output_evidence_keeps_opaque_ids_and_revisions_in_both_read_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.db").display().to_string();
+    super::init_db(&path).await.unwrap();
+    let database = libsql::Builder::new_local(&path).build().await.unwrap();
+    let connection = database.connect().unwrap();
+    let id = "sensor[key=nul\0key]";
+    let revision = "revision\0tail";
+    connection.execute(
+        "INSERT INTO materializations(node_id, output_hash, observation_hash) VALUES (?1, 'bytes', ?2)",
+        [id, revision],
+    ).await.unwrap();
+    let cache = super::CacheReader::open(&path).await.unwrap();
+    let expected = HashMap::from([(id.to_owned(), revision.to_owned())]);
+    assert_eq!(
+        super::last_output_hashes(&cache, &["sensor"])
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        super::output_hashes_for(&cache, &[id.to_owned()])
+            .await
+            .unwrap(),
+        expected
     );
 }

@@ -193,6 +193,11 @@ impl SensorPoller {
                 }
             }
         }
+        // The poller lives across windows, but no completed exact-key estimate is needed
+        // again. Keep only its aggregate sibling prior for scheduling the next window.
+        running
+            .cost
+            .take_finished(polled.keys().map(String::as_str));
         if let Err(error) = ended
             && !polled.values().any(Result::is_err)
         {

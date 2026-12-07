@@ -58,6 +58,7 @@ pub(crate) struct Node {
     digests: barca_store::digest_slots::DigestSlice,
     outputs: Option<barca_store::text_slots::TextSlice>,
     cutoff: bool,
+    outputs_valid: bool,
     /// The keys whose cached result a run would compute again: their artifact is gone and
     /// something reads it.
     lost: Bits,
@@ -147,7 +148,8 @@ impl RootSlots {
 
 impl Node {
     fn hold_output(&self, state: &mut DecideState, id: &str, at: usize) -> Result<(), BarcaError> {
-        if let Some(outputs) = &self.outputs
+        if self.outputs_valid
+            && let Some(outputs) = &self.outputs
             && let Some(value) = outputs.get(at)?
         {
             state.sensor_outputs.insert(id.to_owned(), value);
@@ -159,7 +161,11 @@ impl Node {
         if let Some(outputs) = &self.outputs {
             barca_store::sorted_tokens::SortedTokens::build_tokens((0..self.len()).map(|at| {
                 let hash = self.hash(at)?;
-                let token = match outputs.get(at)? {
+                let token = match if self.outputs_valid {
+                    outputs.get(at)?
+                } else {
+                    None
+                } {
                     Some(output) if self.cutoff => crate::cache::cutoff_token(
                         &self.id(at)?[self.template.step_id.base.len()..],
                         &output,
@@ -314,7 +320,7 @@ fn literal_keys(values: &[barca_model::PartitionValue]) -> impl Iterator<Item = 
 /// The nodes of `plan` a prediction decides a window at a time: every node whose keys come
 /// from literal axes or `partitions_from` sources, when each of them
 ///
-/// - is an asset or a task, with literal axes or dimensions from sources;
+/// - has literal axes or dimensions from sources;
 /// - reads only unpartitioned nodes or other windowed nodes; exact display ids take
 ///   precedence over whole-input tokens, including across different domains;
 /// - is read only by such nodes and by unpartitioned ones (a `collect()`, which is hashed
@@ -373,7 +379,6 @@ pub(crate) fn plan(dag: &Dag, plan: &ExecutionPlan) -> Option<HashSet<String>> {
         };
         dims.sort_by(|a, b| a.0.cmp(&b.0));
         if (step.partition_range.is_none() && node.decl.partitions.len() != dims.len())
-            || !matches!(node.kind(), NodeKind::Asset | NodeKind::Task)
             || !step.partition_keys.is_empty()
             || !step.step_id.partition.is_empty()
         {
@@ -563,6 +568,7 @@ pub(crate) struct Streamed {
     nodes: HashMap<String, Node>,
     digests: barca_store::digest_slots::DigestSlots,
     texts: barca_store::text_slots::TextSlots,
+    polls: Vec<String>,
     positions: barca_store::bit_positions::PositionArena,
     /// A source's keys by its artifact's path.
     sources: HashMap<String, Arc<barca_store::source_index::SourceIndex>>,
@@ -601,6 +607,7 @@ impl Streamed {
             nodes: HashMap::new(),
             digests: Default::default(),
             texts: Default::default(),
+            polls: Vec::new(),
             positions: Default::default(),
             sources: HashMap::new(),
             literals: HashMap::new(),
@@ -677,6 +684,68 @@ impl Streamed {
         self.window
     }
 
+    pub(crate) fn take_polls(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.polls)
+    }
+
+    pub(crate) fn poll_step(
+        &self,
+        base: &str,
+        range: std::ops::Range<usize>,
+    ) -> Result<Option<StreamStep>, BarcaError> {
+        let node = &self.nodes[base];
+        let mut keys = Vec::new();
+        let mut hashes = HashMap::new();
+        for at in range.clone() {
+            if node.will_run.get(at)? {
+                let key = node.keys.key(at)?;
+                hashes.insert(key.display_id(base), node.hash(at)?);
+                keys.push(key);
+            }
+        }
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let mut step = node.window_step(range)?.with_keys(keys);
+        step.run_hashes = hashes;
+        Ok(Some(step))
+    }
+
+    pub(crate) fn save_polled(
+        &mut self,
+        state: &mut DecideState,
+        base: &str,
+        range: std::ops::Range<usize>,
+        failed: bool,
+    ) -> Result<(), BarcaError> {
+        let node = self.nodes.get_mut(base).expect("polled node");
+        if failed {
+            node.outputs_valid = false;
+            state.sensor_output_bases.remove(base);
+        }
+        for at in range.clone() {
+            if node.will_run.get(at)? {
+                let id = node.id(at)?;
+                if let Some(outputs) = &node.outputs {
+                    outputs.set(at, state.sensor_outputs.get(&id).map(String::as_str))?;
+                }
+                if node.outputs_valid
+                    && state.sensor_outputs.contains_key(&id)
+                    && !state.sensor_output_bases.contains(base)
+                {
+                    state.sensor_output_bases.insert(base.to_owned());
+                }
+            }
+        }
+        // Remove after all duplicate positions have saved the shared value.
+        for at in range {
+            if node.will_run.get(at)? {
+                state.sensor_outputs.remove(&node.id(at)?);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_streamed(&self, base: &str) -> bool {
         self.bases.contains(base)
     }
@@ -688,6 +757,14 @@ impl Streamed {
     /// A chunk of the node of `probe` (its step with no key) has the keys `runs` to run:
     /// what they read is needed when the phase is decided ([`Self::take_needs`]).
     pub(crate) fn runs(&mut self, probe: &StreamStep, runs: Bits) -> Result<(), BarcaError> {
+        if probe.kind == NodeKind::Sensor
+            && !self
+                .polls
+                .iter()
+                .any(|base| base == probe.step_id.base_id())
+        {
+            self.polls.push(probe.step_id.base_id().to_owned());
+        }
         if let Some(node) = self.nodes.get_mut(probe.step_id.base_id()) {
             for position in runs.iter() {
                 node.will_run.set(position?)?;
@@ -1011,6 +1088,7 @@ impl Streamed {
                 written_positions: self.positions.allocate(keys.len())?,
                 outputs,
                 cutoff: crate::cache::is_cutoff(dag, step.step_id.base_id()),
+                outputs_valid: true,
                 digests: self.digests.allocate(keys.len())?,
                 lost: self.positions.allocate(keys.len())?,
                 will_run: self.positions.allocate(keys.len())?,
@@ -1172,7 +1250,7 @@ impl Streamed {
                 self.indexed_inputs.insert(up.clone(), index);
             }
             let aligned = (!parsed.partition.is_empty()).then(|| parsed.partition.display_id(up));
-            let label = format!("input {up}");
+            let label = crate::changes::upstream_label(dag, up);
             current.remove(&label);
             if let Some(component) = self.indexed_inputs[up].component_for(aligned.as_deref())? {
                 current.insert(label, component);
@@ -1319,6 +1397,12 @@ impl Streamed {
                 };
                 if let Some(outputs) = &node.outputs {
                     outputs.set(i, state.sensor_outputs.get(&id).map(String::as_str))?;
+                    if node.template.kind == NodeKind::Sensor
+                        && state.sensor_outputs.contains_key(&id)
+                        && !state.sensor_output_bases.contains(base)
+                    {
+                        state.sensor_output_bases.insert(base.to_owned());
+                    }
                 }
                 digests.push(digest);
                 state.release_hash(&id);
@@ -1772,6 +1856,99 @@ fn note_gone(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn released_sensor_presence_is_graph_sized_and_a_poll_failure_invalidates_old_tokens() {
+        let nodes = barca_python::parse::extract_nodes(
+            r#"
+from barca import asset, sensor, partitions_from
+@asset
+def source(): return ["a", "b", "a", "c"]
+@sensor(partitions={"k": partitions_from(source)})
+def feed(k: str): return k
+"#,
+            "t.py",
+        )
+        .unwrap();
+        let dag = barca_python::link::build(&nodes).unwrap();
+        let plan = barca_compile::planner::plan_from_dag(
+            &dag,
+            &barca_compile::planner::ResourceConfig {
+                pool_size: 1,
+                concurrency_groups: HashMap::new(),
+            },
+        );
+        let step = plan
+            .phases
+            .iter()
+            .flat_map(|phase| &phase.streams)
+            .flat_map(|stream| &stream.steps)
+            .find(|step| step.step_id.base_id() == "t.py:feed")
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.json");
+        std::fs::write(&path, r#"["a","b","a","c"]"#).unwrap();
+        let outputs = HashMap::from([(
+            "t.py:source".to_owned(),
+            OutputRef {
+                path: path.display().to_string(),
+                format: "json".into(),
+                size_bytes: 17,
+                elapsed_seconds: None,
+                content_hash: None,
+            },
+        )]);
+        let mut streamed = Streamed::new(
+            super::plan(&dag, &plan).unwrap(),
+            2,
+            Arc::new(AtomicBool::new(false)),
+        );
+        streamed.expand(&dag, step, &outputs).unwrap().unwrap();
+        let base = "t.py:feed";
+        let mut state = DecideState::default();
+        let mut step = streamed.node(base).unwrap().window_step(0..4).unwrap();
+        let hash = "a".repeat(64);
+        for key in &step.partition_keys {
+            let id = key.display_id(base);
+            step.run_hashes.insert(id.clone(), hash.clone());
+            state.hold_hash(id.clone(), hash.clone());
+            state.sensor_outputs.insert(id, "old-revision".into());
+        }
+        streamed.release(&mut state, base, 0..4, &step).unwrap();
+        assert!(state.sensor_outputs.is_empty());
+        assert_eq!(state.sensor_output_bases.len(), 1);
+        assert!(crate::cache::has_sensor_output(&state, base));
+        let tokens = streamed.node(base).unwrap().token_index().unwrap();
+        assert_eq!(
+            tokens.iter().collect::<Result<Vec<_>, _>>().unwrap(),
+            vec![format!("{hash}+output:old-revision"); 3]
+        );
+        drop(tokens);
+        let mut runs = streamed.positions(4).unwrap();
+        for at in 0..4 {
+            runs.set(at).unwrap();
+        }
+        streamed.runs(&step.with_keys(Vec::new()), runs).unwrap();
+        assert_eq!(streamed.take_polls(), vec![base]);
+        state
+            .sensor_outputs
+            .insert(format!("{base}[k=a]"), "new-revision".into());
+        streamed.save_polled(&mut state, base, 0..2, false).unwrap();
+        // The poller clears all in-memory values after one failure. Old slots on disk
+        // must stop contributing too, even if a later window returns a successful value.
+        state.sensor_outputs.clear();
+        state
+            .sensor_outputs
+            .insert(format!("{base}[k=c]"), "late-revision".into());
+        streamed.save_polled(&mut state, base, 2..4, true).unwrap();
+        assert!(!crate::cache::has_sensor_output(&state, base));
+        assert!(state.sensor_outputs.is_empty());
+        let tokens = streamed.node(base).unwrap().token_index().unwrap();
+        assert_eq!(
+            tokens.iter().collect::<Result<Vec<_>, _>>().unwrap(),
+            vec![hash; 3]
+        );
+    }
+
     use super::*;
 
     #[test]

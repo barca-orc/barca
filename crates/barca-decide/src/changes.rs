@@ -27,6 +27,15 @@ use crate::cache::DecideState;
 use barca_model::dag::Dag;
 use std::collections::BTreeMap;
 
+/// The persisted explanation name for an upstream's contribution.
+pub(crate) fn upstream_label(dag: &Dag, up: &str) -> String {
+    let word = match dag.get_node(up).map(|node| node.kind()) {
+        Some(barca_model::NodeKind::Sensor) => "sensor",
+        _ => "input",
+    };
+    format!("{word} {up}")
+}
+
 /// Every component of the run hash of `display_id` (`pipeline.py:p` or `pipeline.py:p[k=a]`)
 /// as this run computed it, as a JSON object. `None` for a node not in the DAG. The upstream
 /// run hashes and sensor outputs are read from `state`, which holds them once the step is
@@ -65,11 +74,7 @@ pub(crate) fn own_components(
     for up in upstreams {
         if let Some(index) = state.whole_input(up, partition.as_deref()) {
             if let Some(component) = index.component() {
-                let word = match dag.get_node(up).map(|n| n.kind()) {
-                    Some(barca_model::NodeKind::Sensor) => "sensor",
-                    _ => "input",
-                };
-                out.insert(format!("{word} {up}"), component.to_string());
+                out.insert(upstream_label(dag, up), component.to_string());
             }
             continue;
         }
@@ -83,12 +88,8 @@ pub(crate) fn own_components(
         if tokens.is_empty() {
             continue;
         }
-        let word = match dag.get_node(up).map(|n| n.kind()) {
-            Some(barca_model::NodeKind::Sensor) => "sensor",
-            _ => "input",
-        };
         out.insert(
-            format!("{word} {up}"),
+            upstream_label(dag, up),
             barca_model::hash::short_digest(tokens.join("\n").as_bytes()),
         );
     }
