@@ -1,0 +1,9 @@
+{"framework": "barca", "keys": 50, "seconds": 0.1535, "tree_peak_pss_kib": 190313, "parent_at_peak_kib": 13174, "children_at_peak_kib": 177139}
+{"framework": "dagster", "keys": 50, "seconds": 1.1643, "tree_peak_pss_kib": 98033, "parent_at_peak_kib": 98033, "children_at_peak_kib": 0}
+{"framework": "prefect", "keys": 50, "seconds": 6.2334, "tree_peak_pss_kib": 376873, "parent_at_peak_kib": 157023, "children_at_peak_kib": 219850}
+{"framework": "barca", "keys": 500, "seconds": 0.2583, "tree_peak_pss_kib": 161150, "parent_at_peak_kib": 15928, "children_at_peak_kib": 145222}
+{"framework": "dagster", "keys": 500, "seconds": 2.7005, "tree_peak_pss_kib": 108720, "parent_at_peak_kib": 108720, "children_at_peak_kib": 0}
+{"framework": "prefect", "keys": 500, "seconds": 7.1174, "tree_peak_pss_kib": 396167, "parent_at_peak_kib": 174425, "children_at_peak_kib": 221742}
+{"framework": "barca", "keys": 5000, "seconds": 0.8886, "tree_peak_pss_kib": 207974, "parent_at_peak_kib": 45121, "children_at_peak_kib": 162853}
+{"framework": "dagster", "keys": 5000, "seconds": 24.8278, "tree_peak_pss_kib": 217496, "parent_at_peak_kib": 217496, "children_at_peak_kib": 0}
+{"framework": "prefect", "keys": 5000, "seconds": 16.5325, "tree_peak_pss_kib": 591215, "parent_at_peak_kib": 339062, "children_at_peak_kib": 252153}

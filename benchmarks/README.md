@@ -1,5 +1,7 @@
 # Benchmarks
 
+For Barca 0.60.0, see [partition runtime and RAM across frameworks](framework_partitions/0.60.0.md).
+
 Two kinds of benchmark live here:
 
 - **Framework comparisons**: the same small pipeline in barca, Dagster and Prefect (and Airflow

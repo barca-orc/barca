@@ -127,3 +127,23 @@ Each command needs a **different fresh `PROJECTS_DIR`**. The native budget check
 coordinator's self-reported high-water mark and is distinct from aggregate RSS in the table.
 `cold-probe.jsonl` records the initial probe before the cold-selection fix; final results
 use the source revision and dependency sets in `cold-environment.json`.
+
+## Barca 0.60.0 release measurements
+
+[Results and methodology](0.60.0.md) cover a 5,000-key full materialization and a
+separate hash-and-write workload with sampled process-tree PSS. For these runs use
+the published Barca 0.60.0 wheel (set `BARCA_BIN` to its installed CLI), Dagster
+1.13.32 and Prefect 3.9.6 on Python 3.13.16. With the same interpreter variables
+as above, run from the repository root on Linux:
+
+```bash
+PROJECTS_DIR="$PWD/target-local/full-060" COLD_MODE=full KEYS=5000 REPEATS=1 \
+  "$BARCA_PYTHON" benchmarks/framework_partitions/cold.py
+uv pip install --python "$BARCA_PYTHON" psutil
+PROJECTS_DIR="$PWD/target-local/pss-060" KEYS=50,500,5000 \
+  "$BARCA_PYTHON" benchmarks/framework_partitions/hash_files/measure.py
+```
+
+Create the full-run fixture parent first (`mkdir -p target-local/full-060`). Both
+commands require fresh per-case directories. PSS requires readable Linux
+`/proc/<pid>/smaps_rollup` for the runner and its descendants.

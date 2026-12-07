@@ -41,8 +41,8 @@ that nothing reruns unless its code or inputs changed, with no platform to stand
 
 ## The measurements
 
-The rest of this page is a dated measurement of one pipeline. The newest run times, measured
-with barca 0.39.4 against Dagster, Prefect and Airflow on the same machine, are in
+For a 5,000-key workload on Barca 0.60.0, see [Partition benchmarks](/comparisons/partition-benchmarks/).
+The rest of this page records an earlier two-asset comparison. Historical small-pipeline timings are in
 [Same Pipelines in Four Tools](/comparisons/framework-comparison/#run-times-nothing-cached).
 
 Last measured: 2026-10-21, with barca 0.28.0 and Dagster 1.13.26, both from PyPI with `uv`, on
