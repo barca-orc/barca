@@ -54,8 +54,8 @@ warm-up/seed treatment, sample count and concurrent load. Preserve failed sample
 ### Gates
 
 `scripts/perf-gate.py` runs in the `perf` job of CI's merge tier, so a merge group over these
-limits does not reach `main`. It runs against the wheel CI builds (the `fast` Cargo profile, no
-whole-program LTO) on a shared runner and takes a few seconds a check, the unpartitioned one
+limits does not reach `main`. It runs against the wheel CI builds (the `fast` Cargo profile in
+the merge tier and the published wheel’s `release` profile in the full tier) on a shared runner and takes a few seconds a check, the unpartitioned one
 about half a minute and the cold one about a quarter. The reference measurements of the trivial, worker start and fan-out rows are of
 2026-12-04 (Ryzen AI MAX+ 395, the `fast` wheel, Python 3.14, the gate pinned to 8 CPUs, load
 15-30); the others are as dated:
