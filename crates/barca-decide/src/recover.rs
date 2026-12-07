@@ -449,7 +449,7 @@ pub(crate) async fn predict_recomputes(
     let gone = |oref: &&OutputRef| predicted_gone(oref, layout);
     // Each lost output's path is taken as it leaves `all_outputs`: copying every path first
     // cost a string per output per phase, 200k for a 200k-key node.
-    let lost = lose(cached_steps, all_outputs, &needed, gone);
+    let lost = lose(cached_steps, all_outputs, needed, gone);
     if let Some((id, _)) = lost
         .iter()
         .find(|(id, _)| pins.get(id).is_some_and(|pin| pin.user.is_some()))
@@ -488,7 +488,7 @@ pub(crate) fn predict_lost(
     needed: &[String],
     gone: impl Fn(&&OutputRef) -> bool + Sync,
 ) -> Vec<String> {
-    lose(cached, outputs, needed, gone)
+    lose(cached, outputs, needed.to_vec(), gone)
         .into_iter()
         .map(|(id, _)| id)
         .collect()
@@ -498,44 +498,50 @@ pub(crate) fn predict_lost(
 fn lose(
     cached: &mut CachedSteps,
     outputs: &mut HashMap<String, OutputRef>,
-    needed: &[String],
+    needed: Vec<String>,
     gone: impl Fn(&&OutputRef) -> bool + Sync,
 ) -> Vec<(String, String)> {
     let mut lost: Vec<(String, String)> = Vec::new();
-    let mut needed: HashSet<String> = needed.iter().cloned().collect();
+    let mut needed: HashSet<String> = needed.into_iter().collect();
     loop {
         if needed.is_empty() {
             return lost;
         }
-        let read: Vec<&OutputRef> = outputs
+        let mut read = outputs
             .values()
-            .filter(|o| needed.contains(&o.path))
-            .collect();
-        let gone_paths: HashSet<&str> = read
-            .iter()
-            .zip(flags(&read, &gone))
-            .filter(|(_, gone)| *gone)
-            .map(|(o, _)| o.path.as_str())
-            .collect();
+            .filter(|output| needed.contains(&output.path));
+        let mut gone_paths = HashSet::new();
+        loop {
+            let batch: Vec<_> = read.by_ref().take(1024).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let missing = flags(&batch, &gone);
+            for (output, missing) in batch.into_iter().zip(missing) {
+                if missing {
+                    gone_paths.insert(output.path.as_str());
+                }
+            }
+        }
         let layer = outputs_at(&gone_paths, outputs, |_| true);
         if layer.is_empty() {
             return lost;
         }
-        let mut removed = Vec::with_capacity(layer.len());
-        for id in &layer {
-            let path = outputs.remove(id).map(|o| o.path).unwrap_or_default();
-            removed.push((id.clone(), path));
+        let recover = cached.phase_for(&layer);
+        for id in layer {
+            let output = outputs
+                .remove(&id)
+                .expect("selected from completed outputs");
+            lost.push((id, output.path));
         }
         // What the steps now due to run read is needed in turn.
-        needed = cached
-            .phase_for(&layer)
+        needed = recover
             .map(|phase| {
                 input_paths(&build_provided_inputs(&phase, outputs))
                     .into_iter()
                     .collect()
             })
             .unwrap_or_default();
-        lost.extend(removed);
     }
 }
 
