@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "graph_id": "deliveries",
+  "nodes": [
+    {
+      "id": "manifest",
+      "kind": "sensor",
+      "runtime": "python",
+      "content": {"source_file": "pipeline.py", "function_name": "manifest", "param_types": {}, "return_type": null},
+      "code_digest": "manifest-v1",
+      "output_format": "json",
+      "freshness": {"type": "Schedule", "value": "* * * * *"},
+      "schedule": {"max_failures": 3, "timeout_seconds": 30}
+    },
+    {
+      "id": "decode",
+      "kind": "asset",
+      "runtime": "python",
+      "content": {"source_file": "pipeline.py", "function_name": "decode", "param_types": {}, "return_type": "arrow"},
+      "code_digest": "decode-v1",
+      "output_format": "parquet",
+      "inputs": {"revision": {"node": "manifest", "mode": "keyed"}},
+      "partitions": {"delivery": {"type": "source", "node": "manifest"}}
+    },
+    {
+      "id": "score",
+      "kind": "asset",
+      "runtime": "duckdb",
+      "content": {"sql": "SELECT id, amount * 2 AS score FROM decoded"},
+      "output_format": "parquet",
+      "inputs": {"decoded": {"node": "decode", "format": "parquet"}},
+      "partitions": {"delivery": {"type": "inherited", "node": "decode"}},
+      "batch": {"type": "size", "size": 64}
+    },
+    {
+      "id": "summary",
+      "kind": "asset",
+      "runtime": "python",
+      "content": {"source_file": "pipeline.py", "function_name": "summary", "param_types": {}, "return_type": null},
+      "code_digest": "summary-v1",
+      "output_format": "json",
+      "inputs": {"scores": {"node": "score", "mode": "collect", "format": "parquet"}}
+    },
+    {
+      "id": "publish",
+      "kind": "task",
+      "runtime": "python",
+      "content": {"source_file": "pipeline.py", "function_name": "publish", "param_types": {}, "return_type": null},
+      "code_digest": "publish-v1",
+      "inputs": {"report": {"node": "summary"}},
+      "env": ["PUBLISH_URL"],
+      "execution": {"weight": 2, "retries": 3, "retry_backoff_seconds": 1.5, "timeout_seconds": 20}
+    }
+  ]
+}
