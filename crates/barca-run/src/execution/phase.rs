@@ -93,7 +93,8 @@ pub(super) async fn decide_phase(ctx: DecidePhase<'_>) -> Result<Phase, BarcaErr
                 decide_state.sensor_previous.insert(id, output);
             }
         }
-        let (step, decision) = decide_step(dag, policy, Some(&cache), decide_state, step).await?;
+        let (mut step, decision) =
+            decide_step(dag, policy, Some(&cache), decide_state, step).await?;
         if let Some(pin) = pin {
             // A held step can read a different version than its computed hash.
             pin.run_hashes(
@@ -249,15 +250,23 @@ pub(super) async fn decide_phase(ctx: DecidePhase<'_>) -> Result<Phase, BarcaErr
                             .iter()
                             .map(|key| key.display_id(step.step_id.base_id())),
                     );
+                    if !any_cached && missing.len() == step.run_hashes.len() {
+                        step.partition_range = None;
+                        step.partition_keys = missing;
+                        uncached_steps.push(step);
+                        continue;
+                    }
                     let mut partial = step.with_keys(missing);
-                    partial.run_hashes = partial
-                        .partition_keys
-                        .iter()
-                        .filter_map(|k| {
-                            let id = k.display_id(&step.step_id.base);
-                            step.run_hashes.get(&id).map(|h| (id, h.clone()))
-                        })
-                        .collect();
+                    for key in &partial.partition_keys {
+                        let id = key.display_id(&step.step_id.base);
+                        if let Some((id, hash)) = step.run_hashes.remove_entry(&id) {
+                            partial.run_hashes.insert(id, hash);
+                        }
+                    }
+                    step.partition_keys.retain(|key| {
+                        step.run_hashes
+                            .contains_key(&key.display_id(&step.step_id.base))
+                    });
                     uncached_steps.push(partial);
                 }
                 if any_cached {
