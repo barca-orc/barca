@@ -65,7 +65,6 @@ fn collect_outputs(
         };
         let item = coord.item(item_id);
         let node_id = item.step_id.display();
-        let artifact_val = &serde_json::to_value(artifact).unwrap_or_default();
         let planned = session
             .state
             .decide_state
@@ -73,7 +72,7 @@ fn collect_outputs(
             .contains_key(&node_id);
         let oref = session.state.results.record_output(
             &node_id,
-            artifact_val,
+            artifact,
             item.attempts,
             planned,
             !others.contains(node_id.as_str()),

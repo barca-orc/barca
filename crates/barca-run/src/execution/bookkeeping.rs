@@ -157,7 +157,7 @@ impl RunResults {
     pub(super) fn record_output(
         &mut self,
         node_id: &str,
-        artifact_val: &serde_json::Value,
+        artifact: &barca_proc::protocol::ArtifactRef,
         attempts: u32,
         planned: bool,
         here: bool,
@@ -181,56 +181,39 @@ impl RunResults {
         if here {
             self.note_attempts(&id, attempts);
         }
-        self.record_batch_call(node_id, artifact_val);
-        if let Some(observation) = artifact_val.get("source_observation") {
+        self.record_batch_call(node_id, artifact);
+        if let Some(observation) = &artifact.source_observation {
             self.observations
                 .insert(node_id.to_string(), observation.clone());
         }
         let oref = OutputRef {
-            path: artifact_val
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            format: artifact_val
-                .get("format")
-                .and_then(|v| v.as_str())
-                .unwrap_or("json")
-                .to_string(),
-            size_bytes: artifact_val
-                .get("size_bytes")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            elapsed_seconds: artifact_val.get("elapsed_seconds").and_then(|v| v.as_f64()),
-            content_hash: artifact_val
-                .get("content_hash")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
+            path: artifact.path.clone(),
+            format: artifact.format.clone(),
+            size_bytes: artifact.size_bytes,
+            elapsed_seconds: artifact.elapsed_seconds,
+            content_hash: artifact.content_hash.clone(),
         };
-        if let Some(sinks) = artifact_val.get("sinks").and_then(|v| v.as_array())
-            && !sinks.is_empty()
-        {
+        if !artifact.sinks.is_empty() {
             self.sinks.insert(
                 node_id.to_string(),
-                serde_json::Value::from(sinks.clone()).to_string(),
+                serde_json::to_value(&artifact.sinks)
+                    .expect("sink outcomes serialize")
+                    .to_string(),
             );
         }
-        let cpu = artifact_val.get("cpu_seconds").and_then(|v| v.as_f64());
-        let rss = artifact_val.get("max_rss_bytes").and_then(|v| v.as_u64());
+        let cpu = artifact.cpu_seconds;
+        let rss = artifact.max_rss_bytes;
         if keep && (cpu.is_some() || rss.is_some()) {
             self.timings.insert(node_id.to_string(), (cpu, rss));
         }
-        if keep && let Some(rows) = artifact_val.get("rows").and_then(|v| v.as_u64()) {
+        if keep && let Some(rows) = artifact.rows {
             self.rows.insert(node_id.to_string(), rows);
         }
-        if let Some(seconds) = artifact_val.get("sink_seconds").and_then(|v| v.as_f64()) {
+        if let Some(seconds) = artifact.sink_seconds {
             self.sink_seconds.insert(node_id.to_string(), seconds);
         }
         if self.keep_evidence
-            && let (Some(finished), Some(wall)) = (
-                artifact_val.get("finished_at").and_then(|v| v.as_f64()),
-                artifact_val.get("wall_seconds").and_then(|v| v.as_f64()),
-            )
+            && let (Some(finished), Some(wall)) = (artifact.finished_at, artifact.wall_seconds)
         {
             self.clocks.insert(node_id.to_string(), (finished, wall));
         }
@@ -308,20 +291,15 @@ impl RunResults {
 
     /// Add a written key of a batched call to its node's totals. The call's own phases come
     /// once, on the first key it wrote, so that key also counts the call.
-    fn record_batch_call(&mut self, node_id: &str, artifact_val: &serde_json::Value) {
-        if artifact_val.get("batch").is_none() {
+    fn record_batch_call(&mut self, node_id: &str, artifact: &barca_proc::protocol::ArtifactRef) {
+        if artifact.batch.is_none() {
             return;
         }
         let base = barca_model::StepId::parse(node_id).base_id().to_string();
         let total = self.batch_execution.entry(base).or_default();
         total.keys += 1;
-        total.write_seconds += artifact_val
-            .get("write_seconds")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let Some(phases) = artifact_val.get("batch_phases").and_then(|v| {
-            serde_json::from_value::<barca_proc::protocol::BatchPhases>(v.clone()).ok()
-        }) else {
+        total.write_seconds += artifact.write_seconds.unwrap_or(0.0);
+        let Some(phases) = artifact.batch_phases.as_ref() else {
             return;
         };
         total.calls += 1;
@@ -545,7 +523,7 @@ mod sink_tests {
         let mut results = RunResults::default();
         results.record_output(
             "p.py:scored[r=r1]",
-            &serde_json::json!({
+            &serde_json::from_value(serde_json::json!({
                 "path": "/a/r1.parquet",
                 "format": "parquet",
                 "size_bytes": 10,
@@ -558,7 +536,8 @@ mod sink_tests {
                      "seconds": 0.25, "size_bytes": 3,
                      "publish": {"kind": "file", "staged": "/s/file-1.json"}},
                 ],
-            }),
+            }))
+            .unwrap(),
             1,
             true,
             true,
