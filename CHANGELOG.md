@@ -33,6 +33,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Performance
 
+- Workers drop cached artifact values and keyed-source snapshots at 2 GB of resident memory.
+  Local runs spill finished partition references after their readers finish and can stream
+  those references from disk when reporting a target (#655).
+
 - Skip returned-artifact recovery scans on local runs with no cached results. Checking
   whether a Manual node is stale copies only its direct inputs’ output revisions (#655).
 

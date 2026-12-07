@@ -427,6 +427,13 @@ barca doctor pipeline.py
 
 ## Memory: estimates and a budget
 
+A worker uses a soft 2 GB process budget for its optional caches. At a step or batched call
+boundary, a worker at or above the threshold drops cached artifact values and keyed-source
+snapshots. Later reads can load the same artifacts from disk or the configured store. On Linux
+a worker can resume caching when its next step starts below the threshold. On platforms with
+only a lifetime peak, it conservatively leaves caching disabled after crossing the threshold.
+An active step can use more memory for its inputs, computation, and result.
+
 Experimental (#1152). Every step a worker runs reports its peak resident memory, the worker's
 own baseline (Python, imports, a DuckDB connection) included. From those peaks barca keeps a
 **memory estimate** per node, and per partition key: the first peak, then a higher peak at
