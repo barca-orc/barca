@@ -458,6 +458,19 @@ impl DecideState {
         (self.expected_steps, self.will_run)
     }
 
+    /// Drop the expanded membership and refresh propagation evidence after the last
+    /// execution decision. Terminal recording still reads hashes and input components.
+    pub fn finish_decisions(&mut self) {
+        self.expected_steps.clear();
+        self.refreshed_ids = Default::default();
+        self.cascade_roots = Default::default();
+        self.stale_cached = Default::default();
+        self.pinned = Default::default();
+        self.partition_pins = None;
+        self.sensor_previous = Default::default();
+        self.read_sensors = Default::default();
+    }
+
     /// Consume a finished run's decisions, keeping only the hashes protected during GC.
     pub fn into_run_hashes(self) -> HashMap<String, String> {
         self.run_hashes

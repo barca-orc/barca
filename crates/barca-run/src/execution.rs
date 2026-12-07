@@ -313,6 +313,7 @@ async fn execute_started(
     drive_phases(&mut session).await?;
     // Recovery has finished, including checks of the artifacts returned to the caller.
     session.state.cached_steps = Default::default();
+    session.state.decide_state.finish_decisions();
     session.state.timed_to = session.started.trace.start.elapsed().as_secs_f64();
     session.state.timings.steps_seconds = session.state.timed_to - opened;
     if request.options.host.shared_capacity().is_some() {
