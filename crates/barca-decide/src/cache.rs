@@ -442,14 +442,7 @@ impl DecideState {
         hash: String,
         content: Option<&String>,
     ) {
-        let phase = Phase {
-            reason: barca_compile::planner::PhaseReason::Initial,
-            streams: vec![barca_compile::planner::WorkerStream {
-                stream_id: "fresh".into(),
-                steps: vec![step.clone()],
-            }],
-        };
-        self.register_phase(&phase);
+        self.register_steps(std::iter::once(step));
         self.run_hashes.insert(id.to_owned(), hash);
         record_output(dag, self, id, content);
     }
@@ -588,7 +581,14 @@ impl DecideState {
     }
 
     pub fn register_phase(&mut self, phase: &Phase) {
-        for step in phase.streams.iter().flat_map(|stream| &stream.steps) {
+        self.register_steps(phase.streams.iter().flat_map(|stream| &stream.steps));
+    }
+
+    pub(crate) fn register_steps<'a>(
+        &mut self,
+        steps: impl Iterator<Item = &'a barca_compile::planner::StreamStep>,
+    ) {
+        for step in steps {
             if !step.pending_partitions.is_empty() {
                 continue;
             }

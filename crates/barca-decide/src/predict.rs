@@ -1476,21 +1476,12 @@ async fn predict_streamed_with(
     }
     let items = streamed.order(ctx.dag, ready, &expanded, ctx.pool_size)?;
     // The steps planned with their keys are registered as an expanded phase's are.
-    let planned: Vec<barca_compile::planner::StreamStep> = items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Step(step) => Some((*step).clone()),
-            Item::Chunk { .. } => None,
-        })
-        .collect();
-    streamed.hold_all(ctx.state, planned.iter())?;
-    ctx.state.register_phase(&Phase {
-        reason: ready.reason.clone(),
-        streams: vec![barca_compile::planner::WorkerStream {
-            stream_id: "planned".to_string(),
-            steps: planned,
-        }],
+    let planned = items.iter().filter_map(|item| match item {
+        Item::Step(step) => Some(*step),
+        Item::Chunk { .. } => None,
     });
+    streamed.hold_all(ctx.state, planned.clone())?;
+    ctx.state.register_steps(planned);
     let mut to_run = Vec::new();
     for item in &items {
         match item {
