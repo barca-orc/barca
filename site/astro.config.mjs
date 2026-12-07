@@ -145,6 +145,7 @@ addEventListener('hashchange', markSection);`,
           items: [
             { slug: 'philosophy' },
             { slug: 'comparisons' },
+            { slug: 'comparisons/partition-benchmarks' },
             { slug: 'comparisons/framework-comparison' },
             { slug: 'comparisons/dagster' },
             { slug: 'comparisons/prefect' },

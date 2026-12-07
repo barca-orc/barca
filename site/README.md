@@ -24,7 +24,7 @@ npm run deploy    # build and wrangler deploy (production Worker + barca.sh rout
 points assets at `dist/client` after `astro build`. `.github/workflows/site.yml` deploys it, with the `CLOUDFLARE_API_TOKEN` and
 `CLOUDFLARE_ACCOUNT_ID` secrets:
 
-- a commit on `main` that changes `site/` or `CHANGELOG.md` runs `wrangler deploy`, so barca.sh
+- a commit on `main` that changes `site/`, `CHANGELOG.md` or the imported [partition benchmark report](../benchmarks/framework_partitions/0.60.0.md) runs `wrangler deploy`, so barca.sh
   serves main a few minutes after a merge;
 - a pull request from a branch of this repository that changes them uploads a preview version
   (`wrangler versions upload --preview-alias <branch>`) at

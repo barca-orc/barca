@@ -19,6 +19,11 @@ export const latest = versions[0];
 
 ## Highlights
 
+**0.60.0 (2026-12-07).** Store-backed environments now pack confirmed local copies of
+small results by default. Workers drop cached values at 2 GB of resident memory, and
+local runs can spill finished partition references to disk. See [disk use](/reference/disk/#small-results-are-packed)
+and the [partition benchmarks](/comparisons/partition-benchmarks/).
+
 **0.43.0 (2026-11-16).** The web UI opens on what is wrong and where: a health map of the
 project or group beside its causes, biggest first, with one health per node (`failing`,
 `blocked`, `suspect data`, `behind`, `waiting`) counted the same everywhere. barca records row

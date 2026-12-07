@@ -3,7 +3,9 @@ title: "Same Pipelines in Four Tools"
 description: The same small pipelines written for barca, Dagster, Prefect and Airflow, a feature list, and run times measured with barca 0.39.4 on 2026-11-04 and Dagster 1.13.26, Prefect 3.9.0 and Airflow 3.3.2 on 2026-10-21.
 ---
 
-Run times last measured: barca 0.39.4 (the PyPI wheel, Python 3.14) on 2026-11-04; Dagster
+For measurements on Barca 0.60.0, see [Partition benchmarks](/comparisons/partition-benchmarks/).
+
+The small-pipeline timings on this page use barca 0.39.4 (the PyPI wheel, Python 3.14) on 2026-11-04; Dagster
 1.13.26, Prefect 3.9.0 and Airflow 3.3.2 (Python 3.13) on 2026-10-21, on the same Linux machine
 (AMD Ryzen AI MAX+ 395) with the same pinning and worker counts. The setup, commands, spread and load are in
 [`benchmarks/RESULTS.md`](https://github.com/barca-orc/barca/blob/main/benchmarks/RESULTS.md).

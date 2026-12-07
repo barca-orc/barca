@@ -1,0 +1,3 @@
+{"framework": "barca", "keys": 5000, "case": "cold_full", "sample": 2, "seconds": 1.8564, "process_tree_peak_rss_kib": 170804, "calls": 10001, "native_peak_kib": 66796, "native_cpu_ms": 1307.499}
+{"framework": "dagster", "keys": 5000, "case": "cold_full", "sample": 2, "seconds": 440.2168, "process_tree_peak_rss_kib": 240520, "calls": 10001}
+{"framework": "prefect", "keys": 5000, "case": "cold_full", "sample": 2, "seconds": 32.3121, "process_tree_peak_rss_kib": 591536, "calls": 10001}

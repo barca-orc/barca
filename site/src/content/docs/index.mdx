@@ -40,24 +40,12 @@ hero:
 
 import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-<div class="stat-strip">
-  <a href="/comparisons/dagster/">
-    <strong>1</strong>
-    <span>package to install. Dagster installs 48</span>
-  </a>
-  <a href="/comparisons/framework-comparison/#run-times-nothing-cached">
-    <strong>45 ms</strong>
-    <span>to run a one-asset pipeline, nothing cached. Dagster takes 1.07 s</span>
-  </a>
-  <a href="/comparisons/framework-comparison/#run-times-nothing-cached">
-    <strong>118 ms</strong>
-    <span>for a chain of 100 assets. Dagster takes 1.88 s</span>
-  </a>
-</div>
-<p class="stat-note">
-  Measured against Dagster 1.13.26 on one Linux machine
-  ([method, versions and raw numbers](/comparisons/framework-comparison/#run-times-nothing-cached)).
-</p>
+## Partition performance
+
+On a local 5,000-key full materialization, Barca 0.60.0 ran two functions per key
+and a source poll in 1.86 seconds. See the
+[partition benchmarks](/comparisons/partition-benchmarks/) for the Dagster and Prefect
+runs, memory measurements, and exact workloads.
 
 ## Install
 

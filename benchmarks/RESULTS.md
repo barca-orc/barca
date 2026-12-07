@@ -1,15 +1,21 @@
 # Benchmark results
 
-Every number here was measured on 2026-12-03, on one machine, from two builds of main:
+## Barca 0.60.0
+
+[Partition benchmarks for Barca, Dagster and Prefect](framework_partitions/0.60.0.md)
+covers the December 7 measurements of 5,000-key runtime and process-tree memory.
+
+## December 3 baseline
+
+The original baseline was measured on 2026-12-03, on one machine, from two builds of main:
 
 - **`815e79b5`** (0.52.0 plus #1217), where the pass started and where most of it was taken:
   every section below unless it says 0.54.0.
 - **0.54.0** (`593324a0`), which main reached during the pass (#1221 artifact directories,
   #1222 and #1226 steps across phases, #1227 the end of a run with a store). The scale suite,
   the fixed-cost comparison and the merge gate were run again on it:
-  [0.54.0 against `815e79b5`](#0540-against-815e79b5) has both builds side by side, and is the
-  place to read what is true of main now. The framework comparison and the other harnesses
-  were not repeated on 0.54.0.
+  [0.54.0 against `815e79b5`](#0540-against-815e79b5) has both builds side by side. The framework
+  comparison and the other harnesses were not repeated on 0.54.0.
 
 Both are `maturin develop --uv --release` (the release profile, fat LTO: what wheels ship).
 "0.39.4", "0.51.1" and "0.52.0" in a comparison are the PyPI wheels of those versions.
