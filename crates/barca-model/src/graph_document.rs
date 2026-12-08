@@ -1,6 +1,7 @@
 //! Versioned JSON input for the shared DAG. Runtime payloads are carried verbatim.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use petgraph::{algo::toposort, graph::DiGraph};
 use serde::Deserialize;
@@ -189,47 +190,100 @@ pub struct ParsedDocument {
 }
 
 pub fn parse_document(text: &str) -> Result<ParsedDocument, GraphDocumentError> {
-    let envelope: Envelope<'_> = serde_json::from_str(text)?;
-    if envelope.schema_version != 1 {
-        return Err(GraphDocumentError::UnsupportedVersion(
-            envelope.schema_version,
-        ));
+    let source = DocumentSource::parse(text)?;
+    let graph_id = source.graph_id.clone();
+    let dag = link_documents([source])?;
+    Ok(ParsedDocument { graph_id, dag })
+}
+
+/// Parsed declarations. References resolve only when all contributions are available.
+pub struct DocumentSource {
+    graph_id: String,
+    nodes: BTreeMap<String, Node>,
+    groups: Vec<crate::ir::NodeGroup>,
+}
+
+impl DocumentSource {
+    pub fn graph_id(&self) -> &str {
+        &self.graph_id
     }
-    if envelope.graph_id.trim().is_empty() {
-        return Err(invalid("graph_id", "expected a nonempty graph ID"));
-    }
-    let raw_nodes: Vec<&RawValue> = serde_json::from_str(envelope.nodes.get())?;
-    let mut nodes = BTreeMap::new();
-    for (i, raw) in raw_nodes.into_iter().enumerate() {
-        #[derive(Deserialize)]
-        struct Label {
-            id: Option<String>,
-        }
-        let node: Node = serde_json::from_str(raw.get()).map_err(|err| {
-            let label = serde_json::from_str::<Label>(raw.get())
-                .ok()
-                .and_then(|label| label.id);
-            invalid(
-                label.map_or_else(|| format!("nodes[{i}]"), |id| format!("node '{id}'")),
-                err.to_string(),
-            )
-        })?;
-        node.validate()?;
-        let id = node.id.clone();
-        if nodes.insert(id.clone(), node).is_some() {
-            return Err(invalid(
-                format!("nodes[{i}].id"),
-                format!("duplicate node ID '{id}'"),
+
+    pub fn parse(text: &str) -> Result<Self, GraphDocumentError> {
+        let envelope: Envelope<'_> = serde_json::from_str(text)?;
+        if envelope.schema_version != 1 {
+            return Err(GraphDocumentError::UnsupportedVersion(
+                envelope.schema_version,
             ));
         }
+        if envelope.graph_id.trim().is_empty() {
+            return Err(invalid("graph_id", "expected a nonempty graph ID"));
+        }
+        let raw_nodes: Vec<&RawValue> = serde_json::from_str(envelope.nodes.get())?;
+        let mut nodes = BTreeMap::new();
+        for (i, raw) in raw_nodes.into_iter().enumerate() {
+            #[derive(Deserialize)]
+            struct Label {
+                id: Option<String>,
+            }
+            let node: Node = serde_json::from_str(raw.get()).map_err(|err| {
+                let label = serde_json::from_str::<Label>(raw.get())
+                    .ok()
+                    .and_then(|label| label.id);
+                invalid(
+                    label.map_or_else(|| format!("nodes[{i}]"), |id| format!("node '{id}'")),
+                    err.to_string(),
+                )
+            })?;
+            node.validate()?;
+            let id = node.id.clone();
+            if nodes.insert(id.clone(), node).is_some() {
+                return Err(invalid(
+                    format!("nodes[{i}].id"),
+                    format!("duplicate node ID '{id}'"),
+                ));
+            }
+        }
+        Ok(Self {
+            graph_id: envelope.graph_id,
+            nodes,
+            groups: envelope.groups,
+        })
     }
-    validate_groups(&envelope.groups, &nodes)?;
-    let mut dag = compile(&envelope.graph_id, nodes.into_values().collect())?;
-    dag.groups = envelope.groups;
-    Ok(ParsedDocument {
-        graph_id: envelope.graph_id,
-        dag,
-    })
+}
+
+/// Link the complete candidate set in one namespace. Each node retains the
+/// fingerprint domain of its owner, independent of the other submissions.
+pub fn link_documents(
+    sources: impl IntoIterator<Item = DocumentSource>,
+) -> Result<Dag, GraphDocumentError> {
+    let mut owners = BTreeMap::new();
+    let mut nodes = BTreeMap::new();
+    let mut groups = Vec::new();
+    let mut source_ids = HashSet::new();
+    for source in sources {
+        let owner: Arc<str> = source.graph_id.into();
+        if !source_ids.insert(owner.clone()) {
+            return Err(invalid(
+                "graph_id",
+                format!("duplicate contribution '{owner}'"),
+            ));
+        }
+        for (id, node) in source.nodes {
+            if let Some(previous) = owners.insert(id.clone(), owner.clone()) {
+                return Err(invalid(
+                    "nodes.id",
+                    format!("node '{id}' belongs to both '{previous}' and '{owner}'"),
+                ));
+            }
+            nodes.insert(id, node);
+        }
+        groups.extend(source.groups);
+    }
+    groups.sort_by(|a, b| a.id.cmp(&b.id));
+    validate_groups(&groups, &nodes)?;
+    let mut dag = compile(&owners, nodes.into_values().collect())?;
+    dag.groups = groups;
+    Ok(dag)
 }
 
 /// Assign entry/exit positions in the membership forest. Descendant checks are then
@@ -299,7 +353,10 @@ fn validate_groups(
     Ok(())
 }
 
-fn compile(graph_id: &str, nodes: Vec<Node>) -> Result<Dag, GraphDocumentError> {
+fn compile(
+    owners: &BTreeMap<String, Arc<str>>,
+    nodes: Vec<Node>,
+) -> Result<Dag, GraphDocumentError> {
     // Check references and cycles before resolving inherited dimensions. Topological order
     // here is for resolution only. The final DAG keeps the canonical node-ID order.
     let mut dependencies = DiGraph::<&str, ()>::new();
@@ -406,7 +463,7 @@ fn compile(graph_id: &str, nodes: Vec<Node>) -> Result<Dag, GraphDocumentError> 
             }
         }
         parts.nodes.push(node.to_dag_node(
-            graph_id,
+            &owners[&node.id],
             specs,
             std::mem::take(&mut inherited_dims[i]),
             direct,

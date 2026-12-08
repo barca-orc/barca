@@ -237,3 +237,32 @@ fn nested_groups_round_trip_with_the_graph_identity() {
     doc["groups"][1]["members"] = json!(["outer"]);
     assert!(parse(&doc).unwrap_err().to_string().contains("cycle"));
 }
+
+#[test]
+fn source_boundaries_preserve_named_inputs_and_scope_definition_identity() {
+    let fixture = fixture();
+    let nodes = fixture["nodes"].as_array().unwrap();
+    let make = |id, nodes: &[Value]| {
+        DocumentSource::parse(
+            &json!({
+                "schema_version":1, "graph_id":id, "nodes":nodes
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let isolated = link_documents([make("ingest", &nodes[..2])]).unwrap();
+    let combined =
+        link_documents([make("reports", &nodes[2..]), make("ingest", &nodes[..2])]).unwrap();
+    assert_eq!(combined.node_count(), 5);
+    assert_eq!(
+        combined.get_node("score").unwrap().resolved_inputs["decoded"],
+        "decode"
+    );
+    assert_eq!(
+        combined.get_node("decode").unwrap().fingerprint,
+        isolated.get_node("decode").unwrap().fingerprint
+    );
+    assert!(link_documents([make("reports", &nodes[2..])]).is_err());
+    assert!(link_documents([make("ingest", &nodes[..2]), make("other", &nodes[..2])]).is_err());
+}
