@@ -52,23 +52,42 @@ pub(crate) fn plan_selected(
         concurrency_groups: HashMap::new(),
     };
     let mut plan = planner::plan_from_dag_narrowed(dag, &config, partition);
+    let selection = narrow_plan(dag, partition, &[], &mut plan)?;
+    Ok(render_plan(dag, sizing, &plan, selection))
+}
+
+pub(crate) fn narrow_plan(
+    dag: &crate::dag::Dag,
+    partition: Option<&crate::selection::PartitionSelection>,
+    target_ids: &[&str],
+    plan: &mut planner::ExecutionPlan,
+) -> Result<Option<barca_model::reports::PartitionSelectionReport>, BarcaError> {
     let narrowing = match partition {
-        Some(selection) => Some(selection.apply(dag, &mut plan, &[])?),
+        Some(selection) => Some(selection.apply(dag, plan, target_ids)?),
         None => None,
     };
     if let Some(note) = narrowing.as_ref().and_then(|n| n.note()) {
         crate::errln!("{note}");
     }
 
-    let warnings = crate::warnings::for_plan(dag, &plan);
-    Ok(PlanResult {
+    Ok(narrowing.map(|n| n.report()))
+}
+
+pub(crate) fn render_plan(
+    dag: &crate::dag::Dag,
+    sizing: crate::sizing::Sizing,
+    plan: &planner::ExecutionPlan,
+    partition_selection: Option<barca_model::reports::PartitionSelectionReport>,
+) -> PlanResult {
+    let warnings = crate::warnings::for_plan(dag, plan);
+    PlanResult {
         plan_version: crate::results::PLAN_VERSION,
         warnings,
-        pool_size,
+        pool_size: sizing.pool_size,
         pool_source: sizing.pool_source.to_string(),
         capacity: sizing.capacity,
         capacity_source: sizing.capacity_source.to_string(),
-        weights: crate::sizing::planned_weights(&plan),
+        weights: crate::sizing::planned_weights(plan),
         total_steps: plan.total_steps,
         phases: plan
             .phases
@@ -85,8 +104,8 @@ pub(crate) fn plan_selected(
                     .collect(),
             })
             .collect(),
-        partition_selection: narrowing.map(|n| n.report()),
-    })
+        partition_selection,
+    }
 }
 
 // ─── the metadata DB ──────────────────────────────────────────────────────────

@@ -24,6 +24,7 @@ pub(crate) use serve::*;
 mod state;
 pub(crate) use state::*;
 mod get;
+mod graph;
 pub(crate) use get::*;
 pub(crate) mod pin;
 mod run;
@@ -232,6 +233,7 @@ pub(crate) async fn perform(
             )
             .await
         }
+        Request::Graph(graph) => graph::perform(graph, &python).await.map_err(engine),
         Request::Plan(plan) => plan_cmd(plan.files, &python, plan.partition)
             .await
             .map_err(engine),

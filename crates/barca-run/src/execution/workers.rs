@@ -10,7 +10,7 @@ pub(super) const RUNTIMES: [&str; 1] = [barca_engine::runtime::python::RUNTIME];
 
 /// Refuse a plan with a step of a runtime the run will not have: a usage error (exit 2),
 /// since running the same graph again cannot succeed with this barca.
-pub(super) fn refuse_other_runtimes(exec_plan: &ExecutionPlan) -> Result<(), BarcaError> {
+pub fn refuse_other_runtimes(exec_plan: &ExecutionPlan) -> Result<(), BarcaError> {
     barca_engine::runtime::refuse_unregistered(
         &RUNTIMES,
         exec_plan

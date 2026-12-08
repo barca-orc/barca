@@ -55,6 +55,7 @@ pub(crate) enum Request {
     Gc(GcRequest),
     Doctor(DoctorRequest),
     Plan(PlanRequest),
+    Graph(GraphRequest),
     State(StateRequest),
     Serve(ServeArgs),
 }
@@ -256,6 +257,14 @@ pub(crate) struct DoctorRequest {
     pub(crate) json: bool,
     pub(crate) env: Option<String>,
     pub(crate) server: ServerFlags,
+}
+
+/// A local graph document with a separate target and key request.
+pub(crate) struct GraphRequest {
+    pub(crate) source: PathBuf,
+    pub(crate) targets: Vec<String>,
+    pub(crate) partition: Option<PartitionSelection>,
+    pub(crate) plan: bool,
 }
 
 /// `barca plan`.
@@ -506,6 +515,17 @@ impl Request {
                 json: is_json(format),
                 env,
                 server: ServerFlags { server, local },
+            }),
+            Cli::Graph {
+                source,
+                targets,
+                partition,
+                plan,
+            } => Request::Graph(GraphRequest {
+                source,
+                targets,
+                partition: parse_partition(partition.as_deref())?,
+                plan,
             }),
             Cli::Plan {
                 files, partition, ..

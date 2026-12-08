@@ -21,6 +21,7 @@ pub mod dag_error;
 pub mod envdeps;
 #[doc(hidden)]
 pub mod events;
+pub mod graph_document;
 pub mod hash;
 pub mod ir;
 pub mod jsonlog;

@@ -40,6 +40,13 @@ const SITE_PAGES: &[SitePage] = &[
                       barca.toml, and node ids.",
     },
     SitePage {
+        topic: "graph",
+        file: "graph.md",
+        slug: "reference/cli/graph",
+        title: "barca graph",
+        description: "Plan or run a local experimental JSON graph document.",
+    },
+    SitePage {
         topic: "doctor",
         file: "doctor.md",
         slug: "reference/cli/doctor",

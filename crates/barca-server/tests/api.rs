@@ -2498,3 +2498,63 @@ async fn a_kept_state_shows_a_new_run_and_an_edit_at_once() {
     assert_eq!(cache_state(&nodes, "second"), "stale", "{nodes}");
     assert_eq!(cache_state(&nodes, "first"), "cached");
 }
+
+#[tokio::test]
+async fn dynamic_graph_survives_restart_and_read_only_refuses_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = include_str!("../../barca-model/src/graph_document/fixture.json");
+    let post = || {
+        Request::post("/dynamic")
+            .header("content-type", "application/json")
+            .body(Body::from(doc))
+            .unwrap()
+    };
+    let result = app(isolated_config(dir.path(), false))
+        .oneshot(post())
+        .await
+        .unwrap();
+    assert_eq!(result.status(), StatusCode::CREATED);
+    let receipt = body_json(result).await;
+    assert_eq!(receipt["graph_id"], "deliveries");
+    assert_eq!(receipt["nodes"], 5);
+    let reader = app(isolated_config(dir.path(), true));
+    assert_eq!(
+        reader.clone().oneshot(post()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let req = Request::get(format!(
+        "/dynamic/{}",
+        receipt["revision"].as_str().unwrap()
+    ))
+    .body(Body::empty())
+    .unwrap();
+    let result = reader.oneshot(req).await.unwrap();
+    assert_eq!(result.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(result.into_body(), doc.len())
+            .await
+            .unwrap(),
+        doc
+    );
+}
+
+#[tokio::test]
+async fn dynamic_accepts_a_hundred_thousand_partition_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = serde_json::json!({
+        "schema_version": 1, "graph_id": "inventory",
+        "nodes": [{"id":"score", "kind":"asset", "runtime":"custom",
+                   "content":{"operation":"score"}, "partitions":{"delivery":{
+                       "type":"static", "values": (0..100_000).collect::<Vec<_>>()
+                   }}}]
+    });
+    let request = Request::post("/dynamic")
+        .header("content-type", "application/json")
+        .body(Body::from(doc.to_string()))
+        .unwrap();
+    let result = app(isolated_config(dir.path(), false))
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(result.status(), StatusCode::CREATED);
+}

@@ -11,6 +11,7 @@ fn local_commands_refuse_server_and_local() {
         "barca serve p.py --server",
         "barca plan --server=http://h",
         "barca plan p.py --local",
+        "barca graph g.json node --server",
         "barca docs --server",
         "barca version --server",
     ] {
@@ -132,6 +133,7 @@ fn sample(route: &Route) -> Vec<String> {
         ("stats" | "unpin" | "run" | "resume", _) => "node",
         ("cancel", _) => "r1",
         ("sql", _) => "select",
+        ("graph", _) => "g.json node",
         ("tokens", _) => "bootstrap",
         ("state", _) => "backups",
         _ => "",

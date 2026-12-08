@@ -86,6 +86,7 @@ const LAYERS: &[(Layer, &[&str])] = &[
         Layer::Routes,
         &[
             "asset_pauses",
+            "dynamic",
             "assets",
             "fallback",
             "gc",

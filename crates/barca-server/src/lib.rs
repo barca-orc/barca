@@ -20,6 +20,7 @@ pub mod auth;
 mod auth_http;
 mod cached;
 mod config;
+mod dynamic;
 mod error;
 mod fallback;
 mod gc;

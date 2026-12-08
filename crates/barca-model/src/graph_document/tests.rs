@@ -1,0 +1,239 @@
+use super::*;
+
+const FIXTURE: &str = include_str!("fixture.json");
+
+fn fixture() -> Value {
+    serde_json::from_str(FIXTURE).unwrap()
+}
+
+fn parse(value: &Value) -> Result<Dag, GraphDocumentError> {
+    parse_json(&value.to_string())
+}
+
+#[test]
+fn lowers_keyed_inherited_collected_and_whole_mapping_bindings() {
+    let mut document = fixture();
+    document["nodes"].as_array_mut().unwrap().push(json!({
+        "id": "audit", "kind": "asset", "runtime": "python", "content": {},
+        "inputs": {"mapping": {"node": "manifest"}}
+    }));
+    let dag = parse(&document).unwrap();
+    let manifest = dag.get_node("manifest").unwrap();
+    assert_eq!(manifest.kind(), NodeKind::Sensor);
+    assert_eq!(manifest.decl.max_failures, Some(3));
+
+    let decode = dag.get_node("decode").unwrap();
+    assert_eq!(decode.resolved_inputs["revision"], "manifest");
+    assert_eq!(dag.partition_sources("decode"), ["manifest"]);
+    assert!(decode.decl.inherited_partitions.is_empty());
+
+    let score = dag.get_node("score").unwrap();
+    assert_eq!(score.resolved_inputs["decoded"], "decode");
+    assert_eq!(score.decl.partitions, decode.decl.partitions);
+    assert_eq!(score.decl.inherited_partitions, ["delivery"]);
+    assert_eq!(dag.partition_sources("score"), ["manifest"]);
+    assert_eq!(score.decl.batch, Some(BatchSpec::Size { size: 64 }));
+    assert_eq!(score.invoke.runtime, "duckdb");
+    assert_eq!(score.invoke.content, document["nodes"][2]["content"]);
+
+    let summary = dag.get_node("summary").unwrap();
+    assert_eq!(summary.resolved_collected["scores"], "score");
+    assert!(summary.resolved_inputs.is_empty());
+    assert!(
+        dag.to_parts()
+            .edges
+            .iter()
+            .any(|edge| edge.kind == EdgeKind::Collect)
+    );
+
+    let publish = dag.get_node("publish").unwrap();
+    assert_eq!(publish.kind(), NodeKind::Task);
+    assert_eq!(publish.decl.retries, 3);
+    assert_eq!(publish.decl.env, ["PUBLISH_URL"]);
+    assert_eq!(publish.decl.weight, 2);
+
+    let audit = dag.get_node("audit").unwrap();
+    assert_eq!(audit.resolved_inputs["mapping"], "manifest");
+    assert!(dag.partition_sources("audit").is_empty());
+}
+
+#[test]
+fn preserves_distinct_axes_and_source_edges() {
+    let mut document = fixture();
+    let nodes = document["nodes"].as_array_mut().unwrap();
+    nodes.truncate(2);
+    nodes.push(json!({
+        "id": "regions", "kind": "asset", "runtime": "python", "content": {},
+        "output_format": "json"
+    }));
+    nodes[1]["partitions"]["region"] = json!({"type":"source", "node":"regions"});
+    let dag = parse(&document).unwrap();
+    let decode = dag.get_node("decode").unwrap();
+    assert_eq!(decode.decl.partitions.len(), 2);
+    assert_eq!(dag.partition_sources("decode").len(), 2);
+
+    document["nodes"][1]["partitions"] = json!({
+        "month": {"type":"static", "values":["jan","feb"]},
+        "tier": {"type":"static", "values":[1,2]}
+    });
+    document["nodes"][1]["inputs"] = json!({});
+    assert_eq!(
+        parse(&document)
+            .unwrap()
+            .get_node("decode")
+            .unwrap()
+            .decl
+            .partitions
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn fingerprints_ignore_reordering_and_execution_controls() {
+    let mut document = fixture();
+    let before = parse(&document).unwrap();
+    document["nodes"][2]["batch"]["size"] = json!(32);
+    document["nodes"][2]["execution"] = json!({"weight": 3, "retries": 5});
+    document["nodes"].as_array_mut().unwrap().reverse();
+    let after = parse(&document).unwrap();
+    assert_eq!(before.to_parts().edges, after.to_parts().edges);
+    assert_eq!(
+        before.get_node("score").unwrap().fingerprint,
+        after.get_node("score").unwrap().fingerprint
+    );
+
+    document["nodes"][2]["content"]["sql"] = json!("SELECT 2");
+    let changed = parse(&document).unwrap();
+    assert_ne!(
+        before.get_node("score").unwrap().fingerprint,
+        changed.get_node("score").unwrap().fingerprint
+    );
+    document["nodes"][2]["content"] = fixture()["nodes"][2]["content"].clone();
+    document["nodes"][2]["inputs"] = json!({"renamed": {"node":"decode","format":"parquet"}});
+    assert_ne!(
+        before.get_node("score").unwrap().fingerprint,
+        parse(&document)
+            .unwrap()
+            .get_node("score")
+            .unwrap()
+            .fingerprint
+    );
+}
+
+#[test]
+fn validates_references_modes_and_formats_with_field_context() {
+    for (node, field, replacement, expected) in [
+        (
+            1,
+            "/inputs/revision/node",
+            json!("missing"),
+            "decode'.inputs.revision: unknown upstream node 'missing'",
+        ),
+        (
+            1,
+            "/inputs/revision/mode",
+            json!("direct"),
+            "decode'.inputs.revision: keyed mode",
+        ),
+        (
+            1,
+            "/partitions/delivery/node",
+            json!("summary"),
+            "cycle detected",
+        ),
+        (
+            2,
+            "/inputs/decoded/format",
+            json!("csv"),
+            "score'.inputs.decoded: expected Csv",
+        ),
+        (
+            2,
+            "/partitions/delivery/node",
+            json!("manifest"),
+            "score'.partitions.delivery: inherited source",
+        ),
+        (3, "/inputs/scores/mode", json!("direct"), "read"),
+        (
+            0,
+            "/freshness/value",
+            json!("invalid"),
+            "manifest'.freshness.value",
+        ),
+        (
+            4,
+            "/execution/weight",
+            json!(0),
+            "publish'.execution.weight",
+        ),
+        (4, "/id", json!("decode"), "duplicate node ID 'decode'"),
+    ] {
+        let mut document = fixture();
+        *document["nodes"][node].pointer_mut(field).unwrap() = replacement;
+        let message = parse(&document).unwrap_err().to_string();
+        assert!(
+            message.contains(expected),
+            "{message} (expected {expected})"
+        );
+    }
+
+    let mut document = fixture();
+    document["nodes"][4]["execution"]["retry_backoff_seconds"] = json!(1e30);
+    assert!(
+        parse(&document)
+            .unwrap_err()
+            .to_string()
+            .contains("publish'.execution.retry_backoff_seconds: retry delay is too large")
+    );
+
+    let mut document = fixture();
+    document["nodes"][1]["output_format"] = json!("pickle");
+    document["nodes"][2]["inputs"]["decoded"]["format"] = Value::Null;
+    assert!(
+        parse(&document)
+            .unwrap_err()
+            .to_string()
+            .contains("score'.inputs.decoded: cross-runtime input")
+    );
+}
+
+#[test]
+fn rejects_unknown_versions_duplicate_bindings_and_unresolved_batches() {
+    assert!(matches!(
+        parse_json(r#"{"schema_version":2,"graph_id":"g","nodes":{}}"#),
+        Err(GraphDocumentError::UnsupportedVersion(2))
+    ));
+
+    let duplicated = FIXTURE.replace(
+        r#""revision": {"node": "manifest", "mode": "keyed"}"#,
+        r#""revision": {"node": "manifest"}, "revision": {"node": "manifest"}"#,
+    );
+    let message = parse_json(&duplicated).unwrap_err().to_string();
+    assert!(
+        message.contains("node 'decode': duplicate name 'revision'"),
+        "{message}"
+    );
+
+    let mut document = fixture();
+    document["nodes"][2]["batch"] = json!({"type": "by", "source_text": "labels"});
+    let message = parse(&document).unwrap_err().to_string();
+    assert!(
+        message.contains("node 'score': unknown variant `by`"),
+        "{message}"
+    );
+}
+
+#[test]
+fn nested_groups_round_trip_with_the_graph_identity() {
+    let mut doc = fixture();
+    doc["groups"] = json!([
+        {"id":"outer","name":"Report","description":"","members":["inner"],"output":"score"},
+        {"id":"inner","name":"Compute","description":"","members":["score"],"output":"score"}
+    ]);
+    let parsed = parse_document(&doc.to_string()).unwrap();
+    assert_eq!(parsed.graph_id, doc["graph_id"].as_str().unwrap());
+    assert_eq!(parsed.dag.groups.len(), 2);
+    doc["groups"][1]["members"] = json!(["outer"]);
+    assert!(parse(&doc).unwrap_err().to_string().contains("cycle"));
+}
