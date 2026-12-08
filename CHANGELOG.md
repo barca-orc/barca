@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- Link graph document contributions in a shared namespace and validate their combined DAG (#1316).
+
 ## 0.61.0 (2026-12-08)
 
 ### Features
