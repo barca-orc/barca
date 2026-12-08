@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.63.0 (2026-12-08)
+
 ### Breaking
 
 - Experimental `POST /dynamic` now puts the submitted graph into force and runs it, instead of
