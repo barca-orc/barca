@@ -26,21 +26,38 @@ Admission also enforces runtime capabilities on sinks, environment reads,
 serialization and other host effects. The empty-project case requires an
 available implementation for each operation even when no assets are deployed.
 
-## Revision and run semantics
+## Where Python and JSON meet
 
-Keep the existing immutable document revision for retrieval. Atomically persist
-the accepted composition before acknowledging activation. Concurrent submissions
-for different owners must preserve both contributions. Restore the active
-composition after a restart. Source reloads validate the same combined graph.
+Today both frontends produce the resolved IR in `barca-model`. The Python
+loader calls [the Python linker](../../crates/barca-python/src/link.rs), which
+resolves Python references and constructs `DagParts`. The
+[graph document parser](../../crates/barca-model/src/graph_document.rs)
+resolves node IDs against the nodes in its document and constructs the same
+`DagParts`. Both call [`Dag::from_parts`](../../crates/barca-model/src/dag.rs),
+which validates the resolved graph, including its edges and acyclicity.
+Python compilation uses this internal IR directly. JSON is a submission format.
 
-Resolve a get, run, plan, or schedule tick against one combined revision.
-Record that selection when admitting a run. Queue recovery must resume the same
-selection after restart. A later activation can add, remove or rewire nodes
-without changing work already admitted. Execution, inspection, cache decisions,
-refresh, per-key invalidation, batching, fan-in, retries, cancellation and run
-history use the normal server paths. Revision selection alone does not invalidate
-unrelated cached assets. Replace schedule registrations on activation so a
-definition has one schedule owner and removed definitions stop receiving ticks.
+## Implementation plan
+
+1. Collect declarations from the configured Python files and the retained
+   documents. For an update, substitute the incoming document for the previous
+   contribution with that graph ID. Preserve bindings whose targets can be
+   supplied by another source. In particular, Python's partial-load path must
+   preserve a consumer that refers to a submitted node until combined linking.
+2. Give both frontends a common in-memory input to linking: declarations with
+   stable IDs, named input bindings and partition/group references, plus source
+   context for diagnostics. Keep Python import and alias interpretation in the
+   Python frontend. Resolve the graph references against one combined namespace
+   and build the existing resolved IR. A Python-only project takes the same
+   path and preserves existing reference resolution and fingerprints.
+3. Validate the entire candidate before activation. A missing reference,
+   duplicate definition or cycle rejects the whole update. Return a diagnostic
+   naming the affected definitions. Preserve the active graph and schedules
+   both in memory and after restart. Persist successful updates before returning
+   success so ordinary get, run, plan, and scheduling see the accepted graph.
+4. Pass the resolved graph through the existing execution paths. Keep graph
+   selection consistent for an admitted run and preserve per-node cache
+   semantics. Users continue to address assets by their ordinary project names.
 
 ## Acceptance cases
 
@@ -60,3 +77,8 @@ definition has one schedule owner and removed definitions stop receiving ticks.
 5. Exercise the scheduled sensor, derived partitions, per-key updates and
    complete fan-in from the submitted-graph conformance fixture in the
    combined graph. Verify that restart and resubmission do not duplicate ticks.
+
+6. Run the same Python-only project through combined linking with zero submitted
+   contributions. Compare node IDs, named bindings, edge kinds, fingerprints
+   and plan to the existing Python path. For the mixed Iris case, verify both
+   cross-source edges are present in the resolved IR before executing it.
