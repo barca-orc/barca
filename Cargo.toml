@@ -47,21 +47,11 @@ strip = true
 lto = true
 codegen-units = 1
 
-# Local builds for development and the Python tests (`maturin develop --uv --profile fast`):
-# size optimization without whole-program LTO and a single codegen unit, which
-# alone take over a minute of every release build and are not cacheable. Incremental, so an
-# edit rebuilds in seconds. Wheels and benchmarks keep using `--release`.
+# Development, Python tests, and merge-queue wheels use the release size
+# optimization. Skip whole-program LTO and keep parallel code generation and
+# incremental builds for quick edits. Published wheels use the release profile.
 [profile.fast]
 inherits = "release"
-opt-level = "s"
 lto = false
 codegen-units = 16
 incremental = true
-
-# Command parsing and run orchestration favor compact resident code. Keep parsers,
-# hashing, database code and the execution engine at the workspace optimization level.
-[profile.fast.package.barca]
-opt-level = "z"
-
-[profile.fast.package.barca-run]
-opt-level = "z"
