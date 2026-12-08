@@ -42,6 +42,7 @@ pub mod load;
 pub mod manual;
 #[doc(hidden)]
 pub mod node_refs;
+pub mod operations;
 pub mod parse;
 #[doc(hidden)]
 pub mod project_modules;

@@ -164,6 +164,9 @@ struct Stored {
     /// `queue` of `POST /runs`, when it is not the default: `"last"`.
     #[serde(default, skip_serializing_if = "QueuePlace::is_next")]
     queue: QueuePlace,
+    /// The submitted graphs in force when it was accepted.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    graphs: barca_service::submitted::Active,
     /// When the server accepted it (unix seconds).
     accepted_at: f64,
 }
@@ -201,6 +204,7 @@ pub(crate) fn store(spec: &RunSpec, accepted_at: f64) -> String {
         timeout: spec.timeout,
         kill_requeues: spec.kill_requeues,
         queue: spec.queue,
+        graphs: spec.graphs.clone(),
         accepted_at,
     };
     serde_json::to_string(&stored).expect("a run spec is JSON")
@@ -241,6 +245,7 @@ pub(crate) fn load(text: &str) -> Result<(RunSpec, f64), String> {
         timeout: stored.timeout,
         kill_requeues: stored.kill_requeues,
         queue: stored.queue,
+        graphs: stored.graphs,
     };
     Ok((spec, stored.accepted_at))
 }

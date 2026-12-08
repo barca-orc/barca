@@ -56,6 +56,7 @@ pub mod report;
 pub mod serve;
 pub mod served;
 pub mod sql;
+pub mod submitted;
 pub mod values;
 
 // The model layer (`barca-model`): its modules and root items under this crate's paths.

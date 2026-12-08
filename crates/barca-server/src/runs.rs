@@ -71,6 +71,22 @@ pub(crate) async fn check_target(
     check_target_as(state, name, verb, Wording::Cli).await
 }
 
+/// The graph a request is checked against before a run is accepted for it.
+async fn admission_dag(
+    state: &AppState,
+) -> Result<std::sync::Arc<barca_service::dag::Dag>, ApiError> {
+    let python = !state.config.python.is_absolute() || state.config.python.is_file();
+    // Submitted nodes are only in the loaded graph.
+    if python
+        && state.reads.sources.active()?.is_empty()
+        && let Ok(dag) = barca_service::load::build_static_dag(&state.config.files).await
+    {
+        return Ok(std::sync::Arc::new(dag));
+    }
+    // Preserve partial-deployment diagnostics when an unrelated source is broken.
+    Ok(state.reads.loaded_dag().await?)
+}
+
 /// How a wrong-kind refusal names the fix: the CLI's words (`use barca run instead`, which a
 /// `--server` client prints as a local run would), or the older routes' (`use POST /run/x`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,15 +101,7 @@ async fn check_target_as(
     verb: &str,
     wording: Wording,
 ) -> Result<String, ApiError> {
-    let dag = match if !state.config.python.is_absolute() || state.config.python.is_file() {
-        barca_service::load::build_static_dag(&state.config.files).await
-    } else {
-        Err(BarcaError::Other("Python unavailable".into()))
-    } {
-        Ok(dag) => std::sync::Arc::new(dag),
-        // Preserve partial-deployment diagnostics when an unrelated source is broken.
-        Err(_) => state.reads.loaded_dag().await?,
-    };
+    let dag = admission_dag(state).await?;
     let nodes: Vec<(String, barca_service::NodeKind)> =
         barca_service::queries::list_assets_from_dag(&dag)
             .into_iter()
@@ -153,15 +161,7 @@ pub(crate) fn verb_command(verb: &str) -> &'static str {
 
 /// Refuse a run of every asset and sensor when no asset or sensor loaded.
 pub(crate) async fn check_any_asset(state: &AppState) -> Result<(), ApiError> {
-    let dag = match if !state.config.python.is_absolute() || state.config.python.is_file() {
-        barca_service::load::build_static_dag(&state.config.files).await
-    } else {
-        Err(BarcaError::Other("Python unavailable".into()))
-    } {
-        Ok(dag) => std::sync::Arc::new(dag),
-        // Preserve partial-deployment diagnostics when an unrelated source is broken.
-        Err(_) => state.reads.loaded_dag().await?,
-    };
+    let dag = admission_dag(state).await?;
     if !barca_service::queries::list_assets_from_dag(&dag)
         .iter()
         .any(|n| n.kind != barca_service::NodeKind::Task)

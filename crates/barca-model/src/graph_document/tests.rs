@@ -269,3 +269,63 @@ fn source_boundaries_preserve_named_inputs_and_scope_definition_identity() {
     assert!(link_documents([make("reports", &nodes[2..])]).is_err());
     assert!(link_documents([make("ingest", &nodes[..2]), make("other", &nodes[..2])]).is_err());
 }
+
+/// A host graph of one node, `pipeline.py:report`, that reads `total` from a submission.
+fn host() -> Host {
+    let document = json!({"schema_version": 1, "graph_id": "host", "nodes": [
+        {"id": "report", "kind": "asset", "runtime": "python", "content": {}}
+    ]});
+    let mut parts = parse(&document).unwrap().to_parts();
+    parts.nodes[0].id = "pipeline.py:report".into();
+    Host {
+        parts,
+        external: vec![ExternalInput {
+            consumer: "pipeline.py:report".into(),
+            param: "value".into(),
+            upstream: "total".into(),
+            collected: false,
+        }],
+    }
+}
+
+fn submission(id: &str, inputs: Value) -> DocumentSource {
+    let document = json!({"schema_version": 1, "graph_id": "sales", "nodes": [
+        {"id": id, "kind": "asset", "runtime": "python", "content": {},
+         "output_format": "json", "inputs": inputs}
+    ]});
+    DocumentSource::parse(&document.to_string()).unwrap()
+}
+
+#[test]
+fn links_a_submission_onto_a_host_in_both_directions() {
+    let dag = link_onto(host(), [submission("total", json!({}))]).unwrap();
+    assert_eq!(
+        dag.get_node("pipeline.py:report").unwrap().resolved_inputs["value"],
+        "total"
+    );
+
+    let mut open = host();
+    open.external.clear();
+    let reads_host = submission("total", json!({"seen": {"node": "report"}}));
+    let dag = link_onto(open, [reads_host]).unwrap();
+    assert_eq!(
+        dag.get_node("total").unwrap().resolved_inputs["seen"],
+        "pipeline.py:report"
+    );
+}
+
+#[test]
+fn refuses_a_cycle_a_missing_input_and_a_shadowed_name_with_a_host() {
+    let around = submission("total", json!({"seen": {"node": "report"}}));
+    let cycle = link_onto(host(), [around]).unwrap_err().to_string();
+    assert!(cycle.to_lowercase().contains("cycle"), "{cycle}");
+
+    let missing = link_onto(host(), [submission("other", json!({}))]);
+    assert!(missing.unwrap_err().to_string().contains("total"));
+
+    let mut open = host();
+    open.external.clear();
+    let shadowed = link_onto(open, [submission("report", json!({}))]);
+    let shadowed = shadowed.unwrap_err().to_string();
+    assert!(shadowed.contains("belongs to both"), "{shadowed}");
+}

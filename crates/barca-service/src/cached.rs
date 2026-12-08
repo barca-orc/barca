@@ -5,6 +5,7 @@ use crate::{
     model::{PartitionKey, PartitionSpec, PartitionValue},
 };
 use barca_db::db;
+use barca_model::process::Until;
 pub use barca_model::step_result::OutputRef;
 use barca_store::transfer::{ArtifactLayout, TransferClient};
 use serde::{Deserialize, Serialize};
@@ -181,7 +182,14 @@ async fn read(
     let protection = barca_store::gc::pin_at("cached-read", &cfg.project_root);
     let mut cfg = cfg.clone();
     cfg.ledger = None;
-    let dag = crate::load::build_static_dag(&req.files).await?;
+    let active = crate::submitted::read_active(&cfg)?;
+    let dag = if active.is_empty() {
+        crate::load::build_static_dag(&req.files).await?
+    } else {
+        crate::submitted::load(&cfg, &req.files, &active, python, Until::done())
+            .await?
+            .dag
+    };
     if fresh_only {
         crate::batch::BatchOverride::parse(batch)
             .map_err(BarcaError::Usage)?
@@ -360,7 +368,7 @@ async fn read(
             &cfg,
             &own,
             Some(&protection),
-            barca_python::manual::manual_nodes,
+            crate::submitted::manual_nodes,
         )
         .await;
     }

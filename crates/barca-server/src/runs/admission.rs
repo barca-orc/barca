@@ -51,6 +51,7 @@ pub async fn admit_as(
 ) -> Result<Admitted, ApiError> {
     let channel = state.runs.replay.channel()?;
     let accepted_at = now_ts();
+    spec.graphs = state.reads.sources.active()?;
     if let Some((result, outcome, lines)) = fresh_read(state, &spec, &run_id).await {
         ensure_db(state).await?;
         // A cache read has no durable queue entry to recover. Refuse it if its terminal

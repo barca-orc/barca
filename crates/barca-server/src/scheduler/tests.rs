@@ -1695,6 +1695,7 @@ async fn a_run_nobody_scheduled_writes_no_tick() {
         rules: barca_service::freshness::RunRules::default(),
         timeout: None,
         kill_requeues: 0,
+        graphs: Default::default(),
         queue: Default::default(),
     };
     let handle = crate::runs::start_as(st.clone(), db::generate_run_id(), spec)

@@ -37,7 +37,7 @@ The DAG orders nodes by ID independently of submission order.
 | --- | --- |
 | `id`, `kind` | Required. The ID uses ASCII letters, digits, underscores and hyphens. Kind is `asset`, `sensor` or `task`. |
 | `runtime`, `content` | Required. The runtime name uses the same characters as a node ID. The JSON content is defined by the named runtime. |
-| `code_digest` | Optional nonblank producer digest. Supply it for file references and other external code. Update it when referenced code, constants, or helpers that affect results change. |
+| `code_digest` | Optional nonblank producer digest. Supply it for file references and other external code. Update it when referenced code, constants, or helpers that affect results change. A server fingerprints the operations a submitted node calls itself, so a submission needs none. |
 | `description`, `tags` | Optional string and string-to-string object. |
 | `inputs`, `partitions` | Objects keyed by input and dimension name, both empty by default. Names use the same characters as node IDs. |
 | `output_format` | Optional explicit serializer. The names are `json`, `parquet`, `csv`, `pickle`, `text` and `yaml`. Omission delegates serialization to the runtime. |
@@ -137,10 +137,11 @@ retry returns 200. Retrieve the original document with `GET /dynamic/{revision}`
 Whitespace or node reordering creates a distinct document revision; node computation
 fingerprints still follow the rules above. Revisions survive server restart.
 
-Submission validates graph structure and stores runtime content as data. It does
-not execute code, register schedules, or replace the server's project. The project
-authentication policy applies to both routes. A read-only server can retrieve
-existing revisions. Documents use the standard 2 MiB request limit.
+An accepted document joins the server's active graph and runs; which documents are
+refused, what code they may call and which revision a run uses is owned by
+[submitted graphs](../behavior/submitted-graphs.md). The project authentication policy applies
+to both routes. A read-only server can retrieve existing revisions and accepts none. Documents
+use the standard 2 MiB request limit.
 
 The optional top-level `groups` array preserves organizational groups in the
 resolved IR. Each group has a unique `id`, human-readable `name` and

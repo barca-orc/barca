@@ -2499,62 +2499,101 @@ async fn a_kept_state_shows_a_new_run_and_an_edit_at_once() {
     assert_eq!(cache_state(&nodes, "first"), "cached");
 }
 
+/// [`isolated_config`] for a server that offers `ops.py` to submitted graphs.
+fn operations_config(dir: &std::path::Path, read_only: bool) -> ServeConfig {
+    let mut config = isolated_config(dir, read_only);
+    std::fs::write(
+        dir.join("ops.py"),
+        "def score(delivery=None):\n    return 1\n",
+    )
+    .unwrap();
+    config.resolved.server_operations = vec!["ops.py".into()];
+    config
+}
+
+fn score_graph(runtime: &str, keys: usize) -> String {
+    serde_json::json!({
+        "schema_version": 1, "graph_id": "inventory",
+        "nodes": [{"id": "score", "kind": "asset", "runtime": runtime,
+                   "content": {"source_file": "ops.py", "function_name": "score"},
+                   "partitions": {"delivery": {
+                       "type": "static", "values": (0..keys).collect::<Vec<_>>()
+                   }}}]
+    })
+    .to_string()
+}
+
+async fn submit_graph(router: &axum::Router, document: String) -> (StatusCode, serde_json::Value) {
+    let request = Request::post("/dynamic")
+        .header("content-type", "application/json")
+        .body(Body::from(document))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    (response.status(), body_json(response).await)
+}
+
+async fn revision_bytes(router: &axum::Router, revision: &serde_json::Value) -> Vec<u8> {
+    let request = Request::get(format!("/dynamic/{}", revision.as_str().unwrap()))
+        .body(Body::empty())
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec()
+}
+
 #[tokio::test]
 async fn dynamic_graph_survives_restart_and_read_only_refuses_writes() {
     let dir = tempfile::tempdir().unwrap();
-    let doc = include_str!("../../barca-model/src/graph_document/fixture.json");
-    let post = || {
-        Request::post("/dynamic")
-            .header("content-type", "application/json")
-            .body(Body::from(doc))
+    let document = score_graph("python", 2);
+    let writer = app(operations_config(dir.path(), false));
+    let (status, receipt) = submit_graph(&writer, document.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    assert_eq!(receipt["graph_id"], "inventory");
+    assert_eq!(receipt["nodes"], 1);
+    let (status, again) = submit_graph(&writer, document.clone()).await;
+    assert_eq!((status, &again), (StatusCode::OK, &receipt));
+
+    // Other bytes are another revision, and the first stays what it was.
+    let (status, other) = submit_graph(&writer, format!("{document}\n")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_ne!(other["revision"], receipt["revision"]);
+
+    let reader = app(operations_config(dir.path(), true));
+    let (status, _) = submit_graph(&reader, document.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        revision_bytes(&reader, &receipt["revision"]).await,
+        document.as_bytes()
+    );
+    let (_, assets) = send(&reader, "GET", "/assets").await;
+    assert!(
+        assets
+            .as_array()
             .unwrap()
-    };
-    let result = app(isolated_config(dir.path(), false))
-        .oneshot(post())
-        .await
-        .unwrap();
-    assert_eq!(result.status(), StatusCode::CREATED);
-    let receipt = body_json(result).await;
-    assert_eq!(receipt["graph_id"], "deliveries");
-    assert_eq!(receipt["nodes"], 5);
-    let reader = app(isolated_config(dir.path(), true));
-    assert_eq!(
-        reader.clone().oneshot(post()).await.unwrap().status(),
-        StatusCode::FORBIDDEN
+            .iter()
+            .any(|a| a["id"] == "score"),
+        "{assets}"
     );
-    let req = Request::get(format!(
-        "/dynamic/{}",
-        receipt["revision"].as_str().unwrap()
-    ))
-    .body(Body::empty())
-    .unwrap();
-    let result = reader.oneshot(req).await.unwrap();
-    assert_eq!(result.status(), StatusCode::OK);
-    assert_eq!(
-        axum::body::to_bytes(result.into_body(), doc.len())
-            .await
-            .unwrap(),
-        doc
-    );
+}
+
+#[tokio::test]
+async fn dynamic_refuses_what_it_cannot_run_and_keeps_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = app(operations_config(dir.path(), false));
+    for document in [score_graph("custom", 1), "{}".to_string()] {
+        let (status, body) = submit_graph(&router, document).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert!(!dir.path().join(".barca/dynamic").exists());
 }
 
 #[tokio::test]
 async fn dynamic_accepts_a_hundred_thousand_partition_keys() {
     let dir = tempfile::tempdir().unwrap();
-    let doc = serde_json::json!({
-        "schema_version": 1, "graph_id": "inventory",
-        "nodes": [{"id":"score", "kind":"asset", "runtime":"custom",
-                   "content":{"operation":"score"}, "partitions":{"delivery":{
-                       "type":"static", "values": (0..100_000).collect::<Vec<_>>()
-                   }}}]
-    });
-    let request = Request::post("/dynamic")
-        .header("content-type", "application/json")
-        .body(Body::from(doc.to_string()))
-        .unwrap();
-    let result = app(isolated_config(dir.path(), false))
-        .oneshot(request)
-        .await
-        .unwrap();
-    assert_eq!(result.status(), StatusCode::CREATED);
+    let router = app(operations_config(dir.path(), false));
+    let (status, body) = submit_graph(&router, score_graph("python", 100_000)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }

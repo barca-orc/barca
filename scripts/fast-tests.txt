@@ -35,6 +35,8 @@ test_sql_catalog_files.py
 test_sql_query_route.py
 test_static_barca_bindings.py
 test_storage.py
+test_submitted_graph_deliveries.py
+test_submitted_graphs.py
 test_ui_schema.py
 test_usage_errors.py
 test_warning_dedupe.py
