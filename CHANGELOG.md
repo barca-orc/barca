@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.61.0 (2026-12-08)
+
 ### Features
 
 - Submit versioned graph documents with `POST /dynamic` and retrieve their immutable revisions.
