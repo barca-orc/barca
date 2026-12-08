@@ -1,6 +1,6 @@
 [package]
 name = "barca-db"
-version = "0.61.0"
+version = "0.62.0"
 edition = "2024"
 description = "Metadata database layer — `.barca/metadata.db`: its schema, its writes and the rows' owners"
 
