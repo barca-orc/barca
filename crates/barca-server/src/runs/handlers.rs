@@ -137,6 +137,7 @@ async fn create_run(
             timeout: None,
             kill_requeues: 0,
             queue: request.queue,
+            graphs: Default::default(),
         },
     )
     .await?;
@@ -304,6 +305,7 @@ pub async fn replay_run(
             timeout: scope.timeout,
             kill_requeues: 0,
             queue,
+            graphs: Default::default(),
         },
     )
     .await?;

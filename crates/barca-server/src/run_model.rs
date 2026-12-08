@@ -111,6 +111,9 @@ pub(crate) struct RunSpec {
     pub kill_requeues: u32,
     /// `queue` of `POST /runs`: `last` orders the run with scheduled work.
     pub queue: barca_service::outcome::QueuePlace,
+    /// The submitted graphs in force when the run was accepted: it runs those, whatever is
+    /// submitted before it starts. Set by `runs::admit_as`.
+    pub graphs: barca_service::submitted::Active,
 }
 
 impl RunSpec {
@@ -162,6 +165,7 @@ impl RunSpec {
             timeout: None,
             kill_requeues: 0,
             queue: Default::default(),
+            graphs: Default::default(),
         }
     }
 }

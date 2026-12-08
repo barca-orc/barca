@@ -337,6 +337,9 @@ pub struct ServerToml {
     /// `barca serve` (#1152), in the grammar of `[execution] memory_budget`. Needs a shared
     /// capacity (`[server] capacity` or `--capacity`). Off when not set.
     pub memory_budget: Option<toml::Value>,
+    /// Python files, relative to the project root, whose public top-level functions a graph
+    /// submitted to `POST /dynamic` may call. Not set: the server runs no submitted graph.
+    pub operations: Option<Vec<String>>,
 }
 
 /// The default of `[server] scheduled_share`, in thousandths: a quarter.
@@ -595,6 +598,8 @@ pub struct ResolvedConfig {
     pub server_auth: AuthMode,
     /// Additional DNS host names allowed by a loopback listener.
     pub server_allowed_hosts: Vec<String>,
+    /// `[server] operations`: the files a submitted graph may call functions of.
+    pub server_operations: Vec<String>,
     /// `[server] capacity`: the weight budget every run of `barca serve` shares (`None`: each
     /// run has only its own). Only `serve` reads it.
     pub server_capacity: Option<(usize, &'static str)>,
@@ -987,6 +992,11 @@ pub fn resolve_with(
             ));
         }
     };
+    let server_operations = file
+        .server
+        .as_ref()
+        .and_then(|s| s.operations.clone())
+        .unwrap_or_default();
     let server_allowed_hosts: Vec<String> = file
         .server
         .as_ref()
@@ -1170,6 +1180,7 @@ pub fn resolve_with(
                 server_max_runs,
                 server_auth,
                 server_allowed_hosts,
+                server_operations,
                 server_capacity,
                 server_admission,
                 server_scheduled_share_permille,
@@ -1292,6 +1303,7 @@ pub fn resolve_with(
         server_max_runs,
         server_auth,
         server_allowed_hosts,
+        server_operations,
         server_capacity,
         server_admission,
         server_scheduled_share_permille,

@@ -192,7 +192,7 @@ pub struct ParsedDocument {
 pub fn parse_document(text: &str) -> Result<ParsedDocument, GraphDocumentError> {
     let source = DocumentSource::parse(text)?;
     let graph_id = source.graph_id;
-    let dag = compile(source.nodes, source.groups, |_| &graph_id)?;
+    let dag = compile(Host::default(), source.nodes, source.groups, |_| &graph_id)?;
     Ok(ParsedDocument { graph_id, dag })
 }
 
@@ -206,6 +206,10 @@ pub struct DocumentSource {
 impl DocumentSource {
     pub fn graph_id(&self) -> &str {
         &self.graph_id
+    }
+
+    pub fn node_ids(&self) -> impl Iterator<Item = &str> {
+        self.nodes.keys().map(String::as_str)
     }
 
     pub fn parse(text: &str) -> Result<Self, GraphDocumentError> {
@@ -251,9 +255,34 @@ impl DocumentSource {
     }
 }
 
+/// An input of a host node that names a node no host source defines: a submission supplies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalInput {
+    pub consumer: String,
+    pub param: String,
+    pub upstream: String,
+    pub collected: bool,
+}
+
+/// The nodes a server already has, and the inputs they expect submissions to supply.
+#[derive(Default)]
+pub struct Host {
+    pub parts: DagParts,
+    pub external: Vec<ExternalInput>,
+}
+
 /// Link the complete candidate set in one namespace. Each node retains the
 /// fingerprint domain of its owner, independent of the other submissions.
 pub fn link_documents(
+    sources: impl IntoIterator<Item = DocumentSource>,
+) -> Result<Dag, GraphDocumentError> {
+    link_onto(Host::default(), sources)
+}
+
+/// [`link_documents`] on top of a host graph. A submitted reference names a submitted node,
+/// else a host node by its id or its unambiguous short name.
+pub fn link_onto(
+    host: Host,
     sources: impl IntoIterator<Item = DocumentSource>,
 ) -> Result<Dag, GraphDocumentError> {
     let mut owners = BTreeMap::new();
@@ -280,7 +309,29 @@ pub fn link_documents(
         groups.extend(source.groups);
     }
     groups.sort_by(|a, b| a.id.cmp(&b.id));
-    compile(nodes, groups, |id| &owners[id])
+    // One name, one definition: a submitted ID may not shadow what a host source calls it.
+    for node in &host.parts.nodes {
+        let short = crate::names::short_name(&node.id);
+        if let Some(owner) = owners.get(short).or_else(|| owners.get(&node.id)) {
+            return Err(invalid(
+                "nodes.id",
+                format!(
+                    "node '{short}' belongs to both '{}' and '{owner}'",
+                    node.location_file()
+                ),
+            ));
+        }
+    }
+    compile(host, nodes, groups, |id| &owners[id])
+}
+
+/// What an input check reads of its upstream, wherever the upstream was declared.
+struct Upstream<'a> {
+    id: &'a str,
+    runtime: &'a str,
+    output_format: Option<SerializerKind>,
+    kind: NodeKind,
+    partitioned: bool,
 }
 
 /// Assign entry/exit positions in the membership forest. Descendant checks are then
@@ -351,20 +402,63 @@ fn validate_groups(
 }
 
 fn compile<'a>(
+    host: Host,
     nodes: BTreeMap<String, Node>,
     groups: Vec<crate::ir::NodeGroup>,
     owner: impl Fn(&str) -> &'a str,
 ) -> Result<Dag, GraphDocumentError> {
     validate_groups(&groups, &nodes)?;
     let nodes: Vec<_> = nodes.into_values().collect();
-    // Check references and cycles before resolving inherited dimensions. Topological order
-    // here is for resolution only. The final DAG keeps the canonical node-ID order.
-    let mut dependencies = DiGraph::<&str, ()>::new();
+    let Host {
+        mut parts,
+        external,
+    } = host;
+    // Host nodes keep their positions, so their edges stay valid; submissions follow them.
+    let offset = parts.nodes.len();
+    let mut host_ids: HashMap<String, usize> = HashMap::new();
+    let mut host_names: HashMap<String, Option<usize>> = HashMap::new();
+    for (i, node) in parts.nodes.iter().enumerate() {
+        host_ids.insert(node.id.clone(), i);
+        host_names
+            .entry(crate::names::short_name(&node.id).to_owned())
+            .and_modify(|one| *one = None)
+            .or_insert(Some(i));
+    }
     let index: HashMap<_, _> = nodes
         .iter()
-        .map(|node| (node.id.as_str(), dependencies.add_node(node.id.as_str())))
+        .enumerate()
+        .map(|(i, node)| (node.id.as_str(), offset + i))
         .collect();
-    for node in &nodes {
+    let find = |name: &str| {
+        index
+            .get(name)
+            .or_else(|| host_ids.get(name))
+            .copied()
+            .or_else(|| host_names.get(name).copied().flatten())
+    };
+    // Check references and cycles before resolving inherited dimensions. Topological order
+    // here is for resolution only. The final DAG keeps the canonical node-ID order.
+    let mut dependencies = DiGraph::<(), ()>::new();
+    for _ in 0..offset + nodes.len() {
+        dependencies.add_node(());
+    }
+    let at = petgraph::graph::NodeIndex::new;
+    for edge in &parts.edges {
+        dependencies.add_edge(at(edge.from), at(edge.to), ());
+    }
+    let mut supplied = Vec::new();
+    for input in external {
+        let to = host_ids[input.consumer.as_str()];
+        let from = index.get(input.upstream.as_str()).copied().ok_or_else(|| {
+            invalid(
+                format!("node '{}'.inputs.{}", input.consumer, input.param),
+                format!("unknown upstream node '{}'", input.upstream),
+            )
+        })?;
+        dependencies.add_edge(at(from), at(to), ());
+        supplied.push((from, to, input));
+    }
+    for (i, node) in nodes.iter().enumerate() {
         let sources = node
             .partitions
             .iter()
@@ -374,29 +468,35 @@ fn compile<'a>(
             .iter()
             .map(|(param, input)| (param.as_str(), input.node.as_str(), "inputs"));
         for (name, upstream, field) in sources.chain(inputs) {
-            let from = index.get(upstream).ok_or_else(|| {
+            let from = find(upstream).ok_or_else(|| {
                 node.error(
                     &format!("{field}.{name}"),
                     format!("unknown upstream node '{upstream}'"),
                 )
             })?;
-            dependencies.add_edge(*from, index[node.id.as_str()], ());
+            dependencies.add_edge(at(from), at(offset + i), ());
         }
     }
     let order = toposort(&dependencies, None).map_err(|cycle| {
-        invalid(
-            format!("node '{}' dependencies", dependencies[cycle.node_id()]),
-            "cycle detected",
-        )
+        let i = cycle.node_id().index();
+        let id = match i.checked_sub(offset) {
+            Some(i) => &nodes[i].id,
+            None => &parts.nodes[i].id,
+        };
+        invalid(format!("node '{id}' dependencies"), "cycle detected")
     })?;
-    let mut parts = DagParts {
-        groups,
-        ..DagParts::default()
-    };
-    let mut partition_specs: Vec<HashMap<String, PartitionSpec>> =
-        vec![HashMap::new(); nodes.len()];
+    parts.groups.extend(groups);
+    let mut partition_specs: Vec<HashMap<String, PartitionSpec>> = parts
+        .nodes
+        .iter()
+        .map(|node| node.decl.partitions.clone())
+        .collect();
+    partition_specs.resize_with(offset + nodes.len(), HashMap::new);
     let mut inherited_dims = vec![Vec::new(); nodes.len()];
-    for i in order.into_iter().map(|idx| idx.index()) {
+    for i in order
+        .into_iter()
+        .filter_map(|idx| idx.index().checked_sub(offset))
+    {
         let node = &nodes[i];
         for (dim, spec) in &node.partitions {
             let resolved = match spec {
@@ -404,20 +504,28 @@ fn compile<'a>(
                     values: values.clone(),
                 },
                 Dimension::Source { node: source } => {
-                    let upstream = &nodes[index[source.as_str()].index()];
-                    if !upstream.partitions.is_empty()
-                        || upstream.kind == NodeKind::Task
-                        || upstream.output_format != Some(SerializerKind::Json)
+                    let from = find(source).expect("checked above");
+                    let (id, kind, format) = match from.checked_sub(offset) {
+                        Some(j) => (&nodes[j].id, nodes[j].kind, nodes[j].output_format),
+                        None => {
+                            let host = &parts.nodes[from];
+                            (&host.id, host.decl.kind, host.decl.artifact_serializer)
+                        }
+                    };
+                    if !partition_specs[from].is_empty()
+                        || (from >= offset && !nodes[from - offset].partitions.is_empty())
+                        || kind == NodeKind::Task
+                        || format != Some(SerializerKind::Json)
                     {
                         return Err(node.error(&format!("partitions.{dim}"),
                             "source must be an unpartitioned asset or sensor with output_format json"));
                     }
                     PartitionSpec::DerivedFrom {
-                        source_ref: NodeRef::FunctionName(source.clone()),
+                        source_ref: NodeRef::FunctionName(id.clone()),
                     }
                 }
                 Dimension::Inherited { node: source } => {
-                    let upstream = &partition_specs[index[source.as_str()].index()];
+                    let upstream = &partition_specs[find(source).expect("checked above")];
                     let Some(resolved) = upstream.get(dim).filter(|_| upstream.len() == 1) else {
                         return Err(node.error(
                             &format!("partitions.{dim}"),
@@ -438,34 +546,67 @@ fn compile<'a>(
                     resolved.clone()
                 }
             };
-            partition_specs[i].insert(dim.clone(), resolved);
+            partition_specs[offset + i].insert(dim.clone(), resolved);
         }
     }
+    for (from, to, input) in supplied {
+        let id = nodes[from - offset].id.clone();
+        let consumer = &mut parts.nodes[to];
+        let (map, kind) = if input.collected {
+            (&mut consumer.resolved_collected, EdgeKind::Collect)
+        } else {
+            (&mut consumer.resolved_inputs, EdgeKind::Direct)
+        };
+        map.insert(input.param, id);
+        parts.edges.push(Edge { from, to, kind });
+    }
+    let mut lowered = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter().enumerate() {
+        let to = offset + i;
         let mut direct = HashMap::new();
         let mut collected = HashMap::new();
         for (param, input) in &node.inputs {
-            let from = index[input.node.as_str()].index();
-            node.check_input(param, input, &nodes[from])?;
+            let from = find(&input.node).expect("checked above");
+            let upstream = match from.checked_sub(offset) {
+                Some(j) => Upstream {
+                    id: &nodes[j].id,
+                    runtime: &nodes[j].runtime,
+                    output_format: nodes[j].output_format,
+                    kind: nodes[j].kind,
+                    partitioned: !nodes[j].partitions.is_empty(),
+                },
+                None => {
+                    let host = &parts.nodes[from];
+                    Upstream {
+                        id: &host.id,
+                        runtime: &host.invoke.runtime,
+                        output_format: host.decl.artifact_serializer,
+                        kind: host.decl.kind,
+                        partitioned: !host.decl.partitions.is_empty(),
+                    }
+                }
+            };
+            node.check_input(param, input, &upstream)?;
             let (map, kind) = if input.mode == InputMode::Collect {
                 (&mut collected, EdgeKind::Collect)
             } else {
                 (&mut direct, EdgeKind::Direct)
             };
-            map.insert(param.clone(), input.node.clone());
-            parts.edges.push(Edge { from, to: i, kind });
+            map.insert(param.clone(), upstream.id.to_string());
+            parts.edges.push(Edge { from, to, kind });
         }
-        let specs = std::mem::take(&mut partition_specs[i]);
+        let specs = std::mem::take(&mut partition_specs[to]);
         for dim in node.partitions.keys() {
             if let PartitionSpec::DerivedFrom { source_ref } = &specs[dim] {
+                let name = source_ref.resolution_name();
                 parts.edges.push(Edge {
-                    from: index[source_ref.resolution_name()].index(),
-                    to: i,
+                    from: find(name).expect("a resolved source"),
+                    to,
                     kind: EdgeKind::PartitionSource,
                 });
             }
         }
-        parts.nodes.push(node.to_dag_node(
+        lowered.push(node.to_dag_node(
             owner(&node.id),
             specs,
             std::mem::take(&mut inherited_dims[i]),
@@ -473,6 +614,7 @@ fn compile<'a>(
             collected,
         ));
     }
+    parts.nodes.extend(lowered);
     Ok(Dag::from_parts(parts)?)
 }
 
@@ -671,7 +813,7 @@ impl Node {
         &self,
         param: &str,
         input: &Input,
-        upstream: &Self,
+        upstream: &Upstream<'_>,
     ) -> Result<(), GraphDocumentError> {
         let field = format!("inputs.{param}");
         if !identifier(param) {
@@ -713,7 +855,7 @@ impl Node {
             ));
         }
         check_data_edge(
-            (&upstream.id, upstream.kind, !upstream.partitions.is_empty()),
+            (upstream.id, upstream.kind, upstream.partitioned),
             (&self.id, self.kind, !self.partitions.is_empty()),
             input.mode == InputMode::Collect,
             || param,

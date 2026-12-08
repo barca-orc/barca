@@ -8,6 +8,20 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- Experimental `POST /dynamic` now puts the submitted graph into force and runs it, instead of
+  only storing it. It answers 400 to a document the server cannot run: one on a server whose
+  `barca.toml` lists no `[server] operations`, one calling anything but a listed file's public
+  top-level functions, or one with sinks or a runtime other than `python`.
+
+### Features
+
+- Experimental: a graph submitted to `barca serve` joins the project's own nodes in one graph,
+  so `barca.get("name", server=url)`, schedules, partitions, caching, history and the UI treat
+  them alike. It survives restarts, an edited operation recomputes without a new submission, and
+  a document with no nodes removes its graph. Documented in `barca docs graph` (#1304).
+
 ## 0.62.0 (2026-12-08)
 
 ### Features

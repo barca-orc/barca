@@ -20,7 +20,8 @@ A UTF-8 file and stdin use the same parser and planner. Relative Python content 
 resolve from the project root for both. Barca finds the project root from the working
 directory and opens the graph file relative to the directory where you invoked the command.
 Environment, artifacts and history use the local project's configuration. The command has
-no server route, including when a server is configured. It starts no schedule loop.
+no server route, including when a server is configured. It starts no schedule loop. To run a
+document on a server, submit it: see "Submitted graphs" in [Server Mode: a Shared Ledger and --server](/reference/server-mode/).
 
 ## A minimal document
 

@@ -838,6 +838,76 @@ queue entries, and each node's `running` badge. Cancel is reachable on these sur
 notice after starting a run, with the same confirmation dialog. While health or ownership is
 unknown, Cancel stays visible but disabled and explains what is being checked.
 
+## Submitted graphs
+
+Experimental. A running server also takes nodes as JSON. List the files whose functions a
+submission may call in the server's `barca.toml`:
+
+```toml
+[server]
+operations = ["ops.py"]
+```
+
+`ops.py` is ordinary Python, with or without decorators:
+
+```python
+def iris():
+    return [{"species": s} for s in ("setosa", "versicolor", "virginica") for _ in range(50)]
+
+
+def counts(rows):
+    return {s: sum(r["species"] == s for r in rows) for s in {r["species"] for r in rows}}
+```
+
+Start the server (`barca serve ops.py --auth token`) and send it a graph document
+([barca graph](/reference/cli/graph/) has the format; no `code_digest` is needed here):
+
+```json
+{
+  "schema_version": 1,
+  "graph_id": "flowers",
+  "nodes": [
+    {"id": "raw", "kind": "asset", "runtime": "python", "output_format": "json",
+     "content": {"source_file": "ops.py", "function_name": "iris"}},
+    {"id": "species", "kind": "asset", "runtime": "python", "output_format": "json",
+     "content": {"source_file": "ops.py", "function_name": "counts"},
+     "inputs": {"rows": {"node": "raw"}}}
+  ]
+}
+```
+
+```sh
+curl -H "Authorization: Bearer $BARCA_SERVER_TOKEN" -H 'Content-Type: application/json' \
+  --data-binary @flowers.json https://barca.example.com/dynamic
+```
+
+The answer is `{"graph_id": ..., "revision": ..., "nodes": 2}`, 201 the first time and 200 on a
+retry. From then on `species` is a node like any other:
+
+```python
+barca.get("species", server="https://barca.example.com")
+```
+
+- The server keeps one graph: its project's nodes and one document per `graph_id`. Submitting a
+  `graph_id` again replaces its nodes; submitting it with `"nodes": []` removes it. Node ids are
+  shared: a document cannot use another's, or the name of a project node.
+- A document is accepted or refused as a whole (400, naming the node). Nothing changes on a
+  refusal.
+- A document carries no code. It can call only the public (no leading `_`) top-level functions
+  of the files in `operations`, in the `python` runtime, with no sinks.
+- Anyone who can submit can call any of them with arguments of their choosing: static partition
+  keys are passed to the function as written in the document, and any node's output can be wired
+  into any parameter. List only files written for that, and require a token.
+- Editing an operation, or the project code it uses, makes its results stale like any edit.
+- A queued or running run keeps the revision it was accepted with.
+- Schedules, partitions, batching and `collect` work as in Python. Project Python reads a
+  submitted node with `asset_ref("species")`; `partitions_from()` cannot name one.
+- Submissions are kept in `.barca/dynamic/` and survive restarts. They are not in the artifact
+  store's backup, so keep `.barca/` on a disk that outlives the server, or submit again.
+- Commands that load files on their own machine (`list`, `plan`, `get --local`) do not see
+  submitted nodes. If a later edit stops a document linking (a renamed operation), `/health`
+  reports it in `load_errors` as `graph:<graph_id>` and the rest keeps working.
+
 ## Manual and paused inputs of server runs
 
 `POST /runs` is cache-aware by default. `include_manual: true` brings Manual assets up to

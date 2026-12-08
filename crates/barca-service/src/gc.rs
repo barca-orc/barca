@@ -10,10 +10,10 @@ use crate::config::ResolvedConfig;
 
 /// `barca gc`: evict now ([`barca_store::gc::gc`]).
 pub async fn gc(cfg: &ResolvedConfig, opts: &GcOptions) -> Result<GcResult, BarcaError> {
-    barca_store::gc::gc(cfg, opts, barca_python::manual::manual_nodes).await
+    barca_store::gc::gc(cfg, opts, crate::submitted::manual_nodes).await
 }
 
 /// `serve`'s minute checkpoint ([`barca_store::gc::checkpoint`]).
 pub async fn checkpoint(cfg: &ResolvedConfig) -> Option<CacheReport> {
-    barca_store::gc::checkpoint(cfg, barca_python::manual::manual_nodes).await
+    barca_store::gc::checkpoint(cfg, crate::submitted::manual_nodes).await
 }

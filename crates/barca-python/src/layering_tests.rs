@@ -40,8 +40,9 @@ const ROWS: &[&[&str]] = &[
     &["cone"],
     // Extracted nodes of a file; the project's modules and their cones.
     &["parse", "project_modules"],
-    // From extracted nodes to the graph: references resolved, fingerprints computed.
-    &["link"],
+    // From extracted nodes to the graph: references resolved, fingerprints computed; the
+    // functions a submitted graph may call.
+    &["link", "operations"],
     // Project files in, a graph out.
     &["discover", "load"],
     // The `freshness=Manual` nodes of a project's files, for garbage collection.

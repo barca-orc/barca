@@ -308,6 +308,7 @@ mod tests {
             ),
             batch: vec!["all".into()],
             rules: barca_service::freshness::RunRules::tick("p.py:report"),
+            graphs: BTreeMap::from([("sales".to_string(), "0".repeat(64))]),
             timeout: None,
             kill_requeues: 0,
             queue: Default::default(),
@@ -326,6 +327,7 @@ mod tests {
         assert!(back.values);
         assert_eq!(back.partition, spec.partition);
         assert_eq!(back.rules, spec.rules);
+        assert_eq!(back.graphs, spec.graphs);
         for policy in [
             CachePolicy::CacheAware,
             CachePolicy::RefreshAll {

@@ -6,6 +6,7 @@
 use crate::parse::extract_pipeline;
 use barca_model::BarcaError;
 use barca_model::dag::Dag;
+use barca_model::graph_document::ExternalInput;
 use barca_model::process::Until;
 use std::fs;
 use std::path::PathBuf;
@@ -53,9 +54,10 @@ pub async fn build_static_dag(files: &[String]) -> Result<Dag, BarcaError> {
             std::path::Path::new("python"),
             false,
             false,
+            &Default::default(),
             Until::done(),
         )
-        .map(|(dag, _, _)| dag)
+        .map(|loaded| loaded.dag)
     })
     .await
     .map_err(|e| BarcaError::Other(format!("static DAG analysis failed: {e}")))?
@@ -98,6 +100,37 @@ pub async fn build_partial_dag_until(
                 deadline,
             },
         )
+    })
+    .await
+    .map_err(|e| BarcaError::Other(format!("DAG analysis task failed: {e}")))?
+}
+
+/// [`build_partial_dag_until`] for a server that also holds submitted graphs: `supplied` are
+/// their node ids, and the inputs that name one come back instead of failing.
+pub async fn build_host_dag_until(
+    files: &[String],
+    supplied: std::collections::HashSet<String>,
+    python: &std::path::Path,
+    until: Until<'_>,
+) -> Result<(Dag, Vec<ExternalInput>, Vec<LoadError>), BarcaError> {
+    let files = files.to_vec();
+    let python = python.to_path_buf();
+    let cancel = until.cancel.cloned();
+    let deadline = until.deadline;
+    tokio::task::spawn_blocking(move || {
+        load_files(
+            &files,
+            &[],
+            &python,
+            true,
+            true,
+            &supplied,
+            Until {
+                cancel: cancel.as_ref(),
+                deadline,
+            },
+        )
+        .map(|loaded| (loaded.dag, loaded.external, loaded.errors))
     })
     .await
     .map_err(|e| BarcaError::Other(format!("DAG analysis task failed: {e}")))?
@@ -234,8 +267,16 @@ pub fn build_dag_and_extracted_blocking(
     file_args: &[String],
     python: &std::path::Path,
 ) -> Result<(Dag, Vec<crate::extracted::ExtractedNode>), BarcaError> {
-    load_files(file_args, &[], python, false, true, Until::done())
-        .map(|loaded| (loaded.0, loaded.2))
+    load_files(
+        file_args,
+        &[],
+        python,
+        false,
+        true,
+        &Default::default(),
+        Until::done(),
+    )
+    .map(|loaded| (loaded.dag, loaded.nodes))
 }
 
 fn load_blocking(
@@ -244,7 +285,23 @@ fn load_blocking(
     partial: bool,
     until: Until<'_>,
 ) -> Result<(Dag, Vec<LoadError>), BarcaError> {
-    load_files(file_args, &[], python, partial, true, until).map(|(dag, errors, _)| (dag, errors))
+    load_files(
+        file_args,
+        &[],
+        python,
+        partial,
+        true,
+        &Default::default(),
+        until,
+    )
+    .map(|loaded| (loaded.dag, loaded.errors))
+}
+
+struct Loaded {
+    dag: Dag,
+    errors: Vec<LoadError>,
+    nodes: Vec<crate::extracted::ExtractedNode>,
+    external: Vec<ExternalInput>,
 }
 
 /// [`load_blocking`] of `file_args`, after `imported`: pipeline files read only because a
@@ -256,8 +313,9 @@ fn load_files(
     python: &std::path::Path,
     partial: bool,
     evaluate: bool,
+    supplied: &std::collections::HashSet<String>,
     until: Until<'_>,
-) -> Result<(Dag, Vec<LoadError>, Vec<crate::extracted::ExtractedNode>), BarcaError> {
+) -> Result<Loaded, BarcaError> {
     let file_args: Vec<String> = imported.iter().chain(file_args).cloned().collect();
     let file_args = file_args.as_slice();
     let mut errors = Vec::new();
@@ -380,7 +438,7 @@ fn load_files(
         if !more.is_empty() {
             // Dependencies first, so the given files' nodes stay last.
             let more: Vec<String> = more.into_iter().rev().collect();
-            return load_files(file_args, &more, python, partial, evaluate, until);
+            return load_files(file_args, &more, python, partial, evaluate, supplied, until);
         }
     }
     if !imported.is_empty() {
@@ -432,10 +490,16 @@ fn load_files(
         dag.groups = groups;
         dag.cannot_run = cannot_run(&dag, &broken_imports);
         dag.files_read = files_read;
-        return Ok((dag, errors, all_nodes));
+        return Ok(Loaded {
+            dag,
+            errors,
+            nodes: all_nodes,
+            external: Vec::new(),
+        });
     }
     let failed_files = errors.iter().map(|e| e.file.clone()).collect::<Vec<_>>();
-    let (dag, mut failures) = crate::link::isolate(&all_nodes, &failed_files);
+    let (dag, mut failures, _) =
+        crate::link::isolate_with(&all_nodes, &failed_files, Vec::new(), supplied);
     // The healthy nodes as written, as the full load above evaluates them: before building the
     // graph copies a source's keys onto each `partitions_from` consumer. Evaluated after, a
     // consumer in another file evaluated its source's expression in its own module, where the
@@ -446,7 +510,8 @@ fn load_files(
         .cloned()
         .collect();
     let unevaluated = resolve_dynamic_partitions(&mut healthy, python, until)?;
-    let (mut dag, additional) = crate::link::isolate_with(&healthy, &failed_files, unevaluated);
+    let (mut dag, additional, external) =
+        crate::link::isolate_with(&healthy, &failed_files, unevaluated, supplied);
     dag.cannot_run = cannot_run(&dag, &broken_imports);
     dag.files_read = files_read;
     failures.extend(additional);
@@ -502,7 +567,12 @@ fn load_files(
             }),
         }
     }
-    Ok((dag, errors, retained))
+    Ok(Loaded {
+        dag,
+        errors,
+        nodes: retained,
+        external,
+    })
 }
 
 /// The nodes of `dag` that cannot run because their file imports a project module that does

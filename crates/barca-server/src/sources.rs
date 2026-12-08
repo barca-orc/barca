@@ -125,9 +125,11 @@ pub struct Sources {
     config: Arc<ServeConfig>,
     pub loaded: Arc<tokio::sync::Mutex<Option<LoadedSources>>>,
     pub load_errors: Arc<RwLock<Vec<barca_service::load::LoadError>>>,
-    /// Bumped by the `--watch` file watcher on every DAG invalidation, so the
-    /// scheduler can re-read its job set without a restart.
+    /// Bumped by the `--watch` file watcher and by an accepted submission, so the scheduler
+    /// and the read cache see a changed graph without a restart.
     pub generation: Arc<AtomicU64>,
+    /// Held while a submission is validated and put in force: one at a time.
+    pub(crate) submitting: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Sources {
@@ -137,15 +139,56 @@ impl Sources {
             loaded: Arc::new(tokio::sync::Mutex::new(None)),
             load_errors: Arc::new(RwLock::new(Vec::new())),
             generation: Arc::new(AtomicU64::new(0)),
+            submitting: Arc::default(),
         }
     }
 
+    /// What the graph is loaded from: the configured files, the files submitted graphs may
+    /// call, and which submissions are in force.
     fn source_stamp(&self) -> Vec<Option<SourceStamp>> {
+        let resolved = &self.config.resolved;
+        let operations = resolved
+            .server_operations
+            .iter()
+            .map(|file| resolved.project_root.join(file));
+        let active = barca_service::submitted::active_path(resolved);
         self.config
             .files
             .iter()
-            .map(|file| SourceStamp::of(std::slice::from_ref(file)))
+            .cloned()
+            .chain(
+                operations
+                    .chain([active])
+                    .map(|path| path.display().to_string()),
+            )
+            .map(|file| SourceStamp::of(std::slice::from_ref(&file)))
             .collect()
+    }
+
+    /// The submitted graphs in force now.
+    pub(crate) fn active(
+        &self,
+    ) -> Result<barca_service::submitted::Active, barca_service::BarcaError> {
+        barca_service::submitted::read_active(&self.config.resolved)
+    }
+
+    /// The graph of `files` with the submissions `active` names, for a run accepted under
+    /// them. Not kept: the loaded graph is the one in force.
+    pub(crate) async fn dag_with(
+        &self,
+        files: &[String],
+        active: &barca_service::submitted::Active,
+        until: barca_service::process::Until<'_>,
+    ) -> Result<Arc<barca_service::dag::Dag>, barca_service::BarcaError> {
+        let combined = barca_service::submitted::load(
+            &self.config.resolved,
+            files,
+            active,
+            &self.config.python,
+            until,
+        )
+        .await?;
+        Ok(Arc::new(combined.dag))
     }
 
     pub(crate) fn graph_stale(&self) -> Option<bool> {
@@ -206,12 +249,15 @@ impl Sources {
         }
         for _ in 0..3 {
             let before = self.source_stamp();
-            let (dag, errors) = barca_service::load::build_partial_dag_until(
-                &self.config.files,
-                &self.config.python,
-                until,
-            )
-            .await?;
+            let barca_service::submitted::Combined { dag, errors, .. } =
+                barca_service::submitted::load(
+                    &self.config.resolved,
+                    &self.config.files,
+                    &self.active()?,
+                    &self.config.python,
+                    until,
+                )
+                .await?;
             if before != self.source_stamp() {
                 continue;
             }

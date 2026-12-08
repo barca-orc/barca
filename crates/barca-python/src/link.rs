@@ -25,6 +25,25 @@ use barca_model::python_content::PythonFunction;
 use crate::extracted::ExtractedNode;
 use crate::node_refs::{Resolver, file_dir, norm_path};
 use barca_model::dag::{Dag, DagError, DagParts, Edge, check_data_edge};
+use barca_model::graph_document::ExternalInput;
+use std::collections::HashSet;
+
+/// `asset_ref("name")` of a node no file defines but a submitted graph does.
+fn supplied_by(
+    refs: &Resolver,
+    file: &str,
+    reference: &barca_model::model::NodeRef,
+    supplied: &HashSet<String>,
+) -> Option<String> {
+    match reference {
+        barca_model::model::NodeRef::Canonical(name)
+            if supplied.contains(name) && refs.resolve(file, reference).is_err() =>
+        {
+            Some(name.clone())
+        }
+        _ => None,
+    }
+}
 
 /// Reject mixed static/evaluated and runtime-derived dimensions before Python evaluation.
 pub(crate) fn validate_partition_dimensions(nodes: &[ExtractedNode]) -> Result<(), DagError> {
@@ -290,7 +309,8 @@ pub(crate) fn isolate(
     nodes: &[ExtractedNode],
     failed_files: &[String],
 ) -> (Dag, Vec<(String, String)>) {
-    isolate_with(nodes, failed_files, Vec::new())
+    let (dag, failures, _) = isolate_with(nodes, failed_files, Vec::new(), &HashSet::new());
+    (dag, failures)
 }
 
 /// [`isolate`], with nodes already known to be broken: `failed` (node id, error)
@@ -299,8 +319,8 @@ pub(crate) fn isolate_with(
     nodes: &[ExtractedNode],
     failed_files: &[String],
     failed: Vec<(String, String)>,
-) -> (Dag, Vec<(String, String)>) {
-    use std::collections::HashSet;
+    supplied: &HashSet<String>,
+) -> (Dag, Vec<(String, String)>, Vec<ExternalInput>) {
     let refs = Resolver::new(nodes);
     let mut edges = Vec::new();
     let mut failures = failed;
@@ -317,6 +337,9 @@ pub(crate) fn isolate_with(
                 _ => None,
             }));
         for (param, upstream, required) in inputs {
+            if required && supplied_by(&refs, &node.source_file, upstream, supplied).is_some() {
+                continue;
+            }
             // Follow the resolver's priority: a failed lower-priority source
             // cannot hide an earlier healthy binding, and an earlier failed
             // source cannot redirect to a later healthy same-named node.
@@ -387,8 +410,8 @@ pub(crate) fn isolate_with(
             .filter(|n| !excluded.contains(&n.continuity_key()))
             .cloned()
             .collect();
-        match build(&selected) {
-            Ok(dag) => return (dag, failures),
+        match build_with(&selected, supplied) {
+            Ok((dag, external)) => return (dag, failures, external),
             Err(error) => {
                 let offenders: Vec<String> = match &error {
                     DagError::UnresolvedInput { node, .. }
@@ -444,6 +467,14 @@ pub(crate) fn isolate_with(
 
 /// Build a DAG from extracted nodes. Validates all constraints.
 pub fn build(nodes: &[ExtractedNode]) -> Result<Dag, DagError> {
+    build_with(nodes, &HashSet::new()).map(|(dag, _)| dag)
+}
+
+/// [`build`], leaving out the edges from `supplied` nodes and returning them instead.
+fn build_with(
+    nodes: &[ExtractedNode],
+    supplied: &HashSet<String>,
+) -> Result<(Dag, Vec<ExternalInput>), DagError> {
     validate_partition_dimensions(nodes)?;
     let resolved = resolve_partitions_from(nodes)?;
     let nodes = resolved.as_slice();
@@ -471,12 +502,23 @@ pub fn build(nodes: &[ExtractedNode]) -> Result<Dag, DagError> {
 
     // Second pass: resolve inputs into edges.
     let mut edges = Vec::new();
+    let mut external = Vec::new();
     let mut resolved_maps = Vec::with_capacity(nodes.len());
     for (downstream, node) in nodes.iter().enumerate() {
         let downstream_key = refs.ids[downstream].as_str();
         let mut resolved_inputs = HashMap::new();
         let mut resolved_collected = HashMap::new();
         for input in &node.inputs {
+            if let Some(upstream) = supplied_by(&refs, &node.source_file, &input.upstream, supplied)
+            {
+                external.push(ExternalInput {
+                    consumer: downstream_key.to_string(),
+                    param: input.param_name.clone(),
+                    upstream,
+                    collected: input.collected,
+                });
+                continue;
+            }
             let upstream = refs.resolve_input(node, &input.param_name, &input.upstream)?;
             let upstream_key = refs.ids[upstream].as_str();
             check_data_edge(
@@ -529,11 +571,12 @@ pub fn build(nodes: &[ExtractedNode]) -> Result<Dag, DagError> {
         .zip(resolved_maps)
         .map(|((node, id), (inputs, collected))| to_ir(node, id, inputs, collected))
         .collect();
-    Dag::from_parts(DagParts {
+    let dag = Dag::from_parts(DagParts {
         nodes,
         edges,
         ..DagParts::default()
-    })
+    })?;
+    Ok((dag, external))
 }
 
 #[cfg(test)]

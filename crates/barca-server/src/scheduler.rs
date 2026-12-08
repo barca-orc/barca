@@ -151,6 +151,7 @@ async fn trigger(
             timeout: job.timeout_seconds,
             kill_requeues: 0,
             queue: Default::default(),
+            graphs: Default::default(),
         },
     )
     .await
@@ -535,7 +536,9 @@ async fn scheduler_loop(state: &AppState) -> Result<&'static str, String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    if jobs.is_empty() && !state.config.watch {
+    // `--watch` and `[server] operations` can both bring a schedule after startup.
+    let may_gain_jobs = state.config.watch || !state.config.resolved.server_operations.is_empty();
+    if jobs.is_empty() && !may_gain_jobs {
         barca_service::errln!("[barca] no scheduled nodes — scheduler idle");
         return Ok("idle");
     }
@@ -666,7 +669,7 @@ async fn scheduler_loop(state: &AppState) -> Result<&'static str, String> {
             return Ok("draining");
         }
 
-        // `--watch`: re-read the job set when a source file changed.
+        // `--watch` and `POST /dynamic`: re-read the job set when the graph changed.
         let current_gen = state.reads.sources.generation.load(Ordering::Relaxed);
         if current_gen != seen_gen {
             let Ok(fresh) = progress.bounded("reload_jobs", reload_jobs(state)).await else {

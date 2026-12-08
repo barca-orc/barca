@@ -2,7 +2,7 @@
 openapi: 3.1.0
 info:
   title: Barca current HTTP API
-  version: '38'
+  version: '39'
   description: 'Normative current wire contract; specification version 38 is independent of package versions.
     Scope: registered barca-server routes and fallback responses. Authentication defaults off. Opt-in token mode requires a bearer token for every API method,
     including health, HEAD, ETag and SSE; read-only is an independent operating mode.
@@ -35,7 +35,7 @@ paths:
   /dynamic:
     post:
       operationId: submitDynamicGraph
-      summary: Validate and store a complete graph document
+      summary: Put a complete graph document into force (experimental; specs/behavior/submitted-graphs.md)
       requestBody:
         required: true
         content:
@@ -62,7 +62,7 @@ paths:
                   revision: {type: string, pattern: '^[0-9a-f]{64}$'}
                   nodes: {type: integer, minimum: 0}
         '200': *dynamicReceipt
-        '400': {description: Invalid graph document}
+        '400': {description: 'Invalid graph document, or one this server cannot run; nothing changes'}
         '403': {description: Read-only server}
         '413': {description: Document exceeds the request size limit}
         '503': {description: Server is draining}

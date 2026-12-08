@@ -189,7 +189,17 @@ async fn execute(
         let fut = run_reason.clone().scope(async {
             // A request that names files reads only those, as `barca get x a.py` does.
             let files = run_files(&state, &spec.files);
-            let dag = if spec.files.is_empty() {
+            let dag = if !spec.graphs.is_empty() || !state.reads.sources.active()?.is_empty() {
+                state
+                    .reads
+                    .sources
+                    .dag_with(
+                        files,
+                        &spec.graphs,
+                        barca_service::process::Until::cancelled(&cancel),
+                    )
+                    .await?
+            } else if spec.files.is_empty() {
                 state
                     .reads
                     .sources
