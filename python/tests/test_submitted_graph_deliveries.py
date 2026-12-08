@@ -20,30 +20,30 @@ BATCH = 64
 
 # The bodies both projects share. `calls.log` records what ran, one line a call.
 BODIES = {
-    "manifest": '''
+    "manifest": """
 def manifest():
     return json.loads(Path("deliveries.json").read_text())
-''',
-    "decode": '''
+""",
+    "decode": """
 def decode(delivery: str, revision: str):
     log("decode", delivery)
     return {"delivery": delivery, "revision": revision}
-''',
-    "score": '''
+""",
+    "score": """
 def score(delivery: list[str], decode: dict):
     log("score", *delivery)
     return {key: f"{key}:{decode[key]['revision']}" for key in delivery}
-''',
-    "summary": '''
+""",
+    "summary": """
 def summary(scores: list):
     log("summary")
     return sorted(scores)
-''',
-    "publish": '''
+""",
+    "publish": """
 def publish(summary: list):
     log("publish", str(len(summary)))
     return len(summary)
-''',
+""",
 }
 
 PRELUDE = """

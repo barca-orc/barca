@@ -261,9 +261,7 @@ def test_a_queued_run_keeps_the_graph_it_was_accepted_with(tmp_path):
 
 
 def test_only_listed_public_functions_can_be_called(tmp_path):
-    root = make_project(
-        tmp_path / "p", ops=IRIS_OPS, other="def secret():\n    return 'no'\n"
-    )
+    root = make_project(tmp_path / "p", ops=IRIS_OPS, other="def secret():\n    return 'no'\n")
     not_offered = "is not an operation of this server"
     with server_on(root) as server:
         refused(server, document("x", node("a", "secret", file="other.py")), not_offered)
