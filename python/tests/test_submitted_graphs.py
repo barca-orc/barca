@@ -295,7 +295,7 @@ def test_a_read_only_server_refuses_a_submission(tmp_path):
         submit(server, iris_graph("more"), expect=(403,))
 
 
-def test_token_authentication_covers_submitted_graphs(tmp_path):
+def test_token_authentication_covers_submitted_graphs(tmp_path, monkeypatch):
     from .test_server_tokens import TokenServer, cli, exchange
 
     root = make_project(tmp_path / "p", ops=IRIS_OPS, pipeline="")
@@ -308,6 +308,8 @@ def test_token_authentication_covers_submitted_graphs(tmp_path):
         submit(server, iris_graph(), expect=(401,), token="barca_nonsense")
         assert request(server, "GET", f"/dynamic/{'0' * 64}")[0] == 401
         submit(server, iris_graph(), expect=(201,), token=connection["token"])
+        monkeypatch.setenv("BARCA_SERVER_TOKEN", connection["token"])
+        assert barca.get("species", server=f"http://127.0.0.1:{server.port}") == EACH_50
     finally:
         server.kill()
 

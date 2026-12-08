@@ -119,18 +119,11 @@ class Run:
             time.sleep(poll)
 
 
-class Client:
-    """Client for the ``barca serve`` JSON API."""
+class _Connection:
+    """Where a server is and how to authenticate to it. Every request the Python package
+    makes to a server goes through one."""
 
-    def __init__(self, base_url: str = DEFAULT_URL, timeout: float = 30.0) -> None:
-        warnings.warn(
-            "barca.Client is deprecated (no scheduled removal; a removal lands in a minor "
-            "release); use "
-            "barca.api with server=True instead, e.g. barca.get('daily_report', server=True) "
-            "(barca docs server-mode)",
-            DeprecationWarning,
-            stacklevel=2,
-        )
+    def __init__(self, base_url: str, timeout: float) -> None:
         try:
             parts = urllib.parse.urlsplit(base_url.rstrip("/"))
             if (
@@ -205,7 +198,7 @@ class Client:
     def _open(self, req):
         return self._opener.open(req, timeout=self.timeout)
 
-    def _request(self, method: str, path: str) -> Any:
+    def _send(self, method: str, path: str) -> bytes:
         url = f"{self.base_url}{path}"
         if not _server_scope(self.base_url, url):
             raise BarcaError("server request left the configured origin or proxy path")
@@ -227,10 +220,26 @@ class Client:
             raise BarcaError(
                 f"cannot reach barca server at {self.base_url}: {self._redact(str(e.reason))}"
             ) from None
+        return body
 
-        if not body:
-            return None
-        return json.loads(body)
+
+class Client(_Connection):
+    """Client for the ``barca serve`` JSON API."""
+
+    def __init__(self, base_url: str = DEFAULT_URL, timeout: float = 30.0) -> None:
+        warnings.warn(
+            "barca.Client is deprecated (no scheduled removal; a removal lands in a minor "
+            "release); use "
+            "barca.api with server=True instead, e.g. barca.get('daily_report', server=True) "
+            "(barca docs server-mode)",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        super().__init__(base_url, timeout)
+
+    def _request(self, method: str, path: str) -> Any:
+        body = self._send(method, path)
+        return json.loads(body) if body else None
 
     # ── read endpoints ─────────────────────────────────────────────────────
 
