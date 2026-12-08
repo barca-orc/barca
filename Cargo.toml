@@ -53,5 +53,5 @@ codegen-units = 1
 [profile.fast]
 inherits = "release"
 lto = false
-codegen-units = 16
+codegen-units = 4
 incremental = true
