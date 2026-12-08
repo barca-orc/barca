@@ -233,7 +233,10 @@ fn nested_groups_round_trip_with_the_graph_identity() {
     ]);
     let parsed = parse_document(&doc.to_string()).unwrap();
     assert_eq!(parsed.graph_id, doc["graph_id"].as_str().unwrap());
-    assert_eq!(parsed.dag.groups.len(), 2);
+    assert_eq!(
+        serde_json::to_value(&parsed.dag.groups).unwrap(),
+        doc["groups"]
+    );
     doc["groups"][1]["members"] = json!(["outer"]);
     assert!(parse(&doc).unwrap_err().to_string().contains("cycle"));
 }

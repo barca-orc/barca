@@ -191,8 +191,8 @@ pub struct ParsedDocument {
 
 pub fn parse_document(text: &str) -> Result<ParsedDocument, GraphDocumentError> {
     let source = DocumentSource::parse(text)?;
-    let graph_id = source.graph_id.clone();
-    let dag = link_documents([source])?;
+    let graph_id = source.graph_id;
+    let dag = compile(source.nodes, source.groups, |_| &graph_id)?;
     Ok(ParsedDocument { graph_id, dag })
 }
 
@@ -280,10 +280,7 @@ pub fn link_documents(
         groups.extend(source.groups);
     }
     groups.sort_by(|a, b| a.id.cmp(&b.id));
-    validate_groups(&groups, &nodes)?;
-    let mut dag = compile(&owners, nodes.into_values().collect())?;
-    dag.groups = groups;
-    Ok(dag)
+    compile(nodes, groups, |id| &owners[id])
 }
 
 /// Assign entry/exit positions in the membership forest. Descendant checks are then
@@ -353,10 +350,13 @@ fn validate_groups(
     Ok(())
 }
 
-fn compile(
-    owners: &BTreeMap<String, Arc<str>>,
-    nodes: Vec<Node>,
+fn compile<'a>(
+    nodes: BTreeMap<String, Node>,
+    groups: Vec<crate::ir::NodeGroup>,
+    owner: impl Fn(&str) -> &'a str,
 ) -> Result<Dag, GraphDocumentError> {
+    validate_groups(&groups, &nodes)?;
+    let nodes: Vec<_> = nodes.into_values().collect();
     // Check references and cycles before resolving inherited dimensions. Topological order
     // here is for resolution only. The final DAG keeps the canonical node-ID order.
     let mut dependencies = DiGraph::<&str, ()>::new();
@@ -389,7 +389,10 @@ fn compile(
             "cycle detected",
         )
     })?;
-    let mut parts = DagParts::default();
+    let mut parts = DagParts {
+        groups,
+        ..DagParts::default()
+    };
     let mut partition_specs: Vec<HashMap<String, PartitionSpec>> =
         vec![HashMap::new(); nodes.len()];
     let mut inherited_dims = vec![Vec::new(); nodes.len()];
@@ -463,7 +466,7 @@ fn compile(
             }
         }
         parts.nodes.push(node.to_dag_node(
-            &owners[&node.id],
+            owner(&node.id),
             specs,
             std::mem::take(&mut inherited_dims[i]),
             direct,
