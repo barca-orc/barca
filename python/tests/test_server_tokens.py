@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 from barca.client import Client
 
+import barca
+
 from . import helpers
 from .helpers import QUICK, clean_env, wait_until
 from .served import Serve
@@ -112,6 +114,8 @@ def test_local_bootstrap_connects_a_real_server_and_cli_and_python_use_issued_to
         assert json.loads(result.stdout)["final_output"] == 42
         monkeypatch.setenv("BARCA_SERVER_TOKEN", token)
         assert Client(f"http://127.0.0.1:{server.port}").health()["status"] == "ok"
+        # The run and the download of its result both carry the token.
+        assert barca.get("value", server=f"http://127.0.0.1:{server.port}") == 42
         status, listed = exchange(server, "GET", "/auth/tokens", token)
         assert status == 200
         assert token not in json.dumps(listed)

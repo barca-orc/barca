@@ -11,8 +11,6 @@ import shutil
 import subprocess
 import sys
 import tomllib
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -230,11 +228,16 @@ def _server_output(url: str, run_id: str, fmt: str) -> Any:
     """A served run's final artifact, read from ``GET /runs/{run_id}/output``."""
     import tempfile
 
+    from barca.client import _Connection  # barca.client imports BarcaError from here
+
+    server = _Connection(url, timeout=300)
     try:
-        with urllib.request.urlopen(f"{url}/runs/{run_id}/output", timeout=300) as resp:
-            body = resp.read()
-    except (urllib.error.URLError, OSError) as e:
-        raise BarcaError(f"cannot read the output of run {run_id} from {url}: {e}") from e
+        body = server._send("GET", f"/runs/{run_id}/output")
+    except (BarcaError, OSError) as e:
+        raise BarcaError(
+            f"cannot read the output of run {run_id} from {server.base_url}: "
+            f"{server._redact(str(e))}"
+        ) from None
     suffix = _FORMAT_EXTENSIONS.get(fmt, "")
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / f"output{suffix}"
