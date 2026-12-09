@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.63.1 (2026-12-09)
+
 ### Bug Fixes
 
 - `barca.get()` and `barca.run()` with `server=` send `BARCA_SERVER_TOKEN` (or the URL's
