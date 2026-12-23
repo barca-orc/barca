@@ -22,11 +22,13 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   `barca status scored --overview --json` peaks at 339 to 359 MiB where it peaked at 799 to
   904 MiB, and holds 2 steps where it held 400,002; a server that has answered
   `GET /assets/scored/partitions/overview` peaks at 351 to 462 MiB where it peaked at 811 to
-  965 MiB. What a key view keeps of each key (its state and latest attempt, across the
+  964 MiB. The key views take more CPU for it (7.8 to 9.3 s of user time for the overview
+  where it took 4.5 to 5.7 s) and, like a dry run, now write a scratch file under the temp
+  directory (14 MB here) and fail with exit 3 when it has no room. What a key view keeps of each key (its state and latest attempt, across the
   node's chain) still grows with the keys. Also measured, and not changed: `barca status`,
   `--dry-run`, `GET /state` and `GET /nodes` hold no key in any case tried (as recorded,
   code edited, a failed key, a key added, after an unchanged run; with a `file://` store;
-  against a server's ledger), and a new server's own peak at this size (350 to 415 MiB) is
+  against a server's ledger), and a new server's own peak at this size (346 to 415 MiB) is
   its first pass packing small results, not the prediction (29 to 52 MiB with
   `[cache] pack_small = false`). `benchmarks/RESULTS.md`, "Key views and the server's routes
   at 200,000 keys".

@@ -486,7 +486,11 @@ about 0.1 KB a key, against the 1.9 to 3.4 KB a key the step, run hashes and cac
 were while every key was held. What such a caller builds from the lists still grows with
 the keys: a key view keeps a state and the latest attempt of every key of the node's chain.
 At 200,000 keys an asset (two chained assets, 400,000 partition keys),
-`barca status NODE --overview --json` peaks at 339 to 359 MiB where it peaked at 799 to 904 MiB
+`barca status NODE --overview --json` peaks at 339 to 359 MiB where it peaked at 799 to 904 MiB,
+and takes 7.8 to 9.3 s of user CPU where it took 4.5 to 5.7 s: deciding by window and listing
+the keys costs time. These callers also write the prediction's scratch file under the temp
+directory, as a dry run does, and fail (exit 3) when it has no room; a read that is killed
+leaves the file behind
 ([measurements](../../benchmarks/RESULTS.md#key-views-and-the-servers-routes-at-200000-keys-2026-12-23)).
 Conformance: `python/tests/test_predict_listed_windows.py` compares these reads with the
 prediction holding every key after code edits, key-set changes, a failed key and deleted
@@ -514,7 +518,7 @@ measured on 0.63.1 and on the change that lists the keys
 none of them holds every key for `status`, a dry run, `GET /state` or `GET /nodes`. A new
 server's own peak at that size is not the prediction's: its first checkpoint packs small
 results ([cache] `pack_small`, on by default), which reads every loose result row of an
-asset and took 350 to 415 MiB at 200,000 keys an asset, against 29 to 52 MiB with packing
+asset and took 346 to 415 MiB at 200,000 keys an asset, against 29 to 52 MiB with packing
 off. Not measured: an object store other than `file://`, the ledger above 20,000 keys an
 asset, and a heap profile (the figures are the process's peak resident memory).
 

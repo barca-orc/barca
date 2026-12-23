@@ -1241,8 +1241,17 @@ key views.
 Machine: Apple M4 Max, 16 cores, 64 GB, macOS 26.2, Python 3.14.3, `pool_size = 4`, release
 builds of both commits. The machine was shared with other builds during every run (load average
 8 to 65, the disk 97 to 100% full), so the wall times are not comparable with the Fedora figures
-elsewhere in this file and vary between columns for reasons that are not the change. The memory
-figures repeat within a few MiB.
+elsewhere in this file and are loose between columns. The memory figures repeat within a few MiB.
+
+The key views cost more CPU with the change. A separate check (chain, as recorded, four
+interleaved runs a build, load average 12 to 45) of `status scored --overview --json`: 4.5 to
+5.7 s of user CPU on 0.63.1 and 7.8 to 9.3 s with the change (wall 8.8 to 19.1 s and 11.3 to
+14.3 s); `--grid`, `--keys --limit 5` and `--key` take 4.6 to 5.1 s and 6.8 to 7.0 s. System
+time is equal. The same binary with the windows off (`BARCA_TEST_PREDICT_WINDOW=0`) takes 5.4
+to 5.5 s, so the cost is deciding by window and listing the keys afterwards. The key views
+also write the prediction's scratch file under the temp directory now (14.4 MB at 200,000
+keys), as `get --dry-run` does: with no room there they fail with exit 3, and a read that is
+killed leaves the file behind.
 
 Method: `benchmarks/partition_audit/inspection_cases.py seed SHAPE DIR --keys N`, then
 `measure DIR --bin BARCA --runs R`. Shapes: `chain` (a sensor yields the keys, `raw` and `scored`
