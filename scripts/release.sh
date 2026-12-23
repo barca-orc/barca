@@ -28,16 +28,17 @@
 #   BARCA_GH_USER=<login> scripts/release.sh 0.35.0
 #
 # The script then runs gh with that account's token (`gh auth token --user <login>`, exported
-# as GH_TOKEN for its own gh calls only). GH_TOKEN and GH_CONFIG_DIR work as gh documents
-# them. A shell function or alias named `gh` (a profile switcher) is not seen by this script:
-# it runs the gh binary. `git push` uses git's own credentials, not gh's.
+# as GH_TOKEN, so every command the script runs afterwards sees it). GH_TOKEN and GH_CONFIG_DIR
+# work as gh documents them. A shell function or alias named `gh` (a profile switcher) is not seen by this script:
+# it runs the gh binary. `git push` uses git's own credentials: over ssh that is the ssh key; over https
+# with gh as git's credential helper it is the same GH_TOKEN.
 #
 # When the PR merges, .github/workflows/release-tag.yml tags the merge commit vX.Y.Z and starts
 # the release workflow (wheels, GitHub Release, PyPI, barca.sh). Remove the worktree with
 # scripts/remove-worktree.sh release-vX.Y.Z.
 set -euo pipefail
 
-usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 version="" dry=0 keep=0 durations=fetch durations_file=""
 while [ $# -gt 0 ]; do

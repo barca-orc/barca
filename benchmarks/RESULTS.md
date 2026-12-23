@@ -1496,7 +1496,7 @@ its resident size (`benchmarks/partition_audit/process_memory.py`). "First start
 `.barca/gc-state.json` put back to what the seed left, so the server's first size check counts
 the project as a new one; "second start" follows it without that. A range is two rounds, in
 the order 0.63.1 then 0.63.3. The rounds are not identical projects: each start with packing
-on packed 0 to 8,192 results, so the loose results went from 400,003 to 354,943 over the
+on packed 0 to 12,288 results, so the loose results went from 400,003 to 354,943 over the
 twelve starts.
 
 **mixed, 200,000 keys an asset**
@@ -1531,14 +1531,20 @@ What the numbers say:
 - With packing off both builds stay at 38 to 42 MiB for `/state` and `/nodes` at 200,000 keys
   and 34 to 40 MiB at 50,000: those reads do not grow with the keys. The 0.63.3 server with
   packing on is therefore about 80 MiB above the same server with it off at 200,000 keys.
-  That is the page of rows and what the pass builds from it; it was not broken down further.
-- At 50,000 keys the pack pass did nothing at startup on either build (4 to 12 ms, no rows
-  held, the loose count unchanged), and the first start is 72 to 81 MiB against 45 to 51 MiB
-  for the second: the difference is the first size check, which counts the rows of the
-  metadata database (`[trace] cache size check 985.2ms (most rows held 20000)` on 0.63.3).
+  What makes up that difference was not broken down.
+- At 50,000 keys, in the one round of the table, the pack pass did nothing at startup on
+  either build (4 to 12 ms, no rows held, the loose count unchanged), and the first start is
+  72 to 81 MiB against 45 to 51 MiB for the second: the difference is the first size check,
+  which counts the rows of the metadata database (`[trace] cache size check 985.2ms (most
+  rows held 20000)` on 0.63.3). That round is not what a start at 50,000 keys always does. A
+  second seeding of the same project (91,813 loose results) on the same build ran a pack
+  pass in each of four starts with packing on (6.5 to 17.1 s, at most 16,383 rows held,
+  4,096 to 8,192 results packed a start), and `GET /state` peaked at 106 to 125 MiB; with
+  packing off it peaked at 37 MiB. So the roughly 80 MiB above packing-off is there at 50,000
+  keys too when a pass runs: it does not grow from 50,000 to 200,000 keys.
 - The overview peak (the key view) is the change of the section above, not of #1338: 294 to
   316 MiB on 0.63.3 against 784 to 1,126 MiB on 0.63.1 at 200,000 keys.
 
 Not measured: a release build of 0.63.3, a project with a store, more than two rounds, and
-why a start at 50,000 keys runs no pack pass while one at 200,000 does (the 200,000-key
-project had only loose results; the 50,000-key one had been packed from by its seed runs).
+why the starts of the first 50,000-key round ran no pack pass while those of the second
+seeding did.
