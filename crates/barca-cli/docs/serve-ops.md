@@ -121,6 +121,69 @@ killed drains in a row is recorded as interrupted, so a run that keeps its serve
 cannot loop. The predecessor's queue ownership is authoritative: recovery records an
 existing running row as interrupted even when its PID or host cannot be checked.
 
+A resumed run counts as in flight for its node until it has run, so the catch-up and the ticks
+of that node are skipped meanwhile, each with a line naming the resumed run
+(`barca docs scheduling`). The run the dead server was executing does not: it is `interrupted`
+before the catch-up, which starts a new run of its node when a tick elapsed. With `--max-runs 1`
+the resumed runs start one at a time, so a first run that does not end holds back the nodes of
+every scheduled run queued behind it, as it does without a restart: `barca queue` lists it
+under `running`, `barca cancel RUN_ID` ends it and the next one starts. A run someone asks for
+is not held back by a resumed run of the same node; it starts beside it.
+
+The recorded queue is a dead server's only when no server holds the environment. A server
+started beside a live one on the same project (it cannot take `.barca/serve.lock`) resumes
+none of the queued runs and interrupts none of the running ones, and prints
+`[barca] warning: another server holds this environment (...)`. It then tries for the lock
+every 2 seconds. When the holder exits, drained or killed, it takes the lock, prints
+`[barca] the server that held this environment has exited; this server holds it now and takes
+over the run queue it left`, and does what a server started at that moment does, once: a run
+the holder was executing when it was killed is recorded `interrupted` and not started again,
+a run its drain put back and the runs it left queued are resumed in their order behind this
+server's own queued runs, and the lines are those of a startup (`resuming N queued runs`).
+The runs this server accepted itself are left as they are. Its scheduler has run since it
+started, so there is no catch-up: the ticks of a resumed run's node are skipped until it has
+run, as after a restart. When several servers wait, one takes the lock and the others go on
+waiting for it. A draining server takes nothing over. The server that took over does not
+open the project socket (`barca docs server-mode`); it is reached by its URL. That stays so
+when the first server is started again: the server that took over holds the lock, so the
+restarted one starts as the second server and opens no socket either, and `barca queue`,
+`barca queue pause` and `barca cancel` in the project find no server until they are given
+`--server URL` (a `barca run` there runs locally, beside both). A server that takes over
+with other files than the holder served fails the holder's queued runs it cannot find
+(`Asset 'one' not found`), where the holder restarted would have run them. The pause is
+recorded once for the project and each server keeps its own copy of it: a server started
+beside a holder whose queue is paused does not start paused, and a server that takes over
+reads the recorded pause then, in place of its own (paused through its own
+`barca queue pause --server URL`, it is resumed by a takeover when the holder's queue was
+not paused). A `--read-only`
+server holds the lock too but no queue, so a writer started beside one resumes as usual; a
+`--read-only` server that did not get the lock at startup never takes it. A `--read-only`
+server of barca 0.63.5 or earlier does not say in the lock that it is read-only, so a writer
+beside it waits as it does beside a writing server, and resumes the queue when that server
+exits.
+
+When `serve.lock` cannot be opened or locked for another reason (seen with a file of mode
+`000`), the server prints `[barca] warning: could not take
+.barca/serve.lock (...)`, resumes the recorded queue as a server alone does and does not try
+again: a second server in the project is then not detected, and `barca state restore` and
+`barca state reset` do not see this one.
+
+A killed server's workers are not stopped with it. A worker goes on with the step it was
+executing until that step returns, and only then finds its server gone and exits. The run is
+recorded `interrupted` meanwhile, so its node is not in flight: a catch-up run or a tick of
+the same node, on the next server or on the one that takes over, can execute beside the dead
+run's last step, and a task's side effects then happen twice, at the same time. Seen with a
+task that takes 25 s and fires every 5 s: the server was killed 3 s into the step, its worker
+finished the step 22 s later, and the run of the next tick started on the second server 2 s
+after the kill and ran beside it for 20 s (#1352). Stop a server with SIGTERM and give it its drain
+("Stopping the server" below) where that matters.
+
+Two writing servers on one project remain unsupported. Each schedules and queues on its own. A
+queue row does not record which server accepted it, so only the lock holder's queue is left
+alone: a server that takes the lock, as it starts or when the holder exits, takes over every
+row but its own, those of another writer still running included, and so does one started
+while a `--read-only` server holds the lock. Run the second server `--read-only`.
+
 Each requeue preserves the stopped execution, its logs, step evidence and stop reason under
 a linked attempt ID. `barca history RUN_ID --json` exposes `previous_attempts` (each with
 `run_id`, `attempt` and `stop_reason`); the UI links those executions from the original run.
@@ -276,7 +339,7 @@ executes takes every result earlier runs left pending and uploads them while its
 execute; other runs start beside it and leave those uploads to it. A `get` the server proves
 cached is answered without a worker and without opening the store (it holds no run slot), so
 it takes none: after one, the pending results were still pending, and the next `get` that
-computed a step uploaded them. Up to 0.63.4 that run uploaded them and waited
+computed a step uploaded them. Up to 0.63.5 that run uploaded them and waited
 for all of them before it started a worker: 262 results (1.8 GB) over a 3 MB/s link held a
 server's runs for 11 minutes, with `capacity.in_use` 0 and nothing saying why. What still
 waits is the end of the run that took them, when its steps succeeded. It stays `running` until

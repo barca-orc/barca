@@ -278,7 +278,7 @@ a server's drain timeout, is kept pending the same way; the run is then `cancell
   they fail again the run still exits 0 if its steps succeed, and reports them again.
   Afterwards `barca status` shows them `cached`.
 
-No step waits for these uploads (up to 0.63.4 a run uploaded them and waited for all of them
+No step waits for these uploads (up to 0.63.5 a run uploaded them and waited for all of them
 before it started a worker, so a slow store held every run that long). What waits is the end of
 the run, as it does for the run's own uploads:
 
