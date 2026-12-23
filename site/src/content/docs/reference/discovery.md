@@ -61,14 +61,33 @@ started with, the helper modules its steps import, a pipeline file read because 
 file takes an input from it or names one of its nodes in a `group(...)`, and each path
 where such a module was looked for and not found. A request that reads the graph loads it
 again when one of them changed, appeared or was deleted, so a file that did not load
-because a module it names was missing loads once the module is there. One that changes,
-appears or is deleted while the graph is being loaded is loaded again before the request is
-answered, up to three times; after that the request gets the last graph and the next one
-loads again. `GET /health` reports the last load and starts none. With `--watch` those
-files are watched too, and a change to one reloads the graph and the schedule without a
-request. Outside the directories of the files the server was started with, a write to any
-other file loads nothing. A directory that did not exist at the last load is not watched,
-so what appears in it is seen by the next request and not by the schedule.
+because a module it names was missing loads once the module is there. `GET /health`
+reports the last load and starts none.
+
+Whether a file changed is read from its size, its times and its inode, as they were just
+before the load read the file and as they are afterwards; the clock is not consulted, so a
+file dated in the future is not a changed file. A graph answers requests without being loaded
+again once its files have been still for two seconds. A file the server was started with
+whose modification time is in the future never has been, and each request that reads the
+graph loads it.
+
+When a file changes, appears or is deleted while the graph is being loaded, the server
+loads once more before it answers, so the request sees the files as they are. It does that
+once. If a file changed during the second load too, or during the load before this request,
+the request is answered with the graph it has, which may be the one from before the last
+change. Nothing keeps such a graph: the next request loads again, on every route, and the
+scheduler reads its jobs again every five seconds until a load ends with its files as it
+found them. With `--watch`, the watcher loads again once such files have been quiet for a
+moment. Files that are rewritten all the time (a generated module, a sync tool) therefore cost
+each request one load, not several.
+
+With `--watch` those files are watched too, and a change to one reloads the graph and the
+schedule without a request. Outside the directories of the files the server was started
+with, a write to any other file loads nothing. A directory that did not exist at the last
+load is not watched, so what appears in it is seen by the next request and not by the
+schedule; from that request on its files are watched like the others. Renaming a watched
+directory away, or back, reloads nothing by itself: the next request sees its files gone or
+back, and an edit to one of them once the directory is back reloads as before.
 A walk finding no file importing barca remains an error (exit 2).
 
 Files you name explicitly are always read, whatever their name or location, and need not import
@@ -86,7 +105,10 @@ members' files, and lists the members with what they depend on.
 not started with (one added later, or one left out of `barca serve <files>`) is read for
 the nodes a loaded file takes as inputs or names in a group, and for what those depend on.
 Such a node is a node of the server's graph like any other: `barca list` and the UI show it,
-a run can target it, and its `Schedule(...)` or sensor runs. The other nodes of that file are
+a run can target it, and its `Schedule(...)` or sensor runs. The scheduler takes its jobs at
+startup and, with `--watch`, when a watched file changes: without `--watch` a node read from
+a file added after startup is listed and can be run, and `GET /schedule` does not list it
+until a restart. The other nodes of that file are
 not loaded, scheduled or not, until a restart. With `pipelines/reports.py` served and
 `pipelines/transforms.py` defining a scheduled `daily_revenue` that `reports.py` takes as an
 input and a scheduled `audit` that nothing names, the server schedules `daily_revenue` and

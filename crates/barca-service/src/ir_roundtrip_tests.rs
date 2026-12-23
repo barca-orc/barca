@@ -6,7 +6,7 @@
 //! is reachable only through the parser. The JSON here is serde's derive of internal types. It
 //! is not a format: nothing reads or writes it outside this test.
 //!
-//! What does not go through, by decision: `Dag::files_read` and `Dag::files_missing`, which
+//! What does not go through, by decision: `Dag::files_read` and `Dag::files_seen`, which
 //! describe the load and not the graph (`docs/engineering/ir.md`). The test copies them across
 //! so that the comparison is of the graph alone.
 
@@ -260,7 +260,7 @@ async fn a_graph_written_as_json_and_read_back_plans_and_hashes_the_same() {
     let mut back = Dag::from_parts(parts).unwrap();
     // Not the graph's: which files the load read, for `barca serve` to watch.
     back.files_read = dag.files_read.clone();
-    back.files_missing = dag.files_missing.clone();
+    back.files_seen = dag.files_seen.clone();
 
     // The data is the same data: nodes and edges in the same order, field for field.
     assert_eq!(

@@ -1,6 +1,7 @@
 """A served file is loaded again when a file its load depended on changes or appears (#1334)."""
 
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -353,6 +354,249 @@ def test_a_followed_file_that_changes_while_the_graph_loads_is_loaded_again(
         assert affected == ([] if expected == ALL else [["pipeline/down.py:down"]])
         code = server.request("POST", "/get/down")[0]
         assert code == (200 if expected == ALL else 404)
+
+
+def churning(gate, schedule: bool = False) -> str:
+    """`pipeline/down.py` with partition keys whose evaluation, which is part of loading the
+    graph, counts itself in `gate/loads` and, while `gate/churn` exists, changes the file the
+    load followed to (`pipeline/combos.py`, read by then): every load is one during which a
+    file it read changed, with no clock involved. `gate/churn` holds how it ends: nothing
+    (it goes on), `end` (this evaluation is the last) or a number (that many evaluations; a load
+    makes `EVALUATIONS` of them).
+    The last one does what `gate/last` names instead of rewriting: `delete` the file, with
+    more than two seconds of the load left, or write it `plain`, without its schedule."""
+    combos = SCHEDULED if schedule else COMBOS
+    return (
+        "import pathlib, time\n"
+        "from barca import asset, asset_ref, partitions\n\n"
+        f"GATE = pathlib.Path({str(gate)!r})\n"
+        "COMBOS = pathlib.Path(__file__).parent / 'combos.py'\n\n"
+        "def keys():\n"
+        "    with (GATE / 'loads').open('a') as loads:\n"
+        "        loads.write('load\\n')\n"
+        "    churn = GATE / 'churn'\n"
+        "    if not churn.exists():\n"
+        "        return ['k']\n"
+        "    with (GATE / 'churned').open('a') as churned:\n"
+        "        churned.write('load\\n')\n"
+        "    done = len((GATE / 'churned').read_text().splitlines())\n"
+        "    how = churn.read_text()\n"
+        "    if how == 'end' or (how and done >= int(how)):\n"
+        "        churn.unlink()\n"
+        "        if (GATE / 'last').read_text() == 'delete':\n"
+        "            COMBOS.unlink()\n"
+        "            time.sleep(2.2)\n"
+        "        else:\n"
+        f"            COMBOS.write_text({COMBOS!r})\n"
+        "    else:\n"
+        f"        COMBOS.write_text({combos!r} + '# ' + str(done) + '\\n')\n"
+        "    return ['k']\n\n"
+        "@asset(partitions={'key': partitions(keys())})\n"
+        "def parts(key): return key\n\n"
+        "@asset(inputs={'value': asset_ref('pipeline/combos.py:combos')})\n"
+        "def down(value): return value + 1\n"
+    )
+
+
+SCHEDULED = COMBOS.replace("import asset", "import asset, Schedule").replace(
+    "@asset()", '@asset(freshness=Schedule("* * * * * *"))'
+)
+
+
+def load_count(gate) -> int:
+    loads = gate / "loads"
+    return len(loads.read_text().splitlines()) if loads.exists() else 0
+
+
+# One load of the graph evaluates the keys twice.
+EVALUATIONS = 2
+
+
+def cost(gate, request) -> float:
+    """How many times the graph was loaded for `request`, by the evaluations of the keys.
+    (`GET /assets` and `GET /health` evaluate nothing else; `GET /state` does.)"""
+    before = load_count(gate)
+    request()
+    return (load_count(gate) - before) / EVALUATIONS
+
+
+def kept(server, gate) -> None:
+    """Wait until a request is answered with the graph in force, without loading: its files
+    have been still for a moment, and the server's own first `GET /state` computation, which
+    loads once a moment after startup, is over."""
+    still = {"count": -1, "since": time.monotonic()}
+
+    def quiet() -> bool:
+        free = cost(gate, lambda: server.get("/assets")) == 0
+        count = load_count(gate)
+        if count != still["count"]:
+            still.update(count=count, since=time.monotonic())
+        return free and time.monotonic() - still["since"] > 2.5
+
+    wait_until(quiet, "the graph to be in force")
+
+
+def test_files_that_keep_changing_while_the_graph_loads_cost_a_request_one_load(project, gate):
+    """A load during which one of its files changed is done once more, so that the request
+    answers with the files as they are. When the load before it was such a load too, the files
+    are changing all the time, and the request is answered with one load, as it was before the
+    server followed to those files: each request used to load three times."""
+    (project / "pipeline" / "combos.py").write_text(COMBOS)
+    down = project / "pipeline" / "down.py"
+    down.write_text(churning(gate))
+    with start(project, files=("pipeline/down.py",)) as server:
+        kept(server, gate)
+        down.write_text(churning(gate) + "\n# edited\n")
+        assert cost(gate, lambda: server.get("/assets")) == 1, "EVALUATIONS is not what a load does"
+        kept(server, gate)
+        (gate / "churn").touch()
+        down.write_text(churning(gate) + "\n# edited again\n")
+        costs = [cost(gate, lambda: server.get("/assets")) for _ in range(4)]
+        assert costs == [2, 1, 1, 1]
+        assert server.get("/health")["graph_stale"] is True
+        # The files stop changing: one load, which is in force once they have been still.
+        (gate / "churn").unlink()
+        assert cost(gate, lambda: nodes(server)) == 1
+        assert nodes(server) == ALL
+        kept(server, gate)
+        assert server.get("/health")["graph_stale"] is False
+
+
+@pytest.mark.parametrize("dated, each", [("combos.py", 0), ("helper.py", 0), ("down.py", 1)])
+def test_a_file_dated_ahead_of_the_clock_did_not_change_while_the_graph_loaded(
+    project, gate, dated, each
+):
+    """Whether a file changed during a load was read off the clock: a file whose modification
+    time is ahead of it had changed during every load, so every request loaded three times.
+    A followed file or a helper module dated ahead now costs nothing. A file the server was
+    started with costs one load a request, as it did before: its state is not trusted while
+    its time is not in the past."""
+    package = project / "pipeline"
+    (package / "combos.py").write_text(COMBOS)
+    (package / "helper.py").write_text("X = 1\n")
+    (package / "down.py").write_text("from pipeline import helper\n" + churning(gate))
+    ahead = time.time() + 3600
+    os.utime(package / dated, (ahead, ahead))
+    with start(project, files=("pipeline/down.py",)) as server:
+        assert nodes(server) == ALL
+        wait_until(
+            lambda: cost(gate, lambda: server.get("/assets")) == each,
+            f"a request to cost {each} load(s)",
+            timeout=QUICK,
+            interval=0.5,
+        )
+        assert [cost(gate, lambda: server.get("/assets")) for _ in range(3)] == [each] * 3
+        assert nodes(server) == ALL
+
+
+def test_the_load_a_server_starts_after_an_edit_is_the_one_the_next_request_uses(project, gate):
+    """`--watch` loads the graph a moment after a served file is written. That graph was not
+    in force afterwards, because its file had been written less than two seconds before the
+    load began, so the first request after every edit loaded once more."""
+    (project / "pipeline" / "combos.py").write_text(COMBOS)
+    down = project / "pipeline" / "down.py"
+    down.write_text(churning(gate))
+    with start(project, "--watch", files=("pipeline/down.py",)) as server:
+        kept(server, gate)
+        count = load_count(gate)
+        edited = time.monotonic()
+        down.write_text(churning(gate) + "\n# edited\n")
+        wait_until(lambda: load_count(gate) > count, "the watcher to load the edit")
+        assert time.monotonic() - edited < 2, "the load began after the file had settled"
+        # A request need not load once the edit is two seconds old (`barca docs discovery`).
+        time.sleep(max(0.0, edited + 2.5 - time.monotonic()))
+        count = load_count(gate)
+        assert cost(gate, lambda: nodes(server)) == 0
+        assert load_count(gate) == count
+        assert server.get("/health")["graph_stale"] is False
+
+
+def state_ids(server) -> set[str]:
+    return {row["id"] for row in server.get("/state")}
+
+
+def test_a_graph_whose_files_changed_in_every_load_is_not_kept_by_the_read_routes(project, gate):
+    """While `GET /state` is polled the server computes it again by itself after a change. The
+    followed file changes in each of the three loads that computation made, the last change a
+    deletion with more than two seconds of the load left. The read routes kept the graph they
+    were given, because its files had been still for two seconds when the load ended, and
+    `GET /state` listed the deleted file's node from then on while `GET /assets` did not."""
+    combos = project / "pipeline" / "combos.py"
+    combos.write_text(COMBOS)
+    down = project / "pipeline" / "down.py"
+    down.write_text(churning(gate))
+    with start(project, files=("pipeline/down.py",)) as server:
+        assert state_ids(server) == ALL
+        kept(server, gate)
+        (gate / "last").write_text("delete")
+        # The third load is the one during which the file is deleted.
+        (gate / "churn").write_text(str(2 * EVALUATIONS + 1))
+        down.write_text(churning(gate) + "\n# edited\n")
+        # No request: the server loads, and goes on until a load is one to keep.
+        wait_until(lambda: not (gate / "churn").exists(), "the server to load the edit")
+        still = {"count": -1, "since": time.monotonic()}
+
+        def quiet() -> bool:
+            count = load_count(gate)
+            if count != still["count"]:
+                still.update(count=count, since=time.monotonic())
+            return time.monotonic() - still["since"] > 2.5
+
+        wait_until(quiet, "the server to stop loading")
+        assert not combos.exists()
+        assert cost(gate, lambda: state_ids(server)) == 0, "the graph was kept"
+        assert state_ids(server) == nodes(server) == WITHOUT
+        assert server.get("/health")["graph_stale"] is False
+
+
+def test_the_scheduler_reads_its_jobs_again_after_a_graph_whose_files_changed_as_it_loaded(
+    project, gate
+):
+    """Without `--watch` the scheduler reads its jobs once, at startup. When the files changed
+    during every load of that graph, the jobs were of a graph that nothing kept and that the
+    files may never have given, and they stayed until a restart. The scheduler now reads
+    them again every five seconds until a load is one whose files stayed as they were."""
+    (project / "pipeline" / "combos.py").write_text(SCHEDULED)
+    (project / "pipeline" / "down.py").write_text(churning(gate, schedule=True))
+    (gate / "last").write_text("plain")
+    (gate / "churn").touch()
+    env = clean_env(BARCA_POOL_SIZE="2")
+    with Serve(project, files=("pipeline/down.py",), env=env) as server:
+        jobs = wait_until(lambda: server.get("/schedule"), "the scheduler to take its jobs")
+        assert [job["id"] for job in jobs] == [MEMBER]
+        # Reading the jobs again does not keep their ticks from running.
+        wait_until(lambda: server.get("/runs?limit=5")["runs"], "a tick to start a run")
+        # The next load is the last during which the file changes: it loses its schedule.
+        (gate / "churn").write_text("end")
+        wait_until(lambda: server.get("/schedule") == [], "the scheduler to read its jobs again")
+        assert "Schedule" not in (project / "pipeline" / "combos.py").read_text()
+
+
+def test_watch_follows_the_files_of_a_graph_a_request_loaded(project, gate):
+    """A directory that is not there cannot be watched, so a module appearing in a new one is
+    seen by the next request (`barca docs discovery`). From that request's load on the file is
+    one the graph was read from: `--watch` loads its next edit with no request. It used to
+    watch it only after some other watched file had changed."""
+    (project / "pipeline" / "down.py").write_text(gated(gate, "later/combos.py"))
+    later = project / "later"
+    with start(project, "--watch", files=("pipeline/down.py",)) as server:
+        assert [e["affected_nodes"] for e in errors(server)] == [["pipeline/down.py:down"]]
+        later.mkdir()
+        (later / "combos.py").write_text(COMBOS)
+        wait_until(lambda: errors(server) == [], "a request to load the new file")
+        assert "later/combos.py:combos" in nodes(server)
+        # `GET /health` starts no load: only the watcher can have noticed.
+        (later / "combos.py").write_text(OTHER)
+        wait_until(
+            lambda: [e["affected_nodes"] for e in watched_errors(server)]
+            == [["pipeline/down.py:down"]],
+            "the watcher to load the edit",
+            timeout=QUICK,
+        )
+        (later / "combos.py").write_text(COMBOS)
+        wait_until(
+            lambda: watched_errors(server) == [], "the watcher to load it again", timeout=QUICK
+        )
 
 
 def test_watch_reloads_for_the_files_the_graph_was_read_from_and_not_for_their_neighbours(

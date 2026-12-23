@@ -95,6 +95,7 @@ pub use barca_compile::selection;
 pub use barca_compile::targets;
 pub use barca_compile::warnings;
 pub use barca_model::dag;
+pub use barca_model::file_state;
 pub use barca_python::discover;
 pub use barca_python::groups;
 pub use barca_python::load;

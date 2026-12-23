@@ -6,6 +6,7 @@
 use crate::parse::extract_pipeline;
 use barca_model::BarcaError;
 use barca_model::dag::Dag;
+use barca_model::file_state::FileState;
 use barca_model::graph_document::ExternalInput;
 use barca_model::process::Until;
 use std::fs;
@@ -194,10 +195,15 @@ fn imported_sources(
             .map(|(nodes, _)| nodes)
     };
     let mut loaded: HashSet<String> = loaded.clone();
-    // Files probed on disk: their nodes, `None` when missing or unparseable.
-    // With whether a file was there at all.
-    let mut probed: HashMap<String, (bool, Option<Vec<crate::extracted::ExtractedNode>>)> =
-        HashMap::new();
+    // Files probed on disk: their nodes, `None` when missing or unparseable. With the
+    // file's state just before it was read, `None` when no file was there at all.
+    let mut probed: HashMap<
+        String,
+        (
+            Option<FileState>,
+            Option<Vec<crate::extracted::ExtractedNode>>,
+        ),
+    > = HashMap::new();
     let mut refused = Vec::new();
     // Each file with what it names: its nodes' inputs and partition sources, its groups' members.
     let refs_of = |nodes: &[crate::extracted::ExtractedNode]| -> Vec<NodeRef> {
@@ -255,8 +261,9 @@ fn imported_sources(
                 probed
                     .entry(c.clone())
                     .or_insert_with(|| {
-                        let is_file = std::path::Path::new(c).is_file();
-                        (is_file, is_file.then(|| parse(c)).flatten())
+                        let state = FileState::of(std::path::Path::new(c));
+                        let nodes = state.is_some().then(|| parse(c)).flatten();
+                        (state, nodes)
                     })
                     .1
                     .as_ref()
@@ -279,11 +286,11 @@ fn imported_sources(
             }
         }
     }
-    let mut looked_at: Vec<(PathBuf, bool)> = probed
+    let mut looked_at: Vec<(PathBuf, Option<FileState>)> = probed
         .into_iter()
-        .map(|(path, (is_file, _))| (PathBuf::from(path), is_file))
+        .map(|(path, (state, _))| (PathBuf::from(path), state))
         .collect();
-    looked_at.sort();
+    looked_at.sort_by(|a, b| a.0.cmp(&b.0));
     ImportedSources {
         files: added,
         looked_at,
@@ -343,8 +350,11 @@ impl Refused {
 #[derive(Default)]
 struct ImportedSources {
     files: Vec<String>,
-    /// Each with whether a file was there.
-    looked_at: Vec<(PathBuf, bool)>,
+    /// Each with its state just before it was looked at, `None` when no file was there. For
+    /// the second pass of a load, every path the first pass looked at as well, the given
+    /// files included: the second pass reads them again, and a file that changed in between
+    /// was followed from one text and loaded from another.
+    looked_at: Vec<(PathBuf, Option<FileState>)>,
     refused: Vec<Refused>,
 }
 
@@ -439,8 +449,19 @@ fn load_files(
     let mut sources: Vec<(PathBuf, std::rc::Rc<str>)> = Vec::with_capacity(file_args.len());
     let mut group_declarations = Vec::new();
     let mut nodes_by_file: Vec<Vec<crate::extracted::ExtractedNode>> = Vec::new();
+    // Every project file this load looks at, with its state just before the first look. An
+    // earlier pass looked first.
+    let mut looked: std::collections::BTreeMap<PathBuf, Option<FileState>> = Default::default();
+    let look = |looked: &mut std::collections::BTreeMap<PathBuf, Option<FileState>>,
+                paths: &[(PathBuf, Option<FileState>)]| {
+        for (path, state) in paths {
+            looked.entry(path.clone()).or_insert_with(|| state.clone());
+        }
+    };
+    look(&mut looked, looked_at);
     for arg in file_args {
         let path = PathBuf::from(arg);
+        look(&mut looked, &[(path.clone(), FileState::of(&path))]);
         match fs::read_to_string(&path) {
             Ok(source) => sources.push((path, source.into())),
             Err(error) if partial => errors.push(LoadError {
@@ -527,14 +548,7 @@ fn load_files(
         }
     }
     // Every step's cone has been hashed: these are all the project files it looked at.
-    // A path is missing only when every look found no file there.
-    let mut looked: std::collections::BTreeMap<PathBuf, bool> = Default::default();
-    let mut look = |paths: &[(PathBuf, bool)]| {
-        for (path, found) in paths {
-            *looked.entry(path.clone()).or_default() |= found;
-        }
-    };
-    look(&cones.paths_probed());
+    look(&mut looked, &cones.paths_probed());
 
     if imported.is_empty() {
         let loaded_nodes: Vec<(String, Vec<crate::extracted::ExtractedNode>)> = sources
@@ -567,20 +581,20 @@ fn load_files(
         if !more.files.is_empty() {
             // Dependencies first, so the given files' nodes stay last.
             more.files.reverse();
+            look(&mut looked, &more.looked_at);
+            more.looked_at = looked.into_iter().collect();
             return load_files(file_args, &more, python, partial, evaluate, supplied, until);
         }
         // Nothing to read, but where a missing node's file was looked for is still part of
         // what this graph was loaded from.
-        look(&more.looked_at);
+        look(&mut looked, &more.looked_at);
         refused = more.refused;
     }
-    look(looked_at);
-    let files_missing: Vec<PathBuf> = looked
-        .iter()
-        .filter(|(_, found)| !**found)
-        .map(|(path, _)| path.clone())
+    let files_read: Vec<PathBuf> = looked.keys().cloned().collect();
+    let files_seen: std::collections::HashMap<PathBuf, FileState> = looked
+        .into_iter()
+        .filter_map(|(path, state)| Some((path, state?)))
         .collect();
-    let files_read: Vec<PathBuf> = looked.into_keys().collect();
     if !imported.is_empty() {
         // Groups are declared for the files named; an imported file's would name pruned nodes.
         group_declarations.retain(|d| !imported.contains(&d.file));
@@ -636,7 +650,7 @@ fn load_files(
         dag.groups = groups;
         dag.cannot_run = cannot_run(&dag, &broken_imports);
         dag.files_read = files_read;
-        dag.files_missing = files_missing;
+        dag.files_seen = files_seen;
         return Ok(Loaded {
             dag,
             errors,
@@ -661,7 +675,7 @@ fn load_files(
         crate::link::isolate_with(&healthy, &failed_files, unevaluated, supplied);
     dag.cannot_run = cannot_run(&dag, &broken_imports);
     dag.files_read = files_read;
-    dag.files_missing = files_missing;
+    dag.files_seen = files_seen;
     failures.extend(additional);
     // Why a reference that was not followed stayed unknown, by the file that names it.
     let group_notes: std::collections::HashMap<String, String> = refused
@@ -1337,9 +1351,16 @@ mod following_tests {
             for followed in [&b, &c, &d] {
                 let followed = PathBuf::from(followed);
                 assert!(dag.files_read.contains(&followed), "{followed:?}");
-                assert!(!dag.files_missing.contains(&followed), "{followed:?}");
+                assert!(dag.files_seen.contains_key(&followed), "{followed:?}");
             }
-            assert!(dag.files_missing.iter().all(|p| dag.files_read.contains(p)));
+            assert!(dag.files_seen.keys().all(|p| dag.files_read.contains(p)));
+            // The files the load was given are among them, each with its state.
+            for given in &files {
+                assert!(
+                    dag.files_seen.contains_key(&PathBuf::from(given)),
+                    "{given}"
+                );
+            }
         }
 
         // While the member's module is missing, a server's load says so, keeps the rest, and
@@ -1354,12 +1375,16 @@ mod following_tests {
         let expected = format!("unknown or ambiguous member member (from {p}.c)");
         assert!(error.error.contains(&expected), "{}", error.error);
         assert!(dag.files_read.contains(&PathBuf::from(&c)));
-        assert!(dag.files_missing.contains(&PathBuf::from(&c)));
-        assert!(!dag.files_missing.contains(&PathBuf::from(&b)));
+        assert!(!dag.files_seen.contains_key(&PathBuf::from(&c)));
+        assert_eq!(
+            dag.files_seen.get(&PathBuf::from(&b)),
+            barca_model::file_state::FileState::of(Path::new(&b)).as_ref(),
+            "a file nothing wrote since is in the state the load saw"
+        );
     }
 
     /// Where a node's file was looked for is part of what the graph was loaded from, whether
-    /// a file was there or not: the found flag is what tells a file deleted during a load from
+    /// a file was there or not: its state then is what tells a file deleted during a load from
     /// one that was never there.
     #[test]
     fn each_path_looked_at_is_recorded_with_whether_a_file_was_there() {
@@ -1389,7 +1414,7 @@ mod following_tests {
                 .looked_at
                 .iter()
                 .find(|(p, _)| *p == path)
-                .map(|(_, was_file)| *was_file)
+                .map(|(_, state)| state.is_some())
         };
         assert_eq!(looked("b.py"), Some(true));
         assert_eq!(looked("gone.py"), Some(false));

@@ -37,10 +37,12 @@ pub struct Dag {
     /// graph's run hashes; `barca serve` keeps a graph until one of them changes. Dynamic
     /// partition keys are not covered: they can depend on anything.
     pub files_read: Vec<std::path::PathBuf>,
-    /// The paths of `files_read` where loading found no file. A path that is not here was a
-    /// file when loading read it: one that is gone afterwards was deleted since, which the
-    /// state of a missing file alone cannot show (`barca serve` loads again, #1334).
-    pub files_missing: Vec<std::path::PathBuf>,
+    /// The state of each file of `files_read`, taken just before loading first read it or
+    /// looked for it. A path that is not here was not a regular file then. A file whose state
+    /// is another one once loading has ended was written, replaced, deleted or put there
+    /// meanwhile, and the graph may not be the one its files give now (`barca serve` loads
+    /// again, #1334).
+    pub files_seen: HashMap<std::path::PathBuf, crate::file_state::FileState>,
 }
 
 /// One edge of a [`DagParts`]: positions in its `nodes`, upstream first.
@@ -242,7 +244,7 @@ impl Dag {
             groups,
             cannot_run,
             files_read: Vec::new(),
-            files_missing: Vec::new(),
+            files_seen: HashMap::new(),
         };
 
         // Verify acyclicity.
