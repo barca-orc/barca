@@ -66,7 +66,8 @@ impl Drop for Share {
 pub(super) struct Steps {
     pub(super) host: std::sync::Arc<dyn crate::run_host::RunHost>,
     pub(super) run_id: String,
-    /// The claims this run holds: the steps its workers have leased.
+    /// The claims this run holds on steps its workers have leased. A step a worker reported
+    /// is not here any more: its claim ends when its row is recorded.
     pub(super) held: std::collections::HashSet<crate::run_host::StepKey>,
     /// Steps of this run waiting on another run's claim, and the task that waits.
     pub(super) awaiting: HashMap<ItemId, JoinHandle<()>>,
@@ -225,8 +226,10 @@ impl EngineLoop {
         lease
     }
 
-    /// `item_id` finished on one of this run's workers: the runs waiting on its claim get
-    /// `artifact`.
+    /// `item_id` finished on one of this run's workers: its claim keeps `artifact` for the
+    /// runs waiting on it, which get it when the run has recorded the step
+    /// ([`crate::run_host::RunHost::step_recorded`]). The claim is the host's from here: this
+    /// pool no longer counts it among the steps it has leased.
     pub(super) fn finish_claim(
         &mut self,
         coord: &Coordinator,

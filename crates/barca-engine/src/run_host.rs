@@ -159,11 +159,25 @@ pub trait RunHost: Send + Sync + std::fmt::Debug {
     fn shares_steps(&self) -> bool;
     /// Claim `key` for `run_id` as it is leased to one of its workers.
     fn claim_step(&self, run_id: &str, key: &StepKey) -> StepClaim;
-    /// `run_id` finished `key` with `artifact`: the runs waiting on it take it as a cache hit.
+    /// A worker of `run_id` reported `key` finished with `artifact`. The runs waiting on it
+    /// take it as a cache hit once whoever records the run says its row is written
+    /// ([`Self::step_recorded`], [`Self::steps_recorded`]), not before: the loop has no
+    /// database and cannot know.
     fn finish_step(&self, run_id: &str, key: &StepKey, artifact: serde_json::Value);
+    /// The row of `key`, which a worker of `run_id` reported, is in the metadata database.
+    /// Called for every step row written, shared or not, from the thread that wrote it.
+    fn step_recorded(&self, _run_id: &str, _key: &StepKey) {}
+    /// `run_id` wrote its last rows: every step its workers reported is recorded.
+    fn steps_recorded(&self, _run_id: &str) {}
+    /// The rows of `run_id` cannot be written for now: release its claims on the steps its
+    /// workers reported that another run is waiting for, so that run executes them. Returns
+    /// how many. A claim nobody waits for is kept, for the row that may still be written.
+    fn release_unrecorded(&self, _run_id: &str) -> usize {
+        0
+    }
     /// `run_id` no longer executes `key` and has no result for it.
     fn release_step(&self, run_id: &str, key: &StepKey);
-    /// Release every step claim `run_id` holds.
+    /// The workers of `run_id` are gone: release its claims on the steps none of them reported.
     fn leave_steps(&self, run_id: &str);
 }
 

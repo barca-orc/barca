@@ -136,7 +136,7 @@ The original ID and acceptance time stay unchanged; each new execution has its o
 
 ### Runs share the steps they have in common
 
-Experimental (new in 0.39.4). Known gaps: cancelling the run that computes a step makes the waiting run execute it again from the start, the result is handed to the waiting run before the computing run's row is durable, and a run that decided a step before another run finished it but leases it after that run's claim ended executes it a second time (#654).
+Experimental (new in 0.39.4). Known gaps: cancelling the run that computes a step makes the waiting run execute it again from the start (#654), and a run that overlaps more than 262,144 steps other runs finish can execute one of the oldest again.
 
 Two runs of the server that need the same asset step at the same time compute it once: the same
 node, the same partition key and the same run hash (code, inputs and everything else that goes
@@ -144,6 +144,26 @@ into it). The run that reaches the step second waits for the first and reports i
 the detail `computed by another run of the server at the same time`; only the run that computed
 it records a row, and its `steps_executed` counts it. Steps the runs do not have in common run
 concurrently: `barca get part --partition k=1` and `barca get part` share key 1 only.
+
+The waiting run is given the step when the computing run's row for it is in the metadata
+database, not when the worker reports it: up to about half a second later (the computing run
+writes its finished steps at most twice a second), longer when that write is slow or fails and is
+tried again. A run that starts in between waits for the row too.
+
+The wait for the row is bounded. A write that fails is tried again every half second, and the
+server says so once for the run on stderr (`could not record its finished steps`, with the
+error). When the writes have failed for 5 s, counted from the start of the first that failed (the
+time a connection waits for a locked database), the computing run stops holding the steps other
+runs wait for: each waiting run computes the step itself, and the server says that once for the
+run too (`has not recorded its finished steps for 5 s`, or the longer time it took). The 5 s is
+not configurable. A write takes time to fail: up to 5 s when another connection holds the
+database, so the waiting run then starts the step within about 11 s of the first failed write;
+up to 60 s when another barca process holds the database's file lock (`.barca/metadata.db.lock`),
+and the server's writers wait for it in turn, so with that lock held throughout a first step
+was released after 60 s and a second after 180 s. The computing run goes on, and still records
+the step if a later write succeeds; the step was then computed once by each run that needed
+it. The same happens when the computing run
+ends without having recorded the step (its last write failed): the waiting run computes it.
 
 ```bash
 barca get report --server   # in one terminal
@@ -156,6 +176,8 @@ local run against the server's ledger). When the run computing a step fails it, 
 (by `barca cancel`, its run timeout or a server's drain), or its worker dies, one waiting run
 computes the step itself and the others wait for that run in turn. A cancelled run's work so far
 is lost and done again from the start: the step is not kept running for the runs that wait on it.
+A step its worker had already reported is not lost: the cancelled run records it as it ends, and
+the waiting runs take it.
 The waiting run starts it only once the cancelled run's workers have stopped, so the two attempts
 never run at the same time.
 

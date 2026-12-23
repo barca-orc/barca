@@ -22,6 +22,9 @@ pub struct ServeHost {
     origin: Origin,
     /// Set by a draining server whose deadline passed: the run starts no new step (#951).
     stop_starting: Option<Arc<AtomicBool>>,
+    /// The run's id, once one of its workers reported a shared step: what it reported and
+    /// did not record is released when the run is over.
+    reported_as: std::sync::Mutex<Option<String>>,
 }
 
 impl ServeHost {
@@ -38,6 +41,7 @@ impl ServeHost {
             started,
             origin,
             stop_starting: None,
+            reported_as: std::sync::Mutex::new(None),
         }
     }
 
@@ -50,8 +54,16 @@ impl ServeHost {
 }
 
 impl Drop for ServeHost {
-    /// The run is over: the steps finished since it started are no longer kept for it.
+    /// The run is over: the steps finished since it started are no longer kept for it, and a
+    /// step it reported and never recorded (its last write failed) is its waiters' to execute.
     fn drop(&mut self) {
+        let reported_as = self
+            .reported_as
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(run_id) = reported_as.take() {
+            self.steps.abandon(&run_id);
+        }
         self.steps.exit(self.started);
     }
 }
@@ -130,7 +142,24 @@ impl RunHost for ServeHost {
         }
     }
     fn finish_step(&self, run_id: &str, key: &StepKey, artifact: serde_json::Value) {
+        let mut reported_as = self
+            .reported_as
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reported_as.is_none() {
+            *reported_as = Some(run_id.to_string());
+        }
+        drop(reported_as);
         self.steps.finish(run_id, key, artifact);
+    }
+    fn step_recorded(&self, run_id: &str, key: &StepKey) {
+        self.steps.recorded(run_id, key);
+    }
+    fn steps_recorded(&self, run_id: &str) {
+        self.steps.recorded_all(run_id);
+    }
+    fn release_unrecorded(&self, run_id: &str) -> usize {
+        self.steps.unrecorded(run_id)
     }
     fn release_step(&self, run_id: &str, key: &StepKey) {
         self.steps.release(run_id, key);

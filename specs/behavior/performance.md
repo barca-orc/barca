@@ -666,7 +666,7 @@ measurements establish only their stated workloads.
 | --- | --- | --- |
 | [#655](https://github.com/barca-orc/barca/issues/655): full bootstrap/validation retains whole-domain state | Bounded admission, completion buffers and persistence; release completed per-key state. Admission is bounded (a dispatch is loaded in windows, "Cold runs over many keys"); the decisions, the finished keys' results and the terminal record are still held for every key | Peak that does not grow with the key count beyond the output references: decisions made a window at a time, finished results written and dropped, a terminal record that reads no whole-run set; refresh scaling |
 | [#656](https://github.com/barca-orc/barca/issues/656): expensive cold/post-run inspection | Maintained summaries and explicit checking state | Cold, invalidated and cached requests; unchanged-run invalidation; concurrent responsiveness; long-run retained memory |
-| [#654](https://github.com/barca-orc/barca/issues/654): duplicate matching work (server runs share in-flight asset steps; cancellation survival and durable handoff remain) | Shared in-flight asset ownership | Real overlapping requests, identical/different hashes, partial key overlap, cancellation, failure and restart |
+| [#654](https://github.com/barca-orc/barca/issues/654): duplicate matching work (server runs share in-flight asset steps; cancellation survival remains) | Shared in-flight asset ownership | Real overlapping requests, identical/different hashes, partial key overlap, cancellation, failure and restart |
 
 The published 0.33.0 [audit on PR #658](https://github.com/barca-orc/barca/pull/658)
 reports full 200k bootstrap at 68 s / 2.75 GiB native and post-run inspection around 2.7 s /

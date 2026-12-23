@@ -159,6 +159,7 @@ pub(super) async fn record_and_publish(
             interrupt: &session.request.interrupt,
             trigger: &session.request.options.trigger,
             server_owned: session.request.options.host.server_owned(),
+            host: session.request.options.host.as_ref(),
         },
         |point| trace_point!(session.started.trace, "{point}"),
     )

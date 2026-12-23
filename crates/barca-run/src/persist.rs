@@ -75,6 +75,54 @@ pub(crate) struct BackupCheckpoints {
     pub(crate) cancel: CancellationToken,
 }
 
+/// How long the recorder's writes may go on failing before the run stops holding, for the
+/// runs waiting on them, the steps its workers reported (#654): those runs execute the steps
+/// themselves from then on. Counted from the start of the first write that failed, to the
+/// end of a later one (or of the same one).
+///
+/// It is the time a connection waits on the database's locks before it fails
+/// ([`barca_db::db::BUSY_WAIT`], 5 s), because that is how long every writer of barca
+/// already takes a database it cannot write to for a busy one. A write another process kept
+/// out for that long fails once and has used the whole of it, so the steps are released as
+/// it fails; a write refused at once (a full disk, a read-only file) is tried again every
+/// [`RECORD_INTERVAL`] and the steps are released by the first try that fails 5 s or more
+/// after the first began. A write that waits on the database's file lock
+/// (`barca_db::db::DB_FILE_LOCK_WAIT`, 60 s) before it fails has used more than the bound and
+/// releases as it fails, so the bound is on failing, not on how long one write takes to
+/// fail. Shorter, and a database another process holds for a few seconds has
+/// the waiting runs compute what was about to be given to them; without a bound, two runs
+/// that each wait for a step the other reported never end while no row can be written.
+const HANDOFF_PATIENCE: std::time::Duration = barca_db::db::BUSY_WAIT;
+
+/// The host a run's shared steps are handed to other runs through (#654), for a run whose
+/// host shares steps: told of each step row once it is written, and told to release the
+/// steps other runs wait for when the rows have not been written for `patience`.
+pub(crate) struct Handoff {
+    pub(crate) host: Arc<dyn barca_engine::run_host::RunHost>,
+    /// [`HANDOFF_PATIENCE`], or less in a test.
+    pub(crate) patience: std::time::Duration,
+}
+
+impl Handoff {
+    /// For `host`, when its runs share steps.
+    pub(crate) fn of(host: &Arc<dyn barca_engine::run_host::RunHost>) -> Option<Self> {
+        host.shares_steps().then(|| Self {
+            host: host.clone(),
+            patience: HANDOFF_PATIENCE,
+        })
+    }
+
+    /// The step rows among `notes` are written: a run waiting on one of them may take it.
+    fn recorded(&self, run_id: &str, notes: &[Note]) {
+        for note in notes {
+            if let Note::Step(row) | Note::Owed(row, _) = note {
+                self.host
+                    .step_recorded(run_id, &(row.node_id.clone(), row.run_hash().to_string()));
+            }
+        }
+    }
+}
+
 /// What the recorder is told as a run goes on.
 #[derive(Clone)]
 pub(crate) enum Note {
@@ -294,31 +342,99 @@ fn checkpoint_outcome(failed: Option<String>, failures: &mut u32, warned: &mut b
     }
 }
 
+/// The recorder's row writes that fail (#654).
+#[derive(Default)]
+struct FailingWrites {
+    /// When the first of the writes failing now began. `None` after a write that succeeded.
+    since: Option<std::time::Instant>,
+    /// The run said that its writes fail.
+    warned: bool,
+    /// The run said that it released steps other runs waited for.
+    released: bool,
+}
+
+impl FailingWrites {
+    /// The write that began at `began` failed with `error`. Says so the first time in a run,
+    /// not for every try. Once the writes have failed for the handoff's patience
+    /// ([`HANDOFF_PATIENCE`]), this failed write and every one after it release the steps the
+    /// run reported that another run waits for, which is said once too.
+    fn failed(
+        &mut self,
+        run_id: &str,
+        began: std::time::Instant,
+        error: &BarcaError,
+        handoff: Option<&Handoff>,
+    ) {
+        let since = *self.since.get_or_insert(began);
+        if !std::mem::replace(&mut self.warned, true) {
+            barca_model::errln!(
+                "[barca] warning: run {run_id} could not record its finished steps ({error}); it goes on, and writes them again every {} ms and when it ends",
+                RECORD_INTERVAL.as_millis()
+            );
+        }
+        let Some(handoff) = handoff else {
+            return;
+        };
+        if since.elapsed() < handoff.patience {
+            return;
+        }
+        let released = handoff.host.release_unrecorded(run_id);
+        if released > 0 && !std::mem::replace(&mut self.released, true) {
+            barca_model::errln!(
+                "[barca] warning: run {run_id} has not recorded its finished steps for {:.0} s ({error}); the runs waiting for one of them compute it themselves from here",
+                since.elapsed().as_secs_f64()
+            );
+        }
+    }
+}
+
 impl StepRecorder {
     #[cfg(test)]
     pub(crate) fn start(db_path: String, run_id: String) -> Self {
-        Self::start_with_backups(db_path, run_id, None)
+        Self::start_with_backups(db_path, run_id, None, None)
     }
 
+    /// With `handoff`, the run's host is told of each step row once it is written.
     pub(crate) fn start_with_backups(
         db_path: String,
         run_id: String,
         backups: Option<BackupCheckpoints>,
+        handoff: Option<Handoff>,
     ) -> Self {
-        Self::start_with_intervals(
+        Self::start_handing_off(
             db_path,
             run_id,
             backups,
+            handoff,
             RECORD_INTERVAL,
             CHECKPOINT_INTERVAL,
         )
     }
 
     // Private timing injection exercises real backups without a public test knob.
+    #[cfg(test)]
     fn start_with_intervals(
         db_path: String,
         run_id: String,
         backups: Option<BackupCheckpoints>,
+        record_interval: std::time::Duration,
+        checkpoint_interval: std::time::Duration,
+    ) -> Self {
+        Self::start_handing_off(
+            db_path,
+            run_id,
+            backups,
+            None,
+            record_interval,
+            checkpoint_interval,
+        )
+    }
+
+    fn start_handing_off(
+        db_path: String,
+        run_id: String,
+        backups: Option<BackupCheckpoints>,
+        handoff: Option<Handoff>,
         record_interval: std::time::Duration,
         checkpoint_interval: std::time::Duration,
     ) -> Self {
@@ -365,6 +481,9 @@ impl StepRecorder {
                 // Consecutive checkpoints that did not reach the store, and whether that was said.
                 let mut failures = 0u32;
                 let mut warned = false;
+                // The row writes that fail: when the first of those failing now began, and
+                // what the run has said of it (each once).
+                let mut failing = FailingWrites::default();
                 let mut checkpoint =
                     tokio::time::interval_at(started + checkpoint_interval, checkpoint_interval);
                 checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -392,8 +511,21 @@ impl StepRecorder {
                                 barca_model::process::Until::cancelled(&stopped),
                             ).await;
                             add_busy(&writes, writing);
+                            // A write the end of the run interrupted did not fail: the end
+                            // writes its rows.
+                            if let Err(error) = &recorded
+                                && !stopped.is_cancelled()
+                            {
+                                failing.failed(&run_id, writing, error, handoff.as_ref());
+                            }
                             if let Ok((inserted, receipts)) = recorded {
+                                failing.since = None;
                                 generation += inserted;
+                                // The rows are in the database: the runs waiting on one of
+                                // these steps are given it now, not before (#654).
+                                if let Some(handoff) = &handoff {
+                                    handoff.recorded(&run_id, &batch);
+                                }
                                 // Counted while every batch before was written, so the count
                                 // is of the first receipts and the end settles the rest.
                                 let confirmed = batch
@@ -476,6 +608,9 @@ impl StepRecorder {
                 // stopping it here threw away what it had uploaded, and the backup at the end
                 // of the run then sent the same pages again, or the whole database (#1272).
                 let _ = rows_done_tx.send(());
+                // Not kept for the checkpoint: the host outlives the run only as long as
+                // something holds it, and what the run did not record is released with it.
+                drop(handoff);
                 if let Some((_, checkpoint)) = uploading {
                     let _ = checkpoint.await;
                 }

@@ -244,8 +244,10 @@ incremental part of this step ahead of steps 2b and 3: a server-wide claim per a
 step and take its artifact as a cache hit. Execution lifetime still belongs to the originating
 run's pool. It is kept on under `serve` as experimental (#800, item 8). What remains of this
 step, in #654: shared work surviving the cancellation of the run that started it
-(INV-CANCEL-01), a handoff that waits for the owner's durable row (step 2b's guarded
-publication), and an atomic decide-and-claim that closes the decide-to-lease race. Step 2b's
+(INV-CANCEL-01). The handoff now waits for the owner's row (the claim is held until the
+owner's recorder has written it), and a run takes a step another run finished while it was
+going (0.51.0); neither is step 2b's guarded publication or an atomic decide-and-claim for
+a complete resolved identity. Step 2b's
 write boundary is in place (#800, item 16, below); its guarded publication and step 3 are
 still not done.
 

@@ -261,6 +261,8 @@ pub(super) struct FinalizeRun<'a> {
     pub(super) interrupt: &'a barca_engine::interrupt::Interrupt,
     pub(super) trigger: &'a barca_model::trigger::Trigger,
     pub(super) server_owned: bool,
+    /// The run's host: told when the run's rows are written (#654).
+    pub(super) host: &'a dyn barca_engine::run_host::RunHost,
 }
 
 pub(super) async fn finalize_run(
@@ -313,6 +315,7 @@ pub(super) async fn finalize_run(
         interrupt,
         trigger,
         server_owned,
+        host,
     } = ctx;
     macro_rules! trace_point {
         ($($arg:tt)*) => { trace(&format!($($arg)*)); };
@@ -475,6 +478,10 @@ pub(super) async fn finalize_run(
         recorder_error,
     })
     .await?;
+    // Every step the run executed has its row: the steps its workers reported that the
+    // recorder had not written are given to the runs waiting on them now (#654). When the
+    // write above failed they are not, and those runs execute them.
+    host.steps_recorded(run_id);
     drop(recording_heartbeat);
     trace_point!("persist_run_done");
 

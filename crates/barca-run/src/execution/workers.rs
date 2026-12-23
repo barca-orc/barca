@@ -198,7 +198,12 @@ pub(super) async fn start_workers(
         cfg: cfg.clone(),
         cancel: cancel.clone(),
     });
-    let recorder = StepRecorder::start_with_backups(db_path.clone(), run_id.clone(), backups);
+    let recorder = StepRecorder::start_with_backups(
+        db_path.clone(),
+        run_id.clone(),
+        backups,
+        crate::persist::Handoff::of(&request.options.host),
+    );
     {
         // A step that runs for a while must not look hung: report it periodically.
         let bar = pb.clone();

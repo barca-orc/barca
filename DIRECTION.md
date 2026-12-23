@@ -191,8 +191,8 @@ asset whose key source is stale, `barca try`, `barca status --disk`) and the deb
 call's rows keep the order the step returned). They share a step run without recording it and
 are designed together. Both need a design pass first and have no number.
 
-**Not scheduled.** The two open gaps of shared in-flight steps (#654: a cancelled owner, the
-durable handoff), one trace per step (#845), the measurements of time outside the steps
+**Not scheduled.** The open gap of shared in-flight steps (#654: a cancelled owner), one trace
+per step (#845), the measurements of time outside the steps
 (#951), removing old history while runs that are not the server's are active (#1082),
 splitting batches by memory and reordering the queue (#1152 items 3 and 4), and the next
 stages of structure and content (#1205: still being thought through, see "Decided, December
@@ -382,9 +382,8 @@ catch-up, one cleanup release for all four, following the checklist under "Clean
 
 **Shared in-flight steps (#796, 0.39.4).** Kept on under `serve` and experimental: two runs of
 one server that need the same asset step under the same run hash compute it once. The non-goal
-above is amended to allow it. Three gaps remain, tracked in #654: cancelling the owning run
-makes the waiting run re-execute the step, the handoff happens before the owner's row is
-durable, and a decide-to-lease race can execute a step twice. A setting to turn it off is new
+above is amended to allow it. One gap remains, tracked in #654: cancelling the owning run
+makes the waiting run re-execute the step. A setting to turn it off is new
 surface and belongs to a minor.
 
 **The UI.** The UI is a vocabulary-faithful view of the ledger. It uses the CLI's state words
