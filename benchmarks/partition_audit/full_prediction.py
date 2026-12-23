@@ -94,6 +94,11 @@ sys.exit(os.waitstatus_to_exitcode(status))
 """
 
 
+def kib(maxrss: int) -> int:
+    """`ru_maxrss` in KiB: Linux reports KiB, macOS bytes."""
+    return maxrss // 1024 if sys.platform == "darwin" else maxrss
+
+
 def environment() -> dict:
     env = os.environ.copy()
     for name in ("BARCA_SERVER", "BARCA_REMOTE_URI", "BARCA_ENV", "BARCA_OUTPUT"):
@@ -127,7 +132,7 @@ def read(binary: str, project: Path, args: list[str]) -> dict:
     trace = "\n".join(trace)
     return {
         "seconds": round(wall, 3),
-        "peak_kib": int(peak),
+        "peak_kib": kib(int(peak)),
         "full_prediction": "dry run: phase" in trace,
         **held(trace),
         "document": json.loads(done.stdout),

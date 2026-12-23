@@ -91,6 +91,11 @@ inspection
             holding every key, as before #656, is 40,001;
           - the process's peak memory under INSPECTION_MAX_PREDICTED_KIB;
           - timed, the same backstop.
+          A third read by a new process, `barca status scored --overview --json`, is the key
+          view of the edited asset: a read that is handed every key. It must count every
+          key as stale, and the same limits hold for it, with INSPECTION_MAX_LISTED_KIB for
+          its memory: the prediction lists the keys after deciding them in windows, where
+          it held every one (40,001 here) before.
 cold      a cold run over many partition keys (#655): the pipeline of
           benchmarks/incremental_dag (two keyed steps in batched calls of 1,000 keys and one
           step that reads them all) run from scratch at COLD_BASE_KEYS keys and at COLD_KEYS,
@@ -221,6 +226,10 @@ INSPECTION_MAX_KIB = int(os.environ.get("INSPECTION_MAX_KIB", "32768"))
 INSPECTION_MAX_MS = float(os.environ.get("INSPECTION_MAX_MS", "3000"))
 INSPECTION_MAX_HELD = int(os.environ.get("INSPECTION_MAX_HELD", "16"))
 INSPECTION_MAX_PREDICTED_KIB = int(os.environ.get("INSPECTION_MAX_PREDICTED_KIB", "65536"))
+# - the key view after a code edit, counted: 1 step held and 16 windows, as the other two;
+#   0.63.1 held 40,001;
+# - the key view after a code edit, memory: __LISTED__
+INSPECTION_MAX_LISTED_KIB = int(os.environ.get("INSPECTION_MAX_LISTED_KIB", "__LIMIT__"))
 # - cold: between 5,000 and 50,000 keys (10,001 and 100,001 steps) the coordinator's peak
 #   grows by 3.03-3.17 KiB a step with the `release` build on the reference machine, and by
 #   4.62-4.76 with 0.56.0, which handed every key of a step to the coordinator at once and
@@ -766,6 +775,7 @@ def inspection(binary: str) -> tuple[bool, dict]:
             "wall_ms": INSPECTION_MAX_MS,
             "keys_held": INSPECTION_MAX_HELD,
             "predicted_peak_kib": INSPECTION_MAX_PREDICTED_KIB,
+            "listed_peak_kib": INSPECTION_MAX_LISTED_KIB,
         },
     }
     with tempfile.TemporaryDirectory(prefix="barca-perf-inspection-") as directory:
@@ -823,6 +833,8 @@ def inspection(binary: str) -> tuple[bool, dict]:
         source.write_text(source.read_text().replace('["value"] * 2', '["value"] * 3'))
         edited = read()
         dry_run = read("get", "pipeline.py", "--dry-run", "--json")
+        # The key view of the edited asset: every key, each with its state.
+        listed = read("status", "scored", "pipeline.py", "--overview", "--json")
     expected = (
         {"cleaned": [keys, keys, 0], "scored": [keys, keys, 0]},
         {"cleaned": [keys, keys, 0], "scored": [keys, keys - 1, 1]},
@@ -835,9 +847,10 @@ def inspection(binary: str) -> tuple[bool, dict]:
         row["error"] = f"[total, cached, missing] {found}, expected {expected}"
         return False, row
     # After the edit: every key of `scored` would run, and no key was held to say so.
-    predicted = (edited, dry_run)
+    predicted = (edited, dry_run, listed)
     row["predicted_wall_ms"] = [round(r[2], 1) for r in predicted]
-    row["predicted_peak_kib"] = [r[3] for r in predicted]
+    row["predicted_peak_kib"] = [r[3] for r in predicted[:2]]
+    row["listed_peak_kib"] = listed[3]
     held = [
         re.search(
             r"dry run: decided \((\d+) keys held, (\d+) windows, (\d+) run hashes after", r[1]
@@ -861,6 +874,10 @@ def inspection(binary: str) -> tuple[bool, dict]:
     if found != ([keys, 0], [keys, keys]):
         row["error"] = f"after the edit {found}, expected {([keys, 0], [keys, keys])}"
         return False, row
+    stale = listed[0].get("counts", {}).get("stale")
+    if stale != keys:
+        row["error"] = f"the key view counts {stale} stale keys after the edit, expected {keys}"
+        return False, row
     ok = (
         not any(row["expanded"])
         and max(row["peak_kib"]) < INSPECTION_MAX_KIB
@@ -869,6 +886,7 @@ def inspection(binary: str) -> tuple[bool, dict]:
         and min(row["windows"]) > 0
         and max(row["hashes_after_a_window"]) <= INSPECTION_MAX_HELD
         and max(row["predicted_peak_kib"]) < INSPECTION_MAX_PREDICTED_KIB
+        and row["listed_peak_kib"] < INSPECTION_MAX_LISTED_KIB
         and max(row["predicted_wall_ms"]) < INSPECTION_MAX_MS
     )
     return ok, row

@@ -474,11 +474,27 @@ Conformance: `snapshot_retains_chosen_versions_and_removes_its_scratch`,
 `a_prediction_retry_keeps_its_captured_pin_policy`,
 `python/tests/test_predict_pin_windows.py`, and `python/tests/test_partition_pins.py`.
 
+A caller that is handed the keys is decided by window too: a node's key views
+(`barca status NODE --grid`, `--keys`, `--overview` and `--key`, and the server's
+`GET /assets/{name}/partitions/grid`, `/keys`, `/overview` and `/key`) and the views of
+`barca sql` and `POST /sql/query`. Once every window is decided, the prediction lists the
+display ids of each windowed node's keys and of the keys that would run, read back from the
+source index and the run-membership bitmap. The lists are what these callers are handed:
+about 0.1 KB a key, against the 1.9 to 3.4 KB a key the step, run hashes and cached output
+were while every key was held. What such a caller builds from the lists still grows with
+the keys: a key view keeps a state and the latest attempt of every key of the node's chain.
+At 200,000 keys an asset (two chained assets, 400,000 partition keys),
+`barca status NODE --overview --json` peaks at __AFTER__ where it peaked at __BEFORE__
+([measurements](../../benchmarks/RESULTS.md#key-views-and-the-servers-routes-at-200000-keys-2026-12-23)).
+Conformance: `python/tests/test_predict_listed_windows.py` compares these reads with the
+prediction holding every key after code edits, key-set changes, a failed key and deleted
+result files, over `partitions_from`, literal, compound, empty, repeated and unusual keys,
+a `Manual` node and a pinned key, from the CLI and from a server.
+
 The prediction holds every key, as before:
 
 - where the key strategy cannot represent the plan;
-- where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
-  outside the compact read), `barca sql`'s membership, `barca get --cached`;
+- where the caller is handed the run hashes: `barca get --cached`;
 - when a window meets an unsupported decision, the prediction starts again holding every
   key and reports the same.
 
