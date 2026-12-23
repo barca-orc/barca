@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.63.2 (2026-12-23)
+
 ### Performance
 
 - **A partitioned node's key views and `barca sql` no longer hold every key while they are
