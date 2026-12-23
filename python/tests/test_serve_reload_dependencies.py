@@ -270,7 +270,9 @@ def test_a_node_reached_by_following_is_scheduled_and_its_file_s_other_nodes_are
     with Serve(project, files=("pipeline/down.py",), env=env) as server:
         assert errors(server) == []
         assert nodes(server) == {"pipeline/down.py:down", MEMBER}
-        assert [job["id"] for job in server.get("/schedule")] == [MEMBER]
+        # The scheduler takes its jobs a moment after the server answers.
+        jobs = wait_until(lambda: server.get("/schedule"), "the scheduler to take its jobs")
+        assert [job["id"] for job in jobs] == [MEMBER]
         assert server.request("POST", "/get/sibling")[0] == 404
 
 
@@ -373,11 +375,16 @@ def test_watch_reloads_for_the_files_the_graph_was_read_from_and_not_for_their_n
         server.get("/state")
         return loads()
 
+    still = {"count": -1, "since": 0.0}
+
     def quiet() -> bool:
-        """Two polls in a row that loaded nothing: the graph is kept (its files have been
-        still for a moment)."""
+        """Polls have loaded nothing for half a second: the graph is kept (its files have
+        been still for a moment), and no load that began before it was kept is still
+        evaluating keys."""
         count = polled()
-        return polled() == count and loads() == count
+        if count != still["count"]:
+            still.update(count=count, since=time.monotonic())
+        return time.monotonic() - still["since"] > 0.5
 
     with start(project, "--watch", files=("pipeline/down.py",)) as server:
         assert [e["affected_nodes"] for e in errors(server)] == [["pipeline/down.py:down"]]
