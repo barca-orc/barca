@@ -839,6 +839,18 @@ impl<W: Schedulable> Coordinator<W> {
         self.ready.len() + self.pending.len() + self.waiting_retry.len()
     }
 
+    /// How many items are not terminal: ready, leased, or waiting for anything.
+    pub(crate) fn unfinished_count(&self) -> usize {
+        self.items
+            .len()
+            .saturating_sub(self.done.len() + self.failed.len() + self.skipped.len())
+    }
+
+    /// Whether an item waits for its retry timer: the loop will be told to requeue it.
+    pub(crate) fn awaits_retry(&self) -> bool {
+        !self.waiting_retry.is_empty()
+    }
+
     // ─── Event handlers ───────────────────────────────────────────────────
 
     /// Returns true when all items are in a terminal state.
