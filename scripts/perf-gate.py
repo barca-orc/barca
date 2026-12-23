@@ -228,8 +228,11 @@ INSPECTION_MAX_HELD = int(os.environ.get("INSPECTION_MAX_HELD", "16"))
 INSPECTION_MAX_PREDICTED_KIB = int(os.environ.get("INSPECTION_MAX_PREDICTED_KIB", "65536"))
 # - the key view after a code edit, counted: 1 step held and 16 windows, as the other two;
 #   0.63.1 held 40,001;
-# - the key view after a code edit, memory: __LISTED__
-INSPECTION_MAX_LISTED_KIB = int(os.environ.get("INSPECTION_MAX_LISTED_KIB", "__LIMIT__"))
+# - the key view after a code edit, memory: 60,048-64,272 KiB with the change and 99,568 KiB on
+#   0.63.1 (release builds on an Apple M-series laptop, 2026-12-23, where the two reads above
+#   take 36,528 and 52,048 KiB; not measured on the reference machine). What the view keeps
+#   of each key (its state and latest attempt, across the node's chain) grows with the keys.
+INSPECTION_MAX_LISTED_KIB = int(os.environ.get("INSPECTION_MAX_LISTED_KIB", "81920"))
 # - cold: between 5,000 and 50,000 keys (10,001 and 100,001 steps) the coordinator's peak
 #   grows by 3.03-3.17 KiB a step with the `release` build on the reference machine, and by
 #   4.62-4.76 with 0.56.0, which handed every key of a step to the coordinator at once and
@@ -812,7 +815,9 @@ def inspection(binary: str) -> tuple[bool, dict]:
             wall = (time.perf_counter() - start) * 1000
             assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
             *trace, peak = done.stderr.splitlines()
-            return json.loads(done.stdout), "\n".join(trace), wall, int(peak)
+            # `ru_maxrss` is KiB on Linux and bytes on macOS.
+            peak = int(peak) // 1024 if sys.platform == "darwin" else int(peak)
+            return json.loads(done.stdout), "\n".join(trace), wall, peak
 
         def counts(status: dict) -> dict:
             by_name = {node["name"]: node.get("partitions") or {} for node in status["nodes"]}

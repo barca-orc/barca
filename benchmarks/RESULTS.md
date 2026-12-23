@@ -1231,3 +1231,179 @@ at the first worker call.
 to the binary. [Raw samples and binary hashes](scale/results/fedora-held-items-2026-12-06.json)
 record the build profiles. For the 200,000-key pair, use
 `scripts/perf-gate.py`'s `cold_and_refresh(binary, fresh_directory, 200000)`.
+
+## Key views and the server's routes at 200,000 keys (2026-12-23)
+
+Issue #656. What an inspection read holds for a project whose partitioned assets have 200,000
+keys each, on 0.63.1 (`3e051bfa`) and with the change that lists a windowed node's keys for the
+key views.
+
+Machine: Apple M4 Max, 16 cores, 64 GB, macOS 26.2, Python 3.14.3, `pool_size = 4`, release
+builds of both commits. The machine was shared with other builds during every run (load average
+8 to 65, the disk 97 to 100% full), so the wall times are not comparable with the Fedora figures
+elsewhere in this file and vary between columns for reasons that are not the change. The memory
+figures repeat within a few MiB.
+
+Method: `benchmarks/partition_audit/inspection_cases.py seed SHAPE DIR --keys N`, then
+`measure DIR --bin BARCA --runs R`. Shapes: `chain` (a sensor yields the keys, `raw` and `scored`
+partitioned by it), `mixed` (the same with an unpartitioned asset and a task), `static` (literal
+keys). Each case changes the project, takes the reads and restores it. A CLI read is a new
+process: wall time and peak RSS from `wait4`, the count of steps held from `BARCA_TRACE_TIMING=1`
+(`compact` where status answered from the recorded evidence without a prediction). A server read
+starts a new `barca serve` for the case and issues the requests in the order listed: the request's
+wall time, then the server's lifetime peak physical footprint and, in brackets, its resident size
+after the request (`benchmarks/process_memory.py`). `load` is the time from starting the server to
+its first answer. A range is the minimum and maximum of the runs (2 for `mixed` and the store,
+1 for `chain`).
+
+What changed: `status NODE --grid | --keys | --overview | --key`, the server's
+`/assets/NODE/partitions/*` routes and the key membership `barca sql` reads held every step of
+the chain (400,001 to 400,004 here, 782 to 918 MiB in the CLI). They now take the same windows
+as the dry run and list the keys from its scratch files (337 to 359 MiB, 1 or 2 steps held). The
+grid and overview JSON of the `chain` project are byte-identical between the two builds after
+scrubbing times, as recorded and after a code edit with 201 keys removed and one added (sha256
+of `--grid`: `b0908f5c9b614e4d`, 5.9 MB, and `ecaa590788294d02`). `status --json`,
+`get --dry-run`, `/state` and `/nodes` held at most 4 steps in every case on both builds.
+
+**mixed, 200,000 keys an asset**
+
+| Case | Read | 0.63.1 | Steps held | Change | Steps held |
+|---|---|---:|---:|---:|---:|
+| as recorded | `status --json` | 9.7-38.6 s, 40-68 MiB | 4 | 6.3-12.5 s, 36 MiB | 4 |
+|  | `get --dry-run --json` | 7.2-9.3 s, 75-78 MiB | 3 | 6.2-7.5 s, 74-75 MiB | 3 |
+|  | `status scored --overview --json` | 14.6-14.7 s, 887-891 MiB | 400,002 | 10.1-11.4 s, 339-340 MiB | 2 |
+| | `GET /state` | 7.0 s, 415 MiB (348) | | 5.6 s, 396 MiB (298) | |
+| | `GET /nodes?sample=0` | 9.1 s, 415 MiB (314) | | 5.2 s, 396 MiB (298) | |
+| | `GET /assets/scored/partitions/overview` | 12.8 s, 879 MiB (827) | | 11.5 s, 401 MiB (510) | |
+| | `GET /assets/scored/partitions/keys?limit=100` | 0.0 s, 879 MiB (829) | | 0.0 s, 401 MiB (511) | |
+| | load | 27.7 | | 7.9 | |
+| code of scored edited | `status --json` | 13.4-29.8 s, 41-42 MiB | 4 | 10.4-12.1 s, 35-36 MiB | 4 |
+|  | `get --dry-run --json` | 23.9-42.4 s, 78 MiB | 3 | 11.0-12.9 s, 74-76 MiB | 3 |
+|  | `status scored --overview --json` | 24.9-25.8 s, 799-803 MiB | 400,002 | 15.3-27.3 s, 359 MiB | 2 |
+| | `GET /state` | 33.2 s, 411 MiB (306) | | 21.5 s, 390 MiB (293) | |
+| | `GET /nodes?sample=0` | 35.5 s, 411 MiB (430) | | 16.3 s, 390 MiB (294) | |
+| | `GET /assets/scored/partitions/overview` | 24.8 s, 811 MiB (817) | | 29.4 s, 462 MiB (599) | |
+| | `GET /assets/scored/partitions/keys?limit=100` | 28.1 s, 811 MiB (1042) | | 16.3 s, 462 MiB (573) | |
+| | load | 65.6 | | 19.6 | |
+| one key failed | `status --json` | 18.6-31.9 s, 36-69 MiB | 4 | 10.6 s, 36-68 MiB | 4 |
+|  | `get --dry-run --json` | 16.4-21.4 s, 75 MiB | 3 | 6.5-7.8 s, 74-76 MiB | 3 |
+|  | `status scored --overview --json` | 16.2-19.0 s, 888 MiB | 400,002 | 11.9-14.1 s, 339-340 MiB | 2 |
+| | `GET /state` | 16.4 s, 406 MiB (306) | | 10.9 s, 382 MiB (291) | |
+| | `GET /nodes?sample=0` | 11.4 s, 406 MiB (308) | | 6.2 s, 382 MiB (292) | |
+| | `GET /assets/scored/partitions/overview` | 16.7 s, 856 MiB (827) | | 18.4 s, 382 MiB (513) | |
+| | `GET /assets/scored/partitions/keys?limit=100` | 0.0 s, 856 MiB (828) | | 0.0 s, 382 MiB (514) | |
+| | load | 21.5 | | 17.9 | |
+| one key added | `status --json` | 22.5-34.5 s, 37-71 MiB | 4 | 7.5-13.8 s, 36-70 MiB | 4 |
+|  | `get --dry-run --json` | 15.6-23.2 s, 77 MiB | 3 | 5.5-6.6 s, 74-76 MiB | 3 |
+|  | `status scored --overview --json` | 11.7-12.6 s, 889 MiB | 400,004 | 11.5-25.8 s, 339-341 MiB | 2 |
+| | `GET /state` | 16.1 s, 402 MiB (300) | | 18.6 s, 352 MiB (277) | |
+| | `GET /nodes?sample=0` | 19.3 s, 402 MiB (301) | | 21.3 s, 352 MiB (278) | |
+| | `GET /assets/scored/partitions/overview` | 19.8 s, 852 MiB (746) | | 17.2 s, 352 MiB (505) | |
+| | `GET /assets/scored/partitions/keys?limit=100` | 0.0 s, 852 MiB (748) | | 0.0 s, 352 MiB (505) | |
+| | load | 18.6 | | 21.4 | |
+| after an unchanged run | `status --json` | 23.6-25.9 s, 38-70 MiB | 4 | 9.8-13.1 s, 37-70 MiB | 4 |
+|  | `get --dry-run --json` | 12.1-13.1 s, 75-77 MiB | 3 | 6.7-7.0 s, 75-78 MiB | 3 |
+|  | `status scored --overview --json` | 20.3-24.8 s, 889-904 MiB | 400,002 | 14.9-15.2 s, 339 MiB | 2 |
+| | `GET /state` | 28.0 s, 397 MiB (293) | | 6.3 s, 346 MiB (272) | |
+| | `GET /nodes?sample=0` | 27.1 s, 397 MiB (257) | | 5.7 s, 346 MiB (273) | |
+| | `GET /assets/scored/partitions/overview` | 25.9 s, 964 MiB (902) | | 13.1 s, 351 MiB (490) | |
+| | `GET /assets/scored/partitions/keys?limit=100` | 0.0 s, 964 MiB (904) | | 0.0 s, 351 MiB (491) | |
+| | `GET /state` again | 1.0 s, 964 MiB (1006) | | 1.0 s, 351 MiB (578) | |
+| | `GET /nodes?sample=0` again | 1.0 s, 964 MiB (1006) | | 1.0 s, 351 MiB (578) | |
+| | load | 7.5 | | 14.8 | |
+
+**chain, 200,000 keys an asset**
+
+| Case | Read | 0.63.1 | Steps held | Change | Steps held |
+|---|---|---:|---:|---:|---:|
+| as recorded | `status --json` | 5.6 s, 70 MiB | compact | 1.9 s, 27 MiB | compact |
+|  | `get --dry-run --json` | 6.5 s, 74 MiB | 1 | 5.0 s, 74 MiB | 1 |
+|  | `status scored --overview --json` | 9.9 s, 918 MiB | 400,001 | 9.2 s, 338 MiB | 1 |
+| | `GET /state` | 3.0 s, 376 MiB (308) | | 1.5 s, 302 MiB (226) | |
+| | `GET /nodes?sample=0` | 0.1 s, 376 MiB (308) | | 0.1 s, 302 MiB (226) | |
+| | `GET /assets/scored/partitions/overview` | 9.7 s, 1095 MiB (869) | | 8.5 s, 339 MiB (469) | |
+| | `GET /assets/scored/partitions/keys?limit=100` | 12.4 s, 1095 MiB (1222) | | 8.2 s, 339 MiB (581) | |
+| | load | 15.4 | | 9.3 | |
+| code of scored edited | `status --json` | 10.3 s, 41 MiB | 1 | 7.2 s, 36 MiB | 1 |
+|  | `get --dry-run --json` | 7.5 s, 78 MiB | 1 | 4.5 s, 77 MiB | 1 |
+|  | `status scored --overview --json` | 6.0 s, 782 MiB | 400,001 | 8.6 s, 357 MiB | 1 |
+| | `GET /state` | 8.2 s, 366 MiB (280) | | 5.1 s, 296 MiB (239) | |
+| | `GET /nodes?sample=0` | 6.6 s, 366 MiB (281) | | 5.6 s, 296 MiB (240) | |
+| | `GET /assets/scored/partitions/overview` | 9.1 s, 761 MiB (733) | | 7.8 s, 349 MiB (496) | |
+| | `GET /assets/scored/partitions/keys?limit=100` | 0.0 s, 761 MiB (733) | | 0.0 s, 349 MiB (496) | |
+| | load | 19.9 | | 9.8 | |
+| one key failed | `status --json` | 12.9 s, 71 MiB | 1 | 7.6 s, 68 MiB | 1 |
+|  | `get --dry-run --json` | 8.5 s, 74 MiB | 1 | 5.2 s, 74 MiB | 1 |
+|  | `status scored --overview --json` | 9.3 s, 888 MiB | 400,001 | 10.4 s, 338 MiB | 1 |
+| | `GET /state` | 7.3 s, 357 MiB (278) | | 7.2 s, 281 MiB (229) | |
+| | `GET /nodes?sample=0` | 4.9 s, 357 MiB (281) | | 5.3 s, 281 MiB (230) | |
+| | `GET /assets/scored/partitions/overview` | 6.5 s, 938 MiB (754) | | 11.5 s, 346 MiB (466) | |
+| | `GET /assets/scored/partitions/keys?limit=100` | 0.0 s, 938 MiB (755) | | 0.0 s, 346 MiB (467) | |
+| | load | 14.4 | | 14.1 | |
+| one key added | `status --json` | 6.1 s, 68 MiB | 1 | 11.5 s, 70 MiB | 1 |
+|  | `get --dry-run --json` | 4.8 s, 75 MiB | 1 | 5.8 s, 74 MiB | 1 |
+|  | `status scored --overview --json` | 5.3 s, 913 MiB | 400,003 | 12.5 s, 338 MiB | 1 |
+| | `GET /state` | 5.1 s, 340 MiB (300) | | 7.9 s, 262 MiB (197) | |
+| | `GET /nodes?sample=0` | 4.3 s, 340 MiB (268) | | 5.8 s, 262 MiB (198) | |
+| | `GET /assets/scored/partitions/overview` | 5.3 s, 918 MiB (806) | | 10.7 s, 304 MiB (460) | |
+| | `GET /assets/scored/partitions/keys?limit=100` | 0.0 s, 918 MiB (808) | | 0.0 s, 304 MiB (460) | |
+| | load | 10.5 | | 14.1 | |
+| after an unchanged run | `status --json` | 2.3 s, 69 MiB | compact | 2.6 s, 68 MiB | compact |
+|  | `get --dry-run --json` | 5.3 s, 76 MiB | 1 | 6.9 s, 76 MiB | 1 |
+|  | `status scored --overview --json` | 5.5 s, 907 MiB | 400,001 | 11.3 s, 337 MiB | 1 |
+| | `GET /state` | 1.8 s, 313 MiB (236) | | 1.9 s, 235 MiB (223) | |
+| | `GET /nodes?sample=0` | 0.3 s, 313 MiB (236) | | 0.1 s, 235 MiB (224) | |
+| | `GET /assets/scored/partitions/overview` | 5.7 s, 1024 MiB (827) | | 9.2 s, 301 MiB (455) | |
+| | `GET /assets/scored/partitions/keys?limit=100` | 5.3 s, 1024 MiB (1203) | | 7.0 s, 301 MiB (566) | |
+| | `GET /state` again | 0.9 s, 1024 MiB (734) | | 0.7 s, 324 MiB (405) | |
+| | `GET /nodes?sample=0` again | 0.1 s, 1024 MiB (734) | | 0.1 s, 324 MiB (405) | |
+| | load | 8.8 | | 10.3 | |
+
+**static with a `file://` store, 20,000 keys an asset**
+
+| Case | Read | 0.63.1 | Steps held | Change | Steps held |
+|---|---|---:|---:|---:|---:|
+| as recorded | `status --json` | 1.3-1.8 s, 36 MiB | 3 | 1.0-1.2 s, 35-37 MiB | 3 |
+|  | `get --dry-run --json` | 0.6-0.7 s, 71 MiB | 2 | 0.6 s, 71 MiB | 2 |
+|  | `status scored --overview --json` | 0.6-1.0 s, 115-118 MiB | 40,001 | 1.1-1.7 s, 64 MiB | 1 |
+| | `GET /state` | 1.1 s, 88 MiB (90) | | 0.6 s, 84 MiB (95) | |
+| | `GET /nodes?sample=0` | 1.6 s, 88 MiB (98) | | 0.8 s, 85 MiB (97) | |
+| | `GET /assets/scored/partitions/overview` | 1.1 s, 141 MiB (156) | | 0.9 s, 113 MiB (114) | |
+| | `GET /assets/scored/partitions/keys?limit=100` | 0.5 s, 141 MiB (192) | | 0.0 s, 113 MiB (115) | |
+| | load | 20.6 | | 17.7 | |
+| code of scored edited | `status --json` | 1.2-1.3 s, 33-34 MiB | 3 | 1.0-1.1 s, 36 MiB | 3 |
+|  | `get --dry-run --json` | 0.9-1.0 s, 55-57 MiB | 2 | 0.9 s, 55-56 MiB | 2 |
+|  | `status scored --overview --json` | 0.6 s, 100-104 MiB | 40,001 | 0.8-1.0 s, 65-66 MiB | 1 |
+| | `GET /state` | 1.1 s, 81 MiB (92) | | 0.9 s, 75 MiB (87) | |
+| | `GET /nodes?sample=0` | 1.0 s, 85 MiB (96) | | 0.9 s, 77 MiB (88) | |
+| | `GET /assets/scored/partitions/overview` | 0.9 s, 153 MiB (141) | | 1.2 s, 109 MiB (121) | |
+| | `GET /assets/scored/partitions/keys?limit=100` | 0.0 s, 153 MiB (142) | | 0.0 s, 109 MiB (121) | |
+| | load | 19.9 | | 17.4 | |
+
+A server with a ledger (static shape, 20,000 keys an asset, the runs made with
+`get pipeline.py --server`, then two copies of the project pointed at it): a copy's
+`status --json` is answered by the server (11 to 13 MiB in the client), its `get --dry-run`
+peaks at 34 to 43 MiB holding 2 steps over 16 windows on both builds, a new server's first
+`/state` at 39 to 42 MiB. The overview: 124 MiB holding 40,001 steps on 0.63.1, 72.5 MiB holding
+3 with the change.
+
+The perf gate's inspection check (20,000 keys an asset) with the third read added: 60,048 to
+64,272 KiB, 1 step held, 16 windows with the change; 99,568 KiB, 40,001 steps held, no windows
+on 0.63.1, which fails it.
+
+Limits and findings:
+
+- A server's peak before any key view is requested (235 to 415 MiB at 200,000 keys) is not the
+  prediction. It is the pack pass of the startup checkpoint, which reads every loose result row
+  of an asset to choose 4,096 to pack: the same server with `[cache] pack_small = false` peaks
+  at 29 to 52 MiB for `/state` and `/nodes`. Not changed here.
+- A key view's answer is still one entry per key: the grid keeps a state and the latest attempt
+  for each key of each node in the chain, which is most of the 337 to 359 MiB.
+- `barca get --cached` holds every key, as before (it needs each key's run hash).
+- The store case measured two of the five cases, and only a `file://` store. No other object
+  store, no ledger above 20,000 keys, no heap profile.
+- A client's run of 4,002 steps was refused by `POST /ledger/runs` with 413, so the ledger
+  figures above come from runs the server made itself.
+- Seeding took 380 s (`chain`), 468 s (`static`) and 1,661 s (`mixed`) for 400,000 steps on this
+  loaded machine; the end of each run spent minutes walking the artifact directory. Not
+  investigated here.

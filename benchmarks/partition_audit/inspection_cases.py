@@ -269,14 +269,18 @@ def measure(args: argparse.Namespace) -> None:
     finally:
         source.write_text(original)
 
-    # One key whose value changed and whose `scored` fails.
+    # One key whose value changed and whose `scored` fails. A literal key list has no value
+    # to change: the key is refreshed instead.
     keys = json.loads(recorded)
     name = sorted(keys)[len(keys) // 2]
-    keys[name] = 2
-    versions.write_text(json.dumps(keys))
+    sourced = "partitions_from(versions)" in original
+    again = [] if sourced else [f"--refresh=scored[retailer={name}]"]
+    if sourced:
+        keys[name] = 2
+        versions.write_text(json.dumps(keys))
     (project / "fail").write_text(name)
     try:
-        barca(binary, project, "get", "pipeline.py", "--json", ok=(1,))
+        barca(binary, project, "get", "pipeline.py", "--json", *again, ok=(1,))
         case(binary, project, "one key failed", runs)
     finally:
         (project / "fail").unlink()
@@ -288,7 +292,7 @@ def measure(args: argparse.Namespace) -> None:
     keys["r999999"] = 1
     versions.write_text(json.dumps(keys))
     try:
-        if "partitions_from(versions)" in original:
+        if sourced:
             barca(binary, project, "get", "versions", "pipeline.py", "--json")
         case(binary, project, "one key added", runs)
     finally:

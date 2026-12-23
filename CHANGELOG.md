@@ -8,6 +8,29 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **A partitioned node's key views and `barca sql` no longer hold every key while they are
+  decided (#656, partial).** `barca status NODE --keys`, `--grid`, `--overview` and `--key`,
+  the server's `GET /assets/{name}/partitions/grid`, `/keys`, `/overview` and `/key` (what
+  the UI's page of a partitioned node reads) and the views of `barca sql` and
+  `POST /sql/query` are handed every key of a node by the prediction, which kept each key's
+  step, run hashes and cached output (1.9 to 3.4 KB a key) until it returned. It now decides
+  the keys 4,096 at a time, as `barca status` does, and lists their ids afterwards; the
+  answers are the same. With two chained assets of 200,000 keys each, an unpartitioned
+  asset, a `collect()` and a task (release builds on one laptop):
+  `barca status scored --overview --json` peaks at 339 to 359 MiB where it peaked at 799 to
+  904 MiB, and holds 2 steps where it held 400,002; a server that has answered
+  `GET /assets/scored/partitions/overview` peaks at 351 to 462 MiB where it peaked at 811 to
+  965 MiB. What a key view keeps of each key (its state and latest attempt, across the
+  node's chain) still grows with the keys. Also measured, and not changed: `barca status`,
+  `--dry-run`, `GET /state` and `GET /nodes` hold no key in any case tried (as recorded,
+  code edited, a failed key, a key added, after an unchanged run; with a `file://` store;
+  against a server's ledger), and a new server's own peak at this size (350 to 415 MiB) is
+  its first pass packing small results, not the prediction (29 to 52 MiB with
+  `[cache] pack_small = false`). `benchmarks/RESULTS.md`, "Key views and the server's routes
+  at 200,000 keys".
+
 ## 0.63.1 (2026-12-09)
 
 ### Bug Fixes
