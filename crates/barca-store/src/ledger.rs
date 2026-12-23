@@ -485,6 +485,20 @@ impl Ledger {
         Ok(())
     }
 
+    /// Forget every "not computed" answer, so that the next [`Ledger::prefetch`] asks about
+    /// those pairs again: another run on this machine has posted results since they were
+    /// asked about.
+    pub fn forget_misses(&self) {
+        self.inner
+            .answers
+            .lock()
+            .unwrap()
+            .retain(|_, hit| hit.is_some());
+        if let Some(replay) = &self.inner.replay {
+            *replay.lock().unwrap() = replay::Replay::default();
+        }
+    }
+
     /// Post the finished run `run_id` to the ledger and say which of its steps the ledger
     /// already held with different bytes and get the warning ([`LedgerPost::warns_for`]).
     /// Never fails the run: a post that is refused or does
@@ -715,6 +729,36 @@ impl Ledger {
             let run_id = post.run.run_id.clone();
             if is_held(&post, &pending) || only.is_some_and(|only| !is_held(&post, only)) {
                 continue;
+            }
+            // A result another run computed again since, with other bytes, is at the same
+            // store location: the object there is not the one this post names, and the
+            // server would refuse the post each time it is sent (#1323).
+            match posts::drop_superseded(&cfg.db_path, &mut post).await {
+                Ok(dropped) if !dropped.is_empty() => {
+                    barca_model::run_line!(
+                        Always,
+                        "[barca] run {run_id}: {} left out of its post to the server: {} computed again since with other bytes, and the store holds the later copy{}",
+                        dropped.join(", "),
+                        if dropped.len() == 1 {
+                            "it was"
+                        } else {
+                            "they were"
+                        },
+                        if post.steps.is_empty() {
+                            "; nothing of that run is left to record"
+                        } else {
+                            ""
+                        }
+                    );
+                    if post.steps.is_empty() {
+                        continue;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => barca_model::run_line!(
+                    Always,
+                    "[barca] warning: could not check the results of run {run_id} against later runs: {e}"
+                ),
             }
             // A held post was built before its uploads, which record the digests they confirm.
             if let Err(e) = posts::refresh_digests(&cfg.db_path, &mut post).await {
@@ -1163,6 +1207,67 @@ pub mod posts {
             }
         }
         Ok(())
+    }
+
+    /// Take out of `post`, a post still waiting to be sent, the steps whose result a later
+    /// run of this machine computed again with other bytes: the last successful row at the
+    /// step's store location is another run's, with another digest. The store holds, or will
+    /// hold, that later copy, so the server would refuse this post for as long as it names
+    /// the earlier digest. The later run's own post carries the result. The change is kept
+    /// (`ledger_posts.body`); a post with no step left is removed. Returns the step ids.
+    pub(crate) async fn drop_superseded(
+        db_path: &str,
+        post: &mut LedgerPost,
+    ) -> Result<Vec<String>, BarcaError> {
+        let _g = db::db_guard().await;
+        let (_db, conn) = db::open_conn(db_path).await?;
+        let mut dropped = Vec::new();
+        for step in &post.steps {
+            let (Some(path), Some(digest)) = (&step.path, &step.digest) else {
+                continue;
+            };
+            if step.status != "success" || digest.is_empty() {
+                continue;
+            }
+            let mut rows = conn
+                .query(
+                    "SELECT run_id, output_hash FROM materializations \
+                     WHERE artifact_path = ?1 AND status = 'success' ORDER BY id DESC LIMIT 1",
+                    [path.as_str()],
+                )
+                .await
+                .map_err(failed("reading the latest result"))?;
+            let Some(row) = rows
+                .next()
+                .await
+                .map_err(failed("reading the latest result"))?
+            else {
+                continue;
+            };
+            let text = |i| row.get::<String>(i).ok().filter(|s| !s.is_empty());
+            if let (Some(run), Some(latest)) = (text(0), text(1))
+                && run != post.run.run_id
+                && latest != *digest
+            {
+                dropped.push(step.node_id.clone());
+            }
+        }
+        if dropped.is_empty() {
+            return Ok(dropped);
+        }
+        post.steps.retain(|s| !dropped.contains(&s.node_id));
+        let run = post.run.run_id.clone();
+        if post.steps.is_empty() {
+            db::ledger_posts::delete(&conn, &run)
+                .await
+                .map_err(failed("removing a post"))?;
+        } else {
+            let body = encode(post)?;
+            db::ledger_posts::set_body(&conn, &run, &body)
+                .await
+                .map_err(failed("updating a post"))?;
+        }
+        Ok(dropped)
     }
 
     /// Take the steps whose result is at one of `store_paths` out of the posts still waiting

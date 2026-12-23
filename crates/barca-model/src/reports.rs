@@ -519,6 +519,10 @@ pub struct ExplainResult {
     /// Results of an earlier run still waiting to be uploaded; the real run uploads them
     /// beside its own work. Absent when there are none.
     pub uploads: Option<UploadsReport>,
+    /// The real run uploads `uploads` before its steps and takes no other pending result
+    /// (`get -o url`, which signs objects the store holds). Not serialized: it words the
+    /// `--pretty` line of the command that asked.
+    pub uploads_before_steps: bool,
     /// The most the `weight=` of the steps running at once may add up to (#436).
     pub capacity: usize,
     /// The run's memory budget in bytes (`[execution] memory_budget`, `BARCA_MEMORY_BUDGET`,
@@ -708,6 +712,7 @@ impl<'de> Deserialize<'de> for ExplainResult {
             summary: wire.summary,
             warnings: wire.warnings,
             uploads: wire.uploads,
+            uploads_before_steps: false,
             capacity: wire.capacity,
             memory_budget: wire.memory_budget,
             partition_selection: wire.partition_selection,

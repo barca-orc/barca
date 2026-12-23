@@ -311,7 +311,8 @@ A pending row counts one attempt for each upload the store answered or the run a
 
 Two runs can still upload to the same store location at once when the second computes a
 result again while the first is uploading the pending copy of it: a `--refresh`, or a step
-whose output is not a function of its inputs. The run that took the pending copy checks, when
+whose output is not a function of its inputs. (With a server configured the second run waits
+for the first instead; see below.) The run that took the pending copy checks, when
 the store confirms it, that the pending upload is still its own. If another run has recorded
 the result since, it does not count the result as uploaded and keeps the upload pending:
 `[barca] warning: 1 pending result (pipeline.py:reading) was computed again by another run
@@ -320,7 +321,11 @@ pending and the next command that uses the store uploads the current file`. Unti
 `barca status` shows the node `unsynced` and the run JSON has it in `uploads`; the next command
 that opens the store uploads the file this machine has. (Run on a directory store with the
 first run's copy held before its rename: the store held the earlier bytes, and the next `get`
-replaced them.)
+replaced them.) Until that next command, another machine that fetches the result gets the
+bytes the store holds. Where a server recorded the later copy's digest, that machine's `get`
+exits 0 with the earlier value and `[barca] warning: pipeline.py:noisy: the copy at <path> is
+not the one this result was recorded with (another run overwrote it, or it was changed). Using
+it. Recompute with --refresh pipeline.py:noisy.`
 
 A command that needs an object in the store waits for that object only, each attempt within
 `transfer_timeout`, and says so: `[barca] uploading 1 pending result to <store> from an earlier
@@ -331,7 +336,26 @@ stay pending for the next command (they are in the run JSON's `uploads`, and its
 counts only the ones it would take). A `get` or `run` with a server configured ([Server Mode: a Shared Ledger and --server](/reference/server-mode/))
 uploads the pending results of the nodes it plans before its steps are decided, because the
 server's ledger decides its cache hits and reports a result only once its object is in the
-store. A pending result that a run alive on this machine holds is that run's until it ends,
+store. When another run alive on this machine holds those results, the command waits for that
+run's upload of them, and of no other result, before it opens the store:
+
+```
+[barca] waiting for pending uploads to <store>: 3 pending results this run plans, held by run 02fa13b57938 on this machine
+[barca] still waiting for pending uploads to <store> (15s): 3 pending results this run plans, held by run 02fa13b57938 on this machine
+```
+
+When that run has uploaded them the command's steps are cache hits (three results held by a
+`get` of another node whose uploads were held in the transfer helper: the second `get`
+printed the lines above, ran no step, and ended with `steps_executed` 0 once the uploads were
+let go; before, it computed all three again). If that run is cancelled, fails or is killed,
+the command takes the results over and uploads them itself. It stops waiting when that run
+has had nothing confirmed for `transfer_timeout` (`[barca] warning: no longer waiting for 3
+pending results this run plans, held by run <id> on this machine: nothing was confirmed for
+600s (transfer_timeout); what the server does not have is computed again`) and goes on as a
+run without the wait: it computes them. Without a server there is no wait: this machine's
+own record is the cache, and a pending result is a hit.
+
+A pending result that a run alive on this machine holds is that run's until it ends,
 also when its upload has already failed there: `get -o url` of it is exit 3, `the result of
 pipeline.py:total is not in the store yet: run <id>, still running on this machine, has its
 upload`, and says to retry when that run has ended. A result whose upload fails in the

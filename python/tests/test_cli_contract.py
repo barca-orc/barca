@@ -756,8 +756,10 @@ def runs(tmp_path_factory) -> dict:
         ):
             line = line.replace(str(store_case / "store"), "<store>")
             line = re.sub(r"uploading \d+ artifacts", "uploading <n> artifacts", line)
-            # How many were left when the steps ended depends on timing (#1192).
+            # How many were left when the steps ended depends on timing (#1192): none left
+            # is `; all confirmed`, the same line of the contract.
             line = re.sub(r"confirmation of \d+ \([^)]*\)", "confirmation of <n> (<size>)", line)
+            line = line.replace("; all confirmed", "; waiting for confirmation of <n> (<size>)")
             agent.add(normalize_agent_line(line))
     for line in timing.stderr.splitlines():
         if line.startswith("[barca] "):
@@ -774,6 +776,7 @@ def runs(tmp_path_factory) -> dict:
             line = re.sub(r"uploading \d+ artifacts", "uploading <n> artifacts", line)
             line = re.sub(r"\d+ of them from", "<n> of them from", line)
             line = re.sub(r"confirmation of \d+ \([^)]*\)", "confirmation of <n> (<size>)", line)
+            line = line.replace("; all confirmed", "; waiting for confirmation of <n> (<size>)")
             agent.add(normalize_agent_line(line))
     for argv in AGENT_RUNS:
         proc = barca(argv)

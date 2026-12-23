@@ -60,6 +60,9 @@ pub(super) struct RunStart {
     pub(super) upload_snapshots: Option<UploadSnapshots>,
     /// Where this run's steps prepare their sinks for its publisher (`publisher`).
     pub(super) sink_staging: std::path::PathBuf,
+    /// The step ids whose earlier results this run's `--refresh` supersedes; empty for a run
+    /// that does not refresh.
+    pub(super) refresh_scope: Vec<String>,
 }
 impl RunStart {
     pub(super) fn begin(request: &ExecuteRequest<'_>) -> Result<Self, BarcaError> {
@@ -109,6 +112,7 @@ impl RunStart {
             sink_staging: publisher::staging_dir(&run_id)
                 .map_err(|e| BarcaError::Other(format!("sink staging: {e}")))?,
             run_id,
+            refresh_scope: Vec::new(),
         })
     }
 }

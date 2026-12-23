@@ -9,6 +9,7 @@ existing computation-hash artifact paths and sensor content identities. It does 
 immutable historical objects or isolation of concurrent readers of the shared local path.
 
 Conformance: [earlier pending uploads beside a run](../../python/tests/test_pending_uploads_beside_runs.py),
+[with a server, beside the run that holds them](../../python/tests/test_server_ledger_held_uploads.py),
 [the claim of pending uploads](../../crates/barca-db/src/pending_uploads.rs),
 [a killed run keeps its computed steps](../../python/tests/test_drain_keeps_computed_steps.py),
 [the ledger reports confirmed results only](../../crates/barca-store/src/ledger.rs),
@@ -191,10 +192,64 @@ its upload is confirmed, so the run would otherwise compute those results again.
 posts the laptop runs they held back, and uploads the rest of what it claimed beside its
 steps as above.
 
+**With a server, a run waits for the planned results another run holds.** The claim leaves
+out the rows a live run holds, so a run that planned a node whose row another run had claimed
+could not upload it, found no ledger hit and computed the result again, beside the upload of
+the earlier copy. Before it opens the store, a run with a server configured waits for the
+rows a live run on this host holds that are of nodes its plan contains and that either a
+held post of this host carries or the run itself refreshes. No other row is waited for: not
+the rest of the holder's backlog, and not a step the holder computed itself, whose run is
+posted when the holder ends. It prints `[barca] waiting for pending uploads to <store>: <n>
+pending results this run plans, held by run <id> on this machine`, and the same after
+`[barca] still waiting for pending uploads to <store> (<secs>s):` on the progress interval.
+The wait ends when no such row is held:
+
+- The rows the holder uploaded are gone. The laptop runs they held back are posted by
+  whichever of the two runs gets there first, and the waiting run asks the ledger again
+  about what it had answered `exists: false`; its steps are then hits.
+- The rows the holder released (it was cancelled, it failed, or it was killed and is no
+  longer alive) are claimed and uploaded by the waiting run, as in the paragraph above.
+
+It gives up when the holding runs have settled no row at all for `transfer_timeout`, the
+limit of one upload attempt (any row they hold counts, since the awaited ones may be behind
+others in the holder's queue). The run then warns, `[barca] warning: no longer waiting for
+<n> pending results this run plans, held by run <id> on this machine: nothing was confirmed
+for <secs>s (transfer_timeout); what the server does not have is computed again`, and goes
+on: "Replaced while in flight" applies to what it computes again. A cancelled wait ends the
+run as cancelled. A run without a server does not wait: this machine's own record is its
+cache, and a pending result is a hit there.
+
+**Held posts and a result computed again.** A held post names the digest of the copy its run
+computed. Two rules keep it from naming a copy the store will not hold:
+
+- A run with `--refresh` takes the steps of the pending rows in its refresh scope out of
+  this host's held posts before it tells the server of the refresh; a post with no step
+  left is removed. The server revokes the earlier results of those nodes for the refresh, so
+  a held post that arrived afterwards would record the earlier copy as computed since, and
+  the copy the run computes, at the same store location, would be the one the ledger does
+  not hold. The pending row stays and its object is uploaded as before.
+- When a held post is about to be sent, a step whose store location has a later successful
+  row of another run of this host with another digest is taken out of it (`[barca] run <id>:
+  <step ids> left out of its post to the server: it was computed again since with other
+  bytes, and the store holds the later copy`), and a post with no step left is removed.
+  Before this the server refused such a post on every later command (`the object at <path>
+  has digest <a>, the post says <b>`), with nothing that cleared it. The later run's own
+  post carries the result.
+
 Known limits: the end of a claiming run whose steps succeeded waits for the whole backlog, so
 that run stays `running` until the store has answered for each upload; two runs can upload to
 one store location at once, and the earlier bytes can land last ("Replaced while in flight"
-says what is recorded then); a backlog of small earlier uploads is
+says what is recorded then): without a server, or for a step the holding run computed itself,
+or when the wait above gave up. Until the next command on this host uploads the current
+file, the store holds the earlier bytes at that location. A second machine that fetches the
+result then gets the value in the store, exit 0, with `[barca] warning: <node>: the copy at
+<path> is not the one this result was recorded with (another run overwrote it, or it was
+changed). Using it. Recompute with --refresh <node>.` when the digest the server recorded is
+the later one. A run that waits for a result another run holds waits for that row only, but a
+held post is sent once none of its results is pending: when it also carries a result of a
+node the waiting run does not plan, still pending, the post stays held and the planned
+result is computed again (from the code; not run). A row the store refuses every time is
+retried by every claim, with no limit. A backlog of small earlier uploads is
 ahead of the run's own small uploads; nothing uploads pending results while no command or
 server run opens the store.
 

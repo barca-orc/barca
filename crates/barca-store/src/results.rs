@@ -448,6 +448,7 @@ pub fn first_multi_failure(result: &MultiResult) -> Option<barca_model::BarcaErr
                     warnings: result.warnings.clone(),
                     partitions: t.partitions.clone(),
                     key_summary: t.key_summary.clone(),
+                    uploads: result.uploads.clone(),
                 })),
             },
         )));

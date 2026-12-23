@@ -1005,6 +1005,33 @@ async fn backup_or_warn(
     }
 }
 
+/// The line of a run whose steps are done and that turns to its uploads: how many it made,
+/// `from_earlier` of them taken from earlier runs, and how many the store has not answered
+/// for, with their bytes (`unanswered`). When the store has answered for all of them the
+/// run waits for nothing, and the line says so instead of a wait for 0.
+fn uploads_line(
+    queued: usize,
+    location: &str,
+    timeout_secs: u64,
+    from_earlier: usize,
+    unanswered: (u64, u64),
+) -> String {
+    let from_earlier = match from_earlier {
+        0 => String::new(),
+        n => format!(", {n} of them from an earlier run"),
+    };
+    let wait = match unanswered {
+        (0, _) => "all confirmed".to_string(),
+        (waiting, bytes) => format!(
+            "waiting for confirmation of {waiting} ({})",
+            barca_store::text::human(bytes)
+        ),
+    };
+    format!(
+        "[barca] uploading {queued} artifacts to {location} (timeout {timeout_secs}s per attempt){from_earlier}; {wait}"
+    )
+}
+
 /// Warn about the results this run did not upload (`pending`), and report what is left to
 /// upload with the first error, for the run JSON's `uploads`.
 async fn uploads_left(
@@ -1289,15 +1316,13 @@ pub(super) async fn drain_store(ctx: DrainStore<'_>, trace: &impl Fn(&str)) -> b
             let uploads = s.client.upload_progress_reader();
             let _heartbeat = (queued > 0).then(|| {
                 let at = uploads.read();
-                let from_earlier = match took.len() - left_by_failure.len() {
-                    0 => String::new(),
-                    n => format!(", {n} of them from an earlier run"),
-                };
                 // The count and the size are of the same uploads: the ones with no answer.
-                let (waiting, waiting_bytes) = at.unanswered();
-                let line = format!(
-                    "[barca] uploading {queued} artifacts to {location} (timeout {timeout_secs}s per attempt){from_earlier}; waiting for confirmation of {waiting} ({})",
-                    barca_store::text::human(waiting_bytes)
+                let line = uploads_line(
+                    queued,
+                    &location,
+                    timeout_secs,
+                    took.len() - left_by_failure.len(),
+                    at.unanswered(),
                 );
                 barca_model::run_line!(Always, "{line}");
                 if !took.is_empty() {
@@ -1734,5 +1759,24 @@ pub(super) async fn repair_targets(
         if differs {
             repaired.push(id.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uploads_line;
+
+    /// #1323: a run whose uploads were all answered while its steps ran printed
+    /// `waiting for confirmation of 0 (0 B)`.
+    #[test]
+    fn the_uploads_line_names_a_wait_only_when_something_is_unanswered() {
+        assert_eq!(
+            uploads_line(3, "s3://b/a", 600, 2, (1, 2500)),
+            "[barca] uploading 3 artifacts to s3://b/a (timeout 600s per attempt), 2 of them from an earlier run; waiting for confirmation of 1 (2.5 KB)"
+        );
+        assert_eq!(
+            uploads_line(1, "s3://b/a", 600, 0, (0, 0)),
+            "[barca] uploading 1 artifacts to s3://b/a (timeout 600s per attempt); all confirmed"
+        );
     }
 }

@@ -187,6 +187,11 @@ pub struct PartialRun {
     /// See `barca_service::results::GetResult::key_summary`.
     #[serde(default, skip)]
     pub key_summary: Option<reports::KeySummary>,
+    /// This machine's results still waiting to be uploaded when the run stopped, as a
+    /// successful run's `uploads`: the steps that finished before the failure, and an
+    /// earlier run's results the failed run did not wait for. `None` when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploads: Option<reports::UploadsReport>,
 }
 
 impl FailedStep {

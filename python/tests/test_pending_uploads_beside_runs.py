@@ -306,6 +306,46 @@ def test_a_server_starts_runs_while_earlier_results_are_still_uploading(project,
     assert (root / "total.runs").read_text() == "x"
 
 
+def test_a_server_get_answered_from_cache_takes_no_pending_results(project, serve):
+    """A `get` the server proves cached is answered without a worker or the store (it holds
+    no run slot), so it uploads nothing: the pending results wait for a run that executes."""
+    root, store, artifacts, hold = project
+    server = serve("--no-schedule", root=root, env=env(store))
+
+    def finished(path: str) -> dict:
+        run_id = server.request("POST", path)[1]["run_id"]
+        return wait_until(
+            lambda: (
+                (run := server.request("GET", f"/runs/{run_id}")[1]["run"])["status"] == "success"
+                and run
+            ),
+            f"run {run_id} to finish",
+        )
+
+    # The first run computes `other` and takes the two pending results.
+    finished("/get/other")
+    assert stored(artifacts) == ["numbers", "other", "total"]
+    # A command of this machine leaves another result pending.
+    artifacts.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        left = barca(root, "get", "another", "pipeline.py", "--json", env=env(store))
+    finally:
+        artifacts.chmod(stat.S_IRWXU)
+    assert left.returncode == 0, left.stderr
+    assert pending(root) == ["another"]
+
+    # `other` is cached and in the store: the server answers, and takes nothing.
+    cached = finished("/get/other")
+    assert cached["steps_executed"] == 0, cached
+    assert pending(root) == ["another"]
+    assert "another" not in stored(artifacts)
+    # A run that executes a step takes it.
+    (root / "waits.release").write_text("")
+    finished("/get/waits")
+    assert pending(root) == []
+    assert stored(artifacts) == ["another", "numbers", "other", "total", "waits"]
+
+
 def test_a_server_stopped_during_the_uploads_says_what_was_not_uploaded(project, serve):
     root, store, artifacts, hold = project
     (root / "barca.toml").write_text("[server]\ndrain_timeout = 1\n")
@@ -414,9 +454,16 @@ def test_a_failed_run_does_not_wait_for_the_earlier_results(project):
         assert not lines(err, "[barca] warning: 1 result not uploaded"), err
         error, attempts = upload_rows(root)[left]
         assert error == "the run failed and did not wait for the upload to be confirmed"
+        # The failed run's JSON says what it left to upload, as a successful run's does.
+        _, out = run.finish()
+        uploads = json.loads(out)["uploads"]
+        assert uploads["pending"] == 1, out
+        assert uploads["nodes"] == [f"pipeline.py:{left}"], out
+        assert uploads["error"] == error, out
     finally:
         (hold / "release").write_text("")
-        run.finish()
+        if run.proc.poll() is None:
+            run.finish()
 
     again = barca(root, "get", "other", "pipeline.py", "--json", env=env(store), timeout=SERVE)
     assert again.returncode == 0, again.stderr

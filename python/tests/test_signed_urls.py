@@ -653,6 +653,21 @@ def test_get_o_url_uploads_its_targets_pending_result_and_no_other(project, stor
         assert left.returncode == 0, left.stderr
     before = _pending(project)
     assert sorted(before) == ["sales[region=amer]", "sales[region=emea]", "total"], before
+    # Its dry run counts the one it would take, and says when: before its steps. Any other
+    # command would take all three and upload them beside its steps.
+    dry = [
+        _cli(project, store, "get", "total", "pipeline.py", *shape, "--dry-run", "--pretty")
+        for shape in (("-o", "url"), ())
+    ]
+    for said in dry:
+        assert said.returncode == 0, said.stderr
+    assert (
+        "1 pending upload from an earlier run, uploaded before the run's steps: "
+        "pipeline.py:total (" in dry[0].stdout
+    ), dry[0].stdout
+    assert "3 pending uploads from an earlier run, uploaded beside the run: " in dry[1].stdout, dry[
+        1
+    ].stdout
 
     hold = tmp_path / "hold"
     err = tmp_path / "url.err"

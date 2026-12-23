@@ -314,6 +314,25 @@ plan are uploaded while its steps run ([Remote Storage](/reference/remote-storag
 when it ends. A pending result whose local file is gone is
 dropped ([Remote Storage](/reference/remote-storage/)) and taken out of the post, and the rest of the run is posted.
 
+When another run alive on this machine holds the pending results of nodes the command plans
+(it took them and is uploading them beside its steps), the command waits for that run's
+upload of those results before it opens the store, prints `[barca] waiting for pending
+uploads to <store>: 3 pending results this run plans, held by run <id> on this machine`, and
+its steps are then hits; it does not compute them again. It takes them over if that run dies,
+and stops waiting when that run has had nothing confirmed for `transfer_timeout` (`barca docs
+remote`, "When an upload fails after the steps succeeded").
+
+A held post names the digest of the copy its run computed. When a later run on this machine
+computed the same result again with other bytes (two `get noisy` while the store refused
+uploads, `noisy` returning a random number), the object that is uploaded is the later copy,
+and the server would refuse the earlier run's post each time it was sent (`the object at
+<path> has digest <a>, the post says <b>`). The step is taken out of that post instead:
+`[barca] run <id>: pipeline.py:noisy left out of its post to the server: it was computed again
+since with other bytes, and the store holds the later copy; nothing of that run is left to
+record`, and the later run's post records the result. A `--refresh` of a node whose earlier
+result is still pending takes that result out of its held post before the server is told of
+the refresh, so the earlier copy is not recorded after it.
+
 A server that is draining before it stops (SIGTERM, [Scheduling With Cron](/scheduling/)) refuses posts with
 `503`; the run stays `unsynced` here and the next command against the server sends it again.
 

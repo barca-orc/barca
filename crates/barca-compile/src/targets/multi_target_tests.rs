@@ -333,6 +333,7 @@ fn dry_run_json_names_one_target_or_lists_several() {
         summary: ExplainSummary::default(),
         warnings: Vec::new(),
         uploads: None,
+        uploads_before_steps: false,
         capacity: 4,
         memory_budget: None,
         partition_selection: None,

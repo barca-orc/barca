@@ -117,6 +117,7 @@ impl Executed {
                     warnings: r.warnings,
                     partitions: r.partitions,
                     key_summary: r.key_summary,
+                    uploads: r.uploads,
                 }));
                 Err(BarcaError::WorkerFailed(Box::new(failed)))
             }

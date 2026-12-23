@@ -276,14 +276,18 @@ drain timeout: the upload is stopped and kept pending, as a failed one is ([Remo
 steps`, uploads it from this machine's `.barca/artifacts/` while it executes the steps that had
 not finished, and waits for it with its own uploads when they are done.
 
-Pending uploads never hold a run's steps back (#1323). The first run a server starts takes
-every result earlier runs left pending and uploads them while its steps execute; other runs
-start beside it and leave those uploads to it. Up to 0.63.4 that run uploaded them and waited
+Pending uploads never hold a run's steps back (#1323). The first run a server starts that
+executes takes every result earlier runs left pending and uploads them while its steps
+execute; other runs start beside it and leave those uploads to it. A `get` the server proves
+cached is answered without a worker and without opening the store (it holds no run slot), so
+it takes none: after one, the pending results were still pending, and the next `get` that
+computed a step uploaded them. Up to 0.63.4 that run uploaded them and waited
 for all of them before it started a worker: 262 results (1.8 GB) over a 3 MB/s link held a
 server's runs for 11 minutes, with `capacity.in_use` 0 and nothing saying why. What still
 waits is the end of the run that took them, when its steps succeeded. It stays `running` until
 the store has answered for each (confirmed, or failed and kept pending). A run whose step
-failed waits for its own uploads only and leaves the rest pending for the next run. `barca queue` and `GET /runs/{id}` show
+failed waits for its own uploads only and leaves the rest pending for the next run that
+executes. `barca queue` and `GET /runs/{id}` show
 `running` and nothing else for that time (`steps_executed` is written when the run ends); what
 it is waiting for is in the server's log and, the first line, in the run's own logs
 (`barca logs RUN_ID`), followed there by what became of them (`[barca] uploaded 262 pending

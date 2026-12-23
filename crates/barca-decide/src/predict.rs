@@ -784,6 +784,7 @@ async fn explain_dag_once(
             summary,
             warnings,
             uploads,
+            uploads_before_steps: cfg.returned_uploads_only,
             capacity,
             memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
             partition_selection: narrowing.as_ref().map(|n| n.report()),
