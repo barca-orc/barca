@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from barca.api import BarcaError, CacheMiss, get, history, plan, run, signed_url, sql, stats
     from barca.client import Client, Run
 
-__version__ = "0.63.3"
+__version__ = "0.63.4"
 
 __all__ = [
     "group",
@@ -205,12 +205,14 @@ def asset[F: Callable[..., Any]](
     key that is not one of the call's: `"error"` (the default) fails the call, naming those
     keys; `"drop"` leaves them out with a warning. Not part of the run hash.
 
-    `sort_by` (with `batch`) names the columns each key's rows are sorted by when a call
-    returns a table that DuckDB divides into keys (a DuckDB relation, a polars or Arrow
-    table). Without it, only partition keys are sorted. You promise the specified columns
-    order the rows of one key completely:
-    two rows of a key that are equal in every one of them may be stored in either order.
-    Part of the run hash.
+    `sort_by` names the columns a table the function returns is sorted by before it is
+    stored (ascending, nulls last). Without it the rows are stored in the order they were
+    returned, which for a DuckDB query with no `ORDER BY` can differ from run to run. With
+    `batch` it sorts each key's rows of a table that DuckDB divides into keys (a DuckDB
+    relation, a polars or Arrow table); without `batch` it sorts the pandas, polars or Arrow
+    table or DuckDB relation the call returned. You promise the specified columns order the
+    rows completely: two rows that are equal in every one of them may be stored in either
+    order. Part of the run hash (see `barca docs assets`, "Row order: `sort_by=`").
 
     `retries` is the total number of attempts on failure (1 = no retry).
     `retry_backoff` is the base delay in seconds between attempts (delay grows
@@ -343,7 +345,7 @@ def task[F: Callable[..., Any]](
     named in the dict, as on `asset`. `serializer` forces the format its return
     value is stored in ("json", "pickle", "parquet" or "csv"). `batch` groups the keys
     into fewer calls, `extra_keys` handles keys outside a call and `sort_by` names the
-    columns each key's rows are sorted by, as on `asset`.
+    columns a returned table's rows are sorted by, as on `asset`.
     """
     if fn is not None:
         return fn

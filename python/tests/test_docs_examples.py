@@ -1168,6 +1168,47 @@ def test_big_inputs_topic_example(binary, topics, tmp_path, monkeypatch):
     assert "warning" not in proc.stderr
 
 
+def test_assets_topic_sort_by_example(binary, topics, tmp_path):
+    """`@asset(sort_by=[...])` on a step without `batch=` (#1294): the table is stored in the
+    declared order, a recompute writes the same bytes, and the `cutoff=True` reader stays
+    cached. More: test_sort_by_unbatched.py."""
+    import os
+
+    import pyarrow.parquet as pq
+
+    code = next(c for c in blocks(topics["assets"], "python") if "sort_by=[" in c)
+    (tmp_path / "pipeline.py").write_text(code)
+    (tmp_path / "barca.toml").write_text("")
+    env = {**os.environ, "BARCA_REMOTE": "off"}
+
+    def run(*args):
+        proc = subprocess.run(
+            [binary, "get", "report", "pipeline.py", "-o", "json", *args],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    def totals() -> Path:
+        (path,) = (tmp_path / ".barca/artifacts/pipeline.py--totals").rglob("*.parquet")
+        return path
+
+    run()
+    table = pq.read_table(totals())
+    rows = list(zip(table.column("region").to_pylist(), table.column("day").to_pylist()))
+    assert len(rows) == 15 and rows == sorted(rows)
+    stored = totals().read_bytes()
+    again = run("--refresh", "totals")
+    by_id = {s["id"]: s for s in again["steps"]}
+    assert by_id["pipeline.py:totals"]["status"] == "ran"
+    assert "bytes_changed" not in by_id["pipeline.py:totals"]
+    assert by_id["pipeline.py:report"]["status"] == "cached", again
+    assert totals().read_bytes() == stored
+
+
 def test_assets_topic_weight_example(binary, topics, tmp_path):
     """`@asset(weight=2)`: the plan, the dry run and doctor show the weights and the capacity,
     and a weight above the capacity warns. How many run at once: test_step_capacity.py."""

@@ -118,6 +118,10 @@ pub struct Work<'a> {
     /// The step takes several keys in one call ([`Batch::call`]): the parameters whose input
     /// is the same key of a partitioned upstream, sorted. `None` for a step that does not.
     pub aligned: Option<Vec<&'a str>>,
+    /// The columns a table the unit returns is sorted by before it is written (`sort_by=` on
+    /// a step whose function is called once per unit, #1294). A call's keys carry theirs on
+    /// [`Call::sort_by`]. `None` for a child and for a step that declares none.
+    pub sort_by: Option<&'a [String]>,
     /// The trace context the unit's execution is reported under, when the run is traced.
     pub trace: Option<serde_json::Value>,
 }

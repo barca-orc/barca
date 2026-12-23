@@ -1883,6 +1883,7 @@ fn note_gone(
 
 #[cfg(test)]
 mod tests {
+    /// The source repeats `a`: the node has three keys, each once (#1342).
     #[test]
     fn released_sensor_presence_is_graph_sized_and_a_poll_failure_invalidates_old_tokens() {
         let nodes = barca_python::parse::extract_nodes(
@@ -1932,7 +1933,7 @@ def feed(k: str): return k
         streamed.expand(&dag, step, &outputs).unwrap().unwrap();
         let base = "t.py:feed";
         let mut state = DecideState::default();
-        let mut step = streamed.node(base).unwrap().window_step(0..4).unwrap();
+        let mut step = streamed.node(base).unwrap().window_step(0..3).unwrap();
         let hash = "a".repeat(64);
         for key in &step.partition_keys {
             let id = key.display_id(base);
@@ -1940,7 +1941,7 @@ def feed(k: str): return k
             state.hold_hash(id.clone(), hash.clone());
             state.sensor_outputs.insert(id, "old-revision".into());
         }
-        streamed.release(&mut state, base, 0..4, &step).unwrap();
+        streamed.release(&mut state, base, 0..3, &step).unwrap();
         assert!(state.sensor_outputs.is_empty());
         assert_eq!(state.sensor_output_bases.len(), 1);
         assert!(crate::cache::has_sensor_output(&state, base));
@@ -1950,8 +1951,8 @@ def feed(k: str): return k
             vec![format!("{hash}+output:old-revision"); 3]
         );
         drop(tokens);
-        let mut runs = streamed.positions(4).unwrap();
-        for at in 0..4 {
+        let mut runs = streamed.positions(3).unwrap();
+        for at in 0..3 {
             runs.set(at).unwrap();
         }
         streamed.runs(&step.with_keys(Vec::new()), runs).unwrap();
@@ -1966,7 +1967,7 @@ def feed(k: str): return k
         state
             .sensor_outputs
             .insert(format!("{base}[k=c]"), "late-revision".into());
-        streamed.save_polled(&mut state, base, 2..4, true).unwrap();
+        streamed.save_polled(&mut state, base, 2..3, true).unwrap();
         assert!(!crate::cache::has_sensor_output(&state, base));
         assert!(state.sensor_outputs.is_empty());
         let tokens = streamed.node(base).unwrap().token_index().unwrap();

@@ -282,9 +282,12 @@ mod tests {
             .unwrap()
             .select(|key| key["a"] == "z")
             .unwrap();
-        assert_eq!(duplicate.len(), 2);
-        assert_eq!(duplicate.key(0).unwrap(), duplicate.key(1).unwrap());
-        assert_eq!(duplicate.projected_range(1..3).unwrap(), 1..2);
+        // A list's repeated key is one key at its first position (#1342).
+        assert_eq!(duplicate.len(), 1);
+        assert_eq!(duplicate.envelope_len(), 2);
+        assert_eq!(duplicate.key(0).unwrap().suffix(), "a=z");
+        assert_eq!(duplicate.projected_range(0..1).unwrap(), 0..1);
+        assert_eq!(duplicate.projected_range(1..2).unwrap(), 1..1);
     }
 
     #[test]
