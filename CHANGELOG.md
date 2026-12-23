@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.63.5 (2026-12-23)
+
 ### Bug Fixes
 
 - **A run or a plan too large for one request reaches the server's ledger (#1343).** With a
