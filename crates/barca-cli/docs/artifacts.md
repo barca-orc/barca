@@ -38,6 +38,11 @@ compared per key; the run's step is marked if any key changed. Only assets are c
 returns a new value under the same run hash whenever the data it watches changes, and a task runs
 every time, so new bytes from either are expected and never warn.
 
+The two usual causes in a step that returns a table are the order of its rows (a DuckDB query
+with no final `ORDER BY` returns them in an order that depends on its threads) and a `sum()`
+over floating-point values, which adds in arrival order. The warning does not say which: it
+compares digests, not rows. `barca docs assets`, "Row order: `sort_by=`" has the fix for both.
+
 A `Manual` asset is not checked either. It is refreshed by hand with the same code and inputs to pick up
 new data, so new bytes are what the refresh is for: no warning, no `bytes_changed`, no
 `last_bytes_change`. What reads it is stale after such a refresh, since its bytes count in their
