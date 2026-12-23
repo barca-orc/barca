@@ -938,6 +938,13 @@ def _run_daemon_step(step: Step, modules: Modules, art_dir: str, lru: _ArtifactL
 
             source_observation = observe(result, step.get("previous_sensor"))
 
+        # `sort_by=` on a step that is not batched (#1294): a returned table is written with
+        # its rows in that order. A parallel() branch's value goes back to its caller as it is.
+        if step.get("sort_by") and not step.get("branch"):
+            from barca._artifacts import sort_rows
+
+            result = sort_rows(result, step["sort_by"])
+
         # Source validation and comparison are producer work too, not coordinator overhead.
         wall = run.wall()
         cpu = run.cpu()

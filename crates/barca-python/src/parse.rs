@@ -309,8 +309,8 @@ fn try_extract_function(
             line: source[..offset].matches('\n').count() + 1,
             message,
             fix: "write sort_by=[\"column\", ...]: a list of string literals, the columns \
-                  that order the rows of one key, on a node that declares batch= (see `barca \
-                  docs batched-partitions`)"
+                  that order the rows of the table the step returns (see `barca docs \
+                  assets`, \"Row order: `sort_by=`\")"
                 .to_string(),
         }
     })?;
@@ -991,7 +991,7 @@ fn extract_extra_keys(keywords: &[&Keyword], source: &str) -> Result<bool, (usiz
     ))
 }
 
-/// `sort_by=["a", "b"]` (#1184): a list or tuple of string literals, with at least one and
+/// `sort_by=["a", "b"]` (#1184, #1294): a list or tuple of string literals, with at least one and
 /// none twice. Empty when not written. Anything else is refused rather than ignored.
 fn extract_sort_by(keywords: &[&Keyword], source: &str) -> Result<Vec<String>, (usize, String)> {
     let Some(kw) = keywords

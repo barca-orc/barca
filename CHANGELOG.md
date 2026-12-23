@@ -12,6 +12,29 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 - **Results an earlier run could not upload no longer hold the next run's steps back (#1323).** With an artifact store, a run that found pending uploads on this machine uploaded them and waited for every one before it started a worker, with no limit and one line on stderr. On a server that held every run: 262 results (1.8 GB) over a 3 MB/s link kept a restarted server's requeued run `running` for 11 minutes with `capacity.in_use` 0 of 8, and the scheduled ticks of that time were skipped. The run now takes those results and uploads them while its steps execute: `[barca] uploading 262 pending results to <store> from an earlier run (1.8 GB), beside this run's steps`. With 21 pending results and a store that answers after 20 s, the first step of a `barca get` started after 0.1 s where it started after 20.1 s (`timings.start_seconds` 0.07, was 20.0). What waits is the end of that run, with its own uploads, and it says for what: `[barca] uploading 264 artifacts to <store> (timeout 600s per attempt), 262 of them from an earlier run; waiting for confirmation of 201 (1.4 GB)`, then the `still waiting for artifact uploads` line on the progress interval. The run that takes them holds them until it ends, so a second command on the machine, or a second run of the server, uploads nothing twice; if it is cancelled the unconfirmed ones stay pending and it says how many, and if it is killed the next command takes them. Large ones go at most half of `transfer_concurrency` at a time in a queue of their own in the transfer helper, so they are never ahead of a fetch a step waits for; small ones (up to 8 MiB) share the run's small-upload queue in arrival order. Two uploads to one store location are sent one after the other. Two commands still upload first, the objects they need and no others, and now print `[barca] still waiting for pending uploads ...` on the progress interval: `barca get -o url` its target's pending results before signing, and a `get` or `run` with a server configured the pending results of the nodes it plans, because the server's ledger decides its cache hits and reports a result only once it is in the store (pending results of other nodes go beside its steps, and the runs they held are posted when it ends). The dry run's line reads `N pending uploads from an earlier run, uploaded beside the run`. Limits: the end of the run that took a backlog waits until the store has answered for all of it (each attempt within `transfer_timeout`, the whole wait unbounded), so that run stays `running` and a scheduled tick of a node it covers is skipped until then; nothing uploads pending results while no command or run opens the store. `barca docs remote`, "When an upload fails after the steps succeeded"; `barca docs serve-ops`.
 
+- **`sort_by=` sorts the table of a step without `batch=` (#1294).** A step that writes one
+  file is stored in the order it returned its rows, and a DuckDB relation with no final
+  `ORDER BY` returns them in an order that depends on its threads: the same code and inputs
+  then give other bytes from run to run, so the artifact is uploaded again, sinks are
+  rewritten and what reads a `cutoff=True` asset runs again for nothing. `sort_by=["col", ...]`
+  was accepted on such a step and ignored. It now sorts the returned pandas, polars (LazyFrame
+  too) or Arrow table or DuckDB relation by those columns, ascending with nulls last, before
+  the artifact and its file sinks are written (a dataset sink, a path ending in `/`, is not
+  written in that order); on a partitioned step without `batch=`, each key's table. A relation is sorted by DuckDB as it is written, within its memory limit: 2.5 million
+  rows of 13 columns wrote in 0.4 s unsorted and 0.4 to 0.6 s sorted (peak 0.8 and 0.9 GiB),
+  50 million in 5.1 s and 6.6 to 7.0 s (3.1 and 8.3 to 9.7 GiB; 1.3 and 2.8 to 3.0 GiB in 5.8
+  and 9.4 to 17.8 s under `SET memory_limit='2GB'`). A list, a dict or any other value is not
+  reordered, a column the table lacks fails the step, and the columns are the step's promise
+  of a total order, as with `batch=`. **A step that declares no `sort_by=` is stored as
+  before, in the order it returned: barca still does not sort by default** (a step that ends
+  in `ORDER BY`, a top-N or a time series keeps its order). On upgrade nothing runs again and
+  no cached result changes. A step that already declared `sort_by=` without `batch=` keeps its
+  cached result and is stored sorted the next time it is computed: that one recompute warns
+  that it produced different bytes, rewrites its sinks and uploads, and reruns what reads it
+  if it is `cutoff=True`, once. `barca docs assets`, "Row order: `sort_by=`"; `barca docs
+  artifacts` names row order and floating-point sums as the two usual causes of the
+  different-bytes warning.
+
 ## 0.63.3 (2026-12-23)
 
 ### Bug Fixes
