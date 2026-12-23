@@ -21,12 +21,23 @@
 # scripts/ci-shards.py --check and the lock-file checks, commits `chore(release): vX.Y.Z`,
 # pushes, opens the PR into main and enables `gh pr merge --squash --auto`.
 #
+# The PR is opened by `gh`, as the account `gh auth status` marks active. That account must be
+# able to push to the repository: the script checks it before it creates anything and stops
+# with one line if it cannot. To act as another account gh is logged in to, name it:
+#
+#   BARCA_GH_USER=<login> scripts/release.sh 0.35.0
+#
+# The script then runs gh with that account's token (`gh auth token --user <login>`, exported
+# as GH_TOKEN for its own gh calls only). GH_TOKEN and GH_CONFIG_DIR work as gh documents
+# them. A shell function or alias named `gh` (a profile switcher) is not seen by this script:
+# it runs the gh binary. `git push` uses git's own credentials, not gh's.
+#
 # When the PR merges, .github/workflows/release-tag.yml tags the merge commit vX.Y.Z and starts
 # the release workflow (wheels, GitHub Release, PyPI, barca.sh). Remove the worktree with
 # scripts/remove-worktree.sh release-vX.Y.Z.
 set -euo pipefail
 
-usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 version="" dry=0 keep=0 durations=fetch durations_file=""
 while [ $# -gt 0 ]; do
@@ -77,9 +88,44 @@ git -C "$trunk" rev-parse --quiet --verify "refs/tags/$tag" >/dev/null && die "t
 [ -z "$(git -C "$trunk" ls-remote --heads origin "$branch")" ] || die "origin already has a branch $branch"
 git -C "$trunk" show-ref --verify --quiet "refs/heads/$branch" && die "a local branch $branch already exists"
 [ -e "$tree" ] && die "$tree already exists"
+# Which account gh acts as, and whether it can open the PR: checked before anything is created
+# or pushed. gh's active account can be one that only reads this repository, and then
+# `gh pr create` fails after the branch is already on origin.
+gh_account() {
+    command -v gh >/dev/null 2>&1 || { echo "gh is not installed (needed to open the PR)"; return 1; }
+    if [ -n "${BARCA_GH_USER:-}" ]; then
+        local token
+        token="$(env -u GH_TOKEN -u GITHUB_TOKEN gh auth token --user "$BARCA_GH_USER" 2>/dev/null)" && [ -n "$token" ] || {
+            echo "gh is not logged in as BARCA_GH_USER=$BARCA_GH_USER (gh auth status lists the accounts; gh auth login adds one)"
+            return 1
+        }
+        export GH_TOKEN="$token"
+    fi
+    local login repo push
+    login="$(gh api user --jq .login 2>/dev/null)" && [ -n "$login" ] || {
+        echo "gh is not logged in, or cannot reach GitHub (gh auth status)"
+        return 1
+    }
+    repo="$(cd "$trunk" && gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null)" || repo=""
+    push="$(cd "$trunk" && gh api 'repos/{owner}/{repo}' --jq .permissions.push 2>/dev/null)" || push=""
+    [ "$push" = "true" ] || {
+        echo "gh acts as $login, which cannot push to ${repo:-this repository}, so it cannot open the PR: run with BARCA_GH_USER=<a login with write access> (gh auth status lists the accounts), or gh auth switch"
+        return 1
+    }
+    echo "$login"
+}
+# Not `$(gh_account)`: the function exports GH_TOKEN for the gh calls below.
+account_file="$(mktemp)"
+if gh_account > "$account_file"; then
+    step "gh acts as $(cat "$account_file")"
+elif [ "$dry" -eq 0 ]; then
+    die "$(cat "$account_file"; rm -f "$account_file")"
+else
+    # A dry run opens no PR: it says what the real run would have stopped on.
+    echo "warning: the real run stops here: $(cat "$account_file")" >&2
+fi
+rm -f "$account_file"
 if [ "$dry" -eq 0 ]; then
-    command -v gh >/dev/null 2>&1 || die "gh is not installed (needed to open the PR)"
-    gh auth status >/dev/null 2>&1 || die "gh is not logged in (gh auth login)"
     open="$(cd "$trunk" && gh pr list --base main --state open --limit 200 --json headRefName \
         --jq '.[].headRefName | select(startswith("release/v"))')" || die "gh pr list failed"
     [ -z "$open" ] || die "a release PR is already open: $open"

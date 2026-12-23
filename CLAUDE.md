@@ -295,7 +295,10 @@ changes `site/` or `CHANGELOG.md` redeploys barca.sh.
   on a release PR is in one of the PRs merged since the previous release. Details:
   `contributing/testing.md` on the site.
 - **Release**: `scripts/release.sh X.Y.Z`, from the trunk on an up-to-date main
-  (`--dry-run` does everything locally and stops before the push). It refuses a version not
+  (`--dry-run` does everything locally and stops before the push). It opens the PR with `gh`
+  and first checks that the account gh acts as can push to the repository; when gh's active
+  account cannot, run it as `BARCA_GH_USER=<login> scripts/release.sh X.Y.Z` (a `gh` shell
+  function or alias is not seen by a script). It refuses a version not
   greater than the latest tag, an empty `## Pending`, or (pre-1.0) a patch bump when Pending
   has `### Breaking`; cuts `release/vX.Y.Z` off main in `.worktrees/release-vX.Y.Z` with only
   the version bump (crates/*/Cargo.toml, the barca entries in Cargo.lock and uv.lock,
