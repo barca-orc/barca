@@ -105,6 +105,10 @@ cold      a cold run over many partition keys (#655): the pipeline of
           The difference of two runs of one binary, so what a run costs whatever its size is
           not in it; PERF_GATE_DIR puts the projects somewhere other than the temporary
           directory (the larger one is some 100,000 small files).
+          - counted: the check of `.barca/`'s size after the larger cold run, which is under
+            its limit, and the pack pass after it, each hold at most COLD_MAX_ROWS_HELD rows
+            of the metadata database at once (`most rows held N` on their lines in
+            BARCA_TRACE_TIMING's output), where holding every row is 2 * COLD_KEYS + 1.
 
 A check that fails is measured once more from scratch and fails the gate only if it fails
 again: a regression fails both times, a burst of load on a shared runner rarely does.
@@ -244,6 +248,10 @@ COLD_BASE_KEYS = int(os.environ.get("COLD_BASE_KEYS", "5000"))
 COLD_KEYS = int(os.environ.get("COLD_KEYS", "50000"))
 COLD_POOL = os.environ.get("COLD_POOL", "4")
 COLD_MAX_KIB_PER_STEP = float(os.environ.get("COLD_MAX_KIB_PER_STEP", "3.8"))
+# - cold, counted: the check after the cold run reads the rows 20,000 at a time and the pack
+#   pass 16,384 rows of an asset's keys at a time, less the last key's (16,383 here); 0.63.1
+#   held all 100,001 rows in the check and all 50,000 of an asset in the pass (#655).
+COLD_MAX_ROWS_HELD = int(os.environ.get("COLD_MAX_ROWS_HELD", "20000"))
 
 
 def barca_bin() -> str:
@@ -926,7 +934,14 @@ def cold_and_refresh(binary: str, root: Path, keys: int) -> dict:
         steps = json.loads(done.stdout)["steps_executed"]
         expected = 1 + 2 * keys  # The sensor and two keyed stages.
         assert steps == expected, f"{phase} executed {steps} steps, expected {expected}"
-        samples[phase] = steps, resources(done.stderr)[0], seconds
+        held = [
+            int(n)
+            for n in re.findall(
+                r"\[trace\] (?:cache size check|pack pass) [\d.]+ms \(most rows held (\d+)\)",
+                done.stderr,
+            )
+        ]
+        samples[phase] = steps, resources(done.stderr)[0], seconds, held
     shutil.rmtree(project)
     return samples
 
@@ -939,7 +954,7 @@ def cold(binary: str) -> tuple[bool, dict]:
     measurements = {}
     passed = True
     for phase in ("cold", "refresh"):
-        (base_steps, base_kib, _), (steps, kib, seconds) = (run[phase] for run in runs)
+        (base_steps, base_kib, _, _), (steps, kib, seconds, held) = (run[phase] for run in runs)
         kib_per_step = (kib - base_kib) / (steps - base_steps)
         row = {
             "check": phase,
@@ -950,6 +965,11 @@ def cold(binary: str) -> tuple[bool, dict]:
             "wall_s": round(seconds, 1),
             "limits": {"kib_per_step": COLD_MAX_KIB_PER_STEP},
         }
+        if phase == "cold":
+            # The pack pass's line, then the check's, which holds rows only in its first walk.
+            row["rows_held"] = held
+            row["limits"]["rows_held"] = COLD_MAX_ROWS_HELD
+            passed &= len(held) == 2 and 0 < max(held) <= COLD_MAX_ROWS_HELD
         measurements[phase] = row
         passed &= kib_per_step < COLD_MAX_KIB_PER_STEP
     return passed, {**measurements["cold"], "refresh": measurements["refresh"]}

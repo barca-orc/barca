@@ -1154,3 +1154,36 @@ fn a_run_that_joins_the_line_without_moving_that_moment_tells_nobody() {
         assert!(!told.has_changed().unwrap(), "{admission:?}");
     }
 }
+
+/// A run at the front whose head becomes a step that takes nothing (an uncounted sensor back
+/// at the head of its queue, #1160) leaves the line with that ask: the run behind it fits what
+/// is free and has to be told, since nothing was released and nobody else moved.
+#[test]
+fn a_run_at_the_front_that_asks_for_a_step_that_takes_nothing_tells_the_run_behind_it() {
+    let cap = first_come(2, "[server] capacity");
+    assert!(cap.try_acquire("a", "x", 1));
+    assert!(!cap.try_acquire("heavy", "big", 2), "1 of 2 is free");
+    assert!(
+        !cap.try_acquire("light", "y", 1),
+        "fits, behind the heavy step"
+    );
+    let mut told = cap.subscribe();
+    told.borrow_and_update();
+
+    assert!(cap.try_acquire("heavy", "sensor", 0));
+    assert_eq!(
+        cap.snapshot()
+            .waiting
+            .iter()
+            .map(|w| (w.run_id.as_str(), w.waiting_for))
+            .collect::<Vec<_>>(),
+        [("light", CapacityWait::Turn)],
+        "the light step is alone in the line and fits"
+    );
+    assert!(
+        told.has_changed().unwrap(),
+        "the heavy run left the line and the run behind it was not told: {:?}",
+        cap.snapshot()
+    );
+    assert!(cap.try_acquire("light", "y", 1));
+}

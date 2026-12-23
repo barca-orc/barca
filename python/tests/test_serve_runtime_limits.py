@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import textwrap
 import time
@@ -279,6 +280,81 @@ def test_a_light_run_proceeds_while_a_heavy_run_holds_the_rest(tmp_path):
         release(project, second)
         assert server.finished(rebuild)["run"]["status"] == "success"
         assert queue(server)["capacity"]["in_use"] == 0
+
+
+MEMORY_BUDGET = """
+@task()
+def noop() -> None:
+    pass
+
+@task()
+def big_a() -> None:
+    hold("big_a")
+
+@task()
+def big_b() -> None:
+    hold("big_b")
+
+@task()
+def small() -> None:
+    hold("small")
+"""
+
+GB = 1_000_000_000
+
+
+def test_a_memory_budget_is_shared_by_the_runs_of_a_server(tmp_path):
+    """#1152 over HTTP: the estimates of the steps every run is running add up to at most
+    `[server] memory_budget`, `GET /queue` says which step waits for memory, and the run that
+    waits takes the memory when the other run's step ends."""
+    project = write(
+        tmp_path / "p", MEMORY_BUDGET, '[server]\ncapacity = 4\nmemory_budget = "10GB"\n'
+    )
+    # The estimates are seeded, not measured: a step's own peak is known per step only on Linux.
+    assert barca(project, "run", "noop", "pipeline.py").returncode == 0
+    with contextlib.closing(sqlite3.connect(project / ".barca" / "metadata.db")) as conn:
+        for node, memory in {"big_a": 6 * GB, "big_b": 6 * GB, "small": 2 * GB}.items():
+            conn.execute(
+                "INSERT INTO cost_estimates (node_id, base_id, estimate_seconds, cpu_seconds, "
+                "max_rss_bytes, samples, memory_bytes, memory_samples) "
+                "VALUES (?1, ?1, 1.0, 1.0, ?2, 3, ?2, 3)",
+                (f"pipeline.py:{node}", memory),
+            )
+        conn.commit()
+
+    with serving(project, "--max-runs", "4") as server:
+        first = submit(server, "big_a")
+        wait_until(lambda: started(project, "big_a") == 1, "the first step to start")
+        second = submit(server, "big_b")
+        wait_until(lambda: queue(server)["capacity"]["waiting"], "the second step to wait")
+        third = submit(server, "small")
+        wait_until(lambda: len(queue(server)["capacity"]["waiting"]) == 2, "the third to wait")
+        time.sleep(1)  # a fixed wait: neither may start while 6 GB of 10 GB are held
+        assert (started(project, "big_b"), started(project, "small")) == (0, 0)
+
+        capacity = queue(server)["capacity"]
+        assert capacity["memory_budget"] == 10 * GB
+        assert capacity["memory_budget_source"] == "[server] memory_budget"
+        assert capacity["memory_in_use"] == 6 * GB
+        assert capacity["runs"] == [{"run_id": first, "weight": 1, "memory_bytes": 6 * GB}]
+        # 6 + 6 is over the budget. The small step would fit (6 + 2) and waits its turn.
+        assert [
+            (w["run_id"], w["node"], w["memory_bytes"], w["waiting_for"])
+            for w in capacity["waiting"]
+        ] == [
+            (second, "pipeline.py:big_b", 6 * GB, "memory"),
+            (third, "pipeline.py:small", 2 * GB, "turn"),
+        ]
+
+        release(project, "big_a")
+        wait_until(lambda: started(project, "big_b") == 1, "the second step to start")
+        wait_until(lambda: started(project, "small") == 1, "the small step to start beside it")
+        assert queue(server)["capacity"]["memory_in_use"] == 8 * GB
+        release(project, "big_b")
+        release(project, "small")
+        for run_id in (first, second, third):
+            assert server.finished(run_id)["run"]["status"] == "success"
+        assert queue(server)["capacity"]["memory_in_use"] == 0
 
 
 def test_a_heavy_step_is_not_starved_by_light_ones(tmp_path):

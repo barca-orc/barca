@@ -88,6 +88,7 @@ about half a minute and the cold one about a quarter. The reference measurements
 | Key view after the same edit (#656): `barca status scored --overview --json` by a new process counts every key as stale, and the prediction does not hold the keys (the same trace line) | counted: at most 16 held, at least 1 window | 1 held and 16 windows; 0.63.1 held 40,001 in no window |
 | Same read, the fresh command's measured RSS high-water mark | <81,920 KiB | 60,048-64,272 KiB over two runs of the check, release build on an Apple M4 Max laptop (2026-12-23, load 15-20); 0.63.1: 99,568 KiB. Not measured on the machine of the rows above |
 | Cold run over many keys (the `incremental_dag` pipeline: two keyed steps in calls of 1,000 keys and one step that reads them all), 4 workers, from scratch at 5,000 and at 50,000 keys: what the coordinator's peak grows by between the two, per step the larger run has more of | <3.8 KiB a step | 3.03-3.17 KiB (2026-12-04, `release` build, load 7); 4.62-4.76 KiB on 0.56.0 |
+| Same cold run at 50,000 keys: the rows of the metadata database that the size check after the run (under its limit) and the pack pass after it hold at once (`most rows held N` on their `BARCA_TRACE_TIMING` lines) | counted: at most 20,000 each | 20,000 and 16,383 (2026-12-23); 0.63.1 read every row in the check (100,001) and every loose row of an asset in the pass (50,000) |
 
 The memory limit is the [resources](resources.md) target itself. It was 20,480 KiB for 0.54.0
 alone, when the peak of the warm one-key run on the CI runner had grown from 18,872 KiB at
@@ -611,6 +612,26 @@ results the terminal record is written from, 0.3 coordinator tables that do not 
 run hashes, 0.23 the cost model's per-key estimates, 0.1 the artifacts pinned against
 collection), and writing the terminal record takes about 0.5 kB a step more for its
 duration. The merge gate holds the slope (Gates, below), not a ceiling.
+
+After the run, the command checks `.barca/` against its size limit and packs small results
+(`barca docs disk`). Until 0.63.1 both held every row of the metadata database: the first
+check of a day kept each row and each file's path in several maps to plan an eviction it
+does not make under the limit, and a pack pass read every loose row of an asset before it
+packed what its five seconds allow, at every command until the asset was packed. The check
+now decides from the walk's totals whether it is over the limit, and under it counts the
+rows 20,000 at a time, keeping each file's path and each recorded path once; a pack pass
+reads 16,384 rows of an asset's keys at a time, each artifact path with every row that names it. Over the limit the
+check holds every row, as before.
+
+Measured (2026-12-23, Apple M4 Max, macOS 26.2, `release` build, 4 workers, load 6-17, one
+to three runs; [results](../../benchmarks/RESULTS.md)): the peak of the cold `get` went from
+492 to 365-393 MiB at 50,000 keys and from 1,401 to 811-900 MiB at 200,000, and that of the
+next commands once the results had settled from 150-167 to 91-97 MiB and from 385-398 to
+106-166 MiB. What is left of the cold peak is the run's own memory, which this did not
+change: the key domain and its preparation before the first step starts, the loaded
+windows, and what the run holds for each finished step. After the run the first check of a
+day still holds one size for each file under `.barca/` and one for each recorded artifact
+path.
 
 The wall time is lower because of a change beside the windows: the coordinator added up the
 weight of every key a worker had leased each time it looked for a step to start, a fifth of

@@ -145,3 +145,83 @@ def test_the_dry_run_shows_each_estimate_and_the_budget(tmp_path):
     (tmp_path / "barca.toml").write_text('[execution]\nmemory_budget = "50%"\n')
     bad = cli(tmp_path, "get", "total", "p.py", "--dry-run", code=2)
     assert "[execution] memory_budget" in bad.stderr
+
+
+FAN = """
+from functools import partial
+from barca import asset, parallel, task
+
+@task()
+def branch(i: int) -> int:
+    span(f"branch_{i}", 1.2)
+    return i
+
+# The ready queue takes these in the reverse of this order: fan, mem_x, mem_y.
+
+@asset
+def mem_y() -> int:
+    span("mem_y", 0.3)
+    return 2
+
+@asset
+def mem_x() -> int:
+    span("mem_x", 0.5)
+    return 1
+
+@asset
+def fan() -> list:
+    span("fan_start", 0.0)
+    out = parallel(*[partial(branch, i) for i in range(2)])
+    span("fan_end", 0.0)
+    return out
+
+@asset(inputs={"f": fan, "x": mem_x, "y": mem_y})
+def total(f: list, x: int, y: int) -> int:
+    return sum(f) + x + y
+"""
+
+
+def test_a_step_stopped_in_parallel_keeps_its_memory_and_its_branches_do_not_wait_for_it(tmp_path):
+    """Real workers: `fan` is estimated at 8 GB of a 10 GB budget and stops in `parallel()`.
+
+    Its branches have no estimate and reserve no memory; they queue behind `mem_y` in the ready
+    order, so they start once `mem_x` has ended. While only `fan`'s memory is held, `mem_x` (6 GB)
+    starts although 8 + 6 is over the budget: memory held only by a stopped step holds nothing
+    back. `mem_y` (3 GB) then waits for `mem_x` to end: 6 + 3 fits the budget by itself, and
+    does not with the 8 GB `fan` holds until its branches, which outlast `mem_x`, are done.
+    """
+    (tmp_path / "p.py").write_text(SPAN + textwrap.dedent(FAN))
+    cli(tmp_path, "get", "total", "p.py")
+    (tmp_path / "spans.txt").unlink(missing_ok=True)
+    estimates = {"p.py:fan": (8 * GB, 3), "p.py:mem_x": (6 * GB, 3), "p.py:mem_y": (3 * GB, 3)}
+
+    def refresh(**env):
+        (tmp_path / "spans.txt").unlink(missing_ok=True)
+        seed(tmp_path, estimates)
+        proc = cli(
+            tmp_path,
+            "get",
+            "total",
+            "p.py",
+            "--refresh",
+            "fan,mem_x,mem_y",
+            "-o",
+            "value",
+            "--json",
+            **env,
+        )
+        return json.loads(proc.stdout)["final_output"], spans(tmp_path)
+
+    # Without a budget the two overlap: what separates them below is the budget alone.
+    value, got = refresh()
+    assert value == 4
+    assert peak(got, {"mem_x", "mem_y"}) == 2, got
+
+    value, got = refresh(BARCA_MEMORY_BUDGET="10GB")
+    assert value == 4
+    assert {"branch_0", "branch_1", "fan_start", "fan_end", "mem_x", "mem_y"} <= set(got), got
+    # What the rest stands on: `fan` was first in the queue, so `mem_x` waited for its memory.
+    assert got["fan_start"][0] < got["mem_x"][0], got
+    # `mem_x` ran while `fan` was stopped in `parallel()`, not after it.
+    assert got["mem_x"][1] < got["fan_end"][0], got
+    assert peak(got, {"mem_x", "mem_y"}) == 1, got

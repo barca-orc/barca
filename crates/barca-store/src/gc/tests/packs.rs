@@ -1226,3 +1226,163 @@ async fn with_a_store_nothing_is_packed_while_another_run_is_in_progress() {
     assert_eq!(result.packs.packed_results, 1);
     assert!(mirrors(&f).await.contains_key(&at));
 }
+
+/// A pass with no deadline that packs what is there now, reading `rows` rows of an asset at a
+/// time.
+fn paged<'a>(f: &'a Fixture, rows: usize, deadline: Option<Instant>) -> pass::Pass<'a> {
+    pass::PAGE_ROWS_IN_TEST.with(|r| r.set(Some(rows)));
+    pass::PAGES_READ.with(|pages| pages.set(0));
+    pass::Pass {
+        project: &f.project,
+        own_pin: None,
+        settle: Duration::ZERO,
+        deadline,
+        duplicated: Default::default(),
+    }
+}
+
+/// #655: a pass reads an asset a page of its keys at a time. What it packs is what a pass that
+/// read every row at once packs: every result once, superseded ones apart from current ones,
+/// and every row still reads its bytes.
+#[tokio::test]
+async fn an_asset_is_packed_a_page_of_its_keys_at_a_time() {
+    let f = Fixture::new().await;
+    let mut expected = Vec::new();
+    for i in 0..25 {
+        let node = format!("p.py:a[k={i:02}]");
+        // The first five keys have an older, superseded result too.
+        if i < 5 {
+            keyed(&f, &node, &hash(1000 + i), &body(1000 + i), OLD).await;
+            expected.push((node.clone(), body(1000 + i)));
+        }
+        keyed(&f, &node, &hash(i), &body(i), "2026-10-02 00:00:00").await;
+        expected.push((node, body(i)));
+    }
+    let mut report = GcPacks::default();
+    let left = pass::pack_asset(&paged(&f, 7, None), &own_env(&f), "p.py:a", &mut report)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(report.packed_results, 30, "{report:?}");
+    assert!(
+        pass::PAGES_READ.with(|pages| pages.get()) >= 4,
+        "30 rows, at most 7 a page"
+    );
+    let rows = recorded(&f).await;
+    assert_eq!(rows.len(), 30);
+    let mut superseded_packs = HashSet::new();
+    let mut current_packs = HashSet::new();
+    for ((node, path, evicted), (expected_node, bytes)) in rows.iter().zip(&expected) {
+        assert_eq!(node, expected_node);
+        assert!(model::is_packed(path), "{node} is at {path}");
+        assert!(!evicted);
+        assert_eq!(&bytes_at(&f, path).unwrap(), bytes, "{node}");
+        let pack = model::packed(path).unwrap().pack.to_string();
+        if *bytes == body(1000) || bytes.starts_with(b"{\"k\": 100") {
+            superseded_packs.insert(pack);
+        } else {
+            current_packs.insert(pack);
+        }
+    }
+    assert!(superseded_packs.is_disjoint(&current_packs));
+    // No result is left as a file, and a second pass finds nothing.
+    let loose: Vec<_> = walk(&f.project, true)
+        .files
+        .into_iter()
+        .filter(|(path, _, _)| path.extension().is_some_and(|e| e == "json"))
+        .collect();
+    assert_eq!(loose, Vec::new());
+    let mut again = GcPacks::default();
+    let left = pass::pack_asset(&paged(&f, 7, None), &own_env(&f), "p.py:a", &mut again)
+        .await
+        .unwrap();
+    assert_eq!((left, again), (0, GcPacks::default()));
+    pass::PAGE_ROWS_IN_TEST.with(|r| r.set(None));
+}
+
+/// A file two keys name, with the keys in different pages: the file is packed with the first
+/// page that names it, both rows are moved, and the later page does not read it again.
+#[tokio::test]
+async fn a_result_two_keys_in_different_pages_name_is_packed_once() {
+    let f = Fixture::new().await;
+    for i in 0..12 {
+        keyed(&f, &format!("p.py:a[k={i:02}]"), &hash(i), &body(i), OLD).await;
+    }
+    f.sql(
+        "INSERT INTO materializations (node_id, run_hash, artifact_path, artifact_format, \
+         artifact_size_bytes, status, created_at, output_hash) \
+         SELECT 'p.py:a[k=99]', run_hash, artifact_path, artifact_format, \
+         artifact_size_bytes, status, created_at, output_hash FROM materializations \
+         WHERE node_id = 'p.py:a[k=00]'",
+    )
+    .await;
+    let mut report = GcPacks::default();
+    let left = pass::pack_asset(&paged(&f, 4, None), &own_env(&f), "p.py:a", &mut report)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(report.packed_results, 12, "12 files: {report:?}");
+    let rows = recorded(&f).await;
+    let at = |node: &str| {
+        rows.iter()
+            .find(|(n, _, _)| n == node)
+            .map(|(_, path, _)| path.clone())
+            .unwrap()
+    };
+    assert_eq!(at("p.py:a[k=00]"), at("p.py:a[k=99]"));
+    assert!(model::is_packed(&at("p.py:a[k=99]")));
+    for (node, path, _) in &rows {
+        assert!(bytes_at(&f, path).is_ok(), "{node}");
+    }
+    assert_eq!(bytes_at(&f, &at("p.py:a[k=99]")).unwrap(), body(0));
+    pass::PAGE_ROWS_IN_TEST.with(|r| r.set(None));
+}
+
+/// A pass that is out of time reads one page and counts the rest: what it reports as left is
+/// every loose result of the asset, as when it read them all.
+#[tokio::test]
+async fn a_pass_out_of_time_counts_the_keys_it_did_not_read() {
+    let f = Fixture::new().await;
+    for i in 0..20 {
+        keyed(&f, &format!("p.py:a[k={i:02}]"), &hash(i), &body(i), OLD).await;
+    }
+    // Not counted: another asset's, and a result that is never packed.
+    keyed(&f, "p.py:ab[k=1]", &hash(500), &body(500), OLD).await;
+    keyed(&f, "p.py:a[k=zz]", &hash(501), &vec![b'1'; 20_000], OLD).await;
+    let mut report = GcPacks::default();
+    let over = paged(&f, 6, Some(Instant::now()));
+    let left = pass::pack_asset(&over, &own_env(&f), "p.py:a", &mut report)
+        .await
+        .unwrap();
+    assert_eq!(left, 20);
+    assert_eq!(report, GcPacks::default());
+    assert_eq!(pass::PAGES_READ.with(|pages| pages.get()), 1);
+    assert!(
+        recorded(&f)
+            .await
+            .iter()
+            .all(|(_, path, _)| !model::is_packed(path))
+    );
+    pass::PAGE_ROWS_IN_TEST.with(|r| r.set(None));
+}
+
+/// With a store, the local copies are read a page of the asset's keys at a time too.
+#[tokio::test]
+async fn with_a_store_an_asset_is_packed_a_page_of_its_keys_at_a_time() {
+    let (f, store) = with_a_store().await;
+    let mut results = Vec::new();
+    for i in 0..20 {
+        let node = format!("p.py:a[k={i:02}]");
+        results.push(stored(&f, &store, &node, &hash(i), &body(i), OLD).await);
+    }
+    let before = recorded(&f).await;
+    pass::PAGE_ROWS_IN_TEST.with(|r| r.set(Some(6)));
+    pass::PAGES_READ.with(|pages| pages.set(0));
+    let result = f.gc(MaxSize::Off, false).await;
+    pass::PAGE_ROWS_IN_TEST.with(|r| r.set(None));
+    assert_eq!(result.packs.packed_results, 20, "{:?}", result.packs);
+    assert!(pass::PAGES_READ.with(|pages| pages.get()) >= 4);
+    assert_eq!(recorded(&f).await, before);
+    assert_eq!(mirrors(&f).await.len(), 20);
+    assert!(results.iter().all(|(_, local)| !f.exists(local)));
+}
