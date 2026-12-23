@@ -272,8 +272,8 @@ compare equal but differ in representation are not normalized; that is the step'
 A step whose function is called once per unit (no `batch`) stores what it returned in the order
 it returned it: barca applies no canonical row order to a table (#1272). With
 `sort_by=["column", ...]` (#1294) a returned pandas, Polars or Arrow table or DuckDB relation
-is sorted by those columns, ascending with nulls last, before its artifact and sinks are
-written; a DuckDB relation and a Polars LazyFrame are sorted by their engine when the artifact
+is sorted by those columns, ascending with nulls last, before its artifact and file sinks are
+written (a dataset sink is not written in that order); a DuckDB relation and a Polars LazyFrame are sorted by their engine when the artifact
 is written. A value that is not a table is not reordered. A total order is the producer's
 responsibility here too: rows equal in every named column have no promised order. Conformance:
 [`test_sort_by_unbatched.py`](../../python/tests/test_sort_by_unbatched.py).

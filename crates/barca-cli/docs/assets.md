@@ -384,9 +384,13 @@ bytes, so `report` stays cached.
 
 - **What is sorted.** A pandas or polars frame (a LazyFrame too), an Arrow table or a DuckDB
   relation the step returns, by the named columns in that order, ascending, nulls last. The
-  artifact holds the rows in that order, and so does a file `@sink`. Each library sorts its own table (a
-  relation and a LazyFrame when the artifact is written, by their engine and within its memory
-  limit), so the format and the schema are what they are without `sort_by=`. Anything else the
+  artifact holds the rows in that order, and so does a file `@sink`; the files of a dataset `@sink` (a path ending in `/`)
+  are not written in that order and can differ from run to run. Each library sorts its own
+  table (a relation by DuckDB when the artifact is written, within its memory limit; a
+  LazyFrame when it is collected for the write), so the format and the schema are what they
+  are without `sort_by=`. A column the library cannot order fails the step: a
+  dictionary-encoded or list column of an Arrow table, or a pandas column of lists, dicts or
+  mixed types. Anything else the
   step returns (a list, a dict, a scalar) is stored as returned.
 - **The columns are your promise of a total order.** Two rows that are equal in every named
   column can be stored in either order, so the same rows can still give other bytes. Name

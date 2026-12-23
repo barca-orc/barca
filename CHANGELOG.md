@@ -17,8 +17,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   rewritten and what reads a `cutoff=True` asset runs again for nothing. `sort_by=["col", ...]`
   was accepted on such a step and ignored. It now sorts the returned pandas, polars (LazyFrame
   too) or Arrow table or DuckDB relation by those columns, ascending with nulls last, before
-  the artifact and its sinks are written; on a partitioned step without `batch=`, each key's
-  table. A relation is sorted by DuckDB as it is written, within its memory limit: 2.5 million
+  the artifact and its file sinks are written (a dataset sink, a path ending in `/`, is not
+  written in that order); on a partitioned step without `batch=`, each key's table. A relation is sorted by DuckDB as it is written, within its memory limit: 2.5 million
   rows of 13 columns wrote in 0.4 s unsorted and 0.4 to 0.6 s sorted (peak 0.8 and 0.9 GiB),
   50 million in 5.1 s and 6.6 to 7.0 s (3.1 and 8.3 to 9.7 GiB; 1.3 and 2.8 to 3.0 GiB in 5.8
   and 9.4 to 17.8 s under `SET memory_limit='2GB'`). A list, a dict or any other value is not
