@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.63.3 (2026-12-23)
+
 ### Bug Fixes
 
 - **A run of a server that waits for a step another run is computing is given it only once that run's row for the step is recorded (#654).** Runs of one `barca serve` share the asset steps they have in flight. The waiting run was given the step when the computing run's worker reported it, before its row was in the metadata database: the waiting run could report the step `cached`, and compute what reads it, while no row recorded it, and a run that started in that moment found nothing cached and no claim and computed the step again. The claim is now held until the computing run's recorder has written the row (within about half a second of the worker's report), and a run that starts in between waits on it. A run cancelled after its worker reported a step records it as it ends and its waiters take it. A run that cannot record a step leaves it to a waiting run to compute: when its run ends, or once its writes have failed for 5 s (the time a connection waits for a locked database; not configurable), so two runs that each wait for a step the other reported end when no row can be written. A run whose step writes fail says so once on stderr, with the error, and once more when it releases steps other runs waited for. Still open: cancelling the run that is computing a shared step stops it, and the waiting run computes it again from the start. `barca docs serve-ops`, "Runs share the steps they have in common".
