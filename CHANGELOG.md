@@ -8,6 +8,32 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **A run or a plan too large for one request reaches the server's ledger (#1343).** With a
+  server configured, `barca get` and `barca run` post a finished run to `POST /ledger/runs`
+  and ask about a plan with `POST /ledger/lookup`, one request each, and the server reads a
+  body of at most 2 MiB. A run of 3,000 to 5,000 steps, depending on the length of its node
+  ids and store paths (2,919,188 bytes at 5,000 steps here), got `413`: the command exited 0 with a warning that the server "could not be reached", the run
+  stayed `unsynced`, every later command computed it again and failed the same way; at
+  20,000 keys the lookup got `413` and the command ended with exit 3 before running anything.
+  A client now sends a run as several requests of at most 1,000,000 bytes and 2,000 step rows
+  (`"partial": true` on all but the last) and a lookup as requests of at most 4,000 pairs.
+  The server checks and records each request on its own: the results of an accepted request
+  are in the ledger at once, the run row is written by the last request, a refused request
+  records nothing of itself, and a request sent again adds nothing, so the next command
+  repeats a run that failed part-way from its first request. A run of 50,000 steps is
+  recorded (about 23 s for the report on a loaded laptop), and the server peaked at 81 MiB
+  resident for 400,000 steps in 200 requests. The posting machine still holds the whole post
+  in memory (about 3.3 KB a step). `GET /health` reports the limit as
+  `capabilities.ledger_post_bytes`, and a `413` on these routes is now the error envelope.
+  Compatibility: against a server of 0.63 or earlier a run that fits one request is sent as
+  before and a larger one is not sent (the warning says to upgrade the server; the run waits
+  `unsynced`); a client of 0.63 or earlier still gets `413` for a large run from any server,
+  and sends it once it is upgraded. A `413` (also from a proxy) is named as such in the
+  warning. The run id a server gives a posted run is now derived from the poster's run id.
+  `barca docs server-mode`, "A run in several requests".
+
 ## 0.63.3 (2026-12-23)
 
 ### Bug Fixes

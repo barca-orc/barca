@@ -908,6 +908,23 @@ pub(crate) async fn held_hashes(
     Ok(held)
 }
 
+/// Whether the posted run `run_id` already has a row for `node_id` (`idx_mat_run_node`).
+pub(crate) async fn posted_step_recorded(
+    conn: &Connection,
+    run_id: &str,
+    node_id: &str,
+) -> Result<bool, libsql::Error> {
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM materializations WHERE run_id = ?1 AND node_id = ?2 LIMIT 1",
+            [run_id, node_id],
+        )
+        .await?;
+    let found = rows.next().await?.is_some();
+    while rows.next().await?.is_some() {}
+    Ok(found)
+}
+
 /// Record one step of a verified ledger post under `run_id`.
 pub(crate) async fn insert_posted_step(
     conn: &Connection,

@@ -34,7 +34,10 @@ pub async fn health(State(state): State<AppState>) -> Json<ServerHealth> {
         queue: crate::queue_view::health(&state),
         version: env!("CARGO_PKG_VERSION").to_string(),
         api_version: barca_service::outcome::API_VERSION,
-        capabilities: Capabilities { event_resume: 1 },
+        capabilities: Capabilities {
+            event_resume: 1,
+            ledger_post_bytes: barca_service::ledger::POST_MAX_BYTES as u64,
+        },
         env: cfg.env.clone(),
         // The artifact store this server writes to, so a client can refuse a mismatched
         // `[remote]`; null when artifacts stay on this machine.

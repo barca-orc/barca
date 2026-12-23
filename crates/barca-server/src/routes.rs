@@ -78,9 +78,22 @@ pub fn router(state: AppState) -> Router {
         // A query over barca's own tables (never over results or files), run by the server.
         .route("/sql/query", post(crate::sql_query::query))
         // The ledger: what a local run on another machine asks and posts (RFC-0007).
-        .route("/ledger/lookup", post(ledger::lookup))
+        // The body limit of a lookup and a post is the one `GET /health` reports
+        // (`capabilities.ledger_post_bytes`); a client sends a larger cone or run in several
+        // requests.
+        .route(
+            "/ledger/lookup",
+            post(ledger::lookup).layer(axum::extract::DefaultBodyLimit::max(
+                barca_service::ledger::POST_MAX_BYTES,
+            )),
+        )
         .route("/ledger/refresh", post(ledger::refresh))
-        .route("/ledger/runs", post(ledger::post_run))
+        .route(
+            "/ledger/runs",
+            post(ledger::post_run).layer(axum::extract::DefaultBodyLimit::max(
+                barca_service::ledger::POST_MAX_BYTES,
+            )),
+        )
         // The rest of the run contract.
         .route("/runs/{run_id}/events", get(runs::events))
         .route("/runs/{run_id}/output", get(runs::output))
