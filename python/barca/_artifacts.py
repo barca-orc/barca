@@ -74,6 +74,60 @@ def dataframe_library(value: Any) -> str | None:
     return None
 
 
+def sort_rows(value: Any, sort_by: list[str]) -> Any:
+    """A table a step returned, with its rows sorted by the step's ``sort_by=`` columns
+    (#1294). Anything that is not a table (a list, a dict, a scalar) is returned as it is: its
+    order is the step's.
+
+    Each library sorts its own table, so the artifact is written by the same writer and with
+    the same schema as without ``sort_by=``. Ascending, nulls last, and stable where the
+    library offers it. Rows that are equal in every named column keep no promised order: the
+    columns are the step's promise of a total order, as for a batched call (``_batch.split``).
+
+    A DuckDB relation and a Polars LazyFrame stay lazy: the sort runs when the artifact is
+    written, inside the engine and under its memory limit, never in Python.
+    """
+    kind = dataframe_library(value)
+    if kind is None:
+        return value
+    if kind == "pandas":
+        columns = [str(c) for c in value.columns]
+    elif kind == "polars":
+        lazy = type(value).__name__ == "LazyFrame"
+        columns = list(value.collect_schema().names() if lazy else value.columns)
+    elif kind == "pyarrow":
+        columns = list(value.column_names)
+    else:
+        columns = list(value.columns)
+    absent = [c for c in sort_by if c not in columns]
+    if absent:
+        raise ValueError(
+            f"sort_by= names the column{'s' if len(absent) > 1 else ''} "
+            f"{', '.join(absent)}, which the table the step returned does not have "
+            f"(its columns: {', '.join(columns)})"
+        )
+    if kind == "duckdb":
+        from barca._duckdb import _quote
+
+        # Spelled out: the session's `default_order` and `default_null_order` do not apply.
+        return value.order(", ".join(f"{_quote(c)} ASC NULLS LAST" for c in sort_by))
+    if kind == "polars":
+        return value.sort(sort_by, nulls_last=True, maintain_order=True)
+    if kind == "pyarrow":
+        try:
+            return value.sort_by([(c, "ascending") for c in sort_by])
+        except Exception as exc:
+            # Arrow sorts no nested column (a list, a struct, a map); DuckDB and polars do.
+            raise TypeError(
+                f"sort_by= cannot sort this pyarrow table by {', '.join(sort_by)}: {exc}"
+            ) from exc
+    by = [c for c in value.columns if str(c) in sort_by]
+    by.sort(key=lambda c: sort_by.index(str(c)))
+    # A default index is renumbered, so it is still written as a range and not as a column.
+    plain = type(value.index).__name__ == "RangeIndex" and value.index.name is None
+    return value.sort_values(by=by, kind="stable", na_position="last", ignore_index=plain)
+
+
 def detect_format(value: Any, explicit: str | None = None) -> str:
     """Auto-detect the best serialization format for a value.
 

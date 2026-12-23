@@ -468,7 +468,7 @@ pub struct Coordinator<W = ItemSpec> {
     call_attempts_told: usize,
     /// The batched nodes (base ids) that declare `extra_keys="drop"` (#668).
     drop_extra: HashSet<String>,
-    /// The batched nodes (base ids) that declare `sort_by=` (#1184), and its columns.
+    /// The nodes (base ids) that declare `sort_by=` (#1184, #1294), and its columns.
     sort_by: HashMap<String, Vec<String>>,
     /// Calls assigned before the phase is loaded: display id -> call index.
     call_assign: HashMap<String, (usize, usize)>,
@@ -809,8 +809,8 @@ impl<W: Schedulable> Coordinator<W> {
         self.drop_extra.contains(self.items[&id].step_id.base_id())
     }
 
-    /// The batched nodes of this phase that declare the columns each key's rows are sorted
-    /// by (`sort_by=`, #1184), by base id.
+    /// The nodes of this phase that declare the columns a returned table's rows are sorted
+    /// by (`sort_by=`: each key of a batched call #1184, a step's one table #1294), by base id.
     pub fn sort_by(&mut self, nodes: HashMap<String, Vec<String>>) {
         self.sort_by.extend(nodes);
     }

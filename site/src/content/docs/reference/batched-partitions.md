@@ -133,7 +133,8 @@ The function returns either:
   Different row orders can produce different artifact bytes and invalidate a `cutoff=True`
   consumer. Declare `sort_by=` when the stored rows need a stable order.
 - **`sort_by=["col", ...]`** beside `batch=` (on `@asset` and `@task`, 0.51.1) sorts each key's
-  rows by those columns only, in that order. It applies to the
+  rows by those columns only, in that order. (On a step without `batch=` it sorts the table
+  each call returns: [Assets, Sensors and Inputs: Row order: `sort_by=`](/reference/assets/#row-order-sort_by).) It applies to the
   tables DuckDB splits (a DuckDB relation, a polars or Arrow table); a dict and a pandas frame
   are not sorted either way. You promise the columns order the rows of one key completely:
   two rows of a key that are equal in every one of them can be stored in either order, so the

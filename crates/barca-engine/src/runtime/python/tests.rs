@@ -994,3 +994,60 @@ fn a_step_of_another_runtime_is_an_item_and_its_content_is_not_read() {
         );
     }
 }
+
+#[test]
+fn a_step_frame_names_its_sort_columns_and_a_branch_frame_does_not() {
+    // `sort_by=` on a step without `batch=` (#1294): the worker sorts the table it returns.
+    let mut coord = Coordinator::new();
+    let plain = coord.add_item(
+        barca_model::StepId::unpartitioned("p.py:plain"),
+        test_spec("plain"),
+        Vec::new(),
+    );
+    let sorted = coord.add_item(
+        barca_model::StepId::unpartitioned("p.py:sorted"),
+        test_spec("sorted"),
+        Vec::new(),
+    );
+    let key = coord.add_item(
+        barca_model::StepId::new(
+            "p.py:keyed",
+            barca_model::model::PartitionKey::from_iter([("day".to_string(), "d1".to_string())]),
+        ),
+        test_spec("keyed"),
+        Vec::new(),
+    );
+    coord.sort_by(HashMap::from([
+        (
+            "p.py:sorted".to_string(),
+            vec!["m".to_string(), "n".to_string()],
+        ),
+        ("p.py:keyed".to_string(), vec!["n".to_string()]),
+    ]));
+    assert!(frame_of(coord.item(plain), &coord).get("sort_by").is_none());
+    assert_eq!(
+        frame_of(coord.item(sorted), &coord)["sort_by"],
+        serde_json::json!(["m", "n"])
+    );
+    assert_eq!(
+        frame_of(coord.item(key), &coord)["sort_by"],
+        serde_json::json!(["n"]),
+        "each key of a partitioned step is one unit with one table"
+    );
+    // A parallel() branch has its caller's node id; its value goes back as returned.
+    let (_, children) =
+        coord.on_parallel_requested(sorted, vec![("p.py:sorted".into(), test_spec("sorted"))]);
+    assert!(
+        frame_of(coord.item(children[0]), &coord)
+            .get("sort_by")
+            .is_none()
+    );
+    // The field survives the compact table a worker is sent several steps in.
+    let frames = [
+        frame_of(coord.item(plain), &coord),
+        frame_of(coord.item(sorted), &coord),
+    ];
+    let decoded = crate::wire::decode_table(&crate::wire::encode_steps(&frames)["items"]).unwrap();
+    assert!(decoded[0].get("sort_by").is_none());
+    assert_eq!(decoded[1]["sort_by"], serde_json::json!(["m", "n"]));
+}
