@@ -17,20 +17,31 @@
 //! [`FINISHED_MOST`] the oldest go first, so a run that outlasts that many finished steps can
 //! execute one of them again.
 //!
-//! A claim ends when the owner reports the step finished ([`SharedSteps::finish`]) or when the
-//! step stops being leased to one of the owner's workers for any other reason: it failed (a
-//! retry claims it again), its worker died, or the owner's run ended or was cancelled
-//! ([`SharedSteps::release`], [`SharedSteps::leave`]). A run waiting on a claim that ends
-//! without a result claims the step itself and executes it, so a failed or cancelled owner
-//! never fails the runs that waited on it; the work done so far is lost and done again. A
-//! cancelled (or timed-out) owner releases its claims only once its workers have stopped, so
-//! the waiter's attempt never runs beside the owner's; one waiter claims the step and the
-//! others wait on it in turn.
+//! A claim ends with a result when the owner's row for the step is in the metadata database.
+//! The owner's worker reporting the step ([`SharedSteps::finish`]) only keeps the artifact
+//! with the claim: the runs waiting on it are given it when the owner's recorder has written
+//! the row ([`SharedSteps::recorded`]) or the owner's run has written its last rows
+//! ([`SharedSteps::recorded_all`]). A run is therefore never told `cached` for a step no row
+//! records, and a run that starts between the report and the row waits on the claim instead of
+//! finding nothing cached and executing the step again.
 //!
-//! Only steps leased to a worker are held, so the registry is bounded by the work in flight
-//! and [`FINISHED_KEPT`], never by the number of partition keys a run plans. There is no deadlock: a leased step only
-//! waits for its worker (and its own `parallel()` branches, which are never shared), never for
-//! a claim, so every claim ends.
+//! A claim ends without a result when the step stops being leased to one of the owner's
+//! workers for any other reason: it failed (a retry claims it again), its worker died, or the
+//! owner's run ended or was cancelled before its worker reported the step
+//! ([`SharedSteps::release`], [`SharedSteps::leave`]); and when the owner's run is over
+//! without having recorded a step its worker reported ([`SharedSteps::abandon`]). A run
+//! waiting on a claim that ends without a result claims the step itself and executes it, so a
+//! failed or cancelled owner never fails the runs that waited on it; the work done so far is
+//! lost and done again. A cancelled (or timed-out) owner releases its claims only once its
+//! workers have stopped, so the waiter's attempt never runs beside the owner's; one waiter
+//! claims the step and the others wait on it in turn.
+//!
+//! Only steps leased to a worker, and steps reported whose row is not written yet, are held,
+//! so the registry is bounded by the work in flight, the rows the owners' recorders have still
+//! to write and [`FINISHED_KEPT`], never by the number of partition keys a run plans. There is
+//! no deadlock: a leased step only waits for its worker (and its own `parallel()` branches,
+//! which are never shared), never for a claim, and a reported step only for its run's recorder
+//! or its run's end, so every claim ends.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -87,6 +98,36 @@ impl Inner {
     }
 }
 
+/// A claim that ended with a result, to tell its waiters once the registry is unlocked.
+struct Sent(watch::Sender<Option<serde_json::Value>>, serde_json::Value);
+
+impl Sent {
+    fn send(self) {
+        self.0.send_replace(Some(self.1));
+    }
+}
+
+impl Inner {
+    /// End the claim on `key`, which holds a reported artifact, with that artifact: it is
+    /// among the finished steps from now.
+    fn publish(&mut self, key: &StepKey) -> Sent {
+        let held = self.held.remove(key).expect("a held claim");
+        let artifact = held.reported.expect("a reported step");
+        self.clock += 1;
+        let at = self.clock;
+        self.finished.insert(
+            key.clone(),
+            Finished {
+                owner: held.owner,
+                at,
+                artifact: artifact.clone(),
+            },
+        );
+        self.order.push_back((key.clone(), at));
+        Sent(held.result, artifact)
+    }
+}
+
 #[derive(Debug)]
 struct Finished {
     owner: String,
@@ -97,9 +138,12 @@ struct Finished {
 #[derive(Debug)]
 struct Held {
     owner: String,
-    /// Sends the owner's artifact when it finishes the step. Dropped without a value when the
+    /// Sends the owner's artifact when its row is recorded. Dropped without a value when the
     /// claim ends otherwise, which the waiters see as the claim abandoned.
     result: watch::Sender<Option<serde_json::Value>>,
+    /// The artifact the owner's worker reported ([`SharedSteps::finish`]), kept until the
+    /// owner's row is recorded. `None` while the step is executing.
+    reported: Option<serde_json::Value>,
 }
 
 /// The outcome of [`SharedSteps::claim`].
@@ -185,33 +229,58 @@ impl SharedSteps {
             Held {
                 owner: run_id.to_string(),
                 result: watch::channel(None).0,
+                reported: None,
             },
         );
         Claim::Mine
     }
 
-    /// `run_id` finished `key` with `artifact`: the runs waiting on it take it as a cache hit,
-    /// and so does a run going now that reaches it later.
+    /// A worker of `run_id` reported `key` finished with `artifact`. The claim stays held, with
+    /// the artifact, until the step's row is recorded ([`Self::recorded`]): nothing is given
+    /// to another run yet.
     pub fn finish(&self, run_id: &str, key: &StepKey, artifact: serde_json::Value) {
         let mut inner = self.inner.lock().unwrap();
-        if !inner.held.get(key).is_some_and(|held| held.owner == run_id) {
+        if let Some(held) = inner.held.get_mut(key)
+            && held.owner == run_id
+        {
+            held.reported = Some(artifact);
+        }
+    }
+
+    /// The row of `key`, which a worker of `run_id` reported ([`Self::finish`]), is in the
+    /// metadata database: the runs waiting on it take its artifact as a cache hit, and so does
+    /// a run going now that reaches it later. Nothing happens for a step not reported.
+    pub fn recorded(&self, run_id: &str, key: &StepKey) {
+        let mut inner = self.inner.lock().unwrap();
+        let reported = inner
+            .held
+            .get(key)
+            .is_some_and(|held| held.owner == run_id && held.reported.is_some());
+        if !reported {
             return;
         }
-        let held = inner.held.remove(key).expect("checked");
-        inner.clock += 1;
-        let at = inner.clock;
-        inner.finished.insert(
-            key.clone(),
-            Finished {
-                owner: run_id.to_string(),
-                at,
-                artifact: artifact.clone(),
-            },
-        );
-        inner.order.push_back((key.clone(), at));
+        let sent = inner.publish(key);
         inner.forget();
         drop(inner);
-        held.result.send_replace(Some(artifact));
+        sent.send();
+    }
+
+    /// `run_id` wrote its last rows: every step its workers reported is recorded
+    /// ([`Self::recorded`] for each).
+    pub fn recorded_all(&self, run_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        let keys: Vec<StepKey> = inner
+            .held
+            .iter()
+            .filter(|(_, held)| held.owner == run_id && held.reported.is_some())
+            .map(|(key, _)| key.clone())
+            .collect();
+        let sent: Vec<Sent> = keys.iter().map(|key| inner.publish(key)).collect();
+        inner.forget();
+        drop(inner);
+        for sent in sent {
+            sent.send();
+        }
     }
 
     /// `run_id` no longer executes `key` and has no result for it: a run waiting on it claims
@@ -223,8 +292,21 @@ impl SharedSteps {
         }
     }
 
-    /// Release every claim `run_id` holds (its run ended, or was cancelled).
+    /// The workers of `run_id` are gone (its steps are over, or it was cancelled): release the
+    /// claims on the steps none of them reported. A step one of them reported stays held until
+    /// its row is recorded or the run is over ([`Self::abandon`]).
     pub fn leave(&self, run_id: &str) {
+        self.executing.lock().unwrap().remove(run_id);
+        self.inner
+            .lock()
+            .unwrap()
+            .held
+            .retain(|_, held| held.owner != run_id || held.reported.is_some());
+    }
+
+    /// `run_id` is over: release every claim it still holds, the steps it reported and did not
+    /// record included (a run waiting on one executes it).
+    pub fn abandon(&self, run_id: &str) {
         self.executing.lock().unwrap().remove(run_id);
         self.inner
             .lock()
@@ -276,6 +358,7 @@ mod tests {
         };
         assert_eq!(owner, "a");
         steps.finish("a", &key("p.py:x"), serde_json::json!({"path": "x.json"}));
+        steps.recorded("a", &key("p.py:x"));
         assert_eq!(
             settled(result).await,
             Some(serde_json::json!({"path": "x.json"}))
@@ -298,6 +381,7 @@ mod tests {
             Claim::Mine
         ));
         steps.finish("a", &key("p.py:x"), serde_json::json!({"path": "x.json"}));
+        steps.recorded("a", &key("p.py:x"));
         steps.leave("a");
         let Claim::Theirs { owner, result } = steps.claim("b", &key("p.py:x"), started) else {
             panic!("b was going when a finished the step");
@@ -327,11 +411,13 @@ mod tests {
             let k = key(&format!("p.py:x[k={n}]"));
             steps.claim("a", &k, 0);
             steps.finish("a", &k, serde_json::Value::Null);
+            steps.recorded("a", &k);
         }
         // Finished again: its older listing does not remove it.
         let last = key(&format!("p.py:x[k={}]", FINISHED_KEPT + 9));
         steps.claim("a", &last, 0);
         steps.finish("a", &last, serde_json::Value::Null);
+        steps.recorded("a", &last);
         let inner = steps.inner.lock().unwrap();
         assert!(inner.finished.len() <= FINISHED_KEPT);
         assert!(!inner.finished.contains_key(&key("p.py:x[k=0]")));
@@ -349,6 +435,7 @@ mod tests {
             let k = key(&format!("p.py:x[k={n}]"));
             steps.claim("a", &k, 0);
             steps.finish("a", &k, serde_json::Value::Null);
+            steps.recorded("a", &k);
         }
         assert!(
             matches!(steps.claim("b", &first, since), Claim::Theirs { .. }),
@@ -390,6 +477,9 @@ mod tests {
         steps.claim("a", &key("p.py:x[k=1]"), 0);
         steps.release("b", &key("p.py:x[k=1]"));
         steps.finish("b", &key("p.py:x[k=1]"), serde_json::Value::Null);
+        steps.recorded("b", &key("p.py:x[k=1]"));
+        steps.recorded_all("b");
+        steps.abandon("b");
         steps.leave("b");
         assert_eq!(steps.len(), 1);
         assert!(matches!(
@@ -398,5 +488,65 @@ mod tests {
         ));
         let other_hash = ("p.py:x[k=1]".to_string(), "h2".to_string());
         assert!(matches!(steps.claim("b", &other_hash, 0), Claim::Mine));
+    }
+
+    /// #654, the durable handoff: a reported step is given to nobody until its row is
+    /// recorded, and a run that starts in between waits on the claim.
+    #[tokio::test]
+    async fn a_reported_step_is_given_only_once_its_row_is_recorded() {
+        let steps = SharedSteps::new();
+        let since = steps.enter();
+        steps.claim("a", &key("p.py:x"), since);
+        let Claim::Theirs { result, .. } = steps.claim("b", &key("p.py:x"), since) else {
+            panic!("b should wait on a");
+        };
+        steps.finish("a", &key("p.py:x"), serde_json::json!({"path": "x.json"}));
+        assert_eq!(*result.borrow(), None, "reported, not recorded: not given");
+        // The owner's workers are gone; the reported step is still its claim.
+        steps.leave("a");
+        assert_eq!(steps.len(), 1);
+        // A run that starts now finds no row yet: it waits on the claim, it does not execute.
+        let later = steps.enter();
+        let Claim::Theirs { result: late, .. } = steps.claim("c", &key("p.py:x"), later) else {
+            panic!("c should wait on a's unrecorded step");
+        };
+        steps.recorded("a", &key("p.py:x"));
+        let artifact = Some(serde_json::json!({"path": "x.json"}));
+        assert_eq!(settled(result).await, artifact);
+        assert_eq!(settled(late).await, artifact);
+        assert!(steps.is_empty());
+        // Recorded again (the end of the run): nothing more.
+        steps.recorded("a", &key("p.py:x"));
+        steps.recorded_all("a");
+        assert_eq!(steps.inner.lock().unwrap().order.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_run_records_what_it_reported_and_an_unrecorded_step_is_abandoned() {
+        let steps = SharedSteps::new();
+        for node in ["p.py:x", "p.py:y", "p.py:z"] {
+            steps.claim("a", &key(node), 0);
+        }
+        let wait = |node: &str| match steps.claim("b", &key(node), 0) {
+            Claim::Theirs { result, .. } => result,
+            Claim::Mine => panic!("b should wait on a"),
+        };
+        let (x, y, z) = (wait("p.py:x"), wait("p.py:y"), wait("p.py:z"));
+        steps.finish("a", &key("p.py:x"), serde_json::json!(1));
+        steps.finish("a", &key("p.py:y"), serde_json::json!(2));
+        // `z` is still executing when the run's workers stop.
+        steps.leave("a");
+        assert_eq!(settled(z).await, None);
+        steps.recorded_all("a");
+        assert_eq!(settled(x).await, Some(serde_json::json!(1)));
+        assert_eq!(settled(y).await, Some(serde_json::json!(2)));
+        // A run that could not record what it reported: its waiters execute the step.
+        steps.claim("a", &key("p.py:w"), 0);
+        let w = wait("p.py:w");
+        steps.finish("a", &key("p.py:w"), serde_json::json!(3));
+        steps.abandon("a");
+        assert_eq!(settled(w).await, None);
+        assert!(steps.is_empty());
+        assert!(matches!(steps.claim("b", &key("p.py:w"), 0), Claim::Mine));
     }
 }

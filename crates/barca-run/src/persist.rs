@@ -75,6 +75,29 @@ pub(crate) struct BackupCheckpoints {
     pub(crate) cancel: CancellationToken,
 }
 
+/// The host a run's shared steps are handed to other runs through (#654), for a run whose
+/// host shares steps: told of each step row once it is written.
+pub(crate) struct Handoff {
+    pub(crate) host: Arc<dyn barca_engine::run_host::RunHost>,
+}
+
+impl Handoff {
+    /// For `host`, when its runs share steps.
+    pub(crate) fn of(host: &Arc<dyn barca_engine::run_host::RunHost>) -> Option<Self> {
+        host.shares_steps().then(|| Self { host: host.clone() })
+    }
+
+    /// The step rows among `notes` are written: a run waiting on one of them may take it.
+    fn recorded(&self, run_id: &str, notes: &[Note]) {
+        for note in notes {
+            if let Note::Step(row) | Note::Owed(row, _) = note {
+                self.host
+                    .step_recorded(run_id, &(row.node_id.clone(), row.run_hash().to_string()));
+            }
+        }
+    }
+}
+
 /// What the recorder is told as a run goes on.
 #[derive(Clone)]
 pub(crate) enum Note {
@@ -297,28 +320,50 @@ fn checkpoint_outcome(failed: Option<String>, failures: &mut u32, warned: &mut b
 impl StepRecorder {
     #[cfg(test)]
     pub(crate) fn start(db_path: String, run_id: String) -> Self {
-        Self::start_with_backups(db_path, run_id, None)
+        Self::start_with_backups(db_path, run_id, None, None)
     }
 
+    /// With `handoff`, the run's host is told of each step row once it is written.
     pub(crate) fn start_with_backups(
         db_path: String,
         run_id: String,
         backups: Option<BackupCheckpoints>,
+        handoff: Option<Handoff>,
     ) -> Self {
-        Self::start_with_intervals(
+        Self::start_handing_off(
             db_path,
             run_id,
             backups,
+            handoff,
             RECORD_INTERVAL,
             CHECKPOINT_INTERVAL,
         )
     }
 
     // Private timing injection exercises real backups without a public test knob.
+    #[cfg(test)]
     fn start_with_intervals(
         db_path: String,
         run_id: String,
         backups: Option<BackupCheckpoints>,
+        record_interval: std::time::Duration,
+        checkpoint_interval: std::time::Duration,
+    ) -> Self {
+        Self::start_handing_off(
+            db_path,
+            run_id,
+            backups,
+            None,
+            record_interval,
+            checkpoint_interval,
+        )
+    }
+
+    fn start_handing_off(
+        db_path: String,
+        run_id: String,
+        backups: Option<BackupCheckpoints>,
+        handoff: Option<Handoff>,
         record_interval: std::time::Duration,
         checkpoint_interval: std::time::Duration,
     ) -> Self {
@@ -394,6 +439,11 @@ impl StepRecorder {
                             add_busy(&writes, writing);
                             if let Ok((inserted, receipts)) = recorded {
                                 generation += inserted;
+                                // The rows are in the database: the runs waiting on one of
+                                // these steps are given it now, not before (#654).
+                                if let Some(handoff) = &handoff {
+                                    handoff.recorded(&run_id, &batch);
+                                }
                                 // Counted while every batch before was written, so the count
                                 // is of the first receipts and the end settles the rest.
                                 let confirmed = batch
@@ -476,6 +526,9 @@ impl StepRecorder {
                 // stopping it here threw away what it had uploaded, and the backup at the end
                 // of the run then sent the same pages again, or the whole database (#1272).
                 let _ = rows_done_tx.send(());
+                // Not kept for the checkpoint: the host outlives the run only as long as
+                // something holds it, and what the run did not record is released with it.
+                drop(handoff);
                 if let Some((_, checkpoint)) = uploading {
                     let _ = checkpoint.await;
                 }

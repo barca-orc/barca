@@ -11,7 +11,10 @@ test, not by timing.
 
 import json
 import os
+import sqlite3
+import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -50,6 +53,12 @@ def shared() -> int:
 @asset(inputs={"shared": shared})
 def below(shared: int) -> int:
     return shared + 1
+
+
+@asset(inputs={"shared": shared})
+def after(shared: int) -> int:
+    hold("after")
+    return shared + 2
 
 
 @task()
@@ -292,3 +301,77 @@ def test_a_waiter_that_is_cancelled_leaves_the_owner_running(project, server):
     release(project, "shared")
     assert steps(server, first)["pipeline.py:shared"]["status"] == "ran"
     assert calls(project) == ["shared"]
+
+
+def follow(server: Serve, run_id: str) -> list[dict]:
+    """The events of a live run as they arrive (`GET /runs/{id}/events`), in a list that grows."""
+    seen: list[dict] = []
+
+    def read() -> None:
+        url = f"http://127.0.0.1:{server.port}/runs/{run_id}/events"
+        with urllib.request.urlopen(url, timeout=120) as stream:
+            for line in stream:
+                if line.startswith(b"data:"):
+                    seen.append(json.loads(line[5:]))
+
+    threading.Thread(target=read, daemon=True).start()
+    return seen
+
+
+def test_a_waiting_run_takes_a_step_only_once_its_row_is_recorded(project, server):
+    """The owner's result reaches a waiting run when its row is in the metadata DB, not before.
+
+    The test holds the database's write lock while the owner's worker reports the step, so the
+    row cannot be written: the waiting run is not told the step is cached until it is. (The
+    lock is the one use of sqlite3 on a live database here: it reads nothing, and the server
+    made the file long before.)
+    """
+    first = submit(server, "get", "shared")
+    wait_until(lambda: calls(project) == ["shared"], "the first run to start shared")
+    second = submit(server, "get", "shared")
+    events = follow(server, second)
+    settle()
+
+    def given() -> bool:
+        return any(e.get("node_id") == "pipeline.py:shared" and e.get("cached") for e in events)
+
+    lock = sqlite3.connect(project / ".barca" / "metadata.db", isolation_level=None)
+    try:
+        lock.execute("BEGIN IMMEDIATE")
+        release(project, "shared")
+        time.sleep(3)
+        early = given()
+        lock.execute("ROLLBACK")
+    finally:
+        lock.close()
+    assert not early, "the waiting run was given a result whose row was not recorded"
+    wait_until(given, "the waiting run to be given the step")
+    assert steps(server, first)["pipeline.py:shared"]["status"] == "ran"
+    assert steps(server, second)["pipeline.py:shared"]["status"] == "cached"
+    assert calls(project) == ["shared"], "computed once, for both runs"
+
+
+def test_a_step_its_cancelled_owner_had_finished_is_not_computed_again(project, server):
+    """Cancelled after its worker reported the step, the owner records it and the waiter takes it."""
+    first = submit(server, "get", "after")
+    wait_until(lambda: calls(project) == ["shared"], "the first run to start shared")
+    second = submit(server, "get", "shared")
+    settle()
+    lock = sqlite3.connect(project / ".barca" / "metadata.db", isolation_level=None)
+    try:
+        # The owner's row for `shared` cannot be written while it goes on to `after`.
+        lock.execute("BEGIN IMMEDIATE")
+        release(project, "shared")
+        wait_until(lambda: calls(project) == ["shared", "after"], "the owner to go on")
+        cancelling = threading.Thread(
+            target=server.request, args=("DELETE", f"/runs/{first}"), daemon=True
+        )
+        cancelling.start()
+        time.sleep(1)
+        lock.execute("ROLLBACK")
+    finally:
+        lock.close()
+    cancelling.join(30)
+    assert server.finished(first)["run"]["status"] == "cancelled"
+    assert steps(server, second)["pipeline.py:shared"]["status"] == "cached"
+    assert calls(project) == ["shared", "after"], "shared computed once"

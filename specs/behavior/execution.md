@@ -595,22 +595,35 @@ Runs of one `barca serve` share the asset steps they have in flight
 ([#654](https://github.com/barca-orc/barca/issues/654), [`claims.rs`](../../crates/barca-service/src/serve/claims.rs)):
 a step is claimed under its display id (partition key included) and run hash when one of the
 run's workers leases it, and another run that reaches the same step while the claim is held
-waits instead of executing it, then reports it `cached` and records no row of its own. A run
+waits instead of executing it, then reports it `cached` and records no row of its own. The
+waiting run is given the result when the owner's row for the step is written to the metadata
+database (by the owner's recorder, within about half a second of the worker's report, or by the
+owner's last write as its run ends), not when the worker reports it; until then the claim stays
+held, so a run that starts between the report and the row waits on it too. A run
 that was already going when the step finished and reaches it afterwards takes that result the
 same way (the last 4096 finished steps are kept for this); a run that starts later looks it up
 in the cache. Tasks,
 sensors and `parallel()` branches are never shared; different run hashes and keys the runs do
 not have in common are independent. A claim ends without a result when its step fails an
 attempt, loses its worker, or its run ends or is cancelled (a run timeout and a drain cancel it
-too); one waiting run then claims and executes the step, and the others wait on its claim. A
+too) before its worker reported the step, or when its run ends without having recorded a step
+its worker reported (its last write failed); one waiting run then claims and executes the step,
+and the others wait on its claim. A cancelled run records the steps its workers had reported,
+and its waiters take those. A
 cancelled run's claims end only after its workers have stopped, so a waiting run's attempt never
-overlaps the cancelled one's. Conformance: [shared steps](../../python/tests/test_serve_shared_steps.py),
-[claims](../../crates/barca-service/src/serve/claims.rs).
+overlaps the cancelled one's. Conformance: [shared steps](../../python/tests/test_serve_shared_steps.py)
+(a waiting run is not told `cached` while the owner's row cannot be written; a step its
+cancelled owner had finished is recorded and not computed again),
+[claims](../../crates/barca-service/src/serve/claims.rs),
+[the recorder](../../crates/barca-run/src/persist/persist_tests.rs) (the host is told of a row
+once it is written, and not of a write that failed).
 
 Known gaps against [the approved design](current-state-and-execution.md): cancelling the run that
 owns a shared step stops it, and the waiting run executes it again from the start
-(INV-CANCEL-01 asks that the computation survive); the owner's result is handed to waiting runs
-when its worker reports it, before the owner's row is durable. A run that decided a step
+(INV-CANCEL-01 asks that the computation survive). The handoff waits for the owner's row
+(above). Not exercised end to end: a step whose row the owner's last write records, not its
+recorder, and an owner whose last write fails (both unit-tested in the claims). A run that
+decided a step
 before another run finished it, and leases it after that run's claim ended, takes that run's
 result: a finished step is kept for as long as a run that was going when it finished is still
 going (0.51.0; before, only the last 4,096 finished steps were, so a run that overlapped a

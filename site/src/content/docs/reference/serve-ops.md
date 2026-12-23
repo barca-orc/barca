@@ -136,7 +136,7 @@ The original ID and acceptance time stay unchanged; each new execution has its o
 
 ### Runs share the steps they have in common
 
-Experimental (new in 0.39.4). Known gaps: cancelling the run that computes a step makes the waiting run execute it again from the start, the result is handed to the waiting run before the computing run's row is durable, and a run that decided a step before another run finished it but leases it after that run's claim ended executes it a second time (#654).
+Experimental (new in 0.39.4). Known gaps: cancelling the run that computes a step makes the waiting run execute it again from the start (#654), and a run that overlaps more than 262,144 steps other runs finish can execute one of the oldest again.
 
 Two runs of the server that need the same asset step at the same time compute it once: the same
 node, the same partition key and the same run hash (code, inputs and everything else that goes
@@ -144,6 +144,13 @@ into it). The run that reaches the step second waits for the first and reports i
 the detail `computed by another run of the server at the same time`; only the run that computed
 it records a row, and its `steps_executed` counts it. Steps the runs do not have in common run
 concurrently: `barca get part --partition k=1` and `barca get part` share key 1 only.
+
+The waiting run is given the step when the computing run's row for it is in the metadata
+database, not when the worker reports it: up to about half a second later (the computing run
+writes its finished steps at most twice a second), longer when that write is slow or fails and is
+tried again, and at the end of the computing run at the latest. A run that starts in between
+waits for the row too. When the computing run cannot record the step, the waiting run computes
+it itself.
 
 ```bash
 barca get report --server   # in one terminal
@@ -156,6 +163,8 @@ local run against the server's ledger). When the run computing a step fails it, 
 (by `barca cancel`, its run timeout or a server's drain), or its worker dies, one waiting run
 computes the step itself and the others wait for that run in turn. A cancelled run's work so far
 is lost and done again from the start: the step is not kept running for the runs that wait on it.
+A step its worker had already reported is not lost: the cancelled run records it as it ends, and
+the waiting runs take it.
 The waiting run starts it only once the cancelled run's workers have stopped, so the two attempts
 never run at the same time.
 

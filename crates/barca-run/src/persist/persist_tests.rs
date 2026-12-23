@@ -2014,3 +2014,125 @@ async fn a_best_effort_estimate_failure_does_not_rollback_progress() {
         0
     );
 }
+
+/// A host that shares steps and keeps the rows it was told are written.
+#[derive(Debug, Default)]
+struct Told(std::sync::Mutex<Vec<barca_engine::run_host::StepKey>>);
+
+impl barca_engine::run_host::RunHost for Told {
+    fn server_owned(&self) -> bool {
+        true
+    }
+    fn shared_capacity(&self) -> Option<barca_engine::run_host::SharedBudget> {
+        None
+    }
+    fn capacity_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+    fn weight_of(&self, weight: u32) -> u32 {
+        weight
+    }
+    fn capacity_in_use(&self) -> u32 {
+        0
+    }
+    fn try_acquire(
+        &self,
+        _run_id: &str,
+        _release: barca_engine::run_host::Load,
+        _node: &str,
+        _want: barca_engine::run_host::Load,
+    ) -> barca_engine::run_host::Admit {
+        barca_engine::run_host::Admit::Admitted
+    }
+    fn withdraw(&self, _run_id: &str) {}
+    fn release_capacity(&self, _run_id: &str, _load: barca_engine::run_host::Load) {}
+    fn force_capacity(&self, _run_id: &str, _load: barca_engine::run_host::Load) {}
+    fn leave_capacity(&self, _run_id: &str) {}
+    fn shares_steps(&self) -> bool {
+        true
+    }
+    fn claim_step(
+        &self,
+        _run_id: &str,
+        _key: &barca_engine::run_host::StepKey,
+    ) -> barca_engine::run_host::StepClaim {
+        barca_engine::run_host::StepClaim::Mine
+    }
+    fn finish_step(
+        &self,
+        _run_id: &str,
+        _key: &barca_engine::run_host::StepKey,
+        _artifact: serde_json::Value,
+    ) {
+    }
+    fn step_recorded(&self, run_id: &str, key: &barca_engine::run_host::StepKey) {
+        assert_eq!(run_id, "r1");
+        self.0.lock().unwrap().push(key.clone());
+    }
+    fn release_step(&self, _run_id: &str, _key: &barca_engine::run_host::StepKey) {}
+    fn leave_steps(&self, _run_id: &str) {}
+}
+
+/// #654, the durable handoff: the host is told a step is recorded when its row is in the
+/// database, not when the recorder is handed it, and not for a write that failed.
+#[tokio::test]
+async fn the_host_is_told_of_a_step_only_once_its_row_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = fresh_db(&dir, "m.db").await;
+    let fx = Fixture::new();
+    db::create_run(&db_path, "r1", "get", "[]", None, Some(2))
+        .await
+        .unwrap();
+    {
+        let _g = db::db_guard().await;
+        let (_db, conn) = db::open_conn(&db_path).await.unwrap();
+        // Any new row fails while this constraint is present.
+        conn.execute(
+            "CREATE UNIQUE INDEX blocked_progress ON materializations((1))",
+            (),
+        )
+        .await
+        .unwrap();
+        StepInsert::prepare(&conn)
+            .await
+            .unwrap()
+            .run(&fx.row("f.py:part[k=1]"), "blocker")
+            .await
+            .unwrap();
+    }
+    let told = Arc::new(Told::default());
+    let host: Arc<dyn barca_engine::run_host::RunHost> = told.clone();
+    let recorder = StepRecorder::start_with_backups(
+        db_path.clone(),
+        "r1".to_string(),
+        None,
+        Handoff::of(&host),
+    );
+    recorder.record(fx.row("f.py:a"));
+    tokio::time::sleep(RECORD_INTERVAL * 3).await;
+    assert_eq!(run_record(&db_path, "r1").await.steps_executed, 0);
+    assert!(
+        told.0.lock().unwrap().is_empty(),
+        "told of a row that is not written"
+    );
+    {
+        let _g = db::db_guard().await;
+        let (_db, conn) = db::open_conn(&db_path).await.unwrap();
+        conn.execute("DROP INDEX blocked_progress", ())
+            .await
+            .unwrap();
+    }
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let written = vec![("f.py:a".to_string(), "hash-f.py:a".to_string())];
+    while *told.0.lock().unwrap() != written {
+        assert!(Instant::now() < deadline, "not told of the written row");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(run_record(&db_path, "r1").await.steps_executed, 1);
+    recorder.finish().await.1.unwrap();
+    // The recorder's thread is gone and holds the host no longer: a run's host ends with it.
+    drop(host);
+    assert_eq!(Arc::strong_count(&told), 1);
+    // A host that shares nothing is not asked.
+    assert!(Handoff::of(&barca_engine::run_host::LocalHost::shared()).is_none());
+}

@@ -113,10 +113,8 @@ https://barca.sh/team-server/.
 
 Server mode remains experimental after 0.36.0. Runs of one server compute a matching asset step
 once, experimentally since 0.39.4 (`barca docs serve-ops`, "Runs share the steps they have in
-common"): cancelling the run that computes it makes the waiting run execute it again, the result
-reaches the waiting run before the computing run's row is durable, and a run that decided the step
-before another run finished it can execute it a second time. A stable designation
-also requires closing those gaps (#654), bounded cold/full-domain planning and
+common"): cancelling the run that computes it makes the waiting run execute it again. A stable
+designation also requires closing that gap (#654), bounded cold/full-domain planning and
 inspection (#655, #656), and sustained multi-host proxy/store validation at the supported
 scale. Opt-in tokens, bounded event replay and configurable backups address deployment
 capabilities; they do not establish those remaining properties. Tokens grant full project

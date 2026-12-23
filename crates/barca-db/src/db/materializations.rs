@@ -706,6 +706,11 @@ pub struct NewMaterialization {
 }
 
 impl NewMaterialization {
+    /// The run hash the row is recorded under.
+    pub fn run_hash(&self) -> &str {
+        &self.run_hash
+    }
+
     /// From the artifact a worker reported for a finished step. Reads the same fields the
     /// end-of-run ledger is built from, so both writers produce the same row.
     pub fn from_artifact(
