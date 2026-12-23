@@ -143,9 +143,18 @@ concurrently: `barca get part --partition k=1` and `barca get part` share key 1 
 The waiting run is given the step when the computing run's row for it is in the metadata
 database, not when the worker reports it: up to about half a second later (the computing run
 writes its finished steps at most twice a second), longer when that write is slow or fails and is
-tried again, and at the end of the computing run at the latest. A run that starts in between
-waits for the row too. When the computing run cannot record the step, the waiting run computes
-it itself.
+tried again. A run that starts in between waits for the row too.
+
+The wait for the row is bounded. A write that fails is tried again every half second, and the
+server says so once for the run on stderr (`could not record its finished steps`, with the
+error). When the writes have failed for 5 s, counted from the start of the first that failed (the
+time a connection waits for a locked database), the computing run stops holding the steps other
+runs wait for: each waiting run computes the step itself, and the server says that once for the
+run too (`has not recorded its finished steps for 5 s`). The 5 s is not configurable. A write that
+waits for a lock takes up to 5 s to fail, so the waiting run starts the step within about 11 s of
+the first failed write at the latest. The computing run goes on, and still records the step if a
+later write succeeds; the step was then computed twice. The same happens when the computing run
+ends without having recorded the step (its last write failed): the waiting run computes it.
 
 ```bash
 barca get report --server   # in one terminal

@@ -158,6 +158,9 @@ impl RunHost for ServeHost {
     fn steps_recorded(&self, run_id: &str) {
         self.steps.recorded_all(run_id);
     }
+    fn release_unrecorded(&self, run_id: &str) -> usize {
+        self.steps.unrecorded(run_id)
+    }
     fn release_step(&self, run_id: &str, key: &StepKey) {
         self.steps.release(run_id, key);
     }

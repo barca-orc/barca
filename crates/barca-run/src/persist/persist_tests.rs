@@ -2015,9 +2015,13 @@ async fn a_best_effort_estimate_failure_does_not_rollback_progress() {
     );
 }
 
-/// A host that shares steps and keeps the rows it was told are written.
+/// A host that shares steps and keeps the rows it was told are written, with how many times
+/// it was told to release the run's unrecorded steps.
 #[derive(Debug, Default)]
-struct Told(std::sync::Mutex<Vec<barca_engine::run_host::StepKey>>);
+struct Told(
+    std::sync::Mutex<Vec<barca_engine::run_host::StepKey>>,
+    std::sync::atomic::AtomicUsize,
+);
 
 impl barca_engine::run_host::RunHost for Told {
     fn server_owned(&self) -> bool {
@@ -2069,8 +2073,92 @@ impl barca_engine::run_host::RunHost for Told {
         assert_eq!(run_id, "r1");
         self.0.lock().unwrap().push(key.clone());
     }
+    fn release_unrecorded(&self, run_id: &str) -> usize {
+        assert_eq!(run_id, "r1");
+        self.1.fetch_add(1, Ordering::Relaxed);
+        1
+    }
     fn release_step(&self, _run_id: &str, _key: &barca_engine::run_host::StepKey) {}
     fn leave_steps(&self, _run_id: &str) {}
+}
+
+/// #654: a recorder whose writes keep failing tells the host to release the run's unrecorded
+/// steps once they have failed for the handoff's patience, not before, and again with every
+/// failed write after that; a write that then succeeds is reported as any other.
+#[tokio::test]
+async fn a_recorder_that_cannot_write_releases_the_runs_steps_after_its_patience() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = fresh_db(&dir, "m.db").await;
+    let fx = Fixture::new();
+    db::create_run(&db_path, "r1", "get", "[]", None, Some(2))
+        .await
+        .unwrap();
+    {
+        let _g = db::db_guard().await;
+        let (_db, conn) = db::open_conn(&db_path).await.unwrap();
+        conn.execute(
+            "CREATE UNIQUE INDEX blocked_progress ON materializations((1))",
+            (),
+        )
+        .await
+        .unwrap();
+        StepInsert::prepare(&conn)
+            .await
+            .unwrap()
+            .run(&fx.row("f.py:part[k=1]"), "blocker")
+            .await
+            .unwrap();
+    }
+    let told = Arc::new(Told::default());
+    let host: Arc<dyn barca_engine::run_host::RunHost> = told.clone();
+    // The first write is tried one interval after the start and fails; the try that ends
+    // three intervals or more after it began is the first to release.
+    let patience = RECORD_INTERVAL * 3;
+    let started = Instant::now();
+    let recorder = StepRecorder::start_with_backups(
+        db_path.clone(),
+        "r1".to_string(),
+        None,
+        Some(Handoff {
+            host: host.clone(),
+            patience,
+        }),
+    );
+    recorder.record(fx.row("f.py:a"));
+    let released = || told.1.load(Ordering::Relaxed);
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while released() == 0 {
+        assert!(Instant::now() < deadline, "the steps were never released");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        started.elapsed() >= RECORD_INTERVAL + patience,
+        "released {:?} after the start, before the writes had failed for {patience:?}",
+        started.elapsed()
+    );
+    // Every failed write from here releases again: a step reported since has a waiter too.
+    while released() < 3 {
+        assert!(Instant::now() < deadline, "released only once");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(told.0.lock().unwrap().is_empty(), "nothing is written");
+    {
+        let _g = db::db_guard().await;
+        let (_db, conn) = db::open_conn(&db_path).await.unwrap();
+        conn.execute("DROP INDEX blocked_progress", ())
+            .await
+            .unwrap();
+    }
+    let written = vec![("f.py:a".to_string(), "hash-f.py:a".to_string())];
+    while *told.0.lock().unwrap() != written {
+        assert!(Instant::now() < deadline, "not told of the written row");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Written: the count starts again with the next write that fails.
+    let after = released();
+    tokio::time::sleep(RECORD_INTERVAL * 2).await;
+    assert_eq!(released(), after, "released with nothing unwritten");
+    recorder.finish().await.1.unwrap();
 }
 
 /// #654, the durable handoff: the host is told a step is recorded when its row is in the

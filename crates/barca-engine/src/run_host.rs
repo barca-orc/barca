@@ -169,6 +169,12 @@ pub trait RunHost: Send + Sync + std::fmt::Debug {
     fn step_recorded(&self, _run_id: &str, _key: &StepKey) {}
     /// `run_id` wrote its last rows: every step its workers reported is recorded.
     fn steps_recorded(&self, _run_id: &str) {}
+    /// The rows of `run_id` cannot be written for now: release its claims on the steps its
+    /// workers reported that another run is waiting for, so that run executes them. Returns
+    /// how many. A claim nobody waits for is kept, for the row that may still be written.
+    fn release_unrecorded(&self, _run_id: &str) -> usize {
+        0
+    }
     /// `run_id` no longer executes `key` and has no result for it.
     fn release_step(&self, run_id: &str, key: &StepKey);
     /// The workers of `run_id` are gone: release its claims on the steps none of them reported.

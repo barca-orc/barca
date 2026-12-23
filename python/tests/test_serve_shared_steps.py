@@ -66,6 +66,23 @@ def explicit() -> None:
     hold("explicit")
 
 
+@asset()
+def seed() -> int:
+    return 1
+
+
+@asset()
+def one() -> int:
+    hold("one")
+    return 1
+
+
+@asset()
+def other() -> int:
+    hold("other")
+    return 2
+
+
 TICKER = (
     "import signal, sys, time\\n"
     "signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n"
@@ -118,8 +135,10 @@ def calls(project: Path) -> list[str]:
     return path.read_text().split() if path.exists() else []
 
 
-def submit(server: Serve, command: str, target: str, partition: str | None = None) -> str:
-    body: dict = {"command": command, "targets": [target]}
+def submit(
+    server: Serve, command: str, target: str | list[str], partition: str | None = None
+) -> str:
+    body: dict = {"command": command, "targets": [target] if isinstance(target, str) else target}
     if partition is not None:
         body["partition"] = partition
     status, run = server.request("POST", "/runs", body)
@@ -323,10 +342,16 @@ def test_a_waiting_run_takes_a_step_only_once_its_row_is_recorded(project, serve
 
     The test holds the database's write lock while the owner's worker reports the step, so the
     row cannot be written: the waiting run is not told the step is cached until it is. (The
-    lock is the one use of sqlite3 on a live database here: it reads nothing, and the server
-    made the file long before.)
+    tests here that lock the live database or add an index to it read nothing from it, and the
+    server made the file long before.)
+
+    The lock is held until the owner has gone on to its next step, which it does once its
+    worker's report of this one is handled (where the waiting run used to be given it), and one
+    second more for the event the waiting run must not be sent. It must be let go before the
+    recorder's write has waited 5 s for it: past that the owner releases the step and the
+    waiting run computes it, which the last lines would report.
     """
-    first = submit(server, "get", "shared")
+    first = submit(server, "get", "after")
     wait_until(lambda: calls(project) == ["shared"], "the first run to start shared")
     second = submit(server, "get", "shared")
     events = follow(server, second)
@@ -339,20 +364,29 @@ def test_a_waiting_run_takes_a_step_only_once_its_row_is_recorded(project, serve
     try:
         lock.execute("BEGIN IMMEDIATE")
         release(project, "shared")
-        time.sleep(3)
-        early = given()
+        wait_until(lambda: calls(project) == ["shared", "after"], "the owner to go on")
+        deadline = time.monotonic() + 1
+        while not (early := given()) and time.monotonic() < deadline:
+            time.sleep(0.02)
         lock.execute("ROLLBACK")
     finally:
         lock.close()
     assert not early, "the waiting run was given a result whose row was not recorded"
     wait_until(given, "the waiting run to be given the step")
-    assert steps(server, first)["pipeline.py:shared"]["status"] == "ran"
     assert steps(server, second)["pipeline.py:shared"]["status"] == "cached"
-    assert calls(project) == ["shared"], "computed once, for both runs"
+    release(project, "after")
+    assert steps(server, first)["pipeline.py:shared"]["status"] == "ran"
+    assert calls(project) == ["shared", "after"], "computed once, for both runs"
 
 
 def test_a_step_its_cancelled_owner_had_finished_is_not_computed_again(project, server):
-    """Cancelled after its worker reported the step, the owner records it and the waiter takes it."""
+    """Cancelled after its worker reported the step, the owner records it and the waiter takes it.
+
+    Not a reproduction of a fault: it passes without the durable handoff too, where the waiting
+    run was given the step at the worker's report. It pins what the handoff must keep: a
+    cancelled run's reported step stays claimed until the run's last write records it, where
+    releasing it with the run's other claims would have the waiting run compute it again.
+    """
     first = submit(server, "get", "after")
     wait_until(lambda: calls(project) == ["shared"], "the first run to start shared")
     second = submit(server, "get", "shared")
@@ -374,4 +408,154 @@ def test_a_step_its_cancelled_owner_had_finished_is_not_computed_again(project, 
     cancelling.join(30)
     assert server.finished(first)["run"]["status"] == "cancelled"
     assert steps(server, second)["pipeline.py:shared"]["status"] == "cached"
+    assert calls(project) == ["shared", "after"], "shared computed once"
+
+
+def block_rows(project: Path) -> None:
+    """Refuse every step row from now on, as a full disk would: a unique index over a constant
+    admits no second row, and `seeded` wrote the first."""
+    db = sqlite3.connect(project / ".barca" / "metadata.db", isolation_level=None)
+    try:
+        db.execute("CREATE UNIQUE INDEX blocked_progress ON materializations((1))")
+    finally:
+        db.close()
+
+
+def unblock_rows(project: Path) -> None:
+    db = sqlite3.connect(project / ".barca" / "metadata.db", isolation_level=None)
+    try:
+        db.execute("DROP INDEX blocked_progress")
+    finally:
+        db.close()
+
+
+def seeded(server: Serve) -> None:
+    """Record one step row, for `block_rows`."""
+    assert server.finished(submit(server, "get", "seed"))["run"]["status"] == "success"
+
+
+def warnings(server: Serve, run_id: str, what: str) -> int:
+    """How many times the server said `what` of `run_id` on stderr."""
+    return sum(
+        1
+        for line in server.stderr.splitlines()
+        if f"run {run_id} {what}" in line and "warn" in line
+    )
+
+
+COULD_NOT_RECORD = "could not record its finished steps"
+RELEASED = "has not recorded its finished steps for"
+
+
+def test_two_runs_waiting_on_each_others_steps_end_when_no_row_can_be_written(project, serve):
+    """Each of two runs reported a step the other waits for, and no row can be written.
+
+    With one worker each, the first run computes one step and the second the other; each then
+    waits for the step the other reported, whose row its recorder cannot write. Held until the
+    owner's run ended, the two claims never ended: both runs stayed `running` until cancelled.
+    Each run now releases the step 5 s after its writes began to fail, the other run computes
+    it, and both end (failed: their own rows cannot be written either).
+    """
+    server = serve("--no-schedule", "--max-runs", "4", env=clean_env(BARCA_POOL_SIZE="1"))
+    seeded(server)
+    first = submit(server, "get", ["one", "other"])
+    wait_until(lambda: len(calls(project)) == 1, "the first run to start a step")
+    second = submit(server, "get", ["one", "other"])
+    wait_until(
+        lambda: sorted(calls(project)) == ["one", "other"], "the second run to start the other"
+    )
+    block_rows(project)
+    release(project, "one", "other")
+    wait_until(
+        lambda: sorted(calls(project)) == ["one", "one", "other", "other"],
+        "each run to compute the step the other could not record",
+    )
+    for run in (first, second):
+        assert server.finished(run)["run"]["status"] == "failed"
+    # Said once a run, not with every write that fails.
+    for run in (first, second):
+        assert warnings(server, run, COULD_NOT_RECORD) == 1, server.stderr
+        assert warnings(server, run, RELEASED) <= 1, server.stderr
+    assert warnings(server, first, RELEASED) + warnings(server, second, RELEASED) >= 1, (
+        server.stderr
+    )
+    assert "UNIQUE constraint failed" in server.stderr, "the warning names the error"
+
+
+def test_a_waiting_run_computes_a_step_its_owner_cannot_record(project, server):
+    """A run waiting behind a long run whose rows cannot be written does not wait for its end.
+
+    The owner reported `shared` and is computing `after`. Its recorder's writes fail, so 5 s
+    after they began to fail it releases the step and the waiting run computes it, while the
+    owner is still going. Rows can be written again after that: the owner records `shared`
+    late, which gives it to nobody, and ends as it would have.
+    """
+    seeded(server)
+    first = submit(server, "get", "after")
+    wait_until(lambda: calls(project) == ["shared"], "the first run to start shared")
+    second = submit(server, "get", "shared")
+    settle()
+    block_rows(project)
+    release(project, "shared")
+    wait_until(
+        lambda: calls(project) == ["shared", "after", "shared"],
+        "the waiting run to compute shared itself",
+    )
+    assert server.get(f"/runs/{first}")["run"]["status"] == "running", "the owner is going"
+    # Its own row is refused too.
+    assert server.finished(second)["run"]["status"] == "failed"
+    assert warnings(server, first, COULD_NOT_RECORD) == 1, server.stderr
+    assert warnings(server, first, RELEASED) == 1, server.stderr
+    unblock_rows(project)
+    release(project, "after")
+    reported = steps(server, first)
+    assert reported["pipeline.py:shared"]["status"] == "ran", reported
+    assert reported["pipeline.py:after"]["status"] == "ran", reported
+    assert calls(project) == ["shared", "after", "shared"]
+
+
+def test_a_step_whose_owner_ended_without_recording_it_is_computed_by_the_waiter(project, server):
+    """The owner's last write fails: the waiting run computes the step, it is not told `cached`.
+
+    Given the step at the worker's report, the waiting run reported it `cached` and succeeded
+    with no row recording it.
+    """
+    seeded(server)
+    first = submit(server, "get", "shared")
+    wait_until(lambda: calls(project) == ["shared"], "the first run to start shared")
+    second = submit(server, "get", "shared")
+    settle()
+    block_rows(project)
+    release(project, "shared")
+    assert server.finished(first)["run"]["status"] == "failed"
+    wait_until(lambda: calls(project) == ["shared", "shared"], "the waiter to compute shared")
+    # Its own row is refused too.
+    assert server.finished(second)["run"]["status"] == "failed"
+    assert calls(project) == ["shared", "shared"]
+
+
+def test_a_run_that_starts_before_a_reported_step_is_recorded_does_not_compute_it(project, server):
+    """A run submitted between a worker's report of a step and its row waits for the row.
+
+    The row is kept out while the second run starts: it finds nothing cached. It used to find
+    no claim either (the claim ended at the report) and computed the step a second time. The
+    rows are let in again about 2 s after the first was refused, before the 5 s after which the
+    owner would release the step to the waiting run.
+    """
+    seeded(server)
+    first = submit(server, "get", "after")
+    wait_until(lambda: calls(project) == ["shared"], "the first run to start shared")
+    block_rows(project)
+    release(project, "shared")
+    wait_until(lambda: calls(project) == ["shared", "after"], "the owner to go on")
+    second = submit(server, "get", "shared")
+    # Time for the second run to plan and reach the step; it computes it at once if it is
+    # going to.
+    deadline = time.monotonic() + 1.5
+    while calls(project).count("shared") == 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    unblock_rows(project)
+    assert steps(server, second)["pipeline.py:shared"]["status"] == "cached"
+    release(project, "after")
+    assert steps(server, first)["pipeline.py:shared"]["status"] == "ran"
     assert calls(project) == ["shared", "after"], "shared computed once"

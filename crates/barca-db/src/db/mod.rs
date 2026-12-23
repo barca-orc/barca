@@ -328,8 +328,10 @@ pub fn database_of(db_path: &str) -> std::borrow::Cow<'_, str> {
 
 /// How long a connection waits on SQLite's own locks before `database is locked`
 /// ([`wait_when_busy`]): in WAL mode only while the log's index is rebuilt or a checkpoint
-/// truncates the log, which takes milliseconds.
-const BUSY_WAIT: Duration = Duration::from_secs(5);
+/// truncates the log, which takes milliseconds. A write refused for longer than this is not
+/// a busy database: the run's recorder stops holding shared steps for it then
+/// (`barca_run::persist`, #654).
+pub const BUSY_WAIT: Duration = Duration::from_secs(5);
 
 /// How long [`fold_log`] tries again a checkpoint that a [`ReadView`]'s query kept from
 /// finishing: one query of a read route lasts milliseconds. As long as a connection waits on

@@ -28,8 +28,10 @@
 //! A claim ends without a result when the step stops being leased to one of the owner's
 //! workers for any other reason: it failed (a retry claims it again), its worker died, or the
 //! owner's run ended or was cancelled before its worker reported the step
-//! ([`SharedSteps::release`], [`SharedSteps::leave`]); and when the owner's run is over
-//! without having recorded a step its worker reported ([`SharedSteps::abandon`]). A run
+//! ([`SharedSteps::release`], [`SharedSteps::leave`]); when the owner's run is over
+//! without having recorded a step its worker reported ([`SharedSteps::abandon`]); and, for a
+//! reported step another run waits for, when the owner's recorder has failed to write its
+//! rows for 5 s ([`SharedSteps::unrecorded`]). A run
 //! waiting on a claim that ends without a result claims the step itself and executes it, so a
 //! failed or cancelled owner never fails the runs that waited on it; the work done so far is
 //! lost and done again. A cancelled (or timed-out) owner releases its claims only once its
@@ -40,8 +42,15 @@
 //! so the registry is bounded by the work in flight, the rows the owners' recorders have still
 //! to write and [`FINISHED_KEPT`], never by the number of partition keys a run plans. There is
 //! no deadlock: a leased step only waits for its worker (and its own `parallel()` branches,
-//! which are never shared), never for a claim, and a reported step only for its run's recorder
-//! or its run's end, so every claim ends.
+//! which are never shared), never for a claim. A reported step waits for its run's recorder,
+//! not for its run's end, which may itself wait for a claim (two runs that each reported a
+//! step the other waits for): the recorder writes the row within about half a second, or its
+//! writes fail and, 5 s after the first that failed began (`HANDOFF_PATIENCE` in
+//! `barca_run::persist`), each further failed write ends the run's reported claims that have
+//! a run waiting. A write is tried every half second and fails within the 5 s a connection
+//! waits on the database's locks, so a reported claim with a waiter ends within about 11 s of
+//! the first failed write when no row can be written, and a reported claim without one ends
+//! with its row or its run.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -283,6 +292,26 @@ impl SharedSteps {
         }
     }
 
+    /// The recorder of `run_id` has not been able to write its rows for as long as it waits
+    /// (`HANDOFF_PATIENCE` in `barca_run::persist`): end, without a result, its claims on the steps it
+    /// reported that another run is waiting for. Each such run claims the step and executes
+    /// it. Returns how many claims ended.
+    ///
+    /// A reported claim nobody waits for stays held: when the row is written after all
+    /// ([`Self::recorded`]) it ends with its result, and a run that comes to wait on it in the
+    /// meantime is released by the recorder's next failed write, which calls this again. A
+    /// claim ended here is gone, so calling this again, or [`Self::recorded`] for a row
+    /// written later, does nothing to the step: by then it is the claim of the run that
+    /// executes it, which only that run ends.
+    pub fn unrecorded(&self, run_id: &str) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let before = inner.held.len();
+        inner.held.retain(|_, held| {
+            held.owner != run_id || held.reported.is_none() || held.result.receiver_count() == 0
+        });
+        before - inner.held.len()
+    }
+
     /// `run_id` no longer executes `key` and has no result for it: a run waiting on it claims
     /// it and executes it.
     pub fn release(&self, run_id: &str, key: &StepKey) {
@@ -519,6 +548,57 @@ mod tests {
         steps.recorded("a", &key("p.py:x"));
         steps.recorded_all("a");
         assert_eq!(steps.inner.lock().unwrap().order.len(), 1);
+    }
+
+    /// #654: a run whose rows cannot be written stops holding the reported steps another run
+    /// waits for, once each, and a row written afterwards does not end the new owner's claim.
+    #[tokio::test]
+    async fn an_unrecordable_run_releases_the_reported_steps_other_runs_wait_for() {
+        let steps = SharedSteps::new();
+        for node in ["p.py:x", "p.py:y", "p.py:z"] {
+            steps.claim("a", &key(node), 0);
+        }
+        let Claim::Theirs { result: x, .. } = steps.claim("b", &key("p.py:x"), 0) else {
+            panic!("b should wait on a");
+        };
+        let Claim::Theirs { result: z, .. } = steps.claim("b", &key("p.py:z"), 0) else {
+            panic!("b should wait on a");
+        };
+        steps.finish("a", &key("p.py:x"), serde_json::json!(1));
+        steps.finish("a", &key("p.py:y"), serde_json::json!(2));
+        // `x` is reported and waited for; `y` is reported, with no waiter; `z` is executing.
+        assert_eq!(steps.unrecorded("a"), 1);
+        assert_eq!(steps.unrecorded("b"), 0);
+        assert_eq!(steps.len(), 2, "y and z are still a's");
+        assert_eq!(*z.borrow(), None);
+        assert_eq!(settled(x).await, None);
+        // The waiter executes `x`; a's row for it, written late, is not handed to anyone and
+        // does not end b's claim, and a's next failed write does not either.
+        assert!(matches!(steps.claim("b", &key("p.py:x"), 0), Claim::Mine));
+        steps.recorded("a", &key("p.py:x"));
+        assert_eq!(steps.unrecorded("a"), 0);
+        steps.recorded_all("a");
+        let Claim::Theirs { owner, result: x } = steps.claim("c", &key("p.py:x"), 0) else {
+            panic!("c should wait on b");
+        };
+        assert_eq!(owner, "b");
+        assert_eq!(*x.borrow(), None, "b has not finished it");
+        steps.finish("b", &key("p.py:x"), serde_json::json!(3));
+        steps.recorded("b", &key("p.py:x"));
+        assert_eq!(settled(x).await, Some(serde_json::json!(3)));
+        // `y` had no waiter: `recorded_all` above ended it with a's result. A run that comes
+        // to wait on a reported step later is released by the next call.
+        steps.finish("a", &key("p.py:z"), serde_json::json!(4));
+        steps.claim("a", &key("p.py:w"), 0);
+        steps.finish("a", &key("p.py:w"), serde_json::json!(5));
+        assert_eq!(steps.unrecorded("a"), 1, "z has a waiter, w has none");
+        assert_eq!(settled(z).await, None);
+        let Claim::Theirs { result: w, .. } = steps.claim("b", &key("p.py:w"), 0) else {
+            panic!("b should wait on a's unrecorded step");
+        };
+        assert_eq!(steps.unrecorded("a"), 1);
+        assert_eq!(settled(w).await, None);
+        assert!(steps.is_empty());
     }
 
     #[tokio::test]

@@ -599,7 +599,13 @@ waits instead of executing it, then reports it `cached` and records no row of it
 waiting run is given the result when the owner's row for the step is written to the metadata
 database (by the owner's recorder, within about half a second of the worker's report, or by the
 owner's last write as its run ends), not when the worker reports it; until then the claim stays
-held, so a run that starts between the report and the row waits on it too. A run
+held, so a run that starts between the report and the row waits on it too. The hold is bounded:
+when the owner's recorder has failed to write its rows for 5 s, counted from the start of the
+first write that failed (the time a connection waits on the database's locks), that failed write
+and each one after it end the owner's claims on reported steps that a run is waiting for, without
+a result, and the server says so once for the run on stderr; a reported step nobody waits for
+stays claimed for the row that may still be written. Two runs that each reported a step the other
+waits for therefore end when no row can be written. A run
 that was already going when the step finished and reaches it afterwards takes that result the
 same way (the last 4096 finished steps are kept for this); a run that starts later looks it up
 in the cache. Tasks,
@@ -616,13 +622,18 @@ overlaps the cancelled one's. Conformance: [shared steps](../../python/tests/tes
 cancelled owner had finished is recorded and not computed again),
 [claims](../../crates/barca-service/src/serve/claims.rs),
 [the recorder](../../crates/barca-run/src/persist/persist_tests.rs) (the host is told of a row
-once it is written, and not of a write that failed).
+once it is written, and not of a write that failed; it is told to release the run's steps once
+the writes have failed for the bound, not before). The shared steps tests also run two runs
+that wait on each other's reported steps while no row can be written, a run waiting behind a
+long owner whose writes fail, an owner whose last write fails, and a run submitted between a
+report and its row.
 
 Known gaps against [the approved design](current-state-and-execution.md): cancelling the run that
 owns a shared step stops it, and the waiting run executes it again from the start
 (INV-CANCEL-01 asks that the computation survive). The handoff waits for the owner's row
 (above). Not exercised end to end: a step whose row the owner's last write records, not its
-recorder, and an owner whose last write fails (both unit-tested in the claims). A run that
+recorder (unit-tested in the claims), and a write that fails because the database stays locked
+by another process for 5 s or more (the tests refuse the rows with an index). A run that
 decided a step
 before another run finished it, and leases it after that run's claim ended, takes that run's
 result: a finished step is kept for as long as a run that was going when it finished is still
