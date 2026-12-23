@@ -28,28 +28,154 @@ pub struct ResultRow {
     pub current: bool,
 }
 
+/// The rows a pass reads of `materializations m`: successful, with an artifact that is a file
+/// of its own on this machine (not a place in a pack, not a store location).
+const LOOSE: &str = "m.status = 'success' AND m.artifact_path IS NOT NULL \
+     AND m.artifact_path != '' AND m.artifact_path NOT LIKE '%.pack#%' \
+     AND m.artifact_path NOT LIKE '%://%'";
+
+/// Some keys of an asset, in node id order, and the artifact paths their rows name: what a
+/// pass reads of an asset at a time ([`loose_page`]). A pass that read every row of an asset
+/// to pack what its few seconds allow held 200,000 rows after every command (#655).
+#[derive(Debug, Clone)]
+pub struct Page {
+    /// The paths, as a JSON array.
+    paths: String,
+    /// The node id the page starts after.
+    after: Option<String>,
+    /// The last node id of the page, to start the next one after. `None` once no key is left.
+    pub next: Option<String>,
+}
+
+impl Page {
+    /// The paths, as the JSON array the queries take.
+    pub(crate) fn paths_json(&self) -> String {
+        self.paths.clone()
+    }
+
+    /// Whether `node_id` is in a page before this one.
+    fn before(&self, node_id: &str) -> bool {
+        self.after.as_deref().is_some_and(|after| node_id <= after)
+    }
+}
+
+/// The next page of the keys of `base` with a row `filter` selects (conditions on
+/// `materializations m`, which `join` extends), after the node id `after`: about `limit` rows,
+/// and every row of each key it holds.
+pub(crate) async fn page(
+    conn: &Connection,
+    join: &str,
+    filter: &str,
+    base: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Page, libsql::Error> {
+    let (from, to) = super::materializations::key_range(base);
+    let read = async |lower: &str, low: &str, upper: &str, high: &str, limit: i64| {
+        let mut rows = conn
+            .query(
+                &format!(
+                    "SELECT m.node_id, m.artifact_path FROM materializations m {join} \
+                     WHERE m.node_id {lower} ?1 AND m.node_id {upper} ?2 AND {filter} \
+                     ORDER BY m.node_id, m.id DESC LIMIT ?3"
+                ),
+                libsql::params![low, high, limit],
+            )
+            .await?;
+        let mut out: Vec<(String, String)> = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push((row.get(0)?, row.get(1)?));
+        }
+        Ok::<_, libsql::Error>(out)
+    };
+    let limit = limit.max(1);
+    let mut rows = match after {
+        Some(after) => read(">", after, "<", &to, limit as i64).await?,
+        None => read(">=", &from, "<", &to, limit as i64).await?,
+    };
+    let mut next = None;
+    if rows.len() == limit {
+        // The last key may have rows past the limit: it goes to the next page, whole. A key
+        // that fills a page by itself is read whole here.
+        let last = rows[rows.len() - 1].0.clone();
+        if rows[0].0 == last {
+            rows = read(">=", &last, "<=", &last, i64::MAX).await?;
+        } else {
+            rows.retain(|(node, _)| *node != last);
+        }
+        next = rows.last().map(|(node, _)| node.clone());
+    }
+    let mut paths: Vec<&str> = rows.iter().map(|(_, path)| path.as_str()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(Page {
+        paths: serde_json::to_string(&paths).unwrap_or_else(|_| "[]".to_string()),
+        after: after.map(str::to_string),
+        next,
+    })
+}
+
+/// The condition that keeps the rows at the paths of a page, whose JSON is parameter `?3`.
+pub(crate) const AT_PAGE: &str = "AND m.artifact_path IN (SELECT value FROM json_each(?3))";
+
+/// Drop the rows at a path that a row of a page before `page` names too: the path was read
+/// with that page, with every row that names it.
+pub(crate) fn unread<T>(page: &Page, rows: Vec<T>, of: impl Fn(&T) -> &ResultRow) -> Vec<T> {
+    if page.after.is_none() {
+        return rows;
+    }
+    let read: std::collections::HashSet<String> = rows
+        .iter()
+        .map(&of)
+        .filter(|row| page.before(&row.node_id))
+        .map(|row| row.path.clone())
+        .collect();
+    if read.is_empty() {
+        return rows;
+    }
+    rows.into_iter()
+        .filter(|row| !read.contains(&of(row).path))
+        .collect()
+}
+
+/// The next page of the keys of `base` with a loose result ([`loose_results`]), after the node
+/// id `after`.
+pub async fn loose_page(
+    conn: &Connection,
+    base: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Page, libsql::Error> {
+    page(conn, "", LOOSE, base, after, limit).await
+}
+
 /// Every successful row of the keys of `base` whose artifact is a file of its own on this
 /// machine (not a place in a pack, not a store location), in id order. The rows of results
 /// already packed are not read: an asset of 100,000 packed keys that comes due for its last
-/// thousand costs those thousand.
-pub async fn loose_results(conn: &Connection, base: &str) -> Result<Vec<ResultRow>, libsql::Error> {
+/// thousand costs those thousand. With `page`, the rows at the paths of that page alone, less
+/// the paths an earlier page held: each path is read once, with every row that names it.
+pub async fn loose_results(
+    conn: &Connection,
+    base: &str,
+    page: Option<&Page>,
+) -> Result<Vec<ResultRow>, libsql::Error> {
     let (from, to) = super::materializations::key_range(base);
-    let mut rows = conn
-        .query(
-            "SELECT m.id, m.node_id, m.run_hash, m.artifact_path, \
-             COALESCE(m.artifact_format, ''), COALESCE(m.artifact_size_bytes, 0), \
-             COALESCE(m.created_at, ''), m.evicted_at IS NOT NULL, m.output_hash, \
-             m.id = (SELECT n.id FROM materializations n WHERE n.node_id = m.node_id \
-                     AND n.status = 'success' AND n.artifact_path IS NOT NULL \
-                     ORDER BY n.id DESC LIMIT 1) \
-             FROM materializations m \
-             WHERE m.node_id >= ?1 AND m.node_id < ?2 AND m.status = 'success' \
-             AND m.artifact_path IS NOT NULL AND m.artifact_path != '' \
-             AND m.artifact_path NOT LIKE '%.pack#%' AND m.artifact_path NOT LIKE '%://%' \
-             ORDER BY m.id",
-            [from, to],
-        )
-        .await?;
+    let sql = format!(
+        "SELECT m.id, m.node_id, m.run_hash, m.artifact_path, \
+         COALESCE(m.artifact_format, ''), COALESCE(m.artifact_size_bytes, 0), \
+         COALESCE(m.created_at, ''), m.evicted_at IS NOT NULL, m.output_hash, \
+         m.id = (SELECT n.id FROM materializations n WHERE n.node_id = m.node_id \
+                 AND n.status = 'success' AND n.artifact_path IS NOT NULL \
+                 ORDER BY n.id DESC LIMIT 1) \
+         FROM materializations m \
+         WHERE m.node_id >= ?1 AND m.node_id < ?2 AND {LOOSE} {} \
+         ORDER BY m.id",
+        if page.is_some() { AT_PAGE } else { "" }
+    );
+    let mut rows = match page {
+        Some(page) => conn.query(&sql, [from, to, page.paths_json()]).await?,
+        None => conn.query(&sql, [from, to]).await?,
+    };
     let mut out = Vec::new();
     while let Some(row) = rows.next().await? {
         out.push(ResultRow {
@@ -65,7 +191,35 @@ pub async fn loose_results(conn: &Connection, base: &str) -> Result<Vec<ResultRo
             current: row.get::<i64>(9).unwrap_or(0) != 0,
         });
     }
-    Ok(out)
+    Ok(match page {
+        Some(page) => unread(page, out, |row| row),
+        None => out,
+    })
+}
+
+/// How many rows of the keys of `base` after the node id `after` the `filter` of a scan of
+/// `materializations` selects ([`loose_small_filter`]): what a pass that stopped at `after`
+/// left.
+pub async fn count_after(
+    conn: &Connection,
+    base: &str,
+    after: &str,
+    filter: &str,
+) -> Result<u64, libsql::Error> {
+    let (_, to) = super::materializations::key_range(base);
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT COUNT(*) FROM materializations \
+                 WHERE node_id > ?1 AND node_id < ?2 AND ({filter})"
+            ),
+            [after.to_string(), to],
+        )
+        .await?;
+    Ok(match rows.next().await? {
+        Some(row) => row.get::<i64>(0)?.max(0) as u64,
+        None => 0,
+    })
 }
 
 /// Point every row recorded at `from`, up to the row id `through`, to `to`; returns how many
@@ -262,7 +416,7 @@ mod tests {
         let (_dir, path) = seeded().await;
         let (_db, conn) = db::open_conn(&path).await.unwrap();
         // Not the packed key (k=5), not the one in a store (k=6), not `p.py:ab` or `p.py:a`.
-        let rows = loose_results(&conn, "p.py:a").await.unwrap();
+        let rows = loose_results(&conn, "p.py:a", None).await.unwrap();
         let nodes: Vec<&str> = rows.iter().map(|r| r.node_id.as_str()).collect();
         assert_eq!(
             nodes,
@@ -287,7 +441,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let rows = loose_results(&conn, "p.py:a").await.unwrap();
+        let rows = loose_results(&conn, "p.py:a", None).await.unwrap();
         let current: Vec<(&str, bool)> =
             rows.iter().map(|r| (r.path.as_str(), r.current)).collect();
         assert_eq!(
@@ -320,6 +474,87 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// Every loose row of `base`, read `limit` rows of its keys at a time.
+    async fn paged(conn: &Connection, base: &str, limit: usize) -> (Vec<ResultRow>, usize) {
+        let mut out = Vec::new();
+        let mut after: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let page = loose_page(conn, base, after.as_deref(), limit)
+                .await
+                .unwrap();
+            out.extend(loose_results(conn, base, Some(&page)).await.unwrap());
+            pages += 1;
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return (out, pages),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pages_of_an_asset_hold_each_loose_row_once() {
+        let (_dir, path) = seeded().await;
+        let (_db, conn) = db::open_conn(&path).await.unwrap();
+        // A key with three rows (more than a page of two), and a path two keys name.
+        for (node, hash, artifact) in [
+            ("p.py:a[k=2]", "h10", "art/a/h1/h10.json"),
+            ("p.py:a[k=2]", "h11", "art/a/h1/h11.json"),
+            ("p.py:a[k=4]", "h1", "art/a/h1/h1.json"),
+        ] {
+            conn.execute(
+                "INSERT INTO materializations (node_id, run_hash, artifact_path, \
+                 artifact_format, artifact_size_bytes, status) \
+                 VALUES (?1, ?2, ?3, 'json', 20, 'success')",
+                (node, hash, artifact),
+            )
+            .await
+            .unwrap();
+        }
+        let view = |rows: &[ResultRow]| -> Vec<(i64, String, bool)> {
+            let mut view: Vec<_> = rows
+                .iter()
+                .map(|r| (r.id, r.path.clone(), r.current))
+                .collect();
+            view.sort();
+            view
+        };
+        let whole = loose_results(&conn, "p.py:a", None).await.unwrap();
+        assert_eq!(whole.len(), 7);
+        for limit in [1, 2, 3, 5, 100] {
+            let (rows, pages) = paged(&conn, "p.py:a", limit).await;
+            assert_eq!(view(&rows), view(&whole), "{limit} rows a page");
+            assert_eq!(pages == 1, limit == 100, "{limit} rows a page");
+        }
+        // The path two keys name comes with the first of them, with both rows.
+        let first = loose_page(&conn, "p.py:a", None, 2).await.unwrap();
+        assert_eq!(first.next.as_deref(), Some("p.py:a[k=1]"));
+        let rows = loose_results(&conn, "p.py:a", Some(&first)).await.unwrap();
+        let nodes: Vec<&str> = rows.iter().map(|r| r.node_id.as_str()).collect();
+        assert_eq!(nodes, ["p.py:a[k=1]", "p.py:a[k=4]"]);
+        // A key that fills a page by itself is read whole.
+        let second = loose_page(&conn, "p.py:a", first.next.as_deref(), 2)
+            .await
+            .unwrap();
+        assert_eq!(second.next.as_deref(), Some("p.py:a[k=2]"));
+        let rows = loose_results(&conn, "p.py:a", Some(&second)).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.node_id == "p.py:a[k=2]"));
+    }
+
+    #[tokio::test]
+    async fn the_rows_after_a_key_are_counted_without_being_read() {
+        let (_dir, path) = seeded().await;
+        let (_db, conn) = db::open_conn(&path).await.unwrap();
+        let filter = loose_small_filter(16 * 1024);
+        let count = async |after: &str| count_after(&conn, "p.py:a", after, &filter).await.unwrap();
+        // k=1 and k=2 are small loose results; k=3 is large, k=4 parquet, k=5 packed, k=6 in a
+        // store. `p.py:ab` is another asset.
+        assert_eq!(count("p.py:a[").await, 2);
+        assert_eq!(count("p.py:a[k=1]").await, 1);
+        assert_eq!(count("p.py:a[k=2]").await, 0);
     }
 
     #[tokio::test]

@@ -771,6 +771,62 @@ model's per-key estimates, 4.2 MB the hashes pinned against collection, 4 MB the
 keys. Writing the terminal record then takes about 0.5 kB a step more (199 MB against 150 MB
 at 100,001 steps).
 
+#### The size check and the pack pass after a run (2026-12-23)
+
+The same `seed` case on 0.63.1 (`3e051bfa`) and on the branch that counts the rows of the
+metadata database a chunk at a time in the size check after a command (when `.barca/` is
+under its limit) and reads an asset's loose results a page of keys at a time in the pack
+pass. Apple M4 Max (16 cores, 64 GB), macOS 26.2 on APFS, Python 3.14.3, `cargo build
+--release`, 4 workers (`BARCA_POOL_SIZE=4`), calls of 1,000 keys, projects in a temporary
+directory (a short path: the check on 0.63.1 holds each file's path several times, and a
+project under a path 80 characters longer peaked at 1,498 MiB at 200,000 keys
+instead of 1,401). Other work was
+running on the machine (load 6 to 17), so the wall times are not comparable between rows;
+the peak is the coordinator's `ru_maxrss`, which macOS does not lower when pages are freed.
+One run each unless a range is given.
+
+| Keys (steps) | Build | Cold `get` peak | Refresh (`--refresh-all`) peak |
+|---:|---|---:|---:|
+| 5,000 (10,001) | 0.63.1 | 107 MiB | 99 MiB |
+| 5,000 (10,001) | branch | 95-102 MiB (3 runs) | 99-111 MiB (3 runs) |
+| 20,000 (40,001) | 0.63.1 | 272 MiB | 249 MiB |
+| 20,000 (40,001) | branch | 236 MiB | 248 MiB |
+| 50,000 (100,001) | 0.63.1 | 492 MiB (2 runs) | 342 MiB |
+| 50,000 (100,001) | branch | 365-393 MiB (4 runs) | 359-366 MiB (3 runs) |
+| 200,000 (400,001) | 0.63.1 | 1,401-1,402 MiB (2 runs) | not measured |
+| 200,000 (400,001) | branch | 811-900 MiB (2 runs) | not measured |
+
+From 5,000 to 50,000 keys the cold peak grows by 4.4 KiB a step on 0.63.1 and 3.1-3.3 on the
+branch; from 50,000 to 200,000, by 3.1 and 1.5-1.8. The refresh's peak is reached
+during the run, which is not changed: the builds differ there by less than the branch's own
+cold runs do (28 MiB at 50,000 keys). The refresh of 200,000 keys was not measured: the disk did not
+have room for a second copy of the results beside the first. Memory during the run is not
+changed and grows with the keys: at 200,000 keys on 0.63.1 the run itself reached 630 MiB
+and the check after it added 770 (an instrumented build, one run).
+
+Commands after the cold run, 65 seconds later (the results have settled, so each command's
+pack pass packs for its five seconds):
+
+| Keys | Build | One key changed: peak, wall | Unchanged: peak, wall | Packed by the two |
+|---:|---|---:|---:|---:|
+| 50,000 | 0.63.1 | 167 MiB, 15.1 s | 150 MiB, 6.7 s | 8,194 |
+| 50,000 | branch | 97 MiB, 15.2 s | 91 MiB, 6.9 s | 16,384 |
+| 200,000 | 0.63.1 | 398 MiB, 7.2 s | 385 MiB, 5.4 s | 16,385 |
+| 200,000 | branch | 164-166 MiB, 9.8-27.6 s | 106-107 MiB, 6.6-7.7 s | 8,192-20,480 |
+
+The wall time of these is the pack pass (5 to 11 s of it, with the machine's load), not the
+run, which takes 0.2 to 1.4 s; before the results settle the same commands take 0.1-0.3 s
+and 15-52 MiB at 50,000 keys on both builds. On 0.63.1 an earlier run at 200,000 keys spent its five
+seconds reading the rows and packed nothing (400 MiB, 8.0 s). A pass packs about 4,096
+results in 2 s here, so 400,000 results take thirty to a hundred commands,
+or one `barca gc`.
+
+What the branch still holds for every key after the run: the size of each file under
+`.barca/` by path, and the largest recorded size of each artifact path, while the first
+check of a day counts the rows (about 43 MiB at 50,000 keys, one instrumented run). The rows themselves are held
+20,000 at a time by the check and 16,383 by the pack pass (`most rows held` on the
+`BARCA_TRACE_TIMING` lines), which is what the merge gate's `cold` check counts.
+
 `benchmarks/partition_scaling/bench.sh` (load 10): 2,000 keys cold 0.94 s / 56 MB, warm 0.05 s /
 23 MB; 20,000 keys cold 7.40 s / 424 MB, warm 0.14 s / 95 MB. With half the keys failing: 2,000
 keys 0.87 s, then 0.48 s; 20,000 keys 5.84 s / 389 MB, then 2.12 s / 315 MB.

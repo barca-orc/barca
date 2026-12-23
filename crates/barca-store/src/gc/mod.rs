@@ -1170,7 +1170,8 @@ fn range_cache_leftovers(project: &Project) -> Vec<plan::Leftover> {
 /// recorded size, over the successful rows not evicted ([`scan`]).
 async fn recorded_bytes(db_path: &str) -> Result<u64, BarcaError> {
     let failed = |e| BarcaError::Db(format!("failed to measure the cache: {e}"));
-    let rows = scan(
+    let mut largest: HashMap<String, u64> = HashMap::new();
+    scan_chunks(
         db_path,
         "artifact_path, COALESCE(artifact_size_bytes, 0)",
         "status = 'success' AND artifact_path IS NOT NULL AND evicted_at IS NULL",
@@ -1180,13 +1181,14 @@ async fn recorded_bytes(db_path: &str) -> Result<u64, BarcaError> {
                 row.get::<i64>(2).unwrap_or(0).max(0) as u64,
             ))
         },
+        |rows| {
+            for (path, bytes) in rows {
+                let size = largest.entry(path).or_default();
+                *size = (*size).max(bytes);
+            }
+        },
     )
     .await?;
-    let mut largest: HashMap<String, u64> = HashMap::new();
-    for (path, bytes) in rows {
-        let size = largest.entry(path).or_default();
-        *size = (*size).max(bytes);
-    }
     Ok(largest.values().sum())
 }
 
@@ -1211,15 +1213,29 @@ async fn scan<T>(
     db_path: &str,
     select: &str,
     filter: &str,
-    mut each: impl FnMut(&libsql::Row) -> Result<T, BarcaError>,
+    each: impl FnMut(&libsql::Row) -> Result<T, BarcaError>,
 ) -> Result<Vec<T>, BarcaError> {
+    let mut out = Vec::new();
+    scan_chunks(db_path, select, filter, each, |chunk| out.extend(chunk)).await?;
+    rows_held(out.len());
+    Ok(out)
+}
+
+/// [`scan`], handing each chunk of rows to `chunk` once the lock it was read under is let go,
+/// so that a caller that only folds the rows holds [`SCAN_CHUNK`] of them, not every row (#655).
+async fn scan_chunks<T>(
+    db_path: &str,
+    select: &str,
+    filter: &str,
+    mut each: impl FnMut(&libsql::Row) -> Result<T, BarcaError>,
+    mut chunk: impl FnMut(Vec<T>),
+) -> Result<(), BarcaError> {
     let failed = |e| BarcaError::Db(format!("failed to read {db_path}: {e}"));
     barca_db::db::init_db(db_path).await?;
     let sql = format!(
         "SELECT id, {select} FROM materializations WHERE id > ?1 AND ({filter}) \
          ORDER BY id LIMIT {SCAN_CHUNK}"
     );
-    let mut out = Vec::new();
     // Every row: ids start at 1, but nothing stops a database from holding a 0 or below.
     let mut after = i64::MIN;
     loop {
@@ -1227,16 +1243,18 @@ async fn scan<T>(
             let _g = barca_db::db::db_guard().await;
             let (_db, conn) = barca_db::db::open_conn(db_path).await?;
             let mut rows = conn.query(&sql, [after]).await.map_err(failed)?;
-            let mut read = 0usize;
+            let mut read = Vec::new();
             while let Some(row) = rows.next().await.map_err(failed)? {
                 after = row.get::<i64>(0).map_err(failed)?;
-                out.push(each(&row)?);
-                read += 1;
+                read.push(each(&row)?);
             }
             read
         };
-        if read < SCAN_CHUNK {
-            return Ok(out);
+        let last = read.len() < SCAN_CHUNK;
+        rows_held(read.len());
+        chunk(read);
+        if last {
+            return Ok(());
         }
         tokio::task::yield_now().await;
     }
@@ -1244,6 +1262,20 @@ async fn scan<T>(
 
 /// Rows read under the lock at a time by [`scan`]: tens of milliseconds.
 const SCAN_CHUNK: usize = 20_000;
+
+/// The most rows of `materializations` a check or a pack pass of this process held at once
+/// since it was last asked: `BARCA_TRACE_TIMING` prints it, and the merge gate reads it there
+/// (`scripts/perf-gate.py`, `cold`), because a count does not vary with the machine as peak
+/// memory does (#655).
+static MOST_ROWS_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn rows_held(rows: usize) {
+    MOST_ROWS_HELD.fetch_max(rows, Ordering::Relaxed);
+}
+
+fn most_rows_held() -> usize {
+    MOST_ROWS_HELD.swap(0, Ordering::Relaxed)
+}
 
 /// The fast size: recorded sizes, the small directories, and the last walk's correction.
 async fn estimate(
@@ -1324,10 +1356,23 @@ async fn rows_of(
     env: &EnvDb,
     walked: Option<&HashMap<PathBuf, u64>>,
 ) -> Result<(Vec<plan::Row>, u64), BarcaError> {
+    let mut rows = Vec::new();
+    let recorded = rows_each(project, env, walked, |row| rows.push(row)).await?;
+    rows_held(rows.len());
+    Ok((rows, recorded))
+}
+
+/// [`rows_of`], a row at a time to `each`: a chunk of the scan is held, not every row.
+async fn rows_each(
+    project: &Project,
+    env: &EnvDb,
+    walked: Option<&HashMap<PathBuf, u64>>,
+    mut each: impl FnMut(plan::Row),
+) -> Result<u64, BarcaError> {
     let failed = |e| BarcaError::Db(format!("failed to read {}: {e}", env.db_path));
     let recorded = recorded_bytes(&env.db_path).await?;
     let mirror_root = env.mirror_root();
-    let raw = scan(
+    scan_chunks(
         &env.db_path,
         // The last column: with a store, where this machine packed its copy of the result
         // (`barca_db::db::mirror_packs`), when the copy is the bytes the row records.
@@ -1349,12 +1394,8 @@ async fn rows_of(
                 row.get::<String>(8).ok().filter(|p| !p.is_empty()),
             ))
         },
-    )
-    .await?;
-    let rows = raw
-        .into_iter()
-        .map(
-            |(
+        |raw| {
+            for (
                 id,
                 node_id,
                 run_hash,
@@ -1364,7 +1405,8 @@ async fn rows_of(
                 digest,
                 evicted,
                 mirror_place,
-            )| {
+            ) in raw
+            {
                 let (file, store_held) = local_file(project, env, &recorded, digest);
                 let seen = file
                     .as_ref()
@@ -1423,7 +1465,7 @@ async fn rows_of(
                         )
                     }
                 };
-                plan::Row {
+                each(plan::Row {
                     env: env.env.clone(),
                     id,
                     node_id,
@@ -1436,11 +1478,12 @@ async fn rows_of(
                     created_at,
                     last_read_at,
                     store_held,
-                }
-            },
-        )
-        .collect();
-    Ok((rows, recorded))
+                });
+            }
+        },
+    )
+    .await?;
+    Ok(recorded)
 }
 
 /// The file on this disk that holds the artifact recorded as `recorded`, if barca may delete
@@ -1587,7 +1630,86 @@ async fn unreferenced(
 /// Walk everything and read every environment's rows; remember the correction for
 /// [`estimate`].
 async fn survey(project: &Project, envs: &[EnvDb]) -> Result<Survey, BarcaError> {
-    let walked = walk(project, true);
+    match survey_when(project, envs, |_| true).await? {
+        Surveyed::Full(survey) => Ok(survey),
+        Surveyed::Measured(_) => unreachable!("a survey that asked for its rows"),
+    }
+}
+
+/// What [`survey_when`] found.
+enum Surveyed {
+    /// The walk's totals alone: the rows were counted and let go.
+    Measured(Measured),
+    Full(Survey),
+}
+
+/// A survey without its rows.
+struct Measured {
+    total: u64,
+    backup_bytes: u64,
+    /// [`Survey::empty_dirs`].
+    empty_dirs: Vec<PathBuf>,
+}
+
+/// [`survey`], which keeps the rows and looks for the files no row names only when `plan`
+/// says so, given the walk's totals: both are what an eviction is planned from, and a check
+/// that finds `.barca/` under its limit plans none. It then counts each environment's rows a
+/// chunk at a time ([`rows_each`]) for what it records, the same as a full survey records, and
+/// holds one path for each file, not the five or six a full survey does: the survey at the end
+/// of a first run of 50,000 keys took more memory than the run had (#655).
+async fn survey_when(
+    project: &Project,
+    envs: &[EnvDb],
+    plan: impl FnOnce(&Measured) -> bool,
+) -> Result<Surveyed, BarcaError> {
+    let mut walked = walk(project, true);
+    let measured = Measured {
+        total: walked.other + walked.artifacts,
+        backup_bytes: walked.outside.get(&Held::Backups).copied().unwrap_or(0),
+        empty_dirs: std::mem::take(&mut walked.empty_dirs),
+    };
+    let record = |recorded: u64, pack| {
+        let previous = read_state(project);
+        write_state(
+            project,
+            &State {
+                measurement: Some(Measurement {
+                    size_bytes: measured.total,
+                    backup_bytes: measured.backup_bytes,
+                }),
+                accounting_version: 1,
+                surveyed_at: now_secs(),
+                recorded: BTreeMap::new(),
+                artifact_adjust: walked.artifacts as i64 - recorded as i64,
+                store_checks: previous
+                    .as_ref()
+                    .map(|s| s.store_checks.clone())
+                    .unwrap_or_default(),
+                pack,
+                // Backoff and the last outcome of a trim outlive a survey: `barca gc` and its
+                // dry run survey too.
+                metadata_trim: previous.map(|s| s.metadata_trim).unwrap_or_default(),
+                ..Default::default()
+            },
+        );
+    };
+    if !plan(&measured) {
+        let sizes: HashMap<PathBuf, u64> = std::mem::take(&mut walked.files)
+            .into_iter()
+            .map(|(path, bytes, _)| (project.key(&path), bytes))
+            .collect();
+        let mut recorded = 0u64;
+        let mut pack = BTreeMap::new();
+        for env in envs {
+            let mut count = packs::SurveyCount::of(env);
+            recorded += rows_each(project, env, Some(&sizes), |row| count.add(&row)).await?;
+            if env.packing != Packing::No {
+                pack.insert(env.db_path.clone(), count.count);
+            }
+        }
+        record(recorded, pack);
+        return Ok(Surveyed::Measured(measured));
+    }
     let sizes: HashMap<PathBuf, u64> = walked
         .files
         .iter()
@@ -1600,6 +1722,7 @@ async fn survey(project: &Project, envs: &[EnvDb]) -> Result<Survey, BarcaError>
         rows.extend(env_rows);
         recorded += env_recorded;
     }
+    drop(sizes);
     let (unnamed, unnamed_bytes) = unreferenced(project, &walked.files).await?;
     let moved_aside: u64 = walked.moved_aside.iter().map(|l| l.bytes).sum();
     let mut held = walked.outside.clone();
@@ -1609,43 +1732,20 @@ async fn survey(project: &Project, envs: &[EnvDb]) -> Result<Survey, BarcaError>
         .artifacts
         .saturating_sub(moved_aside)
         .saturating_sub(unnamed_bytes);
-    let previous = read_state(project);
-    write_state(
-        project,
-        &State {
-            measurement: Some(Measurement {
-                size_bytes: walked.other + walked.artifacts,
-                backup_bytes: walked.outside.get(&Held::Backups).copied().unwrap_or(0),
-            }),
-            accounting_version: 1,
-            surveyed_at: now_secs(),
-            recorded: BTreeMap::new(),
-            artifact_adjust: walked.artifacts as i64 - recorded as i64,
-            store_checks: previous
-                .as_ref()
-                .map(|s| s.store_checks.clone())
-                .unwrap_or_default(),
-            pack: packs::count_survey(envs, &rows),
-            // Backoff and the last outcome of a trim outlive a survey: `barca gc` and its dry run
-            // survey too.
-            metadata_trim: previous.map(|s| s.metadata_trim).unwrap_or_default(),
-            ..Default::default()
-        },
-    );
-    let empty_dirs = walked.empty_dirs;
+    record(recorded, packs::count_survey(envs, &rows));
     let mut leftovers = staging_leftovers(project);
     leftovers.extend(walked.moved_aside);
     leftovers.extend(unnamed);
     leftovers.extend(sql_cache_leftovers(project));
     leftovers.extend(range_cache_leftovers(project));
     held.retain(|_, bytes| *bytes > 0);
-    Ok(Survey {
-        total: walked.other + walked.artifacts,
+    Ok(Surveyed::Full(Survey {
+        total: measured.total,
         rows,
         leftovers,
         held,
-        empty_dirs,
-    })
+        empty_dirs: measured.empty_dirs,
+    }))
 }
 
 // ─── Protections ────────────────────────────────────────────────────────────
@@ -2077,10 +2177,11 @@ async fn check_after(
     }
     let started = Instant::now();
     let checked = off_the_event_loop(check(manual, Limits::of(cfg), own, pin)).await;
+    let held = most_rows_held();
     pack_after(cfg, own, pin).await;
     if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
         barca_model::errln!(
-            "[trace] cache size check {:.1}ms",
+            "[trace] cache size check {:.1}ms (most rows held {held})",
             started.elapsed().as_secs_f64() * 1000.0
         );
     }
@@ -2125,11 +2226,13 @@ async fn pack_after(cfg: &ResolvedConfig, own: &Own, pin: Option<&Pin>) {
         return;
     }
     let started = Instant::now();
+    most_rows_held();
     let packed = off_the_event_loop(packs::pack_due(&project, &env, pin.map(|p| p.id))).await;
     if std::env::var_os("BARCA_TRACE_TIMING").is_some() {
         barca_model::errln!(
-            "[trace] pack pass {:.1}ms",
-            started.elapsed().as_secs_f64() * 1000.0
+            "[trace] pack pass {:.1}ms (most rows held {})",
+            started.elapsed().as_secs_f64() * 1000.0,
+            most_rows_held()
         );
     }
     match packed {
@@ -2533,13 +2636,32 @@ async fn check_in(
     let Some(_surveying) = Surveying::start(&project.barca) else {
         return Ok(None);
     };
-    let survey = survey(project, &envs).await?;
+    // What the limit is compared with: everything but the backups and what the metadata DBs
+    // hold past their share.
+    let budget = |total: u64, backup_bytes: u64| {
+        total
+            .saturating_sub(backup_bytes)
+            .saturating_sub(metadata_excess(&envs, allowance))
+    };
+    let mut under = 0;
+    let surveyed = survey_when(project, &envs, |measured| {
+        under = budget(measured.total, measured.backup_bytes);
+        under > limit
+    })
+    .await?;
+    let survey = match surveyed {
+        // Under the limit: nothing is evicted, so nothing is planned.
+        Surveyed::Measured(measured) => {
+            prune_empty_dirs(&measured.empty_dirs);
+            remember(measured.total, limit);
+            checked(project, under, limit);
+            return Ok(None);
+        }
+        Surveyed::Full(survey) => survey,
+    };
     prune_empty_dirs(&survey.empty_dirs);
     let backup_bytes = survey.held.get(&Held::Backups).copied().unwrap_or(0);
-    let budget_bytes = survey
-        .total
-        .saturating_sub(backup_bytes)
-        .saturating_sub(metadata_excess(&envs, allowance));
+    let budget_bytes = budget(survey.total, backup_bytes);
     remember(survey.total, limit);
     if budget_bytes <= limit {
         checked(project, budget_bytes, limit);
