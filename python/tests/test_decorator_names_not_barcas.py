@@ -135,7 +135,7 @@ CASES: dict[str, tuple[str, list[tuple[str, str]]]] = {
     "star_import_after": (
         "from barca import asset, task\nfrom celery_shim import *\n\n\n"
         "@task(bind=True)\ndef t():\n    pass\n",
-        [],
+        None,  # Depends on what `celery_shim` is: asserted separately below.
     ),
     "no_import_of_the_name": (
         "import barca\nfrom barca import asset\n\n\n@task(bind=True)\ndef t():\n    pass\n",
@@ -174,6 +174,33 @@ def test_a_name_bound_by_anything_else_is_not_checked(tmp_path: Path, case: str)
     proc = listed(tmp_path, source)
     assert proc.returncode == 0, proc.stderr
     assert [(n["id"], n["kind"]) for n in json.loads(proc.stdout)["nodes"]] == expected
+
+
+def test_a_star_import_that_binds_the_name_makes_it_somebody_elses(tmp_path: Path) -> None:
+    """`celery_shim` is a project file that defines `task`: the star import rebinds the name,
+    so `@task(bind=True)` is not barca's and is neither a node nor checked."""
+    (tmp_path / "celery_shim.py").write_text(
+        "def task(**options):\n    return lambda fn: fn\n"
+        "raise RuntimeError('reading the file must not import it')\n"
+    )
+    proc = listed(tmp_path, CASES["star_import_after"][0])
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["nodes"] == []
+
+
+def test_a_star_import_that_cannot_be_read_is_an_error_not_a_missing_node(tmp_path: Path) -> None:
+    """`celery_shim` is not a project file, so barca cannot tell what `task` is after the
+    star import. It says so, naming both lines (#1345): up to 0.63.3 the function was left
+    out with no message, as were the file's own nodes below such an import."""
+    proc = listed(tmp_path, CASES["star_import_after"][0])
+    assert proc.returncode == 2, proc.stdout
+    error = json.loads(proc.stderr.strip().splitlines()[-1])
+    assert error["error"] == (
+        "Parse error: pipeline.py:t (line 5): cannot tell whether this decorator is barca's "
+        "@task: `from celery_shim import *` (line 2) comes after the import from barca and "
+        "may bind the name again, and barca cannot read what it binds"
+    )
+    assert "Move the star import above the import from barca" in error["remediation"]
 
 
 def test_a_rebound_helper_is_not_checked(tmp_path: Path) -> None:

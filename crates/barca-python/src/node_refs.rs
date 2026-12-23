@@ -32,6 +32,57 @@ pub(crate) enum Miss {
     NotInModule { module: String, file: String },
 }
 
+/// For a bare name that no file defines: the star import in `file` that may have been meant
+/// to provide it, as a clause to end the error with (`; ...`), or nothing. A star import that
+/// could be read is followed when the file is parsed (`file_names::FileNames`), so a name
+/// that reaches here was not among its names, or the star import could not be read; the file
+/// is read again only on this error path.
+pub(crate) fn star_import_hint(file: &str, name: &str) -> String {
+    use ruff_python_ast::{Stmt, visitor, visitor::Visitor};
+    use ruff_text_size::Ranged;
+    struct Stars(Vec<(usize, String)>);
+    impl<'a> Visitor<'a> for Stars {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                // Another scope: not a binding of the module.
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => return,
+                Stmt::ImportFrom(import)
+                    if import.names.iter().any(|alias| alias.name.as_str() == "*") =>
+                {
+                    let module = format!(
+                        "{}{}",
+                        ".".repeat(import.level as usize),
+                        import.module.as_ref().map_or("", |m| m.as_str())
+                    );
+                    if module != "barca" {
+                        self.0.push((import.range().start().to_usize(), module));
+                    }
+                }
+                _ => {}
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+    }
+    let Ok(source) = std::fs::read_to_string(file) else {
+        return String::new();
+    };
+    let Ok(parsed) = ruff_python_parser::parse_module(&source) else {
+        return String::new();
+    };
+    let mut stars = Stars(Vec::new());
+    visitor::walk_body(&mut stars, &parsed.syntax().body);
+    let Some((offset, module)) = stars.0.first() else {
+        return String::new();
+    };
+    let line = source[..*offset].matches('\n').count() + 1;
+    format!(
+        "; {file} does not define '{name}', and barca did not find it through \
+         `from {module} import *` (line {line}): it follows a star import only into a project \
+         module whose names it can read without running it, and only to a name that module \
+         binds. Import it by name (`from {module} import {name}`)"
+    )
+}
+
 pub(crate) fn norm_path(p: &std::path::Path) -> String {
     barca_model::config::normalize_lexically(p)
         .to_string_lossy()
@@ -206,6 +257,12 @@ impl Resolver {
                 Miss::NotFound => DagError::UnresolvedInput {
                     node: node_id,
                     param: param.to_string(),
+                    hint: match r {
+                        barca_model::model::NodeRef::FunctionName(name) => {
+                            star_import_hint(&node.source_file, name)
+                        }
+                        _ => String::new(),
+                    },
                     upstream,
                 },
                 Miss::Ambiguous(ids) => DagError::AmbiguousInput {

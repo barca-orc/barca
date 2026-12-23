@@ -73,7 +73,7 @@ Rename `input` to `inputs`, or remove it. See `barca docs assets`.
   `TypeError: asset() got an unexpected keyword argument 'after'`.
 - Qualified and aliased top-level Barca imports are checked. Foreign imports and explicit
   rebinding disable recognition of the affected name. A later star import disables it only
-  when the export set is unknown or includes that local name. Namespace reflection retains
+  when it binds that local name to something else; one Barca cannot read is an error. Namespace reflection retains
   conservative discovery but disables argument checks. Argument values are checked next;
   task-body `parallel()` / `parallel_map()` calls are not checked.
 
@@ -125,13 +125,21 @@ Not checked:
   `freshness=`: the value is left unread, as its arguments are. In `inputs=` such a call names
   no step and is an error.
 
-A later `from shared import *` preserves imported Barca names when the project module has
-one literal `__all__` list or tuple of strings, with no other references to `__all__`,
-that does not export those local names.
-Only colliding names lose recognition, including imported aliases and `group`. Barca uses
-the same package and sibling import paths as its workers and reads the source without
-importing it. Missing, computed, conditional or mutated export sets, installed modules and
-namespace reflection remain uncertain; put the Barca import last or use explicit imports.
+A `from shared import *` below the import from barca is read without running it when
+`shared` is a project module that either never mentions `__all__` or sets it once to a
+literal list or tuple of strings, and that uses no star import, `globals()`, `exec` or
+`setattr` itself. The names it binds are its `__all__`, or without one its public top-level
+names. An imported Barca name it does not bind stays Barca's, and so does one it binds to the same
+Barca export; a name it binds to something else loses recognition, including imported aliases
+and `group`. A function or group it binds can be named as an input or a group member, as if
+imported by name. Barca uses the same package and sibling import paths as its workers.
+
+Any other star import below the import from barca (a missing or installed module, a computed,
+conditional or mutated `__all__`, a module with its own star import or namespace reflection)
+is not followed: a decorator whose name it may bind again is an error naming the file, the
+decorator's line and the star import's line (exit 2). Move the star import above the import
+from barca or import the names by name. An input or group member the file does not define
+and no readable star import binds is an error that names the star import.
 Star-import dependency hashing remains conservative.
 
 ## @asset

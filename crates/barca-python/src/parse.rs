@@ -116,7 +116,7 @@ fn fill_lines(nodes: &mut [ExtractedNode], source: &str) {
 pub(crate) fn extract_pipeline(
     source: &str,
     file: &str,
-    star_exports: impl Fn(&ast::StmtImportFrom) -> Option<Vec<String>>,
+    star_exports: impl Fn(&ast::StmtImportFrom) -> Option<crate::decorator_args::StarExports>,
 ) -> Result<(Vec<ExtractedNode>, Vec<crate::groups::Declaration>), barca_model::BarcaError> {
     let parsed = parse_module(source).map_err(|e| {
         barca_model::BarcaError::Parse(
@@ -180,6 +180,38 @@ fn try_extract_function(
     }
 
     let Some(kind) = kind else {
+        // A decorator imported from barca that a later star import may have rebound, when
+        // barca could not read what that star import binds: the function is not left out in
+        // silence (#1345).
+        if let Some((decorator, export, star)) = func.decorator_list.iter().find_map(|d| {
+            let (export, star) = names.barca.node_decorator_shadowed_by_star(&d.expression)?;
+            Some((d, export, star))
+        }) {
+            let line_of =
+                |offset: usize| source[..offset.min(source.len())].matches('\n').count() + 1;
+            let written = source[star.min(source.len())..]
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim();
+            return Err(ParseError::InvalidArguments {
+                file: file_path.to_string(),
+                function: func.name.to_string(),
+                line: line_of(decorator.range().start().to_usize()),
+                message: format!(
+                    "cannot tell whether this decorator is barca's @{export}: `{written}` \
+                     (line {}) comes after the import from barca and may bind the name again, \
+                     and barca cannot read what it binds",
+                    line_of(star)
+                ),
+                fix: "barca reads a star import without running it only from a project module \
+                      that either never mentions `__all__` or sets it once to a literal list, \
+                      and that uses no star import, `globals()`, `exec` or `setattr` itself. \
+                      Move the star import above the import from barca, or import the names \
+                      you use from it by name. See `barca docs assets`."
+                    .to_string(),
+            });
+        }
         return Ok(None);
     };
 

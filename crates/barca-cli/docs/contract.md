@@ -4676,10 +4676,14 @@ are after eviction (`barca docs disk`).
 
 ### Project star-import discovery
 
-A later project star import preserves imported barca bindings absent from its single literal
-`__all__` list/tuple with no other references to `__all__`. Colliding local names lose recognition; unknown, computed, mutated and
-reflective export sets keep the conservative fallback. Source inspection does not import
-user modules. This changes discovery and argument validation, with no new flags or JSON keys.
+A project star import below the import from barca is read without importing the module: its
+names are its single literal `__all__` list/tuple, or the module's public top-level names when
+it never mentions `__all__`. Imported barca bindings it does not bind, or binds to the same
+barca export, are preserved; colliding local names lose recognition; names it binds resolve
+as inputs and group members. A star import barca cannot read (missing or installed module,
+computed or mutated `__all__`, a star import or namespace reflection in the module) makes a
+decorator it may bind again a usage error (exit 2) naming the file and both lines. This
+changes discovery and argument validation, with no new flags or JSON keys.
 
 ### plan (experimental)
 

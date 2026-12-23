@@ -593,11 +593,12 @@ pub(crate) struct PipelineCones<'a> {
 }
 
 impl PipelineCones<'_> {
-    /// Literal project exports, through the worker's import path and shared source cache.
+    /// What a star import of a project module binds, through the worker's import path and
+    /// shared source cache. `None` for a module that is not a project file or cannot be read.
     pub(crate) fn star_exports(
         &self,
         import: &ruff_python_ast::StmtImportFrom,
-    ) -> Option<Vec<String>> {
+    ) -> Option<crate::decorator_args::StarExports> {
         let name = self.module.star_import_module(import)?;
         let module = self.modules.module(&name)?;
         module.star_exports()

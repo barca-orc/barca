@@ -466,6 +466,23 @@ pub struct BarcaNames {
     bound: std::collections::HashSet<String>,
     /// Explicit writes affect the shared module object, regardless of import spelling.
     mutated_exports: std::collections::HashSet<&'static str>,
+    /// Names imported from barca that only a star import barca could not read keeps from
+    /// being barca's: the name, with the export it was imported as and the offset of that
+    /// star import. Filled only when a project resolver was asked ([`Self::with_star_exports`]).
+    shadowed: std::collections::HashMap<String, (&'static str, usize)>,
+    /// The star imports that were read, by the offset of their statement.
+    stars: std::collections::HashMap<usize, StarExports>,
+}
+
+/// What `from m import *` binds, read from the source of `m` without importing it
+/// ([`star_exports`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StarExports {
+    /// The names bound to anything that is not provably a barca export.
+    pub(crate) names: Vec<String>,
+    /// The names bound to a barca export, with the export (`"module"` for barca itself):
+    /// `from barca import asset` in `m` makes `m`'s `asset` barca's.
+    pub(crate) barca: Vec<(String, &'static str)>,
 }
 
 fn exported_names() -> impl Iterator<Item = &'static str> {
@@ -604,6 +621,98 @@ pub(crate) fn literal_star_exports(source: &str) -> Option<Vec<String>> {
             _ => None,
         })
         .collect()
+}
+
+/// What `from <this module> import *` binds, when the source says so without being run: the
+/// names of a literal `__all__` ([`literal_star_exports`]), or, in a module that never
+/// mentions `__all__`, every name bound at module scope that does not start with an
+/// underscore, as Python has it. `None` when it cannot be read: a computed or mutated
+/// `__all__`, namespace reflection (`globals()`, `exec`, `setattr`), or a star import of its
+/// own (what that binds is in another module).
+pub(crate) fn star_exports(source: &str) -> Option<StarExports> {
+    let parsed = ruff_python_parser::parse_module(source).ok()?;
+    let body = &parsed.syntax().body;
+    let barca = BarcaNames::of(body);
+    let listed = match literal_star_exports(source) {
+        Some(listed) => listed,
+        None => {
+            struct Unreadable(bool);
+            impl<'a> Visitor<'a> for Unreadable {
+                fn visit_expr(&mut self, expr: &'a Expr) {
+                    let name = match expr {
+                        Expr::Name(n) => Some(n.id.as_str()),
+                        Expr::Attribute(a) => Some(a.attr.as_str()),
+                        _ => None,
+                    };
+                    if name.is_some_and(|n| {
+                        matches!(
+                            n,
+                            "__all__"
+                                | "globals"
+                                | "locals"
+                                | "vars"
+                                | "exec"
+                                | "eval"
+                                | "__builtins__"
+                                | "__dict__"
+                                | "setattr"
+                                | "delattr"
+                        )
+                    }) || matches!(expr, Expr::StringLiteral(s) if s.value.to_str() == "__all__")
+                    {
+                        self.0 = true;
+                    }
+                    visitor::walk_expr(self, expr);
+                }
+                fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+                    let aliases = match stmt {
+                        ast::Stmt::ImportFrom(i) => &i.names[..],
+                        ast::Stmt::Import(i) => &i.names[..],
+                        _ => &[],
+                    };
+                    if aliases.iter().any(|a| {
+                        matches!(
+                            a.name.as_str(),
+                            "*" | "__all__"
+                                | "globals"
+                                | "locals"
+                                | "vars"
+                                | "exec"
+                                | "eval"
+                                | "setattr"
+                                | "delattr"
+                        ) || a.asname.as_ref().is_some_and(|n| n.as_str() == "__all__")
+                    }) {
+                        self.0 = true;
+                    }
+                    visitor::walk_stmt(self, stmt);
+                }
+            }
+            let mut unreadable = Unreadable(false);
+            visitor::walk_body(&mut unreadable, body);
+            // `__all__` bound by a `def`, a `class`, an `except ... as` or a pattern is a name
+            // bound at module scope like any other: `barca.bound` has it.
+            if unreadable.0 || barca.bound.contains("__all__") {
+                return None;
+            }
+            let mut names: Vec<String> = barca
+                .bound
+                .iter()
+                .filter(|name| !name.starts_with('_'))
+                .cloned()
+                .collect();
+            names.sort_unstable();
+            names
+        }
+    };
+    let mut exports = StarExports::default();
+    for name in listed {
+        match barca.proven.get(&name) {
+            Some(export) => exports.barca.push((name, *export)),
+            None => exports.names.push(name),
+        }
+    }
+    Some(exports)
 }
 
 impl BarcaNames {
@@ -760,13 +869,63 @@ impl BarcaNames {
     }
 
     pub fn of(body: &[ast::Stmt]) -> Self {
-        Self::with_star_exports(body, |_| None)
+        Self::build(body, |_| None, false)
     }
 
     /// A project resolver can prove a star import's finite export set without importing it.
+    /// A name that only a star import the resolver could not read keeps from being barca's
+    /// is remembered ([`Self::shadowed_by_star`]), so that the caller can say so instead of
+    /// leaving a decorated function out in silence (#1345).
     pub(crate) fn with_star_exports(
         body: &[ast::Stmt],
-        exports: impl Fn(&ast::StmtImportFrom) -> Option<Vec<String>>,
+        exports: impl Fn(&ast::StmtImportFrom) -> Option<StarExports>,
+    ) -> Self {
+        Self::build(body, exports, true)
+    }
+
+    /// The export `name` was imported from barca as, and the offset of the star import that
+    /// may have rebound it since: nothing else in the file rebinds it, and barca could not
+    /// read what that star import binds.
+    pub(crate) fn shadowed_by_star(&self, name: &str) -> Option<(&'static str, usize)> {
+        self.shadowed.get(name).copied()
+    }
+
+    /// A decorator that would make a node (`@asset`, `@sensor`, `@task`, bare, called or as
+    /// `barca.asset`) but for a star import barca could not read: the export, and the offset
+    /// of that star import.
+    pub(crate) fn node_decorator_shadowed_by_star(
+        &self,
+        decorator: &Expr,
+    ) -> Option<(&'static str, usize)> {
+        let callee = match decorator {
+            Expr::Call(call) => call.func.as_ref(),
+            other => other,
+        };
+        let (export, star) = match callee {
+            Expr::Name(name) => self.shadowed_by_star(name.id.as_str())?,
+            Expr::Attribute(attribute) => {
+                let Expr::Name(module) = attribute.value.as_ref() else {
+                    return None;
+                };
+                let ("module", star) = self.shadowed_by_star(module.id.as_str())? else {
+                    return None;
+                };
+                (exported(attribute.attr.as_str())?, star)
+            }
+            _ => return None,
+        };
+        matches!(export, "asset" | "sensor" | "task").then_some((export, star))
+    }
+
+    /// What the star import whose statement starts at `offset` binds, when it was read.
+    pub(crate) fn star(&self, offset: usize) -> Option<&StarExports> {
+        self.stars.get(&offset)
+    }
+
+    fn build(
+        body: &[ast::Stmt],
+        exports: impl Fn(&ast::StmtImportFrom) -> Option<StarExports>,
+        remember_shadowed: bool,
     ) -> Self {
         use ast::Stmt;
         use std::collections::{HashMap, HashSet};
@@ -775,6 +934,8 @@ impl BarcaNames {
         let mut top_level_imports: HashSet<usize> = HashSet::new();
         let mut module_aliases = HashSet::new();
         let mut conflicting = HashSet::new();
+        // Star imports whose barca names were recorded as imports of this file.
+        let mut star_bindings: HashSet<usize> = HashSet::new();
         let mut record = |local: String, canonical: &'static str, at: usize| {
             if imported
                 .get(&local)
@@ -820,6 +981,20 @@ impl BarcaNames {
                         }
                     }
                 }
+                // A star import of a module that binds a name to a barca export binds it
+                // here too: `from stages import *` where `stages` has `from barca import
+                // asset`. Only a top-level statement: inside a block it may not run.
+                Stmt::ImportFrom(imp) if imp.names.iter().any(|a| a.name.as_str() == "*") => {
+                    if let Some(read) = exports(imp) {
+                        for (local, export) in &read.barca {
+                            if *export == "module" {
+                                module_aliases.insert(local.clone());
+                            }
+                            record(local.clone(), export, at);
+                        }
+                        star_bindings.insert(at);
+                    }
+                }
                 _ => {}
             }
         }
@@ -833,8 +1008,8 @@ impl BarcaNames {
             /// Inside a `def` or `class`: only `global` reaches the module scope from there.
             nested: usize,
             rebound: HashSet<String>,
-            /// Offsets of `from <not barca> import *`.
-            foreign_stars: Vec<(usize, Option<HashSet<String>>)>,
+            /// Offsets of `from <not barca> import *`, with what each binds when it was read.
+            foreign_stars: Vec<(usize, Option<StarExports>)>,
             reflective_namespace: bool,
         }
         impl<F> Bindings<'_, F> {
@@ -865,7 +1040,7 @@ impl BarcaNames {
                 }
             }
         }
-        impl<'a, F: Fn(&ast::StmtImportFrom) -> Option<Vec<String>>> Visitor<'a> for Bindings<'_, F> {
+        impl<'a, F: Fn(&ast::StmtImportFrom) -> Option<StarExports>> Visitor<'a> for Bindings<'_, F> {
             fn visit_stmt(&mut self, stmt: &'a Stmt) {
                 if let Stmt::ImportFrom(import) = stmt
                     && import.names.iter().any(|alias| {
@@ -931,11 +1106,7 @@ impl BarcaNames {
                         for alias in &imp.names {
                             if alias.name.as_str() == "*" {
                                 if !positive && self.nested == 0 {
-                                    self.foreign_stars.push((
-                                        at,
-                                        (self.exports)(imp)
-                                            .map(|names| names.into_iter().collect()),
-                                    ));
+                                    self.foreign_stars.push((at, (self.exports)(imp)));
                                 }
                             } else if (!positive || exported(alias.name.as_str()).is_none())
                                 && let Some(asname) = &alias.asname
@@ -1031,18 +1202,50 @@ impl BarcaNames {
         bound.extend(bindings.mutated_exports.iter().map(|name| name.to_string()));
         for (_, exports) in &bindings.foreign_stars {
             match exports {
-                Some(names) => bound.extend(names.iter().cloned()),
+                Some(read) => {
+                    bound.extend(read.names.iter().cloned());
+                    bound.extend(read.barca.iter().map(|(name, _)| name.clone()));
+                }
                 None => bound.extend(exported_names().map(str::to_string)),
             }
         }
+        // A later star import that was read rebinds `name` when it binds it to something
+        // else: a name of its own, or a barca export this file did not take as an import
+        // (the star import is inside a block). One that was not read may rebind any name.
+        let rebinds = |name: &str, at: usize, known: bool| {
+            bindings.foreign_stars.iter().find_map(|(star, exports)| {
+                if *star <= at {
+                    return None;
+                }
+                match exports {
+                    None => (!known).then_some(*star),
+                    Some(read) => (known
+                        && (read.names.iter().any(|n| n == name)
+                            || (!star_bindings.contains(star)
+                                && read.barca.iter().any(|(n, _)| n == name))))
+                    .then_some(*star),
+                }
+            })
+        };
+        let mut shadowed = HashMap::new();
         let candidates: HashMap<String, &'static str> = imported
             .iter()
             .filter(|(name, (canonical, at))| {
-                !bindings.mutated_exports.contains(canonical)
-                    && !bindings.rebound.contains(*name)
-                    && !bindings.foreign_stars.iter().any(|(star, exports)| {
-                        star > at && exports.as_ref().is_none_or(|names| names.contains(*name))
-                    })
+                if bindings.mutated_exports.contains(canonical)
+                    || bindings.rebound.contains(*name)
+                    || rebinds(name, *at, true).is_some()
+                {
+                    return false;
+                }
+                match rebinds(name, *at, false) {
+                    Some(star) => {
+                        if remember_shadowed {
+                            shadowed.insert((*name).clone(), (*canonical, star));
+                        }
+                        false
+                    }
+                    None => true,
+                }
             })
             .map(|(name, (canonical, _))| (name.clone(), *canonical))
             .collect();
@@ -1051,11 +1254,18 @@ impl BarcaNames {
         } else {
             candidates.clone()
         };
+        let stars = bindings
+            .foreign_stars
+            .into_iter()
+            .filter_map(|(at, read)| Some((at, read?)))
+            .collect();
         Self {
             proven,
             candidates,
             bound,
             mutated_exports: bindings.mutated_exports,
+            shadowed,
+            stars,
         }
     }
 }
@@ -1129,6 +1339,45 @@ mod tests {
             .join("../..")
             .canonicalize()
             .unwrap()
+    }
+
+    #[test]
+    fn a_modules_star_exports_are_read_or_refused() {
+        let names = |source: &str| star_exports(source).map(|e| e.names);
+        // No `__all__`: the public names bound at module scope.
+        assert_eq!(
+            names("import os\nX = 1\n_hidden = 2\ndef helper():\n    y = 3\n").map(|mut n| {
+                n.sort();
+                n
+            }),
+            Some(vec![
+                "X".to_string(),
+                "helper".to_string(),
+                "os".to_string()
+            ])
+        );
+        assert_eq!(names(""), Some(vec![]));
+        // A literal `__all__` is the whole answer.
+        assert_eq!(
+            names("__all__ = ['a']\na = 1\nb = 2\n"),
+            Some(vec!["a".to_string()])
+        );
+        // What cannot be read without running the module.
+        for source in [
+            "__all__ = [n for n in ('a',)]\n",
+            "__all__ = ['a']\n__all__ += ['b']\n",
+            "from other import *\n",
+            "globals()['a'] = 1\n",
+            "exec('a = 1')\n",
+            "import sys\nsetattr(sys.modules[__name__], 'a', 1)\n",
+        ] {
+            assert_eq!(names(source), None, "{source}");
+        }
+        // A barca export the module passes on is known as barca's; its own `task` is not.
+        let exports =
+            star_exports("from barca import asset\ndef task(f):\n    return f\n").unwrap();
+        assert_eq!(exports.barca, vec![("asset".to_string(), "asset")]);
+        assert!(exports.names.contains(&"task".to_string()));
     }
 
     #[test]

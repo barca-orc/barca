@@ -151,16 +151,35 @@ def test_noncolliding_project_star_import_preserves_nodes_and_groups(tmp_path):
         ("__all__ = ['asset']", ["job"]),
         ("__all__ = ['task']", ["foo"]),
         ("__all__ = ['a']", ["job"]),
-        ("__all__ = ['YEAR']\n__all__.append('asset')", []),
-        ("__all__ = ['YEAR']\n__all__ += ['asset']", []),
-        ("__all__ = make_exports()", []),
-        ("__all__ = ['YEAR']\nif True: __all__ = ['asset']", []),
-        ("__all__ = ['YEAR']\nfrom other import *", []),
-        ("__all__ = ['YEAR']\nfrom builtins import globals as g\ng()['__all__'] = ['asset']", []),
-        ("__all__ = ['YEAR']\nexec('anything')", []),
-        ("__all__ = ['YEAR']\ntry: pass\nexcept Exception as __all__: pass", []),
-        ("__all__ = ['YEAR']\nmatch value:\n    case __all__: pass", []),
-        ("YEAR = 2026", []),
+        # Exports barca cannot read without running the module: an error that names the
+        # star import (#1345), where up to 0.63.3 both functions were left out in silence.
+        ("__all__ = ['YEAR']\n__all__.append('asset')", None),
+        ("__all__ = ['YEAR']\n__all__ += ['asset']", None),
+        ("__all__ = make_exports()", None),
+        ("__all__ = ['YEAR']\nif True: __all__ = ['asset']", None),
+        ("__all__ = ['YEAR']\nfrom other import *", None),
+        ("__all__ = ['YEAR']\nfrom builtins import globals as g\ng()['__all__'] = ['asset']", None),
+        ("__all__ = ['YEAR']\nexec('anything')", None),
+        ("__all__ = ['YEAR']\ntry: pass\nexcept Exception as __all__: pass", None),
+        ("__all__ = ['YEAR']\nmatch value:\n    case __all__: pass", None),
+        ("YEAR = 2026\nexec('anything')", None),
+        ("YEAR = 2026\nglobals()['asset'] = None", None),
+        ("YEAR = 2026\nfrom other import *", None),
+        # No `__all__`: the public names bound at module scope, as Python has it (#1345).
+        ("YEAR = 2026", ["foo", "job"]),
+        ("YEAR = 2026\n_asset = None", ["foo", "job"]),
+        ("YEAR = 2026\ndef asset(fn): return fn", ["job"]),
+        ("YEAR = 2026\nclass task: pass", ["foo"]),
+        ("import os as asset", ["job"]),
+        ("for task in (): pass", ["foo"]),
+        ("if YEAR := 1:\n    asset = None", ["job"]),
+        ("def install():\n    global task\n    task = None", ["foo"]),
+        # A barca export under its own name is the same decorator here.
+        ("from barca import asset, task", ["foo", "job"]),
+        ("import barca\nfrom barca import asset", ["foo", "job"]),
+        ("from barca import task as asset", ["job"]),
+        ("from barca import asset\nasset = None", ["job"]),
+        ("__all__ = ['asset']\nfrom barca import asset", ["foo", "job"]),
     ],
 )
 def test_star_exports_only_invalidate_affected_bindings(tmp_path, exports, expected):
@@ -175,6 +194,12 @@ def test_star_exports_only_invalidate_affected_bindings(tmp_path, exports, expec
         "@task()\ndef job(): return 2\n"
     )
     result = invoke(tmp_path, "list", "pipeline.py", "--json")
+    if expected is None:
+        assert result.returncode == 2, result.stdout
+        error = json.loads(result.stderr.strip().splitlines()[-1])["error"]
+        assert error.startswith("Parse error: pipeline.py:foo (line 3): cannot tell whether"), error
+        assert "`from shared import *` (line 2)" in error
+        return
     assert result.returncode == 0, result.stderr
     assert sorted(n["id"].split(":")[-1] for n in json.loads(result.stdout)["nodes"]) == sorted(
         expected

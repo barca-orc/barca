@@ -5,11 +5,14 @@ pub enum DagError {
     #[error("cycle detected in dependency graph")]
     CycleDetected,
 
-    #[error("input '{param}' on node '{node}' references unknown upstream '{upstream}'")]
+    /// `hint` is empty, or a clause that starts with `; ` (a star import in the file that
+    /// barca did not follow).
+    #[error("input '{param}' on node '{node}' references unknown upstream '{upstream}'{hint}")]
     UnresolvedInput {
         node: String,
         param: String,
         upstream: String,
+        hint: String,
     },
 
     #[error(

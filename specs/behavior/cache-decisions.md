@@ -178,10 +178,11 @@ changes the hash.
 - **Star imports in helper modules.** Consumers of functions, classes, captured constants and
   forwarded exports include the contributing module sources and their static dependencies,
   across multiple and transitive star imports. Conditional star imports are included without
-  selecting a branch. This does not extend decorator discovery beyond its literal-export rules.
+  selecting a branch. This does not extend decorator discovery beyond the modules it reads statically.
 - **Star imports in a pipeline file.** A decorated function in a file with a top-level project
   star import hashes the imported module and its static imports; this holds when discovery
-  proves the module's literal `__all__`.
+  reads the module's exports (a literal `__all__`, or its public top-level names when it never
+  mentions `__all__`).
 - **Unproven decorators.** A decorator not positively bound to a barca import counts in full,
   and a node carrying one counts its whole module source and every dependency of the static
   cone. A walrus assignment to a decorator name anywhere in the module, including a local

@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **A pipeline file with `from module import *` below its import from barca keeps its nodes (#1345).** Such a file lost every decorated function without an error unless the module set a literal `__all__`: `barca get a.py` answered `no @asset, @sensor, or @task functions found`, or ran the other files without it. barca now reads the star import without running it when the module is a project module that never mentions `__all__` (its public top-level names) or sets it once to a literal list or tuple, and that uses no star import, `globals()`, `exec` or `setattr` itself; a function or group the module binds can be named as an input or group member, as if imported by name. A star import it cannot read (a missing or installed module, a computed `__all__`, a module with its own star import) is not followed: a decorator it may bind again is an error naming the file, the decorator's line and the star import's line (exit 2), where the function was dropped before; a star import above the import from barca needs nothing. An input or group member the file does not define and no readable star import binds is an error that names the star import. A module that binds `asset`, `sensor` or `task` to something of its own still takes that name from barca, as Python does. `barca docs assets`.
+
 ## 0.63.3 (2026-12-23)
 
 ### Bug Fixes
