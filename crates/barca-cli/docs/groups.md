@@ -70,4 +70,10 @@ example partway through a checkout update. The file is loaded again when the mod
 appears or changes: by the next request that reads the graph, and with `--watch` when
 the change is seen (`barca docs discovery`).
 
+A member from a pipeline file the server was not started with is read from that file with
+what it depends on, and is then a node of the server's graph: it is listed, and its
+`Schedule(...)` or sensor runs. The other nodes of that file are not loaded until a restart.
+A member whose file is outside the project root is not followed by a server: the group is
+reported as not loaded, and the message says the file is outside the project root.
+
 See also: `barca docs assets`, `barca docs scheduling`.

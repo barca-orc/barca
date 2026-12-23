@@ -9,6 +9,9 @@ use std::sync::{Arc, RwLock};
 /// written by people and editors, rarely twice in a second.
 pub(crate) const SOURCES_SETTLED: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How often one request loads the graph before it gives up on files that keep changing.
+const LOAD_ATTEMPTS: usize = 3;
+
 /// The size, modification time and change time of each source file, in the order of
 /// `ServeConfig::files`. The change time is the one a program cannot set: an edit that keeps
 /// the size and puts the old modification time back (`touch -r`, some sync tools) still
@@ -56,6 +59,13 @@ impl SourceStamp {
     /// within the same instant with the same size, and its stamp would not show it. So a
     /// stamp that recent is not kept: the files are read again next time, until they have
     /// been still for a moment.
+    /// True when a file was modified or changed at `then` or later.
+    fn since(&self, then: std::time::SystemTime) -> bool {
+        self.0
+            .iter()
+            .any(|file| file.modified >= then || file.changed >= then)
+    }
+
     pub fn settled(&self, now: std::time::SystemTime) -> bool {
         self.0.iter().all(|file| {
             [file.modified, file.changed].iter().all(|at| {
@@ -124,6 +134,9 @@ pub struct LoadedSources {
     /// When loading began. The files in `read` are known only once it ended, so one written
     /// since may have been read before the write.
     began: std::time::SystemTime,
+    /// One of the files in `read` changed while this graph was being loaded
+    /// ([`changed_during`]), in each of the attempts: it is served once and never kept.
+    changed_during: bool,
     dag: Arc<barca_service::dag::Dag>,
 }
 
@@ -138,6 +151,7 @@ impl LoadedSources {
     /// for a moment when loading began.
     fn in_force(&self, stamp: &[Option<SourceStamp>]) -> bool {
         self.stamp == stamp
+            && !self.changed_during
             && self.read == self.read_now()
             && self.read.iter().flatten().all(|s| s.settled(self.began))
     }
@@ -149,6 +163,33 @@ fn read_stamp(dag: &barca_service::dag::Dag) -> Vec<Option<SourceStamp>> {
         .iter()
         .map(|path| SourceStamp::of(&[path.display().to_string()]))
         .collect()
+}
+
+/// True when a file `dag` was loaded from changed after loading `began`: `read` is their state
+/// once loading ended. The files are known only then, so there is no state from before to
+/// compare with, as there is for the configured files. Instead:
+///
+/// - a file that loading read and that is not there now was deleted meanwhile. A missing file
+///   has no state, so without what loading saw (`Dag::files_missing`) a file deleted during
+///   the load would look like one that was never there, and the graph that still holds its
+///   nodes would stay in force;
+/// - a file that is there and was written or put in place since `began` may have been read
+///   before that, or was looked for and not found.
+///
+/// A file that loading could not read and that has been there all along (not UTF-8, no
+/// permission) is neither, however often it is loaded.
+fn changed_during(
+    dag: &barca_service::dag::Dag,
+    read: &[Option<SourceStamp>],
+    began: std::time::SystemTime,
+) -> bool {
+    dag.files_read
+        .iter()
+        .zip(read)
+        .any(|(path, now)| match now {
+            None => !dag.files_missing.contains(path),
+            Some(now) => now.since(began),
+        })
 }
 
 /// The loaded graph of one server, and what did not load.
@@ -279,7 +320,7 @@ impl Sources {
         {
             return Ok(current.dag.clone());
         }
-        for _ in 0..3 {
+        for attempt in 0..LOAD_ATTEMPTS {
             let before = self.source_stamp();
             let began = std::time::SystemTime::now();
             let barca_service::submitted::Combined { dag, errors, .. } =
@@ -292,6 +333,14 @@ impl Sources {
                 )
                 .await?;
             if before != self.source_stamp() {
+                continue;
+            }
+            // The same for the files this load followed to, which it names only now. They
+            // are not the files the server was told to serve, so when they do not stay still
+            // the last graph is served, and loaded again by the next request.
+            let read = read_stamp(&dag);
+            let changed_during = changed_during(&dag, &read, began);
+            if changed_during && attempt + 1 < LOAD_ATTEMPTS {
                 continue;
             }
             {
@@ -315,8 +364,9 @@ impl Sources {
             let dag = Arc::new(dag);
             *loaded = Some(LoadedSources {
                 stamp: before,
-                read: read_stamp(&dag),
+                read,
                 began,
+                changed_during,
                 dag: dag.clone(),
             });
             return Ok(dag);
@@ -324,5 +374,125 @@ impl Sources {
         Err(barca_service::BarcaError::Usage(
             "source files changed during loading; retry after the edit completes".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod followed_tests {
+    use super::{LoadedSources, SourceStamp, changed_during, read_stamp};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    /// A graph loaded from `read`, of which `missing` were not there when it was loaded.
+    fn dag(read: &[&Path], missing: &[&Path]) -> barca_service::dag::Dag {
+        let mut dag = barca_service::dag::Dag::from_parts(Default::default()).unwrap();
+        dag.files_read = read.iter().map(PathBuf::from).collect();
+        dag.files_missing = missing.iter().map(PathBuf::from).collect();
+        dag
+    }
+
+    /// A moment later than every write so far, on a filesystem whose times are a few
+    /// milliseconds coarse.
+    fn later() -> SystemTime {
+        std::thread::sleep(Duration::from_millis(30));
+        SystemTime::now()
+    }
+
+    /// The defect: a file that was read and then deleted while the load went on has no state
+    /// afterwards, the same as one that was never there. What the load saw tells them apart.
+    #[test]
+    fn a_file_deleted_while_the_graph_loads_is_a_change_and_one_never_there_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, gone) = (dir.path().join("b.py"), dir.path().join("gone.py"));
+        std::fs::write(&b, "x = 1\n").unwrap();
+        let loaded = dag(&[&b, &gone], &[&gone]);
+        let began = later();
+        assert!(!changed_during(&loaded, &read_stamp(&loaded), began));
+
+        std::fs::remove_file(&b).unwrap();
+        let read = read_stamp(&loaded);
+        assert_eq!(read, vec![None, None], "neither has a state now");
+        assert!(changed_during(&loaded, &read, began), "b.py was read");
+        // Had the load found no file at b.py either, nothing changed.
+        let never = dag(&[&b, &gone], &[&b, &gone]);
+        assert!(!changed_during(&never, &read, began));
+    }
+
+    /// The mirror cases: a file written, or one put where a module was looked for and not
+    /// found, after loading began. A file loading could not read that has been there all
+    /// along is not a change, or every load would be thrown away.
+    #[test]
+    fn a_file_written_or_appearing_while_the_graph_loads_is_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, gone, unread) = (
+            dir.path().join("b.py"),
+            dir.path().join("gone.py"),
+            dir.path().join("unread.py"),
+        );
+        std::fs::write(&b, "x = 1\n").unwrap();
+        std::fs::write(&unread, [0xff, 0xfe]).unwrap();
+        let loaded = dag(&[&b, &gone, &unread], &[&gone, &unread]);
+        let began = later();
+        assert!(!changed_during(&loaded, &read_stamp(&loaded), began));
+
+        std::fs::write(&b, "x = 2\n").unwrap();
+        assert!(changed_during(&loaded, &read_stamp(&loaded), began));
+        let began = later();
+        assert!(!changed_during(&loaded, &read_stamp(&loaded), began));
+
+        std::fs::write(&gone, "x = 1\n").unwrap();
+        assert!(changed_during(&loaded, &read_stamp(&loaded), began));
+        // Moved into place with its old times: the change time still says when.
+        let began = later();
+        std::fs::rename(&gone, dir.path().join("moved.py")).unwrap();
+        std::fs::rename(dir.path().join("moved.py"), &gone).unwrap();
+        assert!(changed_during(&loaded, &read_stamp(&loaded), began));
+    }
+
+    /// A kept graph is in force while the configured files and every file it was read from
+    /// are as they were, and the latter had been still when loading began.
+    #[test]
+    fn a_graph_is_in_force_until_a_file_it_was_read_from_changes_appears_or_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, gone) = (dir.path().join("b.py"), dir.path().join("gone.py"));
+        std::fs::write(&b, "x = 1\n").unwrap();
+        let configured = vec![SourceStamp::of(&[b.display().to_string()])];
+        let kept = |began: SystemTime, changed_during: bool| {
+            let dag = Arc::new(dag(&[&b, &gone], &[&gone]));
+            LoadedSources {
+                stamp: configured.clone(),
+                read: read_stamp(&dag),
+                began,
+                changed_during,
+                dag,
+            }
+        };
+        // As if loading began once the files had been still for a while.
+        let still = SystemTime::now() + Duration::from_secs(10);
+        let loaded = kept(still, false);
+        assert!(loaded.in_force(&configured));
+        assert!(!loaded.in_force(&[None]), "a configured file changed");
+        assert!(
+            !kept(SystemTime::now(), false).in_force(&configured),
+            "b.py was written a moment before loading began: it may be written again unseen"
+        );
+        assert!(
+            !kept(still, true).in_force(&configured),
+            "a graph whose files changed while it loaded is never kept"
+        );
+
+        // A looked-for module appears (the issue), and goes again.
+        std::fs::write(&gone, "x = 1\n").unwrap();
+        assert!(!loaded.in_force(&configured));
+        std::fs::remove_file(&gone).unwrap();
+        assert!(loaded.in_force(&configured));
+        // A file that was read changes, and is deleted.
+        std::fs::write(&b, "x = 22\n").unwrap();
+        assert!(!loaded.in_force(&configured));
+        let rewritten = kept(still, false);
+        assert!(rewritten.in_force(&configured));
+        std::fs::remove_file(&b).unwrap();
+        assert!(!rewritten.in_force(&configured));
     }
 }

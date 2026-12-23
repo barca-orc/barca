@@ -1,6 +1,8 @@
 """A served file is loaded again when a file its load depended on changes or appears (#1334)."""
 
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -250,3 +252,233 @@ def test_a_group_file_named_alone_brings_its_members_files_along(project):
         "pipeline/combos.py:seed",
         MEMBER,
     }
+
+
+def test_a_node_reached_by_following_is_scheduled_and_its_file_s_other_nodes_are_not_loaded(
+    project,
+):
+    """What following means: the node a served file takes as an input is a node of the
+    server's graph like any other, so it is listed and its schedule runs. The other nodes of
+    its file are not loaded, scheduled or not."""
+    (project / "pipeline" / "down.py").write_text(DOWN)
+    (project / "pipeline" / "combos.py").write_text(
+        "from barca import asset, Schedule\n\n"
+        '@asset(freshness=Schedule("0 0 1 1 *"))\ndef combos(): return 2\n\n'
+        '@asset(freshness=Schedule("0 0 1 1 *"))\ndef sibling(): return 3\n'
+    )
+    env = clean_env(BARCA_POOL_SIZE="2")
+    with Serve(project, files=("pipeline/down.py",), env=env) as server:
+        assert errors(server) == []
+        assert nodes(server) == {"pipeline/down.py:down", MEMBER}
+        assert [job["id"] for job in server.get("/schedule")] == [MEMBER]
+        assert server.request("POST", "/get/sibling")[0] == 404
+
+
+def gated(gate, file="pipeline/combos.py") -> str:
+    """`pipeline/down.py` with partition keys whose evaluation, which is part of loading the
+    graph, says that it started (`gate/started`), waits for `gate/go` and counts itself in
+    `gate/loads`. The input's file has been read by then. The input is named with
+    `asset_ref`, so the module imports, and the keys evaluate, whether that file is there or
+    not."""
+    return (
+        "import pathlib, time\n"
+        "from barca import asset, asset_ref, partitions\n\n"
+        f"GATE = pathlib.Path({str(gate)!r})\n\n"
+        "def keys():\n"
+        "    with (GATE / 'loads').open('a') as loads:\n"
+        "        loads.write('load\\n')\n"
+        "    (GATE / 'started').touch()\n"
+        "    deadline = time.monotonic() + 60\n"
+        "    while not (GATE / 'go').exists() and time.monotonic() < deadline:\n"
+        "        time.sleep(0.01)\n"
+        "    return ['k']\n\n"
+        "@asset(partitions={'key': partitions(keys())})\n"
+        "def parts(key): return key\n\n"
+        f"@asset(inputs={{'value': asset_ref('{file}:combos')}})\n"
+        "def down(value): return value + 1\n"
+    )
+
+
+@pytest.fixture
+def gate(tmp_path_factory):
+    gate = tmp_path_factory.mktemp("gate")
+    (gate / "go").touch()
+    return gate
+
+
+OTHER = "from barca import asset\n\n@asset()\ndef other(): return 2\n"
+ALL = {"pipeline/down.py:down", "pipeline/down.py:parts", MEMBER}
+WITHOUT = {"pipeline/down.py:parts"}
+
+
+@pytest.mark.parametrize(
+    "before, during, expected",
+    [(COMBOS, None, WITHOUT), (COMBOS, OTHER, WITHOUT), (None, COMBOS, ALL)],
+    ids=["deleted", "rewritten", "appears"],
+)
+def test_a_followed_file_that_changes_while_the_graph_loads_is_loaded_again(
+    project, gate, before, during, expected
+):
+    """A file the load followed to is deleted, rewritten or created while that load is still
+    running (it has read the file and is evaluating partition keys). The request that was
+    loading answers with the files as they are now, as it does for a file the server was
+    started with, and so does every request after it. A deleted file used to leave the graph
+    that still held its nodes in force until something else changed."""
+    combos = project / "pipeline" / "combos.py"
+    if before is not None:
+        combos.write_text(before)
+    down = project / "pipeline" / "down.py"
+    down.write_text(gated(gate))
+    with start(project, files=("pipeline/down.py",)) as server:
+        assert nodes(server) == (ALL if before is not None else WITHOUT)
+        # The next request loads (a served file changed) and stops in the key evaluation.
+        (gate / "go").unlink()
+        (gate / "started").unlink()
+        down.write_text(gated(gate) + "\n# edited\n")
+        with ThreadPoolExecutor(1) as pool:
+            loading = pool.submit(nodes, server)
+            try:
+                wait_until((gate / "started").exists, "the load to reach the keys")
+                if during is None:
+                    combos.unlink()
+                else:
+                    combos.write_text(during)
+            finally:
+                (gate / "go").touch()
+            assert loading.result(timeout=QUICK) == expected
+        assert nodes(server) == expected
+        affected = [e["affected_nodes"] for e in errors(server)]
+        assert affected == ([] if expected == ALL else [["pipeline/down.py:down"]])
+        code = server.request("POST", "/get/down")[0]
+        assert code == (200 if expected == ALL else 404)
+
+
+def test_watch_reloads_for_the_files_the_graph_was_read_from_and_not_for_their_neighbours(
+    project, gate
+):
+    """`--watch` watches the directory of each file the graph was read from, and a directory
+    reports every file in it. A write to a `.py` file there that the graph does not depend on
+    loads nothing; a module appearing where an input was looked for, and a later write to it,
+    load the graph without a request."""
+    lib = project / "lib"
+    lib.mkdir()
+    (lib / "scratch.py").write_text("x = 0\n")
+    (project / "scratch.py").write_text("x = 0\n")
+    (project / "pipeline" / "down.py").write_text(gated(gate, "lib/combos.py"))
+
+    def loads() -> int:
+        return len((gate / "loads").read_text().splitlines())
+
+    def polled() -> int:
+        server.get("/state")
+        return loads()
+
+    def quiet() -> bool:
+        """Two polls in a row that loaded nothing: the graph is kept (its files have been
+        still for a moment)."""
+        count = polled()
+        return polled() == count and loads() == count
+
+    with start(project, "--watch", files=("pipeline/down.py",)) as server:
+        assert [e["affected_nodes"] for e in errors(server)] == [["pipeline/down.py:down"]]
+        wait_until(quiet, "the graph to be kept")
+        count = loads()
+        # Unrelated files in the two directories watched for a path that was looked for.
+        deadline = time.monotonic() + 2
+        i = 0
+        while time.monotonic() < deadline:
+            i += 1
+            (lib / "scratch.py").write_text(f"x = {i}\n")
+            (project / "scratch.py").write_text(f"x = {i}\n")
+            assert polled() == count, "an unrelated write loaded the graph again"
+            time.sleep(0.05)
+        # The module that was looked for appears: `GET /health` starts no load.
+        (lib / "combos.py").write_text(COMBOS)
+        wait_until(lambda: watched_errors(server) == [], "the watcher to load the asset")
+        assert MEMBER.replace("pipeline", "lib") in nodes(server)
+        wait_until(quiet, "the graph to be kept")
+        # A write to it loads again, with no request made.
+        count = loads()
+        (lib / "combos.py").write_text(COMBOS.replace("return 2", "return 40"))
+        wait_until(lambda: loads() > count, "the watcher to load the edit")
+        assert value_of(server, "down") == (200, 41)
+
+
+@pytest.mark.parametrize(
+    "file, reference",
+    [
+        ("down.py", "asset_ref('../outside/x.py:up')"),
+        ("down.py", "asset_ref('{outside}/x.py:up')"),
+        ("pkg/down.py", "up"),
+    ],
+    ids=["dotdot", "absolute", "relative-import"],
+)
+def test_a_server_does_not_follow_an_input_to_a_file_outside_its_project_root(
+    tmp_path, file, reference
+):
+    """A reference that leads outside the project root is not followed by a server, which
+    reports the input as not loaded and says why; nothing from outside is listed, scheduled
+    or run. A one-shot command follows it, as before."""
+    root, outside = tmp_path / "project", tmp_path / "outside"
+    (root / "pkg").mkdir(parents=True)
+    outside.mkdir()
+    (root / "barca.toml").write_text("")
+    (root / "pkg" / "__init__.py").write_text("")
+    (outside / "x.py").write_text(
+        "from barca import asset, Schedule\n\n"
+        '@asset(freshness=Schedule("0 0 1 1 *"))\ndef up(): return 1\n'
+    )
+    relative = "from ...outside.x import up\n" if reference == "up" else ""
+    (root / file).write_text(
+        "from barca import asset, asset_ref\n"
+        f"{relative}\n"
+        f"@asset(inputs={{'value': {reference.format(outside=outside)}}})\n"
+        "def down(value): return value\n"
+    )
+    env = clean_env(BARCA_POOL_SIZE="2")
+    with Serve(root, files=(file,), env=env) as server:
+        (failed,) = errors(server)
+        assert failed["affected_nodes"] == [f"{file}:down"]
+        assert "is outside the project root" in failed["error"], failed
+        assert "x.py" in failed["error"]
+        assert nodes(server) == set()
+        assert server.get("/schedule") == []
+        # A run request is checked against the files read as a one-shot command reads them,
+        # so one that names the node is accepted. The run has no such node and runs nothing.
+        code, handle = server.request("POST", "/get/up")
+        if code == 200:
+
+            def finished():
+                run = server.get(f"/status/{handle['run_id']}")["run"]
+                return run if run["status"] in {"success", "failed", "cancelled"} else None
+
+            run = wait_until(finished, "run completion")
+            assert run["status"] == "failed" and run["steps_executed"] == 0, run
+            assert "Asset 'up' not found" in run["error"], run
+        else:
+            assert code == 404, handle
+    listed = barca(root, "list", file, "--json", "--local", timeout=QUICK)
+    assert listed.returncode == 0, listed.stderr
+    ids = sorted(n["id"].rpartition(":")[2] for n in json.loads(listed.stdout)["nodes"])
+    assert ids == ["down", "up"]
+
+
+def test_a_server_does_not_follow_a_group_member_to_a_file_outside_its_project_root(tmp_path):
+    """The same for a group's member: the group is not loaded, and its message says why."""
+    root, outside = tmp_path / "project", tmp_path / "outside"
+    (root / "pkg").mkdir(parents=True)
+    outside.mkdir()
+    (root / "barca.toml").write_text("")
+    (root / "pkg" / "__init__.py").write_text("")
+    (outside / "x.py").write_text("from barca import asset\n\n@asset()\ndef up(): return 1\n")
+    (root / "pkg" / "groups.py").write_text(
+        "from barca import asset, group\nfrom ...outside.x import up\n\n"
+        "@asset()\ndef own(): return 0\n\n"
+        'group("G", members=[own, up], output=own)\n'
+    )
+    with start(root, files=("pkg/groups.py",)) as server:
+        (failed,) = errors(server)
+        assert failed["file"] == "pkg/groups.py"
+        assert "unknown or ambiguous member up (from ...outside.x)" in failed["error"]
+        assert "'../outside/x.py' is outside the project root" in failed["error"], failed
+        assert nodes(server) == {"pkg/groups.py:own"} and groups(server) == []

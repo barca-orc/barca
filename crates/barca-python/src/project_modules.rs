@@ -550,9 +550,15 @@ impl ProjectCones {
         self.files.read.borrow().clone()
     }
 
-    /// Every path looked up while loading, whether a file was there or not, sorted.
-    pub(crate) fn paths_probed(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = self.files.sources.borrow().keys().cloned().collect();
+    /// Every path looked up while loading, sorted, each with whether a file was read there.
+    pub(crate) fn paths_probed(&self) -> Vec<(PathBuf, bool)> {
+        let mut paths: Vec<(PathBuf, bool)> = self
+            .files
+            .sources
+            .borrow()
+            .iter()
+            .map(|(path, source)| (path.clone(), source.is_some()))
+            .collect();
         paths.sort();
         paths
     }

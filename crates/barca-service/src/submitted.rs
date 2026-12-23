@@ -124,7 +124,7 @@ impl Project<'_> {
             .collect();
         let (host, external, errors) =
             build_host_dag_until(self.files, supplied.clone(), self.python, until).await?;
-        let files_read = host.files_read.clone();
+        let (files_read, files_missing) = (host.files_read.clone(), host.files_missing.clone());
         let sources = documents
             .values()
             .map(|d| DocumentSource::parse(&d.text))
@@ -139,6 +139,7 @@ impl Project<'_> {
         )
         .map_err(|e| BarcaError::Usage(format!("graph document: {e}")))?;
         dag.files_read = files_read;
+        dag.files_missing = files_missing;
         if !supplied.is_empty() {
             self.bind(&mut dag, &supplied)?;
         }
@@ -155,8 +156,12 @@ impl Project<'_> {
             .map(|f| normal(f))
             .collect();
         let (offered, problems) = operations(&self.cfg.project_root, &listed);
-        dag.files_read
-            .extend(listed.iter().map(|f| self.cfg.project_root.join(f)));
+        for file in listed.iter().map(|f| self.cfg.project_root.join(f)) {
+            if !file.is_file() {
+                dag.files_missing.push(file.clone());
+            }
+            dag.files_read.push(file);
+        }
         for node in dag.graph.node_weights_mut() {
             if !submitted.contains(&node.id) {
                 continue;

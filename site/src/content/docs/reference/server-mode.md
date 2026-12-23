@@ -68,7 +68,9 @@ barca gc --local --dry-run        # this process measures and plans the eviction
 What that means for `get` and `run`:
 
 - **The server runs its deployed files**, the ones it loaded when it started (or reloaded with
-  `--watch`), not an edit it has not loaded. A command that names no file uses all of them; a
+  `--watch`), not an edit it has not loaded. A node one of them takes as an input or names in
+  a group is deployed with it, from whichever file under the project root defines it; that
+  file's other nodes are not ([Discovery](/reference/discovery/)). A command that names no file uses all of them; a
   file the server did not deploy is a usage error listing the deployed files. To run an edit
   the server has not loaded, pass `--local`.
 - Work requiring execution waits for a run slot (`barca queue`), and Ctrl-C cancels it on the

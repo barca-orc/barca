@@ -434,7 +434,10 @@ client or shell started the run.
   `GET /runs/{run_id}` and the `barca.run` span.
 - **New files and edits.** A run reads the source again each time, so an edit to a function
   takes effect at the next tick. A changed cron expression or a new scheduled node needs a
-  restart, or `--watch`. A file added after startup needs a restart either way.
+  restart, or `--watch`. A file added after startup needs a restart either way, except for
+  a node a loaded file takes as an input or names in a group: that node is read from the
+  new file and scheduled, and the file's other nodes are not
+  ([Discovery](/reference/discovery/)).
 - **Remote stores.** With a remote store configured, `barca serve` uploads artifacts and backs
   its metadata DB up every minute it changed; see
   [Deploying](/deploying/#with-a-remote-store).
