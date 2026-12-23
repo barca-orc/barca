@@ -90,7 +90,10 @@ read each other are prepared and loaded together, and the coordinator starts eac
 each key of a partitioned step, as soon as its own inputs are done. The planner puts the node
 in a later phase than its upstream when preparing the node reads that upstream's result:
 
-- it takes its keys from that upstream (`partitions_from`): the keys are read from its output;
+- it takes its keys from that upstream (`partitions_from`): the keys are read from its output.
+  A key that a list source repeats, or that a `partitions([...])` list repeats, is one key at
+  its first position (a number and its text are the same key), so a step never has two
+  items for one key (#1342; `python/tests/test_repeated_partition_keys.py`);
 - it collects it (`collect()`): the fan-in is handed every key of the upstream;
 - it reads a sensor, a `Manual` asset or a `cutoff=True` asset: that output is part of the
   reader's run hash;
@@ -538,6 +541,16 @@ earliest phase (`failed_node`), whichever happened first. Cancellation
 stops run-owned work and persists completed progress. Restart follows durable queue and
 owner-diagnosis rules; it does not establish exactly-once external side effects. The completion
 and lifecycle rules below define the precise existing behavior.
+
+A run does not wait for what cannot arrive (#1342). When steps remain and none is ready,
+leased, waiting for a retry or for another run's claim, and no worker is starting or suspended
+and the run is not waiting for shared capacity, no event can make a step ready: the run ends
+with an internal error (exit 3) that counts the steps. A run whose loop ends, with no failure,
+cancellation or stop, while keys registered for preparation were never handed over ends the
+same way, naming their nodes, instead of reporting success. Both are defects in barca when
+they happen; the checks exist so that such a defect is an error and not a hang or a silent
+partial run. Conformance: `a_wait_that_no_event_can_end_is_an_error`,
+`a_wait_for_a_leased_step_is_not_an_error`.
 
 ## Acceptance and evidence
 

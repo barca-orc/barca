@@ -484,3 +484,21 @@ fn task_helpers_resolve_aliases_without_local_shadowing() {
         assert!(nodes[0].parallel_calls.is_empty(), "{body}");
     }
 }
+
+/// A literal key list that repeats a key declares it once, at its first position (#1342).
+/// `1` and `"1"` are the same key: an integer is a key in its decimal form.
+#[test]
+fn a_literal_key_list_declares_a_repeated_key_once() {
+    let source = "from barca import asset, partitions\n@asset(partitions={\"k\": partitions([\"b\", \"a\", \"b\", 1, \"1\", \"a\"])})\ndef f(k): return k\n";
+    let nodes = extract_nodes(source, "pipeline.py").unwrap();
+    assert_eq!(
+        nodes[0].partitions["k"],
+        PartitionSpec::Static {
+            values: vec![
+                PartitionValue::Str("b".into()),
+                PartitionValue::Str("a".into()),
+                PartitionValue::Int(1),
+            ]
+        }
+    );
+}
