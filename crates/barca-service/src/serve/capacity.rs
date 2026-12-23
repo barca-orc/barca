@@ -850,4 +850,6 @@ impl SharedCapacity {
 }
 
 #[cfg(test)]
+mod stall_tests;
+#[cfg(test)]
 mod tests;
