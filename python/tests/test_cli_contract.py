@@ -763,9 +763,17 @@ def runs(tmp_path_factory) -> dict:
         if line.startswith("[barca] "):
             agent.add(normalize_agent_line(line))
     for line in retried.stderr.splitlines():
-        if line.startswith(("[barca] uploading ", "[barca] uploaded ")) and "pending" in line:
+        # What a run took from an earlier one (#1323): the line when it starts, the wait at
+        # its end, which counts them, and what became of them.
+        if line.startswith(("[barca] uploading ", "[barca] uploaded ")) and (
+            "pending" in line or "earlier run" in line
+        ):
             line = line.replace(str(upload_case / "store"), "<store>")
             line = re.sub(r"(uploading|uploaded) \d+ pending", r"\1 <n> pending", line)
+            line = re.sub(r"earlier run \([^)]*\)", "earlier run (<size>)", line)
+            line = re.sub(r"uploading \d+ artifacts", "uploading <n> artifacts", line)
+            line = re.sub(r"\d+ of them from", "<n> of them from", line)
+            line = re.sub(r"confirmation of \d+ \([^)]*\)", "confirmation of <n> (<size>)", line)
             agent.add(normalize_agent_line(line))
     for argv in AGENT_RUNS:
         proc = barca(argv)

@@ -558,8 +558,8 @@ impl Ledger {
     }
 
     /// Post the held runs with a result at one of `store_paths`, whose pending uploads a retry
-    /// has just settled (#507), after the retry and before this command's own steps are
-    /// decided.
+    /// has just settled (#507): before this command's own steps are decided for the results
+    /// of nodes it plans, and when it ends for the ones it uploaded beside its steps.
     pub async fn post_uploaded(
         &self,
         cfg: &barca_model::config::ResolvedConfig,

@@ -3,7 +3,8 @@
 //! When every step of a run succeeded and only an upload failed, the run is a success: its
 //! rows are recorded with their store locations as usual, and each upload that did not reach
 //! the store is kept here. `barca status` shows those nodes `unsynced` (`local_only`), and the
-//! next command that opens the artifact store uploads them before its own work.
+//! next command that opens the artifact store takes them ([`claim`]) and uploads them beside its
+//! own work (#1323).
 //!
 //! It is an additive table of metadata format 1 (`specs/interfaces/metadata-schema.md`): `init_db` creates
 //! it, a format-1 database from an earlier release gains it in the additive migration, and a
@@ -144,6 +145,44 @@ pub async fn retryable(
         });
     }
     Ok(uploads)
+}
+
+/// [`retryable`], and each of them made `run`'s to upload, in one transaction (#1323): the
+/// row says the upload is in flight ([`IN_FLIGHT`]) by `run`, so while `run` is alive no
+/// other command on this machine uploads the same object, and when it is killed the next
+/// command takes them. What `run` already owns is returned unchanged. The run settles each
+/// with what the store answered, or with why it stopped ([`settle`]).
+pub async fn claim(db_path: &str, run: &str) -> Result<Vec<PendingUpload>, BarcaError> {
+    if !std::path::Path::new(db_path).exists() {
+        return Ok(Vec::new());
+    }
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    if !has_table(&conn).await? {
+        return Ok(Vec::new());
+    }
+    let host = barca_model::process::local_host();
+    db::with_tx(&conn, "BEGIN IMMEDIATE", "pending uploads", async {
+        let mut uploads = read(&conn, &host).await?;
+        if uploads
+            .iter()
+            .any(|u| u.error.as_deref() == Some(IN_FLIGHT))
+        {
+            let alive = db::runs_alive_here(&conn, db_path).await;
+            uploads.retain(|u| {
+                u.error.as_deref() != Some(IN_FLIGHT)
+                    || u.run_id.as_deref() == Some(run)
+                    || !u.run_id.as_ref().is_some_and(|run| alive.contains(run))
+            });
+        }
+        for u in &uploads {
+            db::uploads::claim(&conn, &u.store_path, run, IN_FLIGHT)
+                .await
+                .map_err(failed("claiming"))?;
+        }
+        Ok(uploads)
+    })
+    .await
 }
 
 /// Keep `uploads` as pending (replacing an earlier row for the same object).
@@ -314,6 +353,65 @@ mod tests {
         assert!(list(&path).await.unwrap().is_empty());
         let (_db, conn) = db::open_conn(&path).await.unwrap();
         assert!(!has_table(&conn).await.unwrap());
+    }
+
+    /// #1323: a run takes the uploads earlier runs left, and until it settles them no other
+    /// run is given them. A run that is not alive (no `running` row here) holds nothing.
+    #[tokio::test]
+    async fn a_claim_marks_the_uploads_in_flight_by_the_run_and_keeps_what_was_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh(&dir, "m.db").await;
+        assert!(claim(&path, "r2").await.unwrap().is_empty());
+        record(
+            &path,
+            &[
+                upload("s/a/h.json", "p.py:a"),
+                upload("s/b/h.json", "p.py:b"),
+            ],
+        )
+        .await
+        .unwrap();
+        let taken = claim(&path, "r2").await.unwrap();
+        // Returned as they were recorded: the error that left them pending is the caller's.
+        assert_eq!(
+            taken
+                .iter()
+                .map(|u| (u.node_id.as_str(), u.error.as_deref(), u.run_id.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("p.py:a", Some("denied"), Some("r")),
+                ("p.py:b", Some("denied"), Some("r"))
+            ]
+        );
+        let rows = list(&path).await.unwrap();
+        assert!(
+            rows.iter().all(|u| u.error.as_deref() == Some(IN_FLIGHT)
+                && u.run_id.as_deref() == Some("r2")
+                && u.run_hash.as_deref() == Some("h")
+                && u.local_path.starts_with("/local/")),
+            "{rows:?}"
+        );
+        // The same run again (a requeue) gets its own back.
+        assert_eq!(claim(&path, "r2").await.unwrap().len(), 2);
+        // `r2` has no `running` row, so it is not alive: another run takes them over.
+        assert_eq!(claim(&path, "r3").await.unwrap().len(), 2);
+        // A run that is alive keeps them from every other.
+        {
+            let (_db, conn) = db::open_conn(&path).await.unwrap();
+            conn.execute(
+                "INSERT INTO runs (run_id, command, files, status, pid, host) \
+                 VALUES ('r3', 'get', '[]', 'running', ?1, ?2)",
+                libsql::params![
+                    std::process::id() as i64,
+                    barca_model::process::local_host()
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        assert!(claim(&path, "r4").await.unwrap().is_empty());
+        assert!(retryable(&path, None).await.unwrap().is_empty());
+        assert_eq!(claim(&path, "r3").await.unwrap().len(), 2);
     }
 
     #[tokio::test]

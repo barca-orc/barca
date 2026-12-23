@@ -97,7 +97,8 @@ fn local_path_is_a_plain_path_or_a_file_uri() {
 // the Rust side independent of barca._transfer. The store is a plain
 // directory. A store path containing "fail" errors; "die" makes the helper
 // exit without replying; "slow" sleeps first; "hold" never finishes; "hashed"
-// reports a hash, as the real helper always does.
+// reports a hash, as the real helper always does; "serial" takes a while and fails an
+// upload that arrives while another to the same location is in flight.
 
 const FAKE_HELPER: &str = r#"
 import json, os, shutil, socket, struct, sys, threading, time
@@ -121,6 +122,13 @@ assert recv() == {"type": "hello", "role": "coordinator", "protocol_version": 6}
 def handle(m):
     src, dst = (m["local"], m["remote"]) if m["type"] == "put" else (m["remote"], m["local"])
     if "slow" in m["remote"]: time.sleep(0.3)
+    busy = dst + ".busy"
+    if "serial" in m["remote"]:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        try: os.close(os.open(busy, os.O_CREAT | os.O_EXCL))
+        except FileExistsError:
+            return send({"type": "error", "id": m["id"], "message": "two uploads at once", "attempts": 1})
+        time.sleep(0.2)
     while "hold" in m["remote"]: time.sleep(0.05)
     if "die" in m["remote"]: os._exit(3)
     if "fail" in m["remote"]:
@@ -128,6 +136,7 @@ def handle(m):
     os.makedirs(os.path.dirname(dst), exist_ok=True); shutil.copyfile(src, dst)
     done = {"type": "done", "id": m["id"], "size_bytes": os.path.getsize(dst)}
     if "hashed" in m["remote"]: done["sha256"] = "sha-of-" + os.path.basename(os.path.dirname(dst))
+    if "serial" in m["remote"]: os.remove(busy)
     send(done)
 threads = []
 while True:
@@ -426,6 +435,74 @@ async fn confirmed_uploads_notify_before_an_earlier_stalled_upload_drains() {
         hashes.get("done").map(String::as_str),
         Some("sha-of-hashed")
     );
+}
+
+/// #1323: a result an earlier run left pending is uploaded beside the run, which can compute
+/// the same store location again while that upload is in flight. The helper is sent one
+/// upload per location at a time, in the order they were queued, so the store ends with the
+/// later bytes; uploads to other locations are not held back.
+#[tokio::test]
+async fn uploads_to_one_store_location_go_one_at_a_time_in_the_order_queued() {
+    let fx = Fixture::new();
+    let mut c = fx.client().await;
+    let local = fx.write_local("serial/h.json", b"old");
+    let newer = fx.write_local("snapshots/newer", b"newer");
+    let newest = fx.write_local("snapshots/newest", b"newest!");
+    let other = fx.write_local("other/h.json", b"o");
+    let (tx, earlier_confirmed) = oneshot::channel();
+    let at = fx.store.join("serial/h.json");
+    let key = at.to_str().unwrap();
+    assert_eq!(
+        c.upload_earlier(
+            key,
+            &local,
+            Box::new(move |receipt| tx.send(receipt.bytes).unwrap())
+        )
+        .as_deref(),
+        Some(key)
+    );
+    let (tx, other_confirmed) = oneshot::channel();
+    c.upload_confirmed("node", &local, &newer, Box::new(|_| {}))
+        .unwrap();
+    c.upload_confirmed("node", &local, &newest, Box::new(|_| {}))
+        .unwrap();
+    c.upload_confirmed(
+        "other",
+        &other,
+        &other,
+        Box::new(move |_| tx.send(()).unwrap()),
+    )
+    .unwrap();
+    // The upload to another location is answered while the first of the three is in flight.
+    within(other_confirmed).await.unwrap();
+    assert_eq!(c.upload_progress_reader().read().answered, 1);
+    assert_eq!(within(earlier_confirmed).await.unwrap(), 3);
+    let report = within(c.drain()).await;
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(report.transferred, 4);
+    assert_eq!(std::fs::read(&at).unwrap(), b"newest!");
+    within(c.shutdown()).await;
+}
+
+/// The same when the upload in flight fails: the next one to that location is still sent.
+#[tokio::test]
+async fn an_upload_waiting_for_its_location_is_sent_when_the_one_before_it_fails() {
+    let fx = Fixture::new();
+    let mut c = fx.client().await;
+    let local = fx.write_local("fail/h.json", b"x");
+    c.upload("first", &local).unwrap();
+    c.upload("second", &local).unwrap();
+    let report = within(c.drain()).await;
+    assert_eq!(
+        report
+            .failures
+            .iter()
+            .map(|f| f.key.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert_eq!(fx.requests(), ["put", "put"]);
+    within(c.shutdown()).await;
 }
 
 #[tokio::test]

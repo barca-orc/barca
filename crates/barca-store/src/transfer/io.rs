@@ -18,6 +18,12 @@ use tokio::sync::mpsc;
 /// stops the loop reading replies: the helper sends replies while it reads requests, and a
 /// loop that only read between whole writes could fill both directions of the socket and
 /// wait on the helper while the helper waited on it.
+///
+/// One upload per store location at a time, in the order they were queued (#1323): a result
+/// an earlier run left pending is uploaded beside the run, and the run can compute the same
+/// location again (a sensor poll, a refresh) while that upload is in flight. The later
+/// upload is sent when the earlier one has its answer, so the store ends with the later
+/// bytes.
 pub(super) async fn io_task(
     mut stream: tokio::net::UnixStream,
     mut req_rx: mpsc::UnboundedReceiver<Request>,
@@ -32,6 +38,11 @@ pub(super) async fn io_task(
         String,
     );
     let mut pending: HashMap<u64, Waiter> = HashMap::new();
+    // Store location -> the uploads to it that wait for the one in flight, oldest first. A
+    // location is here for as long as an upload to it has no answer.
+    let mut uploading: HashMap<String, std::collections::VecDeque<Vec<u8>>> = HashMap::new();
+    // Request id of an upload in flight -> its store location.
+    let mut uploads: HashMap<u64, String> = HashMap::new();
     let (mut reader, mut writer) = stream.split();
     let mut replies = FrameReader::new();
     // Encoded requests not yet taken by the socket.
@@ -53,12 +64,27 @@ pub(super) async fn io_task(
                     TransferRequest::Stat { id, remote } => Some((*id, format!("stat {}", diagnostic_uri(remote)))),
                     TransferRequest::Shutdown => None,
                 };
-                match encode_message(&req) {
-                    Ok(frame) => outgoing.extend_from_slice(&frame),
+                let frame = match encode_message(&req) {
+                    Ok(frame) => frame,
                     Err(_) => {
                         let _ = tx.send(Err(Failed::helper_exited()));
                         continue;
                     }
+                };
+                match &req {
+                    TransferRequest::Put { id, remote, .. } => {
+                        uploads.insert(*id, remote.clone());
+                        match uploading.entry(remote.clone()) {
+                            std::collections::hash_map::Entry::Occupied(mut held) => {
+                                held.get_mut().push_back(frame);
+                            }
+                            std::collections::hash_map::Entry::Vacant(free) => {
+                                free.insert(Default::default());
+                                outgoing.extend_from_slice(&frame);
+                            }
+                        }
+                    }
+                    _ => outgoing.extend_from_slice(&frame),
                 }
                 if let Some((id, what)) = entry {
                     pending.insert(id, (tx, uploaded, tally, Instant::now(), what));
@@ -89,6 +115,18 @@ pub(super) async fn io_task(
                     }
                     Ok(None) | Err(_) => break,
                 };
+                // The next upload to this store location, if one waited for this answer.
+                if let Some(remote) = uploads.remove(&id)
+                    && let std::collections::hash_map::Entry::Occupied(mut held) =
+                        uploading.entry(remote)
+                {
+                    match held.get_mut().pop_front() {
+                        Some(frame) => outgoing.extend_from_slice(&frame),
+                        None => {
+                            held.remove();
+                        }
+                    }
+                }
                 if let Some((tx, uploaded, tally, t0, what)) = pending.remove(&id) {
                     if let Some(tally) = tally {
                         if let Ok(t) = &result {

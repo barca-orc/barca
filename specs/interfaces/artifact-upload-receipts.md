@@ -1,12 +1,16 @@
 # Artifact upload receipts
 
-Specification version: 4. Status: implemented. Version 4 (0.49.0, #1006) records a step when it is
+Specification version: 5. Status: implemented. Version 5 (#1323) uploads the results earlier
+runs left pending beside the next run's steps instead of ahead of them ("Earlier pending
+uploads"). Version 4 (0.49.0, #1006) records a step when it is
 computed instead of when its upload is confirmed. This boundary covers atomic producer
 publication, upload source ownership, and confirmed receipt persistence. It preserves the
 existing computation-hash artifact paths and sensor content identities. It does not define
 immutable historical objects or isolation of concurrent readers of the shared local path.
 
-Conformance: [a killed run keeps its computed steps](../../python/tests/test_drain_keeps_computed_steps.py),
+Conformance: [earlier pending uploads beside a run](../../python/tests/test_pending_uploads_beside_runs.py),
+[the claim of pending uploads](../../crates/barca-db/src/pending_uploads.rs),
+[a killed run keeps its computed steps](../../python/tests/test_drain_keeps_computed_steps.py),
 [the ledger reports confirmed results only](../../crates/barca-store/src/ledger.rs),
 [controlled CLI overlap, primitive storage and cleanup tests](../../python/tests/test_upload_snapshot_receipts.py),
 [transfer lifecycle tests](../../python/tests/test_remote_cancel.py),
@@ -64,8 +68,8 @@ error as described next (#390, #1002). A sensor poll whose bytes the store alrea
 (#554) uploads nothing and is recorded with no pending row.
 
 - A run killed outright leaves its computed steps recorded and their uploads pending. The
-  next command that opens the store uploads them from the reusable local path and takes the
-  steps as cache hits.
+  next command that opens the store takes the steps as cache hits and uploads them from the
+  reusable local path beside its own work ("Earlier pending uploads").
 - A pending row with that `error` whose run is alive on this machine (its owner process
   exists) is an upload in flight: no other command retries it, counts it in its `uploads`
   report or starts the transfer helper for it (`pending_uploads::retryable`). The run that
@@ -88,16 +92,76 @@ terminal ledger of the cancelled run records its success row at the store locati
 worker's producer digest, and the pending row's `error` is `the run was cancelled before the
 upload was confirmed`. The pending row is written before the materialization row. A step whose
 function was interrupted has no artifact and is not recorded. A requeued server run, or the
-next command, retries the pending upload before its own work and takes the step as a cache hit.
+next command, takes the step as a cache hit and retries the pending upload beside its own work
+("Earlier pending uploads").
 The run's upload snapshots are still removed on cancellation: the retry does not need them.
-The next command that opens the store re-uploads the reusable local artifact path, before its own
-work; a confirmed retry removes the pending row and fills a missing `output_hash` from its
+The retry re-uploads the reusable local artifact path; a confirmed retry removes the pending
+row and fills a missing `output_hash` from its
 receipt. A retry has no producer snapshot: a later refresh of the same path between the failure
 and the retry is uploaded instead, the same read-isolation limit described below.
 
 Checkpoint and terminal materializations preserve the sensor's worker-reported semantic
 content hash. Ordinary asset rows use the confirmed upload digest as their output-hash
 fallback. No hash/path format changes, new flags, configuration or output keys are introduced.
+
+## Earlier pending uploads
+
+Version 5 (#1323). A pending row that is not an upload in flight by a live run (above) is an
+earlier pending upload: a failed one, an abandoned one, or one of a run that was killed.
+
+**No step waits for one.** A run that opens the store with earlier pending uploads on this
+host checks the store as before (within the startup check's limit), then takes them and
+starts its workers. Up to version 4 it uploaded them and awaited every reply first, with no
+limit: a slow store held the run, and on a server every run, for as long as the backlog took.
+
+**Taking is a claim.** In one transaction the run rewrites each such row to `error`: `the
+upload has not been confirmed yet` and `run_id`: its own (`pending_uploads::claim`). The row
+is then an upload in flight by a live run, so the rules above apply: no other command on the
+machine, and no other run of the same server, retries it, counts it in its `uploads` report
+or starts a transfer helper for it. Two commands therefore never upload the same object at
+once. If the claiming run is killed, its rows are those of a run that is not alive and the
+next command claims them. A row whose local file is gone, or whose store location is not in
+the configured store, is dropped at the claim as before.
+
+**One helper.** The claimed uploads are queued on the run's own transfer helper when its step
+recorder is up; a run still starts at most one helper. Each request carries `earlier: true`
+([worker-protocol.md](worker-protocol.md)). The helper keeps large earlier uploads in a queue
+of their own, `max(1, transfer_concurrency / 2)` at a time, so they are never ahead of a
+fetch or an upload of the run in the queue of `transfer_concurrency`. Small earlier uploads
+(up to 8 MiB) share the small-upload queue with the run's, in arrival order. The
+coordinator sends one upload per store location at a time, in the order queued: when the run
+computes a location again while its earlier upload is in flight (a sensor poll, a refresh),
+the run's upload follows it and the store ends with the run's bytes. That earlier upload's
+answer is then ignored; the run's own receipt settles the row.
+
+**Settled like the run's own.** A confirmation is handed to the step recorder as it arrives
+and deletes the pending row, filling a missing `output_hash`. When the steps are done the run
+waits for every upload it queued, earlier ones included, each attempt within
+`transfer_timeout`; the whole wait has no limit. It says how many of the uploads are earlier
+ones and, on the progress interval, how many and how many bytes are confirmed. An earlier
+upload that fails again keeps its row with the new error. When the run is cancelled, each
+earlier upload the store had not confirmed keeps its row with `error`: `the run was cancelled
+before the upload was confirmed`, and a warning counts them. In both cases the row is no longer
+in flight and the next command claims it. The run's `uploads` report counts what is left as
+before. With a server, the laptop runs those results held back are posted to its ledger when
+the claiming run has settled them, before that run's own post (the results of nodes the run
+plans go first; next paragraph).
+
+**A command that needs an object** uploads it and waits for it, and for nothing else, each
+attempt within `transfer_timeout`, printing what it waits for on the progress interval.
+`barca get -o url`, which signs only stored objects, does so for the earlier pending uploads
+among its targets; it does not take a row a live run is uploading, and such an object reads
+as not in the store until that run has it confirmed. A run with a server configured does so,
+after the claim and before its workers start, for the claimed uploads of the nodes its plan
+contains: the server's ledger decides that run's cache hits and reports a result only once
+its upload is confirmed, so the run would otherwise compute those results again. It then
+posts the laptop runs they held back, and uploads the rest of what it claimed beside its
+steps as above.
+
+Known limits: the end of the claiming run waits for the whole backlog, so that run stays
+`running` until the store has answered for each upload; a backlog of small earlier uploads is
+ahead of the run's own small uploads; nothing uploads pending results while no command or
+server run opens the store.
 
 ## Concurrent readers remain a separate boundary
 

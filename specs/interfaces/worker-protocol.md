@@ -244,6 +244,10 @@ remote}`, added for RFC-0009's `barca get` repair) asks whether an object is in 
 moves no bytes: `done` carries its `size_bytes` and, for a store that is a plain directory, its
 `sha256`; a missing object is an `error` with `missing: true`. It is additive: the protocol
 version is unchanged, and a coordinator sends it only to a helper from the same build.
+`put` takes an optional `earlier: true` (#1323): the upload of a result an earlier run left
+pending. The helper keeps large ones in a queue of their own, so they are never ahead of the
+run's transfers ([artifact-upload-receipts.md](artifact-upload-receipts.md), "Earlier pending
+uploads"); the reply is the same. Additive in the same way; absent, the upload is the run's own.
 
 `log` is `{type, node_id, line, stream?, t?}`, one frame per entry, sent when complete
 (or flushed at the end of the step). Stdout entries are physical lines; stderr entries

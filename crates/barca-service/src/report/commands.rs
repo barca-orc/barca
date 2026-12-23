@@ -2091,7 +2091,7 @@ pub fn render_explain(
             if let Some(uploads) = &result.uploads {
                 line!(
                     rendered,
-                    "{} pending upload{} from an earlier run, uploaded first: {}{}",
+                    "{} pending upload{} from an earlier run, uploaded beside the run: {}{}",
                     uploads.pending,
                     if uploads.pending == 1 { "" } else { "s" },
                     uploads.nodes.join(", "),

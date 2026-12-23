@@ -1276,6 +1276,69 @@ class TestConcurrency:
             h.close()
 
 
+class TestEarlierUploads:
+    """Uploads an earlier run left pending (`"earlier": true`, #1323) wait in a queue of their
+    own: a backlog of large ones is never in front of a fetch or an upload of the run."""
+
+    def test_a_backlog_of_earlier_uploads_holds_up_no_transfer_of_the_run(
+        self, tmp_path, monkeypatch
+    ):
+        # Every file is a large one here, so nothing goes with the small uploads.
+        monkeypatch.setattr(_transfer, "_SMALL_BYTES", 0)
+        release = threading.Event()
+        lock = threading.Lock()
+        flying = {"now": 0, "most": 0}
+        real_put = _storage.put_file
+
+        def put(local, dest):
+            if "/earlier/" not in dest:
+                return real_put(local, dest)
+            with lock:
+                flying["now"] += 1
+                flying["most"] = max(flying["most"], flying["now"])
+            try:
+                assert release.wait(timeout=30), "the test never let the earlier uploads go"
+                real_put(local, dest)
+            finally:
+                with lock:
+                    flying["now"] -= 1
+
+        monkeypatch.setattr(_storage, "put_file", put)
+        src = tmp_path / "a.bin"
+        src.write_bytes(b"abc")
+        # `transfer_concurrency = 2`: two of the run's large transfers at once, and one of
+        # the earlier runs'.
+        assert _transfer._earlier_concurrency(2) == 1
+        assert _transfer._earlier_concurrency(1) == 1
+        assert _transfer._earlier_concurrency(4) == 2
+        h = Helper(concurrency=2)
+        try:
+            for i in range(5):
+                h.request(
+                    {
+                        "type": "put",
+                        "id": i,
+                        "local": str(src),
+                        "remote": f"memory://s/earlier/{i}.bin",
+                        "earlier": True,
+                    }
+                )
+            # The run's own upload, and its fetch of that object, are answered while every
+            # earlier upload is still waiting for the store.
+            h.request({"type": "put", "id": 10, "local": str(src), "remote": "memory://s/own.bin"})
+            assert _sized(h.reply()) == {"type": "done", "id": 10, "size_bytes": 3}
+            dest = tmp_path / "fetched.bin"
+            h.request({"type": "get", "id": 11, "remote": "memory://s/own.bin", "local": str(dest)})
+            assert _sized(h.reply()) == {"type": "done", "id": 11, "size_bytes": 3}
+            assert dest.read_bytes() == b"abc"
+            release.set()
+            assert set(h.replies(5)) == set(range(5))
+            assert flying["most"] == 1
+        finally:
+            release.set()
+            h.close()
+
+
 class TestErrors:
     def test_missing_object_get_errors_and_helper_keeps_serving(self, helper, tmp_path):
         helper.request(

@@ -614,12 +614,25 @@ fn transfer_request_wire_shapes() {
         id: 7,
         local: "/w/.barca/artifacts/a/h.json".into(),
         remote: "s3://b/p/default/artifacts/a/h.json".into(),
+        earlier: false,
     };
     assert_eq!(
         serde_json::to_value(&put).unwrap(),
         serde_json::json!({"type": "put", "id": 7,
                 "local": "/w/.barca/artifacts/a/h.json",
                 "remote": "s3://b/p/default/artifacts/a/h.json"})
+    );
+    // A result an earlier run left pending says so (#1323); a run's own upload has no field.
+    let earlier = TransferRequest::Put {
+        id: 9,
+        local: "/w/a".into(),
+        remote: "s3://b/a".into(),
+        earlier: true,
+    };
+    assert_eq!(
+        serde_json::to_value(&earlier).unwrap(),
+        serde_json::json!({"type": "put", "id": 9, "local": "/w/a", "remote": "s3://b/a",
+                "earlier": true})
     );
     let get = TransferRequest::Get {
         id: 8,

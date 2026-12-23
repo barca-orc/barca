@@ -694,6 +694,22 @@ impl StepRecorder {
         }
     }
 
+    /// The receipt handler of a result an earlier run left pending at `store`, which this run
+    /// uploads beside its work (#1323): the store's confirmation clears the pending upload
+    /// and fills a missing output hash, as for the run's own ([`Self::computed`]). Only the
+    /// transfer owner calls it. Never blocks.
+    pub(crate) fn retried(&self, store: String) -> impl FnOnce(Option<String>) + Send + 'static {
+        let notes = self.notes.clone();
+        let receipts = self.receipts.receipts.clone();
+        move |hash| {
+            receipts
+                .lock()
+                .expect("receipts lock")
+                .push((store.clone(), hash.clone()));
+            notes.push(Note::Confirmed(store, hash));
+        }
+    }
+
     /// The run's receipts, to settle the ones the recorder did not write when the run ends
     /// ([`ReceiptLog::unwritten`]). Every receipt was written again then, one commit each:
     /// 21 s at the end of a run of 40,000 small artifacts (#1192).

@@ -112,7 +112,7 @@ pub struct SelectedNode {
 
 /// What a run did not publish to the artifact store: the run JSON's `uploads` object, and the
 /// dry run's. Every step succeeded; these results are recorded and kept on this machine, and
-/// the next command that opens the store uploads them before its own work.
+/// the next command that opens the store uploads them beside its own work.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct UploadsReport {
@@ -517,7 +517,7 @@ pub struct ExplainResult {
     /// Plan-time warnings for the steps the command would plan: the list the real run reports.
     pub warnings: Vec<PlanWarning>,
     /// Results of an earlier run still waiting to be uploaded; the real run uploads them
-    /// before its own work. Absent when there are none.
+    /// beside its own work. Absent when there are none.
     pub uploads: Option<UploadsReport>,
     /// The most the `weight=` of the steps running at once may add up to (#436).
     pub capacity: usize,

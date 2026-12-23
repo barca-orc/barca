@@ -255,9 +255,13 @@ results could not be uploaded to the store (their upload is pending, `barca docs
 held: it prints `[barca] warning: run <id> is not recorded on the server <url> yet: some of its
 results are not in the artifact store yet ...`, and its post is kept `unsynced` (`barca status`
 shows its results `not_in_ledger`) without being sent, since the server would refuse it. The
-next command that opens the store uploads the pending results first and then posts the run
-(`[barca] recorded run <id> on the server ...`), before it decides its own steps, which are
-then hits; other machines get hits from then on. A pending result whose local file is gone is
+next command that opens the store uploads the pending results of the nodes it plans first and
+then posts the run (`[barca] recorded run <id> on the server ...`), before it decides its own
+steps, which are then hits; other machines get hits from then on. It waits for those uploads
+only, each attempt within `transfer_timeout`, and prints `[barca] still waiting for pending
+uploads to <store> (15s): ...` on the progress interval. Pending results of nodes it does not
+plan are uploaded while its steps run (`barca docs remote`), and the runs they hold are posted
+when it ends. A pending result whose local file is gone is
 dropped (`barca docs remote`) and taken out of the post, and the rest of the run is posted.
 
 A server that is draining before it stops (SIGTERM, `barca docs scheduling`) refuses posts with

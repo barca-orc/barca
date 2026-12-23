@@ -220,7 +220,20 @@ impl TransferClient {
     /// Queue an upload of a worker-reported local artifact. Returns its store
     /// location, or None when `local` is not under the local artifact dir.
     pub fn upload(&mut self, key: &str, local: &str) -> Option<String> {
-        self.queue_upload(key, local, local, None)
+        self.queue_upload(key, local, local, None, false)
+    }
+
+    /// Queue the upload of a result an earlier run left pending (#1323), from its reusable
+    /// local path. The helper sends it beside this run's transfers, never ahead of them
+    /// (`earlier` of [`TransferRequest::Put`]); [`Self::drain`] collects it with the run's
+    /// own. `uploaded` is told when the store confirmed it.
+    pub fn upload_earlier(
+        &mut self,
+        key: &str,
+        local: &str,
+        uploaded: UploadNotice,
+    ) -> Option<String> {
+        self.queue_upload(key, local, local, Some(uploaded), true)
     }
 
     pub fn upload_confirmed(
@@ -230,7 +243,7 @@ impl TransferClient {
         source: &str,
         uploaded: UploadNotice,
     ) -> Option<String> {
-        self.queue_upload(key, local, source, Some(uploaded))
+        self.queue_upload(key, local, source, Some(uploaded), false)
     }
 
     fn queue_upload(
@@ -239,6 +252,7 @@ impl TransferClient {
         local: &str,
         source: &str,
         uploaded: Option<UploadNotice>,
+        earlier: bool,
     ) -> Option<String> {
         let store = self.layout.store_for(local)?;
         self.uploads_queued += 1;
@@ -249,6 +263,7 @@ impl TransferClient {
                 id,
                 local: source.to_string(),
                 remote: store.clone(),
+                earlier,
             },
             uploaded,
             tally,

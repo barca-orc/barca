@@ -186,6 +186,13 @@ of it, including what a backup contains, the cadence settings and a server's bac
   many small artifacts. A run with few or large artifacts never starts a second process. The
   processes end with the helper, and when barca is killed. An upload a process had not
   answered when it died is reported as failed and stays a pending upload.
+- Results an earlier run left pending ("When an upload fails after the steps succeeded") are
+  uploaded by the same helper while the run's steps execute. The larger ones wait in a queue
+  of their own, half of `transfer_concurrency` (2) at a time, so they are never in front of a
+  fetch a step waits for or of an upload of the run; they share the connection to the store
+  with the run's transfers. The small ones go with the run's small uploads, in the order they
+  were queued, so a backlog of them is ahead of the run's own small uploads. Two uploads to
+  the same store location are sent one after the other, in the order queued.
 - How a file is uploaded: to S3, a file of 10 MiB or more goes as a multipart upload of 5 to
   50 MiB parts, 10 at a time (a file up to 500 MiB goes in one round of parts); a smaller one
   is one request. To Azure, a file over 64 MiB goes as 4 MiB blocks, 64 at a time, and a
@@ -195,9 +202,10 @@ of it, including what a backup contains, the cadence settings and a server's bac
 - A cache hit whose file is only in the store is downloaded just before the first step that
   reads it eagerly. Cached intermediates nothing reads are never downloaded, and neither are
   parquet results that are only read lazily (below).
-- Before results are recorded, barca waits for every upload. A result whose upload failed is
-  still recorded, and kept on this machine as a pending upload (see "When an upload fails
-  after the steps succeeded"); every other row points at an object that is in the store.
+- Before results are recorded, barca waits for every upload: the run's own, and the ones it
+  took from earlier runs. A result whose upload failed is still recorded, and kept on this
+  machine as a pending upload (see "When an upload fails after the steps succeeded"); every
+  other row points at an object that is in the store.
 - The metadata DB is backed up on the minute checkpoint, once more when the last step has
   finished and many uploads are still unconfirmed, and at the end, unless the run
   recorded no new result (`barca docs backup`).
@@ -264,10 +272,41 @@ a server's drain timeout, is kept pending the same way; the run is then `cancell
   served from `.barca/artifacts/`. `barca status` shows them `unsynced` with WHY `local only`
   (`"state": "unsynced"` and `"cache": {"reason": "local_only"}` in JSON), and
   `barca get --dry-run` lists them;
-- the next `barca get` or `barca run` that opens the store uploads them before its own work:
-  `[barca] uploading 2 pending results to <store> from an earlier run`, then
-  `[barca] uploaded 2 pending results`. If they fail again the run goes on, still exits 0 if
-  its steps succeed, and reports them again. Afterwards `barca status` shows them `cached`.
+- the next `barca get` or `barca run` that opens the store uploads them while its own steps
+  run: `[barca] uploading 2 pending results to <store> from an earlier run (688.9 KB), beside
+  this run's steps` when it starts, and `[barca] uploaded 2 pending results` when it ends. If
+  they fail again the run still exits 0 if its steps succeed, and reports them again.
+  Afterwards `barca status` shows them `cached`.
+
+No step waits for these uploads (up to 0.63.3 a run uploaded them and waited for all of them
+before it started a worker, so a slow store held every run that long). What waits is the end of
+the run, as it does for the run's own uploads:
+
+```
+[barca] uploading 264 artifacts to <store> (timeout 600s per attempt), 262 of them from an earlier run; waiting for confirmation of 201 (1.4 GB)
+[barca] still waiting for artifact uploads to <store> (15s): 70 of 264 confirmed (412 MB of 1.8 GB)
+```
+
+The run that takes them holds them until it ends: a second command started meanwhile on this
+machine leaves them alone and uploads nothing twice, and so does a second run of a server. If
+the run is cancelled (Ctrl-C, a server's drain timeout) the ones the store had not confirmed
+stay pending (`[barca] warning: 2 pending results from an earlier run still not uploaded to
+<store> (0 uploaded): the run was cancelled before the upload was confirmed; ...`), and if it
+is killed outright the next command takes them. Each attempt is bounded by `transfer_timeout`;
+the wait as a whole is not, so a run that takes a large backlog over a slow link ends only
+when the backlog is uploaded or has failed. Its steps and results are not held back by that;
+its status stays `running`, and on a server a scheduled tick of a node it covers is skipped
+until it ends.
+
+A command that needs an object in the store waits for that object only, each attempt within
+`transfer_timeout`, and says so: `[barca] uploading 1 pending result to <store> from an earlier
+run`, then `[barca] still waiting for pending uploads to <store> (15s): ...` on the progress
+interval. There are two: `barca get -o url` uploads its target's pending results before
+signing, and a `get` or `run` with a server configured (`barca docs server-mode`) uploads the
+pending results of the nodes it plans before its steps are decided, because the server's
+ledger decides its cache hits and reports a result only once its object is in the store. One
+that a run alive on this machine is uploading is left to that run, and reads as not in the
+store until it is.
 
 A step is recorded when it is computed, not when its upload is confirmed (0.49.0, #1006).
 While a run goes on, each step that finished is in the metadata database at its store
@@ -436,7 +475,7 @@ What is left behind is always consistent:
   pending, as a failed upload is ("When an upload fails after the steps succeeded"): stderr has
   `[barca] warning: 1 result not uploaded to <store> (pipeline.py:numbers): the run was
   cancelled before the upload was confirmed; those steps finished, the results are kept on this
-  machine ...`, and the next command that opens the store uploads it before its own work and
+  machine ...`, and the next command that opens the store uploads it beside its own work and
   does not run the step again. A step stopped in the middle of its function is not recorded, and
   runs again next time.
 - No partial file is left. A download, and an upload into a store that is a directory, is

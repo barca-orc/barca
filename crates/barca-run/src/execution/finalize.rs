@@ -356,6 +356,7 @@ pub(super) async fn finalize_run(
     checkpoint_before_long_drain(cancel, store.as_ref(), &recorder);
     let mut pending = Vec::new();
     let mut upload_error = None;
+    let mut earlier = EarlierOutcome::default();
     let store_location = store
         .as_ref()
         .map(|s| barca_store::transfer::diagnostic_uri(s.layout.store_root()));
@@ -368,6 +369,8 @@ pub(super) async fn finalize_run(
             store_paths,
             pending: &mut pending,
             upload_error: &mut upload_error,
+            earlier: &mut earlier,
+            logs: &mut *logs_buffer,
         },
         &trace,
     )
@@ -394,11 +397,19 @@ pub(super) async fn finalize_run(
         recorder,
         db_path,
         &mut pending,
+        &earlier.not_uploaded,
         decide_state,
         run_id,
         &trace,
     )
     .await?;
+    // With a server: the runs those results held back are posted to its ledger now that
+    // their objects are in the store (#507).
+    if !earlier.uploaded.is_empty()
+        && let Some(ledger) = barca_store::ledger::attached(cfg)
+    {
+        ledger.post_uploaded(cfg, &earlier.uploaded).await;
+    }
     // A transfer that failed: the next run checks the store again (#593).
     if store_location.is_some() && (upload_error.is_some() || transfer_error.is_some()) {
         barca_store::gc::forget_store_check(cfg);
@@ -713,12 +724,14 @@ struct StoppedRecorder {
 }
 
 /// Stop the step recorder, then settle the uploads the store confirmed and record the ones
-/// still `pending`. Returns the time the recorder spent recording, its error if it had one,
+/// still `pending` (and the earlier runs' ones in `earlier_not_uploaded`). Returns the time
+/// the recorder spent recording, its error if it had one,
 /// the rows it had not written, and the checkpoint that continues beside terminal recording.
 async fn stop_recorder(
     recorder: StepRecorder,
     db_path: &str,
     pending: &mut [barca_db::pending_uploads::PendingUpload],
+    earlier_not_uploaded: &[(String, barca_db::pending_uploads::Settled)],
     decide_state: &DecideState,
     run_id: &str,
     trace: &impl Fn(&str),
@@ -738,6 +751,9 @@ async fn stop_recorder(
     // (#1006): what stays pending is what failed, was abandoned, or was never confirmed.
     // The recorder has written most of them as they came.
     barca_db::pending_uploads::settle(db_path, &receipts.unwritten()).await?;
+    // An earlier run's result this run took and the store did not confirm (#1323) stays
+    // pending, with why: it is no longer in flight by this run.
+    barca_db::pending_uploads::settle(db_path, earlier_not_uploaded).await?;
     // Before the rows: a result recorded with a store location whose upload failed is always
     // known to be pending. (A crash in between leaves a pending upload with no row, which the
     // next command uploads harmlessly.)
@@ -1107,6 +1123,19 @@ pub(super) struct DrainStore<'a> {
     pub(super) pending: &'a mut Vec<barca_db::pending_uploads::PendingUpload>,
     /// The first upload failure's message, for the run's warning and `uploads.error`.
     pub(super) upload_error: &'a mut Option<String>,
+    /// What became of the earlier runs' pending results this run took (#1323): the ones the
+    /// store did not confirm, to settle with why, and the locations of the ones it did.
+    pub(super) earlier: &'a mut EarlierOutcome,
+    /// The run's logs: what the end of the run waits for is noted there when it waits for
+    /// earlier runs' results, so `barca logs` of a run still `running` says why.
+    pub(super) logs: &'a mut barca_db::run_logs::Recorder,
+}
+
+/// See [`DrainStore::earlier`].
+#[derive(Default)]
+pub(super) struct EarlierOutcome {
+    pub(super) not_uploaded: Vec<(String, barca_db::pending_uploads::Settled)>,
+    pub(super) uploaded: std::collections::HashSet<String>,
 }
 
 pub(super) async fn drain_store(ctx: DrainStore<'_>, trace: &impl Fn(&str)) -> bool {
@@ -1118,9 +1147,31 @@ pub(super) async fn drain_store(ctx: DrainStore<'_>, trace: &impl Fn(&str)) -> b
         store_paths,
         pending,
         upload_error,
+        earlier,
+        logs,
     } = ctx;
     macro_rules! trace_point { ($($arg:tt)*) => { trace(&format!($($arg)*)); }; }
     let mut was_cancelled = cancel.is_cancelled();
+    // The earlier runs' pending results this run took to upload beside its steps (#1323):
+    // they are collected here with the run's own, and the lines below say how many they are.
+    let took: HashMap<String, barca_store::store_sync::EarlierUpload> = store
+        .as_ref()
+        .map(|s| {
+            s.earlier_owed()
+                .map(|(at, e)| (at.clone(), e.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let superseded: HashMap<String, u64> = store
+        .as_ref()
+        .map(|s| {
+            s.earlier
+                .iter()
+                .filter(|(_, e)| e.is_superseded())
+                .map(|(at, e)| (at.clone(), e.bytes))
+                .collect()
+        })
+        .unwrap_or_default();
 
     // Artifact store, before anything is recorded: wait for every upload. A row points at an
     // object confirmed in the store, or at one this machine still has to upload (a
@@ -1139,12 +1190,19 @@ pub(super) async fn drain_store(ctx: DrainStore<'_>, trace: &impl Fn(&str)) -> b
             let uploads = s.client.upload_progress_reader();
             let _heartbeat = (queued > 0).then(|| {
                 let at = uploads.read();
-                barca_model::run_line!(
-                    Always,
-                    "[barca] uploading {queued} artifacts to {location} (timeout {timeout_secs}s per attempt); waiting for confirmation of {} ({})",
+                let from_earlier = match took.len() {
+                    0 => String::new(),
+                    n => format!(", {n} of them from an earlier run"),
+                };
+                let line = format!(
+                    "[barca] uploading {queued} artifacts to {location} (timeout {timeout_secs}s per attempt){from_earlier}; waiting for confirmation of {} ({})",
                     at.queued.saturating_sub(at.answered),
                     barca_store::text::human(at.queued_bytes.saturating_sub(at.bytes))
                 );
+                barca_model::run_line!(Always, "{line}");
+                if !took.is_empty() {
+                    logs.push_note(line);
+                }
                 let location = location.clone();
                 super::progress::Heartbeat::start(move |secs| {
                     let at = uploads.read();
@@ -1173,7 +1231,36 @@ pub(super) async fn drain_store(ctx: DrainStore<'_>, trace: &impl Fn(&str)) -> b
     if was_cancelled {
         if let Some(s) = store.take() {
             let layout = s.client.layout().clone();
-            let (unconfirmed, hashes) = s.client.abort().await;
+            let location = barca_store::transfer::diagnostic_uri(layout.store_root());
+            let (mut unconfirmed, hashes) = s.client.abort().await;
+            // An earlier run's result the store had not confirmed stays pending, and is not
+            // this run's step: the next command that opens the store takes it again.
+            unconfirmed.retain(|key| {
+                if took.contains_key(key) {
+                    earlier.not_uploaded.push((
+                        key.clone(),
+                        barca_db::pending_uploads::Settled::Failed(CANCELLED_UPLOAD.to_string()),
+                    ));
+                }
+                !took.contains_key(key) && !superseded.contains_key(key)
+            });
+            earlier.uploaded = took
+                .keys()
+                .filter(|at| !earlier.not_uploaded.iter().any(|(left, _)| left == *at))
+                .cloned()
+                .collect();
+            if !earlier.not_uploaded.is_empty() {
+                let left = earlier.not_uploaded.len();
+                let line = format!(
+                    "[barca] warning: {left} pending result{} from an earlier run still not uploaded to {location} ({} uploaded): {CANCELLED_UPLOAD}; {} kept on this machine and the next command that uses the store uploads {}",
+                    if left == 1 { "" } else { "s" },
+                    earlier.uploaded.len(),
+                    if left == 1 { "it is" } else { "they are" },
+                    if left == 1 { "it" } else { "them" },
+                );
+                barca_model::run_line!(Always, "{line}");
+                logs.push_note(line);
+            }
             for (node, sha256) in hashes {
                 if let Some(oref) = all_outputs.get_mut(&node) {
                     oref.content_hash.get_or_insert(sha256);
@@ -1183,7 +1270,7 @@ pub(super) async fn drain_store(ctx: DrainStore<'_>, trace: &impl Fn(&str)) -> b
             // drain deadline before a requeue): its complete artifact is on this machine. Its
             // upload was abandoned, not failed, and is kept pending like a failed one (#390,
             // #1002): the row is recorded with the worker's digest, and the next command that
-            // opens the store uploads the reusable local artifact path before its own work, so
+            // opens the store uploads the reusable local artifact path beside its own work, so
             // nothing is computed twice. The run's upload snapshots are not needed for that.
             for node in unconfirmed {
                 let Some(oref) = all_outputs.get(&node) else {
@@ -1214,7 +1301,56 @@ pub(super) async fn drain_store(ctx: DrainStore<'_>, trace: &impl Fn(&str)) -> b
                 }
             }
         }
-    } else if let Some((report, t_drain)) = drained {
+    } else if let Some((mut report, t_drain)) = drained {
+        // The earlier runs' results first: what the store confirmed was recorded as it
+        // arrived (`StepRecorder::retried`); one that failed again stays pending with its
+        // new error. They are not this run's artifacts, and are not counted as such below.
+        if !took.is_empty() || !superseded.is_empty() {
+            let mut first_error = None;
+            let mut dropped_failures = Vec::new();
+            report.failures.retain(|f| {
+                if superseded.contains_key(&f.key) {
+                    dropped_failures.push(f.key.clone());
+                }
+                if took.contains_key(&f.key) {
+                    first_error.get_or_insert_with(|| f.message.clone());
+                    earlier.not_uploaded.push((
+                        f.key.clone(),
+                        barca_db::pending_uploads::Settled::Failed(super::workers::failed_upload(
+                            f,
+                        )),
+                    ));
+                }
+                !took.contains_key(&f.key) && !superseded.contains_key(&f.key)
+            });
+            let failed = earlier.not_uploaded.len();
+            for (at, e) in &took {
+                if !earlier.not_uploaded.iter().any(|(left, _)| left == at) {
+                    earlier.uploaded.insert(at.clone());
+                    report.transferred = report.transferred.saturating_sub(1);
+                    report.bytes = report.bytes.saturating_sub(e.bytes);
+                }
+            }
+            // An upload this run's own followed (`supersede_earlier`): whatever it answered,
+            // the run's own upload of that location settles the result.
+            let failed_superseded: std::collections::HashSet<&str> =
+                dropped_failures.iter().map(String::as_str).collect();
+            for (at, bytes) in &superseded {
+                report.hashes.remove(at);
+                if !failed_superseded.contains(at.as_str()) {
+                    report.transferred = report.transferred.saturating_sub(1);
+                    report.bytes = report.bytes.saturating_sub(*bytes);
+                }
+            }
+            report.hashes.retain(|key, _| !took.contains_key(key));
+            if !took.is_empty() {
+                logs.push_note(super::workers::said_of_earlier(
+                    earlier.uploaded.len(),
+                    failed,
+                    first_error.as_deref(),
+                ));
+            }
+        }
         // The hash of the bytes that reached the store is recorded with the row, so any
         // machine can check its copy of the artifact against it.
         for (node, sha256) in &report.hashes {
@@ -1234,7 +1370,7 @@ pub(super) async fn drain_store(ctx: DrainStore<'_>, trace: &impl Fn(&str)) -> b
         }
         // Every step that reached here succeeded; a failed upload does not undo that (#390).
         // The row is recorded with its store location like any other, and the upload is kept
-        // pending: the next command that opens the store uploads it before its own work.
+        // pending: the next command that opens the store uploads it beside its own work.
         if !report.failures.is_empty() {
             let messages: Vec<&str> = report.failures.iter().map(|f| f.message.as_str()).collect();
             let remedy = transfer_remedy(&messages, "");

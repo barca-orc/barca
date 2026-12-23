@@ -722,7 +722,7 @@ async fn explain_dag_once(
     }
     let capacity = sizing_for(cfg, None).capacity;
     warn_over_capacity(&weights, capacity, sizing_for(cfg, None).capacity_source);
-    // Results of an earlier run still waiting for the store: the real run uploads them first.
+    // Results of an earlier run still waiting for the store: the real run uploads them beside its steps.
     let uploads = if cfg.remote_artifacts() {
         barca_db::pending_uploads::report(
             &barca_db::pending_uploads::list(&cfg.db_path).await?,

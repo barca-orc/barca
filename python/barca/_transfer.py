@@ -11,6 +11,10 @@ frames as in barca._runtime. Requests may be in flight concurrently; each
 reply carries the request id.
 
   → {"type": "put", "id", "local", "remote"}    upload local → remote
+       optional "earlier": true for a result an earlier run left pending (#1323). A large one
+       waits in a queue of its own (`_earlier_concurrency`), so it is never in front of a
+       fetch or an upload of the run that started this helper; a small one goes with the
+       other small uploads, in the order it arrived.
   → {"type": "get", "id", "remote", "local"}    download remote → local (atomic)
        optional "sha256": the hash recorded for the artifact. A local copy with that hash
        is kept as it is; any other is replaced by the store's copy.
@@ -294,7 +298,8 @@ def serve(
     _runtime.adopt(sock)
     # A connection for every request that may be in flight: the small uploads, and the parts
     # of the large ones.
-    _storage.want_connections(_SMALL_CONCURRENCY + max(1, concurrency) * _storage.S3_CONCURRENCY)
+    large = max(1, concurrency) + _earlier_concurrency(concurrency)
+    _storage.want_connections(_SMALL_CONCURRENCY + large * _storage.S3_CONCURRENCY)
     requests = _Requests(timeout)
     stop = threading.Event()
     if timeout is not None:
@@ -302,6 +307,11 @@ def serve(
             target=_watchdog, args=(requests, stop), name="barca-xfer-watchdog", daemon=True
         ).start()
     pool = ThreadPoolExecutor(max_workers=max(1, concurrency), thread_name_prefix="barca-xfer")
+    # Large uploads an earlier run left pending (#1323): beside the run's transfers, not in
+    # their queue, where a backlog of them would stand in front of a fetch a step waits for.
+    earlier = ThreadPoolExecutor(
+        max_workers=_earlier_concurrency(concurrency), thread_name_prefix="barca-xfer-earlier"
+    )
     small = ThreadPoolExecutor(
         max_workers=_SMALL_CONCURRENCY, thread_name_prefix="barca-xfer-small"
     )
@@ -325,7 +335,8 @@ def serve(
                 requests.accept(msg["id"])
                 size = _small_size(msg.get("local")) if kind == "put" else None
                 if size is None:
-                    pool.submit(_handle, msg, requests, retries, backoff, observer)
+                    queue = earlier if kind == "put" and msg.get("earlier") else pool
+                    queue.submit(_handle, msg, requests, retries, backoff, observer)
                 elif not lanes.take(msg, size):
                     small.submit(
                         _served_here, lanes, budget, size, msg, requests, retries, backoff, observer
@@ -334,7 +345,14 @@ def serve(
         stop.set()
         lanes.close()
         pool.shutdown(wait=False, cancel_futures=True)
+        earlier.shutdown(wait=False, cancel_futures=True)
         small.shutdown(wait=False, cancel_futures=True)
+
+
+def _earlier_concurrency(concurrency: int) -> int:
+    """How many large uploads left by earlier runs go at once: half of `concurrency`, at
+    least one. They share the connection to the store with the run's own transfers."""
+    return max(1, concurrency // 2)
 
 
 def _small_size(local: "str | None") -> "int | None":

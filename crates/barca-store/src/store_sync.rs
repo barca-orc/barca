@@ -46,6 +46,23 @@ pub fn describe_mismatch(base: &str, at: &str, more: usize) -> String {
     )
 }
 
+/// A result an earlier run left pending, which this run uploads beside its own work (#1323).
+#[derive(Debug, Clone)]
+pub struct EarlierUpload {
+    pub node_id: String,
+    /// The size of the local file when its upload was queued.
+    pub bytes: u64,
+    /// Set when this run computed the same store location again: the run's own upload of it
+    /// follows this one, and settles the result. This one's answer is then nobody's.
+    pub superseded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl EarlierUpload {
+    pub fn is_superseded(&self) -> bool {
+        self.superseded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// This run's link to a separate artifact store: the transfer helper plus
 /// the cache hits whose artifacts still live only in the store.
 pub struct StoreSync {
@@ -85,6 +102,10 @@ pub struct StoreSync {
     /// Set when the run skipped the startup check (the store was checked in the last 5 minutes,
     /// #593): the check's time limit. The first fetch makes the check before it starts.
     check_before_fetching: Option<std::time::Duration>,
+    /// Store location -> the result an earlier run left pending that this run took to upload
+    /// (#1323). Queued when the run starts and collected with the run's own uploads when it
+    /// ends; the key is also the upload's key in the transfer client.
+    pub earlier: HashMap<String, EarlierUpload>,
 }
 
 /// What to check when the artifact store fails its check (after "Nothing ran." at startup).
@@ -119,6 +140,7 @@ impl StoreSync {
             confirmed: HashMap::new(),
             unchanged_observations: 0,
             check_before_fetching: None,
+            earlier: HashMap::new(),
         }
     }
 
@@ -192,6 +214,22 @@ impl StoreSync {
         self.confirmed
             .get(node_id)
             .is_some_and(|(at, known)| at == store && known == digest)
+    }
+
+    /// This run computed the result at `store` again and is about to queue its upload: an
+    /// earlier run's pending upload of that location no longer settles it (#1323). The
+    /// transfer client sends the two in the order they were queued.
+    pub fn supersede_earlier(&self, store: &str) {
+        if let Some(earlier) = self.earlier.get(store) {
+            earlier
+                .superseded
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The earlier runs' uploads this run took and still answers for.
+    pub fn earlier_owed(&self) -> impl Iterator<Item = (&String, &EarlierUpload)> {
+        self.earlier.iter().filter(|(_, e)| !e.is_superseded())
     }
 
     /// A newly written artifact supersedes a pending cache read at that mirror path.

@@ -628,6 +628,8 @@ pub(super) async fn dispatch_phase(
                     // The step is computed: its row is recorded now, behind a pending upload,
                     // and the store's receipt clears that (#1006). A run that is killed has
                     // not lost the step; the next command uploads it from this machine.
+                    // An earlier run's pending upload of this location is behind it now.
+                    s.supersede_earlier(&at);
                     let confirmed = recorder.computed(
                         row,
                         barca_db::pending_uploads::PendingUpload {

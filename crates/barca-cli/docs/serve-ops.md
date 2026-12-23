@@ -267,9 +267,30 @@ interrupted tasks and sensors can also execute again.
 With a store, a step that finished counts as kept even when its upload was still in flight at the
 drain timeout: the upload is stopped and kept pending, as a failed one is (`barca docs remote`,
 "When an upload fails after the steps succeeded"). The next server's attempt prints
-`[barca] uploading 1 pending result to <store> from an earlier run`, uploads it from this
-machine's `.barca/artifacts/` before its own work, and executes only the steps that had not
-finished.
+`[barca] uploading 1 pending result to <store> from an earlier run (9 B), beside this run's
+steps`, uploads it from this machine's `.barca/artifacts/` while it executes the steps that had
+not finished, and waits for it with its own uploads when they are done.
+
+Pending uploads never hold a run's steps back (#1323). The first run a server starts takes
+every result earlier runs left pending and uploads them while its steps execute; other runs
+start beside it and leave those uploads to it. Up to 0.63.3 that run uploaded them and waited
+for all of them before it started a worker: 262 results (1.8 GB) over a 3 MB/s link held a
+server's runs for 11 minutes, with `capacity.in_use` 0 and nothing saying why. What still
+waits is the end of the run that took them. It stays `running` until the store has answered
+for each (confirmed, or failed and kept pending). `barca queue` and `GET /runs/{id}` show
+`running` and nothing else for that time (`steps_executed` is written when the run ends); what
+it is waiting for is in the server's log and, the first line, in the run's own logs
+(`barca logs RUN_ID`), followed there by what became of them (`[barca] uploaded 262 pending
+results`):
+
+```
+[barca] uploading 264 artifacts to <store> (timeout 600s per attempt), 262 of them from an earlier run; waiting for confirmation of 201 (1.4 GB)
+[barca] still waiting for artifact uploads to <store> (15s): 70 of 264 confirmed (412 MB of 1.8 GB)
+```
+
+While it waits it uses none of the server's capacity, and other runs start and finish. A
+scheduled tick of a node that run covers is still skipped as in flight until it ends
+(`barca docs remote`, "When an upload fails after the steps succeeded", has the limits).
 
 A second SIGTERM or SIGINT during the drain cancels the runs in flight instead: each run is
 recorded as `cancelled` in `barca history`, with `[barca] run cancelled: server shutdown` in its

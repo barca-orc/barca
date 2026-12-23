@@ -71,3 +71,23 @@ pub(crate) async fn record_failed_retry(
     )
     .await
 }
+
+/// `run` takes over the upload of `store_path`: the row says it is in flight (`in_flight`) by
+/// that run. The attempt is counted when it is settled.
+pub(crate) async fn claim(
+    conn: &Connection,
+    store_path: &str,
+    run: &str,
+    in_flight: &str,
+) -> Result<u64, libsql::Error> {
+    conn.execute(
+        "UPDATE pending_uploads SET error = ?3, run_id = ?2, updated_at = datetime('now') \
+         WHERE store_path = ?1",
+        [
+            Value::Text(store_path.to_string()),
+            Value::Text(run.to_string()),
+            Value::Text(in_flight.to_string()),
+        ],
+    )
+    .await
+}
