@@ -152,7 +152,7 @@ waiting for it. A draining server takes nothing over. The server that took over 
 open the project socket ([Server Mode: a Shared Ledger and --server](/reference/server-mode/)); it is reached by its URL. A `--read-only`
 server holds the lock too but no queue, so a writer started beside one resumes as usual; a
 `--read-only` server that did not get the lock at startup never takes it. A `--read-only`
-server of barca 0.63.3 or earlier does not say in the lock that it is read-only, so a writer
+server of barca 0.63.4 or earlier does not say in the lock that it is read-only, so a writer
 beside it waits as it does beside a writing server, and resumes the queue when that server
 exits.
 

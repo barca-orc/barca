@@ -725,3 +725,58 @@ fn memory_fits_counts_parked_memory_and_never_waits_on_it_alone() {
     // ...and holds nothing back alone.
     assert!(memory_fits(0, 6, 8, 10));
 }
+
+/// Steps that nothing going on can make ready end the wait with an error (#1342): two keys of
+/// a count call whose third member never arrives are in no call, so none is ready or leased,
+/// and no event would come. Before, `run_until_closed` waited here until the run was
+/// cancelled.
+#[tokio::test]
+async fn a_wait_that_no_event_can_end_is_an_error() {
+    let (mut pool, _seen) = loop_of(test_config("stalled-wait", 1), 1);
+    let mut coord = Coordinator::new();
+    let mut cost = CostModel::new();
+    coord.require_calls(["p.py:b".to_string()].into(), 100);
+    let group = coord.begin_deferred_calls(3, 1, 3);
+    coord.append_deferred_members(group, (0..2).map(|i| format!("p.py:b[k={i}]")).collect());
+    for i in 0..2 {
+        let step_id = barca_model::StepId::new(
+            "p.py:b",
+            barca_model::model::PartitionKey::from_iter(
+                [("k".to_string(), i.to_string())].into_iter(),
+            ),
+        );
+        coord.add_item(step_id, test_spec("b"), vec![]);
+    }
+    let cancel = CancellationToken::new();
+    let waited = tokio::time::timeout(
+        Duration::from_secs(60),
+        pool.run_until_closed(&mut coord, &mut cost, None, None, &cancel),
+    )
+    .await
+    .expect("the wait ends by itself");
+    let error = waited.expect_err("a wait that cannot end is an error");
+    assert!(
+        error.starts_with("internal error: 2 steps wait for inputs"),
+        "{error}"
+    );
+    assert!(pool.workers[&worker(0)].leases.is_empty());
+    pool.shutdown().await;
+}
+
+/// The same check leaves a wait alone while something can still end it: a leased step.
+#[tokio::test]
+async fn a_wait_for_a_leased_step_is_not_an_error() {
+    let (mut pool, _seen) = loop_of(test_config("leased-wait", 1), 1);
+    let mut coord = Coordinator::new();
+    let mut cost = CostModel::new();
+    add_plain(&mut coord, "a");
+    let cancel = CancellationToken::new();
+    let waited = tokio::time::timeout(
+        Duration::from_millis(300),
+        pool.run_until_closed(&mut coord, &mut cost, None, None, &cancel),
+    )
+    .await;
+    assert!(waited.is_err(), "the loop still waits for its worker");
+    assert_eq!(leased(&pool, &coord), ["p.py:a"]);
+    pool.shutdown().await;
+}

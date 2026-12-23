@@ -217,6 +217,15 @@ impl EngineLoop {
                 // produce a completion event.
                 return Err("no workers available and work remains".to_string());
             }
+            if beside.is_none() && self.cannot_progress(run.coord, waiting_for_share) {
+                // Steps remain and nothing that is going on can make one ready: waiting
+                // here would never end (#1342).
+                return Err(format!(
+                    "internal error: {} steps wait for inputs that nothing running will \
+                     produce; this is a bug in barca, please report it",
+                    run.coord.unfinished_count()
+                ));
+            }
 
             let event = match self
                 .wake(
@@ -262,6 +271,24 @@ impl EngineLoop {
             // A draining server past its deadline starts nothing (#951): the run waits,
             // with no worker, until the server stops it.
             && self.config.host.starts_steps()
+    }
+
+    /// Unfinished steps that no event can move: none is ready, leased, waiting for a retry
+    /// timer or for another run's claim, no worker is starting or frozen, and the run is not
+    /// waiting for shared capacity. Every event the loop waits for comes from one of those,
+    /// so the wait would not end. Checked after [`Coordinator::is_finished`] and, for
+    /// [`Self::run_until_closed`], after the closed and settled checks.
+    fn cannot_progress(&self, coord: &Coordinator, waiting_for_share: bool) -> bool {
+        coord.ready_count() == 0
+            && !coord.awaits_retry()
+            && self.workers.values().all(|worker| worker.leases.is_empty())
+            && self.frozen.is_empty()
+            && self.runtimes.starting() == 0
+            && !waiting_for_share
+            && self
+                .steps
+                .as_ref()
+                .is_none_or(|steps| steps.awaiting.is_empty())
     }
 
     /// Wait for the next thing the loop acts on. An event from a runtime is handed back; what
