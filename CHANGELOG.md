@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.63.6 (2026-12-23)
+
 ### Bug Fixes
 
 - **A `barca serve` started beside a live server on the same project no longer takes that
