@@ -184,7 +184,8 @@ def total(f: list, x: int, y: int) -> int:
 def test_a_step_stopped_in_parallel_keeps_its_memory_and_its_branches_do_not_wait_for_it(tmp_path):
     """Real workers: `fan` is estimated at 8 GB of a 10 GB budget and stops in `parallel()`.
 
-    Its branches have no estimate and run. While only `fan`'s memory is held, `mem_x` (6 GB)
+    Its branches have no estimate and reserve no memory; they queue behind `mem_y` in the ready
+    order, so they start once `mem_x` has ended. While only `fan`'s memory is held, `mem_x` (6 GB)
     starts although 8 + 6 is over the budget: memory held only by a stopped step holds nothing
     back. `mem_y` (3 GB) then waits for `mem_x` to end: 6 + 3 fits the budget by itself, and
     does not with the 8 GB `fan` holds until its branches, which outlast `mem_x`, are done.

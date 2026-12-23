@@ -297,7 +297,10 @@ impl Sim {
 #[tokio::test(start_paused = true)]
 async fn a_step_at_the_front_that_fits_is_never_left_waiting() {
     // 1368 is the first seed that finds the stall #1278 fixed (an admission that tells nobody
-    // moves the moment the order changes): 8,000 seeds found no other.
+    // moves the moment the order changes): 8,000 seeds found no other. The seed is not that
+    // fix's guard: a change to what the simulation draws moves it. The guards are
+    // `an_admission_that_moves_the_moment_the_order_changes_tells_the_waiting_runs` and
+    // `a_request_takes_what_fits_when_an_admission_moves_the_moment_the_order_changes`.
     for seed in (0..400).chain([1368]) {
         let mut sim = Sim::new(seed);
         sim.log.push(format!("{:?}", sim.cap.snapshot()));
