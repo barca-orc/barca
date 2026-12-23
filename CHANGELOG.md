@@ -24,6 +24,28 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   `interrupted`, the queued runs start in order, and each holds back its node's catch-up and
   ticks only until it has run. A resumed run that does not end still holds the runs queued
   behind it, as any run does with `--max-runs 1`.
+- **`sort_by=` sorts the table of a step without `batch=` (#1294).** A step that writes one
+  file is stored in the order it returned its rows, and a DuckDB relation with no final
+  `ORDER BY` returns them in an order that depends on its threads: the same code and inputs
+  then give other bytes from run to run, so the artifact is uploaded again, sinks are
+  rewritten and what reads a `cutoff=True` asset runs again for nothing. `sort_by=["col", ...]`
+  was accepted on such a step and ignored. It now sorts the returned pandas, polars (LazyFrame
+  too) or Arrow table or DuckDB relation by those columns, ascending with nulls last, before
+  the artifact and its file sinks are written (a dataset sink, a path ending in `/`, is not
+  written in that order); on a partitioned step without `batch=`, each key's table. A relation is sorted by DuckDB as it is written, within its memory limit: 2.5 million
+  rows of 13 columns wrote in 0.4 s unsorted and 0.4 to 0.6 s sorted (peak 0.8 and 0.9 GiB),
+  50 million in 5.1 s and 6.6 to 7.0 s (3.1 and 8.3 to 9.7 GiB; 1.3 and 2.8 to 3.0 GiB in 5.8
+  and 9.4 to 17.8 s under `SET memory_limit='2GB'`). A list, a dict or any other value is not
+  reordered, a column the table lacks fails the step, and the columns are the step's promise
+  of a total order, as with `batch=`. **A step that declares no `sort_by=` is stored as
+  before, in the order it returned: barca still does not sort by default** (a step that ends
+  in `ORDER BY`, a top-N or a time series keeps its order). On upgrade nothing runs again and
+  no cached result changes. A step that already declared `sort_by=` without `batch=` keeps its
+  cached result and is stored sorted the next time it is computed: that one recompute warns
+  that it produced different bytes, rewrites its sinks and uploads, and reruns what reads it
+  if it is `cutoff=True`, once. `barca docs assets`, "Row order: `sort_by=`"; `barca docs
+  artifacts` names row order and floating-point sums as the two usual causes of the
+  different-bytes warning.
 
 ## 0.63.3 (2026-12-23)
 

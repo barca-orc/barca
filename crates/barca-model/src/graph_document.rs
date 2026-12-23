@@ -704,8 +704,9 @@ impl Node {
                     }
                 }
             }
-            None if self.drop_extra_keys || !self.sort_by.is_empty() => {
-                return Err(self.error("batch", "required by drop_extra_keys or sort_by"));
+            // `sort_by` needs none: it also orders the one table of an unbatched step (#1294).
+            None if self.drop_extra_keys => {
+                return Err(self.error("batch", "required by drop_extra_keys"));
             }
             _ => {}
         }

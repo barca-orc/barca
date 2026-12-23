@@ -98,6 +98,12 @@ pub(crate) fn work_of<'a>(
         partition_source: spec.partition_source,
         previous: spec.previous_sensor.as_deref(),
         aligned,
+        // A child's result goes back to its caller as returned: only a step's own is sorted.
+        sort_by: item
+            .group
+            .is_none()
+            .then(|| coord.sorted_by(item.id))
+            .flatten(),
         trace,
     }
 }

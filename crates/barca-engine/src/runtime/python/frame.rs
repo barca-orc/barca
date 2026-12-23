@@ -79,6 +79,10 @@ pub(crate) fn build_step_json(work: &Work<'_>) -> serde_json::Value {
         // without one: its function takes a list of keys, so it makes a call of this key.
         step["batched"] = serde_json::json!(true);
     }
+    // The columns the worker sorts a returned table by before it writes it (`sort_by=`).
+    if let Some(columns) = work.sort_by {
+        step["sort_by"] = serde_json::json!(columns);
+    }
     // The step's trace context, without requiring a Python SDK.
     if let Some(trace) = &work.trace {
         step["datadog"] = trace.clone();
