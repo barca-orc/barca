@@ -11,6 +11,29 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 ### Bug Fixes
 
 - **A pipeline file with `from module import *` below its import from barca keeps its nodes (#1345).** Such a file lost every decorated function without an error unless the module set a literal `__all__`: `barca get a.py` answered `no @asset, @sensor, or @task functions found`, or ran the other files without it. barca now reads the star import without running it when the module is a project module that never mentions `__all__` (its public top-level names) or sets it once to a literal list or tuple, and that uses no star import, `globals()`, `exec`, `setattr` or `sys.modules` itself; a function or group the module binds can be named as an input or group member, as if imported by name. A module that binds `asset`, `sensor` or `task` at its top level, outside any block (`def`, `class`, an assignment, an import), takes that name from barca, exactly as `from module import task` does; one that passes barca's own on, or does not bind it, leaves it barca's. Where the source does not say which, the load stops with exit 2 and an error naming the file, the decorator's line and the star import's line, instead of leaving the function out: a star import barca cannot read (a missing or installed module, a computed `__all__`, a module with its own star import); a name the module only may bind (inside an `if`, a `try` or a loop, by a `global` in a function, or as a submodule of the package, `module/task.py`), where the error also names that line or file; and a star import inside a block of the file whose module binds the name. The same error covers every barca name the file uses where barca reads it, not only the node decorator: a helper in a decorator's arguments (`partitions(...)`, `collect(...)`, `Schedule(...)`, `Manual`), a decorator stacked on a node (`@sink`, `@unsafe`), a `group(...)` declaration and `parallel()` in a node's body. A file whose helper a star import may bind loaded on 0.63.5 and earlier where the module set a literal `__all__`, with the helper read as the module's (an asset without its partitions); it is now the error. **Two idioms that 0.63.5 and earlier answered by silently dropping the file's nodes now stop the load with exit 2** when the module cannot be read or binds a decorator's name: `try: from module import *` / `except ImportError: pass`, and `if TYPE_CHECKING: from module import *`. Import the name from barca again below the star import, or move the star import above the import from barca; a star import above it needs nothing, and a name no node decorator uses is not reported. An input or group member the file does not define and no readable star import binds is an error that names the star imports that could supply it. `barca serve` loads a file again when a module read for one of its star imports changes. `barca docs assets`.
+- **A `barca serve` started beside a live server on the same project no longer takes that
+  server's run queue for a dead predecessor's (#1324).** A server reads the queue the
+  metadata DB records when it starts: the queued runs are resumed and a run recorded as
+  executing is ended `interrupted`. It did so whether or not the server that wrote the queue
+  was still running, so a second server recorded the first one's executing run `interrupted`
+  and started its queued runs a second time. The queue is now a predecessor's only when no
+  server holds `.barca/serve.lock`; otherwise the new server resumes and interrupts nothing
+  and prints `[barca] warning: another server holds this environment (...)`. It then tries
+  for the lock every 2 seconds and, when the holder exits (drained or killed), takes it and
+  does once what a server started at that moment does: the holder's executing run is recorded
+  `interrupted`, its queued runs are resumed behind this server's own, and
+  `[barca] the server that held this environment has exited; ...` is printed. Without that
+  the queue of a holder that exited waited until some server was next started. A `--read-only`
+  server holds the lock and no queue, so a writer started beside one resumes as before, and
+  never takes the lock later. A `serve.lock` that cannot be opened or locked for another
+  reason is now reported (`[barca] warning: could not take .barca/serve.lock (...)`); the
+  queue is resumed as before. Two writing servers on one project remain unsupported, and a
+  killed server's worker can still be executing a step when a new run of the same node starts
+  (`barca docs serve-ops`). The restart after a
+  killed server is unchanged and now tested with one run slot: the run that was executing is
+  `interrupted`, the queued runs start in order, and each holds back its node's catch-up and
+  ticks only until it has run. A resumed run that does not end still holds the runs queued
+  behind it, as any run does with `--max-runs 1`.
 
 ## 0.63.5 (2026-12-23)
 
