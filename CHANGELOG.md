@@ -12,6 +12,35 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 - **A server loads a file again when a file its load depended on appears or changes (#1334).** `barca serve` kept its graph while the files it was started with were unchanged. A file of `group(...)` declarations that named a member from a pipeline file added after the server started (`from pipeline.combos import combos`), or an asset that took an input from one, was reported once as `not loaded` and stayed so until a restart, because the server never read the new file; `barca get` through the server then failed where `--local` worked. The server now reads a pipeline file it was not started with for the nodes a loaded file takes as inputs or names in a group, as a one-shot command does for a file named alone, and keeps its graph only while every file it was loaded from is unchanged, including each path where a module was looked for and not found. The next request that reads the graph loads it again. Whether a file changed is read from its size, times and inode before the load read it and after, not from the clock, so a file dated in the future costs nothing. When a file changes, appears or is deleted while the graph is loading, the server loads once more before it answers; when files keep changing, the request is answered with the graph it has, which no route keeps and the scheduler does not keep its jobs from, so such files cost each request one load. With `--watch` those files are watched too, from the load that first reads them and under the name the filesystem has for them, so the schedule follows; a write to another file in their directories loads nothing. A node read this way is a node of the server's graph like any other: it is listed and its schedule or sensor runs, while the other nodes of its file are not loaded until a restart. A server follows only to files under its project root: an input or a member whose file is outside it (`asset_ref("../shared/x.py:up")`, an absolute path, a relative import that climbs above the root) is reported as not loaded, as before, and the message now says why; a one-shot command follows it, as before. A group file named alone (`barca list pipeline/groups.py --groups`) now brings its members' files along instead of stopping with exit 2. The message names the member as it is written, `unknown or ambiguous member combos (from pipeline.combos)`, where it printed `Imported { module: "pipeline.combos", name: "combos" }`. Unchanged: without `--watch` the schedule is the one loaded at startup. `barca docs discovery`, `barca docs groups`.
 
+## 0.63.5 (2026-12-23)
+
+### Bug Fixes
+
+- **A run or a plan too large for one request reaches the server's ledger (#1343).** With a
+  server configured, `barca get` and `barca run` post a finished run to `POST /ledger/runs`
+  and ask about a plan with `POST /ledger/lookup`, one request each, and the server reads a
+  body of at most 2 MiB. A run of 3,000 to 5,000 steps, depending on the length of its node
+  ids and store paths (2,919,188 bytes at 5,000 steps here), got `413`: the command exited 0
+  with a warning that the server "could not be reached", the run
+  stayed `unsynced`, every later command computed it again and failed the same way; at
+  20,000 keys the lookup got `413` and the command ended with exit 3 before running anything.
+  A client now sends a run as several requests of at most 1,000,000 bytes of step rows and 2,000 of them
+  (`"partial": true` on all but the last) and a lookup as requests of at most 4,000 pairs.
+  The server checks and records each request on its own: the results of an accepted request
+  are in the ledger at once, the run row is written by the last request, a refused request
+  records nothing of itself, and a request sent again adds nothing, so the next command
+  repeats a run that failed part-way from its first request. A run of 50,000 steps is
+  recorded (about 23 s for the report on a loaded laptop), and the server peaked at 81 MiB
+  resident for 400,000 steps in 200 requests. The posting machine still holds the whole post
+  in memory (about 3.3 KB a step). `GET /health` reports the limit as
+  `capabilities.ledger_post_bytes`, and a `413` on these routes is now the error envelope.
+  Compatibility: against a server of 0.63 or earlier a run that fits one request is sent as
+  before and a larger one is not sent (the warning says to upgrade the server; the run waits
+  `unsynced`); a client of 0.63 or earlier still gets `413` for a large run from any server,
+  and sends it once it is upgraded. A `413` (also from a proxy) is named as such in the
+  warning. The run id a server gives a posted run is now derived from the poster's run id.
+  `barca docs server-mode`, "A run in several requests".
+
 ## 0.63.4 (2026-12-23)
 
 ### Bug Fixes

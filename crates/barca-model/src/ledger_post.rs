@@ -60,11 +60,33 @@ pub struct LedgerStep {
     pub error: Option<String>,
 }
 
+/// The largest body `POST /ledger/runs` and `POST /ledger/lookup` accept, in bytes. `GET
+/// /health` reports it as `capabilities.ledger_post_bytes`; a server that reports it accepts a
+/// run in parts ([`LedgerPost::partial`]).
+pub const POST_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// The most bytes of step rows a client puts in one request of a run sent in parts, whatever
+/// larger limit the server reports: under the 1 MiB many reverse proxies allow by default.
+pub const PART_MAX_BYTES: usize = 1_000_000;
+
+/// The most step rows in one request of a run sent in parts. The server checks every object of
+/// a request in the store before it answers, so this bounds how long one request takes.
+pub const PART_MAX_STEPS: usize = 2000;
+
+/// The most `(node id, run hash)` pairs a client asks about in one `POST /ledger/lookup`.
+pub const LOOKUP_MAX_KEYS: usize = 4000;
+
 /// The body of `POST /ledger/runs`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LedgerPost {
     pub run: LedgerRun,
     pub steps: Vec<LedgerStep>,
+    /// `true` on every request of a run sent in parts except the last: more steps of this run
+    /// follow. The server verifies and records the steps of such a request and no run row;
+    /// the request without it (the last part, or a run sent whole) records the run. Never
+    /// kept in `ledger_posts`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     /// The base ids of the steps whose new bytes under an unchanged run hash are expected, not
     /// a sign of a nondeterministic function (`barca_service::cache::checks_bytes`): a `Manual`
     /// asset. Taken from the graph when the post is built and kept with it in `ledger_posts`,
@@ -75,6 +97,16 @@ pub struct LedgerPost {
 }
 
 impl LedgerPost {
+    /// The run id a server records this post's run under: 12 hex digits, as every run id, of
+    /// a digest of the poster's run id. Every part of a run sent in several requests names
+    /// the same run before the run row exists, and a part that is sent again finds its rows.
+    pub fn server_run_id(&self) -> String {
+        let digest = crate::hash::sha256_hex(
+            format!("barca ledger post\0{}", self.run.run_id.trim()).as_bytes(),
+        );
+        digest[..12].to_string()
+    }
+
     /// The steps of `bytes_changed` (the server's answer to this post) that get the
     /// non-determinism warning: those whose node promises the same bytes for the same code and
     /// inputs.

@@ -209,9 +209,9 @@ machine's code. In order:
 1. The command prints `[barca] server <url> (<source>)` and asks `GET /health`. The server must
    speak this barca's API version and write to the same store as this project's `[remote]`.
 2. Runs this machine could not post before are posted again (below).
-3. One `POST /ledger/lookup` asks about every run hash of the plan that is known before anything
-   runs. A step downstream of a sensor (its output is part of the hash) is asked about when its
-   phase is decided, one request per such phase.
+3. `POST /ledger/lookup` asks about every run hash of the plan that is known before anything
+   runs, at most 4,000 pairs a request. A step downstream of a sensor (its output is part of
+   the hash) is asked about when its phase is decided.
 4. A hit is a cache hit as usual: its artifact is fetched from the store when something reads
    it. A local copy whose SHA-256 differs from the digest the server recorded is replaced by the
    store's copy. A miss runs here.
@@ -219,7 +219,8 @@ machine's code. In order:
    (store paths and digests). The server checks that every object exists in its store with that
    digest (an object store, which has no content checksum to compare, by size) before it records
    anything, and records the run with `triggered_by: client` and this machine's run id as
-   `client_run_id` (`barca history --json` shows both).
+   `client_run_id` (`barca history --json` shows both). A run of more than 2,000 steps, or
+   1,000,000 bytes of step rows, is sent in several requests (below).
 
 `--dry-run` is decided against the ledger and posts nothing. Only assets are posted: tasks and
 sensors run here and stay in this machine's history.
@@ -233,11 +234,55 @@ The lookup is by run hash only. Two people with the same code share results; a p
 `report.py` gets misses for the nodes the edit changed and hits for the rest, and the rows they
 post are keyed by their own hashes.
 
+### A run in several requests
+
+The server reads a ledger request of at most 2 MiB (2,097,152 bytes; `GET /health` reports it
+as `capabilities.ledger_post_bytes`) and answers `413` to a larger one. A step row is some 400
+to 700 bytes (the node id, two 64-character hashes and the store path, which holds a third), so
+2 MiB is 3,000 to 5,000 steps, and a lookup's 2 MiB about 17,000 pairs. A run with more is
+sent as several `POST /ledger/runs`, each with the run row and a consecutive slice of
+the step rows, at most 1,000,000 bytes and 2,000 rows of them, and `"partial": true` on every
+request but the last. A 50,000-step run is 25 to 35 requests.
+
+- Each request is checked against the store and recorded on its own, in one transaction. The
+  results of a request the server accepted are in the ledger from then on, and other machines
+  get hits for them.
+- The run itself is recorded by the last request. Until then the server's `history` and
+  `GET /runs` do not show it; the step rows already recorded name the run id it will have.
+- If a request is refused or does not arrive, the command stops sending, prints the warning
+  below with `request <n> of the <m> the run is sent in failed (<why>)`, and keeps the whole
+  post `unsynced`. Nothing of the refused request is recorded, and what the requests before
+  it recorded stays.
+- The next command sends the run again from its first request. A request the server already
+  recorded adds nothing, so sending it twice leaves one row a step.
+- Two machines that post the same result are handled as for a run in one request (below):
+  the first one recorded stays, and the other is told if its bytes differ.
+
+Memory: the server holds one request at a time (a 400,000-step run sent as 200 requests
+peaked at 81 MiB resident on one laptop). The posting machine builds one request at a time,
+but it still reads the run's step rows into memory and keeps the post as one row of
+`ledger_posts` (about 600 bytes a step): a command that sent a 50,000-step post peaked 166 MiB
+above the same command with nothing to send, about 3.3 KB a step.
+
+A server of 0.63 or earlier takes a run in one request only: it would record the first of
+several as the whole run. Against such a server (no `capabilities.ledger_post_bytes`) a run
+that fits 2 MiB is sent whole, as before, and a larger one is not sent: the warning says
+`this server does not take a run in several requests (barca 0.63 or earlier): upgrade the
+server`, and the run waits `unsynced` until a command finds a newer server at that URL. A
+client of 0.63 or earlier sends every run whole and gets `413` for a large one from any
+server; after it is upgraded, its next command sends the runs that waited.
+
+A reverse proxy in front of the server must allow a request body of 1 MB (nginx's default,
+`client_max_body_size 1m`, does). If it answers `413` the warning reads `the server answered
+413: the request (<n> bytes) is larger than the server, or a proxy in front of it, accepts`.
+The same answer to `POST /ledger/lookup` ends the command before it runs anything (exit 3).
+
 ### When the post does not go through
 
 The run is a success here whatever happens to its post: the exit code and the output do not
 change. If the server refuses the post (`409`: an object is missing, outside its store, or does
-not have the posted digest) or cannot be reached, the command prints
+not have the posted digest; `413`: a request is too large), or cannot be reached, the command
+prints
 
 ```
 [barca] warning: run <id> was not recorded on the server <url>: <why>; it stays on this machine (unsynced) and the next command against the server sends it again
@@ -509,7 +554,8 @@ gets.
 | a command waits 60 seconds for the metadata database's lock (`--local` beside a busy server) | 3 | the lock file and the process holding it (pid and command line, Linux only) |
 | the server writes to another store (or another environment) than this project's `[remote]` (a local run) | 2 | both stores |
 | a server is configured and the project has no `[remote]` (a local run) | 2 | the missing `[remote]` section |
-| the post after a local run is refused or does not arrive | 0 (the run's own code) | the run id and why, on stderr |
+| the post after a local run is refused (`409`, `413`), does not arrive, or cannot be sent to a server of 0.63 or earlier (too large for one request) | 0 (the run's own code) | the run id and why, on stderr; with several requests, which one failed |
+| `POST /ledger/lookup` is answered `413` (a proxy that allows less than 1 MB) | 3 | the request's size |
 | an error the server answers with (an unknown target, a task given to `get`) | as locally | as the local command prints it |
 | a stream transport outage exceeds `BARCA_SERVER_RECONNECT` | 3 | the run id |
 | `logs -f --server` cannot recover a complete replay | 3 | the run id and recorded-log command |
@@ -627,14 +673,16 @@ streams are idle. Auth-off mode rejects token administration.
 
 | Route | Body | Answer |
 |---|---|---|
-| `POST /ledger/lookup` | `{"hashes": [{"node_id", "run_hash"}]}` | `{"results": [{"node_id", "run_hash", "exists", "path", "format", "size_bytes", "digest"}]}`, one per pair, in order; only `exists: false` for a miss |
+| `POST /ledger/lookup` | `{"hashes": [{"node_id", "run_hash"}]}`, at most 2 MiB | `{"results": [{"node_id", "run_hash", "exists", "path", "format", "size_bytes", "digest"}]}`, one per pair, in order; only `exists: false` for a miss; `413` with the error envelope for a larger body |
 | `GET /sql/views?files=a.py` | - | `{"views": [{"name", "node", "kind", "partitioned", "format", "files": [{"path", "partition", "content_hash"}], "stale", "run_hash"}], "missing": [{"name", "node", "command", ...}], "duplicates": [{"name", "ids"}]}`: which result each `barca sql` view reads |
 | `GET /materializations?limit=N&offset=M` | - | `{"materializations": [...], "total", "limit", "offset"}`: step results, newest first (`barca.materializations`); `limit` defaults to 1000, at most 10000 |
 | `POST /sql/query` | `{"query": "select ...", "limit": 1000}` | `{"columns", "rows", "total", "truncated", "hint"?, "notes"?}`: the document `barca sql --json` prints, for one `SELECT` over barca's tables (`barca.runs`, `barca.materializations`, `barca.nodes`, `barca.schedules`, `barca.ticks`, `barca.queue`); `400` for anything else or rows past 4MB, `408` past 5 seconds, `429` beyond four queries at once, `503` without DuckDB |
-| `POST /ledger/runs` | `{"run": {...}, "steps": [...]}`: the run row and its step rows | `201 {"run_id", "bytes_changed"}`, or `409` with the error envelope naming the node and nothing recorded; `400` on a server with no store, `403` on a `--read-only` one, `503` while it shuts down |
+| `POST /ledger/runs` | `{"run": {...}, "steps": [...]}`: the run row and its step rows, at most 2 MiB; with `"partial": true`, the run row and some of its step rows, more to follow | `201 {"run_id", "bytes_changed"}`, or `409` with the error envelope naming the node and nothing of the request recorded; `413` for a larger body; `400` on a server with no store, `403` on a `--read-only` one, `503` while it shuts down |
 
 A repeated post of a run the server already recorded (same `run.run_id`) answers `201` with the
-run it recorded.
+run it recorded. A `partial` request records its step rows and no run; `run_id` in its answer
+is the id the run gets when the request without `partial` arrives ("A run in several
+requests", above).
 
 `POST /sql/query` is the one route on which the server runs SQL, and never over results or
 files. It is a read: a `--read-only` server serves it, and with `--auth token` it needs a token

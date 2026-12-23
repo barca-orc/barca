@@ -1455,6 +1455,22 @@ pub(crate) async fn insert_posted_run(
     .await
 }
 
+/// The run id a finished post of `client_run_id` was recorded under.
+pub async fn posted_run_id(
+    conn: &Connection,
+    client_run_id: &str,
+) -> Result<Option<String>, libsql::Error> {
+    let mut rows = conn
+        .query(
+            "SELECT run_id FROM runs WHERE client_run_id = ?1 LIMIT 1",
+            [client_run_id],
+        )
+        .await?;
+    let found = rows.next().await?.and_then(|row| row.get::<String>(0).ok());
+    while rows.next().await?.is_some() {}
+    Ok(found)
+}
+
 /// Original worker-fatal causes, retained independently of the final materialization.
 pub async fn set_worker_failures(
     conn: &libsql::Connection,

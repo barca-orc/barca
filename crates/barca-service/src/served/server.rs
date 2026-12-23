@@ -21,6 +21,11 @@ pub enum HealthStatus {
 pub struct Capabilities {
     /// The version of event-stream resume (`Last-Event-ID`) the server speaks.
     pub event_resume: u32,
+    /// The largest body `POST /ledger/runs` and `POST /ledger/lookup` accept, in bytes. A
+    /// server that reports it accepts a run in parts (`partial` in the post).
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub ledger_post_bytes: u64,
 }
 
 /// `cache` of `GET /health`: `.barca/` against its size limit, as last measured.

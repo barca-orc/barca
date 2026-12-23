@@ -1472,3 +1472,79 @@ Limits and findings:
 - Seeding took 380 s (`chain`), 468 s (`static`) and 1,661 s (`mixed`) for 400,000 steps on this
   loaded machine; the end of each run spent minutes walking the artifact directory. Not
   investigated here.
+
+## A new server's first reads after the pack pass was paged (2026-12-24)
+
+The section above ends on what it did not change: a new server's first `GET /state` peaked at
+313 to 415 MiB at 200,000 keys an asset, because the pack pass of the startup checkpoint read
+every loose result of an asset to choose 4,096 to pack. #1338 (0.63.2) reads them a page of
+keys at a time. Measured again on `dd38d9d6` (0.63.3) against 0.63.1.
+
+Machine: Apple M4 Max, 16 cores, 64 GB, macOS 26.2, Python 3.14.3, `pool_size = 4`. 0.63.3
+is a `maturin develop --profile fast` build of the commit (no LTO); 0.63.1 is the released
+wheel from PyPI (`uv tool run --from barca==0.63.1`). The profiles differ, so the times are
+not comparable between the two; the question here is memory. The machine was shared with
+other builds and test runs throughout (load average 17 to 62).
+
+Method: `benchmarks/partition_audit/inspection_cases.py seed mixed DIR --keys N` on 0.63.3
+(with `BARCA_CACHE_PACK_SMALL=0` for the 200,000-key project, so every result was loose:
+400,003 files), then for each row a new `barca serve pipeline.py --no-schedule` over that
+project: `GET /state`, `GET /nodes?sample=0`, twenty seconds with no request (longer while the
+peak was still growing), then `GET /assets/scored/partitions/overview`. Each cell is the
+request's wall time, the server's lifetime peak physical footprint after it and, in brackets,
+its resident size (`benchmarks/partition_audit/process_memory.py`). "First start" has
+`.barca/gc-state.json` put back to what the seed left, so the server's first size check counts
+the project as a new one; "second start" follows it without that. A range is two rounds, in
+the order 0.63.1 then 0.63.3. The rounds are not identical projects: each start with packing
+on packed 0 to 12,288 results, so the loose results went from 400,003 to 354,943 over the
+twelve starts.
+
+**mixed, 200,000 keys an asset**
+
+| `[cache] pack_small` | Build | Start | `GET /state` | `GET /nodes?sample=0` | Idle | `GET .../overview` |
+|---|---|---|---:|---:|---:|---:|
+| on (default) | 0.63.1 | first | 8.6-15.0 s, 397-422 MiB (313-334) | 6.3-56.0 s, 397-422 MiB | 397-421 MiB | 11.5-50.1 s, 883-897 MiB |
+| on (default) | 0.63.1 | second | 5.9-26.6 s, 397-402 MiB (301-340) | 4.8-17.6 s, 397-402 MiB | 403 MiB | 11.6-41.7 s, 784-1,126 MiB |
+| on (default) | 0.63.3 | first | 9.7-15.3 s, 119-122 MiB (121-124) | 9.0-15.1 s, 119-122 MiB | 119-122 MiB | 21.7-38.2 s, 299-316 MiB |
+| on (default) | 0.63.3 | second | 17.9-28.6 s, 112-123 MiB (120-123) | 10.5-19.8 s, 112-123 MiB | 112-123 MiB | 27.2-38.7 s, 294-298 MiB |
+| off | 0.63.1 | first | 10.4-19.0 s, 38-40 MiB (50-51) | 9.9 s, 38-42 MiB | 39-42 MiB | 15.9-17.4 s, 842-848 MiB |
+| off | 0.63.3 | first | 14.6-23.8 s, 40 MiB (53-54) | 13.5-15.3 s, 40 MiB | 40 MiB | 23.2-35.4 s, 303-304 MiB |
+
+**mixed, 50,000 keys an asset** (seeded with packing on: 91,811 loose results; one round)
+
+| `[cache] pack_small` | Build | Start | `GET /state` | `GET /nodes?sample=0` | `GET .../overview` |
+|---|---|---|---:|---:|---:|
+| on (default) | 0.63.1 | first | 4.4 s, 81 MiB (90) | 6.3 s, 81 MiB | 4.1 s, 201 MiB |
+| on (default) | 0.63.1 | second | 3.6 s, 45 MiB (56) | 3.1 s, 45 MiB | 3.1 s, 192 MiB |
+| on (default) | 0.63.3 | first | 2.0 s, 72 MiB (86) | 1.7 s, 73 MiB | 5.0 s, 112 MiB |
+| on (default) | 0.63.3 | second | 2.4 s, 51 MiB (65) | 1.7 s, 51 MiB | 6.8 s, 109 MiB |
+| off | 0.63.1 | first | 2.7 s, 37 MiB (49) | 4.2 s, 40 MiB | 2.7 s, 223 MiB |
+| off | 0.63.3 | first | 2.4 s, 34 MiB (47) | 2.3 s, 36 MiB | 8.4 s, 98 MiB |
+
+What the numbers say:
+
+- At 200,000 keys with packing on, the first read of a new server peaks at 112 to 123 MiB on
+  0.63.3 where 0.63.1 peaked at 397 to 422 MiB. The server's trace says why: the pack pass
+  held at most 16,383 rows (`[trace] pack pass 5851.4ms (most rows held 16383)`), took 6 to
+  16 s and packed 4,096 to 12,288 results a start. 0.63.1's passes took 6 to 16 s as well;
+  its first start packed nothing in three passes and each of the other three packed 4,096.
+- With packing off both builds stay at 38 to 42 MiB for `/state` and `/nodes` at 200,000 keys
+  and 34 to 40 MiB at 50,000: those reads do not grow with the keys. The 0.63.3 server with
+  packing on is therefore about 80 MiB above the same server with it off at 200,000 keys.
+  What makes up that difference was not broken down.
+- At 50,000 keys, in the one round of the table, the pack pass did nothing at startup on
+  either build (4 to 12 ms, no rows held, the loose count unchanged), and the first start is
+  72 to 81 MiB against 45 to 51 MiB for the second: the difference is the first size check,
+  which counts the rows of the metadata database (`[trace] cache size check 985.2ms (most
+  rows held 20000)` on 0.63.3). That round is not what a start at 50,000 keys always does. A
+  second seeding of the same project (91,813 loose results) on the same build ran a pack
+  pass in each of four starts with packing on (6.5 to 17.1 s, at most 16,383 rows held,
+  4,096 to 8,192 results packed a start), and `GET /state` peaked at 106 to 125 MiB; with
+  packing off it peaked at 37 MiB. So the roughly 80 MiB above packing-off is there at 50,000
+  keys too when a pass runs: it does not grow from 50,000 to 200,000 keys.
+- The overview peak (the key view) is the change of the section above, not of #1338: 294 to
+  316 MiB on 0.63.3 against 784 to 1,126 MiB on 0.63.1 at 200,000 keys.
+
+Not measured: a release build of 0.63.3, a project with a store, more than two rounds, and
+why the starts of the first 50,000-key round ran no pack pass while those of the second
+seeding did.
