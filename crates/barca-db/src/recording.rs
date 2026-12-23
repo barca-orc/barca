@@ -255,21 +255,42 @@ pub async fn write_terminal_ledger(
     Ok(())
 }
 
-/// Record a verified post in one transaction: the run, then each step the ledger does not
-/// already hold. A step whose run hash the ledger holds with the same digest adds nothing; with
+/// Record a verified post in one transaction: the run (unless the post is `partial`: one part
+/// of a run sent in several requests, whose last part records it), then each step the ledger
+/// does not already hold. Every part of a run records under the same run id
+/// ([`LedgerPost::server_run_id`]), a step this run already has a row for is left alone, and a
+/// post of a run that is already recorded adds nothing, so any request can be sent again. A step whose run hash the ledger holds with the same digest adds nothing; with
 /// a different digest the ledger keeps its row unless refresh invalidated it. Both cases
 /// report the changed digest in `bytes_changed`.
 pub async fn record_post(db_path: &str, post: &LedgerPost) -> Result<PostAccepted, BarcaError> {
     let failed = |e: libsql::Error| BarcaError::Db(format!("failed to record a ledger post: {e}"));
-    let run_id = db::generate_run_id();
+    let run_id = post.server_run_id();
     let _g = db::db_guard().await;
     let (_db, conn) = db::open_conn(db_path).await?;
-    let bytes_changed = db::with_tx(&conn, "BEGIN IMMEDIATE", "ledger post", async {
-        db::runs::insert_posted_run(&conn, &run_id, &post.run)
+    let recorded = db::with_tx(&conn, "BEGIN IMMEDIATE", "ledger post", async {
+        // Decided inside the transaction: of two requests that finish the same run at once,
+        // the second finds the first one's run row and adds nothing.
+        if let Some(run_id) = db::runs::posted_run_id(&conn, post.run.run_id.trim())
             .await
-            .map_err(failed)?;
+            .map_err(failed)?
+        {
+            return Ok::<_, BarcaError>((run_id, Vec::new()));
+        }
+        if !post.partial {
+            db::runs::insert_posted_run(&conn, &run_id, &post.run)
+                .await
+                .map_err(failed)?;
+        }
         let mut bytes_changed = Vec::new();
         for step in &post.steps {
+            // A part that is sent again (its answer was lost, or a later part failed) adds
+            // nothing: this run already has the step's row.
+            if db::materializations::posted_step_recorded(&conn, &run_id, &step.node_id)
+                .await
+                .map_err(failed)?
+            {
+                continue;
+            }
             if StepStatus::Success.is(Some(&step.status)) {
                 let held = db::materializations::held_hashes(&conn, &step.node_id, &step.run_hash)
                     .await
@@ -309,9 +330,10 @@ pub async fn record_post(db_path: &str, post: &LedgerPost) -> Result<PostAccepte
                 .await
                 .map_err(failed)?;
         }
-        Ok::<_, BarcaError>(bytes_changed)
+        Ok::<_, BarcaError>((run_id, bytes_changed))
     })
     .await?;
+    let (run_id, bytes_changed) = recorded;
     Ok(PostAccepted {
         run_id,
         bytes_changed,

@@ -6,7 +6,8 @@
 //!
 //! 1. [`Ledger::prepare`]: `GET /health` (API version, and the server's store must be this
 //!    machine's `[remote]`), then every run this machine could not post before is posted again.
-//! 2. [`Ledger::prefetch`]: `POST /ledger/lookup` with every run hash of the cone that is known
+//! 2. [`Ledger::prefetch`]: `POST /ledger/lookup` (at most [`LOOKUP_MAX_KEYS`] pairs a
+//!    request) with every run hash of the cone that is known
 //!    before anything runs ([`barca_model::cache::cone_keys`]); a phase whose hashes depend on what
 //!    ran before it asks for the rest ([`barca_model::cache::phase_keys`]). Cache decisions then read
 //!    [`Ledger::answer`] instead of this machine's history. A hit is fetched from the store by
@@ -15,7 +16,9 @@
 //!    independent [`Ledger::for_prediction`] scope: each decision/recovery window loads its
 //!    pairs, with earlier answers replayed from private disk instead of retained in RAM.
 //! 3. [`Ledger::record_run`]: after the run's uploads are confirmed, `POST /ledger/runs` with
-//!    the run and its step rows. The server verifies each object before it writes anything. A
+//!    the run and its step rows, in several requests when they do not fit one (#1343: each
+//!    part verified and recorded on its own, the run by the last). The server verifies each
+//!    object before it writes anything of a request. A
 //!    rejected post (`409`) or a server that cannot be reached leaves the run a success here:
 //!    a warning names what was not recorded, and the post is kept in this machine's database
 //!    (`ledger_posts`, `unsynced`) until a later command sends it. A run with a result whose
@@ -100,7 +103,10 @@ pub struct RefreshAccepted {
     pub run_id: String,
 }
 
-pub use barca_model::ledger_post::{LedgerPost, LedgerRun, LedgerStep, PostAccepted};
+pub use barca_model::ledger_post::{
+    LOOKUP_MAX_KEYS, LedgerPost, LedgerRun, LedgerStep, PART_MAX_BYTES, PART_MAX_STEPS,
+    POST_MAX_BYTES, PostAccepted,
+};
 
 /// What a client needs from `GET /health`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -112,6 +118,17 @@ pub struct ServerHealth {
     pub store_uri: Option<String>,
     #[serde(default)]
     pub env: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<HealthCapabilities>,
+}
+
+/// What a client reads of `capabilities` in `GET /health`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HealthCapabilities {
+    /// The largest body `POST /ledger/runs` accepts. A server that reports it accepts a run
+    /// in parts; one that does not (0.63 and earlier) takes a run in one request only.
+    #[serde(default)]
+    pub ledger_post_bytes: Option<u64>,
 }
 
 // ─── The transport ───────────────────────────────────────────────────────────
@@ -129,6 +146,18 @@ pub enum LedgerError {
     },
     /// The server could not be reached, or answered something that is not the API.
     Unreachable(String),
+    /// `413`: the request body (of this many bytes) is larger than the server, or a proxy in
+    /// front of it, accepts.
+    TooLarge(usize),
+    /// The post was not sent: it does not fit one request and the server takes no parts.
+    NotSent(String),
+    /// Request `part` of the `of` a run was sent in failed. The steps of the requests before
+    /// it are recorded; the run is not.
+    Part {
+        part: usize,
+        of: usize,
+        error: Box<LedgerError>,
+    },
 }
 
 impl LedgerError {
@@ -140,6 +169,16 @@ impl LedgerError {
                 format!("the server answered {status}: {}", envelope.error)
             }
             LedgerError::Unreachable(why) => format!("the server could not be reached: {why}"),
+            LedgerError::TooLarge(bytes) => format!(
+                "the server answered 413: the request ({bytes} bytes) is larger than the \
+                 server, or a proxy in front of it, accepts"
+            ),
+            LedgerError::NotSent(why) => why.clone(),
+            LedgerError::Part { part, of, error } => format!(
+                "request {part} of the {of} the run is sent in failed ({}); the results of \
+                 the requests before it are recorded there, the run is not",
+                error.describe()
+            ),
         }
     }
 }
@@ -161,7 +200,7 @@ pub trait LedgerTransport: Send + Sync {
         &'a self,
         request: &'a RefreshRequest,
     ) -> BoxFuture<'a, Result<RefreshAccepted, LedgerError>>;
-    /// `POST /ledger/runs`.
+    /// `POST /ledger/runs`: one request, a whole run or one part of it.
     fn post_run<'a>(
         &'a self,
         post: &'a LedgerPost,
@@ -179,6 +218,9 @@ struct Inner {
     answers: Mutex<Answers>,
     replay: Option<Mutex<replay::Replay>>,
     prepared: tokio::sync::OnceCell<()>,
+    /// `capabilities.ledger_post_bytes` of the server's `GET /health`, once it was read:
+    /// `Some(None)` for a server that does not report it.
+    post_bytes: Mutex<Option<Option<usize>>>,
     /// Where the server's URL came from (`BARCA_SERVER`, `[server] url in barca.toml`), for
     /// the `[barca] server <url> (<source>)` line.
     source: Option<String>,
@@ -219,6 +261,7 @@ impl Ledger {
                 answers: Mutex::new(HashMap::new()),
                 replay: None,
                 prepared: tokio::sync::OnceCell::new(),
+                post_bytes: Mutex::new(None),
                 source: source.map(str::to_string),
             }),
         }
@@ -233,6 +276,7 @@ impl Ledger {
                 answers: Mutex::new(HashMap::new()),
                 replay: Some(Mutex::new(replay::Replay::default())),
                 prepared: tokio::sync::OnceCell::new(),
+                post_bytes: Mutex::new(None),
                 source: self.inner.source.clone(),
             }),
         }
@@ -320,6 +364,7 @@ impl Ledger {
             .health()
             .await
             .map_err(|e| unreachable_error(&url, "GET /health", &e))?;
+        self.learn_post_bytes(&health);
         match health.api_version {
             Some(crate::envelope::API_VERSION) => {}
             other => {
@@ -365,37 +410,41 @@ impl Ledger {
         if ask.is_empty() {
             return Ok(());
         }
-        let request = LookupRequest {
-            hashes: ask,
-            ..Default::default()
-        };
-        let response = self
-            .transport()
-            .lookup(&request)
-            .await
-            .map_err(|e| unreachable_error(self.url(), "POST /ledger/lookup", &e))?;
-        let mut answers = self.inner.answers.lock().unwrap();
-        for key in &request.hashes {
-            answers.insert((key.node_id.clone(), key.run_hash.clone()), None);
-        }
-        for entry in response.results {
-            if self.is_windowed()
-                && !answers.contains_key(&(entry.node_id.clone(), entry.run_hash.clone()))
-            {
-                continue;
-            }
-            let hit = match (entry.exists, entry.path, entry.format) {
-                (true, Some(path), Some(format)) => Some(OutputRef {
-                    path,
-                    format,
-                    size_bytes: entry.size_bytes.unwrap_or(0),
-                    elapsed_seconds: None,
-                    content_hash: entry.digest.filter(|d| !d.is_empty()),
-                }),
-                _ => None,
+        // Several requests for a large cone: each stays under the server's body limit.
+        for hashes in lookup_batches(ask) {
+            let request = LookupRequest {
+                hashes,
+                ..Default::default()
             };
-            answers.insert((entry.node_id, entry.run_hash), hit);
+            let response = self
+                .transport()
+                .lookup(&request)
+                .await
+                .map_err(|e| unreachable_error(self.url(), "POST /ledger/lookup", &e))?;
+            let mut answers = self.inner.answers.lock().unwrap();
+            for key in &request.hashes {
+                answers.insert((key.node_id.clone(), key.run_hash.clone()), None);
+            }
+            for entry in response.results {
+                if self.is_windowed()
+                    && !answers.contains_key(&(entry.node_id.clone(), entry.run_hash.clone()))
+                {
+                    continue;
+                }
+                let hit = match (entry.exists, entry.path, entry.format) {
+                    (true, Some(path), Some(format)) => Some(OutputRef {
+                        path,
+                        format,
+                        size_bytes: entry.size_bytes.unwrap_or(0),
+                        elapsed_seconds: None,
+                        content_hash: entry.digest.filter(|d| !d.is_empty()),
+                    }),
+                    _ => None,
+                };
+                answers.insert((entry.node_id, entry.run_hash), hit);
+            }
         }
+        let answers = self.inner.answers.lock().unwrap();
         if let Some(replay) = &self.inner.replay {
             replay.lock().unwrap().insert(&answers)?;
         }
@@ -498,7 +547,7 @@ impl Ledger {
         cfg: &barca_model::config::ResolvedConfig,
         post: &LedgerPost,
     ) -> Result<PostAccepted, LedgerError> {
-        let result = self.transport().post_run(post).await;
+        let result = self.send_requests(post).await;
         if let Ok(accepted) = &result {
             self.remember(post, &accepted.bytes_changed);
         }
@@ -523,6 +572,75 @@ impl Ledger {
         result
     }
 
+    /// Remember what `health` says of the size of a post.
+    fn learn_post_bytes(&self, health: &ServerHealth) -> Option<usize> {
+        let limit = health
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.ledger_post_bytes)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        *self.inner.post_bytes.lock().unwrap() = Some(limit);
+        limit
+    }
+
+    /// The largest post the server says it accepts; `None` for a server that does not say
+    /// (0.63 and earlier), which takes a run in one request only.
+    async fn post_bytes(&self) -> Result<Option<usize>, LedgerError> {
+        if let Some(known) = *self.inner.post_bytes.lock().unwrap() {
+            return Ok(known);
+        }
+        let health = self.transport().health().await?;
+        Ok(self.learn_post_bytes(&health))
+    }
+
+    /// Send `post` in as many requests as its size needs (`specs/interfaces/server-api.openapi.yaml`):
+    /// one when it fits, otherwise parts of at most [`PART_MAX_BYTES`] and
+    /// [`PART_MAX_STEPS`], each marked `partial` except the last, which records the run. A
+    /// part is built, sent and dropped before the next, so what is held beyond the post
+    /// itself is one part.
+    async fn send_requests(&self, post: &LedgerPost) -> Result<PostAccepted, LedgerError> {
+        let sizes: Vec<usize> = post.steps.iter().map(json_len).collect();
+        let whole = json_len(&post.run) + sizes.iter().sum::<usize>() + sizes.len() + 32;
+        let limit = self.post_bytes().await?;
+        let Some(limit) = limit else {
+            if whole <= POST_MAX_BYTES {
+                return self.transport().post_run(post).await;
+            }
+            return Err(LedgerError::NotSent(format!(
+                "its post is {whole} bytes, a request to this server carries at most \
+                 {POST_MAX_BYTES}, and this server does not take a run in several requests \
+                 (barca 0.63 or earlier): upgrade the server"
+            )));
+        };
+        let budget = (limit / 2).clamp(1, PART_MAX_BYTES);
+        let parts = part_ranges(&sizes, budget, PART_MAX_STEPS);
+        if parts.len() <= 1 {
+            return self.transport().post_run(post).await;
+        }
+        let of = parts.len();
+        let mut accepted = PostAccepted::default();
+        for (index, range) in parts.into_iter().enumerate() {
+            let part = LedgerPost {
+                run: post.run.clone(),
+                steps: post.steps[range].to_vec(),
+                partial: index + 1 < of,
+                bytes_unchecked: Vec::new(),
+            };
+            let answer =
+                self.transport()
+                    .post_run(&part)
+                    .await
+                    .map_err(|error| LedgerError::Part {
+                        part: index + 1,
+                        of,
+                        error: Box::new(error),
+                    })?;
+            accepted.run_id = answer.run_id;
+            accepted.bytes_changed.extend(answer.bytes_changed);
+        }
+        Ok(accepted)
+    }
+
     /// The steps of an accepted post are hits for the rest of this command: a run whose post
     /// was held for its uploads, posted once the retry uploaded them, is not computed again.
     fn remember(&self, post: &LedgerPost, bytes_changed: &[String]) {
@@ -530,12 +648,13 @@ impl Ledger {
         if let Some(replay) = &self.inner.replay {
             *replay.lock().unwrap() = replay::Replay::default();
         }
+        let bytes_changed: HashSet<&str> = bytes_changed.iter().map(String::as_str).collect();
         let mut answers = self.inner.answers.lock().unwrap();
         for step in &post.steps {
             if step.status != "success" {
                 continue;
             }
-            if bytes_changed.contains(&step.node_id) {
+            if bytes_changed.contains(step.node_id.as_str()) {
                 // A changed digest can now be either a refused ordinary overwrite or an
                 // accepted refresh replacement. Re-ask the authority before reusing it.
                 answers.remove(&(step.node_id.clone(), step.run_hash.clone()));
@@ -625,6 +744,55 @@ impl Ledger {
             }
         }
     }
+}
+
+/// The length of `value` as JSON.
+fn json_len<T: Serialize>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Plain data: serializing it cannot fail.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
+/// Consecutive ranges over rows of these JSON `sizes`, each of at most `max_bytes` (a row
+/// larger than that is alone in its range) and `max_rows`.
+fn part_ranges(sizes: &[usize], max_bytes: usize, max_rows: usize) -> Vec<std::ops::Range<usize>> {
+    let mut parts = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (i, size) in sizes.iter().enumerate() {
+        // One more byte a row for the comma between two of them.
+        let size = size + 1;
+        if i > start && (bytes + size > max_bytes || i - start >= max_rows) {
+            parts.push(start..i);
+            (start, bytes) = (i, 0);
+        }
+        bytes += size;
+    }
+    if start < sizes.len() {
+        parts.push(start..sizes.len());
+    }
+    parts
+}
+
+/// `keys` in the requests a lookup is sent in: at most [`LOOKUP_MAX_KEYS`] pairs and
+/// [`PART_MAX_BYTES`] each, so a cone of any size stays under the server's body limit.
+fn lookup_batches(keys: Vec<LedgerKey>) -> Vec<Vec<LedgerKey>> {
+    let sizes: Vec<usize> = keys.iter().map(json_len).collect();
+    let mut keys = keys.into_iter();
+    part_ranges(&sizes, PART_MAX_BYTES, LOOKUP_MAX_KEYS)
+        .into_iter()
+        .map(|range| keys.by_ref().take(range.len()).collect())
+        .collect()
 }
 
 /// Why a held post (#507) is `unsynced`: the run's uploads are pending.
@@ -773,6 +941,7 @@ async fn build_post(
             host: Some(barca_model::process::local_host()),
         },
         steps,
+        partial: false,
         bytes_unchecked,
     }))
 }
@@ -1060,6 +1229,7 @@ pub mod posts {
             .await
             .map_err(failed("reading the run's steps"))?;
         let mut steps: Vec<LedgerStep> = Vec::new();
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         while let Some(row) = rows
             .next()
             .await
@@ -1081,9 +1251,12 @@ pub mod posts {
             };
             // A step is recorded as it finishes and again at the end of the run: the last
             // row of a node is its outcome.
-            match steps.iter_mut().find(|s| s.node_id == step.node_id) {
-                Some(existing) => *existing = step,
-                None => steps.push(step),
+            match index.get(&step.node_id) {
+                Some(&at) => steps[at] = step,
+                None => {
+                    index.insert(step.node_id.clone(), steps.len());
+                    steps.push(step);
+                }
             }
         }
         Ok(steps)
@@ -1236,7 +1409,7 @@ impl ObjectStat for HelperStat<'_> {
 
 /// `POST /ledger/runs` on the server: verify every object the post names, then record the run
 /// (`triggered_by: client`) and its steps. A missing or mismatched object rejects the whole
-/// post, and nothing from it is recorded.
+/// request, and nothing of it is recorded (earlier `partial` requests of the run stay).
 pub async fn accept(
     cfg: &barca_model::config::ResolvedConfig,
     store: &dyn ObjectStat,
@@ -1279,16 +1452,16 @@ pub async fn accept(
         let path = step.path.as_deref().unwrap_or_default();
         if !normalize_uri(path).starts_with(&format!("{root}/")) {
             return Err(Rejection::Conflict(format!(
-                "{node}: {path} is not in this server's artifact store ({}); nothing from run \
-                 {client_run_id} was recorded\n\
+                "{node}: {path} is not in this server's artifact store ({}); nothing of this request \
+                 (run {client_run_id}) was recorded\n\
                  Point [remote] uri at the server's store.",
                 crate::transfer::diagnostic_uri(&cfg.artifact_root)
             )));
         }
         if step.digest.as_deref().is_none_or(str::is_empty) {
             return Err(Rejection::Conflict(format!(
-                "{node}: the post has no content digest for {path}; nothing from run \
-                 {client_run_id} was recorded"
+                "{node}: the post has no content digest for {path}; nothing of this request \
+                 (run {client_run_id}) was recorded"
             )));
         }
     }
@@ -1320,7 +1493,8 @@ pub async fn accept(
             };
             if let Some(problem) = problem {
                 return Err(Rejection::Conflict(format!(
-                    "{node}: {problem}; nothing from run {client_run_id} was recorded\n\
+                    "{node}: {problem}; nothing of this request (run {client_run_id}) was \
+                     recorded\n\
                      The next barca command on that machine posts the run again; a result \
                      that is still missing is computed again there."
                 )));
@@ -1334,25 +1508,9 @@ pub async fn accept(
 async fn recorded_post(db_path: &str, client_run_id: &str) -> Result<Option<String>, BarcaError> {
     let _g = db::db_guard().await;
     let (_db, conn) = db::open_conn(db_path).await?;
-    let mut rows = conn
-        .query(
-            "SELECT run_id FROM runs WHERE client_run_id = ?1 LIMIT 1",
-            [client_run_id],
-        )
+    db::runs::posted_run_id(&conn, client_run_id)
         .await
-        .map_err(|e| BarcaError::Db(format!("failed to read posted runs: {e}")))?;
-    let found = rows
-        .next()
-        .await
-        .map_err(|e| BarcaError::Db(format!("failed to read posted runs: {e}")))?
-        .and_then(|row| row.get::<String>(0).ok());
-    while rows
-        .next()
-        .await
-        .map_err(|e| BarcaError::Db(format!("failed to read posted runs: {e}")))?
-        .is_some()
-    {}
-    Ok(found)
+        .map_err(|e| BarcaError::Db(format!("failed to read posted runs: {e}")))
 }
 
 #[cfg(test)]
@@ -1392,8 +1550,248 @@ mod tests {
                 host: None,
             },
             steps: vec![step("p.py:pinned[day=a]"), step("p.py:noisy")],
+            partial: false,
             bytes_unchecked: bytes_unchecked.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    /// A server in memory: what `GET /health` says of posts, and every request it was sent.
+    /// `fail_at` is the 1-based request it answers `413`.
+    struct Recorder {
+        post_bytes: Option<u64>,
+        fail_at: Mutex<Option<usize>>,
+        posts: Mutex<Vec<LedgerPost>>,
+        lookups: Mutex<Vec<LookupRequest>>,
+    }
+
+    impl Recorder {
+        fn new(post_bytes: Option<u64>) -> Arc<Self> {
+            Arc::new(Self {
+                post_bytes,
+                fail_at: Mutex::new(None),
+                posts: Mutex::new(Vec::new()),
+                lookups: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl LedgerTransport for Arc<Recorder> {
+        fn url(&self) -> &str {
+            "http://recorder"
+        }
+        fn health(&self) -> BoxFuture<'_, Result<ServerHealth, LedgerError>> {
+            Box::pin(async move {
+                Ok(ServerHealth {
+                    capabilities: Some(HealthCapabilities {
+                        ledger_post_bytes: self.post_bytes,
+                    }),
+                    ..Default::default()
+                })
+            })
+        }
+        fn refresh<'a>(
+            &'a self,
+            _: &'a RefreshRequest,
+        ) -> BoxFuture<'a, Result<RefreshAccepted, LedgerError>> {
+            panic!("not used")
+        }
+        fn post_run<'a>(
+            &'a self,
+            post: &'a LedgerPost,
+        ) -> BoxFuture<'a, Result<PostAccepted, LedgerError>> {
+            Box::pin(async move {
+                let mut posts = self.posts.lock().unwrap();
+                posts.push(post.clone());
+                if *self.fail_at.lock().unwrap() == Some(posts.len()) {
+                    return Err(LedgerError::TooLarge(
+                        serde_json::to_vec(post).unwrap().len(),
+                    ));
+                }
+                Ok(PostAccepted {
+                    run_id: "server-run".to_string(),
+                    // The first step of each request, so the answers of every part are kept.
+                    bytes_changed: post
+                        .steps
+                        .iter()
+                        .take(1)
+                        .map(|s| s.node_id.clone())
+                        .collect(),
+                })
+            })
+        }
+        fn lookup<'a>(
+            &'a self,
+            request: &'a LookupRequest,
+        ) -> BoxFuture<'a, Result<LookupResponse, LedgerError>> {
+            Box::pin(async move {
+                self.lookups.lock().unwrap().push(request.clone());
+                Ok(LookupResponse::default())
+            })
+        }
+    }
+
+    /// A post of `n` steps, each some 300 bytes of JSON.
+    fn wide(n: usize) -> LedgerPost {
+        let mut wide = post(&[]);
+        wide.steps = (0..n)
+            .map(|i| {
+                let mut step = step(&format!("p.py:wide[k={i:06}]"));
+                step.run_hash = "a".repeat(64);
+                step.digest = Some("b".repeat(64));
+                step
+            })
+            .collect();
+        wide
+    }
+
+    #[test]
+    fn parts_hold_every_row_once_in_order_within_both_limits() {
+        assert!(part_ranges(&[], 100, 10).is_empty());
+        // By bytes (each row counts one more, for its comma), then by rows.
+        assert_eq!(part_ranges(&[49, 49, 49], 100, 10), [0..2, 2..3]);
+        assert_eq!(part_ranges(&[9, 9, 9, 9, 9], 100, 2), [0..2, 2..4, 4..5]);
+        // A row larger than a part is alone in one.
+        assert_eq!(part_ranges(&[10, 500, 10, 10], 100, 10), [0..1, 1..2, 2..4]);
+        let sizes: Vec<usize> = (0..10_000).map(|i| 200 + (i * 7919) % 900).collect();
+        let parts = part_ranges(&sizes, PART_MAX_BYTES, PART_MAX_STEPS);
+        let mut next = 0;
+        for part in &parts {
+            assert_eq!(part.start, next);
+            assert!(!part.is_empty() && part.len() <= PART_MAX_STEPS);
+            let bytes: usize = sizes[part.clone()].iter().map(|s| s + 1).sum();
+            assert!(bytes <= PART_MAX_BYTES, "{bytes}");
+            next = part.end;
+        }
+        assert_eq!(next, sizes.len());
+    }
+
+    #[tokio::test]
+    async fn a_large_run_is_sent_in_parts_each_under_the_limits_and_only_the_last_records_it() {
+        let server = Recorder::new(Some(POST_MAX_BYTES as u64));
+        let ledger = Ledger::new(server.clone());
+        let post = wide(9000);
+        assert!(serde_json::to_vec(&post).unwrap().len() > POST_MAX_BYTES);
+        let accepted = ledger.send_requests(&post).await.unwrap();
+        let sent = server.posts.lock().unwrap();
+        assert!(sent.len() >= 5, "{}", sent.len());
+        for (i, part) in sent.iter().enumerate() {
+            assert_eq!(part.run, post.run);
+            assert_eq!(part.partial, i + 1 < sent.len());
+            assert!(part.steps.len() <= PART_MAX_STEPS);
+            let bytes = serde_json::to_vec(part).unwrap().len();
+            assert!(bytes <= PART_MAX_BYTES + 1024, "{bytes}");
+            // Only the wire fields: what this machine keeps beside a post is never sent.
+            assert!(part.bytes_unchecked.is_empty());
+        }
+        let steps: Vec<&LedgerStep> = sent.iter().flat_map(|p| &p.steps).collect();
+        assert_eq!(steps.len(), post.steps.len());
+        assert!(steps.iter().zip(&post.steps).all(|(a, b)| *a == b));
+        // The answer is the last part's run and what every part said changed.
+        assert_eq!(accepted.run_id, "server-run");
+        let firsts: Vec<String> = sent.iter().map(|p| p.steps[0].node_id.clone()).collect();
+        assert_eq!(accepted.bytes_changed, firsts);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_fits_one_request_is_sent_whole_as_before() {
+        for post_bytes in [None, Some(POST_MAX_BYTES as u64)] {
+            let server = Recorder::new(post_bytes);
+            let post = wide(100);
+            Ledger::new(server.clone())
+                .send_requests(&post)
+                .await
+                .unwrap();
+            let sent = server.posts.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0], post);
+            assert!(!sent[0].partial);
+            let wire = serde_json::to_value(&sent[0]).unwrap();
+            assert!(wire.get("partial").is_none(), "{wire}");
+        }
+    }
+
+    /// A server of 0.63 or earlier records the first request of a run and answers every later
+    /// one with it, recording nothing: it is never sent a part.
+    #[tokio::test]
+    async fn a_server_that_takes_no_parts_is_sent_one_request_or_none() {
+        let server = Recorder::new(None);
+        let ledger = Ledger::new(server.clone());
+        // Over the parts' size and under the old limit of one request: one request.
+        let fits = wide(5000);
+        let bytes = serde_json::to_vec(&fits).unwrap().len();
+        assert!(bytes > PART_MAX_BYTES && bytes < POST_MAX_BYTES, "{bytes}");
+        ledger.send_requests(&fits).await.unwrap();
+        assert_eq!(server.posts.lock().unwrap().len(), 1);
+        assert!(!server.posts.lock().unwrap()[0].partial);
+        // Over the limit: nothing is sent, and the error says what to do.
+        let error = ledger.send_requests(&wide(9000)).await.unwrap_err();
+        assert_eq!(server.posts.lock().unwrap().len(), 1);
+        let why = error.describe();
+        assert!(
+            why.contains("does not take a run in several requests"),
+            "{why}"
+        );
+        assert!(why.contains("upgrade the server"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_part_that_fails_stops_the_run_and_the_next_attempt_sends_every_part_again() {
+        let server = Recorder::new(Some(POST_MAX_BYTES as u64));
+        let ledger = Ledger::new(server.clone());
+        let post = wide(9000);
+        *server.fail_at.lock().unwrap() = Some(3);
+        let error = ledger.send_requests(&post).await.unwrap_err();
+        assert_eq!(
+            server.posts.lock().unwrap().len(),
+            3,
+            "nothing after the failure"
+        );
+        assert!(server.posts.lock().unwrap().iter().all(|p| p.partial));
+        let why = error.describe();
+        assert!(why.starts_with("request 3 of the "), "{why}");
+        assert!(why.contains("413"), "{why}");
+        assert!(why.contains("the run is not"), "{why}");
+        *server.fail_at.lock().unwrap() = None;
+        server.posts.lock().unwrap().clear();
+        ledger.send_requests(&post).await.unwrap();
+        let sent = server.posts.lock().unwrap();
+        assert_eq!(
+            sent.iter().map(|p| p.steps.len()).sum::<usize>(),
+            post.steps.len()
+        );
+        assert!(!sent.last().unwrap().partial);
+    }
+
+    #[tokio::test]
+    async fn a_large_cone_is_looked_up_in_several_requests_in_order() {
+        let server = Recorder::new(None);
+        let ledger = Ledger::new(server.clone());
+        let keys: Vec<(String, String)> = (0..2 * LOOKUP_MAX_KEYS + 5)
+            .map(|i| (format!("p.py:wide[k={i:06}]"), "a".repeat(64)))
+            .collect();
+        ledger.prefetch(keys.clone()).await.unwrap();
+        let asked: Vec<LookupRequest> = server.lookups.lock().unwrap().clone();
+        assert_eq!(asked.len(), 3);
+        let mut seen = Vec::new();
+        for request in asked.iter() {
+            assert!(request.hashes.len() <= LOOKUP_MAX_KEYS);
+            assert!(serde_json::to_vec(request).unwrap().len() <= PART_MAX_BYTES + 64);
+            seen.extend(
+                request
+                    .hashes
+                    .iter()
+                    .map(|k| (k.node_id.clone(), k.run_hash.clone())),
+            );
+        }
+        assert_eq!(seen, keys);
+        // Every pair was answered (a miss here), so none is asked again.
+        assert_eq!(ledger.answer(&keys[0].0, &keys[0].1), Some(None));
+        assert_eq!(
+            ledger.answer(&keys.last().unwrap().0, &keys[0].1),
+            Some(None)
+        );
+        ledger.prefetch(keys).await.unwrap();
+        assert_eq!(server.lookups.lock().unwrap().len(), 3);
     }
 
     #[test]

@@ -34,8 +34,8 @@ return the corresponding headers without a body.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/ledger/lookup` | Body `{"hashes": [{"node_id", "run_hash"}]}`. Answer `{"results": [...]}`, one per pair in order: `{"node_id", "run_hash", "exists": true, "path", "format", "size_bytes", "digest"}` for the latest successful result the ledger holds, or `exists: false`. By run hash only. |
-| `POST` | `/ledger/runs` | Body: one finished run, `{"run": {run_id, command, files, target, status, steps_*, started_at, finished_at, elapsed_seconds, host}, "steps": [{node_id, run_hash, status, path, format, size_bytes, digest, ...}]}`. Every successful step must name an object in this server's store with its SHA-256 `digest`; the server checks each (a directory store by digest, an object store by size), then records the run as `triggered_by: client` with `client_run_id` and answers `201 {"run_id", "bytes_changed"}`. A missing, foreign or mismatched object is `409` with the envelope naming the node, and nothing is recorded. A run hash the ledger already holds with the same digest adds nothing; with another digest the ledger keeps its row and lists the step in `bytes_changed`. A repeated post of the same `run.run_id` answers with the run already recorded. `400` without a store, `403` read-only, `503` while shutting down. |
+| `POST` | `/ledger/lookup` | Body `{"hashes": [{"node_id", "run_hash"}]}`. Answer `{"results": [...]}`, one per pair in order: `{"node_id", "run_hash", "exists": true, "path", "format", "size_bytes", "digest"}` for the latest successful result the ledger holds, or `exists: false`. By run hash only. A body is at most 2 MiB (`413` with the error envelope beyond it); a client asks about more pairs in several requests (`barca` sends at most 4,000 pairs in one). |
+| `POST` | `/ledger/runs` | Body: one finished run, `{"run": {run_id, command, files, target, status, steps_*, started_at, finished_at, elapsed_seconds, host}, "steps": [{node_id, run_hash, status, path, format, size_bytes, digest, ...}]}`. Every successful step must name an object in this server's store with its SHA-256 `digest`; the server checks each (a directory store by digest, an object store by size), then records the run as `triggered_by: client` with `client_run_id` and answers `201 {"run_id", "bytes_changed"}`. A missing, foreign or mismatched object is `409` with the envelope naming the node, and nothing is recorded. A run hash the ledger already holds with the same digest adds nothing; with another digest the ledger keeps its row and lists the step in `bytes_changed`. A repeated post of the same `run.run_id` answers with the run already recorded. A body is at most 2 MiB (`413` with the error envelope beyond it). A larger run is sent as several requests with the same `run` and consecutive slices of `steps`, each with `"partial": true` except the last (`barca` sends at most 1,000,000 bytes and 2,000 step rows in one): each request is checked and recorded on its own, a `partial` request records its step rows and no run, the request without it records the run under the `run_id` every request answered, a refused request records nothing of itself, and a request sent again adds nothing ([a run in several requests](/reference/server-mode/#a-run-in-several-requests)). `400` without a store, `403` read-only, `503` while shutting down. |
 
 **Inspection.** The body is the CLI command's `--json` output, built by the same function, so a
 client prints it as it would print the local command's.
@@ -114,14 +114,17 @@ GET /health
 { "status": "ok", "version": "0.42.0", "api_version": 1, "env": "default", "store_uri": null,
   "read_only": false, "scheduler": true, "scheduler_enabled": true, "metadata_error": null,
   "load_errors": [], "cache": { "size_bytes": 1830000000, "limit_bytes": 20000000000 },
-  "capabilities": { "event_resume": 1 }, "started_at": "2026-11-09T20:02:23.000Z",
+  "capabilities": { "event_resume": 1, "ledger_post_bytes": 2097152 },
+  "started_at": "2026-11-09T20:02:23.000Z",
   "queue": { "running": 0, "queued": 0, "paused": false, "max_runs": 16, "capacity": null } }
 ```
 
 `status` is `ok`, `degraded` for a stalled or unexpectedly exited scheduler, or `draining` from the first SIGTERM or SIGINT until the server exits (see
 [the drain](#stopping-the-drain)); the response is `200` in each case. `queue` is the run queue as
 `GET /queue` reports it, `started_at` when this server started, and `capabilities` the optional
-protocol features it supports (`event_resume`: run event streams resume from `Last-Event-ID`).
+protocol features it supports (`event_resume`: run event streams resume from `Last-Event-ID`;
+`ledger_post_bytes`: the largest body `POST /ledger/runs` and `POST /ledger/lookup` read, reported
+by a server that takes a run in several requests).
 With `--auth token`, `/health` needs a bearer token like every other API route.
 
 `api_version` is the major version of this API (`1`); a client refuses another, and additive

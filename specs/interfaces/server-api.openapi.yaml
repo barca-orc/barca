@@ -2,8 +2,8 @@
 openapi: 3.1.0
 info:
   title: Barca current HTTP API
-  version: '39'
-  description: 'Normative current wire contract; specification version 38 is independent of package versions.
+  version: '40'
+  description: 'Normative current wire contract; specification version 40 is independent of package versions.
     Scope: registered barca-server routes and fallback responses. Authentication defaults off. Opt-in token mode requires a bearer token for every API method,
     including health, HEAD, ETag and SSE; read-only is an independent operating mode.
     Only exact UI static routes and GET /auth/status are public reads. POST /auth/bootstrap
@@ -3332,6 +3332,13 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: The body is over capabilities.ledger_post_bytes of GET /health; nothing is read
+            from it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           description: Metadata DB error
           content:
@@ -3351,7 +3358,9 @@ paths:
               description: Methods accepted by this route
       description: 'What a local barca get on another machine asks before it runs (RFC-0007 section 4.1):
         for each node id and run hash, the latest successful result the ledger holds, by run hash only.
-        A read-only server answers from a snapshot.'
+        A read-only server answers from a snapshot. A body is at most capabilities.ledger_post_bytes
+        of GET /health (413 beyond it); a client asks about more pairs in several requests (barca
+        sends at most 4,000 pairs and 1,000,000 bytes in one).'
   /ledger/refresh:
     post:
       summary: Supersede old successes before a remote refresh computes
@@ -3419,7 +3428,8 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '201':
-          description: Recorded (or already recorded for this client run id)
+          description: Recorded (or already recorded for this client run id). For a partial request, its
+            step rows are recorded and run_id is the id the run will have
           content:
             application/json:
               schema:
@@ -3439,7 +3449,14 @@ paths:
         '409':
           description: An object the post names is missing from the store, outside it, or does not have
             the posted digest (or size, for an object store); the error names the node. Nothing from the
-            run is recorded
+            request is recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: The body is over capabilities.ledger_post_bytes of GET /health; nothing is read
+            from it
           content:
             application/json:
               schema:
@@ -3469,10 +3486,30 @@ paths:
               description: Methods accepted by this route
       description: 'Posted by barca get after its uploads are confirmed. Every successful step must name
         an object in this server''s store with its SHA-256 digest; the server checks each (a directory
-        store by digest, an object store by size) before it writes the run (triggered_by client, with
-        client_run_id) and its steps in one transaction. A run hash the ledger already holds with the
+        store by digest, an object store by size) before it writes anything of the request, in one
+        transaction. A run hash the ledger already holds with the
         same digest adds nothing; after an explicit refresh invalidates that row, a verified replacement is recorded. Otherwise with another digest the ledger keeps its row and names the step in
-        bytes_changed.'
+        bytes_changed.
+
+        A run in several requests. A body is at most capabilities.ledger_post_bytes of GET /health
+        (413 beyond it). A client sends a larger run as several requests with the same run and
+        consecutive slices of its step rows, each with partial true except the last. Each request is
+        verified and recorded on its own: a partial request records its step rows under the run id
+        the run will have (the run_id it answers, the same for every request of the run) and no run
+        row; the request without partial records the run (triggered_by client, with client_run_id)
+        and its own step rows. Until that request is recorded, the ledger holds the verified results
+        of the requests it accepted (POST /ledger/lookup answers them to every machine) and no run:
+        history, GET /runs and GET /runs/{run_id} do not show it. A request that is refused (409)
+        or fails records nothing of itself and leaves what earlier requests recorded. A request sent
+        again adds nothing for a step the run already has a row for, so a client repeats a run from
+        its first request after any failure. Once the run row exists, every request naming that
+        client run id answers 201 with its run_id and records nothing. Requests of different runs
+        that name the same result follow the digest rule above, whichever arrives first. The server
+        does not check that every part arrived: the client sends the last request only after a 201
+        for each one before it. barca sends parts of at most 1,000,000 bytes of step rows and 2,000
+        rows. Conformance: crates/barca-server/tests/api.rs
+        (a_run_posted_in_parts_records_each_verified_part_and_the_run_with_the_last),
+        crates/barca-store/src/ledger.rs and python/tests/test_server_ledger_parts.py.'
   /runs:
     get:
       summary: List durable history joined with retained live runs
@@ -4907,9 +4944,15 @@ components:
           $ref: '#/components/schemas/SchedulerLiveness'
         capabilities:
           type: object
-          required: [event_resume]
+          required: [event_resume, ledger_post_bytes]
           properties:
             event_resume: {type: integer, const: 1}
+            ledger_post_bytes:
+              type: integer
+              const: 2097152
+              description: The largest body, in bytes, POST /ledger/runs and POST /ledger/lookup read. A server
+                that reports it accepts a run in several requests (partial in LedgerPost); a server
+                without it (0.63 and earlier) records the first request of a run as the whole run.
         started_at:
           type: string
           description: When this server process started, RFC 3339 UTC with milliseconds.
@@ -10010,7 +10053,8 @@ components:
       required:
       - run
       - steps
-      description: One finished run on the posting machine and its step rows.
+      description: One finished run on the posting machine and its step rows, or the run and some of
+        its step rows (partial).
       properties:
         run:
           $ref: '#/components/schemas/LedgerRun'
@@ -10018,6 +10062,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/LedgerStep'
+        partial:
+          type: boolean
+          description: True when more step rows of this run follow in a later request. Absent or false
+            on a run sent whole and on the last request of a run sent in parts.
     LedgerAccepted:
       type: object
       additionalProperties: false
