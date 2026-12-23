@@ -333,10 +333,14 @@ no more coordinator memory (2 MiB) or CPU (1.75 times) at the larger size; and t
 recorded and with one artifact deleted, which must report every key without expanding the
 domain and stay under 32 MiB, and after an edit of the last asset's code a `status` and a
 `--dry-run` that must report every key without holding them (at most 16 steps held, where
-holding every key is 40,001) and stay under 64 MiB (#656); and the pipeline of
+holding every key is 40,001) and stay under 64 MiB, and a key view of that asset
+(`barca status scored --overview --json`) that must count every key as stale under the same
+limit on steps held and stay under 80 MiB (#656); and the pipeline of
 `benchmarks/incremental_dag` run from scratch at 5,000 and at 50,000 keys, where the
 coordinator's peak memory must grow by less than 3.8 KiB for each step the larger run has
-more of (#655). A check over
+more of, and the size check and the pack pass after the larger run must each hold at most
+20,000 rows of the metadata database at once, where holding every row is 100,001 (#655). A
+check over
 budget is measured once more from scratch and fails the job only if it fails again. Run it
 locally with `BARCA_BIN=.venv/bin/barca python3 scripts/perf-gate.py`; on a loaded machine
 the wall-time check can fail without a regression. The modules a worker imports to start are

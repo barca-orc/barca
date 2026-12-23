@@ -359,13 +359,36 @@ struct Loose {
     last_id: i64,
 }
 
-/// The rows of `base` a pass may pack, by the path their results are recorded at, and with a
-/// store the file each is on this machine.
+/// How many rows of an asset a pass reads at a time ([`db::packs::Page`]): four packs' worth.
+/// A pass after a command packs what its few seconds allow, about a pack; one that read every
+/// loose row of the asset first held 200,000 rows to pack 4,096 of them, at every command
+/// until the asset was packed (#655).
+const PAGE_ROWS: usize = 4 * MAX_PACK_ENTRIES;
+
+#[cfg(test)]
+thread_local! {
+    /// [`PAGE_ROWS`] for a test, so that an asset of a few keys is read in several pages.
+    pub(super) static PAGE_ROWS_IN_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn page_rows() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = PAGE_ROWS_IN_TEST.with(|rows| rows.get()) {
+        return rows;
+    }
+    PAGE_ROWS
+}
+
+/// The rows a pass may pack of the next page of the keys of `base` after the node id `after`,
+/// by the path their results are recorded at, and with a store the file each is on this
+/// machine; and the node id to read the page after it from, when keys are left.
 async fn candidates(
     pass: &Pass<'_>,
     env: &EnvDb,
     base: &str,
-) -> Result<Vec<(db::packs::ResultRow, Option<PathBuf>)>, BarcaError> {
+    after: Option<&str>,
+) -> Result<(Vec<(db::packs::ResultRow, Option<PathBuf>)>, Option<String>), BarcaError> {
     let failed = |e| BarcaError::Db(format!("failed to read {}: {e}", env.db_path));
     let _g = db::db_guard().await;
     let (_db, conn) = db::open_conn(&env.db_path).await?;
@@ -374,21 +397,42 @@ async fn candidates(
         .as_ref()
         .filter(|_| env.packing == Packing::Mirror)
     else {
-        return Ok(db::packs::loose_results(&conn, base)
+        let page = db::packs::loose_page(&conn, base, after, page_rows())
+            .await
+            .map_err(failed)?;
+        let rows = db::packs::loose_results(&conn, base, Some(&page))
             .await
             .map_err(failed)?
             .into_iter()
             .map(|row| (row, None))
-            .collect());
+            .collect();
+        return Ok((rows, page.next));
     };
     db::mirror_packs::ensure(&conn).await.map_err(failed)?;
     let thorough = pass
         .duplicated
         .contains(&(env.env.clone(), base.to_string()));
     let root = env.mirror_root();
-    let rows = db::mirror_packs::store_results(&conn, &root, base, layout.store_root(), !thorough)
-        .await
-        .map_err(failed)?;
+    let page = db::mirror_packs::store_page(
+        &conn,
+        base,
+        layout.store_root(),
+        !thorough,
+        after,
+        page_rows(),
+    )
+    .await
+    .map_err(failed)?;
+    let rows = db::mirror_packs::store_results(
+        &conn,
+        &root,
+        base,
+        layout.store_root(),
+        !thorough,
+        Some(&page),
+    )
+    .await
+    .map_err(failed)?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let Some(mirror) = layout.local_for(&r.row.path) else {
@@ -405,17 +449,31 @@ async fn candidates(
         }
         out.push((r.row, Some(mirror)));
     }
-    Ok(out)
+    Ok((out, page.next))
 }
 
-/// The loose results of `base` that may be packed now, and how many more will be once they
-/// have settled.
+/// How many loose results of the keys of `base` after the node id `after` a pass may still
+/// pack: what a pass that stopped there left, counted and not read.
+async fn loose_after(env: &EnvDb, base: &str, after: &str) -> Result<usize, BarcaError> {
+    let failed = |e| BarcaError::Db(format!("failed to read {}: {e}", env.db_path));
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(&env.db_path).await?;
+    db::packs::count_after(&conn, base, after, &loose_small_filter(env))
+        .await
+        .map(|n| n as usize)
+        .map_err(failed)
+}
+
+/// The loose results of the next page of the keys of `base` after `after` that may be packed
+/// now, how many more will be once they have settled, and where the page after it starts.
 async fn eligible(
     pass: &Pass<'_>,
     env: &EnvDb,
     base: &str,
-) -> Result<(Vec<Loose>, usize), BarcaError> {
-    let rows = candidates(pass, env, base).await?;
+    after: Option<&str>,
+) -> Result<(Vec<Loose>, usize, Option<String>), BarcaError> {
+    let (rows, next) = candidates(pass, env, base, after).await?;
+    super::rows_held(rows.len());
     let mut by_path: HashMap<&str, Vec<&(db::packs::ResultRow, Option<PathBuf>)>> = HashMap::new();
     for row in &rows {
         by_path.entry(row.0.path.as_str()).or_default().push(row);
@@ -484,7 +542,7 @@ async fn eligible(
     out.sort_by(|a, b| {
         (a.current, &a.asset_dir, &a.recorded).cmp(&(b.current, &b.asset_dir, &b.recorded))
     });
-    Ok((out, unsettled))
+    Ok((out, unsettled, next))
 }
 
 /// Whether `file` is `<hh>/<run hash><ext>`: where a worker writes a result and where a fetch
@@ -595,17 +653,57 @@ fn crash_point(name: &str) {
     }
 }
 
-/// Pack the eligible loose results of `base`. Returns how many are still loose and will be
-/// eligible later (not settled yet, or the pass ran out of time or was stopped by a run).
+/// Pack the eligible loose results of `base`, a page of its keys at a time ([`PAGE_ROWS`]).
+/// Returns how many are still loose and will be eligible later (not settled yet, or the pass
+/// ran out of time or was stopped by a run): those of the pages it read, and the rows it
+/// counted in the keys after them.
 pub(super) async fn pack_asset(
     pass: &Pass<'_>,
     env: &EnvDb,
     base: &str,
     report: &mut GcPacks,
 ) -> Result<usize, BarcaError> {
+    let mut left = 0;
+    let mut after: Option<String> = None;
+    loop {
+        // Out of time between pages: the keys not read are counted.
+        if pass.out_of_time()
+            && let Some(after) = &after
+        {
+            return Ok(left + loose_after(env, base, after).await?);
+        }
+        let (loose, unsettled, next) = eligible(pass, env, base, after.as_deref()).await?;
+        #[cfg(test)]
+        PAGES_READ.with(|pages| pages.set(pages.get() + 1));
+        let (page_left, stopped) = pack_page(pass, env, &loose, report).await?;
+        left += unsettled + page_left;
+        drop(loose);
+        let Some(next) = next else {
+            return Ok(left);
+        };
+        if stopped {
+            return Ok(left + loose_after(env, base, &next).await?);
+        }
+        after = Some(next);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many pages [`pack_asset`] read on this thread.
+    pub(super) static PAGES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Pack `loose`, the eligible results of one page. Returns how many of them are still loose,
+/// and whether the pass is over (a run stopped it: [`GcPacks::skipped`] says why).
+async fn pack_page(
+    pass: &Pass<'_>,
+    env: &EnvDb,
+    loose: &[Loose],
+    report: &mut GcPacks,
+) -> Result<(usize, bool), BarcaError> {
     let io = |e: std::io::Error| BarcaError::Other(format!("failed to write a pack: {e}"));
-    let (loose, unsettled) = eligible(pass, env, base).await?;
-    let mut left = unsettled + loose.len();
+    let mut left = loose.len();
     let mut start = 0;
     while start < loose.len() {
         if pass.out_of_time() {
@@ -641,7 +739,7 @@ pub(super) async fn pack_asset(
             Ok(Repointed::Blocked(why)) => {
                 let _ = std::fs::remove_file(&pack);
                 report.skipped = Some(why);
-                return Ok(left);
+                return Ok((left, true));
             }
             // The files are as they were; the next pass packs them.
             Ok(Repointed::PackGone) => continue,
@@ -674,7 +772,7 @@ pub(super) async fn pack_asset(
             report.packs_written += 1;
         }
     }
-    Ok(left)
+    Ok((left, false))
 }
 
 /// The rows whose result a pass may pack in `env`, as a filter of `materializations`: the
@@ -1115,30 +1213,52 @@ pub(super) fn count_survey(
 ) -> std::collections::BTreeMap<String, LooseCount> {
     let mut out = std::collections::BTreeMap::new();
     for env in envs.iter().filter(|e| e.packing != Packing::No) {
-        let mut count = LooseCount::default();
+        let mut count = SurveyCount::of(env);
         for row in rows.iter().filter(|r| r.env == env.env) {
-            count.through = count.through.max(row.id);
-            let ext = row.recorded.rsplit_once('.').map(|(_, ext)| ext);
-            // A file of this machine; with a store, the local copy of a confirmed upload.
-            let packable = match env.packing {
-                Packing::Mirror => row.store_held,
-                _ => !row.recorded.contains("://"),
-            };
-            if row.present
-                && row.file.is_some()
-                && row.bytes <= MAX_RESULT_BYTES
-                && row.node_id.contains('[')
-                && matches!(ext, Some("json" | "pkl"))
-                && packable
-                && row.place.is_none()
-            {
-                let base = row.node_id.split('[').next().unwrap_or(&row.node_id);
-                *count.loose.entry(base.to_string()).or_default() += 1;
-            }
+            count.add(row);
         }
-        out.insert(env.db_path.clone(), count);
+        out.insert(env.db_path.clone(), count.count);
     }
     out
+}
+
+/// [`count_survey`] for one environment, a row at a time: a check that finds `.barca/` under
+/// its limit counts the rows as it reads them and keeps none (#655).
+pub(super) struct SurveyCount {
+    packing: Packing,
+    pub(super) count: LooseCount,
+}
+
+impl SurveyCount {
+    pub(super) fn of(env: &EnvDb) -> Self {
+        Self {
+            packing: env.packing,
+            count: LooseCount::default(),
+        }
+    }
+
+    /// Count `row`, a row of this environment.
+    pub(super) fn add(&mut self, row: &super::plan::Row) {
+        let count = &mut self.count;
+        count.through = count.through.max(row.id);
+        let ext = row.recorded.rsplit_once('.').map(|(_, ext)| ext);
+        // A file of this machine; with a store, the local copy of a confirmed upload.
+        let packable = match self.packing {
+            Packing::Mirror => row.store_held,
+            _ => !row.recorded.contains("://"),
+        };
+        if row.present
+            && row.file.is_some()
+            && row.bytes <= MAX_RESULT_BYTES
+            && row.node_id.contains('[')
+            && matches!(ext, Some("json" | "pkl"))
+            && packable
+            && row.place.is_none()
+        {
+            let base = row.node_id.split('[').next().unwrap_or(&row.node_id);
+            *count.loose.entry(base.to_string()).or_default() += 1;
+        }
+    }
 }
 
 /// `barca gc`: pack every eligible result of every environment that keeps its results on this

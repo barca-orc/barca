@@ -736,6 +736,76 @@ async fn under_the_limit_the_check_after_a_command_does_not_walk() {
     assert!(read_state(&f.project).unwrap().surveyed_at > state.surveyed_at);
 }
 
+/// #655: a check that finds `.barca/` under its limit counts the rows a chunk at a time and
+/// plans nothing. It records what a full survey records.
+#[tokio::test]
+async fn a_survey_under_the_limit_records_what_a_full_survey_records() {
+    let (f, _) = project().await;
+    let envs = envs(&f.project);
+    // Something the pack counts see, and a file no row names.
+    for i in 0..3 {
+        let rel = format!(".barca/artifacts/p.py--k/ab/ab{i}.json");
+        std::fs::create_dir_all(f.root().join(&rel).parent().unwrap()).unwrap();
+        std::fs::write(f.root().join(&rel), vec![b'1'; 40]).unwrap();
+        f.sql(&format!(
+            "INSERT INTO materializations (node_id, run_hash, artifact_path, artifact_format, \
+             artifact_size_bytes, status) VALUES ('p.py:k[i={i}]', 'ab{i}', '{rel}', 'json', \
+             40, 'success')"
+        ))
+        .await;
+    }
+    std::fs::write(
+        f.root().join(".barca/artifacts/p.py--k/ab/unnamed.json"),
+        vec![b'1'; 70],
+    )
+    .unwrap();
+    let full = survey(&f.project, &envs).await.unwrap();
+    let mut recorded_full = read_state(&f.project).unwrap();
+    assert!(!recorded_full.pack.is_empty(), "{recorded_full:?}");
+    std::fs::remove_file(f.project.barca.join(STATE_FILE)).unwrap();
+    let measured = match survey_when(&f.project, &envs, |_| false).await.unwrap() {
+        Surveyed::Measured(measured) => measured,
+        Surveyed::Full(_) => panic!("the rows were not asked for"),
+    };
+    let mut recorded = read_state(&f.project).unwrap();
+    assert_eq!(measured.total, full.total);
+    assert_eq!(
+        measured.backup_bytes,
+        full.held.get(&Held::Backups).copied().unwrap_or(0)
+    );
+    assert_eq!(measured.empty_dirs, full.empty_dirs);
+    recorded.surveyed_at = 0;
+    recorded_full.surveyed_at = 0;
+    assert_eq!(
+        serde_json::to_value(&recorded).unwrap(),
+        serde_json::to_value(&recorded_full).unwrap()
+    );
+    // The check takes that path under the limit, and the full one over it.
+    std::fs::remove_file(f.project.barca.join(STATE_FILE)).unwrap();
+    assert!(
+        check_in(
+            &f.project,
+            MANUAL,
+            MaxSize::Bytes(u64::MAX / 2),
+            &Own::default(),
+            None
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let mut checked = read_state(&f.project).unwrap();
+    assert_eq!(checked.checked_limit, u64::MAX / 2);
+    assert!(checked.checked_size > 0);
+    checked.surveyed_at = 0;
+    checked.checked_size = 0;
+    checked.checked_limit = 0;
+    assert_eq!(
+        serde_json::to_value(&checked).unwrap(),
+        serde_json::to_value(&recorded_full).unwrap()
+    );
+}
+
 #[tokio::test]
 async fn a_protected_working_set_is_rechecked_without_waiting_for_growth() {
     let (f, files) = project().await;

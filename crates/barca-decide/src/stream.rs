@@ -893,6 +893,33 @@ impl Streamed {
         self.nodes.get(base)
     }
 
+    /// The keys of every node decided by window, once all are decided: each node's display
+    /// ids into `members` and those of the keys predicted to run into `will_run`, as a
+    /// prediction holding every key registers them ([`DecideState::register_steps`], and
+    /// [`crate::predict`] where a step is decided to run). A node whose keys were not read
+    /// has no entry in either, and a node none of whose keys runs has none in `will_run`.
+    /// What this holds is the ids, twice at most: about 0.1 KB a key.
+    pub(crate) fn list_keys(
+        &self,
+        members: &mut crate::cache::ExpandedMembership,
+        will_run: &mut crate::cache::ExpandedMembership,
+    ) -> Result<(), BarcaError> {
+        for (base, node) in &self.nodes {
+            let all = members.entry(base.clone()).or_default();
+            for at in 0..node.len() {
+                all.insert(node.id(at)?);
+            }
+            if node.will_run.is_empty() {
+                continue;
+            }
+            let runs = will_run.entry(base.clone()).or_default();
+            for at in node.will_run.iter() {
+                runs.insert(node.id(at?)?);
+            }
+        }
+        Ok(())
+    }
+
     /// Stop predicting a window at a time: `why` is not something this module decides.
     pub(crate) fn stop(&self, why: &str) -> BarcaError {
         self.stopped.store(true, Ordering::Relaxed);

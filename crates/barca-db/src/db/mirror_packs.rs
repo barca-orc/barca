@@ -403,45 +403,74 @@ pub struct StoreRow {
     pub packed: Option<(String, String, i64)>,
 }
 
+/// The join and the conditions of the rows [`store_results`] reads of `materializations m`.
+fn store_rows(store_root: &str, unpacked_only: bool) -> (&'static str, String) {
+    let only = if unpacked_only {
+        "AND (p.store_path IS NULL OR m.id > p.through)"
+    } else {
+        ""
+    };
+    (
+        "LEFT JOIN mirror_packs p ON p.store_path = m.artifact_path",
+        format!(
+            "m.status = 'success' AND m.{} {only} \
+             AND NOT EXISTS (SELECT 1 FROM pending_uploads u \
+                             WHERE u.store_path = m.artifact_path)",
+            below(store_root).replace(" AND artifact_path", " AND m.artifact_path")
+        ),
+    )
+}
+
+/// The next page of the keys of `base` with a row [`store_results`] reads, after the node id
+/// `after` ([`super::packs::Page`]).
+pub async fn store_page(
+    conn: &Connection,
+    base: &str,
+    store_root: &str,
+    unpacked_only: bool,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<super::packs::Page, libsql::Error> {
+    let (join, filter) = store_rows(store_root, unpacked_only);
+    super::packs::page(conn, join, &filter, base, after, limit).await
+}
+
 /// Every successful row of the keys of `base` recorded below `store_root` whose upload is not
 /// pending, in id order. With `unpacked_only`, not the rows whose mirror was packed since they
 /// were recorded: an asset of 100,000 packed keys that comes due for its last thousand costs
-/// those thousand.
+/// those thousand. With `page`, the rows at the locations of that page alone, less the
+/// locations an earlier page held.
 pub async fn store_results(
     conn: &Connection,
     root: &str,
     base: &str,
     store_root: &str,
     unpacked_only: bool,
+    page: Option<&super::packs::Page>,
 ) -> Result<Vec<StoreRow>, libsql::Error> {
     let (from, to) = super::materializations::key_range(base);
-    let only = if unpacked_only {
-        "AND (p.store_path IS NULL OR m.id > p.through)"
-    } else {
-        ""
+    let (join, filter) = store_rows(store_root, unpacked_only);
+    let sql = format!(
+        "SELECT m.id, m.node_id, m.run_hash, m.artifact_path, \
+         COALESCE(m.artifact_format, ''), COALESCE(m.artifact_size_bytes, 0), \
+         COALESCE(m.created_at, ''), m.evicted_at IS NOT NULL, m.output_hash, \
+         m.id = (SELECT n.id FROM materializations n WHERE n.node_id = m.node_id \
+                 AND n.status = 'success' AND n.artifact_path IS NOT NULL \
+                 ORDER BY n.id DESC LIMIT 1), \
+         p.place, p.sha256, p.through \
+         FROM materializations m {join} \
+         WHERE m.node_id >= ?1 AND m.node_id < ?2 AND {filter} {} \
+         ORDER BY m.id",
+        if page.is_some() {
+            super::packs::AT_PAGE
+        } else {
+            ""
+        }
+    );
+    let mut rows = match page {
+        Some(page) => conn.query(&sql, [from, to, page.paths_json()]).await?,
+        None => conn.query(&sql, [from, to]).await?,
     };
-    let mut rows = conn
-        .query(
-            &format!(
-                "SELECT m.id, m.node_id, m.run_hash, m.artifact_path, \
-                 COALESCE(m.artifact_format, ''), COALESCE(m.artifact_size_bytes, 0), \
-                 COALESCE(m.created_at, ''), m.evicted_at IS NOT NULL, m.output_hash, \
-                 m.id = (SELECT n.id FROM materializations n WHERE n.node_id = m.node_id \
-                         AND n.status = 'success' AND n.artifact_path IS NOT NULL \
-                         ORDER BY n.id DESC LIMIT 1), \
-                 p.place, p.sha256, p.through \
-                 FROM materializations m \
-                 LEFT JOIN mirror_packs p ON p.store_path = m.artifact_path \
-                 WHERE m.node_id >= ?1 AND m.node_id < ?2 AND m.status = 'success' \
-                 AND m.{} {only} \
-                 AND NOT EXISTS (SELECT 1 FROM pending_uploads u \
-                                 WHERE u.store_path = m.artifact_path) \
-                 ORDER BY m.id",
-                below(store_root).replace(" AND artifact_path", " AND m.artifact_path")
-            ),
-            [from, to],
-        )
-        .await?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().await? {
         let place = row.get::<String>(10).ok().and_then(|p| absolute(root, &p));
@@ -464,7 +493,10 @@ pub async fn store_results(
                 .map(|(place, sha256)| (place, sha256, row.get::<i64>(12).unwrap_or(0))),
         });
     }
-    Ok(out)
+    Ok(match page {
+        Some(page) => super::packs::unread(page, out, |row| &row.row),
+        None => out,
+    })
 }
 
 /// The base node ids of the rows after `through` that [`loose_small_filter`] selects, one per
@@ -625,17 +657,17 @@ mod tests {
         let nodes = |rows: &[StoreRow]| -> Vec<String> {
             rows.iter().map(|r| r.row.node_id.clone()).collect()
         };
-        let rows = store_results(&conn, "/l", "p.py:a", "s3://b/r", false)
+        let rows = store_results(&conn, "/l", "p.py:a", "s3://b/r", false, None)
             .await
             .unwrap();
         assert_eq!(nodes(&rows), ["p.py:a[k=1]", "p.py:a[k=2]"]);
         // A trailing slash on the root, and a root with a quote in it, are the same question.
-        let rows = store_results(&conn, "/l", "p.py:a", "s3://b/r/", false)
+        let rows = store_results(&conn, "/l", "p.py:a", "s3://b/r/", false, None)
             .await
             .unwrap();
         assert_eq!(rows.len(), 2);
         assert!(
-            store_results(&conn, "/l", "p.py:a", "s3://b/r'x", false)
+            store_results(&conn, "/l", "p.py:a", "s3://b/r'x", false, None)
                 .await
                 .unwrap()
                 .is_empty()
@@ -651,11 +683,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let rows = store_results(&conn, "/l", "p.py:a", "s3://b/r", true)
+        let rows = store_results(&conn, "/l", "p.py:a", "s3://b/r", true, None)
             .await
             .unwrap();
         assert_eq!(nodes(&rows), ["p.py:a[k=2]"]);
-        let rows = store_results(&conn, "/l", "p.py:a", "s3://b/r", false)
+        let rows = store_results(&conn, "/l", "p.py:a", "s3://b/r", false, None)
             .await
             .unwrap();
         assert_eq!(
@@ -677,7 +709,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let rows = store_results(&conn, "/l", "p.py:a", "s3://b/r", true)
+        let rows = store_results(&conn, "/l", "p.py:a", "s3://b/r", true, None)
             .await
             .unwrap();
         assert_eq!(nodes(&rows), ["p.py:a[k=2]", "p.py:a[k=1]"]);

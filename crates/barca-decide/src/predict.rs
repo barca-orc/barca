@@ -64,6 +64,23 @@ pub enum Keys {
     /// This many at a time ([`crate::stream`], #656), where the plan allows it
     /// ([`crate::stream::plan`]); the keys handed back are then those of the other nodes only.
     Windows(usize),
+    /// Decided as [`Keys::Windows`], and the keys handed back are every node's: the ids of a
+    /// windowed node's keys and of those that would run are listed once it is decided
+    /// ([`crate::stream::Streamed::list_keys`]), without the step, run hash and cached output
+    /// [`Keys::Held`] keeps for each. For a caller that is handed the keys and not the run
+    /// hashes: a node's key views and `barca sql`'s membership.
+    Listed(usize),
+}
+
+impl Keys {
+    /// The size of the windows, and whether the windowed nodes' keys are listed afterwards.
+    fn windows(self) -> Option<(usize, bool)> {
+        match self {
+            Keys::Held => None,
+            Keys::Windows(window) => Some((window, false)),
+            Keys::Listed(window) => Some((window, true)),
+        }
+    }
 }
 
 /// The prediction of [`explain_dag_with_keys`] without the keys: the report and the
@@ -156,7 +173,7 @@ pub async fn explain_dag_with_keys(
     ),
     BarcaError,
 > {
-    explain_dag_with_hashes(
+    explain_dag_inner(
         dag,
         cfg,
         target_names,
@@ -167,6 +184,8 @@ pub async fn explain_dag_with_keys(
         file_args,
         None,
         None,
+        None,
+        Keys::Listed(stream::WINDOW),
     )
     .await
 }
@@ -275,12 +294,13 @@ async fn explain_dag_inner(
     let started = std::time::Instant::now();
     // A test compares the windows of a few keys with every key held.
     let keys = match (keys, barca_model::test_hooks::predict_window()) {
-        (Keys::Windows(_), Some(0)) => Keys::Held,
+        (Keys::Windows(_) | Keys::Listed(_), Some(0)) => Keys::Held,
         (Keys::Windows(_), Some(window)) => Keys::Windows(window),
+        (Keys::Listed(_), Some(window)) => Keys::Listed(window),
         (keys, _) => keys,
     };
     let mut prediction_cfg = cfg.clone();
-    if matches!(keys, Keys::Windows(_))
+    if keys.windows().is_some()
         && let Some(ledger) = barca_store::ledger::attached(cfg)
     {
         prediction_cfg.ledger = Some(ledger.for_prediction().attach());
@@ -289,7 +309,7 @@ async fn explain_dag_inner(
     let user_pins = crate::freshness::capture_pins(cfg).await?;
     let replay = poll.map(poll_once::Once::new);
     let poll = replay.as_ref().map(|replay| replay as &dyn PollSensors);
-    if let Keys::Windows(window) = keys
+    if let Some((window, listed)) = keys.windows()
         && hashes.is_none()
     {
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -306,6 +326,7 @@ async fn explain_dag_inner(
             phases.as_deref_mut(),
             poll,
             Some((window, stopped.clone())),
+            listed,
             user_pins.clone(),
         )
         .await;
@@ -329,6 +350,7 @@ async fn explain_dag_inner(
         phases,
         poll,
         None,
+        false,
         user_pins,
     )
     .await;
@@ -368,6 +390,8 @@ async fn explain_dag_once(
     phases: Option<&mut usize>,
     poll: Option<&dyn PollSensors>,
     by_window: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    // With `by_window`: hand back the keys of the windowed nodes too ([`Keys::Listed`]).
+    listed: bool,
     user_pins: std::sync::Arc<barca_store::pins::Snapshot>,
 ) -> Result<
     (
@@ -735,7 +759,11 @@ async fn explain_dag_once(
     if let Some(hashes) = hashes {
         *hashes = state.run_hashes().clone();
     }
-    let (members, will_run) = state.into_key_sets();
+    let (mut members, mut will_run) = state.into_key_sets();
+    if listed && let Some(streamed) = &streamed {
+        streamed.list_keys(&mut members, &mut will_run)?;
+        barca_store::text::trace_since("dry run: keys listed", t0);
+    }
     Ok((
         ExplainResult {
             dry_run: true,

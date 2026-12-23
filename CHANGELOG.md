@@ -12,6 +12,45 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 - **A run of a server that waits for a step another run is computing is given it only once that run's row for the step is recorded (#654).** Runs of one `barca serve` share the asset steps they have in flight. The waiting run was given the step when the computing run's worker reported it, before its row was in the metadata database: the waiting run could report the step `cached`, and compute what reads it, while no row recorded it, and a run that started in that moment found nothing cached and no claim and computed the step again. The claim is now held until the computing run's recorder has written the row (within about half a second of the worker's report; at the end of the computing run at the latest), and a run that starts in between waits on it. A run cancelled after its worker reported a step records it as it ends and its waiters take it; a run that cannot record a step leaves it to a waiting run to compute. Still open: cancelling the run that is computing a shared step stops it, and the waiting run computes it again from the start. `barca docs serve-ops`, "Runs share the steps they have in common".
 
+## 0.63.2 (2026-12-23)
+
+### Performance
+
+- **A partitioned node's key views and `barca sql` no longer hold every key while they are
+  decided (#656, partial).** `barca status NODE --keys`, `--grid`, `--overview` and `--key`,
+  the server's `GET /assets/{name}/partitions/grid`, `/keys`, `/overview` and `/key` (what
+  the UI's page of a partitioned node reads) and the views of `barca sql` and
+  `POST /sql/query` are handed every key of a node by the prediction, which kept each key's
+  step, run hashes and cached output (1.9 to 3.4 KB a key) until it returned. It now decides
+  the keys 4,096 at a time, as `barca status` does, and lists their ids afterwards; the
+  answers are the same. With two chained assets of 200,000 keys each, an unpartitioned
+  asset, a `collect()` and a task (release builds on one laptop):
+  `barca status scored --overview --json` peaks at 339 to 359 MiB where it peaked at 799 to
+  904 MiB, and holds 2 steps where it held 400,002; a server that has answered
+  `GET /assets/scored/partitions/overview` peaks at 351 to 462 MiB where it peaked at 811 to
+  964 MiB. The key views take more CPU for it (7.8 to 9.3 s of user time for the overview
+  where it took 4.5 to 5.7 s) and, like a dry run, now write a scratch file under the temp
+  directory (14 MB here) and fail with exit 3 when it has no room. What a key view keeps of each key (its state and latest attempt, across the
+  node's chain) still grows with the keys. Also measured, and not changed: `barca status`,
+  `--dry-run`, `GET /state` and `GET /nodes` hold no key in any case tried (as recorded,
+  code edited, a failed key, a key added, after an unchanged run; with a `file://` store;
+  against a server's ledger), and a new server's own peak at this size (346 to 415 MiB) is
+  its first pass packing small results, not the prediction (29 to 52 MiB with
+  `[cache] pack_small = false`). `benchmarks/RESULTS.md`, "Key views and the server's routes
+  at 200,000 keys".
+
+- The check of `.barca/`'s size after a command, and the pack pass after it, no longer hold
+  every row of the metadata database (#655). Under the cache limit the first check of a day
+  counts the rows 20,000 at a time, and a pack pass reads 16,384 rows of an asset's keys at a
+  time. Measured on macOS arm64 with 4 workers: the peak of a first `barca get` went from 492
+  to 365-393 MiB at 50,000 keys and from 1,401 to 811-900 MiB at 200,000, and that of the
+  commands after it, once the results had settled and each packs for five seconds, from
+  385-398 to 106-166 MiB at 200,000 keys. Memory during the run itself is unchanged and
+  still grows with the keys. Each page of a pack pass closes its own pack files, so an
+  asset read in several pages ends in more, smaller packs (34 where it was 26 for 100,000
+  results), and a pass that finds nothing settled reads every page before it says so
+  (about 1.1 s where it took 0.7 s for 100,000 rows).
+
 ## 0.63.1 (2026-12-09)
 
 ### Bug Fixes
