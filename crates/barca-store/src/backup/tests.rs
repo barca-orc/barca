@@ -1204,6 +1204,26 @@ async fn reset_moves_a_database_that_cannot_be_opened_as_it_is() {
     assert_eq!(barca_db::db::count_runs(&cfg.db_path).await.unwrap(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_lock_file_that_cannot_be_opened_is_not_a_held_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    let path = ServeLock::path(&cfg);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&path).is_ok() {
+        return; // root reads any file
+    }
+    assert!(matches!(
+        ServeLock::acquire(&cfg, "http://127.0.0.1:8274"),
+        Err(NotLocked::Unavailable(_))
+    ));
+    assert_eq!(ServeLock::holder(&cfg), None);
+}
+
 #[test]
 fn restore_is_refused_while_a_server_holds_the_environment() {
     let dir = tempfile::tempdir().unwrap();
@@ -1212,6 +1232,12 @@ fn restore_is_refused_while_a_server_holds_the_environment() {
     let held = ServeLock::acquire(&cfg, "http://127.0.0.1:8274").unwrap();
     let holder = ServeLock::holder(&cfg).unwrap();
     assert!(holder.contains("http://127.0.0.1:8274"), "{holder}");
+    // A second server is told who holds it, which is not the same as a lock nobody can take.
+    match ServeLock::acquire(&cfg, "http://127.0.0.1:9000") {
+        Err(NotLocked::Held(named)) => assert_eq!(named, holder),
+        other => panic!("expected the holder, got {:?}", other.map(|_| "the lock")),
+    }
+    assert_eq!(ServeLock::holder(&cfg).unwrap(), holder);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

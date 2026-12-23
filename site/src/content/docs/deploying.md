@@ -23,6 +23,8 @@ Three facts shape every deployment:
   and the scheduler's last fire times. Keep it on storage that survives a restart.
 - **One instance per project.** Runs in progress and their live events are held in the
   server's memory. Do not run two servers on one project or load-balance across several.
+  A second server started beside a live one leaves its run queue alone and warns at startup;
+  it still schedules and queues on its own unless it is `--read-only`.
 
 ## What ships today
 
