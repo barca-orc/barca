@@ -131,6 +131,27 @@ pub enum PartitionValue {
     Int(i64),
 }
 
+impl PartitionValue {
+    /// The key as text: an integer in its decimal form, so `1` and `"1"` are one key.
+    pub fn text(&self) -> String {
+        match self {
+            Self::Str(text) => text.clone(),
+            Self::Int(number) => number.to_string(),
+        }
+    }
+
+    /// `values` with each key once, at its first position: a `partitions([...])` list that
+    /// repeats a key declares it once (#1342), as a `partitions_from` list does
+    /// ([`crate::keyed::read_source`]).
+    pub fn distinct(values: Vec<Self>) -> Vec<Self> {
+        let mut seen = std::collections::HashSet::new();
+        values
+            .into_iter()
+            .filter(|value| seen.insert(value.text()))
+            .collect()
+    }
+}
+
 // ─── Partition key (runtime) ─────────────────────────────────────────────────
 
 /// A partition coordinate — maps dimension names to values, deterministically ordered.

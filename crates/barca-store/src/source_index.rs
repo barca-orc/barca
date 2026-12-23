@@ -187,10 +187,10 @@ impl SourceIndex {
         if keyed && repeated && !normalize_objects {
             block_on(connection.execute_batch("UPDATE entries SET digest = (SELECT last.digest FROM seen JOIN entries AS last ON last.id = seen.last_id WHERE seen.key = entries.key)")).map_err(scratch)?;
         }
-        if keyed && repeated && normalize_objects {
-            // JSON objects keep the first position of a key and the last value, as the
-            // ordinary source reader does. Normalize on disk after learning the root kind;
-            // arrays must retain their repeated positions instead.
+        if repeated && (normalize_objects || !keyed) {
+            // A repeated key is one key at its first position, with an object's last value,
+            // as the ordinary source reader has it (a list has no values). Normalize on
+            // disk after learning the root kind.
             block_on(connection.execute_batch(
                 "CREATE TABLE normalized (id INTEGER PRIMARY KEY, key BLOB NOT NULL, digest BLOB); \
                  INSERT INTO normalized SELECT row_number() OVER (ORDER BY seen.first_id) - 1, \
@@ -221,8 +221,8 @@ impl SourceIndex {
         }))
     }
 
-    /// A selected axis in original source order. Projection preserves duplicate list
-    /// positions and dictionary value digests, and retains only the source's read window.
+    /// A selected axis in original source order. Projection preserves dictionary value
+    /// digests, and retains only the source's read window.
     pub fn project_keys(
         &self,
         selected: &std::collections::BTreeSet<String>,
@@ -493,13 +493,15 @@ mod tests {
             .project_keys(&["a".into(), "1".into()].into())
             .unwrap();
         assert!(!projected.is_keyed());
-        assert_eq!(projected.len(), 3);
-        assert!(projected.has_repeated_key());
+        // A list's repeated key is one key at its first position (#1342).
+        assert_eq!(source.len(), 4);
+        assert_eq!(projected.len(), 2);
+        assert!(!projected.has_repeated_key());
         assert_eq!(
             (0..projected.len())
                 .map(|at| projected.entry(at).unwrap().key)
                 .collect::<Vec<_>>(),
-            ["a", "1", "a"]
+            ["a", "1"]
         );
         let keyed = SourceIndex::read(br#"{"z":1,"a":2,"z":3}"#.as_slice())
             .unwrap()
@@ -544,7 +546,7 @@ mod tests {
         for (text, keyed, repeated, count) in [
             ("{}", true, false, 0),
             ("[]", false, false, 0),
-            (r#"["a", 2, null, "a"]"#, false, true, 3),
+            (r#"["a", 2, null, "a"]"#, false, true, 2),
             (r#"{"a":1,"b":2,"a":3}"#, true, true, 2),
         ] {
             let index = SourceIndex::read(text.as_bytes()).unwrap().unwrap();
@@ -569,7 +571,8 @@ mod literal_tests {
         let index = SourceIndex::from_keys(keys.clone()).unwrap();
         assert!(!index.is_keyed());
         assert!(index.has_repeated_key());
-        for (i, key) in keys.iter().enumerate() {
+        // The repeated identity is one key at its first position (#1342).
+        for (i, key) in keys.iter().take(2).enumerate() {
             assert_eq!(index.entry(i).unwrap().key, *key);
         }
         assert_ne!(
@@ -584,6 +587,6 @@ mod literal_tests {
             SourceIndex::keys_digest(["".into()]),
             SourceIndex::keys_digest([])
         );
-        assert_eq!(index.len(), 3);
+        assert_eq!(index.len(), 2);
     }
 }

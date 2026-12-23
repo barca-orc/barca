@@ -838,7 +838,9 @@ fn extract_partition_spec(call: &ast::ExprCall, source: &str) -> PartitionSpec {
     };
 
     if let Some(values) = literal_partition_values(first_arg) {
-        return PartitionSpec::Static { values };
+        return PartitionSpec::Static {
+            values: PartitionValue::distinct(values),
+        };
     }
 
     let start = first_arg.range().start().to_usize();

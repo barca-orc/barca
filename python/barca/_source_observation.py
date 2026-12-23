@@ -58,7 +58,8 @@ def _remaining_budget(value, remaining):
 def observe(value, previous):
     """The previous snapshot is evidence only when its bytes match the recorded digest."""
     keyed = isinstance(value, dict)
-    keys = value if keyed else (str(k) for k in value if type(k) in (str, int, float))
+    # A key a list repeats is one key, at its first position, as the coordinator reads it.
+    keys = value if keyed else dict.fromkeys(str(k) for k in value if type(k) in (str, int, float))
     count, membership_hash = _membership(keys)
     summary = {"count": count, "keyed": keyed, "membership_hash": membership_hash}
     if not keyed or not previous or not previous.get("content_hash"):

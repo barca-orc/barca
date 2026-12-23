@@ -303,6 +303,13 @@ impl<'p> KeyPrep<'p> {
         self.nodes.is_empty()
     }
 
+    /// The nodes with keys still registered, in name order.
+    pub(super) fn unprepared(&self) -> Vec<&'p str> {
+        let mut nodes: Vec<&'p str> = self.nodes.keys().copied().collect();
+        nodes.sort_unstable();
+        nodes
+    }
+
     pub(super) fn contains(&self, node: &str) -> bool {
         self.candidates.contains(node)
     }

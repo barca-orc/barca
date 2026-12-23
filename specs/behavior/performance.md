@@ -257,12 +257,15 @@ disposable local SQLite index, shared by all nodes using that artifact. The inde
 its read window. A uniqueness tree maintained during insertion detects repeated keys without
 a whole-domain in-memory sort. Repeated object members are normalized on disk to the
 first key position and last value digest, matching the ordinary JSON source reader.
-Lists and literal axes retain repeated positions. Whole-input token indexes replace earlier
+A list's repeated key is normalized the same way, to its first position (it has no value
+digest), so a domain holds each key once (#1342); a literal axis reaches the index without
+repeats, because the Python frontend declares a repeated literal key once. Whole-input token indexes replace earlier
 entries for the same display id, matching the held run-hash map; equal tokens from distinct
 ids remain separate contributions. Conformance:
 `repeated_object_keys_keep_first_positions_and_last_value_digests`,
 `repeated_ids_replace_tokens_while_distinct_ids_keep_equal_tokens`, and
-`python/tests/test_predict_duplicate_windows.py`. Its directory is removed when the last source owner drops.
+`python/tests/test_predict_duplicate_windows.py`, and
+`python/tests/test_repeated_partition_keys.py`. Its directory is removed when the last source owner drops.
 Index errors propagate as infrastructure failures. Temporary indexes use the configured
 system temporary directory (`TMPDIR` on Unix). Their space grows with the domain, separately
 from coordinator RSS; a memory-backed temporary filesystem uses RAM for that backing.
