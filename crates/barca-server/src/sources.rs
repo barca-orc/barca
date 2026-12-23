@@ -116,7 +116,39 @@ mod stamp_tests {
 /// The single selected graph owner for inspection, schedule and execution.
 pub struct LoadedSources {
     stamp: Vec<Option<SourceStamp>>,
+    /// The other project files the graph was loaded from (`Dag::files_read`): helper modules,
+    /// pipeline files read for a node a configured file names, and the paths looked at and
+    /// found missing. A file whose load failed for one of them loads again when it changes
+    /// or appears (#1334).
+    read: Vec<Option<SourceStamp>>,
+    /// When loading began. The files in `read` are known only once it ended, so one written
+    /// since may have been read before the write.
+    began: std::time::SystemTime,
     dag: Arc<barca_service::dag::Dag>,
+}
+
+impl LoadedSources {
+    /// The state of the files in `read` now.
+    fn read_now(&self) -> Vec<Option<SourceStamp>> {
+        read_stamp(&self.dag)
+    }
+
+    /// True while the graph is what loading would give again: the configured files (`stamp`,
+    /// read now) and the files loading read are as they were, and the latter had been still
+    /// for a moment when loading began.
+    fn in_force(&self, stamp: &[Option<SourceStamp>]) -> bool {
+        self.stamp == stamp
+            && self.read == self.read_now()
+            && self.read.iter().flatten().all(|s| s.settled(self.began))
+    }
+}
+
+/// The state of each file `dag` was loaded from besides the configured ones.
+fn read_stamp(dag: &barca_service::dag::Dag) -> Vec<Option<SourceStamp>> {
+    dag.files_read
+        .iter()
+        .map(|path| SourceStamp::of(&[path.display().to_string()]))
+        .collect()
 }
 
 /// The loaded graph of one server, and what did not load.
@@ -195,7 +227,7 @@ impl Sources {
         let loaded = self.loaded.try_lock().ok()?;
         loaded
             .as_ref()
-            .map(|current| current.stamp != self.source_stamp())
+            .map(|current| !current.in_force(&self.source_stamp()))
     }
 
     /// Observe the selected graph without refreshing sources or waiting for loading.
@@ -239,7 +271,7 @@ impl Sources {
         let stamp = self.source_stamp();
         if !force
             && let Some(current) = loaded.as_ref()
-            && current.stamp == stamp
+            && current.in_force(&stamp)
             && stamp
                 .iter()
                 .flatten()
@@ -249,6 +281,7 @@ impl Sources {
         }
         for _ in 0..3 {
             let before = self.source_stamp();
+            let began = std::time::SystemTime::now();
             let barca_service::submitted::Combined { dag, errors, .. } =
                 barca_service::submitted::load(
                     &self.config.resolved,
@@ -282,6 +315,8 @@ impl Sources {
             let dag = Arc::new(dag);
             *loaded = Some(LoadedSources {
                 stamp: before,
+                read: read_stamp(&dag),
+                began,
                 dag: dag.clone(),
             });
             return Ok(dag);

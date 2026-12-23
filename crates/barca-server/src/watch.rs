@@ -7,7 +7,7 @@
 //! analysis cache simply persists for the process lifetime.
 
 use crate::state::AppState;
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, RecursiveMode, Watcher};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
@@ -18,7 +18,6 @@ const DEBOUNCE_MS: u64 = 250;
 
 /// Owns both native notifications and the one coalesced async refresh task.
 pub struct SourceWatcher {
-    _watcher: RecommendedWatcher,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -28,7 +27,8 @@ impl Drop for SourceWatcher {
     }
 }
 
-/// Watch original configured sources, including files currently excluded from the graph.
+/// Watch original configured sources, including files currently excluded from the graph, and
+/// the directories of the other files the loaded graph was read from.
 pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
     let generation = state.reads.sources.generation.clone();
     // A watch channel stores one pending refresh, regardless of editor event volume.
@@ -69,15 +69,31 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
     }
 
     let task = tokio::spawn(async move {
-        while changes.changed().await.is_ok() {
-            tokio::time::sleep(std::time::Duration::from_millis(DEBOUNCE_MS)).await;
-            if let Err(error) = state.reads.loaded_dag().await {
-                barca_service::errln!("[barca] source reload failed: {error}");
+        loop {
+            match state.reads.loaded_dag().await {
+                // A file the graph was read from outside those directories (a helper module,
+                // a pipeline file a group or an input names, a path looked at and found
+                // missing) is watched from the load that first reads it. A directory that
+                // does not exist yet cannot be watched: what appears in it is seen by the
+                // next request, not by the schedule.
+                Ok(dag) => {
+                    for file in &dag.files_read {
+                        let dir = barca_service::load::source_dir(file);
+                        if !watched.contains(&dir)
+                            && dir.is_dir()
+                            && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+                        {
+                            watched.push(dir);
+                        }
+                    }
+                }
+                Err(error) => barca_service::errln!("[barca] source reload failed: {error}"),
             }
+            if changes.changed().await.is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(DEBOUNCE_MS)).await;
         }
     });
-    Ok(SourceWatcher {
-        _watcher: watcher,
-        task,
-    })
+    Ok(SourceWatcher { task })
 }

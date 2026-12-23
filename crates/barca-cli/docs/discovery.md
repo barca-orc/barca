@@ -46,8 +46,20 @@ valid files. Unrelated definitions in those files remain available. Startup stde
 `GET /health`'s `load_errors` and the UI identify unloaded sources and affected node
 IDs. `/state` remains an array of loaded node states. With `--watch`, repairing or
 removing configured source refreshes these diagnostics and schedules; newly added
-files still need a restart. Arbitrary Python import failures remain run errors:
+files still need a restart, except for what a loaded file names in them (below).
+Arbitrary Python import failures remain run errors:
 static loading does not import modules to prove they execute successfully.
+
+The server keeps its graph until a file it was loaded from changes: the files it was
+started with, the helper modules its steps import, a pipeline file read because a loaded
+file takes an input from it or names one of its nodes in a `group(...)`, and each path
+where such a module was looked for and not found. A request that reads the graph loads it
+again when one of them changed, appeared or was deleted, so a file that did not load
+because a module it names was missing loads once the module is there. `GET /health` reports
+the last load and starts none. With `--watch` the directories of those files are watched
+too, and a change there reloads the graph and the schedule without a request; a directory
+that did not exist at the last load is not watched, so what appears in it is seen by the
+next request and not by the schedule.
 A walk finding no file importing barca remains an error (exit 2).
 
 Files you name explicitly are always read, whatever their name or location, and need not import
@@ -57,7 +69,11 @@ brings that file along, and the files it takes inputs from in turn: `barca run n
 pipelines/reports.py` works without naming `pipelines/transforms.py`. Only the nodes the named
 files need are taken from such a file, so `barca get pipelines/reports.py` does not run
 `transforms.py`'s other assets. Node ids and cache entries are the same as with the whole project
-read.
+read. A `group(...)` in a named file brings along the file that defines an imported member or
+output the same way: `barca list pipelines/groups.py --groups` works without naming the
+members' files, and lists the members with what they depend on. `barca serve` reads the files
+it was started with like named files: a pipeline file that appears later is read for the
+nodes they take as inputs or name in a group, and for nothing else until a restart.
 
 An input that only the whole project can resolve stops with exit 2 and says so: a bare name with
 no import (`inputs={"x": daily_revenue}`) or a name re-exported through a package `__init__.py`.
@@ -216,6 +232,8 @@ the producer module's import-time setup once; it does not execute the producer a
   imports and conflicting project import identities need ordinary qualified imports.
 
 - `barca serve --watch` re-reads the files it found at start; a file added later needs a restart.
+  The exception is a node a loaded file takes as an input or names in a group: its file is read
+  for that node and what it depends on. The file's other nodes are not loaded until a restart.
 - Ids changed in 0.13: before, an id kept the spelling you typed (`./p.py:f`, an absolute path).
   Cache entries recorded under another spelling are not found once; the first run recomputes them.
 

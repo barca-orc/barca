@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **A server loads a file again when a file its load depended on appears or changes (#1334).** `barca serve` kept its graph while the files it was started with were unchanged. A file of `group(...)` declarations that named a member from a pipeline file added after the server started (`from pipeline.combos import combos`), or an asset that took an input from one, was reported once as `not loaded` and stayed so until a restart, because the server never read the new file; `barca get` through the server then failed where `--local` worked. The server now reads a pipeline file it was not started with for the nodes a loaded file takes as inputs or names in a group, as a one-shot command does for a file named alone, and keeps its graph only while every file it was loaded from is unchanged, including each path where a module was looked for and not found. The next request that reads the graph loads it again; with `--watch` the directories of those files are watched too, so the schedule follows. A group file named alone (`barca list pipeline/groups.py --groups`) now brings its members' files along instead of stopping with exit 2. The message names the member as it is written, `unknown or ambiguous member combos (from pipeline.combos)`, where it printed `Imported { module: "pipeline.combos", name: "combos" }`. Unchanged: the other nodes of a file added later need a restart, and without `--watch` the schedule is the one loaded at startup. `barca docs discovery`, `barca docs groups`.
+
 ## 0.63.3 (2026-12-23)
 
 ### Bug Fixes
