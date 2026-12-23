@@ -13,9 +13,32 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use barca_service::ledger::{self, HelperStat, LedgerPost, LookupRequest, Rejection};
 
+/// The body of a ledger request, as axum read it under the route's limit (`routes`).
+type Body = Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>;
+
+/// The bytes of `body`, or why they were not read: `413` with the error envelope for a body
+/// over the limit `GET /health` reports, saying how a client sends more.
+fn read(body: Body, more: &str) -> Result<axum::body::Bytes, ApiError> {
+    body.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::TooLarge(format!(
+                "the request body is over the {} bytes this route reads\n{more} GET /health \
+                 reports the limit as capabilities.ledger_post_bytes.",
+                ledger::POST_MAX_BYTES
+            ))
+        } else {
+            ApiError::BadRequest(format!("the request body could not be read: {rejection}"))
+        }
+    })
+}
+
 /// `POST /ledger/lookup` — for each `{node_id, run_hash}`, the latest successful result the
 /// ledger holds (`exists`, `path`, `format`, `size_bytes`, `digest`) or `exists: false`.
-pub async fn lookup(State(reads): State<Reads>, body: axum::body::Bytes) -> Response {
+pub async fn lookup(State(reads): State<Reads>, body: Body) -> Response {
+    let body = match read(body, "Ask about the pairs in several requests.") {
+        Ok(body) => body,
+        Err(e) => return e.into_response(),
+    };
     match lookup_inner(reads, &body).await {
         Ok(response) => response,
         Err(e) => e.into_response(),
@@ -41,14 +64,21 @@ async fn lookup_inner(reads: Reads, body: &[u8]) -> Result<Response, ApiError> {
     Ok(Json(response).into_response())
 }
 
-/// `POST /ledger/runs` — record a run another machine computed: `201 {"run_id",
-/// "bytes_changed"}` once every object it names is in the store with its digest, or `409` with
-/// an envelope naming the node, and nothing recorded.
+/// `POST /ledger/runs` — record a run another machine computed, or one part of it
+/// (`partial`): `201 {"run_id", "bytes_changed"}` once every object the request names is in
+/// the store with its digest, or `409` with an envelope naming the node, and nothing of the
+/// request recorded.
 pub async fn post_run(
     State(reads): State<Reads>,
     State(lifecycle): State<Lifecycle>,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> Response {
+    let more = "Send the run's steps in several requests, each but the last with \
+                \"partial\": true.";
+    let body = match read(body, more) {
+        Ok(body) => body,
+        Err(e) => return e.into_response(),
+    };
     match post_inner(reads, lifecycle, &body).await {
         Ok(response) => response,
         Err(e) => e.into_response(),

@@ -17,6 +17,8 @@ from pathlib import Path
 from .helpers import barca, clean_env
 
 KEYS = 40
+# The worker can reset its peak RSS at the start of a step (Linux; `barca/_rss.py`).
+PEAK_PER_STEP = Path("/proc/self/clear_refs").exists()
 
 PIPELINE = """
 import json
@@ -140,10 +142,13 @@ def run(
             "SELECT node_id, run_hash, status, attempts, artifact_path, artifact_format, "
             "artifact_size_bytes, output_hash, error_message, error_type, skip_reason, "
             "batch_id IS NOT NULL, components, rows, observation_hash, sinks_json, "
-            "cpu_seconds IS NOT NULL, max_rss_bytes IS NOT NULL, run_id IS NOT NULL "
+            "cpu_seconds IS NOT NULL, max_rss_bytes, run_id IS NOT NULL "
             "FROM materializations ORDER BY node_id, id"
         ).fetchall()
-        rows = [tuple(here(project, field) for field in row) for row in rows]
+        rows = [
+            tuple(here(project, field) for field in (*row[:-2], measured(row[-2]), row[-1]))
+            for row in rows
+        ]
         batches = db.execute(
             "SELECT group_concat(node_id, ' ') FROM (SELECT node_id, batch_id FROM "
             "materializations WHERE batch_id IS NOT NULL ORDER BY node_id) GROUP BY batch_id"
@@ -170,6 +175,17 @@ def run(
             if p.is_file() and "artifacts" in p.parts
         },
     }
+
+
+def measured(peak: int | None) -> bool | None:
+    """Whether a step's row has a peak RSS, where that is the same for the same step in any
+    run: on Linux, where the worker resets the peak before each step (`barca/_rss.py`).
+    Elsewhere a step has one only if it raised the peak of the worker's whole life, which
+    depends on what that worker ran before it, so a run in windows and a run loaded whole
+    differ by design: there the value is checked for what it may be and left out of the rows.
+    """
+    assert peak is None or peak > 0, peak
+    return (peak is not None) if PEAK_PER_STEP else None
 
 
 def here(project: Path, text):

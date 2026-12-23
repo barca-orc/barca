@@ -11,6 +11,7 @@ impl Server {
         &self,
         request: reqwest::RequestBuilder,
         route: &str,
+        sent_bytes: usize,
     ) -> Result<T, barca_service::ledger::LedgerError> {
         use barca_service::ledger::LedgerError;
         let response = request
@@ -30,6 +31,10 @@ impl Server {
                     "{route} answered {status} with an unexpected body: {e}"
                 ))
             });
+        }
+        // Whoever answers it (the server, or a proxy with its own limit and its own page).
+        if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            return Err(LedgerError::TooLarge(sent_bytes));
         }
         let body = self.http.error_body(&body);
         match serde_json::from_slice::<ErrorEnvelope>(&body) {
@@ -68,9 +73,10 @@ impl Server {
                 .http
                 .request(reqwest::Method::POST, path)
                 .map_err(|e| barca_service::ledger::LedgerError::Unreachable(e.error))?
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body);
-            self.ledger_call(request, &format!("POST {path}")).await
+                .header(reqwest::header::CONTENT_TYPE, "application/json");
+            let sent_bytes = body.len();
+            self.ledger_call(request.body(body), &format!("POST {path}"), sent_bytes)
+                .await
         })
     }
 }
@@ -91,7 +97,7 @@ impl barca_service::ledger::LedgerTransport for Server {
                 .http
                 .request(reqwest::Method::GET, "/health")
                 .map_err(|e| barca_service::ledger::LedgerError::Unreachable(e.error))?;
-            self.ledger_call(request, "GET /health").await
+            self.ledger_call(request, "GET /health", 0).await
         })
     }
 
