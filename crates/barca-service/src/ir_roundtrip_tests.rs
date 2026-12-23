@@ -6,9 +6,9 @@
 //! is reachable only through the parser. The JSON here is serde's derive of internal types. It
 //! is not a format: nothing reads or writes it outside this test.
 //!
-//! What does not go through, by decision: `Dag::files_read`, which describes the load and not
-//! the graph (`docs/engineering/ir.md`). The test copies it across so that the comparison is of
-//! the graph alone.
+//! What does not go through, by decision: `Dag::files_read` and `Dag::files_missing`, which
+//! describe the load and not the graph (`docs/engineering/ir.md`). The test copies them across
+//! so that the comparison is of the graph alone.
 
 use crate::dag::{Dag, DagParts};
 use barca_model::ir::{BatchSpec, EdgeKind, Freshness, NodeKind, PartitionSpec};
