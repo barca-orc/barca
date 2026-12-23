@@ -48,7 +48,8 @@ The DAG orders nodes by ID independently of submission order.
 | `env` | List of declared environment names, empty by default. The run hash incorporates resolved values. |
 | `execution` | Object with `weight` (default 1), `retries` (total attempts, default 1), `retry_backoff_seconds` (default 0), `timeout_seconds` (default 0). Weight and attempts are positive integers. Retry backoff is a nonnegative number whose attempt-scaled delay must fit a duration. Timeout is a nonnegative integer in seconds. |
 | `deterministic`, `cutoff` | Booleans, default `true` and `false` respectively. The DAG applies the existing determinism warning and downstream content-cutoff policy. |
-| `drop_extra_keys`, `sort_by` | Batched output controls. Defaults are `false` and an empty list of sort columns. |
+| `drop_extra_keys` | Batched output control, default `false`. It requires `batch`. |
+| `sort_by` | List of column names a returned table is sorted by before it is written, empty by default: each key's rows of a batched call's table, or the one table of a node without `batch`. |
 
 ## Inputs and partitions
 

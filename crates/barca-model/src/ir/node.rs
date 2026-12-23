@@ -73,9 +73,10 @@ pub struct NodeDecl {
     /// outside the call is left out instead of failing the call. Not part of the run hash.
     #[serde(default)]
     pub drop_extra_keys: bool,
-    /// `sort_by=[...]` on a node with `batch=` (#1184): the columns each key's rows are sorted
-    /// by when a call's table is divided into keys, instead of every column. Part of the
-    /// definition hash. Empty when not declared.
+    /// `sort_by=[...]` (#1184, #1294): the columns a table the step returns is sorted by
+    /// before it is written: each key's rows when a batched call's table is divided into
+    /// keys, the one table of a step without `batch=`. Part of the definition hash. Empty
+    /// when not declared: rows are then stored in the order the step returned them.
     #[serde(default)]
     pub sort_by: Vec<String>,
 }

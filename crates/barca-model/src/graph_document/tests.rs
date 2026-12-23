@@ -225,6 +225,23 @@ fn rejects_unknown_versions_duplicate_bindings_and_unresolved_batches() {
 }
 
 #[test]
+fn sort_by_needs_no_batch_and_drop_extra_keys_does() {
+    // `summary` has no `batch`: its one table is sorted (#1294).
+    let mut document = fixture();
+    document["nodes"][3]["sort_by"] = json!(["delivery", "score"]);
+    let dag = parse(&document).unwrap();
+    assert_eq!(
+        dag.get_node("summary").unwrap().decl.sort_by,
+        ["delivery", "score"]
+    );
+    assert!(dag.get_node("summary").unwrap().decl.batch.is_none());
+
+    document["nodes"][3]["drop_extra_keys"] = json!(true);
+    let message = parse(&document).unwrap_err().to_string();
+    assert!(message.contains("required by drop_extra_keys"), "{message}");
+}
+
+#[test]
 fn nested_groups_round_trip_with_the_graph_identity() {
     let mut doc = fixture();
     doc["groups"] = json!([
