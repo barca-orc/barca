@@ -103,6 +103,123 @@ pub fn extract_nodes(source: &str, file_path: &str) -> Result<Vec<ExtractedNode>
     Ok(nodes)
 }
 
+/// The error for a barca name a star import may have bound again
+/// ([`crate::decorator_args::BarcaNames::shadowed_by_star`]): the line of the use, the star
+/// import's line and what in the star-imported module leaves the name in doubt, with the fix.
+/// `function` is what the first line names after the file: the function, or a group's name.
+fn star_doubt(
+    file_path: &str,
+    function: &str,
+    source: &str,
+    offset: usize,
+    shadowed: &crate::decorator_args::Shadowed,
+) -> ParseError {
+    use crate::decorator_args::{MayBind, StarDoubt};
+    let line_of = |offset: usize| source[..offset.min(source.len())].matches('\n').count() + 1;
+    let star = shadowed.star;
+    let written = source[star.min(source.len())..]
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim();
+    let (export, name) = (shadowed.export, &shadowed.name);
+    let star_line = line_of(star);
+    let decorator = matches!(export, "asset" | "sensor" | "task");
+    let what = if decorator {
+        format!("this decorator is barca's @{export}")
+    } else if name == "barca" {
+        format!("`barca.{export}` here is barca's")
+    } else if name == export {
+        format!("`{name}` here is barca's")
+    } else {
+        format!("`{name}` here is barca's `{export}`")
+    };
+    let with_that = if decorator {
+        "decorate with that"
+    } else {
+        "use that"
+    };
+    let again = if name == "barca" {
+        format!(
+            "Import barca again below the star import (`import barca`), or under another \
+             name (`import barca as bc`) and {with_that}."
+        )
+    } else {
+        format!(
+            "Import the name from barca again below the star import (`from barca \
+             import {export}`), or under another name (`from barca import {export} as \
+             barca_{export}`) and {with_that}."
+        )
+    };
+    let (message, fix) = match &shadowed.doubt {
+        StarDoubt::Unreadable => (
+            format!(
+                "cannot tell whether {what}: `{written}` \
+                 (line {star_line}) comes after the import from barca and may bind the \
+                 name again, and barca cannot read what it binds"
+            ),
+            "barca reads a star import without running it only from a project module \
+             that either never mentions `__all__` or sets it once to a literal list, \
+             and that uses no star import, `globals()`, `exec`, `setattr` or `sys.modules` \
+             itself. \
+             Move the star import above the import from barca, or import the names \
+             you use from it by name. See `barca docs assets`."
+                .to_string(),
+        ),
+        StarDoubt::SyntaxError { file, problem } => (
+            format!(
+                "cannot tell whether {what}: `{written}` \
+                 (line {star_line}) comes after the import from barca and may bind the \
+                 name again, and barca cannot read what it binds: {file} has a syntax \
+                 error ({problem})"
+            ),
+            format!(
+                "Fix the syntax error in {file}, or move the star import above the import \
+                 from barca. See `barca docs assets`."
+            ),
+        ),
+        StarDoubt::MayBind { file, at } => (
+            format!(
+                "cannot tell whether {what}: `{written}` \
+                 (line {star_line}) comes after the import from barca, and {}",
+                match at {
+                    MayBind::Line(line) => format!(
+                        "{file} (line {line}) may bind `{name}` or not, depending on \
+                         what runs"
+                    ),
+                    MayBind::Submodule(path) => format!(
+                        "`{name}` is also a submodule of that package ({path}), which \
+                         Python binds in its place once the submodule is imported"
+                    ),
+                }
+            ),
+            format!(
+                "barca takes a name from a star import as the module's own only when \
+                 the module binds it at its top level, outside any block (`def`, \
+                 `class`, an assignment or an import). {again} See `barca docs assets`."
+            ),
+        ),
+        StarDoubt::MayNotRun { file } => (
+            format!(
+                "cannot tell whether {what}: `{written}` \
+                 (line {star_line}) comes after the import from barca inside a block \
+                 that may not run, and {file} binds `{name}`"
+            ),
+            format!(
+                "barca does not decide whether an `if` or a `try` runs. {again} See \
+                 `barca docs assets`."
+            ),
+        ),
+    };
+    ParseError::InvalidArguments {
+        file: file_path.to_string(),
+        function: function.to_string(),
+        line: line_of(offset),
+        message,
+        fix,
+    }
+}
+
 /// Each node's 1-based line, from one pass over the file: a project can put thousands of nodes
 /// in one file, so a scan per node would be quadratic.
 fn fill_lines(nodes: &mut [ExtractedNode], source: &str) {
@@ -142,6 +259,32 @@ pub(crate) fn extract_pipeline(
         }
     }
     fill_lines(&mut nodes, source);
+    // A `group(...)` whose name is in doubt is not left undeclared in silence either. The
+    // statements are the ones `groups` reads.
+    for stmt in body {
+        let (target, value) = match stmt {
+            Stmt::Assign(a) if a.targets.len() == 1 => (Some(&a.targets[0]), a.value.as_ref()),
+            Stmt::AnnAssign(a) => match a.value.as_deref() {
+                Some(value) => (Some(a.target.as_ref()), value),
+                None => continue,
+            },
+            Stmt::Expr(e) => (None, e.value.as_ref()),
+            _ => continue,
+        };
+        if let Expr::Call(call) = value
+            && let Some(shadowed) = names.barca.shadowed_by_star(&call.func)
+            && shadowed.export == "group"
+        {
+            let name = match target {
+                Some(Expr::Name(name)) => name.id.as_str(),
+                _ => "group(...)",
+            };
+            let offset = call.func.range().start().to_usize();
+            return Err(barca_model::BarcaError::Parse(
+                star_doubt(file, name, source, offset, &shadowed).to_string(),
+            ));
+        }
+    }
     Ok((
         nodes,
         crate::groups::extract_body_with_names(body, file, &names)?,
@@ -179,93 +322,35 @@ fn try_extract_function(
         }
     }
 
+    // A name imported from barca that a later star import may have bound again, when barca
+    // cannot tell whether it did. The function is not left out in silence (#1345), and
+    // neither is a helper read as somebody else's function: `partitions(...)` in the
+    // decorator's arguments, a stacked `@sink`, `parallel()` in the body.
+    let doubt = |offset: usize, shadowed: crate::decorator_args::Shadowed| {
+        star_doubt(file_path, func.name.as_str(), source, offset, &shadowed)
+    };
     let Some(kind) = kind else {
-        // A decorator imported from barca that a later star import may have bound again,
-        // when barca cannot tell whether it did: the function is not left out in silence
-        // (#1345).
         if let Some((decorator, shadowed)) = func.decorator_list.iter().find_map(|d| {
             let shadowed = names.barca.node_decorator_shadowed_by_star(&d.expression)?;
             Some((d, shadowed))
         }) {
-            use crate::decorator_args::{MayBind, StarDoubt};
-            let line_of =
-                |offset: usize| source[..offset.min(source.len())].matches('\n').count() + 1;
-            let star = shadowed.star;
-            let written = source[star.min(source.len())..]
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim();
-            let (export, name) = (shadowed.export, &shadowed.name);
-            let star_line = line_of(star);
-            let again = if name == "barca" {
-                "Import barca again below the star import (`import barca`), or under another \
-                 name (`import barca as bc`) and decorate with that."
-                    .to_string()
-            } else {
-                format!(
-                    "Import the name from barca again below the star import (`from barca \
-                     import {export}`), or under another name (`from barca import {export} as \
-                     barca_{export}`) and decorate with that."
-                )
-            };
-            let (message, fix) = match &shadowed.doubt {
-                StarDoubt::Unreadable => (
-                    format!(
-                        "cannot tell whether this decorator is barca's @{export}: `{written}` \
-                         (line {star_line}) comes after the import from barca and may bind the \
-                         name again, and barca cannot read what it binds"
-                    ),
-                    "barca reads a star import without running it only from a project module \
-                     that either never mentions `__all__` or sets it once to a literal list, \
-                     and that uses no star import, `globals()`, `exec` or `setattr` itself. \
-                     Move the star import above the import from barca, or import the names \
-                     you use from it by name. See `barca docs assets`."
-                        .to_string(),
-                ),
-                StarDoubt::MayBind { file, at } => (
-                    format!(
-                        "cannot tell whether this decorator is barca's @{export}: `{written}` \
-                         (line {star_line}) comes after the import from barca, and {}",
-                        match at {
-                            MayBind::Line(line) => format!(
-                                "{file} (line {line}) may bind `{name}` or not, depending on \
-                                 what runs"
-                            ),
-                            MayBind::Submodule(path) => format!(
-                                "`{name}` is also a submodule of that package ({path}), which \
-                                 Python binds in its place once the submodule is imported"
-                            ),
-                        }
-                    ),
-                    format!(
-                        "barca takes a name from a star import as the module's own only when \
-                         the module binds it at its top level, outside any block (`def`, \
-                         `class`, an assignment or an import). {again} See `barca docs assets`."
-                    ),
-                ),
-                StarDoubt::MayNotRun { file } => (
-                    format!(
-                        "cannot tell whether this decorator is barca's @{export}: `{written}` \
-                         (line {star_line}) comes after the import from barca inside a block \
-                         that may not run, and {file} binds `{name}`"
-                    ),
-                    format!(
-                        "barca does not decide whether an `if` or a `try` runs. {again} See \
-                         `barca docs assets`."
-                    ),
-                ),
-            };
-            return Err(ParseError::InvalidArguments {
-                file: file_path.to_string(),
-                function: func.name.to_string(),
-                line: line_of(decorator.range().start().to_usize()),
-                message,
-                fix,
-            });
+            return Err(doubt(decorator.range().start().to_usize(), shadowed));
         }
         return Ok(None);
     };
+    if let Some((offset, shadowed)) = func
+        .decorator_list
+        .iter()
+        .find_map(|d| names.barca.first_shadowed_in(&d.expression))
+        .or_else(|| {
+            names
+                .barca
+                .in_function(func)
+                .first_shadowed_call(&func.body, &["parallel", "parallel_map"])
+        })
+    {
+        return Err(doubt(offset, shadowed));
+    }
 
     // Before anything is read from the arguments: an argument barca does not define is an
     // error, not something to ignore (`decorator_args`).

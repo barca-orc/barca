@@ -4687,8 +4687,10 @@ it never mentions `__all__`. Imported barca bindings it does not bind, or binds 
 barca export, are preserved; a local name the module binds at its top level, outside any
 block, loses recognition, as after an import by name; names it binds resolve as inputs and
 group members. A star import barca cannot read (missing or installed module, computed or
-mutated `__all__`, a star import or namespace reflection in the module) makes a decorator it
-may bind again a usage error (exit 2) naming the file and both lines. So does a name the
+mutated `__all__`, a star import or namespace reflection in the module) makes a barca name it
+may bind again a usage error (exit 2) naming the file and both lines, where the file uses the
+name as barca's: a node decorator, a helper in its arguments, a decorator stacked on a node,
+a `group(...)` declaration, `parallel()` in a node's body. So does a name the
 module only may bind (inside a block, by a `global` in a function, as a submodule of the
 package) and a star import inside a block of the file whose module binds the name: the error
 also names the module's line or the submodule's file. This changes discovery and argument

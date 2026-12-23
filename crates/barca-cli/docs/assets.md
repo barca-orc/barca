@@ -55,16 +55,17 @@ but disables provenance-based validation and uses conservative hashing.
 
 A `from shared import *` below the import from barca is read without running it when
 `shared` is a project module that either never mentions `__all__` or sets it once to a
-literal list or tuple of strings, and that uses no star import, `globals()`, `exec` or
-`setattr` itself. The names it binds are its `__all__`, or without one its public top-level
+literal list or tuple of strings, and that uses no star import (a top-level `from barca
+import *` aside), `globals()`, `exec`, `setattr` or `sys.modules` itself. The names it binds are its `__all__`, or without one its public top-level
 names. barca uses the same package and sibling import paths as its workers. A function or
 group the module binds can be named as an input or a group member, as if imported by name.
 
 What the star import does to a name imported from barca depends on how `shared` binds it:
 
 - **Not at all, or to the same barca export** (`from barca import task`, also when followed
-  by `task = task`): the name stays barca's. A name bound and then deleted at the top level
-  and a bare annotation (`task: int`) are not bindings.
+  by `task = task`; a top-level `from barca import *`): the name stays barca's. A name bound
+  and then deleted at the top level (`del task`, `del (task, other)`) and a bare annotation
+  (`task: int`) are not bindings.
 - **At its top level, outside any block**, by a `def`, a `class`, an assignment or an import
   (the last such statement decides): the name is `shared`'s, and the file behaves exactly
   as after `from shared import task`. A function decorated with it is not a barca node and
@@ -74,29 +75,44 @@ What the star import does to a name imported from barca depends on how `shared` 
   assignment (`task.retries = 3`), when no top-level statement binds the name afterwards
   (for a function or class body: wherever it is). Also a submodule or subpackage of the
   package `shared` with that name (`shared/task.py`): Python binds it on the package once any
-  module has imported it. A node decorator (`@asset`, `@sensor`, `@task`) that uses such a
-  name is an error naming the file, the decorator's line, the star import's line and the
-  line of `shared` (or the submodule's file), exit 2. Import the name from barca again below
-  the star import, or under another name (`from barca import task as barca_task`) and
-  decorate with that. A name no node decorator uses is not reported.
+  module has imported it. A use of such a name where barca reads it is an error naming the
+  file, the line of the use, the star import's line and the line of `shared` (or the
+  submodule's file), exit 2. barca reads a name in a node decorator (`@asset`, `@sensor`,
+  `@task`), anywhere in a node decorator's arguments (`partitions(...)`, `partitions_from`,
+  `collect`, `asset_ref`, `batches`, `batches_by`, `Schedule`, `Always`, `Manual`), in a
+  decorator stacked on a node (`@sink`, `@unsafe`), in a `group(...)` declaration and in a
+  `parallel()` or `parallel_map()` call in a node's body. Import the name from barca again
+  below the star import, or under another name (`from barca import partitions as
+  barca_partitions`) and use that. A name the file uses in none of those places is not
+  reported.
 
 A star import inside a block of the pipeline file (`if TYPE_CHECKING:`, `try` / `except
-ImportError`) may not run. When its module binds the decorator's name to something else, or
-only perhaps, the decorator is the same error; when it does neither, the star import changes
+ImportError`) may not run. When its module binds the name to something else, or only
+perhaps, a use of the name is the same error; when it does neither, the star import changes
 nothing.
 
 Any other star import below the import from barca (a missing or installed module, a computed,
 conditional or mutated `__all__`, a module with its own star import or namespace reflection)
-is not followed: a decorator whose name it may bind again is an error naming the file, the
-decorator's line and the star import's line (exit 2). Move the star import above the import
+is not followed: a use of a name it may bind again is an error naming the file, the line of
+the use and the star import's line (exit 2); for a module that does not parse, also the
+module's file and the line of the syntax error. Move the star import above the import
 from barca or import the names by name. This includes the two idioms `try: from shared import
 *` / `except ImportError: pass` and `if TYPE_CHECKING: from shared import *` around such a
 module: up to 0.63.4 the file's decorated functions were left out without a message, and the
-load now stops. An input or group member the file does not define and no readable star
+load now stops. A file whose helper (not its decorator) a star import may bind loaded up
+to 0.63.4 where the module set a literal `__all__`, with the helper read as the module's
+(`partitions=` not read, so an unpartitioned asset); it is now the error. An input or group member the file does not define and no readable star
 import binds is an error that names the star imports that could supply it.
 
 Limits. Only the module's own source is read: a name another module sets on it
-(`shared.task = ...`, an entry written into `sys.modules`) is not seen. A function defined
+(`shared.task = ...`) is not seen. A name the module binds to barca's own export other
+than by importing it from barca is read as the module's own, although Python keeps barca's:
+`import barca` then `task = barca.task`; `from barca import task as t` then `task = t`;
+`x = task = task`; `from helper import task` where `helper` imports it from barca. The
+decorated function is then not a node and nothing is printed, for the star import as for
+`from shared import task`. A package whose `__init__.py` imports its submodule `task` and
+then imports `task` from barca is the submodule error above, although the later import
+decides in Python. A function defined
 in the pipeline file wins over a later star import of the same name when it is named as an
 input or a group member, as it does over a later import by name: the file's function is
 the node that is listed, and the worker calls what the name is bound to once the file is

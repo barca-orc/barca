@@ -493,6 +493,9 @@ pub(crate) struct StarExports {
     pub(crate) literal_all: bool,
     /// The file of `m`, as an error names it. Filled in by the project resolver.
     pub(crate) file: String,
+    /// `m` does not parse, and where: nothing else is filled in, and the star import counts
+    /// as one that could not be read. Filled in by the project resolver.
+    pub(crate) syntax_error: Option<String>,
 }
 
 /// Where a module may bind a name without the source saying whether it does.
@@ -510,6 +513,8 @@ pub(crate) enum MayBind {
 pub(crate) enum StarDoubt {
     /// What the star import binds could not be read.
     Unreadable,
+    /// The module (`file`) does not parse: `problem` is where and why.
+    SyntaxError { file: String, problem: String },
     /// The module (`file`) may bind the name, at `at`.
     MayBind { file: String, at: MayBind },
     /// The module (`file`) binds the name, and the star import is inside a block of the
@@ -517,11 +522,11 @@ pub(crate) enum StarDoubt {
     MayNotRun { file: String },
 }
 
-/// A node decorator whose name a later star import may have bound again
-/// ([`BarcaNames::node_decorator_shadowed_by_star`]).
+/// A barca name that a later star import may have bound again
+/// ([`BarcaNames::shadowed_by_star`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shadowed {
-    /// The barca export the decorator would be.
+    /// The barca export the name would be.
     pub(crate) export: &'static str,
     /// The name in doubt, as the file wrote it (`task`, or `barca` for `@barca.task`).
     pub(crate) name: String,
@@ -530,7 +535,7 @@ pub(crate) struct Shadowed {
     pub(crate) doubt: StarDoubt,
 }
 
-fn exported_names() -> impl Iterator<Item = &'static str> {
+pub(crate) fn exported_names() -> impl Iterator<Item = &'static str> {
     SIGNATURES.iter().map(|s| s.name).chain([
         "unsafe",
         "Always",
@@ -672,8 +677,8 @@ pub(crate) fn literal_star_exports(source: &str) -> Option<Vec<String>> {
 /// names of a literal `__all__` ([`literal_star_exports`]), or, in a module that never
 /// mentions `__all__`, every name bound at module scope that does not start with an
 /// underscore, as Python has it. `None` when it cannot be read: a computed or mutated
-/// `__all__`, namespace reflection (`globals()`, `exec`, `setattr`), or a star import of its
-/// own (what that binds is in another module).
+/// `__all__`, namespace reflection (`globals()`, `exec`, `setattr`, `sys.modules`), or a star
+/// import of its own of anything but barca (what that binds is in another module).
 ///
 /// A name is bound for certain only by a statement at the top level of the module, outside
 /// any block: a `def`, a `class`, an assignment or an import ([`top_level_bindings`]). A name
@@ -685,7 +690,9 @@ pub(crate) fn star_exports(source: &str) -> Option<StarExports> {
     let body = &parsed.syntax().body;
     let listed = literal_star_exports(source);
     if listed.is_none() {
-        struct Unreadable(bool);
+        /// Whether anything makes the module unreadable, and how deep the statement being
+        /// visited is nested.
+        struct Unreadable(bool, usize);
         impl<'a> Visitor<'a> for Unreadable {
             fn visit_expr(&mut self, expr: &'a Expr) {
                 let name = match expr {
@@ -708,6 +715,9 @@ pub(crate) fn star_exports(source: &str) -> Option<StarExports> {
                             | "delattr"
                     )
                 }) || matches!(expr, Expr::StringLiteral(s) if s.value.to_str() == "__all__")
+                    // `sys.modules[__name__].task = ...` sets a name of the module without
+                    // a statement that binds it.
+                    || matches!(expr, Expr::Attribute(a) if a.attr.as_str() == "modules" && a.value.is_name_expr())
                 {
                     self.0 = true;
                 }
@@ -715,10 +725,22 @@ pub(crate) fn star_exports(source: &str) -> Option<StarExports> {
             }
             fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
                 let aliases = match stmt {
-                    ast::Stmt::ImportFrom(i) => &i.names[..],
+                    // `from barca import *` at the top level binds barca's names to barca's
+                    // ([`top_level_bindings`]).
+                    ast::Stmt::ImportFrom(i) if self.1 == 0 && from_barca(i) => &[],
+                    ast::Stmt::ImportFrom(i) => {
+                        if i.level == 0
+                            && i.module.as_ref().is_some_and(|m| m.as_str() == "sys")
+                            && i.names.iter().any(|a| a.name.as_str() == "modules")
+                        {
+                            self.0 = true;
+                        }
+                        &i.names[..]
+                    }
                     ast::Stmt::Import(i) => &i.names[..],
                     _ => &[],
                 };
+                self.1 += 1;
                 if aliases.iter().any(|a| {
                     matches!(
                         a.name.as_str(),
@@ -735,9 +757,10 @@ pub(crate) fn star_exports(source: &str) -> Option<StarExports> {
                     self.0 = true;
                 }
                 visitor::walk_stmt(self, stmt);
+                self.1 -= 1;
             }
         }
-        let mut unreadable = Unreadable(false);
+        let mut unreadable = Unreadable(false, 0);
         visitor::walk_body(&mut unreadable, body);
         // `__all__` bound by a `def`, a `class`, an `except ... as` or a pattern is a name
         // bound at module scope like any other.
@@ -788,6 +811,15 @@ pub(crate) fn star_exports(source: &str) -> Option<StarExports> {
         }
     }
     Some(exports)
+}
+
+/// `from barca import ...`.
+fn from_barca(import: &ast::StmtImportFrom) -> bool {
+    import.level == 0
+        && import
+            .module
+            .as_ref()
+            .is_some_and(|m| m.as_str() == "barca")
 }
 
 /// What a module's own statements leave a name bound to once the module has run.
@@ -881,11 +913,10 @@ fn top_level_bindings(body: &[ast::Stmt]) -> std::collections::HashMap<String, T
                 }
             }
             Stmt::Delete(d) => {
-                for target in &d.targets {
-                    if let Expr::Name(n) = target {
-                        certain.push((n.id.as_str(), Some(TopLevel::Unbound)));
-                    }
-                }
+                // `del task`, `del (task, other)`, `del [task]`.
+                let mut names = Vec::new();
+                d.targets.iter().for_each(|t| targets(t, &mut names));
+                certain.extend(names.into_iter().map(|n| (n, Some(TopLevel::Unbound))));
             }
             Stmt::Import(imp) => {
                 for alias in &imp.names {
@@ -902,10 +933,13 @@ fn top_level_bindings(body: &[ast::Stmt]) -> std::collections::HashMap<String, T
                 }
             }
             Stmt::ImportFrom(imp) => {
-                let from_barca =
-                    imp.level == 0 && imp.module.as_ref().is_some_and(|m| m.as_str() == "barca");
+                let from_barca = from_barca(imp);
                 for alias in &imp.names {
                     if alias.name.as_str() == "*" {
+                        // Every name the frontend knows barca exports, bound to barca's.
+                        if from_barca {
+                            certain.extend(exported_names().map(|n| (n, Some(TopLevel::Barca(n)))));
+                        }
                         continue;
                     }
                     let local = alias
@@ -1138,6 +1172,7 @@ impl BarcaNames {
         let mut scoped = self.clone();
         scoped.proven.retain(|n, _| !locals.0.contains(n));
         scoped.candidates.retain(|n, _| !locals.0.contains(n));
+        scoped.shadowed.retain(|n, _| !locals.0.contains(n));
         scoped.bound.extend(locals.0);
         scoped
     }
@@ -1165,7 +1200,16 @@ impl BarcaNames {
             Expr::Call(call) => call.func.as_ref(),
             other => other,
         };
-        let (name, attribute) = match callee {
+        self.shadowed_by_star(callee)
+            .filter(|shadowed| matches!(shadowed.export, "asset" | "sensor" | "task"))
+    }
+
+    /// A name (`partitions`, or `barca.partitions`) that would be a barca export but for a
+    /// later star import that may have bound it, or the module's name, again. Any export:
+    /// a helper read as somebody else's function changes what the node is as much as a
+    /// decorator does (an asset without its partitions, a group that is not declared).
+    pub(crate) fn shadowed_by_star(&self, expr: &Expr) -> Option<Shadowed> {
+        let (name, attribute) = match expr {
             Expr::Name(name) => (name.id.as_str(), None),
             Expr::Attribute(attribute) => {
                 let Expr::Name(module) = attribute.value.as_ref() else {
@@ -1181,12 +1225,80 @@ impl BarcaNames {
             ("module", None) | (_, Some(_)) => return None,
             (export, None) => export,
         };
-        matches!(export, "asset" | "sensor" | "task").then(|| Shadowed {
+        Some(Shadowed {
             export,
             name: name.to_string(),
             star: *star,
             doubt: doubt.clone(),
         })
+    }
+
+    /// The first name in doubt ([`Self::shadowed_by_star`]) anywhere inside `expr`, with its
+    /// offset.
+    pub(crate) fn first_shadowed_in(&self, expr: &Expr) -> Option<(usize, Shadowed)> {
+        struct First<'n> {
+            names: &'n BarcaNames,
+            found: Option<(usize, Shadowed)>,
+        }
+        impl<'a> Visitor<'a> for First<'_> {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                if self.found.is_some() {
+                    return;
+                }
+                if let Some(shadowed) = self.names.shadowed_by_star(expr) {
+                    self.found = Some((expr.range().start().to_usize(), shadowed));
+                    return;
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        if self.shadowed.is_empty() {
+            return None;
+        }
+        let mut first = First {
+            names: self,
+            found: None,
+        };
+        first.visit_expr(expr);
+        first.found
+    }
+
+    /// The first call in `body` of a name in doubt that is one of `exports`, with its offset.
+    pub(crate) fn first_shadowed_call(
+        &self,
+        body: &[ast::Stmt],
+        exports: &[&str],
+    ) -> Option<(usize, Shadowed)> {
+        struct Calls<'n> {
+            names: &'n BarcaNames,
+            exports: &'n [&'n str],
+            found: Option<(usize, Shadowed)>,
+        }
+        impl<'a> Visitor<'a> for Calls<'_> {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                if self.found.is_some() {
+                    return;
+                }
+                if let Expr::Call(call) = expr
+                    && let Some(shadowed) = self.names.shadowed_by_star(&call.func)
+                    && self.exports.contains(&shadowed.export)
+                {
+                    self.found = Some((call.func.range().start().to_usize(), shadowed));
+                    return;
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        if self.shadowed.is_empty() {
+            return None;
+        }
+        let mut calls = Calls {
+            names: self,
+            exports,
+            found: None,
+        };
+        visitor::walk_body(&mut calls, body);
+        calls.found
     }
 
     /// What the star import whose statement starts at `offset` binds, when it was read.
@@ -1202,6 +1314,22 @@ impl BarcaNames {
         use ast::Stmt;
         use std::collections::{HashMap, HashSet};
 
+        // A module that does not parse is a star import that was not read; the error that
+        // may follow names the syntax error.
+        let syntax_errors: std::cell::RefCell<HashMap<usize, (String, String)>> =
+            Default::default();
+        let exports = |import: &ast::StmtImportFrom| {
+            let mut read = exports(import)?;
+            match read.syntax_error.take() {
+                Some(problem) => {
+                    syntax_errors
+                        .borrow_mut()
+                        .insert(import.range().start().to_usize(), (read.file, problem));
+                    None
+                }
+                None => Some(read),
+            }
+        };
         let mut imported: HashMap<String, (&'static str, usize)> = HashMap::new();
         let mut top_level_imports: HashSet<usize> = HashSet::new();
         let mut module_aliases = HashSet::new();
@@ -1495,7 +1623,13 @@ impl BarcaNames {
                     continue;
                 }
                 let found = match exports {
-                    None => Some(StarDoubt::Unreadable),
+                    None => Some(match syntax_errors.borrow().get(star) {
+                        Some((file, problem)) => StarDoubt::SyntaxError {
+                            file: file.clone(),
+                            problem: problem.clone(),
+                        },
+                        None => StarDoubt::Unreadable,
+                    }),
                     Some(read) => {
                         let runs = star_bindings.contains(star);
                         let may_not_run = || StarDoubt::MayNotRun {
@@ -1672,6 +1806,9 @@ mod tests {
             "globals()['a'] = 1\n",
             "exec('a = 1')\n",
             "import sys\nsetattr(sys.modules[__name__], 'a', 1)\n",
+            "import sys\nsys.modules[__name__].a = 1\n",
+            "from sys import modules\nmodules[__name__].a = 1\n",
+            "if X:\n    from barca import *\n",
         ] {
             assert_eq!(names(source), None, "{source}");
         }
@@ -1680,6 +1817,78 @@ mod tests {
             star_exports("from barca import asset\ndef task(f):\n    return f\n").unwrap();
         assert_eq!(exports.barca, vec![("asset".to_string(), "asset")]);
         assert!(exports.names.contains(&"task".to_string()));
+        // `from barca import *` at the top level binds barca's names to barca's; a later
+        // statement of the module still decides.
+        let exports = star_exports("from barca import *\npartitions = None\n").unwrap();
+        assert!(exports.barca.contains(&("task".to_string(), "task")));
+        assert_eq!(exports.names, vec!["partitions".to_string()]);
+        // `del` of a tuple or a list unbinds each name.
+        for source in [
+            "task = 1\nother = 2\ndel (task, other)\n",
+            "task = 1\ndel [task]\n",
+        ] {
+            let exports = star_exports(source).unwrap();
+            assert_eq!((exports.names, exports.maybe), (vec![], vec![]), "{source}");
+        }
+    }
+
+    /// Any barca name in doubt is found where it is used, not only a node decorator's.
+    #[test]
+    fn a_helper_in_doubt_is_found_in_a_decorator_and_in_a_body() {
+        let file = "import barca\nfrom barca import asset, partitions as keys, parallel\n\
+                    from b import *\n\n\
+                    @asset(partitions={'k': keys(['x'])})\ndef one(k):\n    return parallel(f)\n\n\
+                    @asset(partitions={'k': barca.partitions(['x'])})\ndef two(parallel):\n    \
+                    return parallel(f)\n";
+        let parsed = ruff_python_parser::parse_module(file).unwrap();
+        let body = &parsed.syntax().body;
+        let names = BarcaNames::with_star_exports(body, |_| {
+            let mut read = star_exports("if X:\n    keys = parallel = barca = None\n")?;
+            read.file = "b.py".to_string();
+            Some(read)
+        });
+        let functions: Vec<&ast::StmtFunctionDef> = body
+            .iter()
+            .filter_map(|stmt| stmt.as_function_def_stmt())
+            .collect();
+        let found = |func: &ast::StmtFunctionDef| {
+            let decorator = names
+                .first_shadowed_in(&func.decorator_list[0].expression)
+                .map(|(_, s)| (s.name, s.export));
+            let call = names
+                .in_function(func)
+                .first_shadowed_call(&func.body, &["parallel", "parallel_map"])
+                .map(|(_, s)| s.export);
+            (decorator, call)
+        };
+        assert_eq!(
+            found(functions[0]),
+            (Some(("keys".to_string(), "partitions")), Some("parallel"))
+        );
+        // `barca.partitions` when the module's name is in doubt; a parameter is not it.
+        assert_eq!(
+            found(functions[1]),
+            (Some(("barca".to_string(), "partitions")), None)
+        );
+        // `asset` itself is not in doubt.
+        assert!(names.contains("asset"));
+        // A module that does not parse is named.
+        let names = BarcaNames::with_star_exports(body, |_| {
+            Some(StarExports {
+                file: "b.py".to_string(),
+                syntax_error: Some("line 2, column 1: boom".to_string()),
+                ..StarExports::default()
+            })
+        });
+        assert_eq!(
+            names
+                .first_shadowed_in(&functions[0].decorator_list[0].expression)
+                .map(|(_, s)| s.doubt),
+            Some(StarDoubt::SyntaxError {
+                file: "b.py".to_string(),
+                problem: "line 2, column 1: boom".to_string()
+            })
+        );
     }
 
     /// What a star import of a module does to the name `task`: bound for certain to

@@ -591,3 +591,328 @@ def test_a_server_loads_the_file_again_when_the_star_imported_module_changes(
         timeout=30,
     )
     assert server.get("/health")["load_errors"] == []
+
+
+# ─── A helper's name in doubt ────────────────────────────────────────────────
+
+HEAD = "from barca import asset, sensor, task, partitions\nfrom barca import {name}\n{star}\n\n\n"
+
+# Each barca name the frontend reads besides the node decorators: the rest of `a.py`, the
+# text of the use, and what the error's first line names after the file.
+HELPERS = {
+    "partitions": (
+        '@asset(partitions={"region": partitions(["emea", "amer"])})\n'
+        'def sales(region="emea"):\n    return region\n',
+        "partitions([",
+        "sales",
+    ),
+    "partitions_from": (
+        '@asset\ndef regions():\n    return ["emea"]\n\n\n'
+        '@asset(partitions={"region": partitions_from(regions)})\n'
+        "def sales(region):\n    return region\n",
+        "partitions_from(",
+        "sales",
+    ),
+    "collect": (
+        '@asset(partitions={"k": partitions(["x", "y"])})\ndef up(k):\n    return k\n\n\n'
+        '@asset(inputs={"xs": collect(up)})\ndef down(xs):\n    return len(xs)\n',
+        "collect(",
+        "down",
+    ),
+    "asset_ref": (
+        "@asset\ndef up():\n    return 1\n\n\n"
+        '@asset(inputs={"x": asset_ref("a.py:up")})\ndef down(x):\n    return x\n',
+        "asset_ref(",
+        "down",
+    ),
+    "batches": (
+        '@asset(partitions={"k": partitions(["x", "y"])}, batch=batches([["x"], ["y"]]))\n'
+        "def rows(k):\n    return k\n",
+        "batches(",
+        "rows",
+    ),
+    "batches_by": (
+        "def side(k):\n    return k\n\n\n"
+        '@asset(partitions={"k": partitions(["x", "y"])}, batch=batches_by(side, max_size=2))\n'
+        "def rows(k):\n    return k\n",
+        "batches_by(",
+        "rows",
+    ),
+    "Schedule": (
+        '@sensor(freshness=Schedule("0 5 * * *"))\ndef tick():\n    return 1\n',
+        "Schedule(",
+        "tick",
+    ),
+    "Manual": ("@asset(freshness=Manual)\ndef kept():\n    return 1\n", "=Manual", "kept"),
+    "Always": ("@asset(freshness=Always)\ndef kept():\n    return 1\n", "=Always", "kept"),
+    "sink": (
+        '@sink("out/x.json")\n@asset\ndef exported():\n    return {"a": 1}\n',
+        "@sink",
+        "exported",
+    ),
+    "unsafe": ("@unsafe\n@asset\ndef risky():\n    return 1\n", "@unsafe", "risky"),
+    "parallel": (
+        "@task\ndef fan():\n    return parallel(lambda: 1, lambda: 2)\n",
+        "parallel(",
+        "fan",
+    ),
+    "parallel_map": (
+        "@task\ndef fan():\n    return parallel_map(str, [1, 2])\n",
+        "parallel_map(",
+        "fan",
+    ),
+    "group": (
+        '@asset\ndef up():\n    return 1\n\n\ntraining = group("training", members=[up], output=up)\n',
+        "group(",
+        "training",
+    ),
+}
+
+
+def helper_file(name: str, star: str = "from b import *") -> tuple[str, int]:
+    """`a.py` for one helper, and the line the helper is used on."""
+    body, use, _ = HELPERS[name]
+    source = HEAD.format(name=name, star=star) + body
+    return source, next(i for i, line in enumerate(source.splitlines(), 1) if use in line)
+
+
+def python_keeps(root, name: str) -> bool:
+    """What Python itself makes of `a.<name>` once `a.py` is imported."""
+    code = f"import a, barca; print(a.{name} is barca.{name})"
+    proc = subprocess.run(
+        [sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=QUICK
+    )
+    assert proc.returncode == 0, proc.stderr
+    return {"True": True, "False": False}[proc.stdout.strip()]
+
+
+@pytest.mark.parametrize("name", HELPERS)
+def test_a_helper_the_module_only_may_bind_is_an_error_naming_the_three_lines(tmp_path, name):
+    """Before this fix the helper was read as somebody else's function and the file loaded,
+    exit 0, with another meaning: `sales` without its partitions, the group undeclared,
+    `fan` without its branches. Python keeps barca's."""
+    source, line = helper_file(name)
+    root = project(tmp_path, {"b.py": f"if False:\n    {name} = None\n", "a.py": source})
+    assert python_keeps(root, name)
+    for args in (("list", "a.py", "--groups", "--json"), ("status", "a.py", "--json")):
+        failed = error(run(root, *args, code=2))
+        assert failed["kind"] == "usage"
+        assert failed["error"] == (
+            f"Parse error: a.py:{HELPERS[name][2]} (line {line}): cannot tell whether "
+            f"`{name}` here is barca's: `from b import *` (line 3) comes after the import "
+            f"from barca, and b.py (line 2) may bind `{name}` or not, depending on what runs"
+        )
+        assert f"(`from barca import {name}`)" in failed["remediation"]
+        assert f"`from barca import {name} as barca_{name}`" in failed["remediation"]
+        assert "collect(upstream)" not in failed["remediation"]
+
+
+@pytest.mark.parametrize("name", HELPERS)
+def test_a_helper_imported_again_below_the_star_import_is_barcas(tmp_path, name):
+    """What the error says to do. The file loads, and reads the helper as it does without
+    the star import."""
+    source, _ = helper_file(name, star=f"from b import *\nfrom barca import {name}")
+    plain, _ = helper_file(name, star="")
+    root = project(tmp_path / "fixed", {"b.py": f"if False:\n    {name} = None\n", "a.py": source})
+    without = project(tmp_path / "plain", {"a.py": plain})
+
+    def shown(root):
+        nodes = json.loads(run(root, "status", "a.py", "--json").stdout)["nodes"]
+        plan = json.loads(run(root, "plan", "a.py").stdout)
+        return [
+            [{key: node[key] for key in ("id", "kind", "inputs", "partitioned")} for node in nodes],
+            json.loads(run(root, "list", "a.py", "--groups", "--json").stdout)["groups"],
+            plan["total_steps"],
+            plan["phases"],
+        ]
+
+    assert shown(root) == shown(without)
+
+
+@pytest.mark.parametrize("name", HELPERS)
+def test_a_helper_in_doubt_that_no_node_uses_is_not_reported(tmp_path, name):
+    """Imported from barca, perhaps bound again, and used only where barca reads nothing."""
+    a = HEAD.format(name=name, star="from b import *") + (
+        f"@asset\ndef own():\n    return 1\n\n\ndef not_a_node():\n    return {name}\n"
+    )
+    root = project(tmp_path, {"b.py": f"if False:\n    {name} = None\n", "a.py": a})
+    assert ids(root, "a.py") == ["a.py:own"]
+
+
+@pytest.mark.parametrize("name", HELPERS)
+def test_a_helper_the_module_binds_for_certain_is_as_if_imported_by_name(tmp_path, name):
+    """A top-level `def` in `b.py`: the name is `b`'s in Python, and barca does with the
+    file what it does when the name is imported from `b` by name, error or not."""
+    b = f"def {name}(*args, **kwargs):\n    return lambda fn: fn\n"
+    star, _ = helper_file(name)
+    by_name, _ = helper_file(name, star=f"from b import {name}")
+    one = project(tmp_path / "star", {"b.py": b, "a.py": star})
+    assert not python_keeps(one, name)
+    two = project(tmp_path / "by_name", {"b.py": b, "a.py": by_name})
+    results = []
+    for root in (one, two):
+        proc = barca(
+            root,
+            "list",
+            "a.py",
+            "--groups",
+            "--json",
+            env=clean_env(BARCA_POOL_SIZE="2"),
+            timeout=QUICK,
+        )
+        out = proc.stdout.replace(str(root), "") + proc.stderr.replace(str(root), "")
+        results.append((proc.returncode, out))
+    assert results[0] == results[1]
+    assert "cannot tell whether" not in results[0][1]
+
+
+def test_the_layouts_of_the_second_review(tmp_path):
+    """A submodule named like a helper, an import in a `try`, the module's name, an alias,
+    a `group(...)` on its own line."""
+    a, line = helper_file("partitions", star="from shared import *")
+    sub = project(
+        tmp_path / "sub",
+        {"shared/__init__.py": "LIMIT = 3\n", "shared/partitions.py": "R = []\n", "a.py": a},
+    )
+    assert python_keeps(sub, "partitions")
+    assert error(run(sub, "status", "a.py", "--json", code=2))["error"] == (
+        f"Parse error: a.py:sales (line {line}): cannot tell whether `partitions` here is "
+        "barca's: `from shared import *` (line 3) comes after the import from barca, and "
+        "`partitions` is also a submodule of that package (shared/partitions.py), which "
+        "Python binds in its place once the submodule is imported"
+    )
+
+    a, line = helper_file("partitions")
+    b = "try:\n    from fancy_ import partitions\nexcept ImportError:\n    pass\n"
+    tried = project(tmp_path / "tried", {"b.py": b, "a.py": a})
+    assert python_keeps(tried, "partitions")
+    assert (
+        "b.py (line 2) may bind `partitions`" in error(run(tried, "get", "a.py", code=2))["error"]
+    )
+
+    a = (
+        "import barca\nfrom barca import asset\nfrom b import *\n\n\n"
+        '@asset(partitions={"region": barca.partitions(["emea"])})\n'
+        "def sales(region):\n    return region\n"
+    )
+    module = project(tmp_path / "module", {"b.py": "if False:\n    barca = None\n", "a.py": a})
+    failed = error(run(module, "list", "a.py", "--json", code=2))
+    assert failed["error"].startswith(
+        "Parse error: a.py:sales (line 6): cannot tell whether `barca.partitions` here is "
+        "barca's: `from b import *` (line 3)"
+    )
+    assert "(`import barca`)" in failed["remediation"]
+
+    a = (
+        "from barca import asset, partitions as keys\nfrom b import *\n\n\n"
+        '@asset(partitions={"region": keys(["emea"])})\n'
+        "def sales(region):\n    return region\n"
+    )
+    alias = project(tmp_path / "alias", {"b.py": "if False:\n    keys = None\n", "a.py": a})
+    assert error(run(alias, "list", "a.py", "--json", code=2))["error"].startswith(
+        "Parse error: a.py:sales (line 5): cannot tell whether `keys` here is barca's "
+        "`partitions`: `from b import *` (line 2)"
+    )
+
+    a = (
+        "from barca import asset, group\nfrom b import *\n\n\n"
+        '@asset\ndef up():\n    return 1\n\n\ngroup("training", members=[up], output=up)\n'
+    )
+    bare = project(tmp_path / "bare", {"b.py": "if False:\n    group = None\n", "a.py": a})
+    assert error(run(bare, "list", "a.py", "--groups", "--json", code=2))["error"].startswith(
+        "Parse error: a.py:group(...) (line 10): cannot tell whether `group` here is barca's"
+    )
+
+
+def test_a_local_of_the_function_is_not_the_name_in_doubt(tmp_path):
+    """`parallel` assigned inside the function is the function's own."""
+    a = (
+        "from barca import task, parallel\nfrom b import *\n\n\n"
+        "@task\ndef fan():\n    parallel = max\n    return parallel(1, 2)\n"
+    )
+    root = project(tmp_path, {"b.py": "if False:\n    parallel = None\n", "a.py": a})
+    assert ids(root, "a.py") == ["a.py:fan"]
+
+
+def test_a_star_imported_module_with_a_syntax_error_is_named(tmp_path):
+    """It was reported as a module barca "cannot read", without the reason."""
+    root = project(
+        tmp_path, {"b.py": "VALUE = 3\ndef broken(:\n", "a.py": OWN.format(star="from b import *")}
+    )
+    failed = error(run(root, "list", "a.py", "--json", code=2))
+    assert failed["error"].startswith(
+        "Parse error: a.py:own (line 5): cannot tell whether this decorator is barca's "
+        "@asset: `from b import *` (line 2) comes after the import from barca and may bind "
+        "the name again, and barca cannot read what it binds: b.py has a syntax error "
+        "(line 2, column 12: "
+    )
+    assert "Fix the syntax error in b.py" in failed["remediation"]
+
+
+# `b.py`, and whether Python keeps barca's `task` in `a.py`.
+READ_NOW = {
+    "del of a tuple": ("task = 1\nother = 2\ndel (task, other)\n", True),
+    "del of a list": ("task = 1\ndel [task]\n", True),
+    "from barca import *": ("from barca import *\n", True),
+    "from barca import * and its own after": (
+        "from barca import *\n\n\ndef task(fn):\n    return fn\n",
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("body", READ_NOW)
+def test_what_python_is_certain_of_is_read(tmp_path, body):
+    """These were the error although the source says what `task` is."""
+    source, kept = READ_NOW[body]
+    root = project(tmp_path, {"b.py": source, "a.py": BOTH.format(star="from b import *")})
+    assert python_keeps_barcas_task(root) is kept
+    assert sorted(ids(root, "a.py")) == (BOTH_IDS if kept else ["a.py:own_asset"])
+
+
+def test_a_module_that_names_sys_modules_is_not_read(tmp_path):
+    """`sys.modules[__name__].task = ...` binds a name of the module with no statement that
+    says so: such a module is one barca cannot read, as with `setattr`."""
+    b = "import sys\n\nsys.modules[__name__].task = lambda fn: fn\n"
+    root = project(tmp_path, {"b.py": b, "a.py": BOTH.format(star="from b import *")})
+    assert not python_keeps_barcas_task(root)
+    failed = error(run(root, "list", "a.py", "--json", code=2))
+    assert failed["error"].endswith("and barca cannot read what it binds")
+    assert "`sys.modules`" in failed["remediation"]
+
+
+# `b.py` binds `task` to barca's own export, in a way barca does not follow.
+INDIRECT = {
+    "an attribute of the module": "import barca\n\ntask = barca.task\n",
+    "an alias assigned": "from barca import task as t\n\ntask = t\n",
+    "a chained assignment": "from barca import task\n\nx = task = task\n",
+    "another module's import of it": "from helper import task\n",
+}
+
+
+@pytest.mark.parametrize("body", INDIRECT)
+def test_a_name_bound_to_barcas_export_indirectly_is_read_as_the_modules(tmp_path, body):
+    """A documented limit. Python keeps barca's `task`; barca reads the name as `b`'s own,
+    for the star import as for `from b import task`: `own_task` is not a node, exit 0."""
+    files = {"b.py": INDIRECT[body], "helper.py": "from barca import task\n"}
+    star = project(tmp_path / "star", {**files, "a.py": BOTH.format(star="from b import *")})
+    assert python_keeps_barcas_task(star)
+    assert ids(star, "a.py") == ["a.py:own_asset"]
+    by_name = project(
+        tmp_path / "by_name", {**files, "a.py": BOTH.format(star="from b import task")}
+    )
+    assert ids(by_name, "a.py") == ["a.py:own_asset"]
+
+
+def test_a_package_that_imports_its_submodule_and_then_barcas_name_is_still_the_error(tmp_path):
+    """A documented limit: Python is certain here (the later import decides), barca is not."""
+    files = {
+        "b/__init__.py": "from .task import run\nfrom barca import task\n",
+        "b/task.py": "run = 1\n",
+    }
+    root = project(tmp_path, {**files, "a.py": BOTH.format(star="from b import *")})
+    assert python_keeps_barcas_task(root)
+    assert (
+        "is also a submodule of that package (b/task.py)"
+        in (error(run(root, "list", "a.py", "--json", code=2))["error"])
+    )

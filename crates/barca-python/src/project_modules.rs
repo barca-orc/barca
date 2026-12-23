@@ -604,24 +604,34 @@ impl PipelineCones<'_> {
         let Found::Module(module, package_dir, path) = self.modules.find(&name) else {
             return None;
         };
-        let mut exports = module.star_exports()?;
         let label = |path: &Path| {
             let relative = path.strip_prefix(&self.modules.root).unwrap_or(path);
             relative.to_string_lossy().replace('\\', "/")
+        };
+        let Some(mut exports) = module.star_exports() else {
+            // A module that does not parse: the error names the syntax error.
+            let problem = module.syntax_error()?;
+            return Some(crate::decorator_args::StarExports {
+                file: label(&path),
+                syntax_error: Some(problem.to_string()),
+                ..Default::default()
+            });
         };
         exports.file = label(&path);
         // A package's submodules are names of the package once they are imported, by this
         // file or any other, before or after the package's own statements ran: Python binds
         // `pkg.task` to the module `pkg/task.py`. Which of the two a star import finds is
         // not in the source, unless the package binds the name to something of its own
-        // either way. The names barca's decorators usually have are looked up through the
+        // either way. The names barca exports (a decorator, a helper) are looked up through the
         // source cache, so that such a submodule appearing later is a change of the files
-        // this graph was read from; any other name (an alias of a decorator in the importing
+        // this graph was read from; any other name (an alias of one of them in the importing
         // file) is taken from the directory as it is now.
         if let Some(dir) = package_dir {
-            let usual = ["asset", "sensor", "task", "barca"];
+            let usual: Vec<&str> = crate::decorator_args::exported_names()
+                .chain(["barca"])
+                .collect();
             let mut submodules: Vec<(String, PathBuf)> = Vec::new();
-            for candidate in usual {
+            for &candidate in &usual {
                 match self.modules.find(&format!("{name}.{candidate}")) {
                     Found::Module(_, _, path) => submodules.push((candidate.to_string(), path)),
                     Found::Namespace(_) => {
