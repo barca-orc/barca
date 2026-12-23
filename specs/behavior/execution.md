@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 28. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
+Specification version: 29. Status: implemented rules; shared in-flight asset steps between a server's runs are implemented
 as experimental with three known gaps (Open questions and gaps); the rest of shared computation
 is approved design only.
 Scope: logical work, batch completion, run recovery, and process ownership.
@@ -268,6 +268,15 @@ artifact bytes and invalidate content-based downstream cache decisions. An expli
 `sort_by=["column", ...]` orders each key by those columns; a total order is the producer's
 responsibility. The split leaves the worker's DuckDB settings as it found them. Values that
 compare equal but differ in representation are not normalized; that is the step's job.
+
+A step whose function is called once per unit (no `batch`) stores what it returned in the order
+it returned it: barca applies no canonical row order to a table (#1272). With
+`sort_by=["column", ...]` (#1294) a returned pandas, Polars or Arrow table or DuckDB relation
+is sorted by those columns, ascending with nulls last, before its artifact and sinks are
+written; a DuckDB relation and a Polars LazyFrame are sorted by their engine when the artifact
+is written. A value that is not a table is not reordered. A total order is the producer's
+responsibility here too: rows equal in every named column have no promised order. Conformance:
+[`test_sort_by_unbatched.py`](../../python/tests/test_sort_by_unbatched.py).
 Conformance: [`test_batch_key_order.py`](../../python/tests/test_batch_key_order.py) and
 [`test_batched_partitions.py`](../../python/tests/test_batched_partitions.py).
 

@@ -79,6 +79,7 @@ Star-import dependency hashing remains conservative.
 | `deterministic=False` | `@asset` only: new bytes for the same code and inputs are expected, so barca does not warn that the function is not deterministic. Caching is unchanged. See `barca docs artifacts`, "Recompute byte checks". |
 | `cutoff=True` | What reads the asset depends on the bytes it wrote, not its run hash: a rerun that writes the same bytes leaves everything below it cached. `@asset` only. Experimental. See `barca docs external-data`, "Early cutoff". |
 | `batch=` | On partitioned assets and tasks, group stale keys into calls: a positive integer, `"all"`, `batches([...])` or `batches_by(fn)`. The function receives lists of keys; caching stays per key. See `barca docs partitions`, "Processing many keys per call". |
+| `sort_by=["col", ...]` | Sort a returned table by these columns before it is stored. See "Row order: `sort_by=`" below. |
 | `description=`, `tags=` | Metadata. |
 
 Stacked under `@asset`, `@sink("path")` writes the output to a file as well, and
@@ -340,6 +341,75 @@ The JSON result lists them per step as `undeclared_env` (also in `--dry-run` and
 `barca status --json`), and the `warnings` array has one `undeclared_env` item per variable.
 Declare the variable to make it count, or ignore the warning if the value never changes the
 result. `barca docs cache`, "Environment variables", has the exact rules and what is not seen.
+
+## Row order: `sort_by=`
+
+barca stores a table in the order the step returned its rows. It does not sort them: a step
+that ends in `ORDER BY`, a top-N or a time series keeps its order in the artifact and in its
+sinks. The file is hashed as written, so the same rows in another order are other bytes.
+
+A DuckDB relation with no final `ORDER BY` can return its rows in an order that depends on the
+thread count and on how its inputs arrive. Such a step writes other bytes for the same code
+and inputs from one run to the next: barca warns that the function is not deterministic
+(`barca docs artifacts`, "Recompute byte checks"), an artifact store gets the file again, a
+`@sink` is rewritten, and what reads a `cutoff=True` asset runs again for nothing. Either end
+the query in an `ORDER BY` on columns that order the rows completely, or declare the order on
+the step:
+
+```python
+import duckdb
+from barca import asset
+
+
+@asset
+def orders() -> duckdb.DuckDBPyRelation:
+    return duckdb.sql(
+        "SELECT 'r' || (i % 3) AS region, i % 5 AS day, i AS amount FROM range(60) t(i)"
+    )
+
+
+@asset(inputs={"orders": orders}, sort_by=["region", "day"], cutoff=True)
+def totals(orders: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
+    return duckdb.sql("SELECT region, day, sum(amount) AS amount FROM orders GROUP BY ALL")
+
+
+@asset(inputs={"totals": totals})
+def report(totals: duckdb.DuckDBPyRelation) -> list:
+    return totals.limit(3).fetchall()
+```
+
+`totals` is stored as 15 rows ordered by region, then day, whatever order the `GROUP BY`
+produced them in. `barca get totals --refresh totals` computes it again and writes the same
+bytes, so `report` stays cached.
+
+- **What is sorted.** A pandas or polars frame (a LazyFrame too), an Arrow table or a DuckDB
+  relation the step returns, by the named columns in that order, ascending, nulls last. The
+  artifact holds the rows in that order, and so does a file `@sink`. Each library sorts its own table (a
+  relation and a LazyFrame when the artifact is written, by their engine and within its memory
+  limit), so the format and the schema are what they are without `sort_by=`. Anything else the
+  step returns (a list, a dict, a scalar) is stored as returned.
+- **The columns are your promise of a total order.** Two rows that are equal in every named
+  column can be stored in either order, so the same rows can still give other bytes. Name
+  enough columns to tell any two rows apart; rows equal in every column are no problem. Values
+  that sort as equal and are stored differently are not told apart by naming more columns:
+  `0.0` and `-0.0`, or strings under a DuckDB collation you set that ignores case.
+- **It replaces the step's own order.** A step that declares `sort_by=` is stored in that
+  order whatever its query ended in.
+- **Without `batch=`** it applies to the one table of the step, or to each key's table of a
+  partitioned step. With `batch=` it sorts each key's rows of the call's table, where a pandas
+  frame is not sorted (`barca docs batched-partitions`).
+- A column the table does not have fails the step (`sort_by= names the column ...`). The
+  argument is a list of string literals and part of the run hash: adding or changing it runs
+  the step again.
+- A step that reads the artifact gets the rows as the file holds them. DuckDB and polars keep a
+  file's order when they scan it, and no longer once a query joins, groups or runs in
+  parallel without an `ORDER BY`: order that a later step needs belongs in that step's query.
+- Until this release `sort_by=` on a step without `batch=` was accepted and did nothing. Such
+  a step's cached result is still used; it is stored sorted the next time it is computed.
+
+The order is not the only cause of new bytes for the same rows: `sum()` over a `DOUBLE` adds
+in the order rows arrive, so its last bits can move between runs. `sum(x ORDER BY x)`, or a
+`DECIMAL`, does not.
 
 ## Heavy steps: `weight=`
 

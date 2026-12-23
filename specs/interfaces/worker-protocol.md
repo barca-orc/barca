@@ -1,6 +1,6 @@
 # Worker and transfer protocol
 
-Specification 8; protocol version 6. Batched calls are implemented for 0.32.0.
+Specification 9; protocol version 6. Batched calls are implemented for 0.32.0.
 
 ## Framing and negotiation
 
@@ -89,6 +89,13 @@ the source's JSON artifact; the worker passes it only when the function takes th
 reads for keys: the worker checks the value is a list, or a dict with string or integer keys
 (an integer key becomes its string) and JSON-writable values, writes it as JSON, and otherwise
 fails the step with an error naming the key or the expected types.
+
+An additive item field (#1294): `sort_by: [column, ...]` (omitted when the node
+declares none, and for a `parallel()` branch) on a step that is not a key of a call. The worker
+sorts a table the step returned by those columns before it writes the artifact and its sinks;
+a value that is not a table is written as returned, and a column the table lacks fails the
+step. A call carries its own in `call.sort_by`. Conformance:
+`python/tests/test_sort_by_unbatched.py`.
 
 Results are one `results` message per assigned batch (a successful prefix plus the
 failure if execution stops), or one single-row frame for singleton execution:

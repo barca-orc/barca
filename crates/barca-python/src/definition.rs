@@ -156,8 +156,7 @@ pub(crate) const RULES: &[Rule] = &[
     Rule {
         part: "sort_by",
         counts: Counts::Yes,
-        reason: "decides the order of the rows in each key's stored table, so the bytes of \
-                 the result",
+        reason: "decides the order of the rows in the stored table, so the bytes of the result",
     },
     Rule {
         part: "description",
