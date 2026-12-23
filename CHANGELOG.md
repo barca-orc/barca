@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.63.4 (2026-12-23)
+
 ### Bug Fixes
 
 - **A key that a key list repeats is one key (#1342).** A `partitions_from` source that returned a list with a repeated key (`["b", "a", "b"]`), or a `partitions([...])` list that repeated one, kept the repeat in the key domain. A node without `batch=` ran the key once for each repeat and reported three keys where `barca status` counted two; a batched node below it did not return (`batch=3` over three keys), panicked (`key_prep.rs`, `coordinator/calls.rs`) or ended `success` with its keys unrun (`batch="all"`). The key is now read once, at its first position, by a run, `--dry-run`, `barca status`, the key views and a server alike; a number and its text are the same key. The source's own output is unchanged. Results recorded before the upgrade are served from cache: nothing is recomputed for the change. Until such a source is computed again, `barca get` still reports the count recorded with the repeats (`7 cached` where `barca status` and `--dry-run` say 4) for the nodes below it; `--refresh` of the source corrects it and reruns nothing below. Two waits that could not end now fail as internal errors (exit 3) instead: a run whose remaining steps nothing running can make ready, and a run that ends with keys it never prepared. `barca docs partitions`.
