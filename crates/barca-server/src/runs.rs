@@ -27,7 +27,7 @@ mod projection;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use admission::{admit, admit_as, dispatch, ensure_db, resume_at_startup};
+pub(crate) use admission::{admit, admit_as, dispatch, ensure_db, read_pause, resume_at_startup};
 pub(crate) use handlers::{
     cancel, create, detail, events, get_target, in_flight_now, list, logs, output, replay_run,
     run_all, run_target, status,

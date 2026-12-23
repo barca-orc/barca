@@ -144,7 +144,15 @@ The runs this server accepted itself are left as they are. Its scheduler has run
 started, so there is no catch-up: the ticks of a resumed run's node are skipped until it has
 run, as after a restart. When several servers wait, one takes the lock and the others go on
 waiting for it. A draining server takes nothing over. The server that took over does not
-open the project socket (`barca docs server-mode`); it is reached by its URL. A `--read-only`
+open the project socket (`barca docs server-mode`); it is reached by its URL. That stays so
+when the first server is started again: the server that took over holds the lock, so the
+restarted one starts as the second server and opens no socket either, and `barca queue`,
+`barca queue pause` and `barca cancel` in the project find no server until they are given
+`--server URL` (a `barca run` there runs locally, beside both). A server that takes over
+with other files than the holder served fails the holder's queued runs it cannot find
+(`Asset 'one' not found`), where the holder restarted would have run them. A server started
+beside the holder reads whether the queue is paused, and a pause it was given itself stays
+when it takes over, whatever the holder's last `resume` recorded. A `--read-only`
 server holds the lock too but no queue, so a writer started beside one resumes as usual; a
 `--read-only` server that did not get the lock at startup never takes it. A `--read-only`
 server of barca 0.63.4 or earlier does not say in the lock that it is read-only, so a writer

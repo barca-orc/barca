@@ -119,6 +119,30 @@ mod tests {
     }
 
     #[test]
+    fn a_server_beside_the_holder_reads_the_pause_and_keeps_its_own_at_a_takeover() {
+        crate::test_support::bounded(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let holder = state(dir.path());
+            let _ = pause(State(holder.clone())).await.unwrap();
+            // Started beside the holder: nothing resumed, the recorded pause read.
+            let second = state(dir.path());
+            crate::runs::read_pause(&second).await.unwrap();
+            assert!(second.runs.queue.paused_at().is_some(), "the pause is read");
+            // The holder's resume clears the recorded pause; the second server was paused by
+            // its own route meanwhile and keeps that when it takes the queue over.
+            let _ = pause(State(second.clone())).await.unwrap();
+            run_queue::set_paused(&holder.config.resolved.db_path, None)
+                .await
+                .unwrap();
+            resume_at_startup(&second).await.unwrap();
+            assert!(
+                second.runs.queue.paused_at().is_some(),
+                "a takeover does not clear this server's own pause"
+            );
+        });
+    }
+
+    #[test]
     fn a_restarted_server_resumes_the_queue_in_order_under_the_same_ids_and_keeps_the_pause() {
         crate::test_support::bounded(|| async {
             let dir = tempfile::tempdir().unwrap();

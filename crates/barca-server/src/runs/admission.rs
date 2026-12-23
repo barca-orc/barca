@@ -258,6 +258,19 @@ pub fn dispatch(state: &AppState) {
 /// (`serve`): the rows of the runs this server accepted itself are its own, queued or
 /// executing here, and are left as they are. No run joins the queue meanwhile, so a row is
 /// either in the list read here or already known.
+/// A server that starts beside the holder of the environment resumes nothing, and still reads
+/// whether the queue is paused: the pause is the project's, recorded once, and this server's
+/// own runs wait under it too.
+pub async fn read_pause(state: &AppState) -> Result<(), barca_service::BarcaError> {
+    let path = state.config.resolved.db_path.clone();
+    if !std::path::Path::new(&path).exists() {
+        return Ok(());
+    }
+    let paused = run_queue::paused_at(&path).await?;
+    state.runs.queue.set_paused(paused);
+    Ok(())
+}
+
 pub async fn resume_at_startup(state: &AppState) -> Result<(), barca_service::BarcaError> {
     let path = state.config.resolved.db_path.clone();
     if !std::path::Path::new(&path).exists() {
@@ -265,7 +278,11 @@ pub async fn resume_at_startup(state: &AppState) -> Result<(), barca_service::Ba
     }
     let _admitting = state.runs.queue.admit.lock().await;
     let rows = run_queue::list(&path).await?;
-    let paused = run_queue::paused_at(&path).await?;
+    // A pause this server was given itself stays, whatever the database says by now: at a
+    // takeover the holder's `resume` may have cleared the recorded one since.
+    let paused = run_queue::paused_at(&path)
+        .await?
+        .or(state.runs.queue.paused_at());
     state.runs.queue.set_paused(paused);
     let mut resumed = 0;
     for row in rows {
