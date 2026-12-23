@@ -196,7 +196,7 @@ server {
 ```
 $ docker compose up -d
 $ curl -s http://127.0.0.1:8080/health
-{"api_version":1,"cache":{"limit_bytes":3351192780,"size_bytes":284484},"capabilities":{"event_resume":1},"env":"default","load_errors":[],"metadata_error":null,"queue":{"capacity":null,"max_runs":16,"paused":false,"queued":0,"running":0},"read_only":false,"scheduler":true,"scheduler_enabled":true,"started_at":"2026-11-09T20:02:23.000Z","status":"ok","store_uri":null,"version":"0.42.0"}
+{"api_version":1,"cache":{"limit_bytes":3351192780,"size_bytes":284484},"capabilities":{"event_resume":1,"ledger_post_bytes":2097152},"env":"default","load_errors":[],"metadata_error":null,"queue":{"capacity":null,"max_runs":16,"paused":false,"queued":0,"running":0},"read_only":false,"scheduler":true,"scheduler_enabled":true,"started_at":"2026-11-09T20:02:23.000Z","status":"ok","store_uri":null,"version":"0.42.0"}
 ```
 
 `docker compose ps` shows the `barca` service as `healthy` once the first check passes, and

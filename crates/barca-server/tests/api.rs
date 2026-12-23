@@ -2249,6 +2249,261 @@ async fn the_ledger_records_only_posts_whose_objects_are_in_the_store() {
     assert_eq!(error["kind"], "usage");
 }
 
+/// `ledger_post` for one step, as one request of a run sent in parts (`partial`) or its last.
+fn ledger_part(
+    client_run_id: &str,
+    node: &str,
+    path: &str,
+    bytes: &[u8],
+    partial: bool,
+) -> serde_json::Value {
+    let mut post = ledger_post(client_run_id, node, "parthash", path, bytes);
+    if partial {
+        post["partial"] = serde_json::json!(true);
+    }
+    post["run"]["steps_total"] = serde_json::json!(3);
+    post["run"]["steps_executed"] = serde_json::json!(3);
+    post
+}
+
+/// The node ids of the step rows the run `run_id` has (`GET /runs/{run_id}`).
+async fn run_steps(app: &axum::Router, run_id: &str) -> Vec<String> {
+    let (status, view) = send(app, "GET", &format!("/runs/{run_id}?all=true")).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let mut nodes: Vec<String> = view["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["node_id"].as_str().unwrap().to_string())
+        .collect();
+    nodes.sort();
+    nodes
+}
+
+/// #1343, `specs/interfaces/server-api.openapi.yaml`: a run sent in several requests. Each request is
+/// verified and recorded on its own; the run row is written by the request that is not
+/// `partial`; a request sent again adds nothing; and a request the server refuses leaves what
+/// the requests before it recorded.
+#[tokio::test]
+async fn a_run_posted_in_parts_records_each_verified_part_and_the_run_with_the_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ledger_config(dir.path());
+    let app = app(config.clone());
+    let hash = "parthash";
+    let (a, b, c) = ("pipeline.py:a", "pipeline.py:b", "pipeline.py:c");
+    let bytes = br#"{"n": 1}"#;
+    let path_a = store_object(&config, a, hash, bytes);
+    let history_total = |app: axum::Router| async move {
+        let (_, history) = send(&app, "GET", "/history?limit=5").await;
+        history["total"].as_u64().unwrap()
+    };
+
+    // A server that takes a run in parts says so, with the body limit of a request.
+    let (_, health) = send(&app, "GET", "/health").await;
+    assert_eq!(
+        health["capabilities"]["ledger_post_bytes"], 2_097_152,
+        "{health}"
+    );
+
+    // The first part: its result is in the ledger at once, and there is no run yet.
+    let part_a = ledger_part("p-1", a, &path_a, bytes, true);
+    let (status, first) = send_json(&app, "POST", "/ledger/runs", part_a.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let run_id = first["run_id"].as_str().unwrap().to_string();
+    assert_eq!(lookup_one(&app, a, hash).await["exists"], true);
+    assert_eq!(history_total(app.clone()).await, 0);
+    let (status, _) = send(&app, "GET", &format!("/runs/{run_id}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The second part names an object that is not in the store: 409, nothing of that part
+    // is recorded, and what the first part recorded stays. No reader is told `b` exists.
+    let missing = std::path::Path::new(&config.resolved.artifact_root)
+        .join("pipeline.py_b")
+        .join(format!("{hash}.json"))
+        .display()
+        .to_string();
+    let (status, error) = send_json(
+        &app,
+        "POST",
+        "/ledger/runs",
+        ledger_part("p-1", b, &missing, bytes, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(lookup_one(&app, b, hash).await["exists"], false);
+    assert_eq!(lookup_one(&app, a, hash).await["exists"], true);
+    assert_eq!(history_total(app.clone()).await, 0);
+
+    // The client sends the run again from its first part: the part already recorded adds
+    // nothing, the second is recorded now that its object is there.
+    let path_b = store_object(&config, b, hash, bytes);
+    for (node, path) in [(a, &path_a), (b, &path_b), (a, &path_a)] {
+        let (status, again) = send_json(
+            &app,
+            "POST",
+            "/ledger/runs",
+            ledger_part("p-1", node, path, bytes, true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{again}");
+        assert_eq!(again["run_id"], run_id.as_str());
+        assert_eq!(again["bytes_changed"], serde_json::json!([]));
+    }
+    assert_eq!(history_total(app.clone()).await, 0);
+
+    // Another machine posts the same result in a part of its own run meanwhile: with the same
+    // bytes it adds nothing, with other bytes the ledger keeps its row and says so.
+    let (status, same) = send_json(
+        &app,
+        "POST",
+        "/ledger/runs",
+        ledger_part("q-1", a, &path_a, bytes, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{same}");
+    assert_ne!(same["run_id"], run_id.as_str());
+    assert_eq!(same["bytes_changed"], serde_json::json!([]));
+    let other = br#"{"n": 2}"#;
+    let mut differs = ledger_part("q-1", b, &path_b, bytes, true);
+    differs["steps"][0]["digest"] = serde_json::json!(sha256_hex(other));
+    differs["steps"][0]["size_bytes"] = serde_json::json!(other.len());
+    std::fs::write(&path_b, other).unwrap();
+    let (status, changed) = send_json(&app, "POST", "/ledger/runs", differs).await;
+    assert_eq!(status, StatusCode::CREATED, "{changed}");
+    assert_eq!(changed["bytes_changed"], serde_json::json!([b]));
+    assert_eq!(
+        lookup_one(&app, b, hash).await["digest"],
+        sha256_hex(bytes).as_str()
+    );
+    std::fs::write(&path_b, bytes).unwrap();
+
+    // The last part (not `partial`) records the run, under the id every part answered, with
+    // the steps of every part.
+    let path_c = store_object(&config, c, hash, bytes);
+    let last = ledger_part("p-1", c, &path_c, bytes, false);
+    let (status, done) = send_json(&app, "POST", "/ledger/runs", last.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{done}");
+    assert_eq!(done["run_id"], run_id.as_str());
+    let (_, history) = send(&app, "GET", "/history?limit=5").await;
+    assert_eq!(history["total"], 1, "{history}");
+    assert_eq!(history["runs"][0]["run_id"], run_id.as_str());
+    assert_eq!(history["runs"][0]["client_run_id"], "p-1");
+    assert_eq!(history["runs"][0]["steps_executed"], 3);
+    assert_eq!(run_steps(&app, &run_id).await, [a, b, c]);
+
+    // Any request of a run that is recorded, sent again, is that run and adds nothing.
+    for again in [part_a, last] {
+        let (status, answer) = send_json(&app, "POST", "/ledger/runs", again).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(answer["run_id"], run_id.as_str());
+    }
+    assert_eq!(run_steps(&app, &run_id).await, [a, b, c]);
+    assert_eq!(history_total(app.clone()).await, 1);
+}
+
+/// Two machines send runs with the same results in parts at the same time: every result is
+/// recorded once, by whichever request arrived first, and both runs are recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_runs_posted_in_parts_at_once_record_each_shared_result_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ledger_config(dir.path());
+    let app = app(config.clone());
+    let bytes = br#"{"n": 1}"#;
+    let (parts, each) = (4, 15);
+    let node = |i: usize| format!("pipeline.py:wide[k={i:03}]");
+    let paths: Vec<String> = (0..parts * each)
+        .map(|i| store_object(&config, &node(i), "parthash", bytes))
+        .collect();
+    let request = |client: &str, part: usize| {
+        let mut post = ledger_part(client, "", "", bytes, part + 1 < parts);
+        let step = post["steps"][0].clone();
+        post["steps"] = (part * each..(part + 1) * each)
+            .map(|i| {
+                let mut step = step.clone();
+                step["node_id"] = serde_json::json!(node(i));
+                step["path"] = serde_json::json!(paths[i]);
+                step
+            })
+            .collect();
+        post
+    };
+    let send_run = |client: &'static str| {
+        let app = app.clone();
+        let requests: Vec<serde_json::Value> = (0..parts).map(|p| request(client, p)).collect();
+        tokio::spawn(async move {
+            let mut run_id = String::new();
+            for post in requests {
+                let (status, answer) = send_json(&app, "POST", "/ledger/runs", post).await;
+                assert_eq!(status, StatusCode::CREATED, "{answer}");
+                assert_eq!(answer["bytes_changed"], serde_json::json!([]));
+                run_id = answer["run_id"].as_str().unwrap().to_string();
+            }
+            run_id
+        })
+    };
+    let (one, two) = tokio::join!(send_run("m-1"), send_run("m-2"));
+    let (one, two) = (one.unwrap(), two.unwrap());
+    assert_ne!(one, two);
+    let (_, history) = send(&app, "GET", "/history?limit=5").await;
+    assert_eq!(history["total"], 2, "{history}");
+    let (_, rows) = send(&app, "GET", "/materializations?limit=1").await;
+    assert_eq!(rows["total"], parts * each, "one row a result: {rows}");
+    let mut recorded = run_steps(&app, &one).await;
+    recorded.extend(run_steps(&app, &two).await);
+    recorded.sort();
+    let all: Vec<String> = (0..parts * each).map(node).collect();
+    assert_eq!(recorded, all);
+    for i in [0, each, parts * each - 1] {
+        assert_eq!(lookup_one(&app, &node(i), "parthash").await["exists"], true);
+    }
+}
+
+/// A body over the limit `GET /health` reports is `413` on both ledger routes, and one at the
+/// limit is read.
+#[tokio::test]
+async fn a_ledger_request_over_the_reported_limit_is_413() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(ledger_config(dir.path()));
+    let limit = barca_service::ledger::POST_MAX_BYTES;
+    for route in ["/ledger/runs", "/ledger/lookup"] {
+        for (len, expected) in [
+            (limit + 1, StatusCode::PAYLOAD_TOO_LARGE),
+            // Not JSON, so `400` once it was read whole.
+            (limit, StatusCode::BAD_REQUEST),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(route)
+                        .header("content-type", "application/json")
+                        .body(Body::from(vec![b' '; len]))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "{route} with {len} bytes");
+            // Either way the body is the error envelope, and a `413` says how to send more.
+            let error = body_json(resp).await;
+            assert_eq!(error["kind"], "usage", "{error}");
+            if expected == StatusCode::PAYLOAD_TOO_LARGE {
+                assert!(
+                    error["error"].as_str().unwrap().contains("2097152 bytes"),
+                    "{error}"
+                );
+                assert!(
+                    error["remediation"]
+                        .as_str()
+                        .unwrap()
+                        .contains("several requests"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_server_without_a_store_or_a_read_only_one_takes_no_posts() {
     let dir = tempfile::tempdir().unwrap();
