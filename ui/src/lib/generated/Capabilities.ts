@@ -7,4 +7,9 @@ export type Capabilities = {
 /**
  * The version of event-stream resume (`Last-Event-ID`) the server speaks.
  */
-event_resume: number, };
+event_resume: number,
+/**
+ * The largest body `POST /ledger/runs` and `POST /ledger/lookup` accept, in bytes. A
+ * server that reports it accepts a run in parts (`partial` in the post).
+ */
+ledger_post_bytes: number, };

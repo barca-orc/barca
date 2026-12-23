@@ -1895,6 +1895,31 @@ async fn ledger_lookup_and_post_match_contract() {
     assert_eq!(history["runs"][0]["client_run_id"], "c-1");
     assert_eq!(history["runs"][0]["triggered_by"], "client");
 
+    // One request of a run sent in parts, and a body over the limit health reports (#1343).
+    let mut part = post.clone();
+    part["run"]["run_id"] = json!("c-2");
+    part["partial"] = json!(true);
+    validate(
+        &contract()["paths"]["/ledger/runs"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"],
+        &part,
+    );
+    let (status, body) = request_json(&router, "POST", "/ledger/runs", part).await;
+    assert_eq!(status, 201, "{body}");
+    validate(&response("/ledger/runs", 201), &body);
+    let history = checked(&router, "GET", "/history?limit=5", "/history", 200).await;
+    assert_eq!(history["total"], 1, "a partial request records no run");
+    let health = checked(&router, "GET", "/health", "/health", 200).await;
+    let limit = health["capabilities"]["ledger_post_bytes"]
+        .as_u64()
+        .unwrap() as usize;
+    for route in ["/ledger/runs", "/ledger/lookup"] {
+        let over = json!({"padding": "x".repeat(limit)});
+        let (status, body) = request_json(&router, "POST", route, over).await;
+        assert_eq!(status, 413, "{body}");
+        validate(&response(route, 413), &body);
+    }
+
     let identity_lookup = json!({"hashes": [], "nodes": ["pipeline.py:first"]});
     let (status, body) = request_json(&router, "POST", "/ledger/lookup", identity_lookup).await;
     assert_eq!(status, 200);

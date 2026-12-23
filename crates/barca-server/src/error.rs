@@ -31,6 +31,8 @@ pub enum ApiError {
     BadRequest(String),
     /// The request took longer than the route allows and was cancelled: `408`.
     Timeout(String),
+    /// The request body is over the size the route reads: `413`.
+    TooLarge(String),
     /// A helper process the route needs is not there (it died, or what it runs is not
     /// installed): `503`. The other routes are not affected.
     NoHelper(String),
@@ -89,6 +91,7 @@ impl ApiError {
             ApiError::Forbidden(msg) => usage(StatusCode::FORBIDDEN, msg),
             ApiError::BadRequest(msg) => usage(StatusCode::BAD_REQUEST, msg),
             ApiError::Timeout(msg) => usage(StatusCode::REQUEST_TIMEOUT, msg),
+            ApiError::TooLarge(msg) => usage(StatusCode::PAYLOAD_TOO_LARGE, msg),
             ApiError::Busy { message, .. } => (
                 StatusCode::TOO_MANY_REQUESTS,
                 ErrorEnvelope::from_prose(ErrorKind::Infra, message),
@@ -175,6 +178,7 @@ mod tests {
                 "infra",
             ),
             (ApiError::Timeout("too slow".into()), 408, "usage"),
+            (ApiError::TooLarge("too large".into()), 413, "usage"),
             (ApiError::NoHelper("no duckdb".into()), 503, "infra"),
             (
                 ApiError::Busy {
