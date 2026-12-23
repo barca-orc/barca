@@ -44,7 +44,7 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   with a warning that the server "could not be reached", the run
   stayed `unsynced`, every later command computed it again and failed the same way; at
   20,000 keys the lookup got `413` and the command ended with exit 3 before running anything.
-  A client now sends a run as several requests of at most 1,000,000 bytes and 2,000 step rows
+  A client now sends a run as several requests of at most 1,000,000 bytes of step rows and 2,000 of them
   (`"partial": true` on all but the last) and a lookup as requests of at most 4,000 pairs.
   The server checks and records each request on its own: the results of an accepted request
   are in the ledger at once, the run row is written by the last request, a refused request

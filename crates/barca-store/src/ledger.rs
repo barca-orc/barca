@@ -1409,7 +1409,7 @@ impl ObjectStat for HelperStat<'_> {
 
 /// `POST /ledger/runs` on the server: verify every object the post names, then record the run
 /// (`triggered_by: client`) and its steps. A missing or mismatched object rejects the whole
-/// post, and nothing from it is recorded.
+/// request, and nothing of it is recorded (earlier `partial` requests of the run stay).
 pub async fn accept(
     cfg: &barca_model::config::ResolvedConfig,
     store: &dyn ObjectStat,
@@ -1452,16 +1452,16 @@ pub async fn accept(
         let path = step.path.as_deref().unwrap_or_default();
         if !normalize_uri(path).starts_with(&format!("{root}/")) {
             return Err(Rejection::Conflict(format!(
-                "{node}: {path} is not in this server's artifact store ({}); nothing from run \
-                 {client_run_id} was recorded\n\
+                "{node}: {path} is not in this server's artifact store ({}); nothing of this request \
+                 (run {client_run_id}) was recorded\n\
                  Point [remote] uri at the server's store.",
                 crate::transfer::diagnostic_uri(&cfg.artifact_root)
             )));
         }
         if step.digest.as_deref().is_none_or(str::is_empty) {
             return Err(Rejection::Conflict(format!(
-                "{node}: the post has no content digest for {path}; nothing from run \
-                 {client_run_id} was recorded"
+                "{node}: the post has no content digest for {path}; nothing of this request \
+                 (run {client_run_id}) was recorded"
             )));
         }
     }
@@ -1493,7 +1493,8 @@ pub async fn accept(
             };
             if let Some(problem) = problem {
                 return Err(Rejection::Conflict(format!(
-                    "{node}: {problem}; nothing from run {client_run_id} was recorded\n\
+                    "{node}: {problem}; nothing of this request (run {client_run_id}) was \
+                     recorded\n\
                      The next barca command on that machine posts the run again; a result \
                      that is still missing is computed again there."
                 )));

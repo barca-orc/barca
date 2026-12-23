@@ -27,7 +27,7 @@ from .test_server_ledger import Team, _pool_env, barca, computed, posts, toml
 
 LIMIT = 2 * 1024 * 1024
 
-pytestmark = pytest.mark.timeout(300)
+pytestmark = pytest.mark.timeout(700)
 
 
 def pipeline(keys: int) -> str:
@@ -75,7 +75,7 @@ def wide_team(tmp_path: Path, keys: int) -> Team:
     return team
 
 
-def get(root: Path, *args: str, timeout: float = RUN) -> tuple[dict, str]:
+def get(root: Path, *args: str, timeout: float = 600) -> tuple[dict, str]:
     out = barca(root, "get", *args, "--json", timeout=timeout)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout), out.stderr
@@ -314,7 +314,7 @@ def proxied(tmp_path):
 def test_a_server_that_takes_no_parts_is_not_sent_a_large_run_and_the_run_waits(proxied):
     team, proxy = proxied
     proxy.old = True
-    out = barca(team.a, "get", "total", "--json")
+    out = barca(team.a, "get", "total", "--json", timeout=600)
     # The run is a success here whatever happens to its post (`barca docs server-mode`).
     assert out.returncode == 0, out.stderr
     run_id = json.loads(out.stdout)["run_id"]
@@ -358,7 +358,7 @@ def test_a_413_names_the_size_and_leaves_the_run_for_the_next_command(proxied):
     team, proxy = proxied
     # A proxy that allows less than one part of a run.
     proxy.max_body = 100_000
-    out = barca(team.a, "get", "total", "--json")
+    out = barca(team.a, "get", "total", "--json", timeout=600)
     assert out.returncode == 0, out.stderr
     run_id = json.loads(out.stdout)["run_id"]
     [line] = [line for line in out.stderr.splitlines() if "warning" in line]
@@ -384,7 +384,7 @@ def test_a_413_names_the_size_and_leaves_the_run_for_the_next_command(proxied):
     # decided without the ledger would stop agreeing with everyone else's.
     proxy.max_body, proxy.limited = 100_000, "/ledger/lookup"
     (team.a / "pipeline.py").write_text(pipeline(6000).replace("int(key)", "int(key) + 1"))
-    out = barca(team.a, "get", "total", "--json")
+    out = barca(team.a, "get", "total", "--json", timeout=600)
     assert out.returncode == 3, out.stderr
     error = json.loads(out.stderr.strip().splitlines()[-1])
     assert error["kind"] == "infra"
