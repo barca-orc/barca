@@ -104,8 +104,9 @@ import binds is an error that names the star imports that could supply it.
 Limits. Only the module's own source is read: a name another module sets on it
 (`shared.task = ...`, an entry written into `sys.modules`) is not seen. A function defined
 in the pipeline file wins over a later star import of the same name when it is named as an
-input or a group member, as it does over a later import by name; Python takes the later
-binding. `barca serve` loads a file again when a module read for one of its star imports
+input or a group member, as it does over a later import by name: the file's function is
+the node that is listed, and the worker calls what the name is bound to once the file is
+imported, which is the star import's. `barca serve` loads a file again when a module read for one of its star imports
 changes, on the next request that reads the graph; `--watch` itself notices edits only in
 the directories of the served files.
 Star-import dependency hashing remains conservative.
