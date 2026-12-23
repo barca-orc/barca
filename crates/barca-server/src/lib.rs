@@ -294,11 +294,6 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
                      interrupts none of its running ones until that server exits. Run one \
                      writing server per project; start a second one with --read-only"
                 );
-                if let Err(e) = runs::read_pause(&state).await {
-                    barca_service::errln!(
-                        "[barca] warning: could not read whether the run queue is paused ({e})"
-                    );
-                }
                 tokio::spawn(take_over(state.clone(), named, serve_lock.clone()));
             }
             None => {

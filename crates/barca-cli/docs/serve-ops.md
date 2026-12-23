@@ -150,9 +150,12 @@ restarted one starts as the second server and opens no socket either, and `barca
 `barca queue pause` and `barca cancel` in the project find no server until they are given
 `--server URL` (a `barca run` there runs locally, beside both). A server that takes over
 with other files than the holder served fails the holder's queued runs it cannot find
-(`Asset 'one' not found`), where the holder restarted would have run them. A server started
-beside the holder reads whether the queue is paused, and a pause it was given itself stays
-when it takes over, whatever the holder's last `resume` recorded. A `--read-only`
+(`Asset 'one' not found`), where the holder restarted would have run them. The pause is
+recorded once for the project and each server keeps its own copy of it: a server started
+beside a holder whose queue is paused does not start paused, and a server that takes over
+reads the recorded pause then, in place of its own (paused through its own
+`barca queue pause --server URL`, it is resumed by a takeover when the holder's queue was
+not paused). A `--read-only`
 server holds the lock too but no queue, so a writer started beside one resumes as usual; a
 `--read-only` server that did not get the lock at startup never takes it. A `--read-only`
 server of barca 0.63.4 or earlier does not say in the lock that it is read-only, so a writer
