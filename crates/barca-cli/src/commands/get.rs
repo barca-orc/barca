@@ -52,6 +52,8 @@ pub(crate) async fn get_cmd(
         // A link is signed only for an object the store holds: the run checks the store and
         // repairs the targets in it, however recently it was checked (#593).
         cfg.check_store = true;
+        // It needs its target's objects in the store and waits for those only (#1323).
+        cfg.returned_uploads_only = true;
     }
     if let Some(line) = cfg.startup_line() {
         barca_service::errln!("{line}");

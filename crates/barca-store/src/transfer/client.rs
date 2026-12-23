@@ -193,7 +193,7 @@ impl TransferClient {
         &mut self,
         build: impl FnOnce(u64) -> TransferRequest,
         uploaded: Option<UploadNotice>,
-        tally: Option<Arc<UploadTally>>,
+        tally: Option<(Arc<UploadTally>, u64)>,
     ) -> ReplyRx {
         self.start_deferred();
         self.next_id += 1;
@@ -205,7 +205,10 @@ impl TransferClient {
             tally,
         };
         if let Err(mpsc::error::SendError(request)) = self.req_tx.send(request) {
-            if let Some(tally) = &request.tally {
+            if let Some((tally, queued_bytes)) = &request.tally {
+                tally
+                    .answered_bytes
+                    .fetch_add(*queued_bytes, Ordering::Relaxed);
                 tally.answered.fetch_add(1, Ordering::Relaxed);
             }
             let _ = request.reply.send(Err(Failed {
@@ -256,8 +259,9 @@ impl TransferClient {
     ) -> Option<String> {
         let store = self.layout.store_for(local)?;
         self.uploads_queued += 1;
-        self.queued_bytes += std::fs::metadata(source).map_or(0, |m| m.len());
-        let tally = Some(self.tally.clone());
+        let bytes = std::fs::metadata(source).map_or(0, |m| m.len());
+        self.queued_bytes += bytes;
+        let tally = Some((self.tally.clone(), bytes));
         let rx = self.send_observed(
             |id| TransferRequest::Put {
                 id,
@@ -271,6 +275,7 @@ impl TransferClient {
         self.uploads.push_back(Pending {
             key: key.to_string(),
             store: store.clone(),
+            bytes,
             rx,
         });
         Some(store)
@@ -301,6 +306,7 @@ impl TransferClient {
             Pending {
                 key: key.to_string(),
                 store: store.to_string(),
+                bytes: 0,
                 rx,
             },
         );
@@ -426,6 +432,35 @@ impl TransferClient {
         }
     }
 
+    /// Stop waiting for the uploads queued since the last drain whose key `leave` accepts and
+    /// that have no answer yet: [`Self::drain`] then waits for the others only. A run that
+    /// failed leaves an earlier run's results this way (#1323). The helper still has them and
+    /// may finish some before it is stopped; their `uploaded` notice still runs then. Returns
+    /// the keys left. The ones already answered stay, for `drain` to report.
+    pub fn leave_unanswered(&mut self, leave: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut left = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.uploads.len());
+        for mut p in std::mem::take(&mut self.uploads) {
+            if !leave(&p.key) {
+                kept.push_back(p);
+                continue;
+            }
+            match p.rx.try_recv() {
+                Ok(outcome) => self.settled.push((p.key, p.store, outcome)),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.settled
+                        .push((p.key, p.store, Err(Failed::helper_exited())));
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    self.queued_bytes = self.queued_bytes.saturating_sub(p.bytes);
+                    left.push(p.key);
+                }
+            }
+        }
+        self.uploads = kept;
+        left
+    }
+
     /// Await every upload queued since the last drain.
     ///
     /// Safe to drop midway (a cancelled run does): an upload leaves the queue only together
@@ -443,6 +478,7 @@ impl TransferClient {
             queued: 0,
             bytes: self.tally.bytes.load(Ordering::Relaxed),
             queued_bytes: self.queued_bytes,
+            answered_bytes: self.tally.answered_bytes.load(Ordering::Relaxed),
         };
         let mut report = TransferReport::default();
         for (key, store, outcome) in self.settled.drain(..) {

@@ -33,7 +33,7 @@ pub(super) async fn io_task(
     type Waiter = (
         ReplyTx,
         Option<UploadNotice>,
-        Option<Arc<UploadTally>>,
+        Option<(Arc<UploadTally>, u64)>,
         Instant,
         String,
     );
@@ -128,10 +128,11 @@ pub(super) async fn io_task(
                     }
                 }
                 if let Some((tx, uploaded, tally, t0, what)) = pending.remove(&id) {
-                    if let Some(tally) = tally {
+                    if let Some((tally, queued_bytes)) = tally {
                         if let Ok(t) = &result {
                             tally.bytes.fetch_add(t.bytes, Ordering::Relaxed);
                         }
+                        tally.answered_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
                         tally.answered.fetch_add(1, Ordering::Relaxed);
                     }
                     if trace {

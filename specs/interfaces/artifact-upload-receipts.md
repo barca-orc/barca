@@ -1,8 +1,8 @@
 # Artifact upload receipts
 
 Specification version: 5. Status: implemented. Version 5 (#1323) uploads the results earlier
-runs left pending beside the next run's steps instead of ahead of them ("Earlier pending
-uploads"). Version 4 (0.49.0, #1006) records a step when it is
+runs left pending beside the next run's steps instead of ahead of them, and records a retried
+upload only while the pending row is still the retrying run's ("Earlier pending uploads"). Version 4 (0.49.0, #1006) records a step when it is
 computed instead of when its upload is confirmed. This boundary covers atomic producer
 publication, upload source ownership, and confirmed receipt persistence. It preserves the
 existing computation-hash artifact paths and sensor content identities. It does not define
@@ -118,9 +118,11 @@ limit: a slow store held the run, and on a server every run, for as long as the 
 upload has not been confirmed yet` and `run_id`: its own (`pending_uploads::claim`). The row
 is then an upload in flight by a live run, so the rules above apply: no other command on the
 machine, and no other run of the same server, retries it, counts it in its `uploads` report
-or starts a transfer helper for it. Two commands therefore never upload the same object at
-once. If the claiming run is killed, its rows are those of a run that is not alive and the
-next command claims them. A row whose local file is gone, or whose store location is not in
+(or its dry run's) or starts a transfer helper for it. The same pending row is therefore
+uploaded by one run at a time. That is a statement about rows, not about store locations: a
+second run that computes the result of a claimed row again uploads to the same location
+beside the claiming run ("Replaced while in flight" below). If the claiming run is killed,
+its rows are those of a run that is not alive and the next command claims them. A row whose local file is gone, or whose store location is not in
 the configured store, is dropped at the claim as before.
 
 **One helper.** The claimed uploads are queued on the run's own transfer helper when its step
@@ -132,17 +134,41 @@ fetch or an upload of the run in the queue of `transfer_concurrency`. Small earl
 coordinator sends one upload per store location at a time, in the order queued: when the run
 computes a location again while its earlier upload is in flight (a sensor poll, a refresh),
 the run's upload follows it and the store ends with the run's bytes. That earlier upload's
-answer is then ignored; the run's own receipt settles the row.
+answer is then ignored; the run's own receipt settles the row. The order holds within one
+run's helper, not across runs.
 
-**Settled like the run's own.** A confirmation is handed to the step recorder as it arrives
-and deletes the pending row, filling a missing `output_hash`. When the steps are done the run
+**Settled like the run's own, if the row still is the run's.** A confirmation is handed to
+the step recorder as it arrives. It deletes the pending row, filling a missing `output_hash`,
+only where the row still has the claiming run's `run_id` and the in-flight `error`
+(`Settled::Retried`).
+
+**Replaced while in flight.** Where the row is another run's, or gone, another run computed
+the result again after the claim and recorded or uploaded it: the confirmed bytes are the
+earlier copy, and the two uploads to that location were not ordered. The claiming run then
+records nothing as uploaded. It writes the row back with `error`: `another run computed this
+result again while its earlier copy was being uploaded; the store may hold the earlier copy`,
+does not count the result among the ones it uploaded, warns, and does not post the laptop
+runs it held. A run's confirmation of a step it computed leaves a row with that `error` in
+place. The row is not in flight: `barca status` shows the node `unsynced`, the `uploads`
+report counts it, and the next command claims it and uploads the reusable local path, which
+holds what was computed last. Conformance:
+`test_an_earlier_copy_uploaded_after_another_run_computed_the_result_is_not_recorded`.
+
+**What the end of the run waits for.** When the steps are done the run
 waits for every upload it queued, earlier ones included, each attempt within
 `transfer_timeout`; the whole wait has no limit. It says how many of the uploads are earlier
-ones and, on the progress interval, how many and how many bytes are confirmed. An earlier
+ones and, on the progress interval, how many and how many bytes are confirmed; the first
+line's count and size are of the uploads with no answer yet. An earlier
 upload that fails again keeps its row with the new error. When the run is cancelled, each
 earlier upload the store had not confirmed keeps its row with `error`: `the run was cancelled
-before the upload was confirmed`, and a warning counts them. In both cases the row is no longer
-in flight and the next command claims it. The run's `uploads` report counts what is left as
+before the upload was confirmed`, and a warning counts them. A run whose step failed waits
+for its own uploads and not for the earlier ones: each earlier upload without an answer at
+that moment keeps its row with `error`: `the run failed and did not wait for the upload to be
+confirmed`, the same warning counts them, and the helper is stopped at the end of the run
+without waiting for them. In all three cases the row is no longer
+in flight and the next command claims it. `attempts` rises by one when a row is recorded
+with an answer or released this way, not when an upload is queued (a row written as in
+flight) or claimed. The run's `uploads` report counts what is left as
 before. With a server, the laptop runs those results held back are posted to its ledger when
 the claiming run has settled them, before that run's own post (the results of nodes the run
 plans go first; next paragraph).
@@ -150,16 +176,25 @@ plans go first; next paragraph).
 **A command that needs an object** uploads it and waits for it, and for nothing else, each
 attempt within `transfer_timeout`, printing what it waits for on the progress interval.
 `barca get -o url`, which signs only stored objects, does so for the earlier pending uploads
-among its targets; it does not take a row a live run is uploading, and such an object reads
-as not in the store until that run has it confirmed. A run with a server configured does so,
+of the node it returns: its run claims those rows and no others
+(`ResolvedConfig::returned_uploads_only`), uploads them after the claim and before its
+workers start, and leaves every other row as it was for the next command. A row a live run
+holds is not taken, whether its upload is in flight there or has already failed there (the
+holder settles its rows when it ends): the command exits 3 naming that run, and says to
+retry when it has ended. A result whose upload fails in that command's own run is uploaded
+once more before signing; those rows are claimed under an id no live run has, so the
+identity check above applies, but a run that starts meanwhile may claim and upload the same
+row too. A run with a server configured does so,
 after the claim and before its workers start, for the claimed uploads of the nodes its plan
 contains: the server's ledger decides that run's cache hits and reports a result only once
 its upload is confirmed, so the run would otherwise compute those results again. It then
 posts the laptop runs they held back, and uploads the rest of what it claimed beside its
 steps as above.
 
-Known limits: the end of the claiming run waits for the whole backlog, so that run stays
-`running` until the store has answered for each upload; a backlog of small earlier uploads is
+Known limits: the end of a claiming run whose steps succeeded waits for the whole backlog, so
+that run stays `running` until the store has answered for each upload; two runs can upload to
+one store location at once, and the earlier bytes can land last ("Replaced while in flight"
+says what is recorded then); a backlog of small earlier uploads is
 ahead of the run's own small uploads; nothing uploads pending results while no command or
 server run opens the store.
 

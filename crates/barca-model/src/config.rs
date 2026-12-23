@@ -636,6 +636,10 @@ pub struct ResolvedConfig {
     /// Check the artifact store at the start of a run even when it was checked in the last 5
     /// minutes (#593): set by `get -o url`, which signs objects the store must hold.
     pub check_store: bool,
+    /// The run takes this machine's pending uploads of the nodes it returns and no others,
+    /// and uploads them before its steps (#1323): set by `get -o url`, which needs those
+    /// objects in the store and waits for them only. The rest stay for the next command.
+    pub returned_uploads_only: bool,
 }
 
 impl ResolvedConfig {
@@ -1198,6 +1202,7 @@ pub fn resolve_with(
                 memory_budget,
                 ledger: None,
                 check_store: false,
+                returned_uploads_only: false,
             });
         }
         Some(other) => {
@@ -1316,6 +1321,7 @@ pub fn resolve_with(
         memory_budget,
         ledger: None,
         check_store: false,
+        returned_uploads_only: false,
     })
 }
 

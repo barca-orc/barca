@@ -147,12 +147,49 @@ pub async fn retryable(
     Ok(uploads)
 }
 
-/// [`retryable`], and each of them made `run`'s to upload, in one transaction (#1323): the
-/// row says the upload is in flight ([`IN_FLIGHT`]) by `run`, so while `run` is alive no
-/// other command on this machine uploads the same object, and when it is killed the next
-/// command takes them. What `run` already owns is returned unchanged. The run settles each
-/// with what the store answered, or with why it stopped ([`settle`]).
-pub async fn claim(db_path: &str, run: &str) -> Result<Vec<PendingUpload>, BarcaError> {
+/// The `error` of a result whose earlier copy a run uploaded after another run had computed
+/// the result again (#1323): the two uploads went to one store location from two runs, and
+/// the store may hold the earlier bytes. The row is the next command's to upload, from the
+/// file this machine has now.
+pub const REPLACED: &str = "another run computed this result again while its earlier copy was being uploaded; the store may hold the earlier copy";
+
+/// This host's pending uploads that a run alive on this machine holds ([`claim`], or a step
+/// it computed and is still uploading), with that run: what [`retryable`] leaves out.
+pub async fn held(db_path: &str) -> Result<Vec<(PendingUpload, String)>, BarcaError> {
+    if !std::path::Path::new(db_path).exists() {
+        return Ok(Vec::new());
+    }
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    let uploads = read(&conn, &barca_model::process::local_host()).await?;
+    if !uploads
+        .iter()
+        .any(|u| u.error.as_deref() == Some(IN_FLIGHT))
+    {
+        return Ok(Vec::new());
+    }
+    let alive = db::runs_alive_here(&conn, db_path).await;
+    Ok(uploads
+        .into_iter()
+        .filter(|u| u.error.as_deref() == Some(IN_FLIGHT))
+        .filter_map(|u| {
+            let run = u.run_id.clone().filter(|run| alive.contains(run))?;
+            Some((u, run))
+        })
+        .collect())
+}
+
+/// The ones of [`retryable`] that `take` accepts, each made `run`'s to upload, in one
+/// transaction (#1323): the row says the upload is in flight ([`IN_FLIGHT`]) by `run`, so
+/// while `run` is alive no other run on this machine uploads the same pending result, and
+/// when it is killed the next command takes them. The ones `take` refuses are left as they
+/// are, for the next command. What `run` already owns is returned unchanged. The run settles
+/// each with what the store answered, or with why it stopped ([`settle`]).
+pub async fn claim(
+    db_path: &str,
+    run: &str,
+    take: impl Fn(&PendingUpload) -> bool,
+) -> Result<Vec<PendingUpload>, BarcaError> {
     if !std::path::Path::new(db_path).exists() {
         return Ok(Vec::new());
     }
@@ -175,6 +212,7 @@ pub async fn claim(db_path: &str, run: &str) -> Result<Vec<PendingUpload>, Barca
                     || !u.run_id.as_ref().is_some_and(|run| alive.contains(run))
             });
         }
+        uploads.retain(&take);
         for u in &uploads {
             db::uploads::claim(&conn, &u.store_path, run, IN_FLIGHT)
                 .await
@@ -203,7 +241,10 @@ pub async fn record(db_path: &str, uploads: &[PendingUpload]) -> Result<(), Barc
             .await
             .map_err(failed("recording"))?;
         for u in uploads {
-            insert.run(u, &host).await.map_err(failed("recording"))?;
+            insert
+                .run(u, &host, IN_FLIGHT)
+                .await
+                .map_err(failed("recording"))?;
         }
         Ok(())
     })
@@ -230,10 +271,27 @@ pub async fn is_pending(conn: &Connection, store_path: &str) -> bool {
     !matches!(rows.next().await, Ok(None))
 }
 
-/// What a retry found for one pending upload.
+/// What became of one pending upload.
+#[derive(Debug, Clone)]
 pub enum Settled {
-    /// Uploaded; the SHA-256 of the bytes the store received, when the helper reported it.
+    /// The store confirmed a step the run computed; the SHA-256 of the bytes the store
+    /// received, when the helper reported it. A row marked [`REPLACED`] meanwhile is kept:
+    /// another run's earlier copy went to the same location beside this one.
     Uploaded(Option<String>),
+    /// The store confirmed the upload `run` took from an earlier run ([`claim`]), as it was
+    /// when taken. It is cleared, and its digest recorded, only if the row is still that
+    /// run's claim. Otherwise another run computed the result again since: what was uploaded
+    /// is the earlier copy, so nothing is recorded as uploaded and the row is kept, or put
+    /// back, as [`REPLACED`] for the next command.
+    Retried {
+        run: String,
+        upload: Box<PendingUpload>,
+        sha256: Option<String>,
+    },
+    /// `run` stops answering for an upload it took without an answer from the store (it was
+    /// cancelled, or it failed and does not wait): the row, if still that run's claim, says
+    /// why.
+    Released { run: String, error: String },
     /// Failed again, with this error.
     Failed(String),
     /// Nothing left to upload (the local file is gone): forgotten. The row stays recorded;
@@ -241,16 +299,22 @@ pub enum Settled {
     Dropped,
 }
 
-/// Apply the outcome of a retry, by store location.
-pub async fn settle(db_path: &str, outcomes: &[(String, Settled)]) -> Result<(), BarcaError> {
+/// Apply what became of pending uploads, by store location. Returns the locations of the
+/// [`Settled::Retried`] ones that were not recorded as uploaded, because another run had
+/// computed the result again ([`REPLACED`]).
+pub async fn settle(
+    db_path: &str,
+    outcomes: &[(String, Settled)],
+) -> Result<Vec<String>, BarcaError> {
     if outcomes.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let _g = db::db_guard().await;
     let (_db, conn) = db::open_conn(db_path).await?;
     if !has_table(&conn).await? {
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let host = barca_model::process::local_host();
     // One commit, and each statement prepared once: a run settles one receipt per artifact,
     // and a commit for each of the two statements of a receipt was 21 s of the end of a run of
     // 40,000 small artifacts (#1192).
@@ -258,14 +322,18 @@ pub async fn settle(db_path: &str, outcomes: &[(String, Settled)]) -> Result<(),
         let mut delete = db::uploads::Forget::prepare(&conn)
             .await
             .map_err(failed("clearing an upload"))?;
+        let mut confirm = db::uploads::ForgetUnless::prepare(&conn)
+            .await
+            .map_err(failed("clearing an upload"))?;
+        let mut replaced = Vec::new();
         let mut digest = db::materializations::UploadDigest::prepare(&conn)
             .await
             .map_err(failed("recording an upload's digest"))?;
         for (store_path, outcome) in outcomes {
             match outcome {
                 Settled::Uploaded(sha256) => {
-                    delete
-                        .run(store_path)
+                    confirm
+                        .run(store_path, REPLACED)
                         .await
                         .map_err(failed("clearing an upload"))?;
                     if let Some(sha256) = sha256 {
@@ -274,6 +342,40 @@ pub async fn settle(db_path: &str, outcomes: &[(String, Settled)]) -> Result<(),
                             .await
                             .map_err(failed("recording an upload's digest"))?;
                     }
+                }
+                Settled::Retried {
+                    run,
+                    upload,
+                    sha256,
+                } => {
+                    let mine = db::uploads::forget_claimed(&conn, store_path, run, IN_FLIGHT)
+                        .await
+                        .map_err(failed("clearing an upload"))?;
+                    if mine > 0 {
+                        if let Some(sha256) = sha256 {
+                            digest
+                                .run(store_path, sha256)
+                                .await
+                                .map_err(failed("recording an upload's digest"))?;
+                        }
+                    } else {
+                        let kept = PendingUpload {
+                            error: Some(REPLACED.to_string()),
+                            ..(**upload).clone()
+                        };
+                        db::uploads::RecordPending::prepare(&conn)
+                            .await
+                            .map_err(failed("keeping a replaced upload"))?
+                            .run(&kept, &host, IN_FLIGHT)
+                            .await
+                            .map_err(failed("keeping a replaced upload"))?;
+                        replaced.push(store_path.clone());
+                    }
+                }
+                Settled::Released { run, error } => {
+                    db::uploads::release_claimed(&conn, store_path, run, IN_FLIGHT, error)
+                        .await
+                        .map_err(failed("releasing an upload"))?;
                 }
                 Settled::Failed(error) => {
                     db::uploads::record_failed_retry(&conn, store_path, error)
@@ -288,7 +390,7 @@ pub async fn settle(db_path: &str, outcomes: &[(String, Settled)]) -> Result<(),
                 }
             }
         }
-        Ok(())
+        Ok(replaced)
     })
     .await
 }
@@ -361,7 +463,7 @@ mod tests {
     async fn a_claim_marks_the_uploads_in_flight_by_the_run_and_keeps_what_was_recorded() {
         let dir = tempfile::tempdir().unwrap();
         let path = fresh(&dir, "m.db").await;
-        assert!(claim(&path, "r2").await.unwrap().is_empty());
+        assert!(claim(&path, "r2", |_| true).await.unwrap().is_empty());
         record(
             &path,
             &[
@@ -371,7 +473,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let taken = claim(&path, "r2").await.unwrap();
+        let taken = claim(&path, "r2", |_| true).await.unwrap();
         // Returned as they were recorded: the error that left them pending is the caller's.
         assert_eq!(
             taken
@@ -392,9 +494,9 @@ mod tests {
             "{rows:?}"
         );
         // The same run again (a requeue) gets its own back.
-        assert_eq!(claim(&path, "r2").await.unwrap().len(), 2);
+        assert_eq!(claim(&path, "r2", |_| true).await.unwrap().len(), 2);
         // `r2` has no `running` row, so it is not alive: another run takes them over.
-        assert_eq!(claim(&path, "r3").await.unwrap().len(), 2);
+        assert_eq!(claim(&path, "r3", |_| true).await.unwrap().len(), 2);
         // A run that is alive keeps them from every other.
         {
             let (_db, conn) = db::open_conn(&path).await.unwrap();
@@ -409,9 +511,211 @@ mod tests {
             .await
             .unwrap();
         }
-        assert!(claim(&path, "r4").await.unwrap().is_empty());
+        assert!(claim(&path, "r4", |_| true).await.unwrap().is_empty());
         assert!(retryable(&path, None).await.unwrap().is_empty());
-        assert_eq!(claim(&path, "r3").await.unwrap().len(), 2);
+        assert_eq!(claim(&path, "r3", |_| true).await.unwrap().len(), 2);
+    }
+
+    async fn alive(path: &str, run: &str) {
+        let (_db, conn) = db::open_conn(path).await.unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, command, files, status, pid, host) \
+             VALUES (?1, 'get', '[]', 'running', ?2, ?3)",
+            libsql::params![
+                run,
+                std::process::id() as i64,
+                barca_model::process::local_host()
+            ],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn attempts(path: &str, store: &str) -> i64 {
+        let (_db, conn) = db::open_conn(path).await.unwrap();
+        let mut rows = conn
+            .query(
+                "SELECT attempts FROM pending_uploads WHERE store_path = ?1",
+                [store],
+            )
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    /// #1323: a command that needs some objects takes those and leaves the rest retryable,
+    /// and the ones a run alive here holds are listed with that run.
+    #[tokio::test]
+    async fn a_claim_takes_only_what_it_is_asked_for_and_held_names_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh(&dir, "m.db").await;
+        record(
+            &path,
+            &[
+                upload("s/a/h.json", "p.py:a"),
+                upload("s/b/h.json", "p.py:b"),
+            ],
+        )
+        .await
+        .unwrap();
+        alive(&path, "r2").await;
+        let taken = claim(&path, "r2", |u| u.node_id == "p.py:a").await.unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].node_id, "p.py:a");
+        let left = retryable(&path, None).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            (left[0].node_id.as_str(), left[0].error.as_deref()),
+            ("p.py:b", Some("denied"))
+        );
+        let held = held(&path).await.unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            (held[0].0.node_id.as_str(), held[0].1.as_str()),
+            ("p.py:a", "r2")
+        );
+    }
+
+    /// #1323: the store's confirmation of an upload a run took clears the pending upload only
+    /// if it is still that run's. When another run computed the result again meanwhile, what
+    /// was confirmed is the earlier copy: nothing is recorded as uploaded, and the upload is
+    /// kept, or put back, for the next command. That run's own confirmation does not clear it.
+    #[tokio::test]
+    async fn a_retried_upload_another_run_replaced_is_not_recorded_as_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh(&dir, "m.db").await;
+        let at = "s/a/h.json".to_string();
+        record(&path, &[upload(&at, "p.py:a")]).await.unwrap();
+        alive(&path, "x").await;
+        let taken = claim(&path, "x", |_| true).await.unwrap();
+        let retried = |sha: &str| Settled::Retried {
+            run: "x".to_string(),
+            upload: Box::new(taken[0].clone()),
+            sha256: Some(sha.to_string()),
+        };
+        // Run `y` computes the same location and its upload is confirmed first: no row.
+        let computed = PendingUpload {
+            run_id: Some("y".to_string()),
+            error: Some(IN_FLIGHT.to_string()),
+            ..upload(&at, "p.py:a")
+        };
+        record(&path, std::slice::from_ref(&computed))
+            .await
+            .unwrap();
+        settle(&path, &[(at.clone(), Settled::Uploaded(None))])
+            .await
+            .unwrap();
+        assert!(list(&path).await.unwrap().is_empty());
+        let replaced = settle(&path, &[(at.clone(), retried("old"))])
+            .await
+            .unwrap();
+        assert_eq!(replaced, std::slice::from_ref(&at));
+        let rows = list(&path).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].error.as_deref(), Some(REPLACED));
+        assert_eq!(rows[0].local_path, "/local/p.py:a.json");
+        // The next command may take it.
+        assert_eq!(retryable(&path, None).await.unwrap().len(), 1);
+
+        // The other order: `y` is still uploading when `x`'s earlier copy is confirmed. The
+        // row is kept as replaced, and `y`'s own confirmation does not clear it.
+        record(&path, std::slice::from_ref(&computed))
+            .await
+            .unwrap();
+        let replaced = settle(&path, &[(at.clone(), retried("old"))])
+            .await
+            .unwrap();
+        assert_eq!(replaced, std::slice::from_ref(&at));
+        settle(&path, &[(at.clone(), Settled::Uploaded(None))])
+            .await
+            .unwrap();
+        let rows = list(&path).await.unwrap();
+        assert_eq!(rows[0].error.as_deref(), Some(REPLACED));
+
+        // Taken again and confirmed with nothing in between: cleared.
+        let again = claim(&path, "z", |_| true).await.unwrap();
+        let replaced = settle(
+            &path,
+            &[(
+                at.clone(),
+                Settled::Retried {
+                    run: "z".to_string(),
+                    upload: Box::new(again[0].clone()),
+                    sha256: None,
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        assert!(replaced.is_empty());
+        assert!(list(&path).await.unwrap().is_empty());
+    }
+
+    /// One attempt per upload that was answered or abandoned: queueing an upload (a row
+    /// recorded as in flight) and taking one over count nothing.
+    #[tokio::test]
+    async fn an_upload_queued_or_taken_is_not_an_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh(&dir, "m.db").await;
+        let at = "s/a/h.json";
+        let in_flight = PendingUpload {
+            error: Some(IN_FLIGHT.to_string()),
+            ..upload(at, "p.py:a")
+        };
+        record(&path, std::slice::from_ref(&in_flight))
+            .await
+            .unwrap();
+        assert_eq!(attempts(&path, at).await, 0);
+        record(&path, &[upload(at, "p.py:a")]).await.unwrap();
+        assert_eq!(attempts(&path, at).await, 1);
+        // A run takes it, computes it again and is cancelled: the row is recorded as queued
+        // (twice: by the recorder and by the end of the run), then with why it stopped.
+        alive(&path, "r").await;
+        claim(&path, "r", |_| true).await.unwrap();
+        record(&path, std::slice::from_ref(&in_flight))
+            .await
+            .unwrap();
+        record(&path, std::slice::from_ref(&in_flight))
+            .await
+            .unwrap();
+        record(&path, &[upload(at, "p.py:a")]).await.unwrap();
+        assert_eq!(attempts(&path, at).await, 2);
+        // A run takes it and is cancelled before the store answers.
+        claim(&path, "r", |_| true).await.unwrap();
+        settle(
+            &path,
+            &[(
+                at.to_string(),
+                Settled::Released {
+                    run: "r".to_string(),
+                    error: "cancelled".to_string(),
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts(&path, at).await, 3);
+        assert_eq!(
+            list(&path).await.unwrap()[0].error.as_deref(),
+            Some("cancelled")
+        );
+        // Not a row another run holds.
+        settle(
+            &path,
+            &[(
+                at.to_string(),
+                Settled::Released {
+                    run: "other".to_string(),
+                    error: "not mine".to_string(),
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            list(&path).await.unwrap()[0].error.as_deref(),
+            Some("cancelled")
+        );
     }
 
     #[tokio::test]

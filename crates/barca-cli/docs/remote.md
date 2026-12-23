@@ -192,7 +192,7 @@ of it, including what a backup contains, the cadence settings and a server's bac
   fetch a step waits for or of an upload of the run; they share the connection to the store
   with the run's transfers. The small ones go with the run's small uploads, in the order they
   were queued, so a backlog of them is ahead of the run's own small uploads. Two uploads to
-  the same store location are sent one after the other, in the order queued.
+  the same store location by one run are sent one after the other, in the order queued.
 - How a file is uploaded: to S3, a file of 10 MiB or more goes as a multipart upload of 5 to
   50 MiB parts, 10 at a time (a file up to 500 MiB goes in one round of parts); a smaller one
   is one request. To Azure, a file over 64 MiB goes as 4 MiB blocks, 64 at a time, and a
@@ -288,25 +288,50 @@ the run, as it does for the run's own uploads:
 ```
 
 The run that takes them holds them until it ends: a second command started meanwhile on this
-machine leaves them alone and uploads nothing twice, and so does a second run of a server. If
-the run is cancelled (Ctrl-C, a server's drain timeout) the ones the store had not confirmed
-stay pending (`[barca] warning: 2 pending results from an earlier run still not uploaded to
-<store> (0 uploaded): the run was cancelled before the upload was confirmed; ...`), and if it
-is killed outright the next command takes them. Each attempt is bounded by `transfer_timeout`;
-the wait as a whole is not, so a run that takes a large backlog over a slow link ends only
-when the backlog is uploaded or has failed. Its steps and results are not held back by that;
-its status stays `running`, and on a server a scheduled tick of a node it covers is skipped
-until it ends.
+machine leaves them alone, and so does a second run of a server, so the same pending result is
+uploaded by one run at a time. If the run is cancelled (Ctrl-C, a server's drain timeout) the
+ones the store had not confirmed stay pending (`[barca] warning: 2 pending results from an
+earlier run still not uploaded to <store> (0 uploaded): the run was cancelled before the upload
+was confirmed; ...`), and if it is killed outright the next command takes them. A run whose
+step failed does not wait for them either: it waits for its own uploads, leaves the earlier
+results the store has not answered for pending with the same warning (`...: the run failed and
+did not wait for the upload to be confirmed; ...`), and exits 1. Each attempt is bounded by
+`transfer_timeout`; the wait as a whole is not, so a run that takes a large backlog over a slow
+link and whose steps succeed ends only when the backlog is uploaded or has failed. Its steps
+and results are not held back by that; its status stays `running`, and on a server a scheduled
+tick of a node it covers is skipped until it ends.
+
+A pending row counts one attempt for each upload the store answered or the run abandoned
+(`attempts` in `.barca/metadata.db`); queueing an upload and taking one over count nothing.
+
+Two runs can still upload to the same store location at once when the second computes a
+result again while the first is uploading the pending copy of it: a `--refresh`, or a step
+whose output is not a function of its inputs. The run that took the pending copy checks, when
+the store confirms it, that the pending upload is still its own. If another run has recorded
+the result since, it does not count the result as uploaded and keeps the upload pending:
+`[barca] warning: 1 pending result (pipeline.py:reading) was computed again by another run
+while this one uploaded the earlier copy: the store may hold the earlier copy; it is kept
+pending and the next command that uses the store uploads the current file`. Until then
+`barca status` shows the node `unsynced` and the run JSON has it in `uploads`; the next command
+that opens the store uploads the file this machine has. (Run on a directory store with the
+first run's copy held before its rename: the store held the earlier bytes, and the next `get`
+replaced them.)
 
 A command that needs an object in the store waits for that object only, each attempt within
 `transfer_timeout`, and says so: `[barca] uploading 1 pending result to <store> from an earlier
 run`, then `[barca] still waiting for pending uploads to <store> (15s): ...` on the progress
-interval. There are two: `barca get -o url` uploads its target's pending results before
-signing, and a `get` or `run` with a server configured (`barca docs server-mode`) uploads the
-pending results of the nodes it plans before its steps are decided, because the server's
-ledger decides its cache hits and reports a result only once its object is in the store. One
-that a run alive on this machine is uploading is left to that run, and reads as not in the
-store until it is.
+interval. There are two. `barca get -o url` takes the pending results of the node it returns,
+uploads them before its steps and signs them; it takes no other pending result, so the rest
+stay pending for the next command (they are in the run JSON's `uploads`, and its dry run
+counts only the ones it would take). A `get` or `run` with a server configured (`barca docs server-mode`)
+uploads the pending results of the nodes it plans before its steps are decided, because the
+server's ledger decides its cache hits and reports a result only once its object is in the
+store. A pending result that a run alive on this machine holds is that run's until it ends,
+also when its upload has already failed there: `get -o url` of it is exit 3, `the result of
+pipeline.py:total is not in the store yet: run <id>, still running on this machine, has its
+upload`, and says to retry when that run has ended. A result whose upload fails in the
+`-o url` command's own run is uploaded again before signing, outside a run: a run that starts
+at that moment may take the same pending result and upload the same file too.
 
 A step is recorded when it is computed, not when its upload is confirmed (0.49.0, #1006).
 While a run goes on, each step that finished is in the metadata database at its store

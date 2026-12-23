@@ -689,11 +689,49 @@ async fn upload_progress_counts_the_answers_since_the_last_drain() {
             queued: 2,
             bytes: 2,
             queued_bytes: 5,
+            answered_bytes: 5,
         }
     );
+    // Every upload has its answer, one of them a failure: none is left, and no bytes. The
+    // end-of-run line read `waiting for confirmation of 0 (3 B)` from confirmed bytes.
+    assert_eq!(reader.read().unanswered(), (0, 0));
     // A new drain starts from nothing.
     assert_eq!(c.upload_progress_reader().read(), UploadProgress::default());
     within(c.shutdown()).await;
+}
+
+/// #1323: a run that failed stops waiting for the earlier runs' uploads that have no answer.
+/// The drain then waits for the others only, an upload already answered is still reported,
+/// and the progress counts what is waited for.
+#[tokio::test]
+async fn uploads_left_unanswered_are_not_waited_for() {
+    let fx = Fixture::new();
+    let mut c = fx.client().await;
+    let held = fx.write_local("hold/h.json", b"4444");
+    let done = fx.write_local("done/h.json", b"1");
+    let own = fx.write_local("own/h.json", b"22");
+    let (tx, confirmed) = oneshot::channel();
+    c.upload_earlier("earlier-held", &held, Box::new(|_| {}))
+        .unwrap();
+    c.upload_earlier(
+        "earlier-done",
+        &done,
+        Box::new(move |_| tx.send(()).unwrap()),
+    )
+    .unwrap();
+    c.upload("own", &own).unwrap();
+    within(confirmed).await.unwrap();
+    let left = c.leave_unanswered(|key| key.starts_with("earlier-"));
+    assert_eq!(left, ["earlier-held"]);
+    let queued = c.upload_progress_reader().read();
+    assert_eq!((queued.queued, queued.queued_bytes), (2, 3));
+    let report = within(c.drain()).await;
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!((report.transferred, report.bytes), (2, 3));
+    // The held one is the helper's until it is stopped.
+    let (unconfirmed, _) = within(c.abort()).await;
+    assert!(unconfirmed.is_empty(), "{unconfirmed:?}");
+    assert!(!fx.store.join("hold/h.json").exists());
 }
 
 /// A helper that is started and never used must not outlive the launch: a command that

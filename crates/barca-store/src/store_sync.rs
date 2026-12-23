@@ -106,6 +106,9 @@ pub struct StoreSync {
     /// (#1323). Queued when the run starts and collected with the run's own uploads when it
     /// ends; the key is also the upload's key in the transfer client.
     pub earlier: HashMap<String, EarlierUpload>,
+    /// Set when the run stopped waiting for some of `earlier` (it failed, #1323): the
+    /// helper may still hold them, and is stopped at the end of the run, not waited for.
+    pub left_earlier: bool,
 }
 
 /// What to check when the artifact store fails its check (after "Nothing ran." at startup).
@@ -141,6 +144,7 @@ impl StoreSync {
             unchanged_observations: 0,
             check_before_fetching: None,
             earlier: HashMap::new(),
+            left_earlier: false,
         }
     }
 

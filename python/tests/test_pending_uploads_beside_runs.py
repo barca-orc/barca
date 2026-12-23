@@ -67,6 +67,11 @@ def reading() -> dict:
     return {"read": Path("reading.txt").read_text()}
 
 
+@asset(inputs={"other": other})
+def boom(other: dict) -> dict:
+    raise RuntimeError("boom")
+
+
 @asset()
 def waits() -> dict:
     Path("waits.started").write_text("")
@@ -77,13 +82,27 @@ def waits() -> dict:
 """
 
 
-def env(store: Path, hold: Path | None = None) -> dict[str, str]:
+def env(
+    store: Path, hold: Path | None = None, point: str = "put", stall: bool = True
+) -> dict[str, str]:
     e = clean_env(BARCA_POOL_SIZE="2", BARCA_REMOTE_URI=str(store))
     if hold is not None:
         e["PYTHONPATH"] = HOLD_SHIM + os.pathsep + e.get("PYTHONPATH", "")
-        e["BARCA_TEST_HOLD"] = f"put:{hold}"
-        e["BARCA_TEST_STALL"] = "1"
+        e["BARCA_TEST_HOLD"] = f"{point}:{hold}"
+        if stall:
+            e["BARCA_TEST_STALL"] = "1"
     return e
+
+
+def upload_rows(root: Path) -> dict[str, tuple[str, int]]:
+    """node -> (error, attempts) of every pending upload."""
+    with snapshot(root) as db:
+        return {
+            n.rsplit(":", 1)[1]: (error, attempts)
+            for n, error, attempts in db.execute(
+                "select node_id, error, attempts from pending_uploads"
+            )
+        }
 
 
 def pending(root: Path) -> list[str]:
@@ -129,13 +148,13 @@ class Started:
     """A `barca` command running in the background, its stderr in a file the test can read
     while it runs."""
 
-    def __init__(self, root: Path, store: Path, hold: Path, *args: str):
+    def __init__(self, root: Path, store: Path, hold: Path, *args: str, **held):
         self.err_path = root.parent / "command.err"
         with self.err_path.open("w") as err:
             self.proc = subprocess.Popen(
                 [_find_binary(), *args],
                 cwd=root,
-                env=env(store, hold),
+                env=env(store, hold, **held),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=err,
@@ -364,3 +383,176 @@ def test_a_result_computed_again_while_its_earlier_upload_is_in_flight_ends_up_i
     status = barca(root, "status", "pipeline.py", "--json", env=env(store))
     states = {n["name"]: n["cache"]["state"] for n in json.loads(status.stdout)["nodes"]}
     assert states["reading"] == "cached", states
+
+
+def test_a_failed_run_does_not_wait_for_the_earlier_results(project):
+    """A step of the run fails. The run reports that without waiting for an earlier run's
+    upload the store has not answered: it waits for its own upload, leaves the unanswered
+    earlier one pending as a cancelled run does, and the next command uploads it."""
+    root, store, artifacts, hold = project
+    # Only the first upload to arrive is held: one of the two earlier results. The other,
+    # and the upload of the step this run computes before it fails, go through.
+    run = Started(root, store, hold, "get", "boom", "pipeline.py", "--json", stall=False)
+    try:
+        wait_until((hold / "put.started").exists, "an earlier upload to start", proc=None)
+        wait_until(
+            lambda: run.proc.poll() is not None,
+            "the failed run to end while an earlier upload is held",
+            timeout=60,
+        )
+        code = run.proc.returncode
+        err = run.stderr
+        assert code == 1, err
+        # Its own upload was waited for; one earlier result was confirmed, one was left.
+        assert "other" in stored(artifacts), err
+        assert len(stored(artifacts)) == 2, stored(artifacts)
+        (left,) = pending(root)
+        assert left in ("numbers", "total")
+        warned = lines(err, "1 pending result from an earlier run still not uploaded")
+        assert len(warned) == 1, err
+        assert "(1 uploaded): the run failed and did not wait" in warned[0], err
+        assert not lines(err, "[barca] warning: 1 result not uploaded"), err
+        error, attempts = upload_rows(root)[left]
+        assert error == "the run failed and did not wait for the upload to be confirmed"
+    finally:
+        (hold / "release").write_text("")
+        run.finish()
+
+    again = barca(root, "get", "other", "pipeline.py", "--json", env=env(store), timeout=SERVE)
+    assert again.returncode == 0, again.stderr
+    assert json.loads(again.stdout)["steps_executed"] == 0
+    assert lines(again.stderr, "uploading 1 pending result "), again.stderr
+    assert stored(artifacts) == ["numbers", "other", "total"]
+    assert pending(root) == []
+    assert (root / "other.runs").read_text() == "x"
+
+
+def test_an_earlier_copy_uploaded_after_another_run_computed_the_result_is_not_recorded(
+    project,
+):
+    """Run X takes the pending upload of `reading` ("old") and its copy into the store is
+    held before the rename. Run Y computes `reading` again ("new"), uploads it and ends.
+    X's copy then lands over Y's. X does not record that as an upload of the result: the
+    upload stays pending, `barca status` shows the node unsynced, and the next command
+    uploads the file this machine has, which is Y's."""
+    root, store, artifacts, hold = project
+    (root / "reading.txt").write_text("old")
+    artifacts.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        left = barca(root, "get", "reading", "pipeline.py", "--json", env=env(store))
+    finally:
+        artifacts.chmod(stat.S_IRWXU)
+    assert left.returncode == 0, left.stderr
+    assert pending(root) == ["numbers", "reading", "total"]
+
+    def in_store() -> list[dict]:
+        return [
+            json.loads(p.read_text())
+            for p in artifacts.rglob("*.json")
+            if p.parent.parent.name.endswith("reading")
+        ]
+
+    x = Started(root, store, hold, "get", "other", "pipeline.py", "--json", point="copied")
+    try:
+        # X's three earlier copies and its own are written beside their places, not renamed.
+        wait_until(
+            lambda: "waiting for confirmation of" in x.stderr
+            and (hold / "copied.pids").exists()
+            and len((hold / "copied.pids").read_text().split()) >= 4,
+            "run X to hold its copies before the rename",
+            proc=x.proc,
+        )
+        assert in_store() == []
+        (root / "reading.txt").write_text("new")
+        y = barca(
+            root,
+            "get",
+            "reading",
+            "pipeline.py",
+            "--json",
+            "--refresh",
+            "reading",
+            env=env(store),
+            timeout=SERVE,
+        )
+        assert y.returncode == 0, y.stderr
+        assert "uploads" not in json.loads(y.stdout), y.stdout
+        assert in_store() == [{"read": "new"}]
+    finally:
+        (hold / "release").write_text("")
+        code, out = x.finish()
+    err = x.stderr
+    assert code == 0, err
+    # The store holds the earlier copy: X's rename came last.
+    assert in_store() == [{"read": "old"}]
+    # X says so, counts two uploaded results and not three, and the upload is pending.
+    assert lines(err, "[barca] uploaded 2 pending results"), err
+    replaced = lines(err, "computed again by another run")
+    assert len(replaced) == 1 and "pipeline.py:reading" in replaced[0], err
+    assert pending(root) == ["reading"]
+    assert json.loads(out)["uploads"]["pending"] == 1, out
+    status = barca(root, "status", "pipeline.py", "--json", env=env(store))
+    states = {n["name"]: n["cache"]["state"] for n in json.loads(status.stdout)["nodes"]}
+    assert states["reading"] == "unsynced", states
+
+    # The next command uploads this machine's file, and the store holds what was computed last.
+    again = barca(root, "get", "other", "pipeline.py", "--json", env=env(store), timeout=SERVE)
+    assert again.returncode == 0, again.stderr
+    assert lines(again.stderr, "[barca] uploaded 1 pending result"), again.stderr
+    assert in_store() == [{"read": "new"}]
+    assert pending(root) == []
+    status = barca(root, "status", "pipeline.py", "--json", env=env(store))
+    states = {n["name"]: n["cache"]["state"] for n in json.loads(status.stdout)["nodes"]}
+    assert states["reading"] == "cached", states
+
+
+def test_the_dry_run_counts_the_pending_results_the_run_would_take(project):
+    """While a run holds the earlier results, another command would take none of them: its
+    dry run reports none. Before and after, it reports both."""
+    root, store, artifacts, hold = project
+
+    def reported() -> int:
+        dry = barca(root, "get", "other", "pipeline.py", "--dry-run", "--json", env=env(store))
+        assert dry.returncode == 0, dry.stderr
+        return json.loads(dry.stdout).get("uploads", {}).get("pending", 0)
+
+    assert reported() == 2
+    run = Started(root, store, hold, "get", "another", "pipeline.py", "--json")
+    try:
+        wait_until(
+            lambda: "waiting for confirmation of" in run.stderr,
+            "the end of the run to wait for the uploads",
+            proc=run.proc,
+        )
+        assert reported() == 0
+        run.proc.send_signal(signal.SIGINT)
+        assert run.proc.wait(timeout=SERVE) == 130, run.stderr
+    finally:
+        (hold / "release").write_text("")
+        run.finish()
+    assert reported() == 3
+
+
+def test_a_cancelled_cycle_counts_one_attempt(project):
+    """A run takes the pending upload of `numbers`, computes `numbers` again and is
+    cancelled before the store answers: one more attempt on the row, not three."""
+    root, store, artifacts, hold = project
+    before = upload_rows(root)["numbers"][1]
+    assert before == 1, upload_rows(root)
+    run = Started(
+        root, store, hold, "get", "numbers", "pipeline.py", "--json", "--refresh", "numbers"
+    )
+    try:
+        wait_until(
+            lambda: "waiting for confirmation of" in run.stderr,
+            "the end of the run to wait for the uploads",
+            proc=run.proc,
+        )
+        run.proc.send_signal(signal.SIGINT)
+        assert run.proc.wait(timeout=SERVE) == 130, run.stderr
+    finally:
+        (hold / "release").write_text("")
+        run.finish()
+    rows = upload_rows(root)
+    assert rows["numbers"][1] == before + 1, rows
+    assert rows["total"][1] == before + 1, rows
