@@ -158,7 +158,7 @@ reads the recorded pause then, in place of its own (paused through its own
 not paused). A `--read-only`
 server holds the lock too but no queue, so a writer started beside one resumes as usual; a
 `--read-only` server that did not get the lock at startup never takes it. A `--read-only`
-server of barca 0.63.4 or earlier does not say in the lock that it is read-only, so a writer
+server of barca 0.63.5 or earlier does not say in the lock that it is read-only, so a writer
 beside it waits as it does beside a writing server, and resumes the queue when that server
 exits.
 

@@ -33,6 +33,7 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
   `interrupted`, the queued runs start in order, and each holds back its node's catch-up and
   ticks only until it has run. A resumed run that does not end still holds the runs queued
   behind it, as any run does with `--max-runs 1`.
+
 ## 0.63.5 (2026-12-23)
 
 ### Bug Fixes
