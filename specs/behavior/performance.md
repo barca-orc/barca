@@ -85,6 +85,8 @@ about half a minute and the cold one about a quarter. The reference measurements
 | Prediction over many keys (#656): the same project after the code of the last asset is edited, `barca status --json` and `barca get --dry-run --json` by a new process each: both report every key of the edited asset as one that would run, and neither holds the keys (`dry run: decided (N keys held, W windows, H run hashes after a window)` in `BARCA_TRACE_TIMING`'s output: the steps registered one by one, and the windows the keys were decided in) | counted: at most 16 held, at least 1 window, both reads | 1 held (the sensor) and 16 windows in both; 0.57.0 held 40,001 |
 | Same two reads, the fresh command’s measured RSS high-water mark | <65,536 KiB | 24,916-27,036 KiB (`status`) and 39,872-42,396 KiB (dry run) over three runs of the check, `fast` and release builds (2026-12-05, load 24-45); 0.57.0: 86,324 and 109,060 KiB |
 | Same two reads, the backstop: wall time | <3,000 ms | 199-454 ms; 0.57.0: 229-384 ms |
+| Key view after the same edit (#656): `barca status scored --overview --json` by a new process counts every key as stale, and the prediction does not hold the keys (the same trace line) | counted: at most 16 held, at least 1 window | 1 held and 16 windows; 0.63.1 held 40,001 in no window |
+| Same read, the fresh command's measured RSS high-water mark | <81,920 KiB | 60,048-64,272 KiB over two runs of the check, release build on an Apple M4 Max laptop (2026-12-23, load 15-20); 0.63.1: 99,568 KiB. Not measured on the machine of the rows above |
 | Cold run over many keys (the `incremental_dag` pipeline: two keyed steps in calls of 1,000 keys and one step that reads them all), 4 workers, from scratch at 5,000 and at 50,000 keys: what the coordinator's peak grows by between the two, per step the larger run has more of | <3.8 KiB a step | 3.03-3.17 KiB (2026-12-04, `release` build, load 7); 4.62-4.76 KiB on 0.56.0 |
 | Same cold run at 50,000 keys: the rows of the metadata database that the size check after the run (under its limit) and the pack pass after it hold at once (`most rows held N` on their `BARCA_TRACE_TIMING` lines) | counted: at most 20,000 each | 20,000 and 16,383 (2026-12-23); 0.63.1 read every row in the check (100,001) and every loose row of an asset in the pass (50,000) |
 
@@ -475,11 +477,31 @@ Conformance: `snapshot_retains_chosen_versions_and_removes_its_scratch`,
 `a_prediction_retry_keeps_its_captured_pin_policy`,
 `python/tests/test_predict_pin_windows.py`, and `python/tests/test_partition_pins.py`.
 
+A caller that is handed the keys is decided by window too: a node's key views
+(`barca status NODE --grid`, `--keys`, `--overview` and `--key`, and the server's
+`GET /assets/{name}/partitions/grid`, `/keys`, `/overview` and `/key`) and the views of
+`barca sql` and `POST /sql/query`. Once every window is decided, the prediction lists the
+display ids of each windowed node's keys and of the keys that would run, read back from the
+source index and the run-membership bitmap. The lists are what these callers are handed:
+about 0.1 KB a key, against the 1.9 to 3.4 KB a key the step, run hashes and cached output
+were while every key was held. What such a caller builds from the lists still grows with
+the keys: a key view keeps a state and the latest attempt of every key of the node's chain.
+At 200,000 keys an asset (two chained assets, 400,000 partition keys),
+`barca status NODE --overview --json` peaks at 339 to 359 MiB where it peaked at 799 to 904 MiB,
+and takes 7.8 to 9.3 s of user CPU where it took 4.5 to 5.7 s: deciding by window and listing
+the keys costs time. These callers also write the prediction's scratch file under the temp
+directory, as a dry run does, and fail (exit 3) when it has no room; a read that is killed
+leaves the file behind
+([measurements](../../benchmarks/RESULTS.md#key-views-and-the-servers-routes-at-200000-keys-2026-12-23)).
+Conformance: `python/tests/test_predict_listed_windows.py` compares these reads with the
+prediction holding every key after code edits, key-set changes, a failed key and deleted
+result files, over `partitions_from`, literal, compound, empty, repeated and unusual keys,
+a `Manual` node and a pinned key, from the CLI and from a server.
+
 The prediction holds every key, as before:
 
 - where the key strategy cannot represent the plan;
-- where the caller is handed the keys: the partitions grid (`GET /assets/{name}/partitions`
-  outside the compact read), `barca sql`'s membership, `barca get --cached`;
+- where the caller is handed the run hashes: `barca get --cached`;
 - when a window meets an unsupported decision, the prediction starts again holding every
   key and reports the same.
 
@@ -490,10 +512,16 @@ nothing is expanded there; that is the behavior before this change too.
 The two predictions are compared on one project by `python/tests/test_predict_windows.py`
 (`BARCA_TEST_PREDICT_WINDOW`: windows of 1, 2 and 7 keys against every key held, at two pool
 sizes, after code edits, key-set changes, a failed key and deleted result files), and
-`scripts/perf-gate.py` fails a prediction that holds the keys again (Gates, above). Not
-measured: the server's routes on their own (they call the same function as `barca status`),
-a project with a server's ledger, and a heap profile (the machine had no heap profiler; the
-figures are the process's peak resident memory).
+`scripts/perf-gate.py` fails a prediction that holds the keys again (Gates, above). The
+server's routes, a project with a `file://` store and one with a server's ledger were
+measured on 0.63.1 and on the change that lists the keys
+([measurements](../../benchmarks/RESULTS.md#key-views-and-the-servers-routes-at-200000-keys-2026-12-23)):
+none of them holds every key for `status`, a dry run, `GET /state` or `GET /nodes`. A new
+server's own peak at that size is not the prediction's: its first checkpoint packs small
+results ([cache] `pack_small`, on by default), which reads every loose result row of an
+asset and took 346 to 415 MiB at 200,000 keys an asset, against 29 to 52 MiB with packing
+off. Not measured: an object store other than `file://`, the ledger above 20,000 keys an
+asset, and a heap profile (the figures are the process's peak resident memory).
 
 ### Cold runs over many keys
 
