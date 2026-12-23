@@ -1,6 +1,6 @@
 """A pipeline file with `from m import *` keeps its own nodes, or says why not (#1345).
 
-Up to 0.63.3 a star import written after `from barca import asset` made every decorated
+Up to 0.63.4 a star import written after `from barca import asset` made every decorated
 function below it disappear with no message, unless the imported module set a literal
 `__all__`: barca could not tell whether the star import had bound `asset` again, and left
 the functions out. Now it reads what the star import binds from the module's source
@@ -447,7 +447,7 @@ def test_a_star_import_in_a_block_of_a_module_that_binds_the_name(tmp_path, bloc
 def test_a_star_import_in_a_block_of_a_module_that_does_not_bind_the_name(tmp_path, block, module):
     """A module that binds no decorator of the file, or only barca's own under the same
     names, changes nothing whether the block runs or not. One that cannot be read is the
-    error of any unreadable star import: up to 0.63.3 the file's nodes were left out in
+    error of any unreadable star import: up to 0.63.4 the file's nodes were left out in
     silence under both idioms."""
     b = {
         "a helper": HELPER,

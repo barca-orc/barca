@@ -97,7 +97,7 @@ is not followed: a decorator whose name it may bind again is an error naming the
 decorator's line and the star import's line (exit 2). Move the star import above the import
 from barca or import the names by name. This includes the two idioms `try: from shared import
 *` / `except ImportError: pass` and `if TYPE_CHECKING: from shared import *` around such a
-module: up to 0.63.3 the file's decorated functions were left out without a message, and the
+module: up to 0.63.4 the file's decorated functions were left out without a message, and the
 load now stops. An input or group member the file does not define and no readable star
 import binds is an error that names the star imports that could supply it.
 

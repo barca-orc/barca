@@ -152,7 +152,7 @@ def test_noncolliding_project_star_import_preserves_nodes_and_groups(tmp_path):
         ("__all__ = ['task']", ["foo"]),
         ("__all__ = ['a']", ["job"]),
         # Exports barca cannot read without running the module: an error that names the
-        # star import (#1345), where up to 0.63.3 both functions were left out in silence.
+        # star import (#1345), where up to 0.63.4 both functions were left out in silence.
         ("__all__ = ['YEAR']\n__all__.append('asset')", None),
         ("__all__ = ['YEAR']\n__all__ += ['asset']", None),
         ("__all__ = make_exports()", None),

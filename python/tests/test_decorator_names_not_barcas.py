@@ -190,7 +190,7 @@ def test_a_star_import_that_binds_the_name_makes_it_somebody_elses(tmp_path: Pat
 
 def test_a_star_import_that_cannot_be_read_is_an_error_not_a_missing_node(tmp_path: Path) -> None:
     """`celery_shim` is not a project file, so barca cannot tell what `task` is after the
-    star import. It says so, naming both lines (#1345): up to 0.63.3 the function was left
+    star import. It says so, naming both lines (#1345): up to 0.63.4 the function was left
     out with no message, as were the file's own nodes below such an import."""
     proc = listed(tmp_path, CASES["star_import_after"][0])
     assert proc.returncode == 2, proc.stdout

@@ -736,6 +736,21 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             break;
         }
     }
+    // Keys were registered for preparation and the loop ended without handing them over,
+    // with nothing that stops a run: reporting success would leave them unrun in silence
+    // (#1342).
+    if !keyed.is_empty()
+        && stop_at.is_none()
+        && session.state.phase_error.is_none()
+        && session.state.step_failure.is_none()
+        && !session.started.cancel.is_cancelled()
+    {
+        session.state.phase_error = Some(format!(
+            "internal error: the keys of {} were never prepared to run; this is a bug in \
+             barca, please report it",
+            keyed.unprepared().join(", ")
+        ));
+    }
     // What following the nodes cost, beside how many were read: a few per node, whatever
     // the number loaded at once (#1237).
     trace_point!(
