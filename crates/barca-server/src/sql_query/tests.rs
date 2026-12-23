@@ -82,7 +82,16 @@ async fn ask(state: &AppState, query: &str) -> Result<SqlAnswer, (u16, Value)> {
 /// Whether the Python the tests run has DuckDB: without it (a checkout whose environment
 /// has no `sql` extra) only the `503` is checked, here as in `no_duckdb_is_a_503`.
 async fn has_duckdb(state: &AppState) -> bool {
-    match ask(state, "select 1 as one").await {
+    // The first query of a server starts the helper: Python and DuckDB are imported and the
+    // tables loaded, 2 to 3 s on an idle machine and more than a query's 5 s when the whole
+    // workspace's tests run beside it (every test here then failed on this line with a 408).
+    // That is setup, not what a test measures, so it gets a minute; the limit the test set, or
+    // the default, is back before the test asks anything.
+    let limit = state.sql.timeout();
+    state.sql.set_timeout(Duration::from_secs(60));
+    let probe = ask(state, "select 1 as one").await;
+    state.sql.set_timeout(limit);
+    match probe {
         Ok(_) => true,
         Err((503, body)) => {
             assert!(body["error"].as_str().unwrap().contains("duckdb"), "{body}");
@@ -427,15 +436,21 @@ async fn rows_past_the_answer_size_are_refused_not_sent() {
     if !has_duckdb(&state).await {
         return;
     }
+    // This test is about size, not time (`a_query_past_its_time_is_a_408_and_stops` is about
+    // time): a query gets a minute here, so a loaded machine does not turn a refusal that took
+    // seconds into a 408. The wide queries are a terabyte and 30 billion numbers, which no
+    // machine reads to the end in a minute: only a helper that stops at the answer's size
+    // gives the 400 below, however slow the machine. (They were 10,000 rows with a 4 s wall
+    // bound, which a busy machine missed while the helper stopped where it should.)
+    state.sql.set_timeout(Duration::from_secs(60));
     for wide in [
-        "select repeat('x', 100000) as s from range(10000)",
-        "select range(3000) as l from range(10000)",
+        "select repeat('x', 100000) as s from range(10000000)",
+        "select range(3000) as l from range(10000000)",
     ] {
         let body = SqlQuery {
             query: wide.into(),
             limit: Some(MAX_LIMIT),
         };
-        let started = std::time::Instant::now();
         let (status, envelope) = super::query(State(state.clone()), Ok(Json(body)))
             .await
             .unwrap_err()
@@ -448,7 +463,15 @@ async fn rows_past_the_answer_size_are_refused_not_sent() {
             error.contains("4MB") && error.contains("narrower"),
             "{error}"
         );
-        assert!(started.elapsed() < Duration::from_secs(4), "{wide}");
+        // Refused at the row that passed 4 MB (the 42nd of 100 KB, about the 250th list),
+        // not after the limit's 10,000 rows or the query's ten million.
+        let row: usize = error
+            .split("reached at row ")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{error}"));
+        assert!((40..=400).contains(&row), "{wide}: {error}");
     }
     // Under the size, the same rows are answered, and counted to the end.
     let body = SqlQuery {
