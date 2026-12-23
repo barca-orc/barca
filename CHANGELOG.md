@@ -8,6 +8,20 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- The check of `.barca/`'s size after a command, and the pack pass after it, no longer hold
+  every row of the metadata database (#655). Under the cache limit the first check of a day
+  counts the rows 20,000 at a time, and a pack pass reads 16,384 rows of an asset's keys at a
+  time. Measured on macOS arm64 with 4 workers: the peak of a first `barca get` went from 492
+  to 365-393 MiB at 50,000 keys and from 1,401 to 811-900 MiB at 200,000, and that of the
+  commands after it, once the results had settled and each packs for five seconds, from
+  385-398 to 106-166 MiB at 200,000 keys. Memory during the run itself is unchanged and
+  still grows with the keys. Each page of a pack pass closes its own pack files, so an
+  asset read in several pages ends in more, smaller packs (34 where it was 26 for 100,000
+  results), and a pass that finds nothing settled reads every page before it says so
+  (about 1.1 s where it took 0.7 s for 100,000 rows).
+
 ## 0.63.1 (2026-12-09)
 
 ### Bug Fixes
