@@ -84,7 +84,8 @@ impl StepKeyed {
 /// What a `partitions_from` source returned.
 #[derive(Debug, PartialEq)]
 pub enum SourceKeys {
-    /// A list: its values are the keys (strings, and numbers in their JSON form).
+    /// A list: its values are the keys (strings, and numbers in their JSON form), each once,
+    /// at its first position.
     List(Vec<String>),
     /// A dict: its keys in artifact order, and each key's value hash.
     Keyed(Vec<String>, HashMap<String, String>),
@@ -121,14 +122,17 @@ pub fn read_source(text: &str) -> Result<SourceKeys, String> {
         Some(b'[') => {
             let values: Vec<Value> =
                 serde_json::from_str(text).map_err(|e| format!("its JSON cannot be read: {e}"))?;
+            // A key the list repeats is one key, at its first position (#1342).
+            let mut seen = std::collections::HashSet::new();
             Ok(SourceKeys::List(
                 values
-                    .iter()
+                    .into_iter()
                     .filter_map(|v| match v {
-                        Value::String(s) => Some(s.clone()),
+                        Value::String(s) => Some(s),
                         Value::Number(n) => Some(n.to_string()),
                         _ => None,
                     })
+                    .filter(|key| seen.insert(key.clone()))
                     .collect(),
             ))
         }
@@ -252,9 +256,10 @@ where
 }
 
 /// [`read_source`], held as [`SourceDigests`]: the same keys in the same order, the same value
-/// hashes and the same errors. A dict that repeats a key keeps both entries here
+/// hashes and the same errors. A source that repeats a key keeps both entries here
 /// ([`SourceDigests::has_repeated_key`] tells), where [`read_source`] keeps the first position
-/// and the last value.
+/// (and, of a dict, the last value). A reader that decides keys from this form removes the
+/// repeats itself, as `barca_store::source_index` does.
 pub fn read_source_digests(text: &str) -> Result<SourceDigests, String> {
     read_source_digests_from_reader(std::io::Cursor::new(text))
 }
@@ -397,6 +402,16 @@ mod tests {
         );
     }
 
+    /// A key the list repeats is one key, at its first position (#1342). `1` and `"1"` are
+    /// the same key: a number is a key in its JSON form.
+    #[test]
+    fn a_list_gives_a_repeated_key_once_at_its_first_position() {
+        assert_eq!(
+            read_source(r#"["b", "a", "b", 1, "1", "a", "c"]"#).unwrap(),
+            SourceKeys::List(vec!["b".into(), "a".into(), "1".into(), "c".into()])
+        );
+    }
+
     #[test]
     fn a_dict_preserves_its_key_order_and_one_hash_per_value() {
         let (keys, hashes) = keyed(r#"{"r2": "b", "r1": "a", "r3": "a"}"#);
@@ -507,7 +522,11 @@ mod tests {
             let keys: Vec<&str> = (0..compact.len()).map(|i| compact.key(i)).collect();
             match read_source(text).unwrap() {
                 SourceKeys::List(expected) => {
-                    assert_eq!(keys, expected, "{text}");
+                    // The compact form keeps a list's repeats; `read_source` drops them.
+                    let mut seen = std::collections::HashSet::new();
+                    let once: Vec<&str> =
+                        keys.iter().copied().filter(|k| seen.insert(*k)).collect();
+                    assert_eq!(once, expected, "{text}");
                     assert!(!compact.is_keyed());
                     assert_eq!(compact.value_hash(0), None);
                 }

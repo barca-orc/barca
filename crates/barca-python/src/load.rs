@@ -886,6 +886,7 @@ fn resolve_dynamic_partitions(
             continue;
         }
         for (dim, values) in resolved {
+            let values = barca_model::model::PartitionValue::distinct(values);
             node.partitions
                 .insert(dim, barca_model::model::PartitionSpec::Static { values });
         }

@@ -238,15 +238,20 @@ impl<'de> Visitor<'de> for Scan<'_> {
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Read, S::Error> {
         let mut result = Read::default();
         let mut digest = Sha256::new();
+        // A key the list repeats is one key, at its first position (#1342), as
+        // `keyed::read_source` has it. The set holds 16 bytes of each key's SHA-256, not
+        // the key, so a long list of long keys is not held twice.
+        let mut seen: HashSet<[u8; 16]> = HashSet::new();
         while let Some(value) = seq.next_element::<Value>()? {
-            match value {
-                Value::String(key) => {
-                    self.key(&key, &mut result, &mut digest);
-                }
-                Value::Number(key) => {
-                    self.key(&key.to_string(), &mut result, &mut digest);
-                }
-                _ => {}
+            let key = match value {
+                Value::String(key) => key,
+                Value::Number(key) => key.to_string(),
+                _ => continue,
+            };
+            let mut id = [0u8; 16];
+            id.copy_from_slice(&Sha256::digest(key.as_bytes())[..16]);
+            if seen.insert(id) {
+                self.key(&key, &mut result, &mut digest);
             }
         }
         result.membership_hash = crate::hash::hex(&digest.finalize());
@@ -345,6 +350,24 @@ mod tests {
         );
         mismatched["changed_order"] = serde_json::json!(["z", "z"]);
         assert!(Source::observed("unused", &"b".repeat(64), &mismatched).is_err());
+    }
+    /// A list's repeated key is counted, listed and hashed once (#1342), so the count is the
+    /// number of keys `keyed::read_source` gives and the membership is that of the list
+    /// without its repeats.
+    #[test]
+    fn a_lists_repeated_key_is_one_member() {
+        let (repeated, hash) = artifact(r#"["b", "a", "b", 1, "1", null, "a"]"#);
+        let source = Source::read(repeated.path().to_str().unwrap(), &hash).unwrap();
+        assert_eq!(source.count, 3);
+        assert_eq!(source.keys().unwrap(), ["b", "a", "1"]);
+        let selected = HashSet::from(["b".to_string()]);
+        let crate::keyed::SourceKeys::List(keys) = source.project(&selected).unwrap() else {
+            panic!("a list source");
+        };
+        assert_eq!(keys, ["b"]);
+        let (distinct, hash) = artifact(r#"["b", "a", "1"]"#);
+        let once = Source::read(distinct.path().to_str().unwrap(), &hash).unwrap();
+        assert_eq!(source.membership_hash, once.membership_hash);
     }
     #[test]
     fn selected_reads_keep_canonical_json_fingerprints() {

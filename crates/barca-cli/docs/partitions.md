@@ -85,6 +85,18 @@ def summary(all_sales: list[dict]) -> dict:
   and its consumer failed with `TypeError: ... missing 2 required positional arguments`.
 - A source that returns an empty list or dict has no keys: its `partitions_from` consumers
   run nothing, and a `collect` over them receives an empty list.
+- A key that a list repeats is one key, at its first position: a source that returns
+  `["b", "a", "b"]`, and `partitions(["b", "a", "b"])`, declare the keys `b` and `a`, in that
+  order, and a number and its text are the same key (`[1, "1"]` is the key `1`). The step
+  runs once for it, with or without `batch=`, and every count (`total`, `--keys`, a
+  `collect`) has it once. The source's own output is not changed: a step that reads it as an
+  ordinary input receives the list as returned. A source computed by 0.63.3 or earlier
+  keeps its recorded count with the repeats in what `barca get` prints for the nodes below it,
+  until the source is computed again (`--refresh` of the source; nothing below it reruns).
+  A key list submitted to a server (`POST /dynamic`) that repeats a key is refused, not read
+  once. (Up to 0.63.3 a node without `batch=` ran
+  the key once for each repeat, and a batched node below one hung, panicked or ended
+  `success` with keys unrun.)
 - `collect(upstream)` inside `inputs=` aggregates all partitions of `upstream` into one list,
   sorted by key as text (`a`, `b`, `c`; `10` before `9`), whatever order the keys were declared
   or computed in.
