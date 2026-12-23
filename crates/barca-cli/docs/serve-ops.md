@@ -150,10 +150,14 @@ server says so once for the run on stderr (`could not record its finished steps`
 error). When the writes have failed for 5 s, counted from the start of the first that failed (the
 time a connection waits for a locked database), the computing run stops holding the steps other
 runs wait for: each waiting run computes the step itself, and the server says that once for the
-run too (`has not recorded its finished steps for 5 s`). The 5 s is not configurable. A write that
-waits for a lock takes up to 5 s to fail, so the waiting run starts the step within about 11 s of
-the first failed write at the latest. The computing run goes on, and still records the step if a
-later write succeeds; the step was then computed twice. The same happens when the computing run
+run too (`has not recorded its finished steps for 5 s`, or the longer time it took). The 5 s is
+not configurable. A write takes time to fail: up to 5 s when another connection holds the
+database, so the waiting run then starts the step within about 11 s of the first failed write;
+up to 60 s when another barca process holds the database's file lock (`.barca/metadata.db.lock`),
+and the server's writers wait for it in turn, so with that lock held throughout a first step
+was released after 60 s and a second after 180 s. The computing run goes on, and still records
+the step if a later write succeeds; the step was then computed once by each run that needed
+it. The same happens when the computing run
 ends without having recorded the step (its last write failed): the waiting run computes it.
 
 ```bash

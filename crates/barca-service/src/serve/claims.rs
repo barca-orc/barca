@@ -47,10 +47,14 @@
 //! step the other waits for): the recorder writes the row within about half a second, or its
 //! writes fail and, 5 s after the first that failed began (`HANDOFF_PATIENCE` in
 //! `barca_run::persist`), each further failed write ends the run's reported claims that have
-//! a run waiting. A write is tried every half second and fails within the 5 s a connection
-//! waits on the database's locks, so a reported claim with a waiter ends within about 11 s of
-//! the first failed write when no row can be written, and a reported claim without one ends
-//! with its row or its run.
+//! a run waiting. A write is tried every half second and every wait under it ends: the 5 s a
+//! connection waits on SQLite's locks, and before that up to 60 s on the database's file lock
+//! (`DB_FILE_LOCK_WAIT` in `barca_db::db`) when another barca process holds it, which the
+//! server's writers wait for in turn. So a reported claim with a waiter ends within about
+//! 11 s of the first failed write when no row can be written and the file lock is free, a
+//! minute or more per writer ahead of it when it is not (measured with the lock held
+//! throughout: 60 s for a first step, 180 s for a second), and a reported claim without a
+//! waiter ends with its row or its run.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;

@@ -86,7 +86,10 @@ pub(crate) struct BackupCheckpoints {
 /// out for that long fails once and has used the whole of it, so the steps are released as
 /// it fails; a write refused at once (a full disk, a read-only file) is tried again every
 /// [`RECORD_INTERVAL`] and the steps are released by the first try that fails 5 s or more
-/// after the first began. Shorter, and a database another process holds for a few seconds has
+/// after the first began. A write that waits on the database's file lock
+/// (`barca_db::db::DB_FILE_LOCK_WAIT`, 60 s) before it fails has used more than the bound and
+/// releases as it fails, so the bound is on failing, not on how long one write takes to
+/// fail. Shorter, and a database another process holds for a few seconds has
 /// the waiting runs compute what was about to be given to them; without a bound, two runs
 /// that each wait for a step the other reported never end while no row can be written.
 const HANDOFF_PATIENCE: std::time::Duration = barca_db::db::BUSY_WAIT;

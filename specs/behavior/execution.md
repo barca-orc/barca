@@ -601,7 +601,8 @@ database (by the owner's recorder, within about half a second of the worker's re
 owner's last write as its run ends), not when the worker reports it; until then the claim stays
 held, so a run that starts between the report and the row waits on it too. The hold is bounded:
 when the owner's recorder has failed to write its rows for 5 s, counted from the start of the
-first write that failed (the time a connection waits on the database's locks), that failed write
+first write that failed (the time a connection waits on SQLite's locks; a write that first waits
+for the database's file lock, held by another barca process, takes up to 60 s to fail), that failed write
 and each one after it end the owner's claims on reported steps that a run is waiting for, without
 a result, and the server says so once for the run on stderr; a reported step nobody waits for
 stays claimed for the row that may still be written. Two runs that each reported a step the other
