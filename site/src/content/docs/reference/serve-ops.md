@@ -138,14 +138,45 @@ is not held back by a resumed run of the same node; it starts beside it.
 The recorded queue is a dead server's only when no server holds the environment. A server
 started beside a live one on the same project (it cannot take `.barca/serve.lock`) resumes
 none of the queued runs and interrupts none of the running ones, and prints
-`[barca] warning: another server holds this environment (...)`. A `--read-only` server holds
-the lock too but no queue, so a writer started beside one resumes as usual.
+`[barca] warning: another server holds this environment (...)`. It then tries for the lock
+every 2 seconds. When the holder exits, drained or killed, it takes the lock, prints
+`[barca] the server that held this environment has exited; this server holds it now and takes
+over the run queue it left`, and does what a server started at that moment does, once: a run
+the holder was executing when it was killed is recorded `interrupted` and not started again,
+a run its drain put back and the runs it left queued are resumed in their order behind this
+server's own queued runs, and the lines are those of a startup (`resuming N queued runs`).
+The runs this server accepted itself are left as they are. Its scheduler has run since it
+started, so there is no catch-up: the ticks of a resumed run's node are skipped until it has
+run, as after a restart. When several servers wait, one takes the lock and the others go on
+waiting for it. A draining server takes nothing over. The server that took over does not
+open the project socket ([Server Mode: a Shared Ledger and --server](/reference/server-mode/)); it is reached by its URL. A `--read-only`
+server holds the lock too but no queue, so a writer started beside one resumes as usual; a
+`--read-only` server that did not get the lock at startup never takes it. A `--read-only`
+server of barca 0.63.3 or earlier does not say in the lock that it is read-only, so a writer
+beside it waits as it does beside a writing server, and resumes the queue when that server
+exits.
+
+When `serve.lock` cannot be opened or locked for another reason (seen with a file of mode
+`000`), the server prints `[barca] warning: could not take
+.barca/serve.lock (...)`, resumes the recorded queue as a server alone does and does not try
+again: a second server in the project is then not detected, and `barca state restore` and
+`barca state reset` do not see this one.
+
+A killed server's workers are not stopped with it. A worker goes on with the step it was
+executing until that step returns, and only then finds its server gone and exits. The run is
+recorded `interrupted` meanwhile, so its node is not in flight: a catch-up run or a tick of
+the same node, on the next server or on the one that takes over, can execute beside the dead
+run's last step, and a task's side effects then happen twice, at the same time. Seen with a
+task that takes 25 s and fires every 5 s: the server was killed 3 s into the step, its worker
+finished the step 22 s later, and the run of the next tick started on the second server 2 s
+after the kill and ran beside it for 20 s (#1352). Stop a server with SIGTERM and give it its drain
+("Stopping the server" below) where that matters.
 
 Two writing servers on one project remain unsupported. Each schedules and queues on its own. A
 queue row does not record which server accepted it, so only the lock holder's queue is left
-alone: a server started after the holder exited takes over every row, those of a second writer
-still running included, and so does one started while a `--read-only` server holds the lock.
-Run the second server `--read-only`.
+alone: a server that takes the lock, as it starts or when the holder exits, takes over every
+row but its own, those of another writer still running included, and so does one started
+while a `--read-only` server holds the lock. Run the second server `--read-only`.
 
 Each requeue preserves the stopped execution, its logs, step evidence and stop reason under
 a linked attempt ID. `barca history RUN_ID --json` exposes `previous_attempts` (each with
