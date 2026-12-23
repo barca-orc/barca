@@ -111,6 +111,16 @@ time. Original-ID history and logs discover earlier executions, and local log fo
 across requeues instead of reporting a terminal interruption. Each execution's outcome stays
 separate; logical run counts exclude archived executions. Conformance: `test_serve_queue.py`.
 
+The recorded queue belongs to a predecessor only when no server holds the environment's
+`serve.lock`. The lock goes with its holder's process, so a server that cannot take it has a
+live server beside it: it resumes no queued run and terminates no running record, and says so
+at startup (#1324). A `--read-only` holder has no queue and does not count. A resumed run is
+in flight for its node until it has run; a predecessor's record terminated at startup is not.
+Queue rows do not record which server accepted them, so this protects the lock holder's queue
+only: a server started after the holder exited, or while a `--read-only` server holds the
+lock, takes every row, a second writing server's included. Two writing servers on one
+environment remain unsupported. Conformance: `python/tests/test_serve_dead_server.py`.
+
 Startup reconciles interrupted work before admitting new work, recovering assets while
 leaving tasks interrupted and avoiding duplicate surviving workers. One-off execution exits
 and cleans its owned workers/connections when finished; a pre-existing server remains running.

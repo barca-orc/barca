@@ -228,8 +228,15 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
     }
 
     // `barca state restore` refuses to replace the database under a running server.
-    let _serve_lock =
-        barca_service::backup::ServeLock::acquire(&config.resolved, &format!("http://{addr}"));
+    // A `--read-only` server says so: it holds no run queue, so a writer started beside it
+    // still resumes its predecessor's ([`live_holder`]).
+    let _serve_lock = barca_service::backup::ServeLock::acquire(
+        &config.resolved,
+        &format!(
+            "http://{addr}{}",
+            if read_only { READ_ONLY_HOLDER } else { "" }
+        ),
+    );
     // The project socket belongs to the server that holds the environment: a second server
     // on it (a read-only one beside a writer) leaves the first one's alone.
     let mut project_socket = match &_serve_lock {
@@ -260,10 +267,23 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
         if std::path::Path::new(&state.config.resolved.db_path).exists() {
             state.record_writer().await.map_err(ServeError::Metadata)?;
         }
-        runs::resume_at_startup(&state)
-            .await
-            .map_err(ServeError::Metadata)?;
-        runs::dispatch(&state);
+        // The queue the metadata DB records is a dead predecessor's only when no server
+        // holds the environment. One that does is alive: the queued runs are its to start
+        // and the running ones are executing there (#1324).
+        match live_holder(_serve_lock.is_some(), &state.config.resolved) {
+            Some(holder) => barca_service::errln!(
+                "[barca] warning: another server holds this environment ({holder}); the run \
+                 queue is its own, so this server resumes none of its queued runs and \
+                 interrupts none of its running ones. Run one writing server per project; start a \
+                 second one with --read-only"
+            ),
+            None => {
+                runs::resume_at_startup(&state)
+                    .await
+                    .map_err(ServeError::Metadata)?;
+                runs::dispatch(&state);
+            }
+        }
     }
 
     // Routine timers and served-run ends share the configured backup policy (RFC-0015).
@@ -421,6 +441,28 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
         telemetry.finish().await;
     }
     Ok(stopped)
+}
+
+/// How a `--read-only` server ends what it writes in `serve.lock`.
+const READ_ONLY_HOLDER: &str = " (read-only)";
+
+/// The writing server that holds this environment's `serve.lock`, when this one could not
+/// take it (`locked` is whether it did): that server is alive, since the lock goes with its
+/// process, and the run queue the metadata DB records is the one it is working through.
+/// `None` when this server holds the lock, when nobody does (the file could not be created
+/// or locked), or when a `--read-only` server does, which runs nothing: the recorded queue is
+/// then a predecessor's that has exited.
+fn live_holder(locked: bool, cfg: &barca_service::config::ResolvedConfig) -> Option<String> {
+    if locked {
+        return None;
+    }
+    barca_service::backup::ServeLock::holder(cfg).filter(|holder| writes(holder))
+}
+
+/// Whether the server that wrote `holder` in `serve.lock` holds a run queue: any but a
+/// `--read-only` one.
+fn writes(holder: &str) -> bool {
+    !holder.trim_end().ends_with(READ_ONLY_HOLDER)
 }
 
 /// Set up (writer, when the file exists) or check (read-only) the metadata DB, and print the startup line naming it
@@ -1009,6 +1051,17 @@ impl StopSignals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_writing_holder_of_the_lock_owns_the_recorded_queue() {
+        // What `ServeLock::acquire` writes for each kind of server.
+        assert!(writes("barca serve, pid 7 on host, http://127.0.0.1:8274"));
+        assert!(!writes(&format!(
+            "barca serve, pid 7 on host, http://127.0.0.1:8274{READ_ONLY_HOLDER}"
+        )));
+        // A holder whose file could not be read is named only `barca serve`: it may write.
+        assert!(writes("barca serve"));
+    }
 
     #[test]
     fn the_stop_budget_shrinks_with_a_short_drain_timeout() {

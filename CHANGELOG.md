@@ -8,6 +8,23 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **A `barca serve` started beside a live server on the same project no longer takes that
+  server's run queue for a dead predecessor's (#1324).** A server reads the queue the
+  metadata DB records when it starts: the queued runs are resumed and a run recorded as
+  executing is ended `interrupted`. It did so whether or not the server that wrote the queue
+  was still running, so a second server recorded the first one's executing run `interrupted`
+  and started its queued runs a second time. The queue is now a predecessor's only when no
+  server holds `.barca/serve.lock`; otherwise the new server resumes and interrupts nothing
+  and prints `[barca] warning: another server holds this environment (...)`. A `--read-only`
+  server holds the lock and no queue, so a writer started beside one resumes as before. Two writing
+  servers on one project remain unsupported (`barca docs serve-ops`). The restart after a
+  killed server is unchanged and now tested with one run slot: the run that was executing is
+  `interrupted`, the queued runs start in order, and each holds back its node's catch-up and
+  ticks only until it has run. A resumed run that does not end still holds the runs queued
+  behind it, as any run does with `--max-runs 1`.
+
 ## 0.63.3 (2026-12-23)
 
 ### Bug Fixes

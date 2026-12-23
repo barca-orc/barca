@@ -126,6 +126,27 @@ killed drains in a row is recorded as interrupted, so a run that keeps its serve
 cannot loop. The predecessor's queue ownership is authoritative: recovery records an
 existing running row as interrupted even when its PID or host cannot be checked.
 
+A resumed run counts as in flight for its node until it has run, so the catch-up and the ticks
+of that node are skipped meanwhile, each with a line naming the resumed run
+([Scheduling With Cron](/scheduling/)). The run the dead server was executing does not: it is `interrupted`
+before the catch-up, which starts a new run of its node when a tick elapsed. With `--max-runs 1`
+the resumed runs start one at a time, so a first run that does not end holds back the nodes of
+every scheduled run queued behind it, as it does without a restart: `barca queue` lists it
+under `running`, `barca cancel RUN_ID` ends it and the next one starts. A run someone asks for
+is not held back by a resumed run of the same node; it starts beside it.
+
+The recorded queue is a dead server's only when no server holds the environment. A server
+started beside a live one on the same project (it cannot take `.barca/serve.lock`) resumes
+none of the queued runs and interrupts none of the running ones, and prints
+`[barca] warning: another server holds this environment (...)`. A `--read-only` server holds
+the lock too but no queue, so a writer started beside one resumes as usual.
+
+Two writing servers on one project remain unsupported. Each schedules and queues on its own. A
+queue row does not record which server accepted it, so only the lock holder's queue is left
+alone: a server started after the holder exited takes over every row, those of a second writer
+still running included, and so does one started while a `--read-only` server holds the lock.
+Run the second server `--read-only`.
+
 Each requeue preserves the stopped execution, its logs, step evidence and stop reason under
 a linked attempt ID. `barca history RUN_ID --json` exposes `previous_attempts` (each with
 `run_id`, `attempt` and `stop_reason`); the UI links those executions from the original run.
