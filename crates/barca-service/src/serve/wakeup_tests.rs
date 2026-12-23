@@ -294,6 +294,32 @@ async fn a_scheduled_step_takes_what_fits_when_it_reaches_the_limit_with_no_othe
     r.stop().await;
 }
 
+/// The run at the front is cancelled while it waits for weight that is not free. Capacity 4: A
+/// holds 2, R's step weighs 3 and is at the front, S's weighs 2 and fits behind it. R takes its
+/// place with it as it ends, and S takes the 2 that are free, with no step ending anywhere.
+#[tokio::test(start_paused = true)]
+async fn a_run_cancelled_at_the_front_lets_the_run_behind_it_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let python = idle_python(dir.path());
+    let capacity = requested_first(4);
+
+    assert!(capacity.try_acquire_as("A", "a", 2, Requested));
+    let r = Run::start(&capacity, "R", Requested, 3, &python);
+    settle().await;
+    let s = Run::start(&capacity, "S", Requested, 2, &python);
+    settle().await;
+    assert_eq!(waiting(&capacity), [r.id.as_str(), s.id.as_str()]);
+
+    r.stop().await;
+    assert!(
+        holds_within(&capacity, &s.id, 2, Duration::from_secs(1)).await,
+        "the run ahead of S is gone and 2 of 4 are free, but S still waits: {:?}",
+        capacity.snapshot()
+    );
+    assert!(waiting(&capacity).is_empty());
+    s.stop().await;
+}
+
 /// `first_come` has no order that depends on time: the same wait changes nothing.
 #[tokio::test(start_paused = true)]
 async fn under_first_come_a_scheduled_step_stays_behind_however_long_it_waits() {
@@ -518,4 +544,62 @@ async fn steps_that_fit_the_memory_budget_together_overlap() {
     assert!(waiting(&capacity).is_empty());
     a.stop().await;
     b.stop().await;
+}
+
+/// The wait limit with a memory budget. Capacity 4, a budget of 10, of which A holds 8 for the
+/// whole test. R's step is estimated at 6: it is at the front and waits for memory. S's is
+/// scheduled and estimated at 2: it fits, and waits its turn behind R. When S's step has waited
+/// the limit it goes ahead of R and takes what fits, with no other event; before that it must
+/// not.
+#[tokio::test(start_paused = true)]
+async fn a_scheduled_step_that_fits_the_memory_left_takes_it_when_it_reaches_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let python = idle_python(dir.path());
+    let capacity = Arc::new(
+        SharedCapacity::with_admission(
+            4,
+            "[server] capacity",
+            Admission::RequestedFirst { max_wait: MAX_WAIT },
+        )
+        .with_memory_budget(10, "[server] memory_budget"),
+    );
+    assert!(
+        capacity
+            .release_and_try_acquire("A", Default::default(), "a", load(1, 8), Origin::Requested)
+            .admitted()
+    );
+    let r = Run::start_with_memory(&capacity, "R", Requested, 1, Some(6), &python);
+    settle().await;
+    let s = Run::start_with_memory(&capacity, "S", Scheduled, 1, Some(2), &python);
+    settle().await;
+    let started = tokio::time::Instant::now();
+    let line = capacity.snapshot().waiting;
+    assert_eq!(
+        line.iter()
+            .map(|w| (w.run_id.as_str(), w.waiting_for))
+            .collect::<Vec<_>>(),
+        [
+            (r.id.as_str(), super::capacity::CapacityWait::Memory),
+            (s.id.as_str(), super::capacity::CapacityWait::Turn),
+        ]
+    );
+
+    tokio::time::advance(MAX_WAIT - Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(held_memory(&capacity, &s.id), 0);
+
+    assert!(
+        holds_within(&capacity, &s.id, 1, Duration::from_secs(600)).await,
+        "S's step fits the memory left and has waited the limit, but S still waits: {:?}",
+        capacity.snapshot()
+    );
+    assert!(
+        started.elapsed() <= MAX_WAIT + Duration::from_secs(1),
+        "S waited {:?}",
+        started.elapsed()
+    );
+    assert_eq!(held_memory(&capacity, &s.id), 2);
+    assert_eq!(waiting(&capacity), [r.id.as_str()]);
+    s.stop().await;
+    r.stop().await;
 }
