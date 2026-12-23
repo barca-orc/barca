@@ -171,9 +171,14 @@ def test_noncolliding_project_star_import_preserves_nodes_and_groups(tmp_path):
         ("YEAR = 2026\ndef asset(fn): return fn", ["job"]),
         ("YEAR = 2026\nclass task: pass", ["foo"]),
         ("import os as asset", ["job"]),
-        ("for task in (): pass", ["foo"]),
-        ("if YEAR := 1:\n    asset = None", ["job"]),
-        ("def install():\n    global task\n    task = None", ["foo"]),
+        ("YEAR = 2026\ntask = None\ndel task", ["foo", "job"]),
+        ("YEAR = 2026\ntask: int", ["foo", "job"]),
+        # A name the module only may bind, depending on what runs: Python keeps barca's
+        # `task` in each of these, so leaving `job` out in silence was wrong. An error that
+        # names the function whose decorator is in doubt.
+        ("for task in (): pass", "job"),
+        ("if YEAR := 1:\n    asset = None", "foo"),
+        ("def install():\n    global task\n    task = None", "job"),
         # A barca export under its own name is the same decorator here.
         ("from barca import asset, task", ["foo", "job"]),
         ("import barca\nfrom barca import asset", ["foo", "job"]),
@@ -194,10 +199,16 @@ def test_star_exports_only_invalidate_affected_bindings(tmp_path, exports, expec
         "@task()\ndef job(): return 2\n"
     )
     result = invoke(tmp_path, "list", "pipeline.py", "--json")
-    if expected is None:
+    if expected is None or isinstance(expected, str):
+        function, line = (
+            ("foo", 3) if expected is None else (expected, {"foo": 3, "job": 5}[expected])
+        )
         assert result.returncode == 2, result.stdout
         error = json.loads(result.stderr.strip().splitlines()[-1])["error"]
-        assert error.startswith("Parse error: pipeline.py:foo (line 3): cannot tell whether"), error
+        assert error.startswith(
+            f"Parse error: pipeline.py:{function} (line {line}): cannot tell whether"
+        ), error
+        assert ("cannot read what it binds" in error) == (expected is None), error
         assert "`from shared import *` (line 2)" in error
         return
     assert result.returncode == 0, result.stderr

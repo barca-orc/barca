@@ -599,9 +599,73 @@ impl PipelineCones<'_> {
         &self,
         import: &ruff_python_ast::StmtImportFrom,
     ) -> Option<crate::decorator_args::StarExports> {
+        use crate::decorator_args::MayBind;
         let name = self.module.star_import_module(import)?;
-        let module = self.modules.module(&name)?;
-        module.star_exports()
+        let Found::Module(module, package_dir, path) = self.modules.find(&name) else {
+            return None;
+        };
+        let mut exports = module.star_exports()?;
+        let label = |path: &Path| {
+            let relative = path.strip_prefix(&self.modules.root).unwrap_or(path);
+            relative.to_string_lossy().replace('\\', "/")
+        };
+        exports.file = label(&path);
+        // A package's submodules are names of the package once they are imported, by this
+        // file or any other, before or after the package's own statements ran: Python binds
+        // `pkg.task` to the module `pkg/task.py`. Which of the two a star import finds is
+        // not in the source, unless the package binds the name to something of its own
+        // either way. The names barca's decorators usually have are looked up through the
+        // source cache, so that such a submodule appearing later is a change of the files
+        // this graph was read from; any other name (an alias of a decorator in the importing
+        // file) is taken from the directory as it is now.
+        if let Some(dir) = package_dir {
+            let usual = ["asset", "sensor", "task", "barca"];
+            let mut submodules: Vec<(String, PathBuf)> = Vec::new();
+            for candidate in usual {
+                match self.modules.find(&format!("{name}.{candidate}")) {
+                    Found::Module(_, _, path) => submodules.push((candidate.to_string(), path)),
+                    Found::Namespace(_) => {
+                        submodules.push((candidate.to_string(), dir.join(candidate)))
+                    }
+                    Found::Missing => {}
+                }
+            }
+            let mut listed: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    let submodule = match path.extension() {
+                        Some(extension) => extension == "py",
+                        None => path.is_dir(),
+                    };
+                    let stem = path.file_stem()?.to_str()?.to_string();
+                    (submodule
+                        && !stem.starts_with('_')
+                        && !usual.contains(&stem.as_str())
+                        && stem.chars().all(|c| c.is_alphanumeric() || c == '_')
+                        && !stem.starts_with(|c: char| c.is_numeric()))
+                    .then_some((stem, path))
+                })
+                .collect();
+            listed.sort();
+            submodules.extend(listed);
+            for (candidate, submodule) in submodules {
+                let bound_here = exports.barca.iter().any(|(n, _)| *n == candidate);
+                if exports.names.contains(&candidate)
+                    || exports.maybe.iter().any(|(n, _)| *n == candidate)
+                    || (exports.literal_all && !bound_here)
+                {
+                    continue;
+                }
+                exports.barca.retain(|(n, _)| *n != candidate);
+                exports
+                    .maybe
+                    .push((candidate, MayBind::Submodule(label(&submodule))));
+            }
+        }
+        Some(exports)
     }
 
     #[cfg(test)]

@@ -116,7 +116,27 @@ mod stamp_tests {
 /// The single selected graph owner for inspection, schedule and execution.
 pub struct LoadedSources {
     stamp: Vec<Option<SourceStamp>>,
+    /// The other project files the graph was loaded from (`Dag::files_read`): among them the
+    /// modules read for a star import of a configured file, whose names decide which of that
+    /// file's functions are nodes (#1345).
+    read: Vec<Option<SourceStamp>>,
     dag: Arc<barca_service::dag::Dag>,
+}
+
+impl LoadedSources {
+    /// True while the graph is what loading would give again: the configured files (`stamp`,
+    /// read now) and the files loading read are as they were.
+    fn in_force(&self, stamp: &[Option<SourceStamp>]) -> bool {
+        self.stamp == stamp && self.read == read_stamp(&self.dag)
+    }
+}
+
+/// The state of each file `dag` was loaded from besides the configured ones.
+fn read_stamp(dag: &barca_service::dag::Dag) -> Vec<Option<SourceStamp>> {
+    dag.files_read
+        .iter()
+        .map(|path| SourceStamp::of(&[path.display().to_string()]))
+        .collect()
 }
 
 /// The loaded graph of one server, and what did not load.
@@ -195,7 +215,7 @@ impl Sources {
         let loaded = self.loaded.try_lock().ok()?;
         loaded
             .as_ref()
-            .map(|current| current.stamp != self.source_stamp())
+            .map(|current| !current.in_force(&self.source_stamp()))
     }
 
     /// Observe the selected graph without refreshing sources or waiting for loading.
@@ -239,7 +259,7 @@ impl Sources {
         let stamp = self.source_stamp();
         if !force
             && let Some(current) = loaded.as_ref()
-            && current.stamp == stamp
+            && current.in_force(&stamp)
             && stamp
                 .iter()
                 .flatten()
@@ -282,6 +302,7 @@ impl Sources {
             let dag = Arc::new(dag);
             *loaded = Some(LoadedSources {
                 stamp: before,
+                read: read_stamp(&dag),
                 dag: dag.clone(),
             });
             return Ok(dag);

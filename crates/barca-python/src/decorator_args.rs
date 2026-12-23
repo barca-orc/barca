@@ -466,10 +466,11 @@ pub struct BarcaNames {
     bound: std::collections::HashSet<String>,
     /// Explicit writes affect the shared module object, regardless of import spelling.
     mutated_exports: std::collections::HashSet<&'static str>,
-    /// Names imported from barca that only a star import barca could not read keeps from
-    /// being barca's: the name, with the export it was imported as and the offset of that
-    /// star import. Filled only when a project resolver was asked ([`Self::with_star_exports`]).
-    shadowed: std::collections::HashMap<String, (&'static str, usize)>,
+    /// Names imported from barca that a later star import may or may not have bound again:
+    /// the name, with the export it was imported as, the offset of that star import and why
+    /// barca cannot tell. Nothing else in the file rebinds them. Filled only when a project
+    /// resolver was asked ([`Self::with_star_exports`]).
+    shadowed: std::collections::HashMap<String, (&'static str, usize, StarDoubt)>,
     /// The star imports that were read, by the offset of their statement.
     stars: std::collections::HashMap<usize, StarExports>,
 }
@@ -483,6 +484,50 @@ pub(crate) struct StarExports {
     /// The names bound to a barca export, with the export (`"module"` for barca itself):
     /// `from barca import asset` in `m` makes `m`'s `asset` barca's.
     pub(crate) barca: Vec<(String, &'static str)>,
+    /// The names `m` may or may not bind, each with where: inside an `if`, a `try` or a loop,
+    /// by a `global` in a function, by a `del`, or as a submodule of the package `m`. Python
+    /// binds such a name only when that code runs, which the source does not say.
+    pub(crate) maybe: Vec<(String, MayBind)>,
+    /// `m` sets a literal `__all__`: a name that is not listed is not bound, whatever else
+    /// has it.
+    pub(crate) literal_all: bool,
+    /// The file of `m`, as an error names it. Filled in by the project resolver.
+    pub(crate) file: String,
+}
+
+/// Where a module may bind a name without the source saying whether it does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MayBind {
+    /// A statement of the module, by its line.
+    Line(usize),
+    /// A submodule or subpackage of the package, by its file or directory: importing it
+    /// binds its name on the package, whoever imports it.
+    Submodule(String),
+}
+
+/// Why barca cannot tell whether a star import bound a name again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StarDoubt {
+    /// What the star import binds could not be read.
+    Unreadable,
+    /// The module (`file`) may bind the name, at `at`.
+    MayBind { file: String, at: MayBind },
+    /// The module (`file`) binds the name, and the star import is inside a block of the
+    /// importing file (`if`, `try`), which may not run.
+    MayNotRun { file: String },
+}
+
+/// A node decorator whose name a later star import may have bound again
+/// ([`BarcaNames::node_decorator_shadowed_by_star`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Shadowed {
+    /// The barca export the decorator would be.
+    pub(crate) export: &'static str,
+    /// The name in doubt, as the file wrote it (`task`, or `barca` for `@barca.task`).
+    pub(crate) name: String,
+    /// The offset of the star import.
+    pub(crate) star: usize,
+    pub(crate) doubt: StarDoubt,
 }
 
 fn exported_names() -> impl Iterator<Item = &'static str> {
@@ -629,90 +674,319 @@ pub(crate) fn literal_star_exports(source: &str) -> Option<Vec<String>> {
 /// underscore, as Python has it. `None` when it cannot be read: a computed or mutated
 /// `__all__`, namespace reflection (`globals()`, `exec`, `setattr`), or a star import of its
 /// own (what that binds is in another module).
+///
+/// A name is bound for certain only by a statement at the top level of the module, outside
+/// any block: a `def`, a `class`, an assignment or an import ([`top_level_bindings`]). A name
+/// that the module only may bind (inside an `if`, a `try` or a loop, by a `global` in a
+/// function, deleted in a block) is in [`StarExports::maybe`]: whether the importing file's
+/// name is still barca's afterwards is not something the source says (#1345).
 pub(crate) fn star_exports(source: &str) -> Option<StarExports> {
     let parsed = ruff_python_parser::parse_module(source).ok()?;
     let body = &parsed.syntax().body;
-    let barca = BarcaNames::of(body);
-    let listed = match literal_star_exports(source) {
-        Some(listed) => listed,
-        None => {
-            struct Unreadable(bool);
-            impl<'a> Visitor<'a> for Unreadable {
-                fn visit_expr(&mut self, expr: &'a Expr) {
-                    let name = match expr {
-                        Expr::Name(n) => Some(n.id.as_str()),
-                        Expr::Attribute(a) => Some(a.attr.as_str()),
-                        _ => None,
-                    };
-                    if name.is_some_and(|n| {
-                        matches!(
-                            n,
-                            "__all__"
-                                | "globals"
-                                | "locals"
-                                | "vars"
-                                | "exec"
-                                | "eval"
-                                | "__builtins__"
-                                | "__dict__"
-                                | "setattr"
-                                | "delattr"
-                        )
-                    }) || matches!(expr, Expr::StringLiteral(s) if s.value.to_str() == "__all__")
-                    {
-                        self.0 = true;
-                    }
-                    visitor::walk_expr(self, expr);
+    let listed = literal_star_exports(source);
+    if listed.is_none() {
+        struct Unreadable(bool);
+        impl<'a> Visitor<'a> for Unreadable {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                let name = match expr {
+                    Expr::Name(n) => Some(n.id.as_str()),
+                    Expr::Attribute(a) => Some(a.attr.as_str()),
+                    _ => None,
+                };
+                if name.is_some_and(|n| {
+                    matches!(
+                        n,
+                        "__all__"
+                            | "globals"
+                            | "locals"
+                            | "vars"
+                            | "exec"
+                            | "eval"
+                            | "__builtins__"
+                            | "__dict__"
+                            | "setattr"
+                            | "delattr"
+                    )
+                }) || matches!(expr, Expr::StringLiteral(s) if s.value.to_str() == "__all__")
+                {
+                    self.0 = true;
                 }
-                fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
-                    let aliases = match stmt {
-                        ast::Stmt::ImportFrom(i) => &i.names[..],
-                        ast::Stmt::Import(i) => &i.names[..],
-                        _ => &[],
-                    };
-                    if aliases.iter().any(|a| {
-                        matches!(
-                            a.name.as_str(),
-                            "*" | "__all__"
-                                | "globals"
-                                | "locals"
-                                | "vars"
-                                | "exec"
-                                | "eval"
-                                | "setattr"
-                                | "delattr"
-                        ) || a.asname.as_ref().is_some_and(|n| n.as_str() == "__all__")
-                    }) {
-                        self.0 = true;
-                    }
-                    visitor::walk_stmt(self, stmt);
+                visitor::walk_expr(self, expr);
+            }
+            fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+                let aliases = match stmt {
+                    ast::Stmt::ImportFrom(i) => &i.names[..],
+                    ast::Stmt::Import(i) => &i.names[..],
+                    _ => &[],
+                };
+                if aliases.iter().any(|a| {
+                    matches!(
+                        a.name.as_str(),
+                        "*" | "__all__"
+                            | "globals"
+                            | "locals"
+                            | "vars"
+                            | "exec"
+                            | "eval"
+                            | "setattr"
+                            | "delattr"
+                    ) || a.asname.as_ref().is_some_and(|n| n.as_str() == "__all__")
+                }) {
+                    self.0 = true;
                 }
+                visitor::walk_stmt(self, stmt);
             }
-            let mut unreadable = Unreadable(false);
-            visitor::walk_body(&mut unreadable, body);
-            // `__all__` bound by a `def`, a `class`, an `except ... as` or a pattern is a name
-            // bound at module scope like any other: `barca.bound` has it.
-            if unreadable.0 || barca.bound.contains("__all__") {
-                return None;
-            }
-            let mut names: Vec<String> = barca
-                .bound
-                .iter()
-                .filter(|name| !name.starts_with('_'))
-                .cloned()
-                .collect();
-            names.sort_unstable();
-            names
         }
+        let mut unreadable = Unreadable(false);
+        visitor::walk_body(&mut unreadable, body);
+        // `__all__` bound by a `def`, a `class`, an `except ... as` or a pattern is a name
+        // bound at module scope like any other.
+        if unreadable.0 || BarcaNames::of(body).bound.contains("__all__") {
+            return None;
+        }
+    }
+    let bindings = top_level_bindings(body);
+    let line_of = |index: usize, name: &str| {
+        let offset = first_binding(&body[index], name);
+        source[..offset.min(source.len())].matches('\n').count() + 1
     };
-    let mut exports = StarExports::default();
-    for name in listed {
-        match barca.proven.get(&name) {
-            Some(export) => exports.barca.push((name, *export)),
-            None => exports.names.push(name),
+    let mut exports = StarExports {
+        literal_all: listed.is_some(),
+        ..StarExports::default()
+    };
+    match listed {
+        // Python takes each listed name from the module, whatever binds it there, and fails
+        // the import for one that is not there: a listed name is bound to something.
+        Some(listed) => {
+            for name in listed {
+                match bindings.get(&name) {
+                    Some(TopLevel::Barca(export)) => exports.barca.push((name, export)),
+                    Some(TopLevel::Maybe(index)) => {
+                        let at = MayBind::Line(line_of(*index, &name));
+                        exports.maybe.push((name, at));
+                    }
+                    Some(TopLevel::Other | TopLevel::Unbound) | None => exports.names.push(name),
+                }
+            }
+        }
+        None => {
+            let mut public: Vec<(&String, &TopLevel)> = bindings
+                .iter()
+                .filter(|(name, _)| !name.starts_with('_'))
+                .collect();
+            public.sort_unstable_by_key(|(name, _)| *name);
+            for (name, binding) in public {
+                match binding {
+                    TopLevel::Barca(export) => exports.barca.push((name.clone(), export)),
+                    TopLevel::Other => exports.names.push(name.clone()),
+                    TopLevel::Maybe(index) => exports
+                        .maybe
+                        .push((name.clone(), MayBind::Line(line_of(*index, name)))),
+                    TopLevel::Unbound => {}
+                }
+            }
         }
     }
     Some(exports)
+}
+
+/// What a module's own statements leave a name bound to once the module has run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopLevel {
+    /// A barca export, imported from barca at the top level (`"module"` for barca itself).
+    Barca(&'static str),
+    /// Something of the module's own: a `def`, a `class`, an assignment, another import.
+    Other,
+    /// Deleted at the top level.
+    Unbound,
+    /// Bound or unbound by code that may not run; the index of the first such statement of
+    /// the module's body.
+    Maybe(usize),
+}
+
+/// The names a module's body binds, each with what it is bound to in the end.
+///
+/// Only a statement at the top level, outside any block, is certain to run: a `def`, a
+/// `class`, an assignment to a plain name, an import, a `del`. The last of them decides the
+/// name. Everything else that may bind a name makes it uncertain, however it is bound before:
+/// a statement inside an `if`, a `try`, a loop or a `with`, a loop variable, an `except ... as`
+/// name, a walrus, a `global` in a function (which may be called at any time), an attribute
+/// assignment (`name.x = ...`), when it comes after the last certain statement, or anywhere
+/// for a function. `name = name` and a bare annotation (`name: int`) bind nothing new.
+fn top_level_bindings(body: &[ast::Stmt]) -> std::collections::HashMap<String, TopLevel> {
+    use ast::Stmt;
+    use std::collections::HashMap;
+
+    /// The plain names an assignment target binds.
+    fn targets<'a>(target: &'a Expr, into: &mut Vec<&'a str>) {
+        match target {
+            Expr::Name(n) => into.push(n.id.as_str()),
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| targets(e, into)),
+            Expr::List(l) => l.elts.iter().for_each(|e| targets(e, into)),
+            Expr::Starred(s) => targets(&s.value, into),
+            _ => {}
+        }
+    }
+    let same_name = |target: &Expr, value: &Expr| matches!((target, value), (Expr::Name(t), Expr::Name(v)) if t.id == v.id);
+
+    let mut last: HashMap<String, TopLevel> = HashMap::new();
+    // The first uncertain statement since the name's last certain one.
+    let mut since: HashMap<String, usize> = HashMap::new();
+    // The first function or class that may bind the name whenever it is called.
+    let mut any_time: HashMap<String, usize> = HashMap::new();
+    for (index, stmt) in body.iter().enumerate() {
+        // `None`: the statement names the name and binds nothing new.
+        let mut certain: Vec<(&str, Option<TopLevel>)> = Vec::new();
+        let mut own_scope = false;
+        match stmt {
+            Stmt::FunctionDef(f) => {
+                certain.push((f.name.as_str(), Some(TopLevel::Other)));
+                own_scope = true;
+            }
+            Stmt::ClassDef(c) => {
+                certain.push((c.name.as_str(), Some(TopLevel::Other)));
+                own_scope = true;
+            }
+            Stmt::Assign(a) => {
+                if let [target] = &a.targets[..]
+                    && same_name(target, &a.value)
+                {
+                    let mut names = Vec::new();
+                    targets(target, &mut names);
+                    certain.extend(names.into_iter().map(|n| (n, None)));
+                } else {
+                    let mut names = Vec::new();
+                    a.targets.iter().for_each(|t| targets(t, &mut names));
+                    certain.extend(names.into_iter().map(|n| (n, Some(TopLevel::Other))));
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                if let Expr::Name(n) = a.target.as_ref() {
+                    let bound = a
+                        .value
+                        .as_deref()
+                        .filter(|value| !same_name(&a.target, value))
+                        .map(|_| TopLevel::Other);
+                    certain.push((n.id.as_str(), bound));
+                }
+            }
+            Stmt::AugAssign(a) => {
+                if let Expr::Name(n) = a.target.as_ref() {
+                    certain.push((n.id.as_str(), Some(TopLevel::Other)));
+                }
+            }
+            Stmt::TypeAlias(t) => {
+                if let Expr::Name(n) = t.name.as_ref() {
+                    certain.push((n.id.as_str(), Some(TopLevel::Other)));
+                }
+            }
+            Stmt::Delete(d) => {
+                for target in &d.targets {
+                    if let Expr::Name(n) = target {
+                        certain.push((n.id.as_str(), Some(TopLevel::Unbound)));
+                    }
+                }
+            }
+            Stmt::Import(imp) => {
+                for alias in &imp.names {
+                    let local = match &alias.asname {
+                        Some(asname) => asname.as_str(),
+                        None => alias.name.as_str().split('.').next().unwrap_or(""),
+                    };
+                    let bound = if alias.name.as_str() == "barca" {
+                        TopLevel::Barca("module")
+                    } else {
+                        TopLevel::Other
+                    };
+                    certain.push((local, Some(bound)));
+                }
+            }
+            Stmt::ImportFrom(imp) => {
+                let from_barca =
+                    imp.level == 0 && imp.module.as_ref().is_some_and(|m| m.as_str() == "barca");
+                for alias in &imp.names {
+                    if alias.name.as_str() == "*" {
+                        continue;
+                    }
+                    let local = alias
+                        .asname
+                        .as_ref()
+                        .map_or(alias.name.as_str(), |n| n.as_str());
+                    let bound = match exported(alias.name.as_str()) {
+                        Some(export) if from_barca => TopLevel::Barca(export),
+                        _ => TopLevel::Other,
+                    };
+                    certain.push((local, Some(bound)));
+                }
+            }
+            _ => {}
+        }
+        // Everything the statement may bind, by the rule a pipeline file's own names are
+        // read with.
+        for name in BarcaNames::of(std::slice::from_ref(stmt)).bound {
+            if certain.iter().any(|(n, _)| *n == name) {
+                continue;
+            }
+            if own_scope {
+                any_time.entry(name).or_insert(index);
+            } else {
+                since.entry(name).or_insert(index);
+            }
+        }
+        for (name, bound) in certain {
+            if let Some(bound) = bound {
+                last.insert(name.to_string(), bound);
+                since.remove(name);
+            }
+        }
+    }
+    for (name, index) in any_time.into_iter().chain(since) {
+        last.entry(name)
+            .and_modify(|bound| match bound {
+                TopLevel::Maybe(first) => *first = (*first).min(index),
+                other => *other = TopLevel::Maybe(index),
+            })
+            .or_insert(TopLevel::Maybe(index));
+    }
+    last
+}
+
+/// The offset of the innermost statement of `stmt` that may bind `name`, the first in source
+/// order; of an `except ... as name` clause when that is what binds it.
+fn first_binding(stmt: &ast::Stmt, name: &str) -> usize {
+    struct First<'n> {
+        name: &'n str,
+        at: Option<usize>,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for First<'_> {
+        fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+            if !self.found
+                && BarcaNames::of(std::slice::from_ref(stmt))
+                    .bound
+                    .contains(self.name)
+            {
+                self.at = Some(stmt.range().start().to_usize());
+                visitor::walk_stmt(self, stmt);
+                self.found = true;
+            }
+        }
+        fn visit_except_handler(&mut self, handler: &'a ast::ExceptHandler) {
+            let ast::ExceptHandler::ExceptHandler(h) = handler;
+            if !self.found && h.name.as_ref().is_some_and(|n| n.as_str() == self.name) {
+                self.at = Some(h.range().start().to_usize());
+                self.found = true;
+            }
+            visitor::walk_except_handler(self, handler);
+        }
+    }
+    let mut first = First {
+        name,
+        at: None,
+        found: false,
+    };
+    first.visit_stmt(stmt);
+    first.at.unwrap_or_else(|| stmt.range().start().to_usize())
 }
 
 impl BarcaNames {
@@ -874,7 +1148,7 @@ impl BarcaNames {
 
     /// A project resolver can prove a star import's finite export set without importing it.
     /// A name that only a star import the resolver could not read keeps from being barca's
-    /// is remembered ([`Self::shadowed_by_star`]), so that the caller can say so instead of
+    /// is remembered ([`Self::node_decorator_shadowed_by_star`]), so that the caller can say so instead of
     /// leaving a decorated function out in silence (#1345).
     pub(crate) fn with_star_exports(
         body: &[ast::Stmt],
@@ -883,38 +1157,36 @@ impl BarcaNames {
         Self::build(body, exports, true)
     }
 
-    /// The export `name` was imported from barca as, and the offset of the star import that
-    /// may have rebound it since: nothing else in the file rebinds it, and barca could not
-    /// read what that star import binds.
-    pub(crate) fn shadowed_by_star(&self, name: &str) -> Option<(&'static str, usize)> {
-        self.shadowed.get(name).copied()
-    }
-
     /// A decorator that would make a node (`@asset`, `@sensor`, `@task`, bare, called or as
-    /// `barca.asset`) but for a star import barca could not read: the export, and the offset
-    /// of that star import.
-    pub(crate) fn node_decorator_shadowed_by_star(
-        &self,
-        decorator: &Expr,
-    ) -> Option<(&'static str, usize)> {
+    /// `barca.asset`) but for a later star import that may have bound its name again: barca
+    /// could not read what the star import binds, or the module only may bind the name.
+    pub(crate) fn node_decorator_shadowed_by_star(&self, decorator: &Expr) -> Option<Shadowed> {
         let callee = match decorator {
             Expr::Call(call) => call.func.as_ref(),
             other => other,
         };
-        let (export, star) = match callee {
-            Expr::Name(name) => self.shadowed_by_star(name.id.as_str())?,
+        let (name, attribute) = match callee {
+            Expr::Name(name) => (name.id.as_str(), None),
             Expr::Attribute(attribute) => {
                 let Expr::Name(module) = attribute.value.as_ref() else {
                     return None;
                 };
-                let ("module", star) = self.shadowed_by_star(module.id.as_str())? else {
-                    return None;
-                };
-                (exported(attribute.attr.as_str())?, star)
+                (module.id.as_str(), Some(attribute.attr.as_str()))
             }
             _ => return None,
         };
-        matches!(export, "asset" | "sensor" | "task").then_some((export, star))
+        let (export, star, doubt) = self.shadowed.get(name)?;
+        let export = match (*export, attribute) {
+            ("module", Some(attribute)) => exported(attribute)?,
+            ("module", None) | (_, Some(_)) => return None,
+            (export, None) => export,
+        };
+        matches!(export, "asset" | "sensor" | "task").then(|| Shadowed {
+            export,
+            name: name.to_string(),
+            star: *star,
+            doubt: doubt.clone(),
+        })
     }
 
     /// What the star import whose statement starts at `offset` binds, when it was read.
@@ -1205,46 +1477,76 @@ impl BarcaNames {
                 Some(read) => {
                     bound.extend(read.names.iter().cloned());
                     bound.extend(read.barca.iter().map(|(name, _)| name.clone()));
+                    bound.extend(read.maybe.iter().map(|(name, _)| name.clone()));
                 }
                 None => bound.extend(exported_names().map(str::to_string)),
             }
         }
-        // A later star import that was read rebinds `name` when it binds it to something
-        // else: a name of its own, or a barca export this file did not take as an import
-        // (the star import is inside a block). One that was not read may rebind any name.
-        let rebinds = |name: &str, at: usize, known: bool| {
-            bindings.foreign_stars.iter().find_map(|(star, exports)| {
+        // What the star imports after a name's import from barca do to it. One that was read
+        // at the top level and binds the name to something of its module's own rebinds it for
+        // certain (`Err`): the name is that module's, as if imported from it by name. One
+        // barca cannot tell about leaves a doubt (`Ok`), the first of them: it was not read,
+        // its module only may bind the name, or it is inside a block and may not run. A star
+        // import that binds the name to the same barca export changes nothing.
+        let after = |name: &str, canonical: &str, at: usize| {
+            let mut doubt = None;
+            for (star, exports) in &bindings.foreign_stars {
                 if *star <= at {
-                    return None;
+                    continue;
                 }
-                match exports {
-                    None => (!known).then_some(*star),
-                    Some(read) => (known
-                        && (read.names.iter().any(|n| n == name)
-                            || (!star_bindings.contains(star)
-                                && read.barca.iter().any(|(n, _)| n == name))))
-                    .then_some(*star),
+                let found = match exports {
+                    None => Some(StarDoubt::Unreadable),
+                    Some(read) => {
+                        let runs = star_bindings.contains(star);
+                        let may_not_run = || StarDoubt::MayNotRun {
+                            file: read.file.clone(),
+                        };
+                        if read.names.iter().any(|n| n == name) {
+                            if runs {
+                                return Err(());
+                            }
+                            Some(may_not_run())
+                        } else if let Some((_, at)) = read.maybe.iter().find(|(n, _)| n == name) {
+                            Some(StarDoubt::MayBind {
+                                file: read.file.clone(),
+                                at: at.clone(),
+                            })
+                        } else {
+                            // Recorded as this file's import when the star import runs.
+                            (!runs
+                                && read
+                                    .barca
+                                    .iter()
+                                    .any(|(n, export)| n == name && *export != canonical))
+                            .then(may_not_run)
+                        }
+                    }
+                };
+                if doubt.is_none()
+                    && let Some(found) = found
+                {
+                    doubt = Some((*star, found));
                 }
-            })
+            }
+            Ok(doubt)
         };
         let mut shadowed = HashMap::new();
         let candidates: HashMap<String, &'static str> = imported
             .iter()
             .filter(|(name, (canonical, at))| {
-                if bindings.mutated_exports.contains(canonical)
-                    || bindings.rebound.contains(*name)
-                    || rebinds(name, *at, true).is_some()
+                if bindings.mutated_exports.contains(canonical) || bindings.rebound.contains(*name)
                 {
                     return false;
                 }
-                match rebinds(name, *at, false) {
-                    Some(star) => {
+                match after(name, canonical, *at) {
+                    Err(()) => false,
+                    Ok(Some((star, doubt))) => {
                         if remember_shadowed {
-                            shadowed.insert((*name).clone(), (*canonical, star));
+                            shadowed.insert((*name).clone(), (*canonical, star, doubt));
                         }
                         false
                     }
-                    None => true,
+                    Ok(None) => true,
                 }
             })
             .map(|(name, (canonical, _))| (name.clone(), *canonical))
@@ -1378,6 +1680,178 @@ mod tests {
             star_exports("from barca import asset\ndef task(f):\n    return f\n").unwrap();
         assert_eq!(exports.barca, vec![("asset".to_string(), "asset")]);
         assert!(exports.names.contains(&"task".to_string()));
+    }
+
+    /// What a star import of a module does to the name `task`: bound for certain to
+    /// something of the module's own, to barca's export, perhaps (with the line), or not.
+    #[test]
+    fn a_name_is_the_modules_only_when_a_top_level_statement_binds_it() {
+        #[derive(Debug, PartialEq)]
+        enum Task {
+            Own,
+            Barcas,
+            Perhaps(usize),
+            Unbound,
+        }
+        let task = |source: &str| {
+            let read = star_exports(source).unwrap();
+            let own = read.names.iter().any(|n| n == "task");
+            let barcas = read.barca.iter().any(|(n, e)| n == "task" && *e == "task");
+            let perhaps = read.maybe.iter().find(|(n, _)| n == "task");
+            match (own, barcas, perhaps) {
+                (true, false, None) => Task::Own,
+                (false, true, None) => Task::Barcas,
+                (false, false, Some((_, MayBind::Line(line)))) => Task::Perhaps(*line),
+                (false, false, None) => Task::Unbound,
+                other => panic!("{source}: {other:?}"),
+            }
+        };
+        for source in [
+            "def task(f): return f\n",
+            "class task: pass\n",
+            "task = None\n",
+            "task, other = 1, 2\n",
+            "task: int = 1\n",
+            "import json as task\n",
+            "import task.sub\n",
+            "from celery import task\n",
+            "from barca import asset as task\ntask = None\n",
+            // The last top-level statement decides, whatever was uncertain before it.
+            "if X:\n    task = 1\ntask = 2\n",
+            "for task in []:\n    pass\ndef task(f): return f\n",
+        ] {
+            assert_eq!(task(source), Task::Own, "{source}");
+        }
+        for source in [
+            "from barca import task\n",
+            "from barca import task\ntask = task\n",
+            "from barca import task\ntask: object\n",
+            "task = None\nfrom barca import task\n",
+            "if X:\n    task = None\nfrom barca import task\n",
+        ] {
+            assert_eq!(task(source), Task::Barcas, "{source}");
+        }
+        for source in [
+            "",
+            "task: int\n",
+            "task = 1\ndel task\n",
+            "from barca import task\ndel task\n",
+            "def f():\n    task = 1\n",
+            "def f(task): return task\n",
+            "_task = 1\n",
+        ] {
+            assert_eq!(task(source), Task::Unbound, "{source}");
+        }
+        for (source, line) in [
+            (
+                "try:\n    from fastjson import task\nexcept ImportError:\n    pass\n",
+                2,
+            ),
+            ("if False:\n    task = None\n", 2),
+            ("if False: task = None\n", 1),
+            ("for task in []:\n    pass\n", 1),
+            ("while X:\n    import task\n", 2),
+            ("with open(p) as task:\n    pass\n", 1),
+            ("try:\n    pass\nexcept Exception as task:\n    pass\n", 3),
+            ("def f():\n    global task\n    task = 1\n", 2),
+            ("def f():\n    return (task := 1)\n", 2),
+            ("class C:\n    def m(self):\n        global task\n", 3),
+            ("x = (task := 1)\n", 1),
+            ("match X:\n    case task:\n        pass\n", 1),
+            // Bound for certain, then perhaps bound again or deleted.
+            ("from barca import task\nif X:\n    task = None\n", 3),
+            ("from barca import task\nif X:\n    del task\n", 3),
+            ("task = None\nif X:\n    from barca import task\n", 3),
+            ("from barca import task\ntask.retries = 3\n", 2),
+            // A function may run at any time: a later top-level statement settles nothing.
+            (
+                "def f():\n    global task\n    del task\nfrom barca import task\n",
+                2,
+            ),
+        ] {
+            assert_eq!(task(source), Task::Perhaps(line), "{source}");
+        }
+        // A literal `__all__` decides which names there are; how each is bound is read the
+        // same way, and a listed name nothing binds is the module's (or the import fails).
+        let listed = |body: &str| task(&format!("__all__ = ['task']\n{body}"));
+        assert_eq!(listed("def task(f): return f\n"), Task::Own);
+        assert_eq!(listed("from barca import task\n"), Task::Barcas);
+        assert_eq!(listed(""), Task::Own);
+        assert_eq!(
+            listed("from barca import task\nif X:\n    task = None\n"),
+            Task::Perhaps(4)
+        );
+        assert_eq!(
+            task("__all__ = ['other']\ndef task(f): return f\n"),
+            Task::Unbound
+        );
+    }
+
+    /// What the importing file makes of it: a doubt is remembered for the error, a certain
+    /// binding is not, and a star import in a block is in doubt only for a name its module
+    /// binds to something else.
+    #[test]
+    fn a_star_import_shadows_a_barca_name_only_where_it_may_bind_it() {
+        let shadowed = |file: &str, module: &str| {
+            let parsed = ruff_python_parser::parse_module(file).unwrap();
+            let names = BarcaNames::with_star_exports(&parsed.syntax().body, |_| {
+                let mut read = star_exports(module)?;
+                read.file = "b.py".to_string();
+                Some(read)
+            });
+            let decorator = ruff_python_parser::parse_expression("task").unwrap();
+            (
+                names.contains("task"),
+                names
+                    .node_decorator_shadowed_by_star(decorator.expr())
+                    .map(|s| s.doubt),
+            )
+        };
+        let top = "from barca import task\nfrom b import *\n";
+        let block = "from barca import task\nif X:\n    from b import *\n";
+        let may_bind = |line| StarDoubt::MayBind {
+            file: "b.py".to_string(),
+            at: MayBind::Line(line),
+        };
+        let may_not_run = StarDoubt::MayNotRun {
+            file: "b.py".to_string(),
+        };
+        assert_eq!(shadowed(top, "VALUE = 1\n"), (true, None));
+        assert_eq!(shadowed(top, "from barca import task\n"), (true, None));
+        assert_eq!(shadowed(top, "task = None\n"), (false, None));
+        assert_eq!(
+            shadowed(top, "if X:\n    task = None\n"),
+            (false, Some(may_bind(2)))
+        );
+        assert_eq!(
+            shadowed(top, "globals()\n"),
+            (false, Some(StarDoubt::Unreadable))
+        );
+        assert_eq!(shadowed(block, "VALUE = 1\n"), (true, None));
+        assert_eq!(shadowed(block, "from barca import task\n"), (true, None));
+        assert_eq!(
+            shadowed(block, "task = None\n"),
+            (false, Some(may_not_run.clone()))
+        );
+        assert_eq!(
+            shadowed(block, "from barca import asset as task\n"),
+            (false, Some(may_not_run))
+        );
+        assert_eq!(
+            shadowed(block, "if X:\n    task = None\n"),
+            (false, Some(may_bind(2)))
+        );
+        assert_eq!(
+            shadowed(block, "globals()\n"),
+            (false, Some(StarDoubt::Unreadable))
+        );
+        // The import from barca below the star import binds the name last.
+        let below = "from b import *\nfrom barca import task\n";
+        assert_eq!(shadowed(below, "if X:\n    task = None\n"), (true, None));
+        assert_eq!(shadowed(below, "globals()\n"), (true, None));
+        // A certain binding by a later star import settles an earlier doubt.
+        let two = "from barca import task\nfrom b import *\nfrom b import *\n";
+        assert_eq!(shadowed(two, "task = None\n"), (false, None));
     }
 
     #[test]
