@@ -98,9 +98,9 @@ the use and the star import's line (exit 2); for a module that does not parse, a
 module's file and the line of the syntax error. Move the star import above the import
 from barca or import the names by name. This includes the two idioms `try: from shared import
 *` / `except ImportError: pass` and `if TYPE_CHECKING: from shared import *` around such a
-module: up to 0.63.4 the file's decorated functions were left out without a message, and the
+module: up to 0.63.5 the file's decorated functions were left out without a message, and the
 load now stops. A file whose helper (not its decorator) a star import may bind loaded up
-to 0.63.4 where the module set a literal `__all__`, with the helper read as the module's
+to 0.63.5 where the module set a literal `__all__`, with the helper read as the module's
 (`partitions=` not read, so an unpartitioned asset); it is now the error. An input or group member the file does not define and no readable star
 import binds is an error that names the star imports that could supply it.
 
