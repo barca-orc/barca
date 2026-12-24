@@ -42,6 +42,9 @@ pub struct Queue {
     recorded: Mutex<Option<(RecordedCounts, std::time::Instant)>>,
     /// A background read of the recorded queue is in flight.
     pub(crate) recording: AtomicBool,
+    /// How the rows this server accepts name it (`barca_service::backup::Presence::id`), once
+    /// `serve` has recorded this server among the project's. Unset in a state nothing serves.
+    owner: std::sync::OnceLock<String>,
 }
 
 /// The counts of a recorded queue: paused, queued, running.
@@ -69,7 +72,18 @@ impl Queue {
             requeue: AtomicBool::new(false),
             recorded: Mutex::new(None),
             recording: AtomicBool::new(false),
+            owner: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The name this server's rows carry, when it has one.
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.get().map(String::as_str)
+    }
+
+    /// Name this server in the rows it accepts from here on. Once.
+    pub(crate) fn set_owner(&self, id: &str) {
+        let _ = self.owner.set(id.to_string());
     }
 
     /// Note what a read of the recorded queue found.
@@ -169,6 +183,20 @@ struct Stored {
     graphs: barca_service::submitted::Active,
     /// When the server accepted it (unix seconds).
     accepted_at: f64,
+    /// The server that accepted it, or took it over since (#1358). Absent in a row written
+    /// before servers were recorded, which belongs to whoever takes the queue over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
+}
+
+/// The server a stored description names, when it names one and can be read.
+pub(crate) fn owner_of(text: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Owned {
+        #[serde(default)]
+        owner: Option<String>,
+    }
+    serde_json::from_str::<Owned>(text).ok()?.owner
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -179,7 +207,8 @@ enum StoredPolicy {
     Refresh { names: Vec<String>, cascade: bool },
 }
 
-pub(crate) fn store(spec: &RunSpec, accepted_at: f64) -> String {
+/// `owner` is the server the row belongs to ([`Queue::owner`]).
+pub(crate) fn store(spec: &RunSpec, accepted_at: f64, owner: Option<&str>) -> String {
     let stored = Stored {
         command: spec.command,
         targets: spec.targets.clone(),
@@ -206,6 +235,7 @@ pub(crate) fn store(spec: &RunSpec, accepted_at: f64) -> String {
         queue: spec.queue,
         graphs: spec.graphs.clone(),
         accepted_at,
+        owner: owner.map(str::to_string),
     };
     serde_json::to_string(&stored).expect("a run spec is JSON")
 }
@@ -309,13 +339,25 @@ mod tests {
 
     #[test]
     fn the_place_is_kept_in_the_stored_description_and_absent_by_default() {
-        let last = store(&spec(Trigger::api(), QueuePlace::Last), 1.0);
+        let last = store(&spec(Trigger::api(), QueuePlace::Last), 1.0, None);
         assert!(last.contains(r#""queue":"last""#), "{last}");
         assert_eq!(load(&last).unwrap().0.queue, QueuePlace::Last);
         // The default writes no key, so a description is what earlier releases wrote, and
         // one they wrote reads as the default.
-        let next = store(&spec(Trigger::api(), QueuePlace::Next), 1.0);
+        let next = store(&spec(Trigger::api(), QueuePlace::Next), 1.0, None);
         assert!(!next.contains(r#""queue":"#), "{next}");
         assert_eq!(load(&next).unwrap().0.queue, QueuePlace::Next);
+    }
+
+    #[test]
+    fn a_description_names_its_server_and_one_from_before_names_nobody() {
+        let spec = spec(Trigger::api(), QueuePlace::Next);
+        let unnamed = store(&spec, 1.0, None);
+        assert!(!unnamed.contains("owner"), "{unnamed}");
+        assert_eq!(owner_of(&unnamed), None);
+        let named = store(&spec, 1.0, Some("12.34@host"));
+        assert_eq!(owner_of(&named).as_deref(), Some("12.34@host"));
+        assert!(load(&named).is_ok());
+        assert_eq!(owner_of("not json"), None);
     }
 }

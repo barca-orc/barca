@@ -143,24 +143,56 @@ server's own queued runs, and the lines are those of a startup (`resuming N queu
 The runs this server accepted itself are left as they are. Its scheduler has run since it
 started, so there is no catch-up: the ticks of a resumed run's node are skipped until it has
 run, as after a restart. When several servers wait, one takes the lock and the others go on
-waiting for it. A draining server takes nothing over. The server that took over does not
-open the project socket (`barca docs server-mode`); it is reached by its URL. That stays so
-when the first server is started again: the server that took over holds the lock, so the
-restarted one starts as the second server and opens no socket either, and `barca queue`,
-`barca queue pause` and `barca cancel` in the project find no server until they are given
-`--server URL` (a `barca run` there runs locally, beside both). A server that takes over
+waiting for it. A draining server takes nothing over. The server that took over opens the
+project socket then (`barca docs server-mode`) and prints its `[barca] project socket` line,
+so `barca queue`, `barca queue pause` and `barca cancel` in the project reach it, also when
+the first server is started again (it starts as the second server and opens none). Between
+the holder's exit and the takeover, up to 2 seconds, the project has no socket: a command
+run then finds no server. A server that takes over
 with other files than the holder served fails the holder's queued runs it cannot find
-(`Asset 'one' not found`), where the holder restarted would have run them. The pause is
-recorded once for the project and each server keeps its own copy of it: a server started
-beside a holder whose queue is paused does not start paused, and a server that takes over
-reads the recorded pause then, in place of its own (paused through its own
-`barca queue pause --server URL`, it is resumed by a takeover when the holder's queue was
-not paused). A `--read-only`
+(`Asset 'one' not found`), where the holder restarted would have run them. A `--read-only`
 server holds the lock too but no queue, so a writer started beside one resumes as usual; a
 `--read-only` server that did not get the lock at startup never takes it. A `--read-only`
 server of barca 0.63.5 or earlier does not say in the lock that it is read-only, so a writer
 beside it waits as it does beside a writing server, and resumes the queue when that server
 exits.
+
+Every writing server also holds a lock of its own for its lifetime, on
+`.barca/servers/<pid>.<ms>.lock`, and a queue row names the server that accepted it by that
+file. A server that reconciles the queue, as it starts or when it takes over, leaves the rows
+of a server whose lock is held: with three servers, the one that takes over from a killed
+holder does not interrupt the third server's executing run or start its queued run. The
+server that acts as the holder looks at the other servers' files every 2 seconds; when one of
+them is gone it reconciles the queue again, so the runs of a server killed beside the holder
+are dealt with by the holder (`interrupted`, or resumed) within a few seconds, with the lines
+of a startup. A file nobody holds is removed by the holder once that server's rows are dealt
+with; the last server's own file stays until the next one starts. A row written by barca
+0.63.7 or earlier names no server and is taken by whichever server reconciles the queue, as
+before. That includes the rows of a 0.63.7 server that is still running beside newer ones:
+it has no file, so its queued run can start a second time and its executing run can be
+recorded `interrupted`, and the queue is now reconciled when any other server exits, not
+only when the holder starts. Upgrade every server of a project together. When a server's file was deleted while it runs, its rows are judged by its pid on the
+same host (a pid in use by another process reads as alive, and the rows wait); on another
+host they count as a dead server's.
+
+The pause is one recorded value for the project. A server reads it as it starts, whoever
+holds the lock, and while another writing server runs on the project every server reads it
+again every 2 seconds: `barca queue pause` and `barca queue resume` sent to either server
+pause and resume both, the other one up to 2 seconds later (it prints `[barca] the run queue
+is paused (since ...)` or `[barca] run queue resumed (N queued)`), and a run of its own can
+start in that time. A server that takes over keeps the recorded pause.
+
+Deleting `.barca/serve.lock` while its holder runs does not hand the environment over. The
+waiting server creates the file again and takes it, finds that a live server still says it
+holds the environment, prints `[barca] warning: .barca/serve.lock was removed or replaced
+while the server that held it is still running (...)` once, and goes on waiting for that
+server: no run is resumed or interrupted and the holder keeps the project socket. It takes
+over when the holder exits. A server started after the file was deleted does the same. A
+server started third then waits for the one that has the new file. A holder of barca 0.63.7
+or earlier says nothing a newer server can check, so this protection needs both servers on
+this version. A lock that cannot be opened while a server waits for it (a file of mode `000`)
+is reported once, `[barca] warning: could not take .barca/serve.lock (...) while waiting for
+the server that holds it`, and tried again every 2 seconds; nothing is taken over meanwhile.
 
 When `serve.lock` cannot be opened or locked for another reason (seen with a file of mode
 `000`), the server prints `[barca] warning: could not take
@@ -178,11 +210,9 @@ finished the step 22 s later, and the run of the next tick started on the second
 after the kill and ran beside it for 20 s (#1352). Stop a server with SIGTERM and give it its drain
 ("Stopping the server" below) where that matters.
 
-Two writing servers on one project remain unsupported. Each schedules and queues on its own. A
-queue row does not record which server accepted it, so only the lock holder's queue is left
-alone: a server that takes the lock, as it starts or when the holder exits, takes over every
-row but its own, those of another writer still running included, and so does one started
-while a `--read-only` server holds the lock. Run the second server `--read-only`.
+Two writing servers on one project remain unsupported. Each schedules and queues on its own. A writer
+started while a `--read-only` server holds the lock is not the holder: it opens no project
+socket and never takes the lock. Run the second server `--read-only`.
 
 Each requeue preserves the stopped execution, its logs, step evidence and stop reason under
 a linked attempt ID. `barca history RUN_ID --json` exposes `previous_attempts` (each with

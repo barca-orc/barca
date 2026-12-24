@@ -4,7 +4,7 @@
 
 use super::RunSpec;
 use crate::error::ApiError;
-use crate::queue::{Waiting, goes_ahead, load, store, with_scheduled};
+use crate::queue::{Waiting, goes_ahead, load, owner_of, store, with_scheduled};
 use crate::replay::RunChannel;
 use crate::run_model::{RunState, RunStatus};
 use crate::state::AppState;
@@ -132,7 +132,7 @@ pub async fn admit_as(
                 trigger: &spec.trigger,
                 scope: Some(&scope),
             },
-            &store(&spec, accepted_at),
+            &store(&spec, accepted_at, state.runs.queue.owner()),
             &timestamp(accepted_at),
             super::lifecycle::tick_of(&spec),
         )
@@ -249,28 +249,95 @@ pub fn dispatch(state: &AppState) {
     }
 }
 
-/// At startup, before anything is admitted: read the queue the last server left. Queued runs
-/// join the queue in their order, under their run ids; a run that was started and never
-/// recorded how it ended (the server was killed) is not started again: it is recorded as
-/// interrupted. Then read whether the queue is paused. Prints what it resumes.
-///
-/// Also when a server that started beside the holder of the environment takes it over, later
-/// (`serve`): the rows of the runs this server accepted itself are its own, queued or
-/// executing here, and are left as they are. No run joins the queue meanwhile, so a row is
-/// either in the list read here or already known.
-pub async fn resume_at_startup(state: &AppState) -> Result<(), barca_service::BarcaError> {
-    let path = state.config.resolved.db_path.clone();
-    if !std::path::Path::new(&path).exists() {
+/// What [`resume_at_startup`] left in the recorded queue.
+#[derive(Debug, Default)]
+pub struct Resumed {
+    /// The servers, alive when the queue was read, whose rows were left to them
+    /// (`barca_service::backup::Presence::id`). Their rows are a dead server's once they exit.
+    pub left: Vec<String>,
+}
+
+/// Bring this server's copy of the queue's pause to the recorded value, which is the
+/// project's: `POST /queue/pause` on any writing server of the project sets it. Says so when
+/// the copy changes, and starts what a pause that ended was holding back.
+pub async fn sync_pause(state: &AppState) -> Result<(), barca_service::BarcaError> {
+    let path = &state.config.resolved.db_path;
+    if !std::path::Path::new(path).exists() {
         return Ok(());
     }
+    let recorded = run_queue::paused_at(path).await?;
+    if recorded == state.runs.queue.paused_at() {
+        return Ok(());
+    }
+    state.runs.queue.set_paused(recorded);
+    match recorded {
+        Some(at) => barca_service::errln!(
+            "[barca] the run queue is paused (since {}): queued runs wait for POST /queue/resume \
+             (barca queue resume)",
+            barca_service::outcome::rfc3339(at)
+        ),
+        None => {
+            barca_service::errln!(
+                "[barca] run queue resumed ({} queued)",
+                state.runs.queue.waiting_ids().len()
+            );
+            dispatch(state);
+        }
+    }
+    Ok(())
+}
+
+/// At startup, before anything is admitted: read whether the queue is paused, then the queue
+/// the last server left. Queued runs join the queue in their order, under their run ids; a
+/// run that was started and never recorded how it ended (the server was killed) is not started
+/// again: it is recorded as interrupted. Prints what it resumes.
+///
+/// Also later, on the server that acts as the holder of the environment (`serve`): when it
+/// takes the environment over from the holder it started beside, and when another server of
+/// the project is gone. The rows of the runs this server accepted itself are its own, queued
+/// or executing here, and are left as they are. No run joins the queue meanwhile, so a row is
+/// either in the list read here or already known.
+///
+/// A row names the server that accepted it (#1358). One whose server is alive is left to it
+/// ([`Resumed::left`]); every other row is taken, by rewriting its name to this server's when
+/// it still reads as it did, so a row two servers try for is taken by one of them. A row from
+/// before servers were recorded names nobody and is taken as before.
+pub async fn resume_at_startup(state: &AppState) -> Result<Resumed, barca_service::BarcaError> {
+    let cfg = &state.config.resolved;
+    let path = cfg.db_path.clone();
+    let mut left = Vec::new();
+    if !std::path::Path::new(&path).exists() {
+        return Ok(Resumed { left });
+    }
     let _admitting = state.runs.queue.admit.lock().await;
+    sync_pause(state).await?;
     let rows = run_queue::list(&path).await?;
-    let paused = run_queue::paused_at(&path).await?;
-    state.runs.queue.set_paused(paused);
+    let me = state.runs.queue.owner();
     let mut resumed = 0;
-    for row in rows {
+    for mut row in rows {
         if state.runs.registry.contains_key(&row.run_id) {
             continue;
+        }
+        if let Some(owner) = owner_of(&row.spec) {
+            if Some(owner.as_str()) == me {
+                // This server's, and already over here: its row is leaving the queue.
+                continue;
+            }
+            if barca_service::backup::Presence::alive(cfg, &owner) {
+                if !left.contains(&owner) {
+                    left.push(owner);
+                }
+                continue;
+            }
+        }
+        // Taken before anything is done with it. An unreadable description is dealt with
+        // below as it was: nothing of it can be rewritten.
+        if let (Some(me), Ok((spec, accepted_at))) = (me, load(&row.spec)) {
+            let mine = store(&spec, accepted_at, Some(me));
+            if !run_queue::claim(&path, &row.run_id, &row.spec, &mine).await? {
+                continue;
+            }
+            row.spec = mine;
         }
         match (row.state, load(&row.spec)) {
             (QueueState::Queued, Ok((spec, accepted_at))) => {
@@ -294,7 +361,8 @@ pub async fn resume_at_startup(state: &AppState) -> Result<(), barca_service::Ba
             // loop (#628).
             (QueueState::Draining, Ok((mut spec, accepted_at))) if spec.kill_requeues == 0 => {
                 spec.kill_requeues += 1;
-                match run_queue::requeue(&path, &row.run_id, Some(&store(&spec, accepted_at))).await
+                match run_queue::requeue(&path, &row.run_id, Some(&store(&spec, accepted_at, me)))
+                    .await
                 {
                     Ok(()) => {
                         barca_service::errln!(
@@ -343,14 +411,7 @@ pub async fn resume_at_startup(state: &AppState) -> Result<(), barca_service::Ba
             if resumed == 1 { "" } else { "s" }
         );
     }
-    if let Some(at) = paused {
-        barca_service::errln!(
-            "[barca] the run queue is paused (since {}): queued runs wait for POST /queue/resume \
-             (barca queue resume)",
-            barca_service::outcome::rfc3339(at)
-        );
-    }
-    Ok(())
+    Ok(Resumed { left })
 }
 
 /// A run the last server started and never finished recording: it was killed (SIGKILL, a
