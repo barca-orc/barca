@@ -336,6 +336,19 @@ impl Sources {
         })
     }
 
+    /// True when the graph last loaded is no longer what loading would give
+    /// ([`LoadedSources::in_force`]). Unlike [`Sources::graph_stale`] this waits for whoever
+    /// holds the graph, a load in progress included, and then answers for the graph that is
+    /// there: `--watch` asks once it watches a graph's directories, and must not be told
+    /// nothing because a request was looking at the graph at that moment.
+    pub(crate) async fn loaded_is_stale(&self) -> bool {
+        let loaded = self.loaded.lock().await;
+        loaded.as_ref().is_some_and(|current| {
+            let (stamp, seen) = self.source_look();
+            !current.in_force_seen(&stamp, &seen)
+        })
+    }
+
     /// Observe the selected graph without refreshing sources or waiting for loading.
     pub(crate) fn loaded_node_count(&self) -> Option<usize> {
         self.loaded

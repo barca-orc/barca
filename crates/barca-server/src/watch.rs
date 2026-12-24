@@ -150,29 +150,29 @@ impl Concerns {
     }
 
     /// The directories to watch: the configured ones and those of the files the graph was
-    /// read from ([`target`]).
+    /// read from ([`target`]). Only the latter are kept to the project root `root`: a
+    /// configured file is watched for wherever it is (`barca serve ../ext/base.py`), so
+    /// that its directory made again after it was deleted is seen.
     fn needed(&self, root: &Path) -> HashSet<PathBuf> {
         let read_dirs = self.read_dirs.read().unwrap();
-        self.dirs
-            .iter()
-            .chain(read_dirs.iter())
-            .filter_map(|dir| target(dir, root))
-            .collect()
+        let configured = self.dirs.iter().filter_map(|dir| target(dir, None));
+        let read = read_dirs.iter().filter_map(|dir| target(dir, Some(root)));
+        configured.chain(read).collect()
     }
 }
 
 /// The directory to watch for the files of `dir`: `dir`, or while it is not there the nearest
 /// directory above it that is, which reports the first missing directory on the way to `dir`
-/// being made ([`Concerns::leads`]). Not above the project root `root`: a directory outside
-/// it that is not there is not watched for, and what appears in it is seen by the next
-/// request.
-fn target(dir: &Path, root: &Path) -> Option<PathBuf> {
+/// being made ([`Concerns::leads`]). Not above `within`, when one is given: a directory
+/// outside it that is not there is not watched for, and what appears in it is seen by the
+/// next request.
+fn target(dir: &Path, within: Option<&Path>) -> Option<PathBuf> {
     if dir.is_dir() {
         return Some(dir.to_path_buf());
     }
     dir.ancestors()
         .skip(1)
-        .take_while(|above| above.starts_with(root))
+        .take_while(|above| within.is_none_or(|root| above.starts_with(root)))
         .find(|above| above.is_dir())
         .map(Path::to_path_buf)
 }
@@ -292,14 +292,54 @@ impl<W: Watcher> Watches<W> {
 /// wakes the watcher again ([`spawn`]). Marking them after following (#1362) lost a request's
 /// load that ended in between, and a directory it first read stayed unwatched until the next
 /// load.
+///
+/// True when a file of that graph changed before its directory was watched. A load ends
+/// before the watcher watches the directories it first read (and those made again since the
+/// load before it): an edit there between the load's look at the file and the watch has no
+/// event, and the graph stayed as it was until a request or another event. So once the
+/// directories are watched the files are looked at again, once for each load (`checked` is
+/// the last one looked at): a load that failed leaves the graph before it, which is not
+/// looked at a second time.
 async fn follow_loaded(
     sources: &Sources,
     loads: &mut tokio::sync::watch::Receiver<u64>,
+    checked: &mut u64,
     follow: &mut impl FnMut(&barca_service::dag::Dag),
-) {
-    loads.mark_unchanged();
-    if let Some(dag) = sources.last_loaded().await {
-        follow(&dag);
+) -> bool {
+    let load = *loads.borrow_and_update();
+    let Some(dag) = sources.last_loaded().await else {
+        return false;
+    };
+    follow(&dag);
+    std::mem::replace(checked, load) != load && sources.loaded_is_stale().await
+}
+
+/// Why the watcher loads again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wake {
+    /// The watcher reported a change of the sources.
+    Event,
+    /// A file changed with no event for it ([`follow_loaded`]).
+    Missed,
+}
+
+/// Follow the graph last loaded and each one loaded after it (a request's, a run's) until
+/// the sources change. `None` when the watcher is gone.
+async fn next_change(
+    sources: &Sources,
+    changes: &mut tokio::sync::watch::Receiver<()>,
+    loads: &mut tokio::sync::watch::Receiver<u64>,
+    checked: &mut u64,
+    follow: &mut impl FnMut(&barca_service::dag::Dag),
+) -> Option<Wake> {
+    loop {
+        if follow_loaded(sources, loads, checked, follow).await {
+            return Some(Wake::Missed);
+        }
+        tokio::select! {
+            changed = changes.changed() => return changed.ok().map(|()| Wake::Event),
+            loaded = loads.changed() => loaded.ok()?,
+        }
     }
 }
 
@@ -309,7 +349,14 @@ async fn follow_loaded(
 /// changing all the time (a generated module, a sync tool). Loading after each change would
 /// keep every request waiting behind this task's loads, so wait until nothing has changed for
 /// a moment, and for [`QUIET_CAP`] at most. Requests load for themselves meanwhile.
-async fn quiet(changes: &mut tokio::sync::watch::Receiver<()>, settled: bool) {
+///
+/// After a change no event reported ([`Wake::Missed`]) there may be none to wait on: files
+/// that keep changing where no directory can be watched, each load seeing them change. Then
+/// the wait is [`QUIET_CAP`], so that such files cost a load a second as watched ones do.
+async fn quiet(changes: &mut tokio::sync::watch::Receiver<()>, settled: bool, wake: Wake) {
+    if wake == Wake::Missed && !settled {
+        return tokio::time::sleep(QUIET_CAP).await;
+    }
     tokio::time::sleep(DEBOUNCE).await;
     let began = tokio::time::Instant::now();
     while !settled && changes.has_changed().unwrap_or(false) && began.elapsed() < QUIET_CAP {
@@ -337,6 +384,7 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
     }
     let concerns = Arc::new(concerns);
     let seen = concerns.clone();
+    let reported = generation.clone();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else { return };
         if !seen.of(&event) {
@@ -344,7 +392,7 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
         }
         // The scheduler re-reads its job set on its next tick, and the read cache loads the
         // graph again ([`crate::read_cache::Reads::inspect_dag`]).
-        generation.fetch_add(1, Ordering::Relaxed);
+        reported.fetch_add(1, Ordering::Relaxed);
         changed.send_replace(());
     })?;
     for dir in &concerns.dirs {
@@ -363,13 +411,14 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
         // A file the graph was read from outside those directories (a helper module, a
         // pipeline file a group or an input names, a path looked at and found missing) is
         // watched from the load that first reads it: until that load ends nothing says it is
-        // one, so a change to it in the moment between is seen by the next request. For a
-        // file in a directory that is not there, the nearest directory above it is watched
-        // ([`target`]).
+        // one, so a change to it in the moment between has no event: the files are looked
+        // at once it is watched ([`follow_loaded`]). For a file in a directory that is not
+        // there, the nearest directory above it is watched ([`target`]).
         let mut follow = |dag: &barca_service::dag::Dag| {
             concerns.read(&dag.files_read);
             watches.set(&concerns.needed(&root));
         };
+        let mut checked = 0;
         loop {
             let settled = match sources.loaded_graph().await {
                 Ok(graph) => graph.settled,
@@ -378,26 +427,23 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
                     true
                 }
             };
-            follow_loaded(&sources, &mut loads, &mut follow).await;
             // Until the next change of the sources, follow the graph every other load puts in
             // force (a request's, a run's).
-            loop {
-                tokio::select! {
-                    changed = changes.changed() => {
-                        if changed.is_err() {
-                            return;
-                        }
-                        break;
-                    }
-                    loaded = loads.changed() => {
-                        if loaded.is_err() {
-                            return;
-                        }
-                        follow_loaded(&sources, &mut loads, &mut follow).await;
-                    }
-                }
+            let next = next_change(
+                &sources,
+                &mut changes,
+                &mut loads,
+                &mut checked,
+                &mut follow,
+            );
+            let Some(wake) = next.await else {
+                return;
+            };
+            if wake == Wake::Missed {
+                // As the watcher does for a change it reports.
+                generation.fetch_add(1, Ordering::Relaxed);
             }
-            quiet(&mut changes, settled).await;
+            quiet(&mut changes, settled, wake).await;
         }
     });
     Ok(SourceWatcher { task })
@@ -405,7 +451,10 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Concerns, DEBOUNCE, QUIET_CAP, Watches, follow_loaded, quiet, resolved, target};
+    use super::{
+        Concerns, DEBOUNCE, QUIET_CAP, Wake, Watches, follow_loaded, next_change, quiet, resolved,
+        target,
+    };
     use notify::Watcher;
     use notify::event::{
         AccessKind, CreateKind, DataChange, EventKind, MetadataKind, ModifyKind, RemoveKind,
@@ -630,19 +679,27 @@ mod tests {
 
     /// A directory that is not there cannot be watched, and what was made in it later was
     /// seen by no one until a request asked (#1362). The nearest directory above it that is
-    /// there is watched for it, inside the project root only.
+    /// there is watched for it: inside the project root only for a file the graph was read
+    /// from, and wherever it is for a configured file's (`barca serve ../ext/base.py`, whose
+    /// directory deleted and made again was not seen, nor an edit in it afterwards).
     #[test]
     fn a_directory_that_is_not_there_is_watched_for_from_the_nearest_one_above_it() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().canonicalize().unwrap();
         let root = real.join("project");
         std::fs::create_dir_all(root.join("pkg")).unwrap();
-        assert_eq!(target(&root.join("pkg"), &root), Some(root.join("pkg")));
-        assert_eq!(target(&root.join("pkg/a/b"), &root), Some(root.join("pkg")));
-        assert_eq!(target(&root.join("later"), &root), Some(root.clone()));
+        let within = Some(root.as_path());
+        assert_eq!(target(&root.join("pkg"), within), Some(root.join("pkg")));
+        assert_eq!(
+            target(&root.join("pkg/a/b"), within),
+            Some(root.join("pkg"))
+        );
+        assert_eq!(target(&root.join("later"), within), Some(root.clone()));
         // Outside the project root: itself when it is there, nothing above it.
-        assert_eq!(target(&real, &root), Some(real.clone()));
-        assert_eq!(target(&real.join("outside/lib"), &root), None);
+        assert_eq!(target(&real, within), Some(real.clone()));
+        assert_eq!(target(&real.join("outside/lib"), within), None);
+        // With no bound: the nearest one that is there, whatever it is in.
+        assert_eq!(target(&real.join("outside/lib"), None), Some(real.clone()));
 
         let concerns = Concerns {
             dirs: vec![root.join("pkg")],
@@ -656,6 +713,22 @@ mod tests {
         assert_eq!(
             concerns.needed(&root),
             [root.join("pkg"), root.clone()].into_iter().collect()
+        );
+        // A configured file outside the project root whose directory is not there: the
+        // directory above it is watched, and reports the directory being made.
+        let served = Concerns {
+            dirs: vec![real.join("ext/pipeline")],
+            ..Default::default()
+        };
+        served.read(&[real.join("ext/pipeline/base.py"), real.join("ext/lib/x.py")]);
+        assert_eq!(served.needed(&root), [real.clone()].into_iter().collect());
+        let created = EventKind::Create(CreateKind::Folder);
+        assert!(served.of(&event(created, &real.join("ext"))));
+        assert!(!served.of(&event(created, &real.join("other"))));
+        std::fs::create_dir_all(real.join("ext/pipeline")).unwrap();
+        assert_eq!(
+            served.needed(&root),
+            [real.join("ext/pipeline")].into_iter().collect()
         );
         // Under a symlinked directory, a file in a directory that is not there is named as a
         // watcher will report it once the directory is made.
@@ -744,11 +817,12 @@ mod tests {
         tokio::task::yield_now().await;
         // The last load saw no change: one moment's wait, as before.
         let began = tokio::time::Instant::now();
-        quiet(&mut changes, true).await;
+        quiet(&mut changes, true, Wake::Event).await;
         assert_eq!(began.elapsed(), DEBOUNCE);
         // It did: wait for the files to be still, but not for ever.
         let began = tokio::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(3600), quiet(&mut changes, false))
+        let wait = quiet(&mut changes, false, Wake::Event);
+        tokio::time::timeout(Duration::from_secs(3600), wait)
             .await
             .expect("the watcher waits for as long as the files keep changing");
         assert!(began.elapsed() >= QUIET_CAP, "{:?}", began.elapsed());
@@ -764,9 +838,19 @@ mod tests {
         writer.abort();
         let _ = writer.await;
         let began = tokio::time::Instant::now();
-        quiet(&mut changes, false).await;
+        quiet(&mut changes, false, Wake::Event).await;
         assert_eq!(began.elapsed(), 2 * DEBOUNCE);
         assert!(!changes.has_changed().unwrap_or(false));
+
+        // A change no event reported has no events to wait on. After a load that saw no file
+        // change, one moment; after one that did, the whole limit, so that files that change
+        // in every load where nothing can be watched cost one load a second and no more.
+        let began = tokio::time::Instant::now();
+        quiet(&mut changes, true, Wake::Missed).await;
+        assert_eq!(began.elapsed(), DEBOUNCE);
+        let began = tokio::time::Instant::now();
+        quiet(&mut changes, false, Wake::Missed).await;
+        assert_eq!(began.elapsed(), QUIET_CAP);
     }
 
     fn sources(dir: &Path) -> crate::sources::Sources {
@@ -809,13 +893,14 @@ mod tests {
                 sources.put_loaded(read_from("second/b.py"));
             }
         };
-        follow_loaded(&sources, &mut loads, &mut follow).await;
+        let mut checked = 0;
+        follow_loaded(&sources, &mut loads, &mut checked, &mut follow).await;
         assert!(
             loads.has_changed().unwrap(),
             "the load that ended meanwhile does not wake the watcher"
         );
         loads.changed().await.unwrap();
-        follow_loaded(&sources, &mut loads, &mut follow).await;
+        follow_loaded(&sources, &mut loads, &mut checked, &mut follow).await;
         assert!(!loads.has_changed().unwrap());
         assert_eq!(
             followed,
@@ -824,5 +909,90 @@ mod tests {
                 vec![PathBuf::from("second/b.py")]
             ]
         );
+    }
+
+    /// A graph read from `file`, seen as it is now.
+    fn seen(file: &Path) -> barca_service::dag::Dag {
+        let mut dag = barca_service::dag::Dag::from_parts(Default::default()).unwrap();
+        dag.files_read = vec![file.to_path_buf()];
+        let state = barca_service::file_state::FileState::of(file).unwrap();
+        dag.files_seen = [(file.to_path_buf(), state)].into_iter().collect();
+        dag
+    }
+
+    /// The defect (#1362, review): a load ends, and puts its result in force, before the
+    /// watcher watches the directories it first read. An edit there in between has no event,
+    /// and with only `--watch` to load it the graph stayed as it was until a request or
+    /// another event (1 run in 30 on Linux, 1 in 52 on macOS; every run with 300 ms slept
+    /// before the directories were watched). `follow` stands for watching them here: the
+    /// edit is made in it, and nothing is sent on `changes`. The clock is paused, so a wait
+    /// that nothing ends runs out at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_edit_made_before_its_directory_is_watched_is_loaded() {
+        crate::test_support::leave_source_tree();
+        let dir = tempfile::tempdir().unwrap();
+        let sources = sources(dir.path());
+        let helper = dir.path().join("lib/helper.py");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "x = 1\n").unwrap();
+        let (changed, mut changes) = tokio::sync::watch::channel(());
+        let mut loads = sources.loads.subscribe();
+        let mut checked = 0;
+        let hour = Duration::from_secs(3600);
+
+        // No edit: the watcher waits for an event.
+        sources.put_loaded(seen(&helper));
+        let mut follows = 0;
+        let mut follow = |_: &barca_service::dag::Dag| follows += 1;
+        let next = next_change(
+            &sources,
+            &mut changes,
+            &mut loads,
+            &mut checked,
+            &mut follow,
+        );
+        assert!(tokio::time::timeout(hour, next).await.is_err());
+        assert_eq!(follows, 1);
+
+        // The next load ends, and the file is written before its directory is watched.
+        sources.put_loaded(seen(&helper));
+        let mut edit = |_: &barca_service::dag::Dag| std::fs::write(&helper, "x = 12\n").unwrap();
+        let next = next_change(&sources, &mut changes, &mut loads, &mut checked, &mut edit);
+        let wake = tokio::time::timeout(hour, next)
+            .await
+            .expect("an edit made before the directory was watched is never loaded");
+        assert_eq!(wake, Some(Wake::Missed));
+
+        // The same graph is looked at once: a load that fails leaves it there, and the
+        // watcher must not start one load after the other for it.
+        let mut follow = |_: &barca_service::dag::Dag| {};
+        let next = next_change(
+            &sources,
+            &mut changes,
+            &mut loads,
+            &mut checked,
+            &mut follow,
+        );
+        assert!(tokio::time::timeout(hour, next).await.is_err());
+
+        // A reported change is one as before, and the end of the watcher ends the wait.
+        changed.send_replace(());
+        let next = next_change(
+            &sources,
+            &mut changes,
+            &mut loads,
+            &mut checked,
+            &mut follow,
+        );
+        assert_eq!(next.await, Some(Wake::Event));
+        drop(changed);
+        let next = next_change(
+            &sources,
+            &mut changes,
+            &mut loads,
+            &mut checked,
+            &mut follow,
+        );
+        assert_eq!(next.await, None);
     }
 }

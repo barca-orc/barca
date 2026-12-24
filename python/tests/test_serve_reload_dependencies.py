@@ -684,6 +684,41 @@ def test_watch_loads_a_followed_directory_that_is_deleted_and_the_one_made_again
         wait_until(lambda: watched() == [], "the watcher to load the file two directories down")
 
 
+def test_watch_loads_a_served_file_outside_the_root_whose_directory_is_made_again(tmp_path):
+    """The served file is outside the project root (`barca serve ../ext/base.py --watch`) and
+    only `GET /health` is asked. Its directory is deleted, made again, and the file edited.
+    A missing directory was watched for inside the project root only, the served file's own
+    included, so once the directory was gone the watcher stopped watching for it: it loaded
+    neither the file that came back nor an edit to it afterwards (#1362, review; before that
+    change macOS missed the deletion and Linux the directory made again)."""
+    root, ext = tmp_path / "project", tmp_path / "ext"
+    root.mkdir()
+    (root / "barca.toml").write_text("")
+    ext.mkdir()
+    (ext / "base.py").write_text(BASE)
+    edited = (
+        "from barca import asset, asset_ref\n\n"
+        "@asset(inputs={'value': asset_ref('nowhere/x.py:x')})\n"
+        "def edited(value): return value\n"
+    )
+
+    def watched() -> str:
+        return json.dumps(watched_errors(server))
+
+    with start(root, "--watch", files=("../ext/base.py",)) as server:
+        assert errors(server) == []
+        time.sleep(3)
+        shutil.rmtree(ext)
+        wait_until(lambda: "base.py" in watched(), "the watcher to load the deletion")
+        time.sleep(1)
+        ext.mkdir()
+        (ext / "base.py").write_text(BASE)
+        wait_until(lambda: watched() == "[]", "the watcher to load the file that is back")
+        time.sleep(1)
+        (ext / "base.py").write_text(edited)
+        wait_until(lambda: "edited" in watched(), "the watcher to load an edit to the file")
+
+
 def test_watch_loads_while_a_file_the_graph_was_read_from_keeps_changing(project):
     """A helper module is rewritten ten times a second and a load takes half a second, so
     every load sees a file change under it. The watcher waited for the files to be still
