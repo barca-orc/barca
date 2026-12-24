@@ -437,11 +437,13 @@ impl Reads {
         {
             return Ok(dag);
         }
-        let dag = self.sources.current_dag().await?;
+        let crate::sources::Graph { dag, settled } = self.sources.current_graph().await?;
         self.cache.dag_loads.fetch_add(1, Ordering::Relaxed);
         let sources = Stamp::of(source_paths(&self.config.files, &dag));
-        // An edit within the last moment may not show in the stamp yet: keep nothing.
-        let keep = sources.settled(SystemTime::now(), SOURCES_SETTLED);
+        // An edit within the last moment may not show in the stamp yet: keep nothing. Nor a
+        // graph one of whose files changed while it was loading: the stamp is of the files
+        // after the load, and the graph may be of the files before.
+        let keep = settled && sources.settled(SystemTime::now(), SOURCES_SETTLED);
         let mut kept = self.cache.dag.lock().unwrap();
         *kept = keep.then(|| InspectedDag {
             dynamic_keys: has_dynamic_keys(&dag),

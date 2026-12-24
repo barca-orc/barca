@@ -213,7 +213,9 @@ What each part is for:
   optional SQL/parquet/cloud extras have their own platform requirements.
 - **The project mount.** The project is mounted at the working directory. Barca reads the
   source again for every run, so an edit to a function takes effect at the next run. A new
-  file, a new scheduled node or a changed cron expression needs a restart.
+  file, a new scheduled node or a changed cron expression needs a restart. One exception: a
+  node that a loaded file takes as an input or names in a group is read from a new file
+  without one ([Discovery](/reference/discovery/)).
 - **The `.barca` volume.** A named volume at `/project/.barca` keeps the cache, history and
   schedule state across restarts and image rebuilds. Without it, a recreated container
   computes everything again and does not know which ticks it missed.

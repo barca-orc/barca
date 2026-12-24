@@ -57,6 +57,37 @@ fn loads(state: &AppState) -> (usize, usize) {
     )
 }
 
+/// Requests that must load (a run, `GET /state` after a change) and arrive while a load is in
+/// progress wait for it. They used to load one after the other, each for itself. The first of
+/// them loads, and that load began after the others were made, so it answers them too.
+#[tokio::test]
+async fn requests_that_waited_for_a_load_together_are_answered_by_one_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path());
+    let sources = &state.reads.sources;
+    let loads = || *sources.loads.borrow();
+    sources.current_dag().await.unwrap();
+    assert_eq!(loads(), 1);
+    // Polled in order: the first holds the lock and loads; the others are made meanwhile.
+    let (a, b, c, d) = tokio::join!(
+        sources.current_dag(),
+        sources.current_dag(),
+        sources.current_dag(),
+        sources.current_dag(),
+    );
+    assert_eq!(
+        loads(),
+        3,
+        "one for the first, one for the three that waited"
+    );
+    let (b, c, d) = (b.unwrap(), c.unwrap(), d.unwrap());
+    assert!(Arc::ptr_eq(&b, &c) && Arc::ptr_eq(&c, &d));
+    assert!(!Arc::ptr_eq(&a.unwrap(), &b));
+    // A request made after that load began is not answered by it.
+    sources.current_dag().await.unwrap();
+    assert_eq!(loads(), 4);
+}
+
 /// The regression guard: a poll that finds nothing changed neither parses the sources nor
 /// decides a cache state again. An edit to a helper module the steps read, or a database
 /// write, is seen by the next poll.

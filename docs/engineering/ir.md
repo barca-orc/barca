@@ -162,7 +162,7 @@ then; the loop fails it and tells its caller.
 | `ExtractedNode.inputs` (references as written), `source_text`, `cone_hash`, `cone_parts`, `byte_offset`, `is_unsafe`, `parallel_calls` | stay on `barca_python::extracted::ExtractedNode`, the parser's own type; nothing after `link` reads them |
 | `Dag.broken_imports` (a file, a `SyntaxProblem`, who imports it) | the frontend turns it into `Dag.cannot_run`, a message per node; the graph holds no syntax problem |
 | `ExtractedNode.unused_inputs`, `env_reads` | `findings`: reported as plan warnings, in no hash; a frontend without such analysis leaves them empty |
-| `Dag.files_read` | still a field of `Dag`, marked as not the graph's and not in `DagParts`: see "What is left" |
+| `Dag.files_read`, `Dag.files_seen` | still fields of `Dag`, marked as not the graph's and not in `DagParts`: see "What is left" |
 | which definitions to leave out when some are broken (`isolate`), `partitions_from` of a partitioned asset, reference resolution | `barca_python::link` |
 
 ## What a second frontend would supply
@@ -192,8 +192,9 @@ What it could not supply today, because the field's meaning is Python:
 
 ## What does not round-trip
 
-One thing, by decision: `Dag.files_read`. It describes the load (which files to watch), not the
-graph, and `DagParts` leaves it out. Everything planning, hashing and the dry run read is in
+One thing, by decision: `Dag.files_read`, with `Dag.files_seen` (the state of each of those
+files just before the load read it; a path that had no file has none). They describe the load (which files to watch), not the graph, and `DagParts` leaves
+them out. Everything planning, hashing and the dry run read is in
 `DagParts` and comes back equal: the test compares the plan JSON at three pool sizes and
 narrowed to a key, `barca status` for every node, and six dry runs.
 
@@ -214,9 +215,9 @@ The IR is the smaller half. A step in another language also needs:
 
 ## What is left
 
-- `Dag.files_read` belongs in what `load` returns, beside the graph. `load::build_dag` returns a
+- `Dag.files_read` (and `Dag.files_seen`) belongs in what `load` returns, beside the graph. `load::build_dag` returns a
   `Dag` to about thirty holders in `barca-service`, `barca-run`, `barca-cli` and `barca-server` (the server keeps
-  an `Arc<Dag>` and reads `files_read` from it in one place, `read_cache::source_paths`);
+  an `Arc<Dag>` and reads `files_read` from it in `read_cache::source_paths`, `sources` and `watch`);
   changing that return type was out of scope while those files were being restructured.
 - Done in C6: what were `Dag::build`, `Dag::isolate` and `Dag::isolate_with` (inherent methods
   defined in the frontend) are the functions `build`, `isolate` and `isolate_with` of

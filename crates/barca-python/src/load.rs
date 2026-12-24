@@ -6,6 +6,7 @@
 use crate::parse::extract_pipeline;
 use barca_model::BarcaError;
 use barca_model::dag::Dag;
+use barca_model::file_state::FileState;
 use barca_model::graph_document::ExternalInput;
 use barca_model::process::Until;
 use std::fs;
@@ -50,7 +51,7 @@ pub async fn build_static_dag(files: &[String]) -> Result<Dag, BarcaError> {
     tokio::task::spawn_blocking(move || {
         load_files(
             &files,
-            &[],
+            &ImportedSources::default(),
             std::path::Path::new("python"),
             false,
             false,
@@ -120,7 +121,7 @@ pub async fn build_host_dag_until(
     tokio::task::spawn_blocking(move || {
         load_files(
             &files,
-            &[],
+            &ImportedSources::default(),
             &python,
             true,
             true,
@@ -163,10 +164,23 @@ pub fn source_dir(file: &std::path::Path) -> PathBuf {
 /// `@asset`/`@task`/`@sensor` of that name. With the whole project loaded every candidate is
 /// already in `loaded`, so nothing is read from disk. Paths are root-relative (the working
 /// directory), in the order found.
+///
+/// A `group(...)` in a given file names its members and output the same way (`group_refs`: the
+/// file, what it names), so the file that defines one is read too (#1334).
+///
+/// With them, every path looked at for a node that is in no loaded file, whether a file was
+/// there or not: a module created there later changes what is loaded.
+///
+/// `within` is the project root of a server's load, with symlinks resolved: a server reads no
+/// file outside it for an input or a member, so such a candidate is not looked at and the
+/// reference is returned in `refused` instead ([`inside`]). A one-shot command passes `None`
+/// and follows wherever the reference leads, as it always has.
 fn imported_sources(
     loaded_nodes: &[(String, Vec<crate::extracted::ExtractedNode>)],
+    group_refs: &[(String, Vec<barca_model::model::NodeRef>)],
     loaded: &std::collections::HashSet<String>,
-) -> Vec<String> {
+    within: Option<&std::path::Path>,
+) -> ImportedSources {
     use barca_model::model::{NodeRef, PartitionSpec};
     use std::collections::{HashMap, HashSet};
     let norm = |p: &std::path::Path| {
@@ -181,64 +195,167 @@ fn imported_sources(
             .map(|(nodes, _)| nodes)
     };
     let mut loaded: HashSet<String> = loaded.clone();
-    // Files probed on disk: their nodes, `None` when missing or unparseable.
-    let mut probed: HashMap<String, Option<Vec<crate::extracted::ExtractedNode>>> = HashMap::new();
-    let mut queue: Vec<(String, Vec<crate::extracted::ExtractedNode>)> = loaded_nodes.to_vec();
-    let mut added = Vec::new();
-    while let Some((file, nodes)) = queue.pop() {
-        for node in &nodes {
-            let refs =
+    // Files probed on disk: their nodes, `None` when missing or unparseable. With the
+    // file's state just before it was read, `None` when no file was there at all.
+    let mut probed: HashMap<
+        String,
+        (
+            Option<FileState>,
+            Option<Vec<crate::extracted::ExtractedNode>>,
+        ),
+    > = HashMap::new();
+    let mut refused = Vec::new();
+    // Each file with what it names: its nodes' inputs and partition sources, its groups' members.
+    let refs_of = |nodes: &[crate::extracted::ExtractedNode]| -> Vec<NodeRef> {
+        nodes
+            .iter()
+            .flat_map(|node| {
                 node.inputs
                     .iter()
                     .map(|i| &i.upstream)
                     .chain(node.partitions.values().filter_map(|p| match p {
                         PartitionSpec::DerivedFrom { source_ref } => Some(source_ref),
                         _ => None,
-                    }));
-            for r in refs {
-                let (candidates, name) = match r {
-                    NodeRef::Imported { module, name } => (
-                        crate::node_refs::Resolver::module_files(&file, module),
-                        name.as_str(),
+                    }))
+            })
+            .cloned()
+            .collect()
+    };
+    let mut queue: Vec<(String, Vec<NodeRef>)> = group_refs.to_vec();
+    queue.extend(
+        loaded_nodes
+            .iter()
+            .map(|(file, nodes)| (file.clone(), refs_of(nodes))),
+    );
+    let mut added = Vec::new();
+    while let Some((file, refs)) = queue.pop() {
+        for r in &refs {
+            let (candidates, name) = match r {
+                NodeRef::Imported { module, name } => (
+                    crate::node_refs::Resolver::module_files(&file, module),
+                    name.as_str(),
+                ),
+                NodeRef::Canonical(value) => match value.rsplit_once(':') {
+                    Some((path, name)) => (
+                        vec![
+                            PathBuf::from(path),
+                            source_dir(std::path::Path::new(&file)).join(path),
+                        ],
+                        name,
                     ),
-                    NodeRef::Canonical(value) => match value.rsplit_once(':') {
-                        Some((path, name)) => (
-                            vec![
-                                PathBuf::from(path),
-                                source_dir(std::path::Path::new(&file)).join(path),
-                            ],
-                            name,
-                        ),
-                        None => continue,
-                    },
-                    NodeRef::FunctionName(_) => continue,
-                };
-                let candidates: Vec<String> = candidates.iter().map(|c| norm(c)).collect();
-                if candidates.iter().any(|c| loaded.contains(c)) {
-                    continue;
-                }
-                let found = candidates.into_iter().find(|c| {
-                    probed
-                        .entry(c.clone())
-                        .or_insert_with(|| {
-                            std::path::Path::new(c)
-                                .is_file()
-                                .then(|| parse(c))
-                                .flatten()
-                        })
-                        .as_ref()
-                        .is_some_and(|nodes| nodes.iter().any(|n| n.function_name == name))
+                    None => continue,
+                },
+                NodeRef::FunctionName(_) => continue,
+            };
+            let candidates: Vec<String> = candidates.iter().map(|c| norm(c)).collect();
+            if candidates.iter().any(|c| loaded.contains(c)) {
+                continue;
+            }
+            let (candidates, outside): (Vec<String>, Vec<String>) = match within {
+                Some(root) => candidates
+                    .into_iter()
+                    .partition(|c| inside(root, std::path::Path::new(c))),
+                None => (candidates, Vec::new()),
+            };
+            let found = candidates.into_iter().find(|c| {
+                probed
+                    .entry(c.clone())
+                    .or_insert_with(|| {
+                        let state = FileState::of(std::path::Path::new(c));
+                        let nodes = state.is_some().then(|| parse(c)).flatten();
+                        (state, nodes)
+                    })
+                    .1
+                    .as_ref()
+                    .is_some_and(|nodes| nodes.iter().any(|n| n.function_name == name))
+            });
+            if let Some(found) = found {
+                loaded.insert(found.clone());
+                let nodes = probed
+                    .get(&found)
+                    .and_then(|(_, nodes)| nodes.clone())
+                    .unwrap_or_default();
+                queue.push((found.clone(), refs_of(&nodes)));
+                added.push(found);
+            } else if let Some(path) = outside.into_iter().next() {
+                refused.push(Refused {
+                    file: file.clone(),
+                    reference: r.clone(),
+                    path,
                 });
-                if let Some(found) = found {
-                    loaded.insert(found.clone());
-                    let nodes = probed.get(&found).cloned().flatten().unwrap_or_default();
-                    queue.push((found.clone(), nodes));
-                    added.push(found);
-                }
             }
         }
     }
-    added
+    let mut looked_at: Vec<(PathBuf, Option<FileState>)> = probed
+        .into_iter()
+        .map(|(path, (state, _))| (PathBuf::from(path), state))
+        .collect();
+    looked_at.sort_by(|a, b| a.0.cmp(&b.0));
+    ImportedSources {
+        files: added,
+        looked_at,
+        refused,
+    }
+}
+
+/// True when `path` (relative to the working directory, which is the project root) is under
+/// `root` once `..` and symlinks are resolved. `root` is already resolved. A path that does not
+/// exist yet is resolved as far as it exists.
+fn inside(root: &std::path::Path, path: &std::path::Path) -> bool {
+    let path = root.join(path);
+    if let Ok(real) = path.canonicalize() {
+        return real.starts_with(root);
+    }
+    let path = barca_model::config::normalize_lexically(&path);
+    let mut rest = Vec::new();
+    let mut existing = path.as_path();
+    loop {
+        if let Ok(mut real) = existing.canonicalize() {
+            real.extend(rest.iter().rev());
+            return real.starts_with(root);
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// A reference a server's load did not follow: `path`, where its node would be looked for, is
+/// outside the project root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Refused {
+    /// The loaded file that names it.
+    file: String,
+    reference: barca_model::model::NodeRef,
+    path: String,
+}
+
+impl Refused {
+    /// What is added to the message of the input or the group that names it.
+    fn note(&self) -> String {
+        format!(
+            "'{}' is outside the project root: a server reads a file it was not started with \
+             only under the root (`barca docs discovery`)",
+            self.path
+        )
+    }
+}
+
+/// What [`imported_sources`] found: the pipeline files to read besides the given ones, and
+/// every path it looked at for them.
+#[derive(Default)]
+struct ImportedSources {
+    files: Vec<String>,
+    /// Each with its state just before it was looked at, `None` when no file was there. For
+    /// the second pass of a load, every path the first pass looked at as well, the given
+    /// files included: the second pass reads them again, and a file that changed in between
+    /// was followed from one text and loaded from another.
+    looked_at: Vec<(PathBuf, Option<FileState>)>,
+    refused: Vec<Refused>,
 }
 
 pub fn build_dag_blocking(
@@ -269,7 +386,7 @@ pub fn build_dag_and_extracted_blocking(
 ) -> Result<(Dag, Vec<crate::extracted::ExtractedNode>), BarcaError> {
     load_files(
         file_args,
-        &[],
+        &ImportedSources::default(),
         python,
         false,
         true,
@@ -287,7 +404,7 @@ fn load_blocking(
 ) -> Result<(Dag, Vec<LoadError>), BarcaError> {
     load_files(
         file_args,
-        &[],
+        &ImportedSources::default(),
         python,
         partial,
         true,
@@ -305,17 +422,26 @@ struct Loaded {
 }
 
 /// [`load_blocking`] of `file_args`, after `imported`: pipeline files read only because a
-/// node in `file_args` takes an input from them (#551). Only their nodes upstream of a node in
-/// `file_args` are kept, so naming one file never runs another file's unrelated assets.
+/// node in `file_args` takes an input from them (#551) or a group in `file_args` names a node
+/// in them (#1334). Only their nodes upstream of a node in `file_args`, the nodes such a group
+/// names and what is upstream of those are kept, so naming one file never runs another file's
+/// unrelated assets. A server's load (`partial`) reads them the same way: the files it was
+/// started with are the given ones.
 fn load_files(
     file_args: &[String],
-    imported: &[String],
+    imported: &ImportedSources,
     python: &std::path::Path,
     partial: bool,
     evaluate: bool,
     supplied: &std::collections::HashSet<String>,
     until: Until<'_>,
 ) -> Result<Loaded, BarcaError> {
+    let ImportedSources {
+        files: imported,
+        looked_at,
+        refused,
+    } = imported;
+    let mut refused = refused.clone();
     let file_args: Vec<String> = imported.iter().chain(file_args).cloned().collect();
     let file_args = file_args.as_slice();
     let mut errors = Vec::new();
@@ -323,8 +449,19 @@ fn load_files(
     let mut sources: Vec<(PathBuf, std::rc::Rc<str>)> = Vec::with_capacity(file_args.len());
     let mut group_declarations = Vec::new();
     let mut nodes_by_file: Vec<Vec<crate::extracted::ExtractedNode>> = Vec::new();
+    // Every project file this load looks at, with its state just before the first look. An
+    // earlier pass looked first.
+    let mut looked: std::collections::BTreeMap<PathBuf, Option<FileState>> = Default::default();
+    let look = |looked: &mut std::collections::BTreeMap<PathBuf, Option<FileState>>,
+                paths: &[(PathBuf, Option<FileState>)]| {
+        for (path, state) in paths {
+            looked.entry(path.clone()).or_insert_with(|| state.clone());
+        }
+    };
+    look(&mut looked, looked_at);
     for arg in file_args {
         let path = PathBuf::from(arg);
+        look(&mut looked, &[(path.clone(), FileState::of(&path))]);
         match fs::read_to_string(&path) {
             Ok(source) => sources.push((path, source.into())),
             Err(error) if partial => errors.push(LoadError {
@@ -411,9 +548,9 @@ fn load_files(
         }
     }
     // Every step's cone has been hashed: these are all the project files it looked at.
-    let files_read = cones.paths_probed();
+    look(&mut looked, &cones.paths_probed());
 
-    if !partial && imported.is_empty() {
+    if imported.is_empty() {
         let loaded_nodes: Vec<(String, Vec<crate::extracted::ExtractedNode>)> = sources
             .iter()
             .map(|(path, _)| {
@@ -434,18 +571,43 @@ fn load_files(
                     .replace('\\', "/")
             })
             .collect();
-        let more = imported_sources(&loaded_nodes, &loaded);
-        if !more.is_empty() {
+        let group_refs: Vec<(String, Vec<barca_model::model::NodeRef>)> = group_declarations
+            .iter()
+            .map(|d| (d.file.clone(), d.references().cloned().collect()))
+            .collect();
+        // A server follows only under its project root; a one-shot command wherever it leads.
+        let within = partial.then(|| root.canonicalize().unwrap_or_else(|_| root.clone()));
+        let mut more = imported_sources(&loaded_nodes, &group_refs, &loaded, within.as_deref());
+        if !more.files.is_empty() {
             // Dependencies first, so the given files' nodes stay last.
-            let more: Vec<String> = more.into_iter().rev().collect();
+            more.files.reverse();
+            look(&mut looked, &more.looked_at);
+            more.looked_at = looked.into_iter().collect();
             return load_files(file_args, &more, python, partial, evaluate, supplied, until);
         }
+        // Nothing to read, but where a missing node's file was looked for is still part of
+        // what this graph was loaded from.
+        look(&mut looked, &more.looked_at);
+        refused = more.refused;
     }
+    let files_read: Vec<PathBuf> = looked.keys().cloned().collect();
+    let files_seen: std::collections::HashMap<PathBuf, FileState> = looked
+        .into_iter()
+        .filter_map(|(path, state)| Some((path, state?)))
+        .collect();
     if !imported.is_empty() {
+        // Groups are declared for the files named; an imported file's would name pruned nodes.
+        group_declarations.retain(|d| !imported.contains(&d.file));
+        let resolver = crate::node_refs::Resolver::new(&all_nodes);
         let given: Vec<String> = all_nodes
             .iter()
             .filter(|n| !imported.contains(&n.source_file))
             .map(|n| n.continuity_key())
+            .chain(group_declarations.iter().flat_map(|d| {
+                d.references()
+                    .filter_map(|r| resolver.resolve_id(&d.file, r))
+                    .collect::<Vec<_>>()
+            }))
             .collect();
         let given: Vec<&str> = given.iter().map(String::as_str).collect();
         // `isolate` rather than `build`: a broken definition elsewhere in an imported file must
@@ -459,8 +621,6 @@ fn load_files(
             .collect();
         all_nodes
             .retain(|n| !imported.contains(&n.source_file) || keep.contains(&n.continuity_key()));
-        // Groups are declared for the files named; an imported file's would name pruned nodes.
-        group_declarations.retain(|d| !imported.contains(&d.file));
     }
 
     if !partial {
@@ -490,6 +650,7 @@ fn load_files(
         dag.groups = groups;
         dag.cannot_run = cannot_run(&dag, &broken_imports);
         dag.files_read = files_read;
+        dag.files_seen = files_seen;
         return Ok(Loaded {
             dag,
             errors,
@@ -514,13 +675,40 @@ fn load_files(
         crate::link::isolate_with(&healthy, &failed_files, unevaluated, supplied);
     dag.cannot_run = cannot_run(&dag, &broken_imports);
     dag.files_read = files_read;
+    dag.files_seen = files_seen;
     failures.extend(additional);
-    for (id, error) in failures {
-        let file = all_nodes
-            .iter()
-            .find(|n| n.continuity_key() == id)
-            .map(|n| n.source_file.clone())
-            .unwrap_or_default();
+    // Why a reference that was not followed stayed unknown, by the file that names it.
+    let group_notes: std::collections::HashMap<String, String> = refused
+        .iter()
+        .filter(|r| {
+            group_declarations
+                .iter()
+                .any(|d| d.file == r.file && d.references().any(|named| *named == r.reference))
+        })
+        .map(|r| (r.file.clone(), r.note()))
+        .collect();
+    for (id, mut error) in failures {
+        let node = all_nodes.iter().find(|n| n.continuity_key() == id);
+        let file = node.map(|n| n.source_file.clone()).unwrap_or_default();
+        let note = node.and_then(|node| {
+            refused.iter().find(|r| {
+                r.file == node.source_file
+                    && node
+                        .inputs
+                        .iter()
+                        .map(|input| &input.upstream)
+                        .chain(node.partitions.values().filter_map(|p| match p {
+                            barca_model::model::PartitionSpec::DerivedFrom { source_ref } => {
+                                Some(source_ref)
+                            }
+                            _ => None,
+                        }))
+                        .any(|named| *named == r.reference)
+            })
+        });
+        if let Some(note) = note {
+            error = format!("{error}. {}", note.note());
+        }
         errors.push(LoadError {
             file,
             error,
@@ -561,8 +749,11 @@ fn load_files(
                 }
             }
             Err(error) => errors.push(LoadError {
+                error: match group_notes.get(&file) {
+                    Some(note) => format!("{error} {note}"),
+                    None => error.to_string(),
+                },
                 file,
-                error: error.to_string(),
                 affected_nodes: Vec::new(),
             }),
         }
@@ -1037,5 +1228,332 @@ mod source_dir_tests {
             PathBuf::from("/abs/sub")
         );
         assert!(std::fs::read_dir(source_dir(Path::new("p.py"))).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod following_tests {
+    use super::{Refused, build_dag, build_partial_dag, imported_sources, inside};
+    use barca_model::model::NodeRef;
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    const HEAD: &str = "from barca import asset, asset_ref, group\n";
+
+    fn write(root: &Path, file: &str, source: &str) -> String {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, source).unwrap();
+        path.display().to_string()
+    }
+
+    /// The given file as the loader hands it to `imported_sources`: its nodes, and itself as
+    /// the one file loaded.
+    type Given = (
+        Vec<(String, Vec<crate::extracted::ExtractedNode>)>,
+        HashSet<String>,
+    );
+
+    fn given(file: &str) -> Given {
+        let source = std::fs::read_to_string(file).unwrap();
+        let nodes = crate::parse::extract_nodes(&source, file).unwrap();
+        (
+            vec![(file.to_string(), nodes)],
+            HashSet::from([file.into()]),
+        )
+    }
+
+    fn ids(dag: &barca_model::dag::Dag) -> Vec<String> {
+        let mut ids: Vec<String> = dag.topo_order().into_iter().map(String::from).collect();
+        ids.sort();
+        ids
+    }
+
+    /// A project under the working directory, which is the root a load resolves imports from:
+    /// its directory, root-relative, and the name its modules are imported under.
+    fn project() -> (tempfile::TempDir, String) {
+        let dir = tempfile::Builder::new()
+            .prefix("following_")
+            .tempdir_in(".")
+            .unwrap();
+        let name = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        (dir, name)
+    }
+
+    /// A load of a group file and a file with an input brings the files that define what they
+    /// name, with what those nodes depend on and nothing else of those files, and records each
+    /// file it read for them. A server's load (partial) and a one-shot load do the same.
+    #[tokio::test]
+    async fn a_group_member_and_an_input_bring_their_files_and_only_the_nodes_named() {
+        let (_dir, p) = project();
+        let root = Path::new(&p);
+        let a = write(
+            root,
+            "a.py",
+            &format!(
+                "{HEAD}from {p}.b import up\n@asset(inputs={{'v': up}})\ndef down(v): return v\n"
+            ),
+        );
+        let b = write(
+            root,
+            "b.py",
+            &format!("{HEAD}@asset()\ndef up(): return 1\n@asset()\ndef other(): return 2\n"),
+        );
+        let g = write(
+            root,
+            "g.py",
+            &format!(
+                "{HEAD}from {p}.c import member\ngroup('G', members=[member], output=member)\n"
+            ),
+        );
+        let c = write(
+            root,
+            "c.py",
+            &format!(
+                "{HEAD}from {p}.d import deep\n@asset(inputs={{'v': deep}})\ndef member(v): return v\n\
+                 @asset()\ndef sibling(): return 3\n"
+            ),
+        );
+        let d = write(
+            root,
+            "d.py",
+            &format!("{HEAD}@asset()\ndef deep(): return 4\n"),
+        );
+        let mut expected = vec![
+            format!("{a}:down"),
+            format!("{b}:up"),
+            format!("{c}:member"),
+            format!("{d}:deep"),
+        ];
+        expected.sort();
+        let files = [a.clone(), g.clone()];
+        let python = Path::new("/nonexistent-python");
+        for partial in [true, false] {
+            let dag = if partial {
+                let (dag, errors) = build_partial_dag(&files, python).await.unwrap();
+                assert!(errors.is_empty(), "{errors:?}");
+                dag
+            } else {
+                build_dag(&files, python).await.unwrap()
+            };
+            assert_eq!(
+                ids(&dag),
+                expected,
+                "partial={partial}: no other, no sibling"
+            );
+            assert_eq!(dag.groups.len(), 1, "partial={partial}");
+            assert_eq!(dag.groups[0].members, vec![format!("{c}:member")]);
+            for followed in [&b, &c, &d] {
+                let followed = PathBuf::from(followed);
+                assert!(dag.files_read.contains(&followed), "{followed:?}");
+                assert!(dag.files_seen.contains_key(&followed), "{followed:?}");
+            }
+            assert!(dag.files_seen.keys().all(|p| dag.files_read.contains(p)));
+            // The files the load was given are among them, each with its state.
+            for given in &files {
+                assert!(
+                    dag.files_seen.contains_key(&PathBuf::from(given)),
+                    "{given}"
+                );
+            }
+        }
+
+        // While the member's module is missing, a server's load says so, keeps the rest, and
+        // records where it looked: the path whose appearing changes what is loaded.
+        std::fs::remove_file(&c).unwrap();
+        let (dag, errors) = build_partial_dag(&files, python).await.unwrap();
+        assert_eq!(ids(&dag), vec![format!("{a}:down"), format!("{b}:up")]);
+        let [error] = errors.as_slice() else {
+            panic!("{errors:?}")
+        };
+        assert_eq!(error.file, g);
+        let expected = format!("unknown or ambiguous member member (from {p}.c)");
+        assert!(error.error.contains(&expected), "{}", error.error);
+        assert!(dag.files_read.contains(&PathBuf::from(&c)));
+        assert!(!dag.files_seen.contains_key(&PathBuf::from(&c)));
+        assert_eq!(
+            dag.files_seen.get(&PathBuf::from(&b)),
+            barca_model::file_state::FileState::of(Path::new(&b)).as_ref(),
+            "a file nothing wrote since is in the state the load saw"
+        );
+    }
+
+    /// Where a node's file was looked for is part of what the graph was loaded from, whether
+    /// a file was there or not: its state then is what tells a file deleted during a load from
+    /// one that was never there.
+    #[test]
+    fn each_path_looked_at_is_recorded_with_whether_a_file_was_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a = write(
+            root,
+            "a.py",
+            &format!(
+                "{HEAD}from b import up\nfrom gone import lost\n\
+                 @asset(inputs={{'v': up, 'w': lost}})\ndef down(v, w): return v\n"
+            ),
+        );
+        let b = write(
+            root,
+            "b.py",
+            &format!("{HEAD}@asset()\ndef up(): return 1\n"),
+        );
+        // A file that is there but does not define the node is looked at and not followed.
+        let (nodes, loaded) = given(&a);
+        let found = imported_sources(&nodes, &[], &loaded, None);
+        assert_eq!(found.files, vec![b.clone()]);
+        assert!(found.refused.is_empty());
+        let looked = |file: &str| {
+            let path = root.join(file);
+            found
+                .looked_at
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, state)| state.is_some())
+        };
+        assert_eq!(looked("b.py"), Some(true));
+        assert_eq!(looked("gone.py"), Some(false));
+        assert_eq!(looked("gone/__init__.py"), Some(false));
+        assert_eq!(looked("a.py"), None, "a given file is not looked for");
+
+        // A group's member is looked for the same way, with no node naming it.
+        let refs = vec![(
+            a.clone(),
+            vec![NodeRef::Imported {
+                module: "b".into(),
+                name: "up".into(),
+            }],
+        )];
+        let by_group = imported_sources(&[], &refs, &loaded, None);
+        assert_eq!(by_group.files, vec![b]);
+    }
+
+    /// A server's load (`within`) follows an input or a member only under its root, however
+    /// the reference is written, and reads nothing outside it. A one-shot load follows.
+    #[test]
+    fn a_server_load_follows_nothing_outside_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let root = top.join("project");
+        let x = write(
+            &top,
+            "outside/x.py",
+            &format!("{HEAD}@asset()\ndef up(): return 1\n"),
+        );
+        write(
+            &root,
+            "inside.py",
+            &format!("{HEAD}@asset()\ndef up(): return 1\n"),
+        );
+        write(&root, "pkg/__init__.py", "");
+        std::os::unix::fs::symlink(&x, root.join("link.py")).unwrap();
+        let down = "def down(v): return v\n";
+        let cases = [
+            (
+                "a.py",
+                format!("{HEAD}@asset(inputs={{'v': asset_ref('../outside/x.py:up')}})\n{down}"),
+            ),
+            (
+                "a.py",
+                format!("{HEAD}@asset(inputs={{'v': asset_ref('{x}:up')}})\n{down}"),
+            ),
+            (
+                "pkg/a.py",
+                format!("{HEAD}from ...outside.x import up\n@asset(inputs={{'v': up}})\n{down}"),
+            ),
+            (
+                "a.py",
+                format!("{HEAD}from link import up\n@asset(inputs={{'v': up}})\n{down}"),
+            ),
+        ];
+        for (file, source) in cases {
+            let a = write(&root, file, &source);
+            let (nodes, loaded) = given(&a);
+            let served = imported_sources(&nodes, &[], &loaded, Some(&root));
+            assert!(served.files.is_empty(), "{source}: {:?}", served.files);
+            let [Refused { file, path, .. }] = served.refused.as_slice() else {
+                panic!("{source}: {:?}", served.refused)
+            };
+            assert_eq!(*file, a);
+            assert!(!inside(&root, Path::new(path)), "{path}");
+            assert!(
+                served.looked_at.iter().all(|(p, _)| inside(&root, p)),
+                "{source}: {:?}",
+                served.looked_at
+            );
+            let one_shot = imported_sources(&nodes, &[], &loaded, None);
+            assert_eq!(one_shot.files.len(), 1, "{source}");
+            assert!(one_shot.refused.is_empty());
+        }
+        // Under the root it follows, and a path that is not there yet is under it or not by
+        // the part of it that exists.
+        let a = write(
+            &root,
+            "a.py",
+            &format!("{HEAD}from inside import up\n@asset(inputs={{'v': up}})\n{down}"),
+        );
+        let (nodes, loaded) = given(&a);
+        let served = imported_sources(&nodes, &[], &loaded, Some(&root));
+        assert_eq!(
+            served.files,
+            vec![root.join("inside.py").display().to_string()]
+        );
+        assert!(served.refused.is_empty());
+        assert!(inside(&root, Path::new("new/later.py")));
+        assert!(inside(&root, Path::new("pkg/../new/later.py")));
+        assert!(!inside(&root, Path::new("../new/later.py")));
+        assert!(!inside(&root, &top.join("outside/later.py")));
+    }
+
+    /// The server's message for a reference it did not follow says why. (The project root is
+    /// the working directory, which this temporary directory is outside of.)
+    #[tokio::test]
+    async fn a_server_says_why_an_input_or_a_member_outside_its_root_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let x = write(
+            root,
+            "x.py",
+            &format!("{HEAD}@asset()\ndef up(): return 1\n"),
+        );
+        let a = write(
+            root,
+            "a.py",
+            &format!("{HEAD}from x import up\n@asset(inputs={{'v': up}})\ndef down(v): return v\n"),
+        );
+        let g = write(
+            root,
+            "g.py",
+            &format!("{HEAD}from x import up\ngroup('G', members=[up], output=up)\n"),
+        );
+        let python = Path::new("/nonexistent-python");
+        let (dag, errors) = build_partial_dag(&[a.clone(), g.clone()], python)
+            .await
+            .unwrap();
+        assert!(dag.topo_order().is_empty(), "{:?}", dag.topo_order());
+        let why = format!("'{x}' is outside the project root");
+        let of = |file: &str| {
+            let error = errors.iter().find(|e| e.file == file).expect(file);
+            error.error.clone()
+        };
+        assert!(of(&a).contains("'up' is imported from x"), "{}", of(&a));
+        assert!(of(&a).contains(&why), "{}", of(&a));
+        assert!(
+            of(&g).contains("unknown or ambiguous member up (from x)"),
+            "{}",
+            of(&g)
+        );
+        assert!(of(&g).contains(&why), "{}", of(&g));
+        // None of `x.py`'s nodes is loaded (above). The file is still read: it is the module
+        // `a.py` imports from its own directory, hashed into its steps' cones, so a change to
+        // it is a change of the sources. Under its resolved name: a temporary directory is
+        // behind a symlink on macOS, where the path as written is never in the list.
+        let real = Path::new(&x).canonicalize().unwrap();
+        assert!(dag.files_read.contains(&real), "{:?}", dag.files_read);
     }
 }

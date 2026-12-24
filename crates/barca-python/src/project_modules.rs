@@ -26,6 +26,7 @@
 //! sits) and anything outside those entries are never read.
 
 use crate::cone::{self, Module, ModuleSource};
+use barca_model::file_state::FileState;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,9 @@ use std::rc::Rc;
 #[derive(Default)]
 struct SourceFiles {
     sources: RefCell<HashMap<PathBuf, Option<Rc<str>>>>,
+    /// The state of each file read from disk, taken just before it was read; `None` where
+    /// there was no regular file.
+    seen: RefCell<HashMap<PathBuf, Option<FileState>>>,
     /// Modules by file and import name, so a helper that several import paths reach under the
     /// same name is parsed once per plan.
     modules: RefCell<HashMap<(PathBuf, String), Rc<Module>>>,
@@ -56,6 +60,10 @@ impl SourceFiles {
         if let Some(known) = self.sources.borrow().get(path) {
             return known.clone();
         }
+        // Before the read: a write between the two shows as another state afterwards.
+        self.seen
+            .borrow_mut()
+            .insert(path.to_path_buf(), FileState::of(path));
         let source: Option<Rc<str>> = std::fs::read_to_string(path).ok().map(Rc::from);
         #[cfg(test)]
         if source.is_some() {
@@ -664,10 +672,18 @@ impl ProjectCones {
         self.files.read.borrow().clone()
     }
 
-    /// Every path looked up while loading, whether a file was there or not, sorted.
-    pub(crate) fn paths_probed(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = self.files.sources.borrow().keys().cloned().collect();
-        paths.sort();
+    /// Every path read from disk or looked for while loading, sorted, each with its state
+    /// just before: `None` where there was no regular file. The pipeline files are given, not
+    /// read, and are not here.
+    pub(crate) fn paths_probed(&self) -> Vec<(PathBuf, Option<FileState>)> {
+        let mut paths: Vec<(PathBuf, Option<FileState>)> = self
+            .files
+            .seen
+            .borrow()
+            .iter()
+            .map(|(path, state)| (path.clone(), state.clone()))
+            .collect();
+        paths.sort_by(|a, b| a.0.cmp(&b.0));
         paths
     }
 }

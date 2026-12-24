@@ -124,7 +124,7 @@ impl Project<'_> {
             .collect();
         let (host, external, errors) =
             build_host_dag_until(self.files, supplied.clone(), self.python, until).await?;
-        let files_read = host.files_read.clone();
+        let (files_read, files_seen) = (host.files_read.clone(), host.files_seen.clone());
         let sources = documents
             .values()
             .map(|d| DocumentSource::parse(&d.text))
@@ -139,6 +139,7 @@ impl Project<'_> {
         )
         .map_err(|e| BarcaError::Usage(format!("graph document: {e}")))?;
         dag.files_read = files_read;
+        dag.files_seen = files_seen;
         if !supplied.is_empty() {
             self.bind(&mut dag, &supplied)?;
         }
@@ -154,9 +155,16 @@ impl Project<'_> {
             .iter()
             .map(|f| normal(f))
             .collect();
+        // Each file's state before `operations` reads it, as loading records its own.
+        for file in listed.iter().map(|f| self.cfg.project_root.join(f)) {
+            if let Some(state) = barca_model::file_state::FileState::of(&file) {
+                dag.files_seen.entry(file.clone()).or_insert(state);
+            }
+            if !dag.files_read.contains(&file) {
+                dag.files_read.push(file);
+            }
+        }
         let (offered, problems) = operations(&self.cfg.project_root, &listed);
-        dag.files_read
-            .extend(listed.iter().map(|f| self.cfg.project_root.join(f)));
         for node in dag.graph.node_weights_mut() {
             if !submitted.contains(&node.id) {
                 continue;

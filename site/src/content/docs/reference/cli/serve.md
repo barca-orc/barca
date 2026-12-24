@@ -30,7 +30,7 @@ barca serve pipeline.py --run-timeout 3600   # stop a run that takes longer than
 |---|---|---|
 | `-p`, `--port <PORT>` | `8274` | Port to listen on. |
 | `--host <IP>` | `127.0.0.1` | IP address to bind on; `0.0.0.0` (or `::`) listens on every interface. |
-| `--watch` | off | Re-parse the DAG when a source file changes. Files added later still need a restart. |
+| `--watch` | off | Re-parse the DAG when a file it was read from changes. A file added later is read only for the nodes a loaded file takes as inputs or names in a group; its other nodes need a restart. |
 | `--no-schedule` | off | Do not fire `Schedule(...)` nodes. |
 | `--timezone <TZ>` | `local` | Timezone for cron: `local`, `utc` or an IANA name such as `America/New_York`. Any other value is a usage error (exit 2). |
 | `--read-only` | off | Refuse runs, never schedule; read compatible WAL metadata in place, never writing it. |
