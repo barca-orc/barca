@@ -202,6 +202,8 @@ struct UploadTally {
     bytes: AtomicU64,
     /// The size each answered one was queued with, confirmed or failed.
     answered_bytes: AtomicU64,
+    /// The answered ones that failed.
+    failed: AtomicU64,
 }
 
 /// Where the uploads queued since the last [`TransferClient::drain`] are: how many have their
@@ -216,6 +218,8 @@ pub struct UploadProgress {
     /// The queued size of the answered ones, confirmed or failed: `queued_bytes` less this
     /// is the size of the `queued - answered` uploads still without an answer.
     pub answered_bytes: u64,
+    /// The answered ones that failed.
+    pub failed: u64,
 }
 
 impl UploadProgress {
@@ -261,6 +265,11 @@ impl UploadProgressReader {
                 .load(Ordering::Relaxed)
                 .saturating_sub(self.base.answered_bytes)
                 .min(self.queued_bytes),
+            failed: self
+                .tally
+                .failed
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.base.failed),
         }
     }
 }

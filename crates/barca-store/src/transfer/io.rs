@@ -133,9 +133,10 @@ pub(super) async fn io_task(
                 }
                 if let Some((tx, uploaded, failed, tally, t0, what)) = pending.remove(&id) {
                     if let Some((tally, queued_bytes)) = tally {
-                        if let Ok(t) = &result {
-                            tally.bytes.fetch_add(t.bytes, Ordering::Relaxed);
-                        }
+                        match &result {
+                            Ok(t) => tally.bytes.fetch_add(t.bytes, Ordering::Relaxed),
+                            Err(_) => tally.failed.fetch_add(1, Ordering::Relaxed),
+                        };
                         tally.answered_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
                         tally.answered.fetch_add(1, Ordering::Relaxed);
                     }

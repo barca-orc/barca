@@ -184,8 +184,11 @@ attempt within `transfer_timeout`, printing what it waits for on the progress in
 of the node it returns: its run claims those rows and no others
 (`ResolvedConfig::returned_uploads_only`), uploads them after the claim and before its
 workers start, and leaves every other row as it was for the next command. A row a live run
-holds is not taken: without a server the command exits 3 naming that run, and says to
-retry when it has ended. A result whose upload fails in that command's own run is uploaded
+holds is not taken: the command waits for that run's upload of it, with a server or
+without, as a run with a server waits for a needed row (below), and signs when the row is
+gone. When that wait gives up the command exits 3 naming that run, and says to retry when
+it has ended. Conformance:
+`test_get_o_url_beside_the_run_that_uploads_its_result_waits_for_that_run`. A result whose upload fails in that command's own run is uploaded
 once more before signing; those rows are claimed under an id no live run has, so the
 identity check above applies, but a run that starts meanwhile may claim and upload the same
 row too. A run with a server configured does so, after the claim and before its workers start, for
@@ -221,7 +224,20 @@ because they are one transaction, and the commands' transactions are serialized.
 ends the claim is made again, and takes the rows the holder gave back; that repeats until no
 needed row is in the second set. The held posts are read before the claim and again after
 it; when the second read names a location the first did not (a run ended in between), the
-claim is made again with it. Two further rules close what the claim cannot see:
+claim is made again with it.
+
+Those claims take needed rows only. The rows the run uploads beside its steps are claimed
+once, afterwards: when no needed row is in the second set, or the wait gave up. Invariant: a
+run that waits holds no row it is not uploading. A run that claimed the other rows before it
+waited kept them in flight and idle for the whole wait, and two runs that each held, that
+way, a row the other needed waited for each other until `transfer_timeout` and then both
+computed. One exception remains, from the code and not run: the held posts are read once
+more after the claim of the other rows, and when that read names a new location (a run
+ended between the two) the needed rows are claimed again, and a wait that follows finds the
+run holding the other rows. Conformance:
+`test_a_command_that_waits_holds_no_result_it_uploads_beside_its_steps`.
+
+Two further rules close what the claim cannot see:
 
 - The run records, before it asks the ledger, whether this host had any pending row. If it
   had, then after the claim it sends the held posts those rows were in (another run may have
@@ -240,7 +256,11 @@ stopped between its lookup and its claim until the first has claimed),
 It prints `[barca] waiting for pending uploads to <store>: <n> pending results this run
 needs, held by run <id> on this machine, which has <m> left to upload`, and the same after
 `[barca] still waiting for pending uploads to <store> (<secs>s):` on the progress interval;
-`<m>` is every row that run holds. The wait ends when no awaited row is held:
+`<m>` is every row that run holds. When another run takes an awaited row over (the first
+holder was killed and a third command claimed the row before this one looked again) the
+line names that run from then on, and the limit below starts again
+(`test_the_wait_names_the_run_that_took_the_results_over`). The wait ends when no awaited
+row is held:
 
 - The rows the holder uploaded are gone. The laptop runs they held back are posted by
   whichever of the two runs gets there first, and the waiting run asks the ledger again
@@ -258,9 +278,10 @@ waiting for <n> pending results this run needs, held by run <id> on this machine
 <m> left to upload: nothing was confirmed for <secs>s (transfer_timeout); what the server
 does not have is computed again`, and goes on: "Replaced while in flight" applies to what it
 computes again, and the invariant above does not hold for that run. A cancelled wait ends
-the run as cancelled. A run without a server does not wait and uploads nothing before its
-steps (`get -o url` apart): this machine's own record is its cache, and a pending result is
-a hit there.
+the run as cancelled. A run without a server, `get -o url` apart, does not wait and uploads
+nothing before its steps: this machine's own record is its cache, and a pending result is
+a hit there. A `get -o url` without a server that gives up prints the warning ending
+`...; the command goes on without them`, and exits 3 as above.
 
 **Held posts and a result computed again.** A held post names the digest of the copy its run
 computed. Two rules keep it from naming a copy the store will not hold:

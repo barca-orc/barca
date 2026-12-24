@@ -522,7 +522,107 @@ def test_a_failed_upload_is_given_back_while_the_run_that_took_it_goes_on(team):
         (team.a / "release").write_text("")
         x_code, x_out = x.finish()
     assert x_code == 0, x.stderr
-    # X says what became of the three it took, and records nothing over the other command's.
-    assert "3 pending results still not uploaded" in x.stderr, x.stderr
+    # The other command uploaded the three X gave back: X does not say they are still not
+    # uploaded, and records nothing over the other command's.
+    assert "still not uploaded" not in x.stderr, x.stderr
     assert set(upload_rows(team.a)) <= {"slow"}
     assert first["run_id"] not in unsynced(team.a)
+
+
+def test_a_command_that_waits_holds_no_result_it_uploads_beside_its_steps(team, tmp_path):
+    """Two commands each needed a result the other had taken to upload beside its steps, and
+    waited for each other for the whole `transfer_timeout`, then both computed (#1323).
+
+    W holds `noisy`. Y (`get noisy`) waits for W; it took `feed` and `from_feed`, which it
+    does not need, before it waited. Y is stopped so that it does not see W die; X
+    (`get from_feed`) then needs the two results Y held, and took `noisy` beside its steps.
+    Y now takes nothing while it waits, so X uploads the three and ends while Y is stopped,
+    and Y finds `noisy` in the store when it goes on."""
+    first = left_pending(team, "noisy")
+    hold = tmp_path / "hold"
+    hold.mkdir()
+    w, w_run = holder(team, hold, "base", {"noisy"})
+    y = None
+    try:
+        left_pending(team, "from_feed")
+        before = upload_rows(team.a)
+        assert {"noisy", "feed", "from_feed"} <= set(before), before
+        y = Started(team, "y", "get", "noisy", "-o", "value", "--json", BARCA_TRANSFER_TIMEOUT="20")
+        wait_until(lambda: f"held by run {w_run}" in y.stderr, "Y to wait for W", proc=y.proc)
+        # Y waits and has taken nothing: every result is still whose it was.
+        while_waiting = upload_rows(team.a)
+        y.proc.send_signal(signal.SIGSTOP)
+        w.proc.send_signal(signal.SIGKILL)
+        w.proc.wait(timeout=30)
+        x = Started(
+            team, "x2", "get", "from_feed", "-o", "value", "--json", BARCA_TRANSFER_TIMEOUT="20"
+        )
+        x_code, x_out = x.finish()
+        y.proc.send_signal(signal.SIGCONT)
+        y_code, y_out = y.finish()
+    finally:
+        (hold / "release").write_text("")
+        for started in (w, y):
+            if started is not None and started.proc.poll() is None:
+                started.proc.send_signal(signal.SIGCONT)
+                started.proc.kill()
+    assert while_waiting == before, (before, while_waiting)
+    assert x_code == 0, x.stderr
+    assert y_code == 0, y.stderr
+    # Neither waited for the other, and nothing that was pending was computed again (a
+    # sensor runs in every command).
+    assert "held by run" not in x.stderr, x.stderr
+    assert "no longer waiting for" not in x.stderr + y.stderr, x.stderr + y.stderr
+    assert computed(json.loads(x_out)) == {"pipeline.py:feed"}, x_out
+    result = json.loads(y_out)
+    assert computed(result) == set(), result
+    assert result["final_output"] == first["final_output"]
+    assert not ({"noisy", "feed", "from_feed"} & set(upload_rows(team.a)))
+    assert unsynced(team.a) == []
+
+
+def test_the_wait_names_the_run_that_took_the_results_over(team, tmp_path):
+    """W holds `noisy` and Y waits for it. W dies and X takes `noisy` before Y looks again
+    (Y is stopped meanwhile): Y's `still waiting` line named W for as long as the number of
+    results held on the machine stayed the same."""
+    first = left_pending(team, "noisy")
+    hold, hold_x = tmp_path / "hold", tmp_path / "hold-x"
+    hold.mkdir()
+    hold_x.mkdir()
+    w, w_run = holder(team, hold, "base", {"noisy"})
+    x = y = None
+    try:
+        y = Started(team, "y", "get", "noisy", "-o", "value", "--json")
+        wait_until(lambda: f"held by run {w_run}" in y.stderr, "Y to wait for W", proc=y.proc)
+        y.proc.send_signal(signal.SIGSTOP)
+        w.proc.send_signal(signal.SIGKILL)
+        w.proc.wait(timeout=30)
+        # X holds one result, as W did: the number held does not change.
+        x = Started(team, "x2", "get", "noisy", "--json", hold=hold_x)
+        wait_until((hold_x / "put.started").exists, "X to start the upload", proc=x.proc)
+        x_run = upload_rows(team.a)["noisy"]
+        assert x_run != w_run
+        y.proc.send_signal(signal.SIGCONT)
+        wait_until(
+            lambda: any(
+                "still waiting for pending uploads" in line and f"held by run {x_run}" in line
+                for line in y.stderr.splitlines()
+            ),
+            "Y to name the run that holds the result now",
+            proc=y.proc,
+        )
+        (hold_x / "release").write_text("")
+        x_code, _ = x.finish()
+        y_code, y_out = y.finish()
+    finally:
+        (hold / "release").write_text("")
+        (hold_x / "release").write_text("")
+        for started in (w, x, y):
+            if started is not None and started.proc.poll() is None:
+                started.proc.send_signal(signal.SIGCONT)
+                started.proc.kill()
+    assert x_code == 0, x.stderr
+    assert y_code == 0, y.stderr
+    result = json.loads(y_out)
+    assert computed(result) == set(), result
+    assert result["final_output"] == first["final_output"]

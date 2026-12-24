@@ -97,8 +97,9 @@ fn local_path_is_a_plain_path_or_a_file_uri() {
 // the Rust side independent of barca._transfer. The store is a plain
 // directory. A store path containing "fail" errors; "die" makes the helper
 // exit without replying; "slow" sleeps first; "hold" never finishes; "hashed"
-// reports a hash, as the real helper always does; "serial" takes a while and fails an
-// upload that arrives while another to the same location is in flight.
+// reports a hash, as the real helper always does; "serial" takes a while, and for as long
+// as the file `<store path>.hold` exists, and fails an upload that arrives while another to
+// the same location is in flight.
 
 const FAKE_HELPER: &str = r#"
 import json, os, shutil, socket, struct, sys, threading, time
@@ -129,6 +130,7 @@ def handle(m):
         except FileExistsError:
             return send({"type": "error", "id": m["id"], "message": "two uploads at once", "attempts": 1})
         time.sleep(0.2)
+        while os.path.exists(dst + ".hold"): time.sleep(0.01)
     while "hold" in m["remote"]: time.sleep(0.05)
     if "die" in m["remote"]: os._exit(3)
     if "fail" in m["remote"]:
@@ -449,6 +451,8 @@ async fn uploads_to_one_store_location_go_one_at_a_time_in_the_order_queued() {
     let newer = fx.write_local("snapshots/newer", b"newer");
     let newest = fx.write_local("snapshots/newest", b"newest!");
     let other = fx.write_local("other/h.json", b"o");
+    // The first upload to the location is in flight until the test lets it go.
+    let hold = fx.write_store("serial/h.json.hold", b"");
     let (tx, earlier_confirmed) = oneshot::channel();
     let at = fx.store.join("serial/h.json");
     let key = at.to_str().unwrap();
@@ -477,6 +481,7 @@ async fn uploads_to_one_store_location_go_one_at_a_time_in_the_order_queued() {
     // The upload to another location is answered while the first of the three is in flight.
     within(other_confirmed).await.unwrap();
     assert_eq!(c.upload_progress_reader().read().answered, 1);
+    std::fs::remove_file(hold).unwrap();
     assert_eq!(within(earlier_confirmed).await.unwrap(), 3);
     let report = within(c.drain()).await;
     assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -716,6 +721,7 @@ async fn upload_progress_counts_the_answers_since_the_last_drain() {
             bytes: 2,
             queued_bytes: 5,
             answered_bytes: 5,
+            failed: 1,
         }
     );
     // Every upload has its answer, one of them a failure: none is left, and no bytes. The

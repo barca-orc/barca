@@ -211,6 +211,7 @@ impl TransferClient {
                 tally
                     .answered_bytes
                     .fetch_add(*queued_bytes, Ordering::Relaxed);
+                tally.failed.fetch_add(1, Ordering::Relaxed);
                 tally.answered.fetch_add(1, Ordering::Relaxed);
             }
             let _ = request.reply.send(Err(Failed {
@@ -485,6 +486,7 @@ impl TransferClient {
             bytes: self.tally.bytes.load(Ordering::Relaxed),
             queued_bytes: self.queued_bytes,
             answered_bytes: self.tally.answered_bytes.load(Ordering::Relaxed),
+            failed: self.tally.failed.load(Ordering::Relaxed),
         };
         let mut report = TransferReport::default();
         for (key, store, outcome) in self.settled.drain(..) {

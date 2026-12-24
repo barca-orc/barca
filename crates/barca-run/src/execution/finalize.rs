@@ -416,11 +416,28 @@ pub(super) async fn finalize_run(
     // another run computed again meanwhile was not recorded as uploaded.
     earlier.uploaded.retain(|at| !replaced.contains(at));
     if earlier.say_uploaded {
-        logs_buffer.push_note(super::workers::said_of_earlier(
-            earlier.uploaded.len(),
-            earlier.failed,
-            earlier.first_error.as_deref(),
-        ));
+        // One that failed here was given back when it failed, and another run may have taken
+        // it since: only the ones no run has uploaded or holds are still not uploaded.
+        let left: std::collections::HashSet<String> =
+            barca_db::pending_uploads::retryable(db_path, Some(run_id))
+                .await?
+                .into_iter()
+                .map(|p| p.store_path)
+                .collect();
+        let failed = earlier
+            .not_uploaded
+            .iter()
+            .take(earlier.failed)
+            .filter(|(at, _)| left.contains(at))
+            .count();
+        // Nothing to say of a run whose every failed upload another run took over.
+        if failed > 0 || earlier.failed == 0 || !earlier.uploaded.is_empty() {
+            logs_buffer.push_note(super::workers::said_of_earlier(
+                earlier.uploaded.len(),
+                failed,
+                earlier.first_error.as_deref().filter(|_| failed > 0),
+            ));
+        }
     }
     let replaced_nodes: Vec<barca_db::pending_uploads::PendingUpload> = replaced
         .iter()
@@ -1008,20 +1025,23 @@ async fn backup_or_warn(
 /// The line of a run whose steps are done and that turns to its uploads: how many it made,
 /// `from_earlier` of them taken from earlier runs, and how many the store has not answered
 /// for, with their bytes (`unanswered`). When the store has answered for all of them the
-/// run waits for nothing, and the line says so instead of a wait for 0.
+/// run waits for nothing, and the line says so instead of a wait for 0: `all confirmed`, or
+/// how many of the answers were failures (`failed`).
 fn uploads_line(
     queued: usize,
     location: &str,
     timeout_secs: u64,
     from_earlier: usize,
     unanswered: (u64, u64),
+    failed: u64,
 ) -> String {
     let from_earlier = match from_earlier {
         0 => String::new(),
         n => format!(", {n} of them from an earlier run"),
     };
     let wait = match unanswered {
-        (0, _) => "all confirmed".to_string(),
+        (0, _) if failed == 0 => "all confirmed".to_string(),
+        (0, _) => format!("all answered, {failed} failed"),
         (waiting, bytes) => format!(
             "waiting for confirmation of {waiting} ({})",
             barca_store::text::human(bytes)
@@ -1323,6 +1343,7 @@ pub(super) async fn drain_store(ctx: DrainStore<'_>, trace: &impl Fn(&str)) -> b
                     timeout_secs,
                     took.len() - left_by_failure.len(),
                     at.unanswered(),
+                    at.failed,
                 );
                 barca_model::run_line!(Always, "{line}");
                 if !took.is_empty() {
@@ -1771,12 +1792,17 @@ mod tests {
     #[test]
     fn the_uploads_line_names_a_wait_only_when_something_is_unanswered() {
         assert_eq!(
-            uploads_line(3, "s3://b/a", 600, 2, (1, 2500)),
+            uploads_line(3, "s3://b/a", 600, 2, (1, 2500), 1),
             "[barca] uploading 3 artifacts to s3://b/a (timeout 600s per attempt), 2 of them from an earlier run; waiting for confirmation of 1 (2.5 KB)"
         );
         assert_eq!(
-            uploads_line(1, "s3://b/a", 600, 0, (0, 0)),
+            uploads_line(1, "s3://b/a", 600, 0, (0, 0), 0),
             "[barca] uploading 1 artifacts to s3://b/a (timeout 600s per attempt); all confirmed"
+        );
+        // Every upload answered and every answer a failure is not `all confirmed`.
+        assert_eq!(
+            uploads_line(3, "s3://b/a", 600, 3, (0, 0), 3),
+            "[barca] uploading 3 artifacts to s3://b/a (timeout 600s per attempt), 3 of them from an earlier run; all answered, 3 failed"
         );
     }
 }

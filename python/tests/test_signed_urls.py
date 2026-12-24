@@ -704,17 +704,21 @@ def test_get_o_url_uploads_its_targets_pending_result_and_no_other(project, stor
     assert _pending(project) == {}
 
 
-def test_get_o_url_beside_the_run_that_uploads_its_result_names_that_run(project, store, tmp_path):
-    """The pending upload of `total` is held by a run still alive on this machine. The
-    object is not in the store, so `-o url` is exit 3; it names the run and says to retry
-    when it ends, not to check the store and refresh the node (#1323)."""
+def test_get_o_url_beside_the_run_that_uploads_its_result_waits_for_that_run(
+    project, store, tmp_path
+):
+    """The pending upload of `total` is held by a run still alive on this machine. `-o url`
+    waits for that run's upload of it, taking nothing from the run, then signs (#1323): it
+    was exit 3 naming the run."""
     refused = _failing_puts(tmp_path, store, times=100)
     assert _cli(project, refused, "get", "total", "pipeline.py", "--json").returncode == 0
     assert sorted(_pending(project)) == ["total"]
 
     hold = tmp_path / "hold"
     err = tmp_path / "run.err"
+    url_err = tmp_path / "url.err"
     run = _start(project, _held(store, hold), err, "get", "sales", "pipeline.py", "--json")
+    proc = None
     try:
         wait_until((hold / "put.started").exists, "the run to start the upload", proc=run)
         wait_until(
@@ -723,25 +727,27 @@ def test_get_o_url_beside_the_run_that_uploads_its_result_names_that_run(project
             proc=run,
         )
         _, holder = _pending(project)["total"]
-        proc = _cli(project, store, "get", "total", "pipeline.py", "-o", "url", "--json")
-        assert proc.returncode == 3, proc.stderr
-        assert proc.stdout == ""
-        envelope = json.loads(proc.stderr.strip().splitlines()[-1])
-        assert envelope["kind"] == "infra"
-        assert "pipeline.py:total is not in the store yet" in envelope["error"], envelope
-        assert f"run {holder}, still running on this machine" in envelope["error"], envelope
-        assert "Retry when that run has ended" in envelope["remediation"], envelope
-        assert "--refresh" not in proc.stderr and "barca doctor" not in proc.stderr
+        proc = _start(project, store, url_err, "get", "total", "pipeline.py", "-o", "url")
+        wait_until(
+            lambda: f"held by run {holder} on this machine" in url_err.read_text(),
+            "-o url to wait for the run",
+            proc=proc,
+        )
         # It took nothing from the run.
         assert _pending(project)["total"][1] == holder
     finally:
         (hold / "release").write_text("")
         run.communicate(timeout=SERVE)
+        if proc is not None:
+            out, _ = proc.communicate(timeout=SERVE)
     assert run.returncode == 0, err.read_text()
-    proc = _cli(project, store, "get", "total", "pipeline.py", "-o", "url")
-    assert proc.returncode == 0, proc.stderr
-    (url,) = proc.stdout.splitlines()
+    said = url_err.read_text()
+    assert proc.returncode == 0, said
+    assert "1 pending result this run needs" in said, said
+    assert "uploading 1 pending result" not in said, said
+    (url,) = out.splitlines()
     assert json.loads(_fetch(url)[1]) == {"total": 3}
+    assert "total" not in _pending(project)
 
 
 def test_get_o_url_with_a_local_store_is_a_usage_error(project):

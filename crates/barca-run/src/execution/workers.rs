@@ -398,10 +398,15 @@ impl First<'_> {
     /// whatever the ledger says, and must not upload beside the earlier copy). A step the
     /// holding run computed itself is in no held post and is not waited for: its run is
     /// posted when it ends, so the wait would get no hit.
+    ///
+    /// A `get -o url` waits for the results it returns, with a server or without: it signs
+    /// only an object the store holds, and the run that holds the upload is making it.
     fn waits_for(&self, p: &barca_db::pending_uploads::PendingUpload) -> bool {
-        self.ledger.is_some()
-            && (self.posted.contains(&p.store_path)
-                || (self.planned.contains(recover::base_of(&p.node_id)) && self.refreshed.has(p)))
+        self.returned.contains(recover::base_of(&p.node_id))
+            || self.ledger.is_some()
+                && (self.posted.contains(&p.store_path)
+                    || (self.planned.contains(recover::base_of(&p.node_id))
+                        && self.refreshed.has(p)))
     }
 }
 
@@ -440,6 +445,13 @@ impl TakePending<'_> {
     /// claim is made again, and takes what the holding run gave back (its upload failed,
     /// or it was cancelled or killed); that repeats until nothing needed is held by another
     /// run. The caller then sends the held posts and asks the ledger again.
+    ///
+    /// While it waits the run holds nothing it is not uploading: until nothing it needs is
+    /// held by another run it takes only the results it uploads first, and the others, which
+    /// it uploads beside its steps, once, after the last wait. A run that took those before
+    /// it waited kept them idle for the whole wait, and two commands that each held, as such
+    /// a result, one the other needed waited for each other until `transfer_timeout`, then
+    /// both computed.
     async fn run(
         &self,
         client: &mut TransferClient,
@@ -456,9 +468,13 @@ impl TakePending<'_> {
         // What is settled and may let a held post go: uploaded or dropped here, or waited for.
         let mut settled: std::collections::HashSet<String> = Default::default();
         let mut waited = false;
+        // The wait ended without the results (`wait_for_held`): the run does not wait again.
+        let mut gave_up = false;
         loop {
+            // Only what the run uploads before its steps. The answer still says, from the
+            // same transaction, which results another live run holds, whatever they are.
             let claimed = barca_db::pending_uploads::claim_or_held(db_path, self.run_id, |p| {
-                !tried.contains(&p.store_path) && first.takes(p)
+                !tried.contains(&p.store_path) && first.has(p)
             })
             .await?;
             // A run that ended between the read of the posts and the claim left a post the
@@ -466,11 +482,9 @@ impl TakePending<'_> {
             if first.read_posts(cfg).await? {
                 continue;
             }
-            let (kept, dropped) = drop_gone(client.layout(), db_path, claimed.taken).await?;
+            let (now, dropped) = drop_gone(client.layout(), db_path, claimed.taken).await?;
             settled.extend(dropped);
-            let (now, later): (Vec<_>, Vec<_>) = kept.into_iter().partition(|p| first.has(p));
-            tried.extend(now.iter().chain(&later).map(|p| p.store_path.clone()));
-            beside.extend(later);
+            tried.extend(now.iter().map(|p| p.store_path.clone()));
             if !now.is_empty() {
                 settled.extend(
                     upload_and_wait(
@@ -489,14 +503,35 @@ impl TakePending<'_> {
                 .into_iter()
                 .filter(|(p, _)| first.waits_for(p))
                 .collect();
-            if waiting.is_empty() {
-                break;
+            if !waiting.is_empty() && !gave_up {
+                waited = true;
+                settled.extend(waiting.iter().map(|(p, _)| p.store_path.clone()));
+                if wait_for_held(cfg, self.cancel, &waiting, first.ledger.is_some()).await? {
+                    continue;
+                }
+                gave_up = true;
             }
-            waited = true;
-            settled.extend(waiting.iter().map(|(p, _)| p.store_path.clone()));
-            if !wait_for_held(cfg, self.cancel, &waiting).await? {
-                break;
+            // Nothing the run needs is held by another run, or it no longer waits: the rest
+            // of what it takes, to upload beside its steps. A `get -o url` takes none.
+            if !first.only {
+                let rest = barca_db::pending_uploads::claim_or_held(db_path, self.run_id, |p| {
+                    !tried.contains(&p.store_path) && !first.has(p)
+                })
+                .await?;
+                // A post left since the claim above may name one of these, or one another
+                // run holds: decide again with it. The ones just taken stay this run's and
+                // are returned by the next claims, before the steps or beside them. Only
+                // then can a wait that follows find this run holding results it is not
+                // uploading: a run ended between this claim and the read after it.
+                if first.read_posts(cfg).await? {
+                    continue;
+                }
+                let (later, dropped) = drop_gone(client.layout(), db_path, rest.taken).await?;
+                settled.extend(dropped);
+                tried.extend(later.iter().map(|p| p.store_path.clone()));
+                beside.extend(later);
             }
+            break;
         }
         Ok(Taken {
             beside,
@@ -518,11 +553,13 @@ const HELD_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 /// what it holds: the wait can last as long as that run's whole backlog, and the lines say
 /// how many results that run still holds. It gives up, with a warning, when the holding runs
 /// have settled nothing at all for `transfer_timeout`, the limit of one upload attempt: the
-/// run then goes on, and computes again what the ledger does not have. Returns false then.
+/// run then goes on, and with a server (`ledger`) computes again what the ledger does not
+/// have. Returns false then.
 async fn wait_for_held(
     cfg: &barca_model::config::ResolvedConfig,
     cancel: &CancellationToken,
     waiting: &[(barca_db::pending_uploads::PendingUpload, String)],
+    ledger: bool,
 ) -> Result<bool, BarcaError> {
     use barca_db::pending_uploads::{PendingUpload, held};
     let db_path = &cfg.db_path;
@@ -593,17 +630,25 @@ async fn wait_for_held(
         if still.is_empty() {
             return Ok(true);
         }
-        if all.len() != held_before {
+        // Another run taking them over (the first holder died) is a change too: the line
+        // names the run that holds them now, and that run's upload gets its own time.
+        let line = describe(&still, &all);
+        if all.len() != held_before || line != *left.lock().unwrap() {
             held_before = all.len();
             progressed = std::time::Instant::now();
-            *left.lock().unwrap() = describe(&still, &all);
+            *left.lock().unwrap() = line;
         }
         if progressed.elapsed() >= limit {
             barca_model::run_line!(
                 Always,
-                "[barca] warning: no longer waiting for {}: nothing was confirmed for {}s (transfer_timeout); what the server does not have is computed again",
+                "[barca] warning: no longer waiting for {}: nothing was confirmed for {}s (transfer_timeout); {}",
                 describe(&still, &all),
-                limit.as_secs()
+                limit.as_secs(),
+                if ledger {
+                    "what the server does not have is computed again"
+                } else {
+                    "the command goes on without them"
+                }
             );
             return Ok(false);
         }
@@ -906,8 +951,10 @@ pub(super) fn said_of_replaced<'a>(
 /// one of them is pending; one that fails again stays pending with its new error, and the
 /// caller finds it still missing from the store.
 ///
-/// One a run alive on this machine holds is that run's: the command fails, naming the run,
-/// since the object is not in the store until that run has uploaded it. The rows are taken
+/// One a run alive on this machine holds is that run's: the command's run waited for it
+/// before its steps ([`First::waits_for`]), and one still held here (that wait gave up, or a
+/// run took it since) fails the command, naming the run, since the object is not in the
+/// store until that run has uploaded it. The rows are taken
 /// under an id of this command's own ([`barca_db::pending_uploads::claim`]) so that one
 /// another run computes again meanwhile is not recorded as uploaded; no run is alive under
 /// that id, so a run that starts meanwhile may take and upload the same result too.
