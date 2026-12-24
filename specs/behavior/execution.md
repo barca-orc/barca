@@ -311,15 +311,29 @@ before pool shutdown completes. Local terminal SIGINT and coordinator SIGTERM st
 with exit 130; workers do not receive terminal SIGINT directly. Deliberately daemonized,
 re-sessioned or re-grouped children are outside this boundary and require launcher cleanup.
 A coordinator that ends without that teardown (SIGKILL, the OOM killer, a crash) still ends
-its workers: each worker's stdin at start is a pipe whose write end only the coordinator
-holds, and a guard process the worker forks before it connects, a member of the worker's
-group, applies the same resume, TERM, 200 ms, KILL sequence to that group when the pipe
-reaches end-of-file. The guard exits without signalling when the worker exits first, and a
-step reads `/dev/null` as stdin. This orders nothing: a later run of the same node is not
-held until the group is confirmed empty. Conformance:
+its workers, through its guard: one child process per coordinator process (the same binary,
+started as `barca __worker-guard`, in a process group of its own) whose stdin is a pipe whose
+write end only the coordinator holds. The coordinator writes `+<pgid>` for each worker after
+it has spawned it and `-<pgid>` before any call that can reap that group's leader. At
+end-of-file the guard applies the same resume, TERM, 200 ms, KILL sequence to every group it
+was told and not told to forget, drops a group as soon as it is empty, and exits; it signals
+nothing before end-of-file, ignores INT, HUP, TERM and QUIT, holds no descriptor of the
+coordinator's but the pipe, and takes no group id of 1 or below or its own. The coordinator
+starts the guard 500 ms after it starts its first worker (a later worker starts it at once
+when there is none), and at its own exit, after pool teardown, closes the pipe and waits for
+the guard: a coordinator that exits by itself leaves no guard, running or zombie, and none
+is started by a command that ends within the 500 ms. A worker's stdin is `/dev/null`. Not
+covered: a coordinator killed within 500 ms of starting its first worker; a coordinator
+whose guard was killed, until it starts its next worker; and the descendants of a leader the
+coordinator has already reaped, for the rest of the coordinator's own 200 ms grace. This
+orders nothing: a later run of the same node is not held until the group is confirmed empty.
+Conformance:
 [worker lifeline](../../python/tests/test_worker_lifeline.py) kills real `barca run` and
 `barca serve` processes mid-step, with a step child, a TERM-ignoring child, a stopped
-`parallel()` caller and a re-sessioned child (which survives).
+`parallel()` caller and a re-sessioned child (which survives), checks that a coordinator
+that exits has reaped its guard and left no zombie, and drives the guard binary alone;
+[guard protocol](../../crates/barca-proc/src/worker_guard/tests.rs) covers told, forgotten
+and end-of-file, the start delay and a guard that died or takes no line.
 Conformance: [worker descendants](../../python/tests/test_worker_descendants.py)
 (`test_shutdown_leaves_no_worker_descendants`) exercises real PIDs, TERM-ignoring children,
 stopped parallel callers, unrelated processes and a subsequent server run; the existing

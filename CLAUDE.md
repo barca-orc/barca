@@ -18,7 +18,7 @@ crates/
   barca-python/         ← The Python frontend: project files in, a `Dag` out: parser, decorator args, fingerprints, link, load
   barca-compile/        ← Planning: a `Dag` in, an `ExecutionPlan` out: targets, selection, planner, partition expansion (`dispatch`)
   barca-db/             ← The metadata database (`.barca/metadata.db`, libSQL): schema, owners of every write
-  barca-proc/           ← Child processes (`helper_proc`) and the framed socket protocol they speak (`protocol`)
+  barca-proc/           ← Child processes (`helper_proc`), the guard that stops the workers of a killed coordinator (`worker_guard`) and the framed socket protocol they speak (`protocol`)
   barca-engine/         ← The per-step scheduler and its loop: coordinator, I/O loop, the `runtime` contract the loop drives and the Python worker pool behind it, wire tables. No database
   barca-store/          ← Storage: transfer, gc, backup, ledger, pins, pauses, the run queue's rows; the leaf types (`results`, `envelope`, `text`, `http`)
   barca-decide/         ← Decisions: cache and freshness verdicts, plan reasons, the dry-run prediction, sizing, schedules
@@ -73,7 +73,7 @@ python/barca/           ← `ls python/barca` is the truth; one line each:
   _source_observation.py← Compare producer-owned JSON snapshots without copying source into Rust
   _dedupe.py            ← Collapse repeated library warnings in a worker
   _telemetry.py         ← Python spans for a step inside the step's own Datadog trace
-  _lifeline.py          ← A helper or worker process must not outlive the coordinator that started it (a worker's guard)
+  _lifeline.py          ← A helper process must not outlive the coordinator that started it
   _helper.py            ← The envelope of the `python -m barca._x` helpers: request, stdout guard, lifeline, exit
   _vendor/              ← Pinned upstream code (PyPA `packaging`, unmodified; `_vendor/README.md`), imported lazily by `_doctor` only
   py.typed              ← PEP 561 marker

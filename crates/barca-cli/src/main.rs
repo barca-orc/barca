@@ -45,11 +45,17 @@ fn finish(json: bool) -> ! {
 /// another): the connections this process kept to a metadata DB are closed first, which
 /// folds its log into the main file, then `term::exit` copies out what child processes wrote.
 pub(crate) fn exit(code: i32) -> ! {
+    // The workers are stopped by now: their guard has nothing left to stop, and is reaped
+    // here so that it does not outlive this process (`barca_service::worker_guard`).
+    barca_service::worker_guard::finish();
     barca_service::db::end_of_command();
     barca_service::term::exit(code)
 }
 
 fn main() {
+    // Started as this process's own worker guard (`barca_service::worker_guard`): not a
+    // command, and it never returns.
+    barca_service::worker_guard::answer();
     // Support `barca file.py [--flags]` as shorthand for `barca get file.py [--flags]`.
     // `--server` followed by a target or a flag is bare `--server` (the configured server).
     let args: Vec<String> = client::bare_server_flags(std::env::args().collect());

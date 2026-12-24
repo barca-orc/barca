@@ -71,9 +71,9 @@ fn a_failed_attempt_reads_as_python_prints_it() {
 #[tokio::test]
 async fn a_live_process_is_not_reaped_and_a_dead_one_is() {
     let mut sleeper = barca_proc::helper_proc::spawn_std(Command::new("sleep").arg("5")).unwrap();
-    assert!(reap_briefly(&mut sleeper).await.is_none());
+    assert!(reap_briefly(&mut sleeper, &Guard::none()).await.is_none());
     sleeper.kill().unwrap();
-    let status = reap_briefly(&mut sleeper)
+    let status = reap_briefly(&mut sleeper, &Guard::none())
         .await
         .expect("killed process reaped");
     use std::os::unix::process::ExitStatusExt;
@@ -546,59 +546,170 @@ async fn shutdown_stops_a_worker_that_never_connected() {
     );
 }
 
-/// #1352: a worker is started with a lifeline, a stdin pipe whose other end only the pool
-/// holds, and told to watch it. The pipe stays open while the pool has the worker and ends
-/// when the pool is gone without having stopped it, as it does when the coordinator is killed:
-/// that end is what the worker's guard (`barca._lifeline.guard_worker`) acts on.
+/// A guard that writes the lines it is told to `log`, and `end` when its pipe ends.
 #[cfg(unix)]
-#[tokio::test]
-async fn a_worker_is_started_with_a_lifeline_that_ends_with_the_pool() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let (pid_file, closed) = (dir.path().join("pid"), dir.path().join("closed"));
-    // Stands in for the interpreter: says it was told of the lifeline, then reads it to its
-    // end, which comes only when every write end is closed.
-    let stand_in = dir.path().join("python");
-    std::fs::write(
-        &stand_in,
-        format!(
-            "#!/bin/sh\ntest \"$BARCA_LIFELINE\" = stdin || exit 9\necho $$ > {}\ncat\necho closed > {}\n",
-            pid_file.display(),
-            closed.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut config = test_config("lifeline");
-    config.python = stand_in;
-    let mut pool = test_pool("lifeline");
-    let cmd = worker_command(&config, &pool.socket_path, 0);
-    pool.launch(cmd, 0).unwrap();
+fn recording_guard(dir: &Path) -> (Arc<Guard>, PathBuf) {
+    let log = dir.join("guard-log");
+    let script = format!(
+        "while read line; do echo \"$line\" >> {log}; done; echo end >> {log}",
+        log = log.display()
+    );
+    let guard = Guard::started_as(
+        "/bin/sh".into(),
+        vec!["-c".into(), script.into()],
+        Duration::ZERO,
+    );
+    (Arc::new(guard), log)
+}
+
+#[cfg(unix)]
+async fn guard_log_is(log: &Path, want: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !std::fs::read_to_string(&pid_file).is_ok_and(|s| s.ends_with('\n')) {
-        assert!(std::time::Instant::now() < deadline, "the worker never ran");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!closed.exists(), "the lifeline closed under a live pool");
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // The pool goes without stopping anyone, as a killed coordinator does.
-    drop(pool);
-    while !std::fs::read_to_string(&closed).is_ok_and(|s| s.ends_with('\n')) {
+    loop {
+        let got = std::fs::read_to_string(log).unwrap_or_default();
+        if got == want {
+            return;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "the lifeline stayed open after the pool was gone"
+            "the guard was told {got:?}, not {want:?}"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // SAFETY: plain syscall on the group this test started; nothing is left in it.
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
+}
+
+/// A stand-in for the interpreter that writes its pid to `<dir>/pid-<worker id>` and then
+/// runs `then`.
+#[cfg(unix)]
+fn stand_in_python(dir: &Path, then: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("python");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\necho $$ > {dir}/pid-$BARCA_WORKER_ID.tmp\nmv {dir}/pid-$BARCA_WORKER_ID.tmp {dir}/pid-$BARCA_WORKER_ID\n{then}\n",
+            dir = dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+async fn pid_of(dir: &Path, worker_id: usize) -> u32 {
+    let file = dir.join(format!("pid-{worker_id}"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(pid) = std::fs::read_to_string(&file) {
+            return pid.trim().parse().unwrap();
+        }
+        assert!(std::time::Instant::now() < deadline, "the worker never ran");
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// #1352: the pool tells the process's guard the process group of every worker it starts,
+/// after it has started them, and tells it to forget each one when it stops it. Shutting the
+/// pool down does not end the guard: it is the process's, for its next pool too.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_guard_is_told_each_worker_and_forgets_it_when_the_pool_stops_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (guard, log) = recording_guard(dir.path());
+    let mut config = test_config("guard-told");
+    config.python = stand_in_python(dir.path(), "exec sleep 60");
+    let (events, rx) = Events::test(64);
+    std::mem::forget(rx);
+    let mut pool = PythonPool::start(config, events).unwrap();
+    pool.guard = guard.clone();
+    assert_eq!(guard.pid(), None, "a pool without a worker started a guard");
+    assert_eq!(pool.start_workers(2), 2);
+    let guard_pid = guard.pid().expect("starting workers starts the guard");
+    let (first, second) = (pid_of(dir.path(), 0).await, pid_of(dir.path(), 1).await);
+    let (low, high) = (first.min(second), first.max(second));
+    guard_log_is(&log, &format!("+{low}\n+{high}\n")).await;
+    // A worker started later (in place of one frozen for `parallel()`, or of one that died).
+    assert_eq!(pool.start_workers(1), 1);
+    let third = pid_of(dir.path(), 2).await;
+    guard_log_is(&log, &format!("+{low}\n+{high}\n+{third}\n")).await;
+    assert_eq!(guard.pid(), Some(guard_pid), "one guard for every worker");
+
+    Box::new(pool).shutdown().await;
+    let told = std::fs::read_to_string(&log).unwrap();
+    let mut forgotten: Vec<&str> = told.lines().skip(3).collect();
+    forgotten.sort_unstable();
+    let mut want = [
+        format!("-{first}"),
+        format!("-{second}"),
+        format!("-{third}"),
+    ];
+    want.sort_unstable();
+    assert_eq!(forgotten, want, "{told:?}");
+    assert_eq!(
+        guard.pid(),
+        Some(guard_pid),
+        "a pool's shutdown ended the guard"
+    );
+    guard.finish();
+    guard_log_is(&log, &format!("{told}end\n")).await;
+}
+
+/// A worker that exits by itself is forgotten by the guard when the pool finds it gone:
+/// from then on its pid can be another process's.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_guard_forgets_a_worker_that_exited_by_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let (guard, log) = recording_guard(dir.path());
+    let mut config = test_config("guard-forgets");
+    config.python = stand_in_python(dir.path(), "exit 3");
+    let (events, rx) = Events::test(64);
+    std::mem::forget(rx);
+    let mut pool = PythonPool::start(config, events).unwrap();
+    pool.guard = guard.clone();
+    assert_eq!(pool.start_workers(1), 1);
+    let pid = pid_of(dir.path(), 0).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while pool.starting() > 0 {
+        assert!(std::time::Instant::now() < deadline);
+        pool.poll();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    guard_log_is(&log, &format!("+{pid}\n-{pid}\n")).await;
+    Box::new(pool).shutdown().await;
+    guard.finish();
+    guard_log_is(&log, &format!("+{pid}\n-{pid}\nend\n")).await;
+}
+
+/// A worker's stdin is `/dev/null`: a step that reads it gets end-of-file at once, and the
+/// worker holds no pipe of the coordinator's.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worker_reads_nothing_from_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = dir.path().join("read");
+    let mut config = test_config("worker-stdin");
+    config.python = stand_in_python(
+        dir.path(),
+        &format!(
+            "wc -c > {read}.tmp; mv {read}.tmp {read}; exec sleep 60",
+            read = read.display()
+        ),
+    );
+    let mut pool = test_pool("worker-stdin");
+    let cmd = worker_command(&config, &pool.socket_path, 0);
+    pool.launch(cmd, 0).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !read.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker's stdin never ended"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(std::fs::read_to_string(&read).unwrap().trim(), "0");
+    Box::new(pool).shutdown().await;
 }
 
 /// Connect to the pool's socket as a worker would, with `worker_id` in the hello.
@@ -783,6 +894,7 @@ fn shutdown_terminates_all_workers_in_one_shared_grace_window() {
             reaping: Vec::new(),
             next_worker_id: n,
             trace_on: false,
+            guard: Arc::new(Guard::none()),
         };
 
         let start = std::time::Instant::now();
@@ -928,7 +1040,7 @@ fn shutdown_resumes_a_stopped_worker_before_term() {
         );
         assert!(libc::WIFSTOPPED(status));
     }
-    graceful_kill(&mut child);
+    graceful_kill(&mut child, &Guard::none());
     assert_eq!(child.wait().unwrap().code(), Some(0));
 }
 

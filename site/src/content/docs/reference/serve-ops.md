@@ -206,19 +206,25 @@ again: a second server in the project is then not detected, and `barca state res
 `barca state reset` do not see this one.
 
 A killed server's workers are stopped with it (`kill -9`, the OOM killer, a stop grace period
-that ran out): each worker has a guard process that stops the worker, the step it was
-executing and the processes that step started when the server is gone ([Where Things Live](/reference/layout/),
-"While a run is going, and after one is killed", which also states what the guard does not
-reach). The step is interrupted where it is, with no chance to clean up. The run is recorded
-`interrupted`, and a catch-up run or a tick of the same node, on the next server or on the one
-that takes over, then starts after the dead run's step has been stopped. With a task that
-takes 25 s and fires every 5 s, a server killed 3 s into the step and a second server beside
-it: the worker was gone within 0.1 s, the second server started the next tick's run 1.5 s
-after the kill, and the first step never finished. Through 0.63.7 the worker went on with
-its step for the remaining 22 s, beside the second server's run (#1352). Nothing holds the
-new run back until the old worker is gone: the order comes from the guard taking milliseconds
-and a takeover or restart taking longer. Stop a server with SIGTERM and give it its drain
-("Stopping the server" below) where a step must not be interrupted.
+that ran out): the server has a guard process (`barca __worker-guard` in `ps`, one for the
+server's life) that stops every worker, the step it was executing and the processes that step
+started when the server is gone ([Where Things Live: While a run is going, and after one is killed](/reference/layout/#while-a-run-is-going-and-after-one-is-killed), which also states what the guard does not reach). The step is interrupted where it
+is, with no chance to clean up. The run is recorded `interrupted`, and a catch-up run or a
+tick of the same node, on the next server or on the one that takes over, then starts after
+the dead run's step has been stopped. Measured from `kill -9` of a server to its worker and a
+process of its step being gone, 10 times: 2 ms median (6 ms at most) on macOS, 4 ms (10 ms)
+on Linux. Through 0.63.7 the worker went on with its step, beside the next server's run of
+the same node: 22 s of a 25 s task, with a server killed 3 s into the step (#1352). Nothing
+holds the new run back until the old worker is gone: the order comes from the guard taking
+milliseconds and a takeover or restart taking longer. The server starts its guard half a
+second after it starts its first worker, so a server killed within its first run's first
+half second leaves that worker to finish its step. Stop a server with SIGTERM and give it its
+drain ("Stopping the server" below) where a step must not be interrupted.
+
+A server that is process 1 of its container needs no init process for the guard: the server
+reaps its workers and its guard itself. After 200 runs of a server started as process 1
+(successes, a worker that exits in its step, cancelled runs, step timeouts and reloads), with
+`--pids-limit 60`: no zombie, one guard, and as many processes as after the first run.
 
 Two writing servers on one project remain unsupported. Each schedules and queues on its own. A writer
 started while a `--read-only` server holds the lock is not the holder: it opens no project
