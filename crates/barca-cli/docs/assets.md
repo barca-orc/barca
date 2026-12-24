@@ -65,11 +65,24 @@ source:
   or `__builtins__` on anything (`self.__dict__`, `cursor.exec(...)`), or `builtins.eval`;
 - `sys.modules`: `modules` as an attribute of `sys` or of a name `sys` is imported as
   (`import sys as s`), or `from sys import modules`;
+- `builtins` or `sys` under another name: `eval` or `modules` as an attribute of a name
+  either is imported as, from any module (`import builtins as b`, `from os import sys as
+  s`), or of an attribute named `builtins` or `sys` (`os.sys.modules`);
+- `builtins` or `sys`, under any of those names, used other than as `builtins.<name>` or
+  `sys.<name>` (`B = builtins`, `s = os.sys`, `getattr(builtins, "exec")`): barca does not
+  follow the value;
+- `__import__`, a name `import_module` or `__import__` is imported as, or an attribute of
+  either name (`importlib.import_module`), other than called with a string literal as the
+  module's name (`importlib.import_module(__name__)`, `load = importlib.import_module`), or
+  called with `"builtins"` or `"sys"`;
 - the string `"__all__"`.
 
 A method `eval` or an attribute `modules` of another object (`model.eval()`,
-`model.modules()`) does not count. With a literal `__all__`, `__dict__` and `sys.modules`
-do not count either.
+`model.modules()`) does not count, and neither do `sys.argv`, `builtins.len` or
+`importlib.import_module("json")`. With a literal `__all__`, `__dict__`, `sys.modules` and
+the other ways to `sys` do not count either; the ways to `builtins` and a dynamic import
+without a literal name do. The error names the line of the construct; for `__all__`, the
+line of the first statement that mentions it.
 
 The names the module binds are its `__all__`, or without one its public top-level
 names. barca uses the same package and sibling import paths as its workers. A function or
@@ -133,7 +146,13 @@ or `asset_ref` the module's own is refused as a value that names no step; the er
 whose the name is and names the star import's line.
 
 Limits. Only the module's own source is read: a name another module sets on it
-(`shared.task = ...`) is not seen. A name the module binds to barca's own export other
+(`shared.task = ...`) is not seen. A module that binds one of its names through something
+the list above does not name is read, and the name is taken as what its statements say: a
+module that imports itself by name and sets an attribute (`import shared` then
+`shared.task = ...`, or `importlib.import_module("shared").task = ...`); `builtins`, `sys`
+or `import_module` fetched by a string (`getattr(os, "sys")`, `getattr(importlib,
+"import_module")`, `operator.attrgetter`); a frame's `f_globals` (`sys._getframe()`,
+`inspect.currentframe()`). A name the module binds to barca's own export other
 than by importing it from barca is read as the module's own, although Python keeps barca's:
 `import barca` then `task = barca.task`; `from barca import task as t` then `task = t`;
 `x = task = task`; `from helper import task` where `helper` imports it from barca. The

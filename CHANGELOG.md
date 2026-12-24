@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **A star-imported module that reaches `builtins` or `sys` under another name is no longer read as if it bound nothing (#1363).** A pipeline file with `from shared import *` below its import from barca listed its nodes when `shared` rebound a barca name through `import builtins as b; b.eval(...)`, `B = builtins`, `getattr(builtins, "exec")`, `__import__("builtins")`, `importlib.import_module("builtins")`, `s = sys`, `from os import sys as s`, `os.sys.modules` or `importlib.import_module(__name__)`, although Python had the name rebound. Such a module is now one barca does not read, like one that uses `eval` or `sys.modules` by name: a use of a barca name below the star import is the error that names the module's file, the construct and its line (exit 2). `builtins.<name>`, `sys.<name>` and a dynamic import with a literal module name (`importlib.import_module("json")`) are read as before. Not found, and stated in `barca docs assets`: a module that imports itself by name and sets an attribute, `getattr(os, "sys")` and other fetches by string, a frame's `f_globals`. Two messages are corrected: the refusal for an `__all__` that is not one literal list named the line of the first `__all__` in the text (a docstring or a comment) and now names the statement's; and for a barca name imported under an alias (`from barca import collect as c`) that the module binds, the error said the module binds `collect` and suggested `from barca import collect`, and now names `c` and suggests `from barca import collect as c`.
+
 ## 0.63.7 (2026-12-24)
 
 ### Bug Fixes
