@@ -198,12 +198,22 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
         // one, so a change to it in the moment between is seen by the next request. A
         // directory that does not exist yet cannot be watched: what appears in it is seen by
         // the next request, not by the schedule, and watched from that request's load on.
+        //
+        // inotify watches the directory that was at a path, not the path: once that directory
+        // is deleted its watch is gone, and one made again under the same name reports
+        // nothing. So on Linux each load asks for its directories again: asking for one that
+        // is watched changes nothing, and one that was made again is watched from this load
+        // on, like one that was not there before. (macOS watches the path: there is nothing
+        // to ask for again.)
+        let again = cfg!(target_os = "linux");
         let mut follow = |dag: &barca_service::dag::Dag| {
             concerns.read(&dag.files_read);
             for dir in concerns.read_dirs() {
-                if !watched.contains(&dir)
+                let known = watched.contains(&dir);
+                if (again || !known)
                     && dir.is_dir()
                     && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+                    && !known
                 {
                     watched.push(dir);
                 }

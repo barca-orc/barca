@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -597,6 +598,52 @@ def test_watch_follows_the_files_of_a_graph_a_request_loaded(project, gate):
         wait_until(
             lambda: watched_errors(server) == [], "the watcher to load it again", timeout=QUICK
         )
+
+
+def test_watch_follows_a_directory_that_was_deleted_and_made_again(project, gate):
+    """A directory the graph was read from is deleted and made again under the same name. On
+    Linux the watch was of the directory that was deleted, so nothing in the new one was
+    reported and `--watch` loaded no later edit there until a restart. Each load now asks for
+    its directories again: the next request loads the file that is back, and from that load on
+    `--watch` loads its edits with no request, as for a directory that was not there before."""
+    (project / "pipeline" / "down.py").write_text(gated(gate, "later/combos.py"))
+    later = project / "later"
+    later.mkdir()
+    (later / "combos.py").write_text(COMBOS)
+
+    def loads() -> int:
+        return len((gate / "loads").read_text().splitlines())
+
+    still = {"count": -1, "since": 0.0}
+
+    def quiet() -> bool:
+        """Requests have loaded nothing for half a second: the graph is kept. Not `GET /state`:
+        a server that is polled for it loads by itself for a while, watcher or not."""
+        server.get("/assets")
+        count = loads()
+        if count != still["count"]:
+            still.update(count=count, since=time.monotonic())
+        return time.monotonic() - still["since"] > 0.5
+
+    down = [["pipeline/down.py:down"]]
+
+    def watched() -> list[list[str]]:
+        return [e["affected_nodes"] for e in watched_errors(server)]
+
+    with start(project, "--watch", files=("pipeline/down.py",)) as server:
+        assert errors(server) == []
+        shutil.rmtree(later)
+        wait_until(lambda: watched() == down, "the watcher to load the deletion", timeout=QUICK)
+        later.mkdir()
+        (later / "combos.py").write_text(COMBOS)
+        wait_until(lambda: errors(server) == [], "a request to load the file that is back")
+        wait_until(quiet, "the graph to be kept")
+        # `GET /health` starts no load: only the watcher can have noticed.
+        (later / "combos.py").write_text(OTHER)
+        wait_until(lambda: watched() == down, "the watcher to load the edit", timeout=QUICK)
+        (later / "combos.py").write_text(COMBOS.replace("return 2", "return 40"))
+        wait_until(lambda: watched() == [], "the watcher to load it again", timeout=QUICK)
+        assert value_of(server, "down") == (200, 41)
 
 
 def test_watch_reloads_for_the_files_the_graph_was_read_from_and_not_for_their_neighbours(
