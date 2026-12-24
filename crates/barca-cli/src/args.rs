@@ -432,7 +432,7 @@ Examples:
   BARCA_REMOTE=off barca serve pipeline.py   # local artifacts and history
   BARCA_LOG=json barca serve pipeline.py     # each line a JSON object on stdout, with run_id and node
   BARCA_TELEMETRY=datadog barca serve pipeline.py   # a trace per run; barca.serve.up via DogStatsD
-  barca serve                                # every file in the project; files added later need a restart
+  barca serve                                # every file in the project; a file added later is read only for nodes a loaded file names
   barca serve pipeline.py                    # HTTP API on 127.0.0.1:8274 plus the scheduler
   barca serve pipeline.py --port 8400        # custom port
   barca serve pipeline.py --host 0.0.0.0     # all interfaces (containers, VMs); the API has no auth
@@ -1116,7 +1116,7 @@ pub(crate) enum Cli {
     /// GET /status/<run_id> for results.
     #[command(after_help = quick_help("serve", SERVE_HELP), after_long_help = SERVE_HELP, long_about = None)]
     Serve {
-        /// Python files or directories to read (default: every .py file under the project root that imports barca; see `barca docs discovery`). With --watch, files added later are not picked up until restart
+        /// Python files or directories to read (default: every .py file under the project root that imports barca; see `barca docs discovery`). A file added later is read only for the nodes a loaded file takes as inputs or names in a group, until a restart
         #[arg(help = "Python files or directories; default: discover the project", long_help = None)]
         files: Vec<PathBuf>,
         /// Require project bearer tokens; overrides BARCA_SERVER_AUTH and [server] auth
@@ -1129,9 +1129,9 @@ pub(crate) enum Cli {
         #[arg(long, default_value = "127.0.0.1")]
         #[arg(help = "Bind address; 0.0.0.0 exposes the unauthenticated API", long_help = None)]
         host: std::net::IpAddr,
-        /// Dev mode: re-parse the DAG when source files change
+        /// Dev mode: re-parse the DAG when a file it was read from changes. A file added later is read only for the nodes a loaded file takes as inputs or names in a group; its other nodes need a restart
         #[arg(long)]
-        #[arg(help = "Reload changed source files; restart to discover new files", long_help = None)]
+        #[arg(help = "Reload changed source files; a new file is read only for nodes a loaded file names", long_help = None)]
         watch: bool,
         /// Disable the cron scheduler (Schedule(...) assets will not auto-fire)
         #[arg(long)]

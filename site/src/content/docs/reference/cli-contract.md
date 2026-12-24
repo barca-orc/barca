@@ -534,7 +534,7 @@ default, and any aliases.
 | `--auth` | `AUTH` | - | experimental (with the command) | Require project bearer tokens; overrides BARCA_SERVER_AUTH and [server] auth |
 | `-p, --port` | `PORT` | default `8274` | experimental (with the command) | Port to bind on |
 | `--host` | `HOST` | default `127.0.0.1` | experimental (with the command) | Bind address; 0.0.0.0 exposes the unauthenticated API |
-| `--watch` | - | default `false` | experimental (with the command) | Reload changed source files; restart to discover new files |
+| `--watch` | - | default `false` | experimental (with the command) | Reload changed source files; a new file is read only for nodes a loaded file names |
 | `--no-schedule` | - | default `false` | experimental (with the command) | Disable scheduled runs |
 | `--timezone` | `TIMEZONE` | default `local` | experimental (with the command) | Cron timezone: local, utc or an IANA name such as America/New_York |
 | `--read-only` | - | default `false` | experimental (with the command) | Inspect only: refuse runs, never schedule, read compatible WAL metadata in place |

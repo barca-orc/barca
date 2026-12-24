@@ -399,14 +399,25 @@ fn publish_registry(state: &AppState, jobs: &[ScheduledJob], book: &Bookkeeping)
     }
 }
 
+/// How long the scheduler uses jobs read from a graph whose files changed while it was
+/// loading before it reads them again.
+const UNSETTLED_REREAD: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Re-run static analysis to enumerate scheduled jobs. The parse itself runs
 /// on the blocking pool inside `barca_service::queries::list_assets`.
-async fn reload_jobs(state: &AppState) -> Vec<ScheduledJob> {
-    match state.reads.loaded_dag().await {
-        Ok(dag) => barca_service::schedule::jobs_from_dag(&dag),
+///
+/// With whether the jobs are the graph's to keep: `false` when a file the graph was loaded
+/// from changed while it was loading (`crate::sources::Graph::settled`). The jobs are used
+/// for [`UNSETTLED_REREAD`] and then read again.
+async fn reload_jobs(state: &AppState) -> (Vec<ScheduledJob>, bool) {
+    match state.reads.sources.loaded_graph().await {
+        Ok(graph) => (
+            barca_service::schedule::jobs_from_dag(&graph.dag),
+            graph.settled,
+        ),
         Err(error) => {
             barca_service::errln!("[barca] scheduler load failed: {error}");
-            Vec::new()
+            (Vec::new(), true)
         }
     }
 }
@@ -531,13 +542,16 @@ async fn scheduler_loop(state: &AppState) -> Result<&'static str, String> {
     // loading, DB initialization or catch-up must remain pending for the first tick.
     let startup = zone.now();
     let mut seen_gen = state.reads.sources.generation.load(Ordering::Relaxed);
-    let mut jobs = progress
+    let (mut jobs, mut settled) = progress
         .startup("reload_jobs", || async { Ok(reload_jobs(state).await) })
         .await
         .map_err(|e| e.to_string())?;
+    let mut read_at = std::time::Instant::now();
 
-    // `--watch` and `[server] operations` can both bring a schedule after startup.
-    let may_gain_jobs = state.config.watch || !state.config.resolved.server_operations.is_empty();
+    // `--watch` and `[server] operations` can both bring a schedule after startup, and so can
+    // the next read of a graph whose files changed while it was loading.
+    let may_gain_jobs =
+        state.config.watch || !state.config.resolved.server_operations.is_empty() || !settled;
     if jobs.is_empty() && !may_gain_jobs {
         barca_service::errln!("[barca] no scheduled nodes — scheduler idle");
         return Ok("idle");
@@ -669,40 +683,65 @@ async fn scheduler_loop(state: &AppState) -> Result<&'static str, String> {
             return Ok("draining");
         }
 
-        // `--watch` and `POST /dynamic`: re-read the job set when the graph changed.
+        // `--watch` and `POST /dynamic`: re-read the job set when the graph changed. And when
+        // the jobs are of a graph whose files changed while it was loading: nothing else
+        // says that they are not the files' jobs, with or without `--watch`.
+        // Such a graph means files that change as fast as they are read: the jobs are read
+        // again every [`UNSETTLED_REREAD`], not every second, or the scheduler would be
+        // loading all the time and every request would wait behind it.
         let current_gen = state.reads.sources.generation.load(Ordering::Relaxed);
-        if current_gen != seen_gen {
-            let Ok(fresh) = progress.bounded("reload_jobs", reload_jobs(state)).await else {
+        let due = if settled {
+            current_gen != seen_gen
+        } else {
+            read_at.elapsed() >= UNSETTLED_REREAD
+        };
+        if due {
+            read_at = std::time::Instant::now();
+            let Ok((fresh, kept)) = progress.bounded("reload_jobs", reload_jobs(state)).await
+            else {
                 continue;
             };
+            let same = current_gen == seen_gen
+                && fresh.len() == jobs.len()
+                && fresh.iter().zip(&jobs).all(|(new, old)| {
+                    new.id == old.id && new.kind == old.kind && new.cron_str == old.cron_str
+                });
             seen_gen = current_gen;
-            barca_service::errln!("[barca] schedule reloaded: {} job(s)", fresh.len());
-            let discovered = zone.now().timestamp() - 1;
-            for job in &fresh {
-                if !jobs.iter().any(|old| old.id == job.id) {
-                    book.last_fired.insert(job.id.clone(), discovered);
+            settled = kept;
+            if same {
+                // Read again only because the last graph was not one to keep, and it says
+                // the same: nothing to report or record.
+                jobs = fresh;
+                publish_registry(state, &jobs, &book);
+            } else {
+                barca_service::errln!("[barca] schedule reloaded: {} job(s)", fresh.len());
+                let discovered = zone.now().timestamp() - 1;
+                for job in &fresh {
+                    if !jobs.iter().any(|old| old.id == job.id) {
+                        book.last_fired.insert(job.id.clone(), discovered);
+                    }
                 }
+                discard_changed_retries(state, &mut book, &jobs, &fresh);
+                jobs = fresh;
+                if let Some(path) = &db_path
+                    && let Err(e) = progress
+                        .bounded(
+                            "record_scheduler",
+                            barca_service::liveness::record_scheduler(
+                                path,
+                                zone.now().timestamp(),
+                                jobs.iter().map(|j| j.id.clone()).collect(),
+                                &state.config.timezone,
+                            ),
+                        )
+                        .await
+                        .and_then(|v| v)
+                {
+                    barca_service::errln!("[barca] could not record scheduler: {e}");
+                }
+                log_schedule(&jobs, &zone);
+                publish_registry(state, &jobs, &book);
             }
-            discard_changed_retries(state, &mut book, &jobs, &fresh);
-            jobs = fresh;
-            if let Some(path) = &db_path
-                && let Err(e) = progress
-                    .bounded(
-                        "record_scheduler",
-                        barca_service::liveness::record_scheduler(
-                            path,
-                            zone.now().timestamp(),
-                            jobs.iter().map(|j| j.id.clone()).collect(),
-                            &state.config.timezone,
-                        ),
-                    )
-                    .await
-                    .and_then(|v| v)
-            {
-                barca_service::errln!("[barca] could not record scheduler: {e}");
-            }
-            log_schedule(&jobs, &zone);
-            publish_registry(state, &jobs, &book);
         }
 
         evaluated = evaluate_through(

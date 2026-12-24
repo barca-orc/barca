@@ -18,6 +18,22 @@ pub(crate) struct Declaration {
     members: Vec<NodeRef>,
     output: NodeRef,
 }
+impl Declaration {
+    /// What the group names: its members, then its output.
+    pub(crate) fn references(&self) -> impl Iterator<Item = &NodeRef> {
+        self.members.iter().chain([&self.output])
+    }
+}
+
+/// A reference as it is written in a group: `name`, `name (from module)` for an imported one.
+fn written(reference: &NodeRef) -> String {
+    match reference {
+        NodeRef::FunctionName(name) => name.clone(),
+        NodeRef::Canonical(id) => format!("asset_ref({id:?})"),
+        NodeRef::Imported { module, name } => format!("{name} (from {module})"),
+    }
+}
+
 fn invalid(file: &str, reason: impl std::fmt::Display) -> BarcaError {
     BarcaError::Parse(format!(
         "{file}: invalid group: {reason}. See `barca docs groups`."
@@ -182,7 +198,10 @@ pub(crate) fn resolve(
                     }
                     _ => String::new(),
                 };
-                invalid(&d.file, format!("unknown or ambiguous member {r:?}{hint}"))
+                invalid(
+                    &d.file,
+                    format!("unknown or ambiguous member {}{hint}", written(r)),
+                )
             })
         };
         groups.push(NodeGroup {

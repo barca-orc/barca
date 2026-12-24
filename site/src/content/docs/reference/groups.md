@@ -42,7 +42,9 @@ nest it in another group; a bare `group(...)` statement is registered too, under
 its name, and can only be a root. Groups can nest to any depth. Each node or
 group has at most one parent. Duplicate membership, unknown references, cycles
 and outputs outside the group's descendants are errors. Nodes may remain ungrouped.
-Members may reference imported nodes from discovered pipeline files; nested groups
+Members may reference imported nodes from discovered pipeline files, and a group file
+named alone brings the files that define its imported members along
+([Discovery](/reference/discovery/)); nested groups
 are currently referenced by their variable in the same file. Computed membership,
 loops, conditional declarations, strings as references and starred arguments are
 not supported. Groups cannot be used as `inputs=` or execution targets.
@@ -66,6 +68,19 @@ In serve mode, group metadata uses the same retained graph as node inspection.
 Groups that reference excluded definitions are omitted and reported through
 `/health.load_errors`; healthy executable nodes and other files remain available.
 One-shot CLI commands continue to reject invalid group declarations.
+
+A member that cannot be found is named as it is written: `unknown or ambiguous member
+combos (from pipeline.combos)` for `from pipeline.combos import combos`. On a server this
+is also what a group file says while the member's module is missing or does not parse, for
+example partway through a checkout update. The file is loaded again when the module
+appears or changes: by the next request that reads the graph, and with `--watch` when
+the change is seen ([Discovery](/reference/discovery/)).
+
+A member from a pipeline file the server was not started with is read from that file with
+what it depends on, and is then a node of the server's graph: it is listed, and its
+`Schedule(...)` or sensor runs. The other nodes of that file are not loaded until a restart.
+A member whose file is outside the project root is not followed by a server: the group is
+reported as not loaded, and the message says the file is outside the project root.
 
 See also: [Assets, Sensors and Inputs](/reference/assets/), [Scheduling With Cron](/scheduling/).
 

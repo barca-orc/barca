@@ -52,8 +52,44 @@ valid files. Unrelated definitions in those files remain available. Startup stde
 `GET /health`'s `load_errors` and the UI identify unloaded sources and affected node
 IDs. `/state` remains an array of loaded node states. With `--watch`, repairing or
 removing configured source refreshes these diagnostics and schedules; newly added
-files still need a restart. Arbitrary Python import failures remain run errors:
+files still need a restart, except for what a loaded file names in them (below).
+Arbitrary Python import failures remain run errors:
 static loading does not import modules to prove they execute successfully.
+
+The server keeps its graph until a file it was loaded from changes: the files it was
+started with, the helper modules its steps import, a pipeline file read because a loaded
+file takes an input from it or names one of its nodes in a `group(...)`, and each path
+where such a module was looked for and not found. A request that reads the graph loads it
+again when one of them changed, appeared or was deleted, so a file that did not load
+because a module it names was missing loads once the module is there. `GET /health`
+reports the last load and starts none.
+
+Whether a file changed is read from its size, its times and its inode, as they were just
+before the load read the file and as they are afterwards; the clock is not consulted, so a
+file dated in the future is not a changed file. A graph answers requests without being loaded
+again once its files have been still for two seconds. A file the server was started with
+whose modification time is in the future never has been, and each request that reads the
+graph loads it. `GET /state` reads through a cache of its own with the same rule for
+every file the load read, so a helper module dated in the future costs each `GET /state` a
+load too (seen: 2 to 3 s a request with a helper dated one hour ahead, as on 0.63.5).
+
+When a file changes, appears or is deleted while the graph is being loaded, the server
+loads once more before it answers, so the request sees the files as they are. It does that
+once. If a file changed during the second load too, or during the load before this request,
+the request is answered with the graph it has, which may be the one from before the last
+change. Nothing keeps such a graph: the next request loads again, on every route, and the
+scheduler reads its jobs again every five seconds until a load ends with its files as it
+found them. With `--watch`, the watcher loads again once such files have been quiet for a
+moment. Files that are rewritten all the time (a generated module, a sync tool) therefore cost
+each request one load, not several.
+
+With `--watch` those files are watched too, and a change to one reloads the graph and the
+schedule without a request. Outside the directories of the files the server was started
+with, a write to any other file loads nothing. A directory that did not exist at the last
+load is not watched, so what appears in it is seen by the next request and not by the
+schedule; from that request on its files are watched like the others. Renaming a watched
+directory away, or back, reloads nothing by itself: the next request sees its files gone or
+back, and an edit to one of them once the directory is back reloads as before.
 A walk finding no file importing barca remains an error (exit 2).
 
 Files you name explicitly are always read, whatever their name or location, and need not import
@@ -63,7 +99,28 @@ brings that file along, and the files it takes inputs from in turn: `barca run n
 pipelines/reports.py` works without naming `pipelines/transforms.py`. Only the nodes the named
 files need are taken from such a file, so `barca get pipelines/reports.py` does not run
 `transforms.py`'s other assets. Node ids and cache entries are the same as with the whole project
-read.
+read. A `group(...)` in a named file brings along the file that defines an imported member or
+output the same way: `barca list pipelines/groups.py --groups` works without naming the
+members' files, and lists the members with what they depend on.
+
+`barca serve` reads the files it was started with like named files. A pipeline file it was
+not started with (one added later, or one left out of `barca serve <files>`) is read for
+the nodes a loaded file takes as inputs or names in a group, and for what those depend on.
+Such a node is a node of the server's graph like any other: `barca list` and the UI show it,
+a run can target it, and its `Schedule(...)` or sensor runs. The scheduler takes its jobs at
+startup and, with `--watch`, when a watched file changes: without `--watch` a node read from
+a file added after startup is listed and can be run, and `GET /schedule` does not list it
+until a restart. The other nodes of that file are
+not loaded, scheduled or not, until a restart. With `pipelines/reports.py` served and
+`pipelines/transforms.py` defining a scheduled `daily_revenue` that `reports.py` takes as an
+input and a scheduled `audit` that nothing names, the server schedules `daily_revenue` and
+does not list `audit`.
+
+A server follows only to files under its project root, with `..` and symlinks resolved. An
+input or a member whose file is outside it (`asset_ref("../shared/x.py:up")`, an absolute
+path, a relative import that climbs above the root) is reported as not loaded, and the
+message says the file is outside the project root. A one-shot command follows it. A file
+outside the root that the server is started with is read as before.
 
 An input that only the whole project can resolve stops with exit 2 and says so: a bare name with
 no import (`inputs={"x": daily_revenue}`) or a name re-exported through a package `__init__.py`.
@@ -222,6 +279,14 @@ the producer module's import-time setup once; it does not execute the producer a
   imports and conflicting project import identities need ordinary qualified imports.
 
 - `barca serve --watch` re-reads the files it found at start; a file added later needs a restart.
+  The exception is a node a loaded file takes as an input or names in a group: its file is read
+  for that node and what it depends on, and the node is listed and scheduled like any other.
+  The file's other nodes are not loaded until a restart.
+- A server does not follow an input or a group member to a file outside its project root; a
+  one-shot command does.
+- A run request to a server is checked against its files read as a one-shot command reads
+  them. A request that names a node the server did not load for the reason above is accepted,
+  and the run fails with `Asset '<name>' not found` without running anything.
 - Ids changed in 0.13: before, an id kept the spelling you typed (`./p.py:f`, an absolute path).
   Cache entries recorded under another spelling are not found once; the first run recomputes them.
 

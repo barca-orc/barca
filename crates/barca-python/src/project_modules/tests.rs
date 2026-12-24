@@ -780,5 +780,9 @@ fn a_star_imported_package_is_read_once_for_the_files_that_share_an_import_path(
     // `shared/asset.py` appearing.
     let probed = cones.paths_probed();
     let root = p.root.canonicalize().unwrap();
-    assert!(probed.contains(&root.join("shared/asset.py")), "{probed:?}");
+    let looked_for = root.join("shared/asset.py");
+    assert!(
+        probed.iter().any(|(path, _)| *path == looked_for),
+        "{probed:?}"
+    );
 }
