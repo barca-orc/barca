@@ -60,7 +60,7 @@ pub(crate) struct Module {
     /// `__init__.py`, its parent package for a regular module, `None` at the top level.
     package: Option<String>,
     definitions: OnceCell<HashMap<String, ModuleDef>>,
-    star_exports: OnceCell<Option<Vec<String>>>,
+    star_exports: OnceCell<Option<crate::decorator_args::StarExports>>,
     imported_stars: OnceCell<Vec<String>>,
     /// Where the source stops parsing, if it does; known once it has been parsed.
     syntax_error: OnceCell<Option<crate::syntax_problem::SyntaxProblem>>,
@@ -153,10 +153,11 @@ impl Module {
             .as_ref()
     }
 
-    /// A finite literal export set, parsed once per imported project module.
-    pub(crate) fn star_exports(&self) -> Option<Vec<String>> {
+    /// What a star import of this module binds, read once per imported project module
+    /// ([`crate::decorator_args::star_exports`]).
+    pub(crate) fn star_exports(&self) -> Option<crate::decorator_args::StarExports> {
         self.star_exports
-            .get_or_init(|| crate::decorator_args::literal_star_exports(&self.source))
+            .get_or_init(|| crate::decorator_args::star_exports(&self.source))
             .clone()
     }
 

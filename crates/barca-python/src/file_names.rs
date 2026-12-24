@@ -2,13 +2,14 @@
 //! ([`crate::parse`]) and group declarations ([`crate::groups`]) resolve references with it.
 
 use ruff_python_ast::{Expr, Stmt};
+use ruff_text_size::Ranged;
 use std::collections::HashMap;
 
 use barca_model::model::NodeRef;
 
 /// What the top-level names of a file are bound to, for resolving `inputs=` references:
-/// functions defined in the file, names imported with `from M import x [as y]`, and modules
-/// imported with `import M [as m]`. Module names keep their leading dots (`.sources`).
+/// functions defined in the file, names imported with `from M import x [as y]` or by a
+/// `from M import *` whose names could be read, and modules imported with `import M [as m]`. Module names keep their leading dots (`.sources`).
 #[derive(Default)]
 pub(crate) struct FileNames {
     local: std::collections::HashSet<String>,
@@ -41,6 +42,17 @@ impl FileNames {
                         ".".repeat(imp.level as usize),
                         imp.module.as_ref().map(|m| m.as_str()).unwrap_or("")
                     );
+                    // A star import that was read binds each of the module's names: a
+                    // reference to one of them is a reference into that module (#1345).
+                    if imp.names.iter().any(|alias| alias.name.as_str() == "*")
+                        && let Some(read) = names.barca.star(stmt.range().start().to_usize())
+                    {
+                        for name in &read.names {
+                            names
+                                .from_imports
+                                .insert(name.clone(), (module.clone(), name.clone()));
+                        }
+                    }
                     for alias in &imp.names {
                         let name = alias.name.to_string();
                         let local = alias
