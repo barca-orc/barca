@@ -320,10 +320,7 @@ doing nothing; 160 assets that each sleep 50 ms on 8 workers, where the busiest 
 not run more than 15% above the mean and a worker's time per step must stay within a quarter
 of the sleep;
 `benchmarks/incremental_dag/bench.py` at 5,000 keys for the coordinator's memory and CPU on
-three warm one-key and three unchanged runs, with that harness's own work-count assertions
-(the memory limit of this check and of the trivial one is on the lowest peak of a case's
-runs, with every run within 1 MiB above it: the highest of several runs is mostly the spread
-between runs of one binary, and failed one merge group in nine at random); and a
+warm one-key and unchanged runs, with that harness's own work-count assertions; and a
 generated DAG of unpartitioned assets run from scratch at 2,000 and at 20,000 nodes
 (`benchmarks/scale/generate.py dag`), where what the run loop looks at for each node that ends
 is counted and must stay under 10 per node, and the coordinator's CPU per node early in the

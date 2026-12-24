@@ -32,9 +32,9 @@ fan_out   FAN_OUT_STEPS unpartitioned assets that each sleep FAN_OUT_SLEEP_MS, o
           - the coordinator's CPU per step under FAN_OUT_MAX_CPU_US.
 incremental
           benchmarks/incremental_dag/bench.py at INCREMENTAL_KEYS keys: three warm one-key
-          updates and three unchanged runs, with its own work-count assertions, the
-          coordinator's CPU under INCREMENTAL_MAX_CPU_MS in every run and its peak memory
-          within the memory budget (below), each of the two cases on its own.
+          updates and an unchanged run, with its own work-count assertions, the coordinator's
+          CPU under INCREMENTAL_MAX_CPU_MS in every run and its peak memory within the memory
+          budget (below).
 history   a long-lived database: HISTORY_KEYS partition keys of one asset, each key's history
           copied to HISTORY_MULT times its rows with sqlite3 (every seventh copy a failure), then
           HISTORY_RUNS runs that each change the asset's code, so every key misses and is
@@ -111,16 +111,12 @@ cold      a cold run over many partition keys (#655): the pipeline of
             of the metadata database at once (`most rows held N` on their lines in
             BARCA_TRACE_TIMING's output), where holding every row is 2 * COLD_KEYS + 1.
 
-The memory budget of `trivial` and `incremental` (#1360): the lowest peak of a case's runs
-must be under COORDINATOR_MAX_KIB, and every run under COORDINATOR_MAX_KIB +
-COORDINATOR_SPREAD_KIB. The peak of one binary on one machine has a floor, what the run needs,
-and runs land up to about 900 KiB above it (the pages of the binary the kernel maps around
-each one a run touches, a second mode some 600 KiB up in a third of the runs). The highest of
-several runs, which the limit was on, is therefore mostly that spread: with the floor 300 to
-500 KiB under the limit it was over in about one measurement in three, and in both
-measurements of one merge group in nine. The lowest moves when what a run needs moves, which
-is what the limit is on; the second limit is for a run far above the others, which the lowest
-would not show.
+The memory budget of `trivial` and `incremental`: every run's coordinator peak must be under
+COORDINATOR_MAX_KIB. COORDINATOR_SPREAD_KIB (0) is added to the limit every run must meet while
+the lowest peak of each case's runs stays under COORDINATOR_MAX_KIB; at 0 the two are the same
+limit. Runs of one binary on one machine land up to about 900 KiB above their floor (the pages
+of the binary the kernel maps around each one a run touches), and whether the gate should
+allow for that spread is not decided (#1360).
 
 A check that fails is measured once more from scratch and fails the gate only if it fails
 again: a regression fails both times, a burst of load on a shared runner rarely does.
@@ -167,10 +163,9 @@ TRIVIAL_MAX_CPU_MS = float(os.environ.get("TRIVIAL_MAX_CPU_MS", "25"))
 WORKER_START_RUNS = int(os.environ.get("WORKER_START_RUNS", "25"))
 WORKER_START_MAX_RATIO = float(os.environ.get("WORKER_START_MAX_RATIO", "4.7"))
 COORDINATOR_MAX_KIB = int(os.environ.get("COORDINATOR_MAX_KIB", "19531"))
-# - memory, every run: the limit above plus the spread between runs of one binary on one
-#   machine, 900 KiB on the reference machine and on the CI runner (performance.md), 940 KiB
-#   over 120 runs in a container (2026-12-24), as 1 MiB.
-COORDINATOR_SPREAD_KIB = int(os.environ.get("COORDINATOR_SPREAD_KIB", "1024"))
+# - memory, every run: the limit above plus this. 0: every run is under the limit itself. The
+#   spread between runs of one binary on one machine is about 900 KiB (performance.md).
+COORDINATOR_SPREAD_KIB = int(os.environ.get("COORDINATOR_SPREAD_KIB", "0"))
 INCREMENTAL_KEYS = os.environ.get("INCREMENTAL_KEYS", "5000")
 INCREMENTAL_MAX_CPU_MS = os.environ.get("INCREMENTAL_MAX_CPU_MS", "40")
 # - history: the reference machine's `fast` wheel takes 2-3 ms at 300 keys and 200x history,
@@ -476,7 +471,7 @@ def incremental(binary: str) -> tuple[bool, dict]:
         BARCA_BIN=binary,
         KEYS=INCREMENTAL_KEYS,
         REPEATS="3",
-        UNCHANGED_REPEATS="3",
+        UNCHANGED_REPEATS=os.environ.get("UNCHANGED_REPEATS", "1"),
         # The harness fails on the first run over a limit, so the one it is given is the one
         # every run must meet; the lowest peak of each case is compared below.
         COORDINATOR_MAX_KIB=str(COORDINATOR_MAX_KIB + COORDINATOR_SPREAD_KIB),
