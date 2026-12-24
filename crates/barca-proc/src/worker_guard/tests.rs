@@ -353,3 +353,35 @@ fn a_process_that_is_over_within_the_delay_starts_no_guard() {
         "a guard was started after the process had finished"
     );
 }
+
+/// Under a runtime the wait for the delay is one of its timers, not a thread.
+#[tokio::test]
+async fn under_a_runtime_the_guard_is_started_by_a_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let delay = Duration::from_millis(300);
+    let (guard, log) = stand_in_after(dir.path(), delay);
+    let told = Instant::now();
+    guard.watch(&[41]);
+    guard.watch(&[42]);
+    assert_eq!(
+        guard.pid(),
+        None,
+        "the guard was started with the first worker"
+    );
+    while guard.pid().is_none() {
+        assert!(
+            told.elapsed() < Duration::from_secs(20),
+            "the guard never started"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        told.elapsed() >= delay,
+        "the guard was started before its delay"
+    );
+    let read = log.clone();
+    tokio::task::spawn_blocking(move || log_is(&read, "+41\n+42\n"))
+        .await
+        .unwrap();
+    guard.finish();
+}

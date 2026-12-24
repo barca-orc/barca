@@ -22,8 +22,8 @@
 //!
 //! Starting a process is not free: this binary takes about 1.3 ms of CPU to start and exit
 //! on Linux and several on macOS, which a run of one trivial step would pay in full. So the
-//! guard is started [`START_DELAY`] after the process started its first worker, by a thread
-//! that only waits for that, and a command that is over before then starts none. A worker
+//! guard is started [`START_DELAY`] after the process started its first worker, by a timer
+//! of the runtime its pool runs on, and a command that is over before then starts none. A worker
 //! started after that time brings the guard with it if there is none, after the worker is
 //! started, never before: a worker has an interpreter to start meanwhile. What this costs is
 //! stated with the constant.
@@ -300,28 +300,55 @@ impl Guard {
         // No guard yet, or one that is gone (somebody killed it) or takes nothing.
         match state.first_told {
             Some(first) if first.elapsed() >= self.delay => self.start(&mut state),
-            Some(_) => {}
+            // A pool on another runtime than the one that is waiting: wait on this one too.
+            Some(first) => {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    self.start_later_on(&runtime, self.delay.saturating_sub(first.elapsed()));
+                }
+            }
             None if self.delay.is_zero() => {
                 state.first_told = Some(Instant::now());
                 self.start(&mut state);
             }
             None => {
                 state.first_told = Some(Instant::now());
-                let guard = self.clone();
-                let waiting = std::thread::Builder::new()
-                    .name("barca-guard-start".into())
-                    .spawn(move || {
-                        std::thread::sleep(guard.delay);
-                        let mut state = guard.state();
-                        // Nothing to stop by now: the next worker brings the guard.
-                        if state.running.is_none() && !state.told.is_empty() {
-                            guard.start(&mut state);
-                        }
-                    });
-                if waiting.is_err() {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    self.start_later_on(&runtime, self.delay);
+                } else if !self.start_later_on_a_thread() {
                     self.start(&mut state);
                 }
             }
+        }
+    }
+
+    /// Start the guard after `wait`, if there is something for it to stop then: with nothing
+    /// left, the next worker brings it. A timer of the runtime the pool runs on, which costs
+    /// a run that is over before then nothing; the start itself is off the runtime's threads.
+    fn start_later_on(self: &Arc<Self>, runtime: &tokio::runtime::Handle, wait: Duration) {
+        let guard = self.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = tokio::task::spawn_blocking(move || guard.start_if_needed()).await;
+        });
+    }
+
+    /// [`Guard::start_later_on`] where there is no runtime. `false` when no thread could be
+    /// started.
+    fn start_later_on_a_thread(self: &Arc<Self>) -> bool {
+        let guard = self.clone();
+        std::thread::Builder::new()
+            .name("barca-guard-start".into())
+            .spawn(move || {
+                std::thread::sleep(guard.delay);
+                guard.start_if_needed();
+            })
+            .is_ok()
+    }
+
+    fn start_if_needed(&self) {
+        let mut state = self.state();
+        if state.running.is_none() && !state.told.is_empty() {
+            self.start(&mut state);
         }
     }
 
