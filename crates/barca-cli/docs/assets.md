@@ -81,7 +81,7 @@ A file with no import from barca of its own gets barca's names through such a st
 with `common.py` holding `from barca import asset, partitions` (with or without a literal
 `__all__` listing them) and a file that has `from common import *` and `@asset` functions,
 those functions are nodes; with `import barca` in `common.py`, so are functions decorated
-`@barca.asset`. Up to 0.63.5 such a file listed no nodes, so its nodes appear on upgrade.
+`@barca.asset`. Up to 0.63.6 such a file listed no nodes, so its nodes appear on upgrade.
 
 What the star import does to a name imported from barca depends on how `shared` binds it:
 
@@ -123,9 +123,9 @@ of the constructs listed above, also the module's file, the construct and its li
 module that does not parse, the module's file and the line of the syntax error. Move the
 star import above the import from barca or import the names by name. This includes the two idioms `try: from shared import
 *` / `except ImportError: pass` and `if TYPE_CHECKING: from shared import *` around such a
-module: up to 0.63.5 the file's decorated functions were left out without a message, and the
+module: up to 0.63.6 the file's decorated functions were left out without a message, and the
 load now stops. A file whose helper (not its decorator) a star import may bind loaded up
-to 0.63.5 where the module set a literal `__all__`, with the helper read as the module's
+to 0.63.6 where the module set a literal `__all__`, with the helper read as the module's
 (`partitions=` not read, so an unpartitioned asset); it is now the error. An input or group member the file does not define and no readable star
 import binds is an error that names the star imports that could supply it. An `inputs=`
 value written `collect(upstream)` or `asset_ref(...)` where the star import made `collect`
@@ -147,7 +147,7 @@ it on import); a directory of the package named like a barca name and holding no
 package whose `__init__.py` imports its own submodule of that name (`from .sink import
 write` with `shared/sink.py`), where the name is the submodule in Python.
 In a file with no import from barca of its own, two layouts list no nodes and print
-nothing, as up to 0.63.5: the star-imported module has `import barca.api` rather than
+nothing, as up to 0.63.6: the star-imported module has `import barca.api` rather than
 `import barca` and the file decorates with `@barca.asset`; and the star import is inside a
 block of the file (`try: from common import *` / `except ImportError: pass`).
 A function defined

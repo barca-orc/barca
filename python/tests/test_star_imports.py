@@ -1,6 +1,6 @@
 """A pipeline file with `from m import *` keeps its own nodes, or says why not (#1345).
 
-Up to 0.63.5 a star import written after `from barca import asset` made every decorated
+Up to 0.63.6 a star import written after `from barca import asset` made every decorated
 function below it disappear with no message, unless the imported module set a literal
 `__all__`: barca could not tell whether the star import had bound `asset` again, and left
 the functions out. Now it reads what the star import binds from the module's source
@@ -455,7 +455,7 @@ def test_a_star_import_in_a_block_of_a_module_that_binds_the_name(tmp_path, bloc
 def test_a_star_import_in_a_block_of_a_module_that_does_not_bind_the_name(tmp_path, block, module):
     """A module that binds no decorator of the file, or only barca's own under the same
     names, changes nothing whether the block runs or not. One that cannot be read is the
-    error of any unreadable star import: up to 0.63.5 the file's nodes were left out in
+    error of any unreadable star import: up to 0.63.6 the file's nodes were left out in
     silence under both idioms."""
     b = {
         "a helper": HELPER,
@@ -1007,7 +1007,7 @@ THROUGH_A_STAR_IMPORT = {
 @pytest.mark.parametrize("layout", THROUGH_A_STAR_IMPORT)
 def test_a_file_gets_barcas_names_through_a_readable_star_import(tmp_path, layout):
     """`a.py` has no import from barca: the star-imported module passes barca's names on,
-    as in Python, and the decorated functions are nodes. Up to 0.63.5 such a file listed
+    as in Python, and the decorated functions are nodes. Up to 0.63.6 such a file listed
     no nodes, so they appear on upgrade."""
     common, a = THROUGH_A_STAR_IMPORT[layout]
     root = project(tmp_path, {"common.py": common, "a.py": a})
@@ -1040,7 +1040,7 @@ NOT_FOLLOWED = {
 
 @pytest.mark.parametrize("layout", NOT_FOLLOWED)
 def test_what_a_file_without_an_import_from_barca_does_not_get(tmp_path, layout):
-    """Documented limits, as on 0.63.5: no nodes and no message."""
+    """Documented limits, as on 0.63.6: no nodes and no message."""
     common, a = NOT_FOLLOWED[layout]
     root = project(tmp_path, {"common.py": common, "a.py": a})
     assert ids(root, "a.py") == []
