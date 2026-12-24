@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **A killed barca stops its workers (#1352).** A `barca get`, `barca run` or `barca serve` that was killed outright (`kill -9`, the OOM killer, a supervisor's grace period running out) left its workers running: a worker went on with its step until the step returned, a process the step had started went on after that, and a run of the same node on the next server, or on a second server that took the environment over, executed beside it (a 25 s task: the two overlapped for 20 s). The `python -m barca._x` helpers have a lifeline against this; the worker pool gave its workers none. Each worker now starts with one, a pipe whose other end only barca holds, and forks a guard process that waits for the pipe to end and then stops the worker's process group as barca's own stop does: SIGCONT, SIGTERM, and SIGKILL 0.2 s later. That ends the worker in the middle of its step, the processes the step started and a worker frozen while its `parallel()` branches run. From `kill -9` to the worker and a child of its step being gone: 7 ms median (18 ms at most) on macOS and 2 ms (5 ms) on Linux for a `barca run`, 29 ms (92 ms) and 13 ms (15 ms) for a server. `ps` shows the guard as a second `python -m barca._worker --daemon` under each worker. Ctrl-C, SIGTERM and a normal end are unchanged; starting the guard takes a worker 0.9 ms on macOS and 0.3 ms on Linux. Limits: a process a step started in a session or process group of its own is not reached; a guard that is itself killed leaves its worker unguarded; a step is interrupted with no chance to clean up; and nothing holds a later run of the same node back until the killed run's processes are gone, the guard is only much faster than a restart or a takeover. `barca docs layout`, "While a run is going, and after one is killed"; `barca docs serve-ops`.
+
 ## 0.63.7 (2026-12-24)
 
 ### Bug Fixes

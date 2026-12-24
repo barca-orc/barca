@@ -736,7 +736,12 @@ pub(crate) fn worker_command(
         // kill a process it starts (`barca_model::term`, "What barca's child processes write to").
         .stdout(barca_model::term::child_output())
         .stderr(barca_model::term::child_output())
-        .stdin(Stdio::null());
+        // The worker's lifeline (`barca._lifeline.guard_worker`): a pipe whose other end only
+        // this process holds, in the `Child` the pool keeps until it has stopped the worker.
+        // When this process is gone, however it went, the pipe ends and the worker's guard
+        // stops the worker's process group. The worker itself reads `/dev/null` as stdin.
+        .env("BARCA_LIFELINE", "stdin")
+        .stdin(Stdio::piped());
 
     if config.agent_mode {
         cmd.env("BARCA_WORKER_AGENT", "1");

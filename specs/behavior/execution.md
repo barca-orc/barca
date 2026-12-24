@@ -310,6 +310,16 @@ Leader exit does not end descendant ownership. Retirement and replacement cleanu
 before pool shutdown completes. Local terminal SIGINT and coordinator SIGTERM still cancel
 with exit 130; workers do not receive terminal SIGINT directly. Deliberately daemonized,
 re-sessioned or re-grouped children are outside this boundary and require launcher cleanup.
+A coordinator that ends without that teardown (SIGKILL, the OOM killer, a crash) still ends
+its workers: each worker's stdin at start is a pipe whose write end only the coordinator
+holds, and a guard process the worker forks before it connects, a member of the worker's
+group, applies the same resume, TERM, 200 ms, KILL sequence to that group when the pipe
+reaches end-of-file. The guard exits without signalling when the worker exits first, and a
+step reads `/dev/null` as stdin. This orders nothing: a later run of the same node is not
+held until the group is confirmed empty. Conformance:
+[worker lifeline](../../python/tests/test_worker_lifeline.py) kills real `barca run` and
+`barca serve` processes mid-step, with a step child, a TERM-ignoring child, a stopped
+`parallel()` caller and a re-sessioned child (which survives).
 Conformance: [worker descendants](../../python/tests/test_worker_descendants.py)
 (`test_shutdown_leaves_no_worker_descendants`) exercises real PIDs, TERM-ignoring children,
 stopped parallel callers, unrelated processes and a subsequent server run; the existing

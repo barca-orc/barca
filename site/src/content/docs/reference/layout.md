@@ -129,6 +129,26 @@ barca history --json            # the run is `running`; `steps_executed` is the 
   its file. A step that finished in the last half second before the kill may not be recorded: it
   runs again. Failed steps are recorded when the run ends, so a killed run records its successes
   only.
+- **A killed run stops its workers.** A `barca get`, `barca run` or `barca serve` that is
+  killed outright stops nobody itself. Each worker therefore starts a guard, a second
+  process forked from it (`ps` shows it as a second `python -m barca._worker --daemon` with
+  the worker as its parent) that holds a pipe whose other end only barca has. When barca is
+  gone, however it went, the pipe ends and the guard stops the worker's process group as
+  barca's own stop does: SIGCONT, SIGTERM, and SIGKILL 0.2 s later for what is still there.
+  That ends the worker in the middle of its step (no `except` or `finally` of the step runs),
+  the processes the step started, and a worker that is frozen while its `parallel()` branches
+  run. Measured from `kill -9` of a `barca run` to the worker and a child process of its step
+  being gone, 20 runs each: 7 ms median (18 ms at most) on macOS, 2 ms (5 ms) on Linux; for a
+  frozen `parallel()` caller and its two branches 14 ms (57 ms) and 2 ms (9 ms); for a killed
+  `barca serve`, 10 runs, 29 ms (92 ms) and 13 ms (15 ms). A process that ignores SIGTERM
+  goes with the SIGKILL, 0.2 s later. Starting the guard takes a worker 0.9 ms on macOS and
+  0.3 ms on Linux. Through 0.63.7 a worker went on
+  until its step returned, and a process the step had started went on after that. Limits: a
+  process a step started in a session or process group of its own
+  (`subprocess.Popen(..., start_new_session=True)`, a daemon) is not in the worker's group and
+  goes on; a guard that is itself killed (`kill -9` of its pid alone) leaves its worker
+  unguarded, and it then goes on until its step returns, as before; and nothing holds a later
+  run of the same node back until the killed run's processes are gone.
 - **History says so.** `barca history` reports a run whose process no longer exists as
   `interrupted`, with `finished_at` and `elapsed_seconds` `null` (nobody saw it end) and
   `steps_executed` at what it had recorded. It does so as soon as the process is gone, and

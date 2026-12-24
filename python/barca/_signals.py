@@ -4,7 +4,8 @@ The coordinator owns terminal Ctrl-C and cancellation. Workers and their inherit
 subprocesses stay in private process groups, which it stops with SIGCONT, SIGTERM and,
 after a grace period, SIGKILL. Server workers can therefore drain after the first signal.
 Local commands cancel promptly, but a step cannot rely on receiving KeyboardInterrupt or
-running its except/finally code before shutdown.
+running its except/finally code before shutdown. When the coordinator is killed and can stop
+nobody, the worker's guard sends its group the same signals (`barca._lifeline.guard_worker`).
 
 A SIGINT delivered directly to a worker is ignored during imports and between steps;
 while the step body runs it raises KeyboardInterrupt. The coordinator's SIGTERM handler

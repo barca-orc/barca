@@ -73,7 +73,7 @@ python/barca/           ← `ls python/barca` is the truth; one line each:
   _source_observation.py← Compare producer-owned JSON snapshots without copying source into Rust
   _dedupe.py            ← Collapse repeated library warnings in a worker
   _telemetry.py         ← Python spans for a step inside the step's own Datadog trace
-  _lifeline.py          ← A helper process must not outlive the coordinator that started it
+  _lifeline.py          ← A helper or worker process must not outlive the coordinator that started it (a worker's guard)
   _helper.py            ← The envelope of the `python -m barca._x` helpers: request, stdout guard, lifeline, exit
   _vendor/              ← Pinned upstream code (PyPA `packaging`, unmodified; `_vendor/README.md`), imported lazily by `_doctor` only
   py.typed              ← PEP 561 marker

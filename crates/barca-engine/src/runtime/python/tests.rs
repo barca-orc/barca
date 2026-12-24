@@ -546,6 +546,61 @@ async fn shutdown_stops_a_worker_that_never_connected() {
     );
 }
 
+/// #1352: a worker is started with a lifeline, a stdin pipe whose other end only the pool
+/// holds, and told to watch it. The pipe stays open while the pool has the worker and ends
+/// when the pool is gone without having stopped it, as it does when the coordinator is killed:
+/// that end is what the worker's guard (`barca._lifeline.guard_worker`) acts on.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worker_is_started_with_a_lifeline_that_ends_with_the_pool() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (pid_file, closed) = (dir.path().join("pid"), dir.path().join("closed"));
+    // Stands in for the interpreter: says it was told of the lifeline, then reads it to its
+    // end, which comes only when every write end is closed.
+    let stand_in = dir.path().join("python");
+    std::fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\ntest \"$BARCA_LIFELINE\" = stdin || exit 9\necho $$ > {}\ncat\necho closed > {}\n",
+            pid_file.display(),
+            closed.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = test_config("lifeline");
+    config.python = stand_in;
+    let mut pool = test_pool("lifeline");
+    let cmd = worker_command(&config, &pool.socket_path, 0);
+    pool.launch(cmd, 0).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&pid_file).is_ok_and(|s| s.ends_with('\n')) {
+        assert!(std::time::Instant::now() < deadline, "the worker never ran");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!closed.exists(), "the lifeline closed under a live pool");
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The pool goes without stopping anyone, as a killed coordinator does.
+    drop(pool);
+    while !std::fs::read_to_string(&closed).is_ok_and(|s| s.ends_with('\n')) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lifeline stayed open after the pool was gone"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // SAFETY: plain syscall on the group this test started; nothing is left in it.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+}
+
 /// Connect to the pool's socket as a worker would, with `worker_id` in the hello.
 async fn connect_as(path: &Path, worker_id: Option<usize>) -> UnixStream {
     let mut stream = UnixStream::connect(path).await.unwrap();

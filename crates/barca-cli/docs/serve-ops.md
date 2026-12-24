@@ -168,15 +168,20 @@ When `serve.lock` cannot be opened or locked for another reason (seen with a fil
 again: a second server in the project is then not detected, and `barca state restore` and
 `barca state reset` do not see this one.
 
-A killed server's workers are not stopped with it. A worker goes on with the step it was
-executing until that step returns, and only then finds its server gone and exits. The run is
-recorded `interrupted` meanwhile, so its node is not in flight: a catch-up run or a tick of
-the same node, on the next server or on the one that takes over, can execute beside the dead
-run's last step, and a task's side effects then happen twice, at the same time. Seen with a
-task that takes 25 s and fires every 5 s: the server was killed 3 s into the step, its worker
-finished the step 22 s later, and the run of the next tick started on the second server 2 s
-after the kill and ran beside it for 20 s (#1352). Stop a server with SIGTERM and give it its drain
-("Stopping the server" below) where that matters.
+A killed server's workers are stopped with it (`kill -9`, the OOM killer, a stop grace period
+that ran out): each worker has a guard process that stops the worker, the step it was
+executing and the processes that step started when the server is gone (`barca docs layout`,
+"While a run is going, and after one is killed", which also states what the guard does not
+reach). The step is interrupted where it is, with no chance to clean up. The run is recorded
+`interrupted`, and a catch-up run or a tick of the same node, on the next server or on the one
+that takes over, then starts after the dead run's step has been stopped. With a task that
+takes 25 s and fires every 5 s, a server killed 3 s into the step and a second server beside
+it: the worker was gone within 0.1 s, the second server started the next tick's run 1.5 s
+after the kill, and the first step never finished. Through 0.63.7 the worker went on with
+its step for the remaining 22 s, beside the second server's run (#1352). Nothing holds the
+new run back until the old worker is gone: the order comes from the guard taking milliseconds
+and a takeover or restart taking longer. Stop a server with SIGTERM and give it its drain
+("Stopping the server" below) where a step must not be interrupted.
 
 Two writing servers on one project remain unsupported. Each schedules and queues on its own. A
 queue row does not record which server accepted it, so only the lock holder's queue is left

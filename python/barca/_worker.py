@@ -25,7 +25,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from barca import _duckdb, _rss, _runtime, _sinks, _storage, _telemetry
+from barca import _duckdb, _lifeline, _rss, _runtime, _sinks, _storage, _telemetry
 from barca._artifacts import (
     _FORMAT_EXTENSIONS,
     FORMAT_OF_EXTENSION,
@@ -1136,6 +1136,9 @@ def run_daemon() -> None:
 
     _ctrl_c_does_nothing()
     join_the_job()
+    # Before anything else is open or running: the guard that stops this worker and its step
+    # when the coordinator is killed (#1352).
+    _lifeline.guard_worker()
 
     if _runtime.connect() is None:
         print("BARCA_SOCKET not set", file=sys.stderr)
