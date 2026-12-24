@@ -265,7 +265,7 @@ async fn a_slow_subscriber_and_a_reconnect_receive_every_event_once() {
     let channel = RunChannel::new();
     // Far more than any buffer a subscriber could have had: none is dropped.
     let total = 5_000;
-    let mut slow = Box::pin(channel.subscribe(0));
+    let mut slow = std::pin::pin!(channel.subscribe(0));
     for i in 0..total {
         channel.emit(RunEvent::log(
             "p.py:a".into(),
