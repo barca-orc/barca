@@ -4942,7 +4942,10 @@ stably; any other error has no `reason` key. Authentication failures use
 SQLite file, a newer format, a malformed schema). `error` names the file and `remediation` says
 to upgrade barca, put a backup back with `barca state restore`, or start over with
 `barca state reset` (the UI's Reset database button under `barca serve`). The HTTP
-API returns the same envelope (`500`).
+API returns the same envelope (`500`). `ledger_parts_missing` is only on the HTTP API: the
+`409` of `POST /ledger/runs` for the last request of a run whose earlier numbered requests the
+server does not hold (`kind` `usage`; [Server Mode: a Shared Ledger and --server: A run in several requests](/reference/server-mode/#a-run-in-several-requests)).
+A local `get` or `run` handles it itself and never prints it as its own error.
 
 ### --agent lines
 

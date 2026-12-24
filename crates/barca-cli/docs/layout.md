@@ -142,8 +142,9 @@ barca history --json            # the run is `running`; `steps_executed` is the 
   There is one guard per barca process, not one per worker or per run: a server keeps its
   guard for all its runs. Barca starts it half a second after it starts its first worker, and
   a command that is over by then starts none, so a short run does not pay for it (a run of
-  one 0.8 s step used 2 ms more CPU on Linux and 9 ms more on macOS with the guard than
-  without, once per barca process; the guard holds about 0.5 MB of memory of its own on Linux
+  one 0.8 s step used 2 to 13 ms more CPU on Linux and 5 to 9 ms more on macOS with the guard
+  than without, over two sets of measurements, once per barca process; on Linux it also took
+  about 5 ms longer; the guard holds about 0.5 MB of memory of its own on Linux
   and 2 MB on macOS). A barca that exits by itself, Ctrl-C and SIGTERM included,
   ends its guard and waits for it: no guard is left behind, running or as a zombie, also where
   process 1 does not reap (a container whose entrypoint is `barca serve`). The guard is in a
@@ -155,7 +156,10 @@ barca history --json            # the run is `running`; `steps_executed` is the 
   started in a session or process group of its own
   (`subprocess.Popen(..., start_new_session=True)`, a daemon) is not in the worker's group and
   goes on; with its guard killed (`kill -9` of the guard's pid) a barca is unguarded until it
-  starts its next worker, which starts a new guard; and nothing holds a later run of the same
+  starts its next worker, which starts a new guard; a guard that is itself stopped (SIGSTOP,
+  a debugger) when barca is killed acts when it is continued, on the process groups it was
+  told, and if a worker has ended by then and the system has given its id to another process
+  group, that group is signalled; and nothing holds a later run of the same
   node back until the killed run's processes are gone. The pipe ends when the system has
   closed the dead barca's files, and it does that only once every thread of barca is gone: a
   thread that is in the middle of a write to disk finishes it first. With `.barca/` on Docker

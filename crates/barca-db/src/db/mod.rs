@@ -38,6 +38,7 @@ pub mod cost_estimates;
 mod failure;
 pub mod freshness_proofs;
 mod history;
+pub(crate) mod ledger_parts;
 pub mod ledger_posts;
 mod logs;
 pub mod materializations;

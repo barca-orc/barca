@@ -215,7 +215,29 @@ every database from before 0.29.2 (#629):
   later warns as one sent at the end of its run; it is absent when empty and in older rows, and
   never sent to the server. Unlike the tables above it is created the first time a run is
   posted, never by a reader or by `init_db`; a database without it has posted nothing, and
-  readers treat that as empty.
+  readers treat that as empty. Since #1357 the body of a post too large for one request (more
+  than 2,000 step rows or 1,000,000 bytes of them) has no `steps`: it carries `run`,
+  `bytes_unchecked` and `rows`, `{bases, left_out?, parts, through, bytes_changed?}`: the base
+  node ids whose step rows are posted, the step ids left out, how many requests the server
+  acknowledged, the `materializations.id` of the last step row those carried, and what they
+  answered in `bytes_changed`. The step rows are read from `materializations` by the run's id
+  when the post is sent. A release that does not know the form (0.63.7 or earlier) fails to read
+  such a body and skips the row: after a downgrade the post waits until an upgrade.
+- `ledger_parts` (#1357, on a server): `(run_id TEXT, part INTEGER, steps INTEGER, created_at
+  TEXT, PRIMARY KEY (run_id, part))`, the requests of a run a client is posting in parts
+  (`POST /ledger/runs` with `partial`) that were recorded; `part` is 1 to 1,000,000, or 0 for a
+  request that did not say which it is. A row of a run id with no row in `runs` means the run
+  is not recorded yet: the last request is checked against the rows and deletes them in the
+  transaction that inserts the run, and `GET /assets/{name}` leaves the step rows of such a run
+  id out of `recent_runs` and `total_runs`. A post its client never finishes keeps its rows. A
+  row of a run that is in `runs` says nothing (a 0.63.7 server recorded the run's last request
+  and does not know the table): readers ignore it, and the next request that records a run
+  deletes it. Created by `init_db`; a reader of a database without the table (written by
+  an earlier release, read as it is) leaves nothing out. Older binaries ignore it.
+- `idx_runs_client (client_run_id) WHERE client_run_id IS NOT NULL` (#1357, a partial index on
+  `runs`): the run a client's post was recorded as, looked up by every `POST /ledger/runs`,
+  which scanned `runs` before. Only posted runs are in it. Opening an older database builds it;
+  older binaries ignore it.
 - `schedule_state.paused_at` and `schedule_state.paused_until` (INTEGER unix seconds, nullable,
   0.27.0, #435): a schedule paused with `POST /schedule/{id}/pause`; `paused_until` NULL means
   until it is resumed.

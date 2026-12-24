@@ -1,9 +1,13 @@
-"""A run too large for one request reaches the server's ledger (#1343).
+"""A run too large for one request reaches the server's ledger (#1343, #1357).
 
 `POST /ledger/runs` and `POST /ledger/lookup` take a body of at most 2 MiB
 (`capabilities.ledger_post_bytes` of `GET /health`). A client sends a larger run in several
 requests, each verified and recorded on its own, and asks about a larger plan in several
 lookups (`specs/interfaces/server-api.openapi.yaml`).
+
+The posting machine keeps such a run's post without its step rows: it reads them from the
+run's rows a request at a time, and takes a post that failed part way up after the last
+request the server acknowledged (#1357).
 
 The runs here are one batched asset of some thousand keys, so a step costs a few bytes of
 JSON and the run is over the limit by its step rows alone.
@@ -11,10 +15,12 @@ JSON and the run is over the limit by its step rows alone.
 
 import json
 import shutil
+import sqlite3
 import subprocess
 import threading
 import urllib.error
 import urllib.request
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -86,8 +92,27 @@ def post_of(root: Path, run_id: str) -> dict:
     return post
 
 
-def body_steps(post: dict) -> list[dict]:
-    return json.loads(post["body"])["steps"]
+def kept(post: dict) -> dict:
+    """What `ledger_posts.body` keeps of a post too large for one request: the run and where
+    its step rows are, and none of them."""
+    body = json.loads(post["body"])
+    assert "steps" not in body, sorted(body)
+    assert len(post["body"]) < 4096, len(post["body"])
+    return body["rows"]
+
+
+def run_steps(root: Path, run_id: str) -> list[dict]:
+    """The step rows of `run_id` on the machine at `root`, which its post carries: the newest
+    row of each step (every node of this pipeline is an asset)."""
+    with closing(sqlite3.connect(root / ".barca" / "metadata.db")) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT node_id, run_hash, artifact_path AS path FROM materializations m "
+            "WHERE run_id = ? AND id = (SELECT MAX(id) FROM materializations n "
+            "WHERE n.run_id = m.run_id AND n.node_id = m.node_id) ORDER BY id",
+            (run_id,),
+        )
+        return [dict(r) for r in rows]
 
 
 def lookup(team: Team, steps: list[dict]) -> list[bool]:
@@ -141,8 +166,9 @@ def test_a_run_over_one_request_is_recorded_and_another_machine_hits_all_of_it(t
         assert "warning" not in err, err
         run_id = result["run_id"]
         post = post_of(team.a, run_id)
-        # The run does not fit one request: this test is about nothing otherwise.
-        assert len(post["body"]) > LIMIT, len(post["body"])
+        # The run does not fit one request (this test is about nothing otherwise), and its
+        # post is kept without its step rows.
+        assert kept(post)["bases"] == ["pipeline.py:total", "pipeline.py:wide"]
         assert post["state"] == "shared", post["error"]
         assert post["attempts"] == 1
 
@@ -167,24 +193,32 @@ def test_a_run_refused_part_way_keeps_what_was_verified_and_the_next_command_fin
     team = wide_team(tmp_path, keys)
     try:
         run_id = run_until_the_server_is_gone(team, team.a)
-        steps = body_steps(post_of(team.a, run_id))
+        assert kept(post_of(team.a, run_id))["parts"] == 0
+        steps = run_steps(team.a, run_id)
         assert len(steps) == keys + 3
         # An object of a late step disappears from the store before the post is sent again.
         first, late, last = steps[0], steps[keys - 500], steps[-1]
         gone = Path(late["path"])
-        kept = tmp_path / "kept.json"
-        shutil.move(gone, kept)
+        aside = tmp_path / "kept.json"
+        shutil.move(gone, aside)
 
         team.start()
         _, err = get(team.a, "small")
         assert f"run {run_id} is still not recorded on the server {team.url}" in err, err
         [line] = [line for line in err.splitlines() if "is still not recorded" in line]
-        assert "request " in line and " the run is sent in failed" in line, line
+        assert "request " in line and " of the run failed" in line, line
         assert f"the server refused it: {late['node_id']}: there is no object at" in line, line
-        assert "the results of the requests before it are recorded there" in line, line
+        assert (
+            "the server acknowledged the requests before it, and the run is not recorded there"
+            in line
+        ), line
         post = post_of(team.a, run_id)
         assert post["state"] == "unsynced"
         assert "no object" in post["error"]
+        # The requests the server answered before the refused one are kept with the post.
+        acknowledged = kept(post)["parts"]
+        assert acknowledged >= 1, post["body"]
+        assert f"request {acknowledged + 1} of the run failed" in line, line
 
         # What the ledger holds of the run: the results of the requests before the refused
         # one, each checked in the store; nothing of the refused request or after it; no run.
@@ -196,14 +230,14 @@ def test_a_run_refused_part_way_keeps_what_was_verified_and_the_next_command_fin
         # The other machine is told of exactly those: it hits them and computes the rest.
         # (Its own post lists the steps its run computed.)
         result_b, _ = get(team.b, "total")
-        recomputed = {s["node_id"] for s in body_steps(post_of(team.b, result_b["run_id"]))}
+        recomputed = {s["node_id"] for s in run_steps(team.b, result_b["run_id"])}
         assert first["node_id"] not in recomputed
         assert {late["node_id"], "pipeline.py:total"} <= recomputed
         assert len(recomputed) < keys
 
-        # The object is back: the next command sends the run again from its first request,
-        # the requests already recorded add nothing, and the run is recorded once.
-        shutil.move(kept, gone)
+        # The object is back: the next command sends the run from the request that was
+        # refused, and the run is recorded once, with the steps of every request.
+        shutil.move(aside, gone)
         _, err = get(team.a, "small")
         assert f"[barca] recorded run {run_id} on the server" in err, err
         assert post_of(team.a, run_id)["state"] == "shared"
@@ -227,13 +261,16 @@ class Proxy:
     """A reverse proxy in front of a server, for what a client meets that this build's server
     does not do: `old` drops `capabilities.ledger_post_bytes` from `GET /health` (a server of
     0.63 or earlier), and `max_body` answers `413` with its own page to a larger body of a
-    `POST` to `limited`."""
+    `POST` to `limited`. `fail_run_post` answers `503` to that `POST /ledger/runs`."""
 
     def __init__(self, upstream: str) -> None:
         self.old = False
         self.max_body: int | None = None
         self.limited = "/ledger/runs"
         self.bodies: list[tuple[str, int]] = []
+        # `part` of each `POST /ledger/runs` body, and the 1-based one of them to answer 503.
+        self.parts: list[int | None] = []
+        self.fail_run_post: int | None = None
         proxy = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -275,6 +312,17 @@ class Proxy:
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 proxy.bodies.append((self.path, len(body)))
+                if self.path == "/ledger/runs":
+                    proxy.parts.append(json.loads(body).get("part"))
+                    if proxy.fail_run_post == len(proxy.parts):
+                        error = {
+                            "kind": "infra",
+                            "code": 3,
+                            "error": "the proxy is out",
+                            "remediation": None,
+                        }
+                        self.answer(503, json.dumps(error).encode(), "application/json")
+                        return
                 over = proxy.max_body is not None and len(body) > proxy.max_body
                 if over and self.path == proxy.limited:
                     page = b"<html><body><h1>413 Request Entity Too Large</h1></body></html>"
@@ -392,6 +440,39 @@ def test_a_413_names_the_size_and_leaves_the_run_for_the_next_command(proxied):
     assert "--local" in error["remediation"]
 
 
+def test_a_post_that_failed_part_way_is_taken_up_at_the_request_that_failed(proxied):
+    """#1357: every command sent every request of a waiting run again. The requests the
+    server answered are not sent again: the next command starts at the one that failed."""
+    team, proxy = proxied
+    proxy.fail_run_post = 3
+    out = barca(team.a, "get", "total", "--json", timeout=600)
+    assert out.returncode == 0, out.stderr
+    run_id = json.loads(out.stdout)["run_id"]
+    [line] = [line for line in out.stderr.splitlines() if "warning" in line]
+    assert f"run {run_id} was not recorded on the server {proxy.url}" in line, line
+    assert "request 3 of the run failed (the server answered 503: the proxy is out)" in line
+    assert proxy.parts == [1, 2, 3]
+    post = post_of(team.a, run_id)
+    assert post["state"] == "unsynced"
+    assert kept(post)["parts"] == 2
+    assert server_run(team, run_id) is None
+
+    proxy.fail_run_post = None
+    del proxy.parts[:]
+    _, err = get(team.a, "small")
+    assert f"[barca] recorded run {run_id} on the server" in err, err
+    # The waiting run from its third request to its last, then the run of this command
+    # (one request, not numbered).
+    assert proxy.parts[0] == 3, proxy.parts
+    assert proxy.parts == [*range(3, len(proxy.parts) + 2), None], proxy.parts
+    recorded = server_run(team, run_id)
+    assert recorded is not None
+    assert recorded["run"]["steps_executed"] == 6001
+    nodes = [s["node_id"] for s in recorded["steps"]]
+    assert len(nodes) == len(set(nodes)) == 6001
+    assert post_of(team.a, run_id)["state"] == "shared"
+
+
 @pytest.mark.timeout(900)
 def test_a_run_of_50000_steps_is_recorded(tmp_path):
     keys = 50_000
@@ -402,12 +483,13 @@ def test_a_run_of_50000_steps_is_recorded(tmp_path):
         run_id = result["run_id"]
         post = post_of(team.a, run_id)
         assert post["state"] == "shared", post["error"]
-        assert len(post["body"]) > 5 * LIMIT
+        # What the machine keeps of the post does not grow with the run (#1357).
+        kept(post)
 
         [run] = [r for r in team.server.history() if r.get("client_run_id") == run_id]
         assert run["status"] == "success"
         assert run["steps_executed"] == keys
-        steps = body_steps(post)
+        steps = run_steps(team.a, run_id)
         assert len(steps) == keys
         # Every step of the run is in the ledger (asked 4,000 at a time, as a client asks).
         held = 0

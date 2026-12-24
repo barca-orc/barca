@@ -625,3 +625,26 @@ async fn the_run_list_filters_in_the_database_each_from_an_index() {
     let plan = list_plan(&path, &all).await;
     assert!(!plan.iter().any(|d| d.starts_with("SCAN")), "{plan:?}");
 }
+
+/// #1357: the run a client's post was recorded as is found by an index seek. The lookup runs
+/// on every `POST /ledger/runs`, and scanned the runs table.
+#[tokio::test]
+async fn a_posted_run_is_found_by_its_client_run_id_through_an_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.db").display().to_string();
+    crate::db::init_db(&path).await.unwrap();
+    let (_db, conn) = crate::db::open_conn(&path).await.unwrap();
+    let mut plan = conn
+        .query(
+            "EXPLAIN QUERY PLAN SELECT run_id FROM runs WHERE client_run_id = ?1 LIMIT 1",
+            ["laptop-run"],
+        )
+        .await
+        .unwrap();
+    let mut detail = String::new();
+    while let Some(row) = plan.next().await.unwrap() {
+        detail.push_str(&row.get::<String>(3).unwrap());
+    }
+    assert!(detail.contains("idx_runs_client"), "{detail}");
+    assert!(!detail.contains("SCAN"), "{detail}");
+}

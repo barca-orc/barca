@@ -87,7 +87,12 @@ pub fn router(state: AppState) -> Router {
                 barca_service::ledger::POST_MAX_BYTES,
             )),
         )
-        .route("/ledger/refresh", post(ledger::refresh))
+        .route(
+            "/ledger/refresh",
+            post(ledger::refresh).layer(axum::extract::DefaultBodyLimit::max(
+                barca_service::ledger::POST_MAX_BYTES,
+            )),
+        )
         .route(
             "/ledger/runs",
             post(ledger::post_run).layer(axum::extract::DefaultBodyLimit::max(
