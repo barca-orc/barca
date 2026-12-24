@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -644,6 +645,129 @@ def test_watch_follows_a_directory_that_was_deleted_and_made_again(project, gate
         (later / "combos.py").write_text(COMBOS.replace("return 2", "return 40"))
         wait_until(lambda: watched() == [], "the watcher to load it again", timeout=QUICK)
         assert value_of(server, "down") == (200, 41)
+
+
+def test_watch_loads_a_followed_directory_that_is_deleted_and_the_one_made_again(project, gate):
+    """A directory the graph was read from is deleted some seconds after it was read, and
+    made again, with only `GET /health` asked, which starts no load. On macOS the deletion
+    was often reported as the removal of the directory alone, and the watcher, which looked
+    at `.py` paths only, loaded nothing (missed in 10 of 14 runs, #1362). And a directory
+    that was not there at the last load was not watched for on any platform: the file that
+    came back in it was loaded by the next request, not by the watcher."""
+    (project / "pipeline" / "down.py").write_text(gated(gate, "later/combos.py"))
+    later = project / "later"
+    later.mkdir()
+    (later / "combos.py").write_text(COMBOS)
+    down = [["pipeline/down.py:down"]]
+
+    def watched() -> list[list[str]]:
+        return [e["affected_nodes"] for e in watched_errors(server)]
+
+    with start(project, "--watch", files=("pipeline/down.py",)) as server:
+        assert errors(server) == []
+        # Right after a load the deletion was always seen.
+        time.sleep(3)
+        shutil.rmtree(later)
+        wait_until(lambda: watched() == down, "the watcher to load the deletion", timeout=QUICK)
+        time.sleep(1)
+        later.mkdir()
+        (later / "combos.py").write_text(COMBOS)
+        wait_until(lambda: watched() == [], "the watcher to load the file that is back")
+        (later / "combos.py").write_text(OTHER)
+        wait_until(lambda: watched() == down, "the watcher to load an edit in the new directory")
+        # Two directories down from one that is there.
+        (project / "pipeline" / "down.py").write_text(gated(gate, "pkg/sub/combos.py"))
+        time.sleep(1)
+        (project / "pkg" / "sub").mkdir(parents=True)
+        time.sleep(1)
+        (project / "pkg" / "sub" / "combos.py").write_text(COMBOS)
+        wait_until(lambda: watched() == [], "the watcher to load the file two directories down")
+
+
+def test_watch_loads_a_served_file_outside_the_root_whose_directory_is_made_again(tmp_path):
+    """The served file is outside the project root (`barca serve ../ext/base.py --watch`) and
+    only `GET /health` is asked. Its directory is deleted, made again, and the file edited.
+    A missing directory was watched for inside the project root only, the served file's own
+    included, so once the directory was gone the watcher stopped watching for it: it loaded
+    neither the file that came back nor an edit to it afterwards (#1362, review; before that
+    change macOS missed the deletion and Linux the directory made again)."""
+    root, ext = tmp_path / "project", tmp_path / "ext"
+    root.mkdir()
+    (root / "barca.toml").write_text("")
+    ext.mkdir()
+    (ext / "base.py").write_text(BASE)
+    edited = (
+        "from barca import asset, asset_ref\n\n"
+        "@asset(inputs={'value': asset_ref('nowhere/x.py:x')})\n"
+        "def edited(value): return value\n"
+    )
+
+    def watched() -> str:
+        return json.dumps(watched_errors(server))
+
+    with start(root, "--watch", files=("../ext/base.py",)) as server:
+        assert errors(server) == []
+        time.sleep(3)
+        shutil.rmtree(ext)
+        wait_until(lambda: "base.py" in watched(), "the watcher to load the deletion")
+        time.sleep(1)
+        ext.mkdir()
+        (ext / "base.py").write_text(BASE)
+        wait_until(lambda: watched() == "[]", "the watcher to load the file that is back")
+        time.sleep(1)
+        (ext / "base.py").write_text(edited)
+        wait_until(lambda: "edited" in watched(), "the watcher to load an edit to the file")
+
+
+def test_watch_loads_while_a_file_the_graph_was_read_from_keeps_changing(project):
+    """A helper module is rewritten ten times a second and a load takes half a second, so
+    every load sees a file change under it. The watcher waited for the files to be still
+    before it loaded, which they never were: with only `GET /health` asked, a node deleted
+    from another file was not reported for as long as the rewriting went on (40 s and
+    counting, #1362). The wait has a limit now."""
+    package = project / "pipeline"
+    (package / "helper.py").write_text("X = 0\n")
+    (package / "combos.py").write_text(COMBOS)
+    (package / "down.py").write_text(
+        "import time\n"
+        "from barca import asset, asset_ref, partitions\n"
+        "from pipeline.helper import X\n\n"
+        "def keys():\n"
+        "    time.sleep(0.5)\n"
+        "    return ['k']\n\n"
+        "@asset(partitions={'key': partitions(keys())})\n"
+        "def parts(key): return key\n\n"
+        "@asset(inputs={'value': asset_ref('pipeline/combos.py:combos')})\n"
+        "def down(value): return value + X\n"
+    )
+    stop = threading.Event()
+
+    def rewrite():
+        i = 0
+        while not stop.is_set():
+            i += 1
+            (package / "helper.py").write_text(f"X = {i}\n")
+            time.sleep(0.1)
+
+    with start(project, "--watch", files=("pipeline/down.py",)) as server:
+        assert errors(server) == []
+        writer = threading.Thread(target=rewrite)
+        writer.start()
+        try:
+            # The load the first rewrite starts has ended: the watcher is waiting.
+            time.sleep(5)
+            (package / "combos.py").write_text(OTHER)
+            wait_until(
+                lambda: [e["affected_nodes"] for e in watched_errors(server)]
+                == [["pipeline/down.py:down"]],
+                "the watcher to load while the helper keeps changing",
+                timeout=20,
+            )
+            # Not in force: its files changed while it loaded, and a request loads again.
+            assert server.get("/health")["graph_stale"] is True
+        finally:
+            stop.set()
+            writer.join()
 
 
 def test_watch_reloads_for_the_files_the_graph_was_read_from_and_not_for_their_neighbours(

@@ -258,11 +258,14 @@ fn uncounted_sensor(step: &barca_compile::planner::StreamStep) -> Option<()> {
 /// capacity. A step heavier than the capacity counts as the whole of it, so it starts only when
 /// nothing else is running and then runs alone, rather than never (#436). 0 for a sensor that
 /// is not counted ([`uncounted_sensor`]).
+///
+/// Written as one `min`, which is the whole rule (0 stays 0, anything else is already at least
+/// 1). Not as `if weight == 0 { return 0 }` followed by `weight.clamp(1, ..)`: rustc 1.95 to
+/// 1.100.1 (LLVM 22.1.2 to 23.1.5) compile that at `opt-level` 2, 3, "s" and "z" into a function
+/// declared never to return 0, and a caller that compares the result with 0 is then compiled
+/// as if the comparison were false, in every profile but `dev` (#1359).
 pub(crate) fn effective_weight(weight: u32, capacity: u32) -> u32 {
-    if weight == 0 {
-        return 0;
-    }
-    weight.clamp(1, capacity.max(1))
+    weight.min(capacity.max(1))
 }
 
 /// Whether an item of `weight` may start while steps whose weights total `running` are running.

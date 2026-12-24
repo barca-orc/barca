@@ -80,16 +80,41 @@ the request is answered with the graph it has, which may be the one from before 
 change. Nothing keeps such a graph: the next request loads again, on every route, and the
 scheduler reads its jobs again every five seconds until a load ends with its files as it
 found them. With `--watch`, the watcher loads again once such files have been quiet for a
-moment. Files that are rewritten all the time (a generated module, a sync tool) therefore cost
-each request one load, not several.
+moment, and after one second when they are not: while a file keeps changing it loads, waits
+a second and loads again, so a change to another file shows on `GET /health` after about two
+loads and that second (`graph_stale` stays `true` until the files are still). Files that are
+rewritten all the time (a generated module, a sync tool) therefore cost each request one
+load, not several.
 
 With `--watch` those files are watched too, and a change to one reloads the graph and the
 schedule without a request. Outside the directories of the files the server was started
-with, a write to any other file loads nothing. A directory that did not exist at the last
-load is not watched, so what appears in it is seen by the next request and not by the
-schedule; from that request on its files are watched like the others. Renaming a watched
-directory away, or back, reloads nothing by itself: the next request sees its files gone or
-back, and an edit to one of them once the directory is back reloads as before.
+with, a write to any other file loads nothing. After each load the server watches the
+directories of the files that load read and stops watching the ones no file was read from
+any more; once they are watched it looks at the files again, so an edit made between the
+load and that moment is loaded too. For a directory that did not exist at the last load it
+watches the nearest directory above it that does, up to the project root: when the missing
+directory is made the graph loads again, and its files are watched like the others. Deleting
+a watched directory, or renaming it away or back, reloads too. The directory of a file the
+server was started with is watched for in the same way when that file is outside the
+project root (`barca serve ../ext/base.py --watch`): deleting the directory and making it
+again each reload.
+
+Limits of `--watch`. In each case the next request that reads the graph sees the files as
+they are; what is late is the watcher's own reload, and with it the schedule and
+`GET /health`:
+
+- A missing directory outside the project root is watched for only when it is the directory
+  of a file the server was started with. Other files are not read from outside the root at
+  all by a server: an input or a group member that leads there is reported as not loaded.
+- A directory the graph is read from that is a symlink, pointed at another directory later,
+  is not noticed. Edits to the files behind the link are.
+- On macOS each watched directory holds one open file descriptor for itself and one for each
+  directory above it. At a low descriptor limit (`ulimit -n 256`, the default for a process
+  started by launchd) the watcher stops watching some directories without a message, and
+  with a few dozen followed directories many levels deep the server exits on a signal after
+  its first load with nothing on stderr (issue #1380). Raise the limit (`ulimit -n 4096`)
+  before starting the server.
+
 A walk finding no file importing barca remains an error (exit 2).
 
 Files you name explicitly are always read, whatever their name or location, and need not import

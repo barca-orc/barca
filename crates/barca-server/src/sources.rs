@@ -3,6 +3,8 @@
 
 use crate::config::ServeConfig;
 use barca_service::file_state::FileState;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
@@ -28,26 +30,38 @@ struct FileStamp {
     len: u64,
 }
 
+impl FileStamp {
+    /// `None` for what is not a regular file.
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_file() {
+            return None;
+        }
+        let changed = std::time::UNIX_EPOCH
+            + std::time::Duration::new(
+                u64::try_from(meta.ctime()).ok()?,
+                u32::try_from(meta.ctime_nsec()).ok()?,
+            );
+        Some(Self {
+            modified: meta.modified().ok()?,
+            changed,
+            len: meta.len(),
+        })
+    }
+}
+
+/// The state of each configured file, from the look its [`SourceStamp`] was made of: a graph
+/// is read from its configured files too, and a request that looks at both asks once.
+type Seen = HashMap<PathBuf, Option<FileState>>;
+
 impl SourceStamp {
     /// The current state of `files`. `None` when one of them is not a readable regular file
     /// (a directory's own time says nothing about the files in it): then nothing is cached.
+    #[cfg(test)]
     pub fn of(files: &[String]) -> Option<Self> {
         files
             .iter()
-            .map(|f| {
-                use std::os::unix::fs::MetadataExt;
-                let meta = std::fs::metadata(f).ok().filter(|m| m.is_file())?;
-                let changed = std::time::UNIX_EPOCH
-                    + std::time::Duration::new(
-                        u64::try_from(meta.ctime()).ok()?,
-                        u32::try_from(meta.ctime_nsec()).ok()?,
-                    );
-                Some(FileStamp {
-                    modified: meta.modified().ok()?,
-                    changed,
-                    len: meta.len(),
-                })
-            })
+            .map(|f| FileStamp::of(&std::fs::metadata(f).ok()?))
             .collect::<Option<Vec<_>>>()
             .map(Self)
     }
@@ -135,33 +149,93 @@ impl LoadedSources {
     /// read now) are as they were and every file loading read or looked for
     /// (`Dag::files_read`: helper modules, pipeline files read for a node a configured file
     /// names, paths found missing, #1334) is in the state loading saw it in.
+    #[cfg(test)]
     fn in_force(&self, stamp: &[Option<SourceStamp>]) -> bool {
-        self.stamp == stamp && !self.changed_during && !read_changed(&self.dag)
+        self.in_force_seen(stamp, &Seen::new())
+    }
+
+    /// [`LoadedSources::in_force`], given the states `stamp` was made of.
+    fn in_force_seen(&self, stamp: &[Option<SourceStamp>], seen: &Seen) -> bool {
+        self.stamp == stamp
+            && !self.changed_during
+            && !Read::of(&self.dag, std::time::SystemTime::now(), seen).changed
+    }
+
+    /// True when the graph is in force ([`LoadedSources::in_force`]) and none of its files
+    /// was written within the last [`SOURCES_SETTLED`]: a request need not load. Each file
+    /// is looked at once for all of it ([`Read::of`]).
+    fn kept(&self, stamp: &[Option<SourceStamp>], seen: &Seen) -> bool {
+        if self.stamp != stamp || self.changed_during {
+            return false;
+        }
+        let now = std::time::SystemTime::now();
+        if !stamp.iter().flatten().all(|stamp| stamp.settled(now)) {
+            return false;
+        }
+        let read = Read::of(&self.dag, now, seen);
+        !read.changed && !read.lately
     }
 }
 
-/// True when a file `dag` was loaded from is not in the state loading first saw it in
-/// (`Dag::files_seen`, taken just before the file was read or looked for): it was written,
-/// replaced or deleted since, or put where no file was.
-///
-/// This compares two observations of the file and no clock: a file dated ahead of the clock
-/// is as unchanged as any other, and one loading could not read (not UTF-8, no permission)
-/// that has been there all along is too, however often it is loaded.
-fn read_changed(dag: &barca_service::dag::Dag) -> bool {
-    dag.files_read
-        .iter()
-        .any(|path| FileState::of(path).as_ref() != dag.files_seen.get(path))
+/// What one look at each file a graph was loaded from says.
+struct Read {
+    /// A file is not in the state loading first saw it in (`Dag::files_seen`, taken just
+    /// before the file was read or looked for): it was written, replaced or deleted since,
+    /// or put where no file was.
+    ///
+    /// This compares two observations of the file and no clock: a file dated ahead of the
+    /// clock is as unchanged as any other, and one loading could not read (not UTF-8, no
+    /// permission) that has been there all along is too, however often it is loaded.
+    changed: bool,
+    /// A file was written within the last [`SOURCES_SETTLED`]: its state may not show a
+    /// second write yet ([`SourceStamp::settled`]). A file dated ahead of the clock is not
+    /// one: the next write dates it back and shows. Not looked for past the first changed
+    /// file.
+    lately: bool,
 }
 
-/// True when a file `dag` was loaded from was written within the last [`SOURCES_SETTLED`]:
-/// its state may not show a second write yet ([`SourceStamp::settled`]). A file dated ahead
-/// of the clock is not one: the next write dates it back and shows.
-fn read_lately(dag: &barca_service::dag::Dag) -> bool {
-    let now = std::time::SystemTime::now();
-    dag.files_read
-        .iter()
-        .filter_map(|path| FileState::of(path))
-        .any(|state| state.written_within(now, SOURCES_SETTLED))
+impl Read {
+    /// One `stat` of each file `dag` was loaded from, up to the first that changed, and none
+    /// of a file in `seen`. A request that need not load asked for the state of each file
+    /// twice, once for each answer, and for a configured file's a third time (#1362).
+    fn of(dag: &barca_service::dag::Dag, now: std::time::SystemTime, seen: &Seen) -> Self {
+        let mut lately = false;
+        for path in &dag.files_read {
+            let state = match seen.get(path) {
+                Some(state) => state.clone(),
+                None => state_of(path),
+            };
+            if state.as_ref() != dag.files_seen.get(path) {
+                return Self {
+                    changed: true,
+                    lately,
+                };
+            }
+            lately |= state.is_some_and(|state| state.written_within(now, SOURCES_SETTLED));
+        }
+        Self {
+            changed: false,
+            lately,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many files this thread has asked the state of.
+    static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn state_of(path: &std::path::Path) -> Option<FileState> {
+    #[cfg(test)]
+    LOOKS.with(|looks| looks.set(looks.get() + 1));
+    FileState::of(path)
+}
+
+/// True when a file `dag` was loaded from is not in the state loading first saw it in
+/// ([`Read::changed`]).
+fn read_changed(dag: &barca_service::dag::Dag) -> bool {
+    Read::of(dag, std::time::SystemTime::now(), &Seen::new()).changed
 }
 
 /// The loaded graph of one server, and what did not load.
@@ -195,23 +269,37 @@ impl Sources {
     /// What the graph is loaded from: the configured files, the files submitted graphs may
     /// call, and which submissions are in force.
     fn source_stamp(&self) -> Vec<Option<SourceStamp>> {
+        self.source_look().0
+    }
+
+    /// [`Sources::source_stamp`], with the state of each file it looked at.
+    fn source_look(&self) -> (Vec<Option<SourceStamp>>, Seen) {
         let resolved = &self.config.resolved;
         let operations = resolved
             .server_operations
             .iter()
             .map(|file| resolved.project_root.join(file));
         let active = barca_service::submitted::active_path(resolved);
-        self.config
+        let mut seen = Seen::new();
+        let stamp = self
+            .config
             .files
             .iter()
-            .cloned()
-            .chain(
-                operations
-                    .chain([active])
-                    .map(|path| path.display().to_string()),
-            )
-            .map(|file| SourceStamp::of(std::slice::from_ref(&file)))
-            .collect()
+            .map(PathBuf::from)
+            .chain(operations.chain([active]))
+            .map(|file| {
+                #[cfg(test)]
+                LOOKS.with(|looks| looks.set(looks.get() + 1));
+                let meta = std::fs::metadata(&file).ok();
+                let stamp = meta
+                    .as_ref()
+                    .and_then(FileStamp::of)
+                    .map(|file| SourceStamp(vec![file]));
+                seen.insert(file, meta.as_ref().and_then(FileState::from_metadata));
+                stamp
+            })
+            .collect();
+        (stamp, seen)
     }
 
     /// The submitted graphs in force now.
@@ -242,9 +330,23 @@ impl Sources {
 
     pub(crate) fn graph_stale(&self) -> Option<bool> {
         let loaded = self.loaded.try_lock().ok()?;
-        loaded
-            .as_ref()
-            .map(|current| !current.in_force(&self.source_stamp()))
+        loaded.as_ref().map(|current| {
+            let (stamp, seen) = self.source_look();
+            !current.in_force_seen(&stamp, &seen)
+        })
+    }
+
+    /// True when the graph last loaded is no longer what loading would give
+    /// ([`LoadedSources::in_force`]). Unlike [`Sources::graph_stale`] this waits for whoever
+    /// holds the graph, a load in progress included, and then answers for the graph that is
+    /// there: `--watch` asks once it watches a graph's directories, and must not be told
+    /// nothing because a request was looking at the graph at that moment.
+    pub(crate) async fn loaded_is_stale(&self) -> bool {
+        let loaded = self.loaded.lock().await;
+        loaded.as_ref().is_some_and(|current| {
+            let (stamp, seen) = self.source_look();
+            !current.in_force_seen(&stamp, &seen)
+        })
     }
 
     /// Observe the selected graph without refreshing sources or waiting for loading.
@@ -253,6 +355,18 @@ impl Sources {
             .try_lock()
             .ok()
             .and_then(|loaded| loaded.as_ref().map(|sources| sources.dag.node_count()))
+    }
+
+    /// Put `dag` in force as a load that just ended would.
+    #[cfg(test)]
+    pub(crate) fn put_loaded(&self, dag: barca_service::dag::Dag) {
+        *self.loaded.try_lock().unwrap() = Some(LoadedSources {
+            stamp: self.source_stamp(),
+            changed_during: false,
+            began: std::time::Instant::now(),
+            dag: Arc::new(dag),
+        });
+        self.loads.send_modify(|loads| *loads += 1);
     }
 
     /// The graph last loaded, in force or not, without loading.
@@ -313,15 +427,10 @@ impl Sources {
                 settled: !current.changed_during,
             });
         }
-        let stamp = self.source_stamp();
+        let (stamp, seen) = self.source_look();
         if !force
             && let Some(current) = loaded.as_ref()
-            && current.in_force(&stamp)
-            && stamp
-                .iter()
-                .flatten()
-                .all(|stamp| stamp.settled(std::time::SystemTime::now()))
-            && !read_lately(&current.dag)
+            && current.kept(&stamp, &seen)
         {
             return Ok(Graph {
                 dag: current.dag.clone(),
@@ -402,7 +511,7 @@ pub(crate) struct Graph {
 
 #[cfg(test)]
 mod followed_tests {
-    use super::{LoadedSources, SourceStamp, read_changed, read_lately};
+    use super::{LOOKS, LoadedSources, Read, SourceStamp, read_changed};
     use barca_service::file_state::FileState;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -527,7 +636,8 @@ mod followed_tests {
         );
         // Written this recently, a second write may not show yet: a request that need not
         // load waits for that (`refresh_dag`), as it does for the configured files.
-        assert!(read_lately(&loaded.dag));
+        assert!(Read::of(&loaded.dag, SystemTime::now(), &Default::default()).lately);
+        assert!(!loaded.kept(&configured, &Default::default()));
 
         // A looked-for module appears (the issue), and goes again.
         std::fs::write(&gone, "x = 1\n").unwrap();
@@ -542,5 +652,54 @@ mod followed_tests {
         assert!(rewritten.in_force(&configured));
         std::fs::remove_file(&b).unwrap();
         assert!(!rewritten.in_force(&configured));
+    }
+
+    /// The defect (#1362): a request that need not load asked for the state of every file the
+    /// graph was read from twice (did one change, was one written a moment ago), and for a
+    /// configured file's a third time, for its stamp. Each file is looked at once.
+    #[tokio::test]
+    async fn a_request_that_need_not_load_looks_at_each_file_once() {
+        crate::test_support::leave_source_tree();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (served, helper, absent) = (
+            root.join("p.py"),
+            root.join("helper.py"),
+            root.join("absent.py"),
+        );
+        std::fs::write(&served, "x = 1\n").unwrap();
+        std::fs::write(&helper, "x = 1\n").unwrap();
+        let mut resolved = barca_service::config::resolve_in(None, &root).unwrap();
+        resolved.db_path = root.join("metadata.db").display().to_string();
+        let sources = super::Sources::new(Arc::new(crate::ServeConfig {
+            files: vec![served.display().to_string()],
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            watch: false,
+            schedule: false,
+            timezone: "utc".into(),
+            python: "python3".into(),
+            resolved,
+            read_only: true,
+        }));
+        // What the stamp looks at besides the configured file, there or not.
+        let others = sources.source_stamp().len() - 1;
+        sources.put_loaded(dag(&[&served, &helper, &absent]));
+        let looks = |what: &mut dyn FnMut()| {
+            LOOKS.with(|looks| looks.set(0));
+            what();
+            LOOKS.with(|looks| looks.get())
+        };
+        // `GET /health`: the configured file, the helper and the path found missing.
+        let mut stale = None;
+        assert_eq!(looks(&mut || stale = sources.graph_stale()), 3 + others);
+        assert_eq!(stale, Some(false));
+        // A request, once the files have been still for long enough to keep the graph.
+        std::thread::sleep(super::SOURCES_SETTLED + Duration::from_millis(100));
+        let kept = sources.last_loaded().await.unwrap();
+        LOOKS.with(|looks| looks.set(0));
+        let answered = sources.loaded_dag().await.unwrap();
+        assert!(Arc::ptr_eq(&answered, &kept), "the request loaded");
+        assert_eq!(LOOKS.with(|looks| looks.get()), 3 + others);
     }
 }

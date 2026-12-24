@@ -228,8 +228,8 @@ in the pipeline file wins over a later star import of the same name when it is n
 input or a group member, as it does over a later import by name: the file's function is
 the node that is listed, and the worker calls what the name is bound to once the file is
 imported, which is the star import's. `barca serve` loads a file again when a module read for one of its star imports
-changes, on the next request that reads the graph; `--watch` itself notices edits only in
-the directories of the served files.
+changes: on the next request that reads the graph and, with `--watch`, without a request,
+as for any other file the graph was read from ([Discovery](/reference/discovery/)).
 Star-import dependency hashing remains conservative.
 
 ## @asset
