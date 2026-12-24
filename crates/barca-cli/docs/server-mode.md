@@ -204,6 +204,15 @@ workers. An unavailable, read-only or older server cannot silently fall back to 
 invalidation. A subsequent verified post may replace an invalidated result under the same
 run hash; ordinary conflicting posts retain the existing non-determinism checks.
 
+`POST /ledger/refresh` reads a body of at most 2 MiB, like the other ledger routes, and answers
+`413` with the error envelope to a larger one (up to 0.63.7 the limit was the same and the
+answer plain text, so `--refresh-all` over about 70,000 keys failed). The client sends the step
+ids of a larger refresh in several requests, each of at most 20,000 ids and 1,000,000 bytes of
+them, with the same `run_id` and `accepted_at`; each request invalidates the ids it names, and
+the run starts only after every one is acknowledged. A request that is not acknowledged ends
+the command before it runs anything; the ids of the requests acknowledged before it stay
+invalidated, so the next run that needs those results computes them.
+
 ## A local run against the server's ledger
 
 Without `--server` or `--local`, `barca get` and `barca run` run on this machine with this
@@ -244,28 +253,60 @@ as `capabilities.ledger_post_bytes`) and answers `413` to a larger one. A step r
 to 700 bytes (the node id, two 64-character hashes and the store path, which holds a third), so
 2 MiB is 3,000 to 5,000 steps, and a lookup's 2 MiB about 17,000 pairs. A run with more is
 sent as several `POST /ledger/runs`, each with the run row and a consecutive slice of
-the step rows, at most 1,000,000 bytes and 2,000 rows of them, and `"partial": true` on every
-request but the last. A 50,000-step run is 25 to 35 requests.
+the step rows, at most 1,000,000 bytes and 2,000 rows of them, `"partial": true` on every
+request but the last, and its number in `"part"`, counted from 1. A 50,000-step run is 25 to
+35 requests. The server takes numbers up to 1,000,000 (two billion steps at 2,000 a request)
+and answers `400` to 0 or a larger one, before it reads its database.
 
 - Each request is checked against the store and recorded on its own, in one transaction. The
   results of a request the server accepted are in the ledger from then on, and other machines
   get hits for them.
 - The run itself is recorded by the last request. Until then the server's `history` and
-  `GET /runs` do not show it; the step rows already recorded name the run id it will have.
+  `GET /runs` do not show it, and `GET /assets/{name}` does not list its step rows among the
+  asset's recent runs or count them in its `total_runs`: they appear there with the run.
+- The server refuses the last request (`409`, `reason` `ledger_parts_missing`) unless it holds
+  every numbered request before it, so a run is not recorded with some of its steps. The error
+  names the lowest missing requests, five at most, and how many there are. A client
+  of 0.63.7 or earlier does not number its requests, and the server cannot count them: it
+  records such a run from whatever requests arrived, as before.
 - If a request is refused or does not arrive, the command stops sending, prints the warning
-  below with `request <n> of the <m> the run is sent in failed (<why>)`, and keeps the whole
-  post `unsynced`. Nothing of the refused request is recorded, and what the requests before
-  it recorded stays.
-- The next command sends the run again from its first request. A request the server already
-  recorded adds nothing, so sending it twice leaves one row a step.
+  below with `request <n> of the run failed (<why>)`, and keeps the post `unsynced` with how
+  many requests the server acknowledged. Nothing of the refused request is recorded, and what
+  the requests before it recorded stays.
+- The next command sends the run from the request that failed: the acknowledged ones are not
+  sent again. A request the server already recorded (its answer was lost) adds nothing, so
+  sending it twice leaves one row a step. If the server no longer holds the acknowledged
+  requests (its database was replaced), it says so and the command sends the run from its
+  first request.
+- Until the run is recorded, a request that names a step the run already recorded with another
+  outcome, run hash or digest is refused (`409`). A request for a run that is already recorded
+  is refused (`409`) when it names a step that is not one of the run's. Nothing of such a
+  request is recorded. Up to 0.63.7 the first was answered `201` and the earlier row kept, and
+  the second was answered `201` and nothing recorded.
+- A request for a run that is already recorded that names only steps of the run is answered
+  `201` with the run's id and records nothing, whatever it says of those steps: another
+  outcome, run hash or digest for a step is refused only before the last request. A recorded
+  digest can change after the run (a machine that finds other bytes at the result's store
+  location records theirs), so a request sent again after a lost answer may differ from the
+  row; refusing it would keep that machine's post `unsynced` for good.
 - Two machines that post the same result are handled as for a run in one request (below):
   the first one recorded stays, and the other is told if its bytes differ.
 
+A client that never sends the last request leaves the results of its earlier requests in the
+ledger: they are verified objects, and other machines keep getting hits for them. They belong
+to no run, so no run view shows them, and nothing removes them or the server's record of the
+unfinished post (the `ledger_parts` table).
+
 Memory: the server holds one request at a time (a 400,000-step run sent as 200 requests
-peaked at 81 MiB resident on one laptop). The posting machine builds one request at a time,
-but it still reads the run's step rows into memory and keeps the post as one row of
-`ledger_posts` (about 600 bytes a step): a command that sent a 50,000-step post peaked 166 MiB
-above the same command with nothing to send, about 3.3 KB a step.
+peaked at 81 MiB resident on one laptop). The posting machine keeps a run that needs several
+requests as the run row and where its step rows are (under 1 KB in `ledger_posts`, whatever
+the run's size), and reads the step rows from its own database for the request it is sending
+and the one after it. A command that computed and posted a 50,000-step run peaked at 349 MiB
+resident on one laptop, 33 MiB above the same run with `--local`; with 0.63.7, which read the
+whole post into memory, it peaked at 480 MiB. What remains is one cache answer a step, kept
+for the rest of the command. A run that fits one request is kept and sent with its step rows,
+as before. `barca status` and a run that first uploads the results of a waiting post still
+read every step row of that post.
 
 A server of 0.63 or earlier takes a run in one request only: it would record the first of
 several as the whole run. Against such a server (no `capabilities.ledger_post_bytes`) a run
@@ -298,6 +339,11 @@ The next `get` or `run` against the server posts it before its own lookup and pr
 `[barca] warning: run <id> is still not recorded ...` if it is refused again. A result whose
 object went missing is a miss on the ledger, so the next `get` that needs it computes and posts
 it again, after which the refused post is accepted too.
+
+The server cannot tell an object that will never arrive from one that has not arrived yet: it
+answers `409` each time. A post whose object stays missing and is not computed again stays
+`unsynced`, and each command sends one request of it (the one that is refused) and prints the
+warning.
 
 Only successful runs are posted. A run that failed keeps the steps that succeeded on this
 machine; they are computed again by the next machine that needs them. A run some of whose
@@ -707,10 +753,11 @@ streams are idle. Auth-off mode rejects token administration.
 | `GET /sql/views?files=a.py` | - | `{"views": [{"name", "node", "kind", "partitioned", "format", "files": [{"path", "partition", "content_hash"}], "stale", "run_hash"}], "missing": [{"name", "node", "command", ...}], "duplicates": [{"name", "ids"}]}`: which result each `barca sql` view reads |
 | `GET /materializations?limit=N&offset=M` | - | `{"materializations": [...], "total", "limit", "offset"}`: step results, newest first (`barca.materializations`); `limit` defaults to 1000, at most 10000 |
 | `POST /sql/query` | `{"query": "select ...", "limit": 1000}` | `{"columns", "rows", "total", "truncated", "hint"?, "notes"?}`: the document `barca sql --json` prints, for one `SELECT` over barca's tables (`barca.runs`, `barca.materializations`, `barca.nodes`, `barca.schedules`, `barca.ticks`, `barca.queue`); `400` for anything else or rows past 4MB, `408` past 5 seconds, `429` beyond four queries at once, `503` without DuckDB |
-| `POST /ledger/runs` | `{"run": {...}, "steps": [...]}`: the run row and its step rows, at most 2 MiB; with `"partial": true`, the run row and some of its step rows, more to follow | `201 {"run_id", "bytes_changed"}`, or `409` with the error envelope naming the node and nothing of the request recorded; `413` for a larger body; `400` on a server with no store, `403` on a `--read-only` one, `503` while it shuts down |
+| `POST /ledger/refresh` | `{"run_id", "accepted_at", "nodes": [...]}`: the step ids a refresh is about to compute, at most 2 MiB; a larger refresh in several requests with the same `run_id` and `accepted_at` | `200 {"run_id"}` once the earlier successes of those ids are invalidated; `413` with the error envelope for a larger body; `403` on a `--read-only` server, `503` while it shuts down |
+| `POST /ledger/runs` | `{"run": {...}, "steps": [...]}`: the run row and its step rows, at most 2 MiB; with `"partial": true`, the run row and some of its step rows, more to follow; `"part"`: the request's number among those of its run, from 1 | `201 {"run_id", "bytes_changed"}`, or `409` with the error envelope naming the node and nothing of the request recorded; `413` for a larger body; `400` on a server with no store, `403` on a `--read-only` one, `503` while it shuts down |
 
 A repeated post of a run the server already recorded (same `run.run_id`) answers `201` with the
-run it recorded. A `partial` request records its step rows and no run; `run_id` in its answer
+run it recorded, unless it names a step that is not one of that run's (`409`). A `partial` request records its step rows and no run; `run_id` in its answer
 is the id the run gets when the request without `partial` arrives ("A run in several
 requests", above).
 

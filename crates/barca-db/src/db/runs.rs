@@ -1455,7 +1455,7 @@ pub(crate) async fn insert_posted_run(
     .await
 }
 
-/// The run id a finished post of `client_run_id` was recorded under.
+/// The run id a finished post of `client_run_id` was recorded under (`idx_runs_client`).
 pub async fn posted_run_id(
     conn: &Connection,
     client_run_id: &str,
@@ -1467,6 +1467,16 @@ pub async fn posted_run_id(
         )
         .await?;
     let found = rows.next().await?.and_then(|row| row.get::<String>(0).ok());
+    while rows.next().await?.is_some() {}
+    Ok(found)
+}
+
+/// Whether a run is recorded under `run_id` (the unique index of `runs.run_id`).
+pub(crate) async fn run_exists(conn: &Connection, run_id: &str) -> Result<bool, libsql::Error> {
+    let mut rows = conn
+        .query("SELECT 1 FROM runs WHERE run_id = ?1 LIMIT 1", [run_id])
+        .await?;
+    let found = rows.next().await?.is_some();
     while rows.next().await?.is_some() {}
     Ok(found)
 }

@@ -201,6 +201,9 @@ pub(crate) const INDEXES: &[&str] = &[
     // (`db::step_histories`, at every phase boundary of a run, #1009). A healthy history has
     // few such rows, so it costs little to keep.
     "CREATE INDEX IF NOT EXISTS idx_mat_node_rest ON materializations(node_id, id) WHERE status != 'success' OR artifact_path IS NULL",
+    // The run a client's post was recorded as (`db::runs::posted_run_id`, every
+    // `POST /ledger/runs`, #1357): a seek, not a scan of the runs. Only posted runs are in it.
+    "CREATE INDEX IF NOT EXISTS idx_runs_client ON runs(client_run_id) WHERE client_run_id IS NOT NULL",
 ];
 
 /// Derived per-node freshness witnesses (`barca_service::incremental`); never a second ledger.
@@ -287,6 +290,9 @@ pub(crate) const ADDED_TABLES: &[(&str, &str)] = &[
     // Where this machine keeps the packed local copy of a result recorded in an artifact store
     // (0.60.0, `crate::db::mirror_packs`).
     ("mirror_packs", crate::db::mirror_packs::CREATE),
+    // On a server: the recorded requests of a run a client is still posting in parts (#1357,
+    // `crate::db::ledger_parts`).
+    ("ledger_parts", crate::db::ledger_parts::CREATE),
 ];
 
 /// Create every table of [`ADDED_TABLES`] that is missing.

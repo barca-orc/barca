@@ -60,7 +60,8 @@ pub struct LedgerStep {
     pub error: Option<String>,
 }
 
-/// The largest body `POST /ledger/runs` and `POST /ledger/lookup` accept, in bytes. `GET
+/// The largest body `POST /ledger/runs`, `POST /ledger/lookup` and `POST /ledger/refresh`
+/// accept, in bytes. `GET
 /// /health` reports it as `capabilities.ledger_post_bytes`; a server that reports it accepts a
 /// run in parts ([`LedgerPost::partial`]).
 pub const POST_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -73,8 +74,23 @@ pub const PART_MAX_BYTES: usize = 1_000_000;
 /// a request in the store before it answers, so this bounds how long one request takes.
 pub const PART_MAX_STEPS: usize = 2000;
 
+/// The highest request number (`part`) the server takes; a higher one, or 0, is a usage error
+/// (`400`) decided before the database is opened. A client fills a request with
+/// [`PART_MAX_STEPS`] step rows or [`PART_MAX_BYTES`] of them, so this is a run of two
+/// billion steps, or a terabyte of step rows: far past what one run records. The bound keeps
+/// what the server holds and reads for one unfinished run (a `ledger_parts` row a request)
+/// finite whatever number a client names (#1357).
+pub const PART_MAX_NUMBER: u32 = 1_000_000;
+
 /// The most `(node id, run hash)` pairs a client asks about in one `POST /ledger/lookup`.
 pub const LOOKUP_MAX_KEYS: usize = 4000;
+
+/// The most step ids a client names in one `POST /ledger/refresh`.
+pub const REFRESH_MAX_NODES: usize = 20_000;
+
+/// The envelope `reason` of the `409` that refuses the last request of a run sent in parts
+/// because the server does not hold every request before it.
+pub const REASON_PARTS_MISSING: &str = "ledger_parts_missing";
 
 /// The body of `POST /ledger/runs`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -87,6 +103,14 @@ pub struct LedgerPost {
     /// kept in `ledger_posts`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// Which request of its run this is, counted from 1, when the run is sent in several
+    /// (#1357). The server keeps which numbered requests of an unfinished run it recorded,
+    /// and refuses the last one (not `partial`, numbered `n`) unless it holds requests 1 to
+    /// `n - 1`. Absent on a run sent whole, and from a client of 0.63.7 or earlier, whose
+    /// requests the server cannot count. From 1 to [`PART_MAX_NUMBER`]
+    /// ([`LedgerPost::part_problem`]). Never kept in `ledger_posts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<u32>,
     /// The base ids of the steps whose new bytes under an unchanged run hash are expected, not
     /// a sign of a nondeterministic function (`barca_service::cache::checks_bytes`): a `Manual`
     /// asset. Taken from the graph when the post is built and kept with it in `ledger_posts`,
@@ -105,6 +129,20 @@ impl LedgerPost {
             format!("barca ledger post\0{}", self.run.run_id.trim()).as_bytes(),
         );
         digest[..12].to_string()
+    }
+
+    /// Why the server does not take this request's `part`: a number outside 1 to
+    /// [`PART_MAX_NUMBER`]. `None` for a request without one, or with one in range.
+    pub fn part_problem(&self) -> Option<String> {
+        let part = self.part.filter(|n| !(1..=PART_MAX_NUMBER).contains(n))?;
+        Some(format!(
+            "\"part\": {part} is not a request number: the requests of a run are numbered \
+             from 1 to at most {PART_MAX_NUMBER}; nothing of this request (run {}) was \
+             recorded\n\
+             Number the requests of a run from 1, or leave \"part\" out of a run sent in one \
+             request.",
+            self.run.run_id.trim()
+        ))
     }
 
     /// The steps of `bytes_changed` (the server's answer to this post) that get the

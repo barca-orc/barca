@@ -255,41 +255,196 @@ pub async fn write_terminal_ledger(
     Ok(())
 }
 
+/// Why a post was not recorded although its objects were verified (`409`): what the server
+/// holds says the request is not the one it claims to be. Nothing of the request is recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostRefused {
+    /// The last request of a run sent in parts, and the server does not hold every request
+    /// before it ([`barca_model::ledger_post::REASON_PARTS_MISSING`]).
+    PartsMissing(String),
+    /// A step the request names contradicts what the run already recorded for it, or the run
+    /// is recorded and the request names a step that is not one of its steps.
+    Conflict(String),
+}
+
+impl PostRefused {
+    pub fn message(&self) -> &str {
+        match self {
+            PostRefused::PartsMissing(message) | PostRefused::Conflict(message) => message,
+        }
+    }
+}
+
+/// A post of a run that is already recorded as `run_id` is that run when the run holds every
+/// step the request names: its own row for the step, or a result of the step's run hash that
+/// another run recorded first (the request added no row for it then). A request naming any
+/// other step would be answered `201` and record nothing (#1357): it is refused.
+async fn answer_recorded(
+    conn: &libsql::Connection,
+    run_id: String,
+    post: &LedgerPost,
+) -> Result<Result<PostAccepted, PostRefused>, libsql::Error> {
+    for step in &post.steps {
+        if db::materializations::posted_step(conn, &run_id, &step.node_id)
+            .await?
+            .is_some()
+            || db::materializations::held_hashes(conn, &step.node_id, &step.run_hash)
+                .await?
+                .is_some()
+        {
+            continue;
+        }
+        return Ok(Err(PostRefused::Conflict(format!(
+            "run {} is already recorded here (run {run_id}) and {} is not one of its steps; \
+             nothing of this request was recorded\n\
+             A run is recorded by its last request, and takes no step after it: post the \
+             step as part of another run.",
+            post.run.run_id.trim(),
+            step.node_id
+        ))));
+    }
+    Ok(Ok(PostAccepted {
+        run_id,
+        bytes_changed: Vec::new(),
+    }))
+}
+
+/// The answer to `post` when its run is already recorded, before any object is verified:
+/// `None` for a run that is not. One seek of `idx_runs_client`.
+pub async fn recorded_post(
+    db_path: &str,
+    post: &LedgerPost,
+) -> Result<Option<Result<PostAccepted, PostRefused>>, BarcaError> {
+    let failed = |e: libsql::Error| BarcaError::Db(format!("failed to read posted runs: {e}"));
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    let Some(run_id) = db::runs::posted_run_id(&conn, post.run.run_id.trim())
+        .await
+        .map_err(failed)?
+    else {
+        return Ok(None);
+    };
+    answer_recorded(&conn, run_id, post)
+        .await
+        .map(Some)
+        .map_err(failed)
+}
+
 /// Record a verified post in one transaction: the run (unless the post is `partial`: one part
 /// of a run sent in several requests, whose last part records it), then each step the ledger
 /// does not already hold. Every part of a run records under the same run id
-/// ([`LedgerPost::server_run_id`]), a step this run already has a row for is left alone, and a
-/// post of a run that is already recorded adds nothing, so any request can be sent again. A step whose run hash the ledger holds with the same digest adds nothing; with
+/// ([`LedgerPost::server_run_id`]), a step this run already has the same row for is left
+/// alone, and a post of a run that is already recorded adds nothing, so any request can be
+/// sent again. A step whose run hash the ledger holds with the same digest adds nothing; with
 /// a different digest the ledger keeps its row unless refresh invalidated it. Both cases
 /// report the changed digest in `bytes_changed`.
-pub async fn record_post(db_path: &str, post: &LedgerPost) -> Result<PostAccepted, BarcaError> {
+///
+/// Refused, with nothing of the request recorded ([`PostRefused`], #1357): the last request
+/// of a run in numbered parts when an earlier one is not held; a step the run already
+/// recorded with another run hash, status or digest; and a request of a recorded run naming a
+/// step that is not the run's.
+pub async fn record_post(
+    db_path: &str,
+    post: &LedgerPost,
+) -> Result<Result<PostAccepted, PostRefused>, BarcaError> {
     let failed = |e: libsql::Error| BarcaError::Db(format!("failed to record a ledger post: {e}"));
     let run_id = post.server_run_id();
+    let client_run_id = post.run.run_id.trim();
     let _g = db::db_guard().await;
     let (_db, conn) = db::open_conn(db_path).await?;
+    // A refusal rolls the transaction back: it leaves the body as an error and is read here.
+    let mut refused = None;
     let recorded = db::with_tx(&conn, "BEGIN IMMEDIATE", "ledger post", async {
+        let refuse = |refused: &mut Option<PostRefused>, why: PostRefused| {
+            *refused = Some(why);
+            Err::<(String, Vec<String>), _>(BarcaError::Other("ledger post refused".into()))
+        };
         // Decided inside the transaction: of two requests that finish the same run at once,
-        // the second finds the first one's run row and adds nothing.
-        if let Some(run_id) = db::runs::posted_run_id(&conn, post.run.run_id.trim())
-            .await
-            .map_err(failed)?
-        {
-            return Ok::<_, BarcaError>((run_id, Vec::new()));
+        // the second finds the first one's run row and adds nothing. The caller looked the
+        // client's run id up before it verified the objects ([`recorded_post`]); this is a
+        // seek of the id every request of the run records under.
+        if db::runs::run_exists(&conn, &run_id).await.map_err(failed)? {
+            // A release without `ledger_parts` (0.63.7 and earlier) that recorded the run
+            // left its rows: the run is recorded, so they say nothing any more.
+            db::ledger_parts::finish(&conn, &run_id)
+                .await
+                .map_err(failed)?;
+            return match answer_recorded(&conn, run_id.clone(), post)
+                .await
+                .map_err(failed)?
+            {
+                Ok(accepted) => Ok((accepted.run_id, Vec::new())),
+                Err(why) => refuse(&mut refused, why),
+            };
         }
-        if !post.partial {
+        if post.partial {
+            db::ledger_parts::record(&conn, &run_id, post.part.unwrap_or(0), post.steps.len())
+                .await
+                .map_err(failed)?;
+        } else {
+            if let Some(last) = post.part.filter(|n| *n > 1) {
+                // Read from the rows held, never counted over `1..last`: the number is the
+                // client's, and this runs inside the transaction (#1357).
+                let missing = db::ledger_parts::missing_before(&conn, &run_id, last)
+                    .await
+                    .map_err(failed)?;
+                if missing.count > 0 {
+                    return refuse(
+                        &mut refused,
+                        PostRefused::PartsMissing(format!(
+                            "this is request {last} of the {last} run {client_run_id} is sent \
+                             in, and this server does not hold {} of it; nothing of this \
+                             request was recorded and there is no run\n\
+                             Send the run again from its first request.",
+                            missing.describe()
+                        )),
+                    );
+                }
+            }
             db::runs::insert_posted_run(&conn, &run_id, &post.run)
+                .await
+                .map_err(failed)?;
+            db::ledger_parts::finish_recorded(&conn, &run_id)
                 .await
                 .map_err(failed)?;
         }
         let mut bytes_changed = Vec::new();
         for step in &post.steps {
             // A part that is sent again (its answer was lost, or a later part failed) adds
-            // nothing: this run already has the step's row.
-            if db::materializations::posted_step_recorded(&conn, &run_id, &step.node_id)
+            // nothing: this run already has the step's row. A second row that says something
+            // else of the step (another run hash, outcome or digest) is not a repeat, and
+            // the first would shadow it: the request is refused.
+            if let Some(row) = db::materializations::posted_step(&conn, &run_id, &step.node_id)
                 .await
                 .map_err(failed)?
             {
-                continue;
+                let digest = step.digest.as_deref().filter(|d| !d.is_empty());
+                if row.run_hash == step.run_hash
+                    && row.status == step.status
+                    && (row.status != "success" || row.digest.as_deref() == digest)
+                {
+                    continue;
+                }
+                return refuse(
+                    &mut refused,
+                    PostRefused::Conflict(format!(
+                        "{}: run {client_run_id} already recorded this step as {} (run hash \
+                         {}), and this request says {} (run hash {}){}; nothing of this \
+                         request was recorded\n\
+                         A run records one outcome a step. Post the other outcome as part of \
+                         another run.",
+                        step.node_id,
+                        row.status,
+                        short(&row.run_hash),
+                        step.status,
+                        short(&step.run_hash),
+                        if row.digest.as_deref() == digest {
+                            ""
+                        } else {
+                            " with another digest"
+                        },
+                    )),
+                );
             }
             if StepStatus::Success.is(Some(&step.status)) {
                 let held = db::materializations::held_hashes(&conn, &step.node_id, &step.run_hash)
@@ -332,10 +487,18 @@ pub async fn record_post(db_path: &str, post: &LedgerPost) -> Result<PostAccepte
         }
         Ok::<_, BarcaError>((run_id, bytes_changed))
     })
-    .await?;
-    let (run_id, bytes_changed) = recorded;
-    Ok(PostAccepted {
+    .await;
+    let (run_id, bytes_changed) = match (recorded, refused) {
+        (_, Some(why)) => return Ok(Err(why)),
+        (recorded, None) => recorded?,
+    };
+    Ok(Ok(PostAccepted {
         run_id,
         bytes_changed,
-    })
+    }))
+}
+
+/// The first 12 characters of a run hash, for a message.
+fn short(hash: &str) -> &str {
+    hash.get(..12).unwrap_or(hash)
 }

@@ -434,7 +434,9 @@ queue recovery preserve the same rules.
 when these historical partition identities were requested. `POST /ledger/refresh` accepts
 `{run_id, accepted_at, nodes}` (Unix seconds and planned step identities) and returns
 `{run_id}` after making older successes ineligible for ordinary reuse. Clients must wait for
-acceptance before computing. Invalid requests return 400, read-only servers 403, and draining
+acceptance before computing. A body is at most 2 MiB (`413` with the error envelope beyond
+it); a client names more identities in several requests with the same `run_id` and
+`accepted_at` (`barca` sends at most 20,000 in one), and waits for every one. Invalid requests return 400, read-only servers 403, and draining
 servers 503. Retrying with the original acceptance time preserves later successes. Explicit
 pins and history remain readable. Verified ledger posts can replace invalidated successes;
 ordinary conflicting posts retain the existing digest checks.

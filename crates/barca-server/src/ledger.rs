@@ -1,5 +1,6 @@
 //! The ledger routes (RFC-0007 section 3.4 "The ledger"): what a `barca get` on another
-//! machine asks before it runs (`POST /ledger/lookup`) and posts after (`POST /ledger/runs`).
+//! machine asks before it runs (`POST /ledger/lookup`, and `POST /ledger/refresh` under
+//! `--refresh`) and posts after (`POST /ledger/runs`).
 //! The server is the only writer of its database; a post is verified against the store before
 //! anything from it is recorded. The logic is `barca_service::ledger`'s; this is its HTTP face.
 
@@ -112,18 +113,28 @@ async fn post_inner(reads: Reads, lifecycle: Lifecycle, body: &[u8]) -> Result<R
     match ledger::accept(cfg, &store, &post).await {
         Ok(accepted) => Ok((StatusCode::CREATED, Json(accepted)).into_response()),
         Err(Rejection::Conflict(message)) => Err(ApiError::Conflict(message)),
+        Err(Rejection::PartsMissing(message)) => Err(ApiError::ConflictBecause {
+            message,
+            reason: ledger::REASON_PARTS_MISSING,
+        }),
         Err(Rejection::Usage(message)) => Err(ApiError::BadRequest(message)),
         Err(Rejection::Infra(e)) => Err(ApiError::Barca(e)),
     }
 }
 
-/// Invalidate the old successes of a remote refresh before it can compute new inputs.
+/// Invalidate the old successes of a remote refresh before it can compute new inputs. A
+/// refresh of more step ids than one body holds is sent in several requests with the same
+/// `run_id` and `accepted_at`: each invalidates the ids it names.
 pub async fn refresh(
     State(reads): State<Reads>,
     State(lifecycle): State<Lifecycle>,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> Response {
     async {
+        let body = read(
+            body,
+            "Name the step ids in several requests with the same run_id and accepted_at.",
+        )?;
         refuse_if_read_only(&reads.config)?;
         if lifecycle.is_draining() || lifecycle.shutdown.is_cancelled() {
             return Err(ApiError::Unavailable {
