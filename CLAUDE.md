@@ -18,7 +18,7 @@ crates/
   barca-python/         ← The Python frontend: project files in, a `Dag` out: parser, decorator args, fingerprints, link, load
   barca-compile/        ← Planning: a `Dag` in, an `ExecutionPlan` out: targets, selection, planner, partition expansion (`dispatch`)
   barca-db/             ← The metadata database (`.barca/metadata.db`, libSQL): schema, owners of every write
-  barca-proc/           ← Child processes (`helper_proc`) and the framed socket protocol they speak (`protocol`)
+  barca-proc/           ← Child processes (`helper_proc`), the guard that stops the workers of a killed coordinator (`worker_guard`) and the framed socket protocol they speak (`protocol`)
   barca-engine/         ← The per-step scheduler and its loop: coordinator, I/O loop, the `runtime` contract the loop drives and the Python worker pool behind it, wire tables. No database
   barca-store/          ← Storage: transfer, gc, backup, ledger, pins, pauses, the run queue's rows; the leaf types (`results`, `envelope`, `text`, `http`)
   barca-decide/         ← Decisions: cache and freshness verdicts, plan reasons, the dry-run prediction, sizing, schedules

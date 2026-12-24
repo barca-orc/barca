@@ -110,6 +110,7 @@ pub use barca_engine::batch;
 pub use barca_engine::interrupt;
 pub(crate) use barca_engine::run_host;
 pub use barca_proc::helper_proc;
+pub use barca_proc::worker_guard;
 
 // The storage layer (`barca-store`).
 pub use barca_store::backup;

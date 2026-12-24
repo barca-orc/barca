@@ -2,7 +2,8 @@
 //! [`Runtime`] contract. Everything the engine knows of Python is here: starting a worker,
 //! the socket it connects to and the protocol on it (`barca_proc::protocol`, the wire tables,
 //! the result journal), the step frame ([`frame`]), freezing a worker that called
-//! `parallel()` (SIGSTOP, SIGCONT) and stopping them all.
+//! `parallel()` (SIGSTOP, SIGCONT), stopping them all, and telling the process's guard which
+//! process groups to stop if this process is killed (`barca_proc::worker_guard`).
 //!
 //! Workers keep their interpreter (and imported user modules) warm between the phases of a
 //! run: the dominant cost of a start is `importlib` and heavy imports, not the fork. They
@@ -28,6 +29,7 @@ use super::{
 use barca_proc::protocol::{
     CoordinatorMessage, FrameReader, ParallelResult, WorkerMessage, write_frame,
 };
+use barca_proc::worker_guard::Guard;
 
 pub(crate) mod frame;
 
@@ -120,6 +122,10 @@ pub struct PythonPool {
     pub(crate) reaping: Vec<JoinHandle<()>>,
     next_worker_id: usize,
     trace_on: bool,
+    /// Stops the workers when this process is killed and can stop nobody (#1352). It is told
+    /// each worker's process group after the worker is started ([`PythonPool::guard_started`])
+    /// and told to forget it before the worker is reaped ([`reap_if_exited`], [`stop_workers`]).
+    pub(crate) guard: Arc<Guard>,
 }
 
 /// Where workers claim "first in this run to print this warning": a directory next to the
@@ -159,7 +165,29 @@ impl PythonPool {
             reaping: Vec::new(),
             next_worker_id: 0,
             trace_on: std::env::var("BARCA_TRACE_TIMING").is_ok(),
+            guard: Guard::of_process(),
         })
+    }
+
+    /// Tell the guard the process groups of the workers that are starting. This can start
+    /// the guard (`barca_proc::worker_guard`, "When the guard is started"), so it comes after
+    /// the workers have been started: they have an interpreter to start meanwhile, and nothing
+    /// waits for the guard.
+    pub(crate) fn guard_started(&mut self) {
+        let mut groups: Vec<u32> = self.pending.values().map(|p| p.child.id()).collect();
+        groups.sort_unstable();
+        if groups.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        self.guard.watch(&groups);
+        if self.trace_on {
+            barca_model::errln!(
+                "[trace]  guard told of {} worker(s) in {:.1}ms",
+                groups.len(),
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
 
     /// Start `cmd` as worker `worker_id`, without waiting for it to connect.
@@ -247,7 +275,7 @@ impl PythonPool {
     pub(crate) fn fail_dead_starts(&mut self) -> Vec<String> {
         let mut failed = Vec::new();
         for (&wid, p) in &mut self.pending {
-            match p.child.try_wait() {
+            match reap_if_exited(&mut p.child, &self.guard) {
                 Ok(Some(status)) => failed.push((
                     wid,
                     format!("worker {wid} exited before it connected ({status})"),
@@ -286,8 +314,9 @@ impl PythonPool {
         connection: Option<mpsc::UnboundedSender<serde_json::Value>>,
     ) {
         self.reaping.retain(|task| !task.is_finished());
+        let guard = self.guard.clone();
         self.reaping.push(tokio::task::spawn_blocking(move || {
-            graceful_kill(&mut child);
+            graceful_kill(&mut child, &guard);
             drop(connection);
         }));
     }
@@ -301,9 +330,11 @@ impl Runtime for PythonPool {
             let cmd = worker_command(&self.config, &self.socket_path, wid);
             if let Err(e) = self.launch(cmd, wid) {
                 barca_model::errln!("[barca] failed to spawn worker: {e}");
+                self.guard_started();
                 return started + 1;
             }
         }
+        self.guard_started();
         n
     }
 
@@ -399,7 +430,7 @@ impl Runtime for PythonPool {
             // A stopped process is not reported by `try_wait` (no WUNTRACED), so a worker
             // frozen in `parallel()` is only named here once it has really exited.
             let status = if running {
-                reap_briefly(&mut handle.child).await
+                reap_briefly(&mut handle.child, &self.guard).await
             } else {
                 None
             };
@@ -426,6 +457,7 @@ impl Runtime for PythonPool {
             drop(this.acceptor);
             let workers = this.workers;
             let pending = this.pending;
+            let guard = this.guard;
             let kill_task = tokio::task::spawn_blocking(move || {
                 let mut children: Vec<Child> = Vec::with_capacity(workers.len() + pending.len());
                 children.extend(pending.into_values().map(|p| p.child));
@@ -436,7 +468,7 @@ impl Runtime for PythonPool {
                     children.push(w.child);
                     connections.push(w.cmd_tx);
                 }
-                stop_workers(&mut children);
+                stop_workers(&mut children, &guard);
                 drop(connections);
             });
             let _ = kill_task.await;
@@ -772,10 +804,13 @@ pub(crate) fn worker_command(
 
 /// The exit status of a worker whose socket closed, polled without blocking for up to
 /// [`EXIT_STATUS_WAIT`]. `None` when the process has not exited by then.
-pub(crate) async fn reap_briefly(child: &mut Child) -> Option<std::process::ExitStatus> {
+pub(crate) async fn reap_briefly(
+    child: &mut Child,
+    guard: &Guard,
+) -> Option<std::process::ExitStatus> {
     let deadline = std::time::Instant::now() + EXIT_STATUS_WAIT;
     loop {
-        match child.try_wait() {
+        match reap_if_exited(child, guard) {
             Ok(Some(status)) => return Some(status),
             Ok(None) if std::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -783,6 +818,36 @@ pub(crate) async fn reap_briefly(child: &mut Child) -> Option<std::process::Exit
             _ => return None,
         }
     }
+}
+
+/// `Child::try_wait` for a worker: every reap of one that may still be the guard's to stop
+/// goes through here or through [`stop_workers`]. A worker that has exited is looked at
+/// without being reaped first, and the guard is told to forget its group before it is reaped:
+/// once it is, its pid, which is its group's id, can be given to another process, and the
+/// guard must not hold it then (`barca_proc::worker_guard`, "Why a group id is never somebody
+/// else's").
+pub(crate) fn reap_if_exited(
+    child: &mut Child,
+    guard: &Guard,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    // SAFETY: plain syscall; `info` is a valid, zeroed `siginfo_t`. WNOWAIT leaves the child
+    // to be reaped by `try_wait` below.
+    let exited = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let found = libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        // An error: reaped already, and `try_wait` has its status.
+        found != 0 || info.si_pid() != 0
+    };
+    if !exited {
+        return Ok(None);
+    }
+    guard.forget(child.id());
+    child.try_wait()
 }
 
 /// The name of a signal that ends a worker, `signal N` for one not listed.
@@ -843,13 +908,17 @@ pub(crate) fn exit_words(status: Option<std::process::ExitStatus>) -> Option<Str
 }
 
 /// Stop a worker and its inherited process group, even if the leader already exited.
-pub(crate) fn graceful_kill(child: &mut Child) {
-    stop_workers(std::slice::from_mut(child));
+pub(crate) fn graceful_kill(child: &mut Child, guard: &Guard) {
+    stop_workers(std::slice::from_mut(child), guard);
 }
 
 /// One shared grace window for all groups. Reaping a leader does not establish that its
 /// descendants exited: keep signalling its original PGID through the KILL escalation.
-fn stop_workers(children: &mut [Child]) {
+///
+/// The guard forgets each group before its leader is reaped. For the rest of the grace the
+/// leader's descendants are this function's alone to stop: a coordinator killed in those
+/// 200 ms leaves a process that ignored SIGTERM running.
+fn stop_workers(children: &mut [Child], guard: &Guard) {
     #[cfg(unix)]
     {
         for child in children.iter() {
@@ -860,7 +929,7 @@ fn stop_workers(children: &mut [Child]) {
         loop {
             let mut alive = false;
             for child in children.iter_mut() {
-                let leader_alive = !matches!(child.try_wait(), Ok(Some(_)));
+                let leader_alive = !matches!(reap_if_exited(child, guard), Ok(Some(_)));
                 // SAFETY: a negative PID addresses only the private group created at spawn.
                 let group_alive = unsafe { libc::kill(-(child.id() as i32), 0) == 0 };
                 alive |= leader_alive || group_alive;
@@ -875,6 +944,7 @@ fn stop_workers(children: &mut [Child]) {
         }
     }
     for child in children {
+        guard.forget(child.id());
         if !matches!(child.try_wait(), Ok(Some(_))) {
             let _ = child.kill();
         }

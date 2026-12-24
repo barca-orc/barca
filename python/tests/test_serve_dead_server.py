@@ -87,8 +87,8 @@ def project(tmp_path):
     (tmp_path / "pipeline.py").write_text(PIPELINE)
     (tmp_path / "barca.toml").write_text("")
     yield tmp_path
-    # A killed server's worker goes on with the step it was running, and exits when the
-    # step ends: end every step, and leave none of those workers behind.
+    # A killed server's workers are stopped by its guard (#1352). End every step anyway,
+    # and leave none of those workers behind.
     workers = set()
     for name in STEPS:
         (tmp_path / f"release-{name}").touch()

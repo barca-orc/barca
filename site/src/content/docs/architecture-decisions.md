@@ -119,9 +119,12 @@ parallel calls. That works and gives no parallelism.
 ### Limitations
 
 - Unix only. Barca does not run on Windows.
-- If barca itself is killed outright (`kill -9`, out of memory) while a worker is stopped, that
-  worker stays stopped: nothing is left to resume it. `kill -CONT <pid>` lets it notice that
-  barca is gone and exit.
+- If barca itself is killed outright (`kill -9`, out of memory) while a worker is stopped, its
+  guard process resumes the worker and stops it, with its branches
+  ([Where Things Live](/reference/layout/), "While a run is going, and after one is killed").
+  Through 0.63.7, and still when barca is killed before it has started its guard (the first
+  half second after its first worker), the worker stays stopped: nothing is left to resume
+  it, and `kill -CONT <pid>` lets it notice that barca is gone and exit.
 - If the stopped worker is killed while its calls run, its step fails with `worker
   disconnected while it waited for its parallel() branches`; calls that have not started are
   dropped. (Through 0.19.0 this went unnoticed and the run never ended.)

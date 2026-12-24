@@ -1,6 +1,7 @@
 //! `barca-proc`: the process layer (#1056, C6). How barca starts and stops a child process
 //! (`helper_proc`: the Python helpers and the workers, one spawn at a time, shielded from the
-//! terminal's Ctrl-C, on a lifeline) and the length-prefixed JSON frames a child and the
+//! terminal's Ctrl-C, on a lifeline), what stops the workers of a coordinator that is killed
+//! (`worker_guard`), and the length-prefixed JSON frames a child and the
 //! coordinator exchange over a Unix socket (`protocol`: framing, the hello, the worker's and
 //! the transfer helper's messages, the socket path).
 //!
@@ -14,3 +15,4 @@
 pub mod helper_proc;
 #[doc(hidden)]
 pub mod protocol;
+pub mod worker_guard;
