@@ -376,11 +376,21 @@ they held for `transfer_timeout` (`[barca] warning: no longer waiting for 3 pend
 run needs, held by run <id> on this machine, which has 4 left to upload: nothing was
 confirmed for 600s (transfer_timeout); what the server does not have is computed again`) and
 goes on as a run without the wait: it computes them. Only those runs count: a result
-another run on the machine uploads, a result a holding run adds (a step it computed) and
-another run taking the awaited results over do not restart that limit. (With the awaited
+another run on the machine uploads and a result a holding run adds (a step it computed) do
+not restart that limit. (With the awaited
 result held by a run that uploaded nothing and a second run that recorded and settled a
 result of its own every 0.3 s, `transfer_timeout` 1: the wait ended after 1 s. Up to 0.63.7
-it went on for as long as the second run did.) Without a server only `get -o url`
+it went on for as long as the second run did.) Another run taking an awaited result over
+restarts the limit the first time it happens to that result, so that run's upload has the
+whole `transfer_timeout`; a later change of holder of the same result does not, and the
+command then gives up once nothing was settled for what is left of the limit, and computes
+the result while the run that holds it may still be uploading it. (`transfer_timeout` 10,
+two commands waiting for a run that uploaded nothing: that run was killed 7 s into the wait,
+one command took the result over and its upload took 6 s. The other command waited for it
+and neither ran a step. In 0.63.9 the other command gave up 10 s into its wait, 3 s after
+the takeover, and computed the result again.) The limit is one for the whole
+command: a wait that follows another, because a third command claimed a result first, goes
+on with what the earlier one left of it. Without a server only `get -o url`
 waits (below); for any other command there is no wait and nothing is uploaded before the
 steps: this machine's own record is the cache, and a pending result is a hit.
 

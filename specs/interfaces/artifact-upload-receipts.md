@@ -1,6 +1,8 @@
 # Artifact upload receipts
 
-Specification version: 6. Status: implemented. Version 6 (#1364) has a run give back the rows
+Specification version: 7. Status: implemented. Version 7 (#1371) restarts the limit of a
+wait for another run's rows the first time an awaited row changes holder ("Earlier pending
+uploads"). Version 6 (#1364) has a run give back the rows
 it claimed to upload beside its steps before it waits for another run's, and restarts the
 limit of that wait only on progress towards the awaited rows ("Earlier pending uploads").
 Version 5 (#1323) uploads the results earlier
@@ -279,8 +281,8 @@ needs, held by run <id> on this machine, which has <m> left to upload`, and the 
 `<m>` is every row that run holds. When another run takes an awaited row over (the first
 holder was killed and a third command claimed the row before this one looked again) the
 line names that run from then on
-(`test_the_wait_names_the_run_that_took_the_results_over`); the limit below does not start
-again for it. The wait ends when no awaited
+(`test_the_wait_names_the_run_that_took_the_results_over`); the limit below starts again
+for it once (version 7). The wait ends when no awaited
 row is held:
 
 - The rows the holder uploaded are gone. The laptop runs they held back are posted by
@@ -298,10 +300,31 @@ longer held, or a row settled by a run that held awaited rows at the last look a
 holds some (any row that run held counts, since the awaited ones may be behind others in
 its queue). Nothing else restarts the limit (version 6, #1364): not a row settled or
 claimed by a run that holds none of the awaited rows, not a row a holder adds (a step it
-computed), not another run holding the awaited rows now. Up to version 5 any change in the
-number of rows held on the host, and a change of holder, restarted it. Conformance:
+computed). Up to version 5 any change in the number of rows held on the host, and every
+change of holder, restarted it. Conformance:
 `workers::runtime_tests::only_progress_towards_the_awaited_results_restarts_the_limit_of_the_wait`,
 `workers::runtime_tests::the_wait_gives_up_on_a_run_that_settles_nothing_while_another_run_uploads`.
+
+A change of holder of an awaited row is not progress, and restarts the limit once for that
+row (version 7, #1371): the first look at which the row is held by a run other than the one
+that held it at the look before. The run that took it over starts its upload from nothing,
+and has `transfer_timeout` for it. In version 6 no change of holder restarted the limit, so
+the waiting run had only what the first holder left of it: with `transfer_timeout` 10, a
+holder killed 7 s into the wait and an upload by the run that took the row over that
+needed 6 s, a second waiting command gave up 3 s after the takeover and computed the
+result, and the run that had taken the row over, its upload replaced, computed it too. A
+second and later change of holder of the same row does not restart the limit, so runs that
+take a row over from each other cannot keep a command waiting without end; the consequence
+is that after the first takeover of a row a waiting run can still give up and compute the
+result while a later holder is uploading it, when nothing was settled for what is left of
+the limit. The first time a row is seen held starts the limit as well. The limit belongs
+to the command, not to one wait: when a wait ends with no awaited row held and the claim
+that follows finds one held again (a third run claimed it first), the next wait goes on
+with what the earlier one left of the limit, less the time between them, and the same rule
+decides whether that holder restarts it. Conformance:
+`workers::runtime_tests::a_change_of_holder_restarts_the_limit_of_the_wait_once_for_each_result`,
+`workers::runtime_tests::a_later_wait_of_the_command_goes_on_with_what_is_left_of_the_limit`,
+`test_a_run_that_takes_the_results_over_late_has_the_whole_limit_for_its_upload`.
 The run then warns, `[barca] warning: no longer
 waiting for <n> pending results this run needs, held by run <id> on this machine, which has
 <m> left to upload: nothing was confirmed for <secs>s (transfer_timeout); what the server
