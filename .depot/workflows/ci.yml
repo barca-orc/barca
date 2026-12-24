@@ -147,10 +147,12 @@ jobs:
       - name: Lint hooks (prek.toml)
         run: uvx prek run --all-files --show-diff-on-failure
 
+      # Corretto, not Temurin: api.adoptium.net was taken offline on 2026-12-24 (a security
+      # incident on their side) and every `checks` job failed here with HTTP 403.
       - name: Install Java for specification models
         uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: '21'
 
       # The jar is cached on its pinned version; the checker verifies its SHA-256 before
