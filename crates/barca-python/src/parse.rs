@@ -108,9 +108,10 @@ pub fn extract_nodes(source: &str, file_path: &str) -> Result<Vec<ExtractedNode>
 const STAR_READABLE: &str = "either never mentions `__all__` or sets it once to a literal list, and \
      that uses none of: a star import of its own (other than `from barca import *`), \
      `globals`, `locals`, `vars`, `exec`, `eval`, `setattr`, `delattr`, `__dict__`, \
-     `__builtins__`, `sys.modules`, `builtins` or `sys` other than as `builtins.<name>` or \
-     `sys.<name>`, `__import__` or `import_module` without a literal module name, the string \
-     `\"__all__\"`";
+     `__builtins__`, `sys.modules`, `builtins` or `sys` bound to another name or reached \
+     through one (`import builtins as b; b.eval`, `s = sys`, `os.sys.modules`, \
+     `getattr(builtins, \"exec\")`), a dynamic import of `builtins`, `sys` or `__name__`, the \
+     string `\"__all__\"`";
 
 /// The import that binds `name` to barca's `export` again, as a remediation writes it: the
 /// name the file uses, which is not the export after `from barca import collect as c`
@@ -232,6 +233,37 @@ fn star_doubt(
                  `class`, an assignment or an import). {again} See `barca docs assets`."
             ),
         ),
+        StarDoubt::OnlyFrom(why) => {
+            let (cannot_read, fix_module) = match why.as_ref() {
+                StarDoubt::SyntaxError { file, problem } => (
+                    format!("{file} has a syntax error ({problem})"),
+                    format!("Fix the syntax error in {file}, or import"),
+                ),
+                StarDoubt::Refused { file, what, line } => (
+                    format!("{file} (line {line}) uses {what}"),
+                    format!(
+                        "barca reads a star import without running it only from a module \
+                         that {STAR_READABLE}. Import"
+                    ),
+                ),
+                // Not built ([`crate::decorator_args::BarcaNames`]).
+                _ => (
+                    "it is not a module barca reads".to_string(),
+                    "Import".to_string(),
+                ),
+            };
+            (
+                format!(
+                    "cannot tell whether {what_is}: this file does not import `{name}`, only \
+                     `{written}` (line {star_line}) can bind it, and barca cannot read what \
+                     it binds: {cannot_read}"
+                ),
+                format!(
+                    "{fix_module} the name from barca in this file, below the star import \
+                     (`from barca import {export}`). See `barca docs assets`."
+                ),
+            )
+        }
         StarDoubt::MayNotRun { file } => (
             format!(
                 "cannot tell whether {what_is}: `{written}` \
