@@ -39,8 +39,8 @@ measuring performance or reproducing a wheel.
 
 `scripts/check-fast.sh` runs what CI's always-on gates run (changelog, specs, the prek hooks
 including the pinned ruff and ty, clippy with `-D warnings`, the Rust tests the diff can
-affect, a rebuild of the venv's barca when Rust changed, and the Python tests picked from the
-diff) and prints a pass/fail summary; `--python-all` runs the whole Python suite and
+affect, the UI's generated types when a crate that exports them changed, a rebuild of the
+venv's barca when Rust changed, and the Python tests picked from the diff) and prints a pass/fail summary; `--python-all` runs the whole Python suite and
 `--rust-all` every Rust test ([which Rust tests run](/contributing/testing/#which-rust-tests-run)).
 
 ## Run an example

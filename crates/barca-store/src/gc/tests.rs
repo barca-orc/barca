@@ -1016,9 +1016,11 @@ async fn after_the_database_is_replaced_the_next_check_finds_the_old_files() {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", f.db));
     }
-    barca_db::db::init_db(&f.db).await.unwrap();
     // Written a few seconds ago, but before the database: no run can be about to name it.
+    // Dated before the database is made, not after: `init_db` took more than those few
+    // seconds on a loaded machine, and the file was then newer than the database (#1360).
     unnamed(&f, &a, 4000, 5);
+    barca_db::db::init_db(&f.db).await.unwrap();
     forget_survey_in(&f.project);
     // A smaller limit: without a fresh walk the estimate would count no results at all.
     let limit = MaxSize::Bytes(2000);

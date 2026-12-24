@@ -258,6 +258,11 @@ jobs:
       # tier: every test). The build stays `--workspace`: cargo does not rebuild a crate
       # nothing changed under, and `-p` would resolve features for the named packages alone
       # and rebuild their dependencies. A filter that matches no test fails the step.
+      #
+      # A failure is reported where `gh` can read it without the job's log (#1360): the names of
+      # the tests that failed as `::error::` annotations and at the top of the job summary, then
+      # their output, which `--failure-output immediate-final` repeats after nextest's summary
+      # line (scripts/ci-rust-failures.py).
       - name: Run unit tests
         if: ${{ needs.changes.outputs.rust_tests != 'none' }}
         # Includes building the test binaries; the tests themselves take under a minute.
@@ -268,14 +273,9 @@ jobs:
           echo "filter: ${RUST_FILTER:-every test in the workspace}"
           set -o pipefail
           status=0
-          CARGO_TERM_COLOR=never cargo nextest run --workspace --no-fail-fast ${RUST_FILTER:+-E "$RUST_FILTER"} 2>&1 | tee rust-tests.log || status=$?
+          CARGO_TERM_COLOR=never cargo nextest run --workspace --no-fail-fast --failure-output immediate-final ${RUST_FILTER:+-E "$RUST_FILTER"} 2>&1 | tee rust-tests.log || status=$?
           if [ "$status" -ne 0 ]; then
-            {
-              echo '### Rust test failures'
-              echo '```text'
-              tail -n 160 rust-tests.log
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
+            python3 scripts/ci-rust-failures.py rust-tests.log
           fi
           exit "$status"
 
@@ -424,6 +424,7 @@ jobs:
           # always in the full tier, never on a pull request, otherwise when the diff selects
           # a test or the UI's generated types.
           python3 scripts/test-ci-rust-tests.py
+          python3 scripts/test-ci-rust-failures.py
           if [ "$TIER" = full ] || [ -z "$CI_BASE_SHA" ]; then
             python3 scripts/ci-rust-tests.py --all > rust.txt 2>> why.txt
           else
