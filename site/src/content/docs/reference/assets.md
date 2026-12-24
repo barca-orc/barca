@@ -59,13 +59,110 @@ aliased imports work). Bare names with no competing binding retain legacy
 source-snippet recognition. Namespace reflection retains conservative discovery,
 but disables provenance-based validation and uses conservative hashing.
 
-A later `from shared import *` preserves imported barca names when the project module has
-one literal `__all__` list or tuple of strings, with no other references to `__all__`,
-that does not export those local names.
-Only colliding names lose recognition, including imported aliases and `group`. Barca uses
-the same package and sibling import paths as its workers and reads the source without
-importing it. Missing, computed, conditional or mutated export sets, installed modules and
-namespace reflection remain uncertain; put the barca import last or use explicit imports.
+A `from shared import *` below the import from barca is read without running it when
+`shared` is a project module that either never mentions `__all__` or sets it once to a
+literal list or tuple of strings, and that uses none of the following anywhere in its
+source:
+
+- a star import of its own (a top-level `from barca import *` aside);
+- the names `globals`, `locals`, `vars`, `exec`, `eval`, `setattr`, `delattr` or
+  `__builtins__`, called or not, or imported (`from builtins import exec`);
+- an attribute named `globals`, `locals`, `vars`, `exec`, `setattr`, `delattr`, `__dict__`
+  or `__builtins__` on anything (`self.__dict__`, `cursor.exec(...)`), or `builtins.eval`;
+- `sys.modules`: `modules` as an attribute of `sys` or of a name `sys` is imported as
+  (`import sys as s`), or `from sys import modules`;
+- the string `"__all__"`.
+
+A method `eval` or an attribute `modules` of another object (`model.eval()`,
+`model.modules()`) does not count. With a literal `__all__`, `__dict__` and `sys.modules`
+do not count either.
+
+The names the module binds are its `__all__`, or without one its public top-level
+names. barca uses the same package and sibling import paths as its workers. A function or
+group the module binds can be named as an input or a group member, as if imported by name.
+The module is read once per load for the pipeline files of one directory, however many
+of them star-import it.
+
+A file with no import from barca of its own gets barca's names through such a star import:
+with `common.py` holding `from barca import asset, partitions` (with or without a literal
+`__all__` listing them) and a file that has `from common import *` and `@asset` functions,
+those functions are nodes; with `import barca` in `common.py`, so are functions decorated
+`@barca.asset`. Up to 0.63.6 such a file listed no nodes, so its nodes appear on upgrade.
+
+What the star import does to a name imported from barca depends on how `shared` binds it:
+
+- **Not at all, or to the same barca export** (`from barca import task`, also when followed
+  by `task = task`; a top-level `from barca import *`): the name stays barca's. A name bound
+  and then deleted at the top level (`del task`, `del (task, other)`) and a bare annotation
+  (`task: int`) are not bindings.
+- **At its top level, outside any block**, by a `def`, a `class`, an assignment or an import
+  (the last such statement decides): the name is `shared`'s, and the file behaves exactly
+  as after `from shared import task`. A function decorated with it is not a barca node and
+  nothing is printed. This holds for imported aliases and `group` too.
+- **Only perhaps**: inside an `if`, a `try`, a loop, a `with` or a `match`, as a loop variable
+  or an `except ... as` name, by a walrus, by a `global` in a function, or by an attribute
+  assignment (`task.retries = 3`), when no top-level statement binds the name afterwards
+  (for a function or class body: wherever it is). Also a submodule or subpackage of the
+  package `shared` with that name (`shared/task.py`): Python binds it on the package once any
+  module has imported it. A use of such a name where barca reads it is an error naming the
+  file, the line of the use, the star import's line and the line of `shared` (or the
+  submodule's file), exit 2. barca reads a name in a node decorator (`@asset`, `@sensor`,
+  `@task`), anywhere in a node decorator's arguments (`partitions(...)`, `partitions_from`,
+  `collect`, `asset_ref`, `batches`, `batches_by`, `Schedule`, `Always`, `Manual`), in a
+  decorator stacked on a node (`@sink`, `@unsafe`), in a `group(...)` declaration and in a
+  `parallel()` or `parallel_map()` call in a node's body. Import the name from barca again
+  below the star import, or under another name (`from barca import partitions as
+  barca_partitions`) and use that. A name the file uses in none of those places is not
+  reported.
+
+A star import inside a block of the pipeline file (`if TYPE_CHECKING:`, `try` / `except
+ImportError`) may not run. When its module binds the name to something else, or only
+perhaps, a use of the name is the same error; when it does neither, the star import changes
+nothing.
+
+Any other star import below the import from barca (a missing or installed module, a computed,
+conditional or mutated `__all__`, a module with its own star import or namespace reflection)
+is not followed: a use of a name it may bind again is an error naming the file, the line of
+the use and the star import's line (exit 2); for a project module that is not read for one
+of the constructs listed above, also the module's file, the construct and its line
+(`... barca cannot read what it binds: shared.py (line 12) uses `self.__dict__``); for a
+module that does not parse, the module's file and the line of the syntax error. Move the
+star import above the import from barca or import the names by name. This includes the two idioms `try: from shared import
+*` / `except ImportError: pass` and `if TYPE_CHECKING: from shared import *` around such a
+module: up to 0.63.6 the file's decorated functions were left out without a message, and the
+load now stops. A file whose helper (not its decorator) a star import may bind loaded up
+to 0.63.6 where the module set a literal `__all__`, with the helper read as the module's
+(`partitions=` not read, so an unpartitioned asset); it is now the error. An input or group member the file does not define and no readable star
+import binds is an error that names the star imports that could supply it. An `inputs=`
+value written `collect(upstream)` or `asset_ref(...)` where the star import made `collect`
+or `asset_ref` the module's own is refused as a value that names no step; the error says
+whose the name is and names the star import's line.
+
+Limits. Only the module's own source is read: a name another module sets on it
+(`shared.task = ...`) is not seen. A name the module binds to barca's own export other
+than by importing it from barca is read as the module's own, although Python keeps barca's:
+`import barca` then `task = barca.task`; `from barca import task as t` then `task = t`;
+`x = task = task`; `from helper import task` where `helper` imports it from barca. The
+decorated function is then not a node and nothing is printed, for the star import as for
+`from shared import task`. A package whose `__init__.py` imports its submodule `task` and
+then imports `task` from barca is the submodule error above, although the later import
+decides in Python. Three more layouts are the "only perhaps" error although Python has one
+answer: a name bound under `if __name__ == "__main__":` in the module (Python does not bind
+it on import); a directory of the package named like a barca name and holding no Python
+(`shared/partitions/` with data files), which counts as a namespace subpackage; and a
+package whose `__init__.py` imports its own submodule of that name (`from .sink import
+write` with `shared/sink.py`), where the name is the submodule in Python.
+In a file with no import from barca of its own, two layouts list no nodes and print
+nothing, as up to 0.63.6: the star-imported module has `import barca.api` rather than
+`import barca` and the file decorates with `@barca.asset`; and the star import is inside a
+block of the file (`try: from common import *` / `except ImportError: pass`).
+A function defined
+in the pipeline file wins over a later star import of the same name when it is named as an
+input or a group member, as it does over a later import by name: the file's function is
+the node that is listed, and the worker calls what the name is bound to once the file is
+imported, which is the star import's. `barca serve` loads a file again when a module read for one of its star imports
+changes, on the next request that reads the graph; `--watch` itself notices edits only in
+the directories of the served files.
 Star-import dependency hashing remains conservative.
 
 ## Options on `@asset`
@@ -186,7 +283,8 @@ Not checked:
 - A decorator or helper that is not positively barca's. Qualified and aliased top-level
   barca imports are checked. Assignments, foreign imports, `def`, `class`, loop or `with`
   targets and `global` writes disable recognition of the affected name. A later star import
-  disables recognition only when its exports are unknown or include that local name.
+  disables recognition only when its module binds that local name to something else at its
+  top level; one barca cannot read, or whose module only may bind the name, is an error.
   Celery's or Prefect's `@task(bind=True)` stays untouched. Namespace reflection retains
   conservative discovery but disables argument checks.
 - What a helper receives through `*` or `**` (`partitions(*keys)`).

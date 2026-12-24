@@ -32,6 +32,130 @@ pub(crate) enum Miss {
     NotInModule { module: String, file: String },
 }
 
+/// For a bare name that no file defines: the star imports in `file` that may have been meant
+/// to provide it, as a clause to end the error with (`; ...`), or nothing. A star import that
+/// could be read is followed when the file is parsed (`file_names::FileNames`), so a name
+/// that reaches here was not among its names, or the star import could not be read. The file
+/// and the modules it star-imports are read again only on this error path, the modules where
+/// Python would usually find them (beside the file, then in the working directory): only the
+/// wording depends on it.
+pub(crate) fn star_import_hint(file: &str, name: &str) -> String {
+    use ruff_python_ast::{Stmt, visitor, visitor::Visitor};
+    use ruff_text_size::Ranged;
+    struct Stars(Vec<(usize, u32, String)>);
+    impl<'a> Visitor<'a> for Stars {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                // Another scope: not a binding of the module.
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => return,
+                Stmt::ImportFrom(import)
+                    if import.names.iter().any(|alias| alias.name.as_str() == "*") =>
+                {
+                    let module = import.module.as_ref().map_or("", |m| m.as_str());
+                    if import.level > 0 || module != "barca" {
+                        self.0.push((
+                            import.range().start().to_usize(),
+                            import.level,
+                            module.to_string(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+    }
+    let Ok(source) = std::fs::read_to_string(file) else {
+        return String::new();
+    };
+    let Ok(parsed) = ruff_python_parser::parse_module(&source) else {
+        return String::new();
+    };
+    let mut stars = Stars(Vec::new());
+    visitor::walk_body(&mut stars, &parsed.syntax().body);
+    if stars.0.is_empty() {
+        return String::new();
+    }
+    let dir = match std::path::Path::new(file).parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    // Whether the module is known not to bind `name`: it was found, its names can be read,
+    // and `name` is none of them, for certain or perhaps.
+    let lacks = |level: u32, module: &str| {
+        let mut bases = Vec::new();
+        if level == 0 {
+            bases.extend([dir.clone(), std::path::PathBuf::from(".")]);
+        } else {
+            let mut base = dir.clone();
+            for _ in 1..level {
+                base = base.join("..");
+            }
+            bases.push(base);
+        }
+        let relative: std::path::PathBuf = module.split('.').filter(|p| !p.is_empty()).collect();
+        let found = bases.iter().find_map(|base| {
+            let path = base.join(&relative);
+            [path.with_extension("py"), path.join("__init__.py")]
+                .into_iter()
+                .find_map(|candidate| std::fs::read_to_string(candidate).ok())
+        });
+        found
+            .and_then(|source| crate::decorator_args::star_exports(&source))
+            .is_some_and(|read| {
+                !read.names.iter().any(|n| n == name)
+                    && !read.barca.iter().any(|(n, _)| n == name)
+                    && !read.maybe.iter().any(|(n, _)| n == name)
+            })
+    };
+    let written = |(offset, level, module): &(usize, u32, String)| {
+        let line = source[..*offset].matches('\n').count() + 1;
+        format!(
+            "`from {}{module} import *` (line {line})",
+            ".".repeat(*level as usize)
+        )
+    };
+    let (without, possible): (Vec<_>, Vec<_>) = stars
+        .0
+        .iter()
+        .partition(|(_, level, module)| lacks(*level, module));
+    let list = |stars: &[&(usize, u32, String)]| {
+        stars
+            .iter()
+            .map(|star| written(star))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match &possible[..] {
+        [] => format!(
+            "; {file} does not define '{name}', and no star import in it binds that name: \
+             {} {}",
+            list(&without),
+            if without.len() == 1 {
+                format!("was read, and no '{name}' is bound at the top level of what it imports")
+            } else {
+                format!("were read, and no '{name}' is bound at the top level of what they import")
+            },
+        ),
+        possible => {
+            let by_name = match possible {
+                [(_, level, module)] => format!(
+                    " (`from {}{module} import {name}`)",
+                    ".".repeat(*level as usize)
+                ),
+                _ => " from the module that defines it".to_string(),
+            };
+            format!(
+                "; {file} does not define '{name}', and barca did not find it through {}: it \
+                 follows a star import only into a project module whose names it can read \
+                 without running it, and only to a name that module binds at its top level. \
+                 Import it by name{by_name}",
+                list(possible),
+            )
+        }
+    }
+}
+
 pub(crate) fn norm_path(p: &std::path::Path) -> String {
     barca_model::config::normalize_lexically(p)
         .to_string_lossy()
@@ -206,6 +330,12 @@ impl Resolver {
                 Miss::NotFound => DagError::UnresolvedInput {
                     node: node_id,
                     param: param.to_string(),
+                    hint: match r {
+                        barca_model::model::NodeRef::FunctionName(name) => {
+                            star_import_hint(&node.source_file, name)
+                        }
+                        _ => String::new(),
+                    },
                     upstream,
                 },
                 Miss::Ambiguous(ids) => DagError::AmbiguousInput {

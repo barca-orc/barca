@@ -192,9 +192,15 @@ pub(crate) fn resolve(
                 return Ok(id.clone());
             }
             resolver.resolve_id(&d.file, r).ok_or_else(|| {
+                let hint = match r {
+                    NodeRef::FunctionName(name) => {
+                        crate::node_refs::star_import_hint(&d.file, name)
+                    }
+                    _ => String::new(),
+                };
                 invalid(
                     &d.file,
-                    format!("unknown or ambiguous member {}", written(r)),
+                    format!("unknown or ambiguous member {}{hint}", written(r)),
                 )
             })
         };

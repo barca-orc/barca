@@ -1549,10 +1549,10 @@ mod following_tests {
             of(&g)
         );
         assert!(of(&g).contains(&why), "{}", of(&g));
-        // None of `x.py`'s nodes is loaded (above). The file is still read, as on main: it is
-        // the module `a.py` imports, hashed into its steps' cones, so a change to it is a
-        // change of the sources. Under its resolved name: a temporary directory is behind a
-        // symlink on macOS, where the path as written is never in the list.
+        // None of `x.py`'s nodes is loaded (above). The file is still read: it is the module
+        // `a.py` imports from its own directory, hashed into its steps' cones, so a change to
+        // it is a change of the sources. Under its resolved name: a temporary directory is
+        // behind a symlink on macOS, where the path as written is never in the list.
         let real = Path::new(&x).canonicalize().unwrap();
         assert!(dag.files_read.contains(&real), "{:?}", dag.files_read);
     }
