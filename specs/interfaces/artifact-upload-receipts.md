@@ -231,10 +231,12 @@ once, afterwards: when no needed row is in the second set, or the wait gave up. 
 run that waits holds no row it is not uploading. A run that claimed the other rows before it
 waited kept them in flight and idle for the whole wait, and two runs that each held, that
 way, a row the other needed waited for each other until `transfer_timeout` and then both
-computed. One exception remains, from the code and not run: the held posts are read once
+computed. One exception remains: the held posts are read once
 more after the claim of the other rows, and when that read names a new location (a run
 ended between the two) the needed rows are claimed again, and a wait that follows finds the
-run holding the other rows. Conformance:
+run holding the other rows. Two runs in that state can wait for each other until
+`transfer_timeout` and then both compute (reproduced with delays injected around the claim
+of the other rows; not seen without them). Conformance:
 `test_a_command_that_waits_holds_no_result_it_uploads_beside_its_steps`.
 
 Two further rules close what the claim cannot see:

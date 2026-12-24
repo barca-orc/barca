@@ -385,7 +385,10 @@ waits (below); for any other command there is no wait and nothing is uploaded be
 steps: this machine's own record is the cache, and a pending result is a hit.
 
 A command that waits holds no result it is not uploading: it takes the results it uploads
-beside its steps after the wait, when nothing it needs is held by another run. (Up to this
+beside its steps after the wait, when nothing it needs is held by another run. One case is
+left: when another run ends between that claim and the read of the held results after it,
+the command waits while it holds them, and two commands in that state can wait for each
+other until `transfer_timeout`, after which both go on and compute. (Up to this
 change it took them before it waited. With `noisy` held by a run W, a `get noisy` that
 waited for W held the pending `feed` and `from_feed` meanwhile; W was killed and a
 `get from_feed` started before the first command looked again: it took `noisy` and waited
@@ -401,7 +404,8 @@ that run. (With `total` pending and held by a `get sales` whose uploads the stor
 answer, `get total -o url` printed `[barca] waiting for pending uploads to <store>: 1 pending
 result this run needs, held by run <id> on this machine, which has 3 left to upload`, and
 printed the link when the store answered.) When that run has settled nothing for
-`transfer_timeout` the command stops waiting (`...; the command goes on without them`) and
+`transfer_timeout` the command stops waiting (without a server the warning ends
+`...; the command goes on without them`) and
 is exit 3, `the result of pipeline.py:total is not in the store yet: run <id>, still running
 on this machine, has its upload`, which says to retry when that run has ended. A result
 whose upload fails in the `-o url` command's own run is uploaded again before signing,
