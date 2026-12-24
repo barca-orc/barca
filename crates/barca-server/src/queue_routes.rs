@@ -1,7 +1,10 @@
 //! `GET /queue`, `POST /queue/pause` and `POST /queue/resume`.
 //!
 //! `POST /queue/pause` holds every queued run back (runs in flight go on) until
-//! `POST /queue/resume`; the pause is kept in `server_state`, so a restart keeps it.
+//! `POST /queue/resume`; the pause is kept in `server_state`, so a restart keeps it. It is one
+//! value for the project: a server's copy of it ([`crate::queue::Queue::paused_at`]) is brought
+//! to the recorded value before either route acts, and by `serve` every 2 seconds while another
+//! writing server runs on the project ([`crate::runs::sync_pause`]).
 
 use crate::error::ApiError;
 use crate::queue_view::{QueueView, recorded_view, view_with_starts};
@@ -26,6 +29,9 @@ pub async fn get(State(state): State<AppState>) -> Result<Json<QueueView>, ApiEr
 /// Pausing a paused queue changes nothing. `403` on a `--read-only` server.
 pub async fn pause(State(state): State<AppState>) -> Result<Json<QueueView>, ApiError> {
     crate::guards::refuse_if_read_only(&state.config)?;
+    // The recorded value decides, not this server's copy of it: another server of the project
+    // may have resumed the queue since the copy was read.
+    crate::runs::sync_pause(&state).await?;
     if state.runs.queue.paused_at().is_none() {
         let now = chrono::Utc::now().timestamp();
         ensure_db(&state).await?;
@@ -50,6 +56,7 @@ pub async fn pause(State(state): State<AppState>) -> Result<Json<QueueView>, Api
 /// paused changes nothing. `403` on a `--read-only` server.
 pub async fn resume(State(state): State<AppState>) -> Result<Json<QueueView>, ApiError> {
     crate::guards::refuse_if_read_only(&state.config)?;
+    crate::runs::sync_pause(&state).await?;
     if state.runs.queue.paused_at().is_some() {
         ensure_db(&state).await?;
         run_queue::set_paused(&state.config.resolved.db_path, None).await?;
@@ -115,6 +122,62 @@ mod tests {
             assert_eq!(health["queued"], 2, "/health and /queue agree: {health}");
             assert_eq!(health["paused"], true, "{health}");
             assert_eq!(health["running"], 0, "{health}");
+        });
+    }
+
+    /// #1358: a row names the server that accepted it. Another server leaves it while that
+    /// server lives, takes it once the server is gone, and names itself in it.
+    #[test]
+    fn a_server_takes_the_rows_of_a_dead_server_and_leaves_those_of_a_live_one() {
+        use barca_service::backup::Presence;
+        crate::test_support::bounded(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let queued = |state: &AppState| {
+                let state = state.clone();
+                async move {
+                    let _ = pause(State(state.clone())).await.unwrap();
+                    let spec = RunSpec::api(RunCommand::Get, vec!["a".into()], vec![]);
+                    admit(&state, spec).await.unwrap().run_id
+                }
+            };
+            let first = state(dir.path());
+            let alive = Presence::enter(&first.config.resolved, "http://first").unwrap();
+            first.runs.queue.set_owner(alive.id());
+            let a = queued(&first).await;
+            let second = state(dir.path());
+            let dead = Presence::enter(&second.config.resolved, "http://second").unwrap();
+            let dead_id = dead.id().to_string();
+            second.runs.queue.set_owner(&dead_id);
+            let b = queued(&second).await;
+            // A row from before servers were recorded.
+            let old = queued(&state(dir.path())).await;
+            drop(dead);
+
+            let third = state(dir.path());
+            let me = Presence::enter(&third.config.resolved, "http://third").unwrap();
+            third.runs.queue.set_owner(me.id());
+            let resumed = resume_at_startup(&third).await.unwrap();
+            assert_eq!(resumed.left, [alive.id().to_string()]);
+            assert_eq!(third.runs.queue.waiting_ids(), [b.clone(), old.clone()]);
+            let db = &third.config.resolved.db_path;
+            let owners: BTreeMap<_, _> = run_queue::list(db)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.run_id, crate::queue::owner_of(&row.spec)))
+                .collect();
+            assert_eq!(owners[&a].as_deref(), Some(alive.id()));
+            assert_eq!(owners[&b].as_deref(), Some(me.id()));
+            assert_eq!(owners[&old].as_deref(), Some(me.id()));
+            // Once more changes nothing: the rows it took are known here.
+            assert!(!Presence::alive(&third.config.resolved, &dead_id));
+            resume_at_startup(&third).await.unwrap();
+            assert_eq!(third.runs.queue.waiting_ids(), [b, old]);
+            // The first server exits: its row is a dead server's.
+            drop(alive);
+            let resumed = resume_at_startup(&third).await.unwrap();
+            assert!(resumed.left.is_empty());
+            assert_eq!(third.runs.queue.waiting_ids().len(), 3);
         });
     }
 
@@ -277,7 +340,7 @@ mod tests {
                 vec!["p.py:result".into()],
             )
         };
-        let (back, _) = load(&store(&spec, 1.0)).unwrap();
+        let (back, _) = load(&store(&spec, 1.0, None)).unwrap();
         assert_eq!(back.partition, spec.partition);
     }
 
@@ -313,7 +376,7 @@ mod tests {
             kill_requeues: 0,
             queue: Default::default(),
         };
-        let (back, at) = load(&store(&spec, 12.5)).unwrap();
+        let (back, at) = load(&store(&spec, 12.5, None)).unwrap();
         assert_eq!(at, 12.5);
         assert_eq!(back.command, spec.command);
         assert_eq!(back.targets, spec.targets);
@@ -338,7 +401,7 @@ mod tests {
             spec.policy = policy.clone();
             let mut policy = policy;
             policy.accepted_at(0.0);
-            let (back, _) = load(&store(&spec, 0.0)).unwrap();
+            let (back, _) = load(&store(&spec, 0.0, None)).unwrap();
             assert_eq!(format!("{:?}", back.policy), format!("{policy:?}"));
         }
         assert!(load("{\"command\": \"get\"}").is_err());

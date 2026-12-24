@@ -117,18 +117,37 @@ its holder's process, so a server that cannot take it has a live server beside i
 no queued run and terminates no running record, and says so at startup (#1324). A holder
 whose lock text ends ` (read-only)` has no queue and does not count. A writing server that
 started beside a writing holder tries for the lock every 2 seconds until it takes it or starts draining. Taking it
-proves the holder exited; the server then reconciles the recorded queue exactly as a server
+proves the holder exited only for the file the holder locked: a server that has the lock while
+a live server's `servers/` file says that server holds the environment (the lock file was
+deleted or replaced) says so once on stderr and keeps waiting for that server, at startup too.
+Otherwise the server then reconciles the recorded queue exactly as a server
 starting at that moment does, once, except that the rows of the runs it accepted itself are
-left untouched, and it prints the startup lines. At most one waiting server takes the lock; the
+left untouched, opens the project socket ([execution](execution.md#a-command-beside-a-server))
+and prints the startup lines. At most one waiting server takes the lock; the
 others keep waiting. A `--read-only` server never takes the lock after startup. The scheduler
 of the server that takes over has run throughout, so no catch-up runs. A lock that cannot be
 opened or locked for a reason other than being held is reported on stderr and treated as not
-held. A resumed run is in flight for its node until it has run; a predecessor's record
+held at startup; while a server waits for the lock it is reported once per reason, retried,
+and nothing is taken over. A resumed run is in flight for its node until it has run; a predecessor's record
 terminated at startup or at takeover is not, although a killed server's worker may still be
-executing that run's last step. Queue rows do not record which server accepted them, so this
-protects the lock holder's queue only: a server that takes the lock, at startup or later,
-or one started while a `--read-only` server holds it, takes every row but its own, another
-live writing server's included. Two writing servers on one environment remain unsupported.
+executing that run's last step.
+
+A queue row names the writing server that accepted it (`owner` in its stored description,
+`<pid>.<ms>@<host>`, the name of that server's `servers/` file), #1358. Reconciliation leaves
+a row whose server is alive and takes every other row by rewriting its name to the
+reconciling server's, conditionally on the description it read, so a row two servers try for
+is taken by one. A server is alive while its `servers/` file is locked; when the file is
+missing, while a process other than the reader has its pid on the reader's host. A row
+without `owner` (written by 0.63.7 or earlier) is taken as before. The server that acts as the
+holder checks the other servers' files every 2 seconds and reconciles again when one is no
+longer locked, then removes that file.
+
+The queue's pause (`server_state.queue_paused_at`) is one value per environment. A writing
+server reads it at startup whether or not it holds the lock, before each
+`POST /queue/pause` and `POST /queue/resume` it serves, at reconciliation, and every 2
+seconds while it waits for the lock or another writing server's `servers/` file is locked.
+A server alone does not poll. Two writing servers on one environment remain unsupported:
+each schedules and queues on its own.
 Conformance: `python/tests/test_serve_dead_server.py`.
 
 Startup reconciles interrupted work before admitting new work, recovering assets while

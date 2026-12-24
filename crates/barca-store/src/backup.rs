@@ -37,8 +37,10 @@ pub mod deferred;
 pub mod delta;
 mod integrity;
 mod local;
+mod presence;
 pub use cadence::{BUDGET, Request, SLACK, interval};
 use delta::Delta;
+pub use presence::{Other as OtherServer, Presence};
 
 /// What a backup's `<name>.json` sidecar says about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

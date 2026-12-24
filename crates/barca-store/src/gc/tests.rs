@@ -424,6 +424,23 @@ async fn bounded_backup_measurement_reports_unknown_instead_of_walking_arbitrari
     assert!(usage.backup_bytes.is_none() && usage.size_bytes.is_none());
 }
 
+#[tokio::test]
+async fn a_writing_servers_own_lock_is_metadata_like_the_serve_lock() {
+    let f = Fixture::new().await;
+    let barca = &f.project.barca;
+    let lock = barca.join("servers/4242.1700000000000.lock");
+    assert_eq!(outside_kind(barca, &lock), Held::Metadata);
+    assert_eq!(
+        outside_kind(barca, &barca.join("serve.lock")),
+        Held::Metadata
+    );
+    // Only directly under `servers/`.
+    assert_eq!(
+        outside_kind(barca, &barca.join("elsewhere/4242.lock")),
+        Held::Other
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_backup_named_symlink_does_not_exempt_its_target_or_follow_it() {

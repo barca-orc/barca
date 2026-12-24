@@ -234,7 +234,7 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
         "http://{addr}{}",
         if read_only { READ_ONLY_HOLDER } else { "" }
     );
-    use barca_service::backup::{NotLocked, ServeLock};
+    use barca_service::backup::{NotLocked, Presence, ServeLock};
     let serve_lock = ServeLock::acquire(&config.resolved, &named);
     if let Err(NotLocked::Unavailable(why)) = &serve_lock {
         barca_service::errln!(
@@ -243,25 +243,63 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
             ServeLock::path(&config.resolved).display()
         );
     }
+    // This writing server among the project's (#1358): a file of its own, locked while it
+    // lives, which the rows it accepts name. Another server leaves the rows of a live one alone.
+    let presence = if read_only {
+        None
+    } else {
+        match Presence::enter(&config.resolved, &format!("http://{addr}")) {
+            Ok(presence) => Some(std::sync::Arc::new(presence)),
+            Err(why) => {
+                barca_service::errln!(
+                    "[barca] warning: this server is not recorded among the project's servers \
+                     ({why}); another writing server in this project cannot tell that it is \
+                     running and can take over the runs it has queued"
+                );
+                None
+            }
+        }
+    };
+    let me = presence.as_ref().map(|p| p.id().to_string());
+    // Whether the lock this server took is a file created again under a live holder.
+    let mut replaced = false;
     // A writing server that holds the environment: the run queue is its own while it lives.
     let neighbour = match &serve_lock {
-        Err(NotLocked::Held(holder)) if !read_only && writes(holder) => Some(holder.clone()),
-        _ => None,
+        Err(NotLocked::Held(holder)) if !read_only && writes(holder) => {
+            barca_service::errln!(
+                "[barca] warning: another server holds this environment ({holder}); the run \
+                 queue is its own, so this server resumes none of its queued runs and \
+                 interrupts none of its running ones until that server exits. Run one \
+                 writing server per project; start a second one with --read-only"
+            );
+            true
+        }
+        // The lock was taken, and a live server says it holds it: the file was deleted or
+        // replaced under that server, so having it proves nothing.
+        Ok(_) => match live_holder(&config.resolved, me.as_deref()) {
+            Some(holder) => {
+                barca_service::errln!("{}", replaced_line(&config.resolved, &holder));
+                replaced = true;
+                true
+            }
+            None => false,
+        },
+        _ => false,
     };
-    // Held from here to the end, by this function or by [`take_over`] once it has it.
+    // Held from here to the end, by this function or by [`neighbours`] once it has it.
     let serve_lock = std::sync::Arc::new(std::sync::Mutex::new(serve_lock.ok()));
-    let holds_environment = serve_lock.lock().unwrap().is_some();
+    let holds_environment = serve_lock.lock().unwrap().is_some() && !neighbour;
+    if holds_environment && let Some(presence) = &presence {
+        presence.holds_environment();
+    }
     // The project socket belongs to the server that holds the environment: a second server
-    // on it (a read-only one beside a writer) leaves the first one's alone.
+    // on it (a read-only one beside a writer) leaves the first one's alone, and a server
+    // that takes the environment over opens it then.
     let mut project_socket = if holds_environment {
         match project_socket::ProjectSocket::open(&config.resolved.db_path) {
             Ok(socket) => Some(socket),
             Err(why) => {
-                barca_service::errln!(
-                    "[barca] warning: no project socket ({why}); barca commands run in this \
-                     project will not find this server and will open its database beside it. \
-                     Pass them --server http://{addr}, or serve the project from a shorter path"
-                );
+                barca_service::errln!("{}", no_socket_line(&why, addr));
                 None
             }
         }
@@ -272,10 +310,15 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
         .then(|| (config.python.clone(), config.resolved.clone()));
 
     let state = AppState::new(config);
+    if let Some(me) = &me {
+        state.runs.queue.set_owner(me);
+    }
     // Before the sources load and before anything binds: a writer whose metadata DB cannot be
     // set up stops here (exit 3), instead of serving with its scheduler off (#513).
     metadata_startup(&state).await?;
     state.reads.loaded_dag().await?;
+    // Sent when this server takes the environment over, later: it opens the project socket.
+    let (took_over, taken_over) = tokio::sync::oneshot::channel();
     // The runs the last server accepted and did not start, in their order. Before the
     // scheduler's catch-up, which skips a job whose node has one.
     if !read_only {
@@ -285,24 +328,27 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
         // The queue the metadata DB records is a dead predecessor's only when no server
         // holds the environment. One that does is alive: the queued runs are its to start
         // and the running ones are executing there (#1324). They become a predecessor's when
-        // it exits, which [`take_over`] waits for.
-        match neighbour {
-            Some(holder) => {
-                barca_service::errln!(
-                    "[barca] warning: another server holds this environment ({holder}); the run \
-                     queue is its own, so this server resumes none of its queued runs and \
-                     interrupts none of its running ones until that server exits. Run one \
-                     writing server per project; start a second one with --read-only"
-                );
-                tokio::spawn(take_over(state.clone(), named, serve_lock.clone()));
-            }
-            None => {
-                runs::resume_at_startup(&state)
-                    .await
-                    .map_err(ServeError::Metadata)?;
-                runs::dispatch(&state);
-            }
+        // it exits, which [`neighbours`] waits for. Meanwhile the pause is the project's.
+        let mut beside = Neighbours {
+            state: state.clone(),
+            named,
+            held: serve_lock.clone(),
+            presence,
+            waiting: neighbour,
+            took_over: neighbour.then_some(took_over),
+            left: Vec::new(),
+            claim: false,
+            reported: None,
+            replaced,
+        };
+        if neighbour {
+            runs::sync_pause(&state)
+                .await
+                .map_err(ServeError::Metadata)?;
+        } else {
+            beside.reconcile().await.map_err(ServeError::Metadata)?;
         }
+        tokio::spawn(beside.run());
     }
 
     // Routine timers and served-run ends share the configured backup policy (RFC-0015).
@@ -375,11 +421,7 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
         if watch { " · watch" } else { "" },
     );
     if let Some(socket) = &project_socket {
-        barca_service::errln!(
-            "[barca] project socket {} (barca commands in this project use this server; \
-             --local runs them here)",
-            socket.path().display()
-        );
+        barca_service::errln!("{}", socket_line(socket));
     }
     if telemetry.is_some() {
         stop.telemetry = Some(telemetry::FINISH_LIMIT);
@@ -410,6 +452,35 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
                 .layer(axum::Extension(project_socket::ViaProjectSocket));
             axum::serve(listener, app).with_graceful_shutdown(stopping.clone().cancelled_owned())
         });
+    // The same, on the server that takes the environment over after it started (#1358): the
+    // socket a dead holder left refuses connections, and is replaced.
+    let late_socket = std::sync::Arc::new(std::sync::Mutex::new(None));
+    tokio::spawn({
+        let app = app
+            .clone()
+            .layer(axum::Extension(project_socket::ViaProjectSocket));
+        let stopping = stopping.clone();
+        let slot = late_socket.clone();
+        let db_path = state.config.resolved.db_path.clone();
+        async move {
+            if taken_over.await.is_err() {
+                return;
+            }
+            match project_socket::ProjectSocket::open(&db_path) {
+                Ok(mut socket) => {
+                    barca_service::errln!("{}", socket_line(&socket));
+                    let listener = socket.listener();
+                    *slot.lock().unwrap() = Some(socket);
+                    if let Some(listener) = listener {
+                        let _ = axum::serve(listener, app)
+                            .with_graceful_shutdown(stopping.cancelled_owned())
+                            .await;
+                    }
+                }
+                Err(why) => barca_service::errln!("{}", no_socket_line(&why, addr)),
+            }
+        }
+    });
     let on_tcp =
         axum::serve(listener, app).with_graceful_shutdown(stopping.clone().cancelled_owned());
     let server = async move {
@@ -452,6 +523,7 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
     let stopped = lifecycle.await;
     // No longer answering: a command run from here on finds no server.
     drop(project_socket);
+    drop(late_socket.lock().unwrap().take());
     backup_stop.cancel();
     if let Some(task) = backup_task {
         let _ = tokio::time::timeout(stop.backup + barca_service::backup::SLACK, task).await;
@@ -465,63 +537,220 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
 /// How a `--read-only` server ends what it writes in `serve.lock`.
 const READ_ONLY_HOLDER: &str = " (read-only)";
 
-/// How often a writing server that started beside the holder of the environment tries for
-/// `serve.lock` ([`take_over`]): one non-blocking `flock` each time.
+/// How often a writing server looks at the other servers of its project ([`Neighbours`]): one
+/// non-blocking `flock` on `serve.lock` while it waits for it, one on each other server's file.
 const TAKE_OVER_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// A writing server that started beside the holder of the environment: wait for that server
-/// to exit, then do what a server started after it does. The lock goes with its holder's
-/// process, so taking it proves the holder is gone, and only one of the servers waiting takes
-/// it. The run queue the metadata DB records is then a dead predecessor's: the runs it was
-/// executing are recorded `interrupted` and its queued runs are resumed here, once
-/// ([`runs::resume_at_startup`], which leaves this server's own runs alone). Without this
-/// they would wait until some server was next started on the project (#1324).
+/// The line that names the project socket this server answers on.
+fn socket_line(socket: &project_socket::ProjectSocket) -> String {
+    format!(
+        "[barca] project socket {} (barca commands in this project use this server; --local \
+         runs them here)",
+        socket.path().display()
+    )
+}
+
+/// The warning of a server that holds the environment and could not open its socket.
+fn no_socket_line(why: &str, addr: std::net::SocketAddr) -> String {
+    format!(
+        "[barca] warning: no project socket ({why}); barca commands run in this project will \
+         not find this server and will open its database beside it. Pass them --server \
+         http://{addr}, or serve the project from a shorter path"
+    )
+}
+
+/// A live writing server that says it holds the environment, other than this one (`me`).
+fn live_holder(
+    cfg: &barca_service::config::ResolvedConfig,
+    me: Option<&str>,
+) -> Option<barca_service::backup::OtherServer> {
+    barca_service::backup::Presence::others(cfg, me)
+        .into_iter()
+        .find(|other| other.alive && other.holds)
+}
+
+/// The warning of a server that took `serve.lock` while the server that held it lives.
+fn replaced_line(
+    cfg: &barca_service::config::ResolvedConfig,
+    holder: &barca_service::backup::OtherServer,
+) -> String {
+    format!(
+        "[barca] warning: {} was removed or replaced while the server that held it is still \
+         running ({}); this server holds the new file, which proves nothing: it resumes none of \
+         that server's queued runs, interrupts none of its running ones and opens no project \
+         socket until that server exits. Run one writing server per project",
+        barca_service::backup::ServeLock::path(cfg).display(),
+        holder.text
+    )
+}
+
+/// A writing server and the other servers of its project, looked at every
+/// [`TAKE_OVER_EVERY`] until the server drains.
 ///
-/// The scheduler needs no catch-up: it has run here since this server started, so no tick
-/// elapsed unseen. A server that is draining starts nothing and takes nothing over; the next
-/// one started reads the queue.
-async fn take_over(
+/// **Waiting.** A server that started beside the holder of the environment tries for
+/// `serve.lock`. The lock goes with its holder's process, so taking it proves the holder is
+/// gone, and only one of the servers waiting takes it, unless the file was deleted meanwhile:
+/// a lock taken on a file created again proves nothing, so the server also requires that no
+/// live server says it holds the environment (`barca_service::backup::Presence`). Then it
+/// does what a server started after the holder does: the project socket, and the recorded
+/// queue ([`runs::resume_at_startup`]). Without this the holder's runs would wait until some
+/// server was next started on the project (#1324).
+///
+/// **Acting as the holder**, from the start or since it took over. The rows of a server that
+/// is alive were left to it; when a server of the project is gone, its rows are a dead
+/// server's and the queue is reconciled again.
+///
+/// **Both.** The queue's pause is one recorded value for the project. While another writing
+/// server runs on it, this server's copy is brought to the recorded value every time
+/// ([`runs::sync_pause`]); a server alone is the only one that writes it.
+///
+/// The scheduler needs no catch-up at a takeover: it has run here since this server started,
+/// so no tick elapsed unseen. A server that is draining starts nothing and takes nothing over;
+/// the next one started reads the queue.
+struct Neighbours {
     state: AppState,
+    /// What this server writes in `serve.lock`.
     named: String,
     held: std::sync::Arc<std::sync::Mutex<Option<barca_service::backup::ServeLock>>>,
-) {
-    let mut every = tokio::time::interval_at(
-        tokio::time::Instant::now() + TAKE_OVER_EVERY,
-        TAKE_OVER_EVERY,
-    );
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut taken = false;
-    loop {
-        tokio::select! {
-            _ = every.tick() => {}
-            _ = state.lifecycle.draining.cancelled() => return,
-        }
-        if !taken {
-            let Ok(lock) =
-                barca_service::backup::ServeLock::acquire(&state.config.resolved, &named)
-            else {
-                continue;
-            };
-            *held.lock().unwrap() = Some(lock);
-            taken = true;
-            barca_service::errln!(
-                "[barca] the server that held this environment has exited; this server holds \
-                 it now and takes over the run queue it left"
-            );
-        }
-        // Tried again on the next turn when the queue could not be read: what was resumed
-        // before the error is known by then and is not resumed twice.
-        match runs::resume_at_startup(&state).await {
-            Ok(()) => {
-                runs::dispatch(&state);
-                return;
+    presence: Option<std::sync::Arc<barca_service::backup::Presence>>,
+    /// Not acting as the holder yet.
+    waiting: bool,
+    took_over: Option<tokio::sync::oneshot::Sender<()>>,
+    /// The live servers whose rows the last reconciliation left to them.
+    left: Vec<String>,
+    /// The queue must be reconciled: this server just took over, or the last try failed.
+    claim: bool,
+    /// The last reason `serve.lock` could not be tried for, already reported.
+    reported: Option<String>,
+    /// [`replaced_line`] was printed.
+    replaced: bool,
+}
+
+impl Neighbours {
+    fn me(&self) -> Option<&str> {
+        self.presence.as_ref().map(|p| p.id())
+    }
+
+    async fn run(mut self) {
+        let mut every = tokio::time::interval_at(
+            tokio::time::Instant::now() + TAKE_OVER_EVERY,
+            TAKE_OVER_EVERY,
+        );
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The last error of a pause read, already reported.
+        let mut unread: Option<String> = None;
+        loop {
+            tokio::select! {
+                _ = every.tick() => {}
+                _ = self.state.lifecycle.draining.cancelled() => return,
             }
-            Err(e) => barca_service::errln!(
-                "[barca] warning: could not read the run queue the last server left ({e}); \
-                 trying again in {} s",
-                TAKE_OVER_EVERY.as_secs()
-            ),
+            if self.waiting {
+                self.try_for_the_environment();
+            }
+            let cfg = &self.state.config.resolved;
+            let others = barca_service::backup::Presence::others(cfg, self.me());
+            if self.waiting || others.iter().any(|other| other.alive) {
+                match runs::sync_pause(&self.state).await {
+                    Ok(()) => unread = None,
+                    Err(e) => {
+                        let e = e.to_string();
+                        if unread.as_ref() != Some(&e) {
+                            barca_service::errln!(
+                                "[barca] warning: could not read whether the run queue is \
+                                 paused ({e}); trying again every {} s",
+                                TAKE_OVER_EVERY.as_secs()
+                            );
+                            unread = Some(e);
+                        }
+                    }
+                }
+            }
+            if self.waiting {
+                continue;
+            }
+            let gone = others.iter().any(|other| !other.alive)
+                || self
+                    .left
+                    .iter()
+                    .any(|id| !barca_service::backup::Presence::alive(cfg, id));
+            if self.claim || gone {
+                // Tried again on the next turn when the queue could not be read: what was
+                // resumed before the error is known by then and is not resumed twice.
+                if let Err(e) = self.reconcile().await {
+                    self.claim = true;
+                    barca_service::errln!(
+                        "[barca] warning: could not read the run queue another server left \
+                         ({e}); trying again in {} s",
+                        TAKE_OVER_EVERY.as_secs()
+                    );
+                }
+            }
         }
+    }
+
+    /// One try for `serve.lock`, and for what holding it means.
+    fn try_for_the_environment(&mut self) {
+        use barca_service::backup::{NotLocked, ServeLock};
+        let cfg = &self.state.config.resolved;
+        if self.held.lock().unwrap().is_none() {
+            match ServeLock::acquire(cfg, &self.named) {
+                Ok(lock) => *self.held.lock().unwrap() = Some(lock),
+                Err(NotLocked::Held(_)) => self.reported = None,
+                Err(NotLocked::Unavailable(why)) => {
+                    if self.reported.as_ref() != Some(&why) {
+                        barca_service::errln!(
+                            "[barca] warning: could not take {} ({why}) while waiting for the \
+                             server that holds it; whether that server still runs is not \
+                             known, so nothing is taken over. Trying again every {} s",
+                            ServeLock::path(cfg).display(),
+                            TAKE_OVER_EVERY.as_secs()
+                        );
+                        self.reported = Some(why);
+                    }
+                }
+            }
+        }
+        if self.held.lock().unwrap().is_none() {
+            return;
+        }
+        if let Some(holder) = live_holder(cfg, self.me()) {
+            if !self.replaced {
+                barca_service::errln!("{}", replaced_line(cfg, &holder));
+                self.replaced = true;
+            }
+            return;
+        }
+        self.waiting = false;
+        self.claim = true;
+        if let Some(presence) = &self.presence {
+            presence.holds_environment();
+        }
+        barca_service::errln!(
+            "[barca] the server that held this environment has exited; this server holds \
+             it now and takes over the run queue it left"
+        );
+        if let Some(took_over) = self.took_over.take() {
+            let _ = took_over.send(());
+        }
+    }
+
+    /// Reconcile the recorded queue as a server that starts does, and forget the servers that
+    /// were gone before it was read: their rows are dealt with.
+    async fn reconcile(&mut self) -> Result<(), barca_service::BarcaError> {
+        use barca_service::backup::Presence;
+        let cfg = &self.state.config.resolved;
+        let gone: Vec<_> = Presence::others(cfg, self.me())
+            .into_iter()
+            .filter(|other| !other.alive)
+            .collect();
+        let resumed = runs::resume_at_startup(&self.state).await?;
+        self.claim = false;
+        self.left = resumed.left;
+        for other in gone {
+            Presence::forget(cfg, &other.id);
+        }
+        runs::dispatch(&self.state);
+        Ok(())
     }
 }
 

@@ -20,7 +20,7 @@ what a run records while it goes and after it is killed, and what an upgrade rec
 .barca/backups/                             with a store: the five newest backups of the metadata DB (`barca docs remote`)
 ```
 
-Every other entry barca writes under `.barca/` (locks, `serve.sock`, `run-owners/`, `staging/`, `sql-cache/`,
+Every other entry barca writes under `.barca/` (locks, `serve.sock`, `servers/`, `run-owners/`, `staging/`, `sql-cache/`,
 `range-cache/`, `live-logs/`, `branches/`, `inspection-cache/`, `auth/`, `gc-state.json`, the
 files `state restore` and `state reset` move aside, a batched call's `.batch-*` directory), who
 owns it, when it is removed and whether `barca gc` evicts it or the size budget counts it, is the
