@@ -146,6 +146,8 @@ pub(super) async fn start_workers(
             run_id,
             cancel,
             location: &location,
+            #[cfg(test)]
+            at: None,
         }
         .run(&mut client, &mut first)
         .await;
@@ -416,6 +418,10 @@ struct TakePending<'a> {
     run_id: &'a str,
     cancel: &'a CancellationToken,
     location: &'a str,
+    /// Called at the named points of [`TakePending::run`], so a test can change the database
+    /// between two of its steps.
+    #[cfg(test)]
+    at: Option<&'a runtime_tests::At>,
 }
 
 /// What [`TakePending::run`] did.
@@ -430,6 +436,13 @@ struct Taken {
 }
 
 impl TakePending<'_> {
+    #[cfg(test)]
+    async fn stop_at(&self, point: &'static str) {
+        if let Some(at) = self.at {
+            at(point).await;
+        }
+    }
+
     /// Make the results earlier commands on this machine left pending (#390) this run's to
     /// upload ([`barca_db::pending_uploads::claim_or_held`]), upload the ones it needs before
     /// its steps ([`First`]) and wait for them, and return the others, to upload beside the
@@ -451,7 +464,9 @@ impl TakePending<'_> {
     /// it uploads beside its steps, once, after the last wait. A run that took those before
     /// it waited kept them idle for the whole wait, and two commands that each held, as such
     /// a result, one the other needed waited for each other until `transfer_timeout`, then
-    /// both computed.
+    /// both computed. When the read of the held posts after that last claim shows that the
+    /// run must decide again, it gives those results back before it does
+    /// ([`barca_db::pending_uploads::give_back`]).
     async fn run(
         &self,
         client: &mut TransferClient,
@@ -506,6 +521,8 @@ impl TakePending<'_> {
             if !waiting.is_empty() && !gave_up {
                 waited = true;
                 settled.extend(waiting.iter().map(|(p, _)| p.store_path.clone()));
+                #[cfg(test)]
+                self.stop_at("waiting").await;
                 if wait_for_held(cfg, self.cancel, &waiting, first.ledger.is_some()).await? {
                     continue;
                 }
@@ -518,12 +535,16 @@ impl TakePending<'_> {
                     !tried.contains(&p.store_path) && !first.has(p)
                 })
                 .await?;
+                #[cfg(test)]
+                self.stop_at("claimed-beside").await;
                 // A post left since the claim above may name one of these, or one another
-                // run holds: decide again with it. The ones just taken stay this run's and
-                // are returned by the next claims, before the steps or beside them. Only
-                // then can a wait that follows find this run holding results it is not
-                // uploading: a run ended between this claim and the read after it.
+                // run holds: decide again with it. The ones just taken are given back first
+                // (#1364), and the claims that follow take them again, before the steps or
+                // beside them: a wait that followed while this run kept them found it
+                // holding results it was not uploading, and another command that needed one
+                // of those waited for this run in turn.
                 if first.read_posts(cfg).await? {
+                    barca_db::pending_uploads::give_back(db_path, self.run_id, &rest.taken).await?;
                     continue;
                 }
                 let (later, dropped) = drop_gone(client.layout(), db_path, rest.taken).await?;
@@ -544,6 +565,54 @@ impl TakePending<'_> {
 /// How often [`wait_for_held`] looks at what the holding run has uploaded.
 const HELD_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// What one look of [`wait_for_held`] found: the awaited results a live run still holds, and
+/// everything each of the runs that hold them holds.
+#[derive(Default)]
+struct HeldLook {
+    awaited: std::collections::HashSet<String>,
+    /// By holding run, the store locations it holds: its queue, the awaited ones included.
+    theirs: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+impl HeldLook {
+    fn of(
+        all: &[(barca_db::pending_uploads::PendingUpload, String)],
+        wanted: &std::collections::HashSet<&str>,
+    ) -> Self {
+        let mut look = Self::default();
+        for (p, run) in all {
+            if wanted.contains(p.store_path.as_str()) {
+                look.awaited.insert(p.store_path.clone());
+                look.theirs.entry(run.clone()).or_default();
+            }
+        }
+        for (p, run) in all {
+            if let Some(held) = look.theirs.get_mut(run) {
+                held.insert(p.store_path.clone());
+            }
+        }
+        look
+    }
+
+    /// Whether this look shows progress towards the awaited results since `before`: one of
+    /// them is no longer held, or a run that held some of them then and holds some now has
+    /// settled a result it held (the awaited ones may be behind it in that run's queue).
+    ///
+    /// Nothing else is: a result a run that holds none of them settled or took, a result a
+    /// holding run added (a step it computed), or another run now holding the awaited ones
+    /// (#1364). Each of those restarted the limit, so a machine on which other runs came and
+    /// went kept a command waiting for a run that uploaded nothing.
+    fn is_progress_since(&self, before: &Self) -> bool {
+        before.awaited.iter().any(|at| !self.awaited.contains(at))
+            || self.theirs.iter().any(|(run, held)| {
+                before
+                    .theirs
+                    .get(run)
+                    .is_some_and(|had| had.iter().any(|at| !held.contains(at)))
+            })
+    }
+}
+
 /// Wait for the pending results `waiting`, each with the run alive on this machine that
 /// holds it ([`barca_db::pending_uploads::held`]), until none of them is held by a live run
 /// other than this one: uploaded (the row is gone), or given back (the upload failed, or the
@@ -551,10 +620,10 @@ const HELD_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 ///
 /// The holding run uploads in the order it queued them, and these may be behind the rest of
 /// what it holds: the wait can last as long as that run's whole backlog, and the lines say
-/// how many results that run still holds. It gives up, with a warning, when the holding runs
-/// have settled nothing at all for `transfer_timeout`, the limit of one upload attempt: the
-/// run then goes on, and with a server (`ledger`) computes again what the ledger does not
-/// have. Returns false then.
+/// how many results that run still holds. It gives up, with a warning, when there was no
+/// progress towards them ([`HeldLook::is_progress_since`]) for `transfer_timeout`, the limit
+/// of one upload attempt: the run then goes on, and with a server (`ledger`) computes again
+/// what the ledger does not have. Returns false then.
 async fn wait_for_held(
     cfg: &barca_model::config::ResolvedConfig,
     cancel: &CancellationToken,
@@ -613,9 +682,7 @@ async fn wait_for_held(
     });
     let limit = std::time::Duration::from_secs(cfg.transfer_timeout_secs);
     let mut progressed = std::time::Instant::now();
-    // Anything the holding runs settle is progress, not only what this run waits for: its
-    // results may be behind others in that run's queue.
-    let mut held_before = all.len();
+    let mut before = HeldLook::of(&all, &wanted);
     loop {
         tokio::select! {
             biased;
@@ -630,14 +697,14 @@ async fn wait_for_held(
         if still.is_empty() {
             return Ok(true);
         }
-        // Another run taking them over (the first holder died) is a change too: the line
-        // names the run that holds them now, and that run's upload gets its own time.
-        let line = describe(&still, &all);
-        if all.len() != held_before || line != *left.lock().unwrap() {
-            held_before = all.len();
+        // The line names the run that holds them now (another run took them over when the
+        // first holder died) and what it has left; only progress restarts the limit.
+        *left.lock().unwrap() = describe(&still, &all);
+        let now = HeldLook::of(&all, &wanted);
+        if now.is_progress_since(&before) {
             progressed = std::time::Instant::now();
-            *left.lock().unwrap() = line;
         }
+        before = now;
         if progressed.elapsed() >= limit {
             barca_model::run_line!(
                 Always,
@@ -1061,6 +1128,434 @@ mod runtime_tests {
             },
             None,
         )
+    }
+
+    /// What a test does at a point of [`TakePending::run`].
+    pub(super) type At = dyn Fn(&'static str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync;
+
+    type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+    /// A server no test here asks anything: only its URL is used, to read the held posts.
+    struct Server;
+
+    const SERVER: &str = "http://server.test";
+
+    impl barca_store::ledger::LedgerTransport for Server {
+        fn url(&self) -> &str {
+            SERVER
+        }
+        fn health(
+            &self,
+        ) -> BoxFuture<
+            '_,
+            Result<barca_store::ledger::ServerHealth, barca_store::ledger::LedgerError>,
+        > {
+            panic!("not used")
+        }
+        fn lookup<'a>(
+            &'a self,
+            _: &'a barca_store::ledger::LookupRequest,
+        ) -> BoxFuture<
+            'a,
+            Result<barca_store::ledger::LookupResponse, barca_store::ledger::LedgerError>,
+        > {
+            panic!("not used")
+        }
+        fn refresh<'a>(
+            &'a self,
+            _: &'a barca_store::ledger::RefreshRequest,
+        ) -> BoxFuture<
+            'a,
+            Result<barca_store::ledger::RefreshAccepted, barca_store::ledger::LedgerError>,
+        > {
+            panic!("not used")
+        }
+        fn post_run<'a>(
+            &'a self,
+            _: &'a barca_store::ledger::LedgerPost,
+        ) -> BoxFuture<
+            'a,
+            Result<barca_store::ledger::PostAccepted, barca_store::ledger::LedgerError>,
+        > {
+            panic!("not used")
+        }
+    }
+
+    /// A project with a database, a store and a server, and nothing running.
+    async fn project(dir: &std::path::Path) -> barca_model::config::ResolvedConfig {
+        let mut cfg =
+            barca_model::config::resolve_with(None, dir, barca_model::config::Vars::NONE).unwrap();
+        cfg.db_path = dir.join("metadata.db").display().to_string();
+        cfg.local_artifact_dir = dir.join("artifacts").display().to_string();
+        cfg.artifact_root = dir.join("store/default/artifacts").display().to_string();
+        cfg.remote_off = false;
+        cfg.ledger = Some(barca_store::ledger::Ledger::new(Server).attach());
+        barca_db::db::init_db(&cfg.db_path).await.unwrap();
+        cfg
+    }
+
+    /// A run of this process, `running`: alive, so what it has in flight is held.
+    async fn alive(db_path: &str, run: &str) {
+        let (_db, conn) = barca_db::db::open_conn(db_path).await.unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, command, files, status, pid, host) \
+             VALUES (?1, 'get', '[]', 'running', ?2, ?3)",
+            libsql::params![
+                run,
+                std::process::id() as i64,
+                barca_model::process::local_host()
+            ],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The pending upload of `node`'s result, with its local file, as `run` left it when
+    /// the store refused it.
+    fn pending(
+        layout: &barca_store::transfer::ArtifactLayout,
+        node: &str,
+        run: &str,
+    ) -> barca_db::pending_uploads::PendingUpload {
+        let name = node.rsplit(':').next().unwrap();
+        let local = layout.local_root().join(name).join("aa").join("h.json");
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, "1").unwrap();
+        let local_path = local.display().to_string();
+        barca_db::pending_uploads::PendingUpload {
+            store_path: layout.store_for(&local_path).unwrap(),
+            node_id: node.to_string(),
+            run_hash: Some("h".to_string()),
+            run_id: Some(run.to_string()),
+            local_path,
+            error: Some("denied".to_string()),
+        }
+    }
+
+    /// The post of `run`, held on this machine for the uploads of `steps`.
+    async fn held_post(
+        db_path: &str,
+        run: &str,
+        steps: &[&barca_db::pending_uploads::PendingUpload],
+    ) {
+        let steps: Vec<serde_json::Value> = steps
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "node_id": p.node_id,
+                    "run_hash": "h",
+                    "status": "success",
+                    "path": p.store_path,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "run": {
+                "run_id": run,
+                "command": "get",
+                "status": "success",
+                "started_at": "2026-12-24T00:00:00Z",
+            },
+            "steps": steps,
+        });
+        let (_db, conn) = barca_db::db::open_conn(db_path).await.unwrap();
+        // The table as `barca_store::ledger::posts` creates it with a run's first post.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ledger_posts (
+                client_run_id TEXT PRIMARY KEY,
+                server TEXT NOT NULL,
+                body TEXT NOT NULL,
+                state TEXT NOT NULL,
+                server_run_id TEXT,
+                error TEXT,
+                attempts INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT (datetime('now')),
+                updated_at TEXT DEFAULT (datetime('now'))
+            )",
+            (),
+        )
+        .await
+        .unwrap();
+        barca_db::db::ledger_posts::upsert(
+            &conn,
+            run,
+            SERVER,
+            &body.to_string(),
+            barca_store::ledger::posts::UNSYNCED,
+            "",
+            "not uploaded",
+        )
+        .await
+        .unwrap();
+    }
+
+    /// #1364: a command that waits for another run holds no result it is not uploading,
+    /// also when a run ends between its claim of the results it uploads beside its steps
+    /// and its read of the held posts after it.
+    ///
+    /// Run `a` plans `p.py:a` and finds one pending result, of `p.py:other`, which it takes
+    /// to upload beside its steps. Before it reads the held posts again, run `c` ends with
+    /// the uploads of `p.py:a` and `p.py:n` refused, so its post is held, and run `h` takes
+    /// those two. `a` now needs both and waits for `h`. It kept `p.py:other` in flight
+    /// meanwhile: a second command that needed that one waited for `a`, and when `a` in
+    /// turn waited for it (it held, the same way, a result of the post `a` needs) both
+    /// waited until `transfer_timeout` and both computed.
+    #[tokio::test]
+    async fn a_command_that_waits_gives_back_what_it_took_to_upload_beside_its_steps() {
+        use barca_db::pending_uploads as uploads;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cfg = project(&root).await;
+        let db_path = cfg.db_path.clone();
+        let mut client =
+            TransferClient::deferred(std::path::Path::new("python3"), &cfg, "a").unwrap();
+        let layout = client.layout().clone();
+        let other = pending(&layout, "p.py:other", "e");
+        let (of_a, of_n) = (
+            pending(&layout, "p.py:a", "c"),
+            pending(&layout, "p.py:n", "c"),
+        );
+        uploads::record(&db_path, std::slice::from_ref(&other))
+            .await
+            .unwrap();
+        alive(&db_path, "a").await;
+        alive(&db_path, "h").await;
+
+        // What `a` holds while it waits, by node.
+        let held_while_waiting = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<String>>));
+        let seen = held_while_waiting.clone();
+        let ended = std::sync::atomic::AtomicBool::new(false);
+        let (db, c_rows) = (db_path.clone(), [of_a.clone(), of_n.clone()]);
+        let at = move |point: &'static str| -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = ()> + Send>,
+        > {
+            // Run `c` ends once: the claim is made again after the wait.
+            let first_time = point == "claimed-beside"
+                && !ended.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let (db, c_rows, seen) = (db.clone(), c_rows.clone(), seen.clone());
+            Box::pin(async move {
+                match point {
+                    // Run `c` ends, and `h` takes what it left.
+                    "claimed-beside" if first_time => {
+                        uploads::record(&db, &c_rows).await.unwrap();
+                        held_post(&db, "c", &[&c_rows[0], &c_rows[1]]).await;
+                        let taken = uploads::claim(&db, "h", |_| true).await.unwrap();
+                        assert_eq!(taken.len(), 2, "{taken:?}");
+                    }
+                    "waiting" => {
+                        let mine: Vec<String> = uploads::held(&db)
+                            .await
+                            .unwrap()
+                            .into_iter()
+                            .filter(|(_, run)| run == "a")
+                            .map(|(p, _)| p.node_id)
+                            .collect();
+                        *seen.lock().unwrap() = Some(mine);
+                        // `h` uploads the two: the wait ends at its first look.
+                        let done: Vec<(String, uploads::Settled)> = c_rows
+                            .iter()
+                            .map(|p| (p.store_path.clone(), uploads::Settled::Dropped))
+                            .collect();
+                        uploads::settle(&db, &done).await.unwrap();
+                    }
+                    _ => {}
+                }
+            })
+        };
+        let cancel = CancellationToken::new();
+        let mut first = First {
+            ledger: barca_store::ledger::attached(&cfg),
+            planned: ["p.py:a".to_string()].into(),
+            returned: Default::default(),
+            refreshed: Refreshed(&[]),
+            only: false,
+            posted: Default::default(),
+        };
+        let taken = TakePending {
+            cfg: &cfg,
+            run_id: "a",
+            cancel: &cancel,
+            location: "store",
+            at: Some(&at),
+        }
+        .run(&mut client, &mut first)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            held_while_waiting.lock().unwrap().clone(),
+            Some(Vec::new()),
+            "what run a held while it waited for run h"
+        );
+        // It waited, and took the other result again after the wait, as it was.
+        assert!(taken.waited);
+        assert_eq!(taken.beside, vec![other.clone()]);
+        assert!(
+            taken.settled.contains(&of_a.store_path) && taken.settled.contains(&of_n.store_path)
+        );
+        let held: Vec<(String, String)> = uploads::held(&db_path)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(p, run)| (p.node_id, run))
+            .collect();
+        assert_eq!(held, vec![("p.py:other".to_string(), "a".to_string())]);
+        client.abort().await;
+    }
+
+    /// A result in flight by `run`: a step it computed, or an upload it took.
+    fn in_flight(at: &str, run: &str) -> barca_db::pending_uploads::PendingUpload {
+        barca_db::pending_uploads::PendingUpload {
+            store_path: at.to_string(),
+            node_id: format!("p.py:{at}"),
+            run_hash: Some("h".to_string()),
+            run_id: Some(run.to_string()),
+            local_path: format!("/local/{at}"),
+            error: Some(barca_db::pending_uploads::IN_FLIGHT.to_string()),
+        }
+    }
+
+    /// #1364: what restarts the limit of a wait for results another run holds.
+    #[test]
+    fn only_progress_towards_the_awaited_results_restarts_the_limit_of_the_wait() {
+        let wanted: std::collections::HashSet<&str> = ["w1", "w2"].into();
+        let look = |held: &[(&str, &str)]| {
+            let all: Vec<_> = held
+                .iter()
+                .map(|(at, run)| (in_flight(at, run), run.to_string()))
+                .collect();
+            HeldLook::of(&all, &wanted)
+        };
+        // Run `h` holds the two awaited results behind two others; run `u` holds its own.
+        let start = [
+            ("q1", "h"),
+            ("q2", "h"),
+            ("w1", "h"),
+            ("w2", "h"),
+            ("x1", "u"),
+            ("x2", "u"),
+        ];
+        let progress = |now: &[(&str, &str)]| look(now).is_progress_since(&look(&start));
+        assert!(!progress(&start));
+        // An awaited result is settled, or the holder settles one ahead of them.
+        assert!(progress(&[
+            ("q1", "h"),
+            ("q2", "h"),
+            ("w2", "h"),
+            ("x1", "u"),
+            ("x2", "u")
+        ]));
+        assert!(progress(&[
+            ("q2", "h"),
+            ("w1", "h"),
+            ("w2", "h"),
+            ("x1", "u"),
+            ("x2", "u")
+        ]));
+        // The holder settles one and records another: the number it holds is the same.
+        assert!(progress(&[
+            ("q2", "h"),
+            ("q3", "h"),
+            ("w1", "h"),
+            ("w2", "h"),
+            ("x1", "u"),
+            ("x2", "u")
+        ]));
+        // Not progress: a run that holds none of them settles or adds a result,
+        assert!(!progress(&[
+            ("q1", "h"),
+            ("q2", "h"),
+            ("w1", "h"),
+            ("w2", "h"),
+            ("x1", "u")
+        ]));
+        assert!(!progress(&[
+            ("q1", "h"),
+            ("q2", "h"),
+            ("w1", "h"),
+            ("w2", "h"),
+            ("x1", "u"),
+            ("x2", "u"),
+            ("x3", "u")
+        ]));
+        assert!(!progress(&[
+            ("q1", "h"),
+            ("q2", "h"),
+            ("w1", "h"),
+            ("w2", "h")
+        ]));
+        // the holder computes a step,
+        assert!(!progress(&[
+            ("q1", "h"),
+            ("q2", "h"),
+            ("q3", "h"),
+            ("w1", "h"),
+            ("w2", "h"),
+            ("x1", "u"),
+            ("x2", "u")
+        ]));
+        // or another run holds them now (`h` died and `t` took all it held; `u` took them).
+        assert!(!progress(&[
+            ("q1", "t"),
+            ("q2", "t"),
+            ("w1", "t"),
+            ("w2", "t"),
+            ("x1", "u"),
+            ("x2", "u")
+        ]));
+        assert!(!progress(&[
+            ("w1", "u"),
+            ("w2", "u"),
+            ("x1", "u"),
+            ("x2", "u")
+        ]));
+    }
+
+    /// #1364: run `h` holds the awaited result and uploads nothing, while run `u` records
+    /// and settles results of its own. The wait gives up after `transfer_timeout`; each
+    /// change in the number of results held on the machine restarted the limit, so it went
+    /// on for as long as `u` did.
+    #[tokio::test]
+    async fn the_wait_gives_up_on_a_run_that_settles_nothing_while_another_run_uploads() {
+        use barca_db::pending_uploads as uploads;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = project(dir.path()).await;
+        cfg.transfer_timeout_secs = 1;
+        let db_path = cfg.db_path.clone();
+        alive(&db_path, "h").await;
+        alive(&db_path, "u").await;
+        let awaited = in_flight("w", "h");
+        uploads::record(&db_path, std::slice::from_ref(&awaited))
+            .await
+            .unwrap();
+        let db = db_path.clone();
+        let other_run = tokio::spawn(async move {
+            // For longer than the test waits.
+            for n in 0..40 {
+                let at = format!("x{n}");
+                uploads::record(&db, &[in_flight(&at, "u")]).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                if n % 2 == 1 {
+                    let done = [(at, uploads::Settled::Uploaded(None))];
+                    uploads::settle(&db, &done).await.unwrap();
+                }
+            }
+        });
+        let waiting = [(awaited, "h".to_string())];
+        let cancel = CancellationToken::new();
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            wait_for_held(&cfg, &cancel, &waiting, true),
+        )
+        .await;
+        other_run.abort();
+        assert!(
+            !waited
+                .expect("the wait went on while another run's uploads came and went")
+                .unwrap()
+        );
     }
 
     /// #1205, stage 3: a plan is checked against the runtimes the run will register before

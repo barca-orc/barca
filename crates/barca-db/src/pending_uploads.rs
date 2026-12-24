@@ -234,6 +234,55 @@ pub async fn claim_or_held(
     .await
 }
 
+/// The `error` of a result a run gave back ([`give_back`]) that was already that run's
+/// before the claim it undoes (a requeued run's first attempt left it in flight): the row
+/// must not stay in flight by a run that is not uploading it.
+pub const GIVEN_BACK: &str =
+    "the run that had this upload gave it back while it waited for another run's uploads";
+
+/// Undo a [`claim`] of `uploads` by `run` that it has not started to upload: each row that
+/// is still that run's claim says again what it said before (`uploads` as the claim returned
+/// them), so no run holds it and the next claim, by any command, takes it. No attempt is
+/// counted. A run that must wait for another run's uploads gives back what it took to upload
+/// beside its steps: holding them idle, it would be waited for in turn (#1364).
+pub async fn give_back(
+    db_path: &str,
+    run: &str,
+    uploads: &[PendingUpload],
+) -> Result<(), BarcaError> {
+    if uploads.is_empty() {
+        return Ok(());
+    }
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    if !has_table(&conn).await? {
+        return Ok(());
+    }
+    db::with_tx(&conn, "BEGIN IMMEDIATE", "pending uploads", async {
+        for u in uploads {
+            // Its own before the claim too: back in flight by this run it would still be held.
+            let own = u.run_id.as_deref() == Some(run) && u.error.as_deref() == Some(IN_FLIGHT);
+            let was_error = if own {
+                Some(GIVEN_BACK)
+            } else {
+                u.error.as_deref()
+            };
+            db::uploads::give_back(
+                &conn,
+                &u.store_path,
+                run,
+                IN_FLIGHT,
+                u.run_id.as_deref(),
+                was_error,
+            )
+            .await
+            .map_err(failed("giving an upload back"))?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// What [`claim_or_held`] would answer for `run` now, with nothing taken: one read, so a
 /// pending upload is in `taken` (the run could take it), in `held`, or refused by `take`.
 pub async fn takeable_or_held(
@@ -600,6 +649,69 @@ mod tests {
             .await
             .unwrap();
         rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    /// #1364: a run gives back what it claimed and has not tried. The rows say what they
+    /// said before the claim, no attempt is counted, no run holds them, and a row another
+    /// run has recorded since is left alone.
+    #[tokio::test]
+    async fn a_claim_given_back_is_as_it_was_and_is_held_by_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh(&dir, "m.db").await;
+        let own = PendingUpload {
+            run_id: Some("r2".to_string()),
+            error: Some(IN_FLIGHT.to_string()),
+            ..upload("s/own/h.json", "p.py:own")
+        };
+        record(
+            &path,
+            &[
+                upload("s/a/h.json", "p.py:a"),
+                upload("s/b/h.json", "p.py:b"),
+                own.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+        alive(&path, "r2").await;
+        alive(&path, "r3").await;
+        let before = list(&path).await.unwrap();
+        let taken = claim(&path, "r2", |_| true).await.unwrap();
+        assert_eq!(taken.len(), 3);
+        assert_eq!(held(&path).await.unwrap().len(), 3);
+        // Another run computes `b` again meanwhile: the row is that run's now.
+        let again = PendingUpload {
+            run_id: Some("r3".to_string()),
+            error: Some(IN_FLIGHT.to_string()),
+            ..upload("s/b/h.json", "p.py:b")
+        };
+        record(&path, std::slice::from_ref(&again)).await.unwrap();
+        give_back(&path, "r2", &taken).await.unwrap();
+        let after = list(&path).await.unwrap();
+        let of = |rows: &[PendingUpload], node: &str| {
+            rows.iter().find(|u| u.node_id == node).cloned().unwrap()
+        };
+        assert_eq!(of(&after, "p.py:a"), of(&before, "p.py:a"));
+        assert_eq!(attempts(&path, "s/a/h.json").await, 1);
+        assert_eq!(of(&after, "p.py:b"), again);
+        // What was the run's own before the claim is not left in flight by it.
+        assert_eq!(
+            of(&after, "p.py:own"),
+            PendingUpload {
+                error: Some(GIVEN_BACK.to_string()),
+                ..own
+            }
+        );
+        let held_now: Vec<(String, String)> = held(&path)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(u, run)| (u.node_id, run))
+            .collect();
+        assert_eq!(held_now, vec![("p.py:b".to_string(), "r3".to_string())]);
+        // The next claim, by any run, takes them.
+        let next = claim(&path, "r3", |_| true).await.unwrap();
+        assert_eq!(next.len(), 3);
     }
 
     /// #1323: a command that needs some objects takes those and leaves the rest retryable,
