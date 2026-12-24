@@ -750,6 +750,131 @@ def test_get_o_url_beside_the_run_that_uploads_its_result_waits_for_that_run(
     assert "total" not in _pending(project)
 
 
+@pytest.fixture
+def served(project, store, tmp_path):
+    """`store`, and a `barca serve` of a copy of the project on it that `project`'s commands
+    run against (`BARCA_SERVER`): the server's ledger decides their cache hits."""
+    from .helpers import free_port
+    from .served import Serve
+
+    root = tmp_path / "server-copy"
+    root.mkdir()
+    (root / "pipeline.py").write_text(PIPELINE)
+    port = free_port()
+    server = Serve(root, "--no-schedule", env={**clean_env("DD_"), **store}, port=port)
+    yield {**store, "BARCA_SERVER": f"http://127.0.0.1:{port}"}
+    server.stop()
+
+
+def _url_beside_a_holder(project: Path, served: dict, tmp_path: Path, **url_env: str):
+    """With a server: `total` is pending, a `get sales` holds its upload and the store does
+    not answer, and `get total -o url` is started and waits for that run. Returns the run,
+    the `-o url` command, their stderr files, the hold directory and the id of the run
+    that left `total` pending."""
+    refused = _failing_puts(tmp_path, served, times=100)
+    first = _cli(project, refused, "get", "total", "pipeline.py", "--json")
+    assert first.returncode == 0, first.stderr
+    assert sorted(_pending(project)) == ["total"]
+    hold = tmp_path / "hold"
+    err = tmp_path / "run.err"
+    url_err = tmp_path / "url.err"
+    run = _start(project, _held(served, hold), err, "get", "sales", "pipeline.py", "--json")
+    try:
+        wait_until(
+            lambda: "waiting for confirmation of" in err.read_text(),
+            "the run to wait for its uploads",
+            proc=run,
+        )
+        _, holder = _pending(project)["total"]
+        proc = _start(
+            project, {**served, **url_env}, url_err, "get", "total", "pipeline.py", "-o", "url"
+        )
+        wait_until(
+            lambda: f"held by run {holder} on this machine" in url_err.read_text(),
+            "-o url to wait for the run",
+            proc=proc,
+        )
+        # It took nothing from the run.
+        assert _pending(project)["total"][1] == holder
+    except BaseException:
+        (hold / "release").write_text("")
+        run.communicate(timeout=SERVE)
+        raise
+    return run, proc, err, url_err, hold, json.loads(first.stdout)["run_id"]
+
+
+def _posts(project: Path) -> dict[str, str]:
+    """client run -> the state of its post to the server."""
+    from .served import snapshot
+
+    with snapshot(project) as db:
+        return dict(db.execute("select client_run_id, state from ledger_posts"))
+
+
+def test_get_o_url_with_a_server_waits_for_the_run_that_uploads_its_result(
+    project, served, tmp_path
+):
+    """#1364: as without a server, `-o url` waits for the run that holds the pending upload
+    of the result it returns, then signs it. The server's ledger then has the result (the
+    run that computed it is posted by whichever of the two gets there first), so nothing is
+    computed."""
+    run, proc, err, url_err, hold, first = _url_beside_a_holder(project, served, tmp_path)
+    try:
+        (hold / "release").write_text("")
+        out, _ = proc.communicate(timeout=SERVE)
+    finally:
+        (hold / "release").write_text("")
+        run.communicate(timeout=SERVE)
+        proc.communicate(timeout=SERVE)
+    assert run.returncode == 0, err.read_text()
+    said = url_err.read_text()
+    assert proc.returncode == 0, said
+    assert "computing total" not in said, said
+    assert "uploading 1 pending result" not in said, said
+    assert f"[barca] recorded run {first} on the server" in said + err.read_text()
+    (url,) = out.splitlines()
+    assert json.loads(_fetch(url)[1]) == {"total": 3}
+    assert _pending(project) == {}
+    assert set(_posts(project).values()) == {"shared"}
+
+
+def test_get_o_url_with_a_server_computes_again_when_the_holding_run_settles_nothing(
+    project, served, tmp_path
+):
+    """#1364: with a server, an `-o url` whose wait ends at `transfer_timeout` is not exit 3
+    (as it is without a server): the ledger does not have the result, so the command
+    computes it again, as any command with a server does then, uploads that copy and signs
+    it. The run that still holds the earlier copy's upload then keeps it pending."""
+    run, proc, err, url_err, hold, first = _url_beside_a_holder(
+        project, served, tmp_path, BARCA_TRANSFER_TIMEOUT="3"
+    )
+    try:
+        out, _ = proc.communicate(timeout=SERVE)
+        said = url_err.read_text()
+        assert proc.returncode == 0, said
+        # The other run still holds the upload of the earlier copy.
+        assert run.poll() is None
+    finally:
+        (hold / "release").write_text("")
+        run.communicate(timeout=SERVE)
+        proc.communicate(timeout=SERVE)
+    assert (
+        "nothing was confirmed for 3s (transfer_timeout); "
+        "what the server does not have is computed again" in said
+    ), said
+    assert "computing total" in said, said
+    (url,) = out.splitlines()
+    assert json.loads(_fetch(url)[1]) == {"total": 3}
+    assert run.returncode == 0, err.read_text()
+    assert "was computed again by another run while this one uploaded the earlier copy" in (
+        err.read_text()
+    )
+    pending = _pending(project)
+    assert list(pending) == ["total"], pending
+    assert pending["total"][0].startswith("another run computed this result again"), pending
+    assert _posts(project)[first] == "unsynced"
+
+
 def test_get_o_url_with_a_local_store_is_a_usage_error(project):
     proc = _cli(project, {}, "get", "total", "pipeline.py", "-o", "url")
     assert proc.returncode == 2

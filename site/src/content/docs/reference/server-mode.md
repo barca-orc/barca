@@ -104,8 +104,8 @@ server. A server stopped normally removes its socket.
 
 Limits: only the server that holds the environment (the first one started on it) opens the
 socket, so a second server on the same environment is reachable by its URL only. A second
-server that is not `--read-only` leaves the first one's run queue alone, warns at startup and takes the queue over when
-the first one exits, still without a socket
+server that is not `--read-only` leaves the first one's run queue alone, warns at startup and,
+when the first one exits, takes the queue over and opens the socket
 ([Operating barca serve](/reference/serve-ops/)); run one writing server per project. A project
 path so long that the socket path exceeds what the system allows (107 bytes on Linux, 103 on
 macOS) leaves the server without a socket; it warns at startup, and commands then behave as

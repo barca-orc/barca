@@ -422,6 +422,7 @@ machine. A `.barca/` is written in the directory a command runs from.
 | `wide_partitions` | `status` and the routes the UI polls during a run over 1,000 nodes and 1.2M keys | `BARCA=… benchmarks/wide_partitions/bench.sh [DIR]` | minutes of seeding; 8 GB |
 | `planning_pipeline` | the 116-node planning fixture (#250): cold run, leaf `get`, warm run | `benchmarks/planning_pipeline/bench.sh [--scale N] [--pool N]`; `bench_status.py` | scale 67: 1 min and 13 GB of memory |
 | `tree_discovery` | `barca list` over 1,000 files against 100 named ones | `BARCA=… benchmarks/tree_discovery/bench.sh` | 10 s |
+| `file_chain` | `barca list` over 50 to 500 pipeline files, each reading the previous file's asset (#1346) | `BARCA=… benchmarks/file_chain/bench.sh` (`SIZES`) | 10 s |
 | `transfer_hash` | the SHA-256 of a local artifact a remote-backed run reads | `.venv/bin/python benchmarks/transfer_hash/bench.py [MB]` | 2 s |
 | `backup_cadence` `backup_delta` | what a routine and an end-of-run metadata backup cost | `bench.py --binary … --workdir NEW_DIR` | seconds |
 | `server_auth_resume` | `/health` and cursor reconnect with token auth | `bench.py --binary … --workdir NEW_DIR` | seconds |
