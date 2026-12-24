@@ -69,7 +69,9 @@ before the load read the file and as they are afterwards; the clock is not consu
 file dated in the future is not a changed file. A graph answers requests without being loaded
 again once its files have been still for two seconds. A file the server was started with
 whose modification time is in the future never has been, and each request that reads the
-graph loads it.
+graph loads it. `GET /state` reads through a cache of its own with the same rule for
+every file the load read, so a helper module dated in the future costs each `GET /state` a
+load too (seen: 2 to 3 s a request with a helper dated one hour ahead, as on 0.63.5).
 
 When a file changes, appears or is deleted while the graph is being loaded, the server
 loads once more before it answers, so the request sees the files as they are. It does that

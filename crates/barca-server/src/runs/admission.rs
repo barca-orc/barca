@@ -253,16 +253,25 @@ pub fn dispatch(state: &AppState) {
 /// join the queue in their order, under their run ids; a run that was started and never
 /// recorded how it ended (the server was killed) is not started again: it is recorded as
 /// interrupted. Then read whether the queue is paused. Prints what it resumes.
+///
+/// Also when a server that started beside the holder of the environment takes it over, later
+/// (`serve`): the rows of the runs this server accepted itself are its own, queued or
+/// executing here, and are left as they are. No run joins the queue meanwhile, so a row is
+/// either in the list read here or already known.
 pub async fn resume_at_startup(state: &AppState) -> Result<(), barca_service::BarcaError> {
     let path = state.config.resolved.db_path.clone();
     if !std::path::Path::new(&path).exists() {
         return Ok(());
     }
+    let _admitting = state.runs.queue.admit.lock().await;
     let rows = run_queue::list(&path).await?;
     let paused = run_queue::paused_at(&path).await?;
     state.runs.queue.set_paused(paused);
     let mut resumed = 0;
     for row in rows {
+        if state.runs.registry.contains_key(&row.run_id) {
+            continue;
+        }
         match (row.state, load(&row.spec)) {
             (QueueState::Queued, Ok((spec, accepted_at))) => {
                 track(

@@ -1824,27 +1824,42 @@ async fn restore_file(cfg: &ResolvedConfig, file: &Path) -> Result<Restored, Bar
 
 // ─── barca serve's hold on an environment ────────────────────────────────────
 
-/// Held by `barca serve` for its lifetime, so `barca state restore` can refuse to replace the
-/// database under it: an exclusive lock on `serve.lock` beside the database, which says who
-/// holds it. The lock goes with the process, however it ends.
+/// Held by `barca serve` for its lifetime: an exclusive lock on `serve.lock` beside the
+/// database, which says who holds it. The lock goes with the process, however it ends. It lets
+/// `barca state restore` refuse to replace the database under a server, and it decides which
+/// server the recorded run queue belongs to: a writing server that holds it, and nobody once
+/// that server has exited.
 pub struct ServeLock {
     _file: std::fs::File,
 }
 
+/// Why [`ServeLock::acquire`] did not take the lock.
+#[derive(Debug)]
+pub enum NotLocked {
+    /// Another server holds it: what that server wrote in the file (`barca serve` when it
+    /// cannot be read).
+    Held(String),
+    /// The file could not be created, opened, locked or written, for the reason given. Whether
+    /// another server is running on this environment is then unknown.
+    Unavailable(String),
+}
+
 impl ServeLock {
-    fn path(cfg: &ResolvedConfig) -> PathBuf {
+    /// `serve.lock`, beside the metadata database.
+    pub fn path(cfg: &ResolvedConfig) -> PathBuf {
         Path::new(&cfg.db_path)
             .parent()
             .map_or_else(|| PathBuf::from("serve.lock"), |d| d.join("serve.lock"))
     }
 
-    /// Take the lock, naming this server (`what`, e.g. its address). `None` when it cannot be
-    /// taken (another server holds it, or the file cannot be created): serving goes on.
-    pub fn acquire(cfg: &ResolvedConfig, what: &str) -> Option<Self> {
+    /// Take the lock, naming this server (`what`, e.g. its address). Serving goes on when it
+    /// cannot be taken; [`NotLocked`] says whether a server holds it.
+    pub fn acquire(cfg: &ResolvedConfig, what: &str) -> Result<Self, NotLocked> {
         use std::io::{Seek, Write};
+        let unavailable = |e: std::io::Error| NotLocked::Unavailable(e.to_string());
         let path = Self::path(cfg);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).ok()?;
+            std::fs::create_dir_all(dir).map_err(unavailable)?;
         }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -1852,18 +1867,32 @@ impl ServeLock {
             .read(true)
             .write(true)
             .open(&path)
-            .ok()?;
-        file.try_lock().ok()?;
-        file.set_len(0).ok()?;
-        file.rewind().ok()?;
+            .map_err(unavailable)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(NotLocked::Held(Self::named(&path)));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(unavailable(e)),
+        }
+        file.set_len(0).map_err(unavailable)?;
+        file.rewind().map_err(unavailable)?;
         write!(
             file,
             "barca serve, pid {} on {}, {what}",
             std::process::id(),
             barca_model::process::local_host()
         )
-        .ok()?;
-        Some(Self { _file: file })
+        .map_err(unavailable)?;
+        Ok(Self { _file: file })
+    }
+
+    /// What the holder wrote in the lock file.
+    fn named(path: &Path) -> String {
+        std::fs::read_to_string(path)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "barca serve".to_string())
     }
 
     /// Who holds the lock, when someone does.
@@ -1876,12 +1905,7 @@ impl ServeLock {
             .ok()?;
         match file.try_lock() {
             Ok(()) => None,
-            Err(std::fs::TryLockError::WouldBlock) => Some(
-                std::fs::read_to_string(&path)
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "barca serve".to_string()),
-            ),
+            Err(std::fs::TryLockError::WouldBlock) => Some(Self::named(&path)),
             Err(std::fs::TryLockError::Error(_)) => None,
         }
     }

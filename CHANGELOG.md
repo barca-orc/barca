@@ -10,7 +10,35 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Bug Fixes
 
-- **A server loads a file again when a file its load depended on appears or changes (#1334).** `barca serve` kept its graph while the files it was started with were unchanged. A file of `group(...)` declarations that named a member from a pipeline file added after the server started (`from pipeline.combos import combos`), or an asset that took an input from one, was reported once as `not loaded` and stayed so until a restart, because the server never read the new file; `barca get` through the server then failed where `--local` worked. The server now reads a pipeline file it was not started with for the nodes a loaded file takes as inputs or names in a group, as a one-shot command does for a file named alone, and keeps its graph only while every file it was loaded from is unchanged, including each path where a module was looked for and not found. The next request that reads the graph loads it again. Whether a file changed is read from its size, times and inode before the load read it and after, not from the clock, so a file dated in the future costs nothing. When a file changes, appears or is deleted while the graph is loading, the server loads once more before it answers; when files keep changing, the request is answered with the graph it has, which no route keeps and the scheduler does not keep its jobs from, so such files cost each request one load. With `--watch` those files are watched too, from the load that first reads them and under the name the filesystem has for them, so the schedule follows; a write to another file in their directories loads nothing. A node read this way is a node of the server's graph like any other: it is listed and its schedule or sensor runs, while the other nodes of its file are not loaded until a restart. A server follows only to files under its project root: an input or a member whose file is outside it (`asset_ref("../shared/x.py:up")`, an absolute path, a relative import that climbs above the root) is reported as not loaded, as before, and the message now says why; a one-shot command follows it, as before. A group file named alone (`barca list pipeline/groups.py --groups`) now brings its members' files along instead of stopping with exit 2. The message names the member as it is written, `unknown or ambiguous member combos (from pipeline.combos)`, where it printed `Imported { module: "pipeline.combos", name: "combos" }`. Unchanged: without `--watch` the schedule is the one loaded at startup. `barca docs discovery`, `barca docs groups`.
+- **A server loads a file again when a file its load depended on appears or changes (#1334).** `barca serve` kept its graph while the files it was started with were unchanged. A file of `group(...)` declarations that named a member from a pipeline file added after the server started (`from pipeline.combos import combos`), or an asset that took an input from one, was reported once as `not loaded` and stayed so until a restart, because the server never read the new file; `barca get` through the server then failed where `--local` worked. The server now reads a pipeline file it was not started with for the nodes a loaded file takes as inputs or names in a group, as a one-shot command does for a file named alone, and keeps its graph only while every file it was loaded from is unchanged, including each path where a module was looked for and not found. The next request that reads the graph loads it again. Whether a file changed is read from its size, times and inode before the load read it and after, not from the clock, so a file dated in the future is not a changed file (`GET /state` still loads again on each request while a file its load read is dated ahead, as before). When a file changes, appears or is deleted while the graph is loading, the server loads once more before it answers; when files keep changing, the request is answered with the graph it has, which no route keeps and the scheduler does not keep its jobs from, so such files cost each request one load. With `--watch` those files are watched too, from the load that first reads them and under the name the filesystem has for them, so the schedule follows; a write to another file in their directories loads nothing. A node read this way is a node of the server's graph like any other: it is listed and its schedule or sensor runs, while the other nodes of its file are not loaded until a restart. A server follows only to files under its project root: an input or a member whose file is outside it (`asset_ref("../shared/x.py:up")`, an absolute path, a relative import that climbs above the root) is reported as not loaded, as before, and the message now says why; a one-shot command follows it, as before. A group file named alone (`barca list pipeline/groups.py --groups`) now brings its members' files along instead of stopping with exit 2. The message names the member as it is written, `unknown or ambiguous member combos (from pipeline.combos)`, where it printed `Imported { module: "pipeline.combos", name: "combos" }`. Unchanged: without `--watch` the schedule is the one loaded at startup. `barca docs discovery`, `barca docs groups`.
+
+## 0.63.6 (2026-12-23)
+
+### Bug Fixes
+
+- **A `barca serve` started beside a live server on the same project no longer takes that
+  server's run queue for a dead predecessor's (#1324).** A server reads the queue the
+  metadata DB records when it starts: the queued runs are resumed and a run recorded as
+  executing is ended `interrupted`. It did so whether or not the server that wrote the queue
+  was still running, so a second server recorded the first one's executing run `interrupted`
+  and started its queued runs a second time. The queue is now a predecessor's only when no
+  server holds `.barca/serve.lock`; otherwise the new server resumes and interrupts nothing
+  and prints `[barca] warning: another server holds this environment (...)`. It then tries
+  for the lock every 2 seconds and, when the holder exits (drained or killed), takes it and
+  does once what a server started at that moment does: the holder's executing run is recorded
+  `interrupted`, its queued runs are resumed behind this server's own, and
+  `[barca] the server that held this environment has exited; ...` is printed. Without that
+  the queue of a holder that exited waited until some server was next started. A `--read-only`
+  server holds the lock and no queue, so a writer started beside one resumes as before, and
+  never takes the lock later. A `serve.lock` that cannot be opened or locked for another
+  reason is now reported (`[barca] warning: could not take .barca/serve.lock (...)`); the
+  queue is resumed as before. Two writing servers on one project remain unsupported, and a
+  killed server's worker can still be executing a step when a new run of the same node starts
+  (`barca docs serve-ops`). The restart after a
+  killed server is unchanged and now tested with one run slot: the run that was executing is
+  `interrupted`, the queued runs start in order, and each holds back its node's catch-up and
+  ticks only until it has run. A resumed run that does not end still holds the runs queued
+  behind it, as any run does with `--max-runs 1`.
 
 ## 0.63.5 (2026-12-23)
 
