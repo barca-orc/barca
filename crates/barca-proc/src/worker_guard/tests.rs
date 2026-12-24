@@ -68,7 +68,16 @@ fn the_guard_reads_lines_across_reads() {
 fn the_end_of_the_pipe_stops_the_groups_told_and_no_other() {
     let mut plain = group("exec sleep 60");
     let mut frozen = group("exec sleep 60");
-    let mut deaf = group("trap '' TERM; sleep 60 & wait");
+    // Its `sleep` holds the write end of this pipe, and nobody else does.
+    let mut deaf = {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "trap '' TERM; sleep 60 & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .process_group(0);
+        crate::helper_proc::spawn_std(&mut cmd).unwrap()
+    };
+    let mut deaf_out = deaf.stdout.take().unwrap();
     let mut forgotten = group("exec sleep 60");
     // SAFETY: plain syscall on a child of this test.
     unsafe {
@@ -98,10 +107,18 @@ fn the_end_of_the_pipe_stops_the_groups_told_and_no_other() {
         matches!(forgotten.try_wait(), Ok(None)),
         "a forgotten group was signalled"
     );
-    // The `sleep` of `deaf`, in its group, is gone with it.
-    // SAFETY: plain syscall.
-    let left = unsafe { libc::kill(-(deaf.id() as i32), 0) == 0 };
-    assert!(!left, "a process of a stopped group is left");
+    // The `sleep` of `deaf`, in its group, is gone with it: the pipe it held ends. Not
+    // `kill(-group, 0)`, which also finds a process that is dead and not reaped yet, and
+    // the `sleep` is reaped by process 1, late or (in a container without an init) never.
+    let (ended, held) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut rest = Vec::new();
+        let _ = ended.send(std::io::Read::read_to_end(&mut deaf_out, &mut rest));
+    });
+    assert!(
+        held.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "a process of a stopped group is left"
+    );
     let _ = forgotten.kill();
     let _ = forgotten.wait();
 }
