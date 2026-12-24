@@ -288,7 +288,7 @@ aio = [
 
 [[package]]
 name = "barca"
-version = "0.63.8"
+version = "0.63.9"
 source = { editable = "." }
 
 [package.optional-dependencies]
