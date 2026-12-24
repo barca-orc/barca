@@ -21,3 +21,8 @@ than it changes wall time. 0.63.7: 5 runs each; after #1346: 10 runs each.
 | 500 | 13.5 ± 1.7 s | 9.8 s | 235 ± 65 ms | 196 ms |
 | 1000 | 32 s (one run) | | 406 ± 37 ms | 387 ms |
 | 2000 | | | 1.6 ± 0.4 s | 860 ms |
+
+Not covered by this layout: the walk is shared only by files in one directory, so a chain with
+one pipeline file per directory still takes time that grows with the square of the number of
+files (400 files, one per package directory: about 6 s of CPU on 0.63.7 and about 4 s after
+#1346, measured in review under the same load).

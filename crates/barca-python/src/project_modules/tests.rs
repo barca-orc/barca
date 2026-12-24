@@ -1037,3 +1037,19 @@ fn generated_projects_validate_as_the_walk_by_file_does() {
         "once {once}, by file {by_file}"
     );
 }
+
+/// The shared walk is not taken when a package shadows a pipeline file's own name: by file,
+/// `a.py` importing `b` importing `a` reaches `a.py` itself, not the package `a/`.
+#[test]
+fn a_package_shadowing_a_pipeline_files_own_name_is_walked_by_file() {
+    let project = Project::new(&[
+        ("a.py", "import b\n"),
+        ("b.py", "import a\n"),
+        ("a/__init__.py", "import bad\n"),
+        ("bad.py", "def f(:\n"),
+        ("c.py", "import b\n"),
+    ]);
+    assert_eq!(assert_same_as_by_file(&project, &["a.py"]), None);
+    assert_eq!(assert_same_as_by_file(&project, &["c.py", "a.py"]), None);
+    assert!(assert_same_as_by_file(&project, &["c.py"]).is_some());
+}
