@@ -344,7 +344,7 @@ executes takes every result earlier runs left pending and uploads them while its
 execute; other runs start beside it and leave those uploads to it. A `get` the server proves
 cached is answered without a worker and without opening the store (it holds no run slot), so
 it takes none: after one, the pending results were still pending, and the next `get` that
-computed a step uploaded them. Up to 0.63.5 that run uploaded them and waited
+computed a step uploaded them. Up to 0.63.6 that run uploaded them and waited
 for all of them before it started a worker: 262 results (1.8 GB) over a 3 MB/s link held a
 server's runs for 11 minutes, with `capacity.in_use` 0 and nothing saying why. What still
 waits is the end of the run that took them, when its steps succeeded. It stays `running` until
