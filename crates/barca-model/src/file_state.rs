@@ -23,7 +23,15 @@ impl FileState {
     /// The state of the file at `path` now, symlinks followed. `None` when there is no
     /// readable regular file (a directory's own time says nothing about the files in it).
     pub fn of(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+        Self::from_metadata(&std::fs::metadata(path).ok()?)
+    }
+
+    /// [`FileState::of`] from metadata read already (symlinks followed), for a caller that
+    /// needs it for something else too.
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        if !meta.is_file() {
+            return None;
+        }
         let modified = meta.modified().ok()?;
         #[cfg(unix)]
         let (changed, inode) = {
