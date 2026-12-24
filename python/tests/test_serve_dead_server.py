@@ -9,6 +9,7 @@ its queue alone.
 Every test runs real servers with one run slot (`--max-runs 1`), as in the report.
 """
 
+import json
 import os
 import re
 import signal
@@ -21,7 +22,7 @@ import pytest
 
 from barca.api import _find_binary
 
-from .helpers import RUN, clean_env, free_port, wait_until
+from .helpers import RUN, barca, clean_env, free_port, wait_until
 from .served import Serve
 
 # Every step waits for its `release-<name>` file, so a test decides what is executing when
@@ -533,3 +534,230 @@ def test_a_lock_file_that_cannot_be_opened_is_reported(project, serve):
         assert second.finished(one_id)["run"]["status"] == "success"
     finally:
         lock.chmod(0o644)
+
+
+# ─── other live servers, a deleted lock, the socket and the pause (#1358) ───────
+
+SOCKET = "[barca] project socket .barca/serve.sock"
+
+
+def test_a_server_that_takes_over_leaves_another_live_servers_runs_alone(project, serve):
+    """Three servers: when the holder dies, the one that takes the lock takes the dead
+    server's rows and not those of the third, which is alive: its executing run is not
+    recorded `interrupted` and its queued run starts once, there."""
+    first = serve("--no-schedule")
+    beside = [serve("--no-schedule", same_port=False) for _ in range(2)]
+    runs = {}
+    for server, (running, waiting) in zip(beside, (("a", "b"), ("long", "one"))):
+        runs[server] = (server.submit(running)["run_id"], server.submit(waiting)["run_id"])
+        wait_until(lambda n=running: started(project, n) == 1, f"{running} to start")
+    first.kill()
+
+    wait_until(
+        lambda: any(TOOK_OVER in server.stderr for server in beside),
+        "one of the servers to take over",
+        timeout=20,
+    )
+    time.sleep(TWO_TRIES)
+    took = next(server for server in beside if TOOK_OVER in server.stderr)
+    other = next(server for server in beside if server is not took)
+    assert "was interrupted" not in took.stderr and "resuming" not in took.stderr, took.stderr
+    for server in beside:
+        executing, queued = runs[server]
+        view = queue(server)
+        assert [r["run_id"] for r in view["running"]] == [executing], view
+        assert [r["run_id"] for r in view["queued"]] == [queued], view
+    assert [started(project, name) for name in STEPS] == [1, 0, 1, 0]
+
+    for name in STEPS:
+        (project / f"release-{name}").touch()
+    for server in beside:
+        for run_id in runs[server]:
+            assert server.finished(run_id)["run"]["status"] == "success"
+    assert [started(project, name) for name in STEPS] == [1, 1, 1, 1]
+    assert TOOK_OVER not in other.stderr, other.stderr
+
+
+def test_the_holder_resumes_what_another_server_left_when_it_was_killed(project, serve):
+    """The runs of a server that was not the holder are a dead server's once it is gone: the
+    holder ends the executing one `interrupted` and starts the queued one, once."""
+    first = serve("--no-schedule")
+    second = serve("--no-schedule", same_port=False)
+    long_id = second.submit("long")["run_id"]
+    wait_until(lambda: started(project, "long") == 1, "the long step to start")
+    one_id = second.submit("one")["run_id"]
+    second.kill()
+
+    wait_until(lambda: "[barca] resuming 1 queued run" in first.stderr, "the resume", timeout=20)
+    assert f"run {long_id} was interrupted when the server last stopped" in first.stderr
+    (project / "release-one").touch()
+    assert first.finished(one_id)["run"]["status"] == "success"
+    assert status(first, long_id) == "interrupted"
+    time.sleep(TWO_TRIES)
+    assert first.stderr.count("[barca] resuming") == 1, first.stderr
+    assert (started(project, "long"), started(project, "one")) == (1, 1)
+
+
+REPLACED = "[barca] warning: .barca/serve.lock was removed or replaced"
+
+
+def test_a_deleted_lock_does_not_make_a_waiting_server_take_over_a_live_holder(project, serve):
+    """`serve.lock` removed under its holder: the waiting server creates and takes a new
+    file, which proves nothing. It waits for the holder itself."""
+    first = serve("--no-schedule")
+    long_id = first.submit("long")["run_id"]
+    wait_until(lambda: started(project, "long") == 1, "the long step to start")
+    one_id = first.submit("one")["run_id"]
+    second = serve("--no-schedule", same_port=False)
+    (project / ".barca" / "serve.lock").unlink()
+
+    wait_until(lambda: (project / ".barca" / "serve.lock").exists(), "the lock to be re-created")
+    time.sleep(TWO_TRIES)
+    log = second.stderr
+    assert TOOK_OVER not in log and "was interrupted" not in log and "resuming" not in log, log
+    assert log.count(REPLACED) == 1, log
+    assert SOCKET not in log, log
+    assert status(first, long_id) == "running"
+    assert [r["run_id"] for r in queue(first)["queued"]] == [one_id]
+    assert started(project, "one") == 0
+    # A server started now finds a lock nobody holds... the second server's: it waits too.
+    third = serve("--no-schedule", same_port=False)
+    assert "another server holds this environment" in third.stderr, third.stderr
+    third.stop()
+
+    first.kill()
+    wait_until(lambda: TOOK_OVER in second.stderr, "the second server to take over", timeout=20)
+    wait_until(lambda: "[barca] resuming 1 queued run" in second.stderr, "the resume")
+    (project / "release-one").touch()
+    assert second.finished(one_id)["run"]["status"] == "success"
+    assert status(second, long_id) == "interrupted"
+    assert (started(project, "long"), started(project, "one")) == (1, 1)
+
+
+def test_a_server_started_after_the_lock_was_deleted_leaves_the_live_holders_queue(project, serve):
+    """No server waits: the next one started creates the lock and takes it as it starts.
+    The holder's rows say whose they are, and it is alive."""
+    first = serve("--no-schedule")
+    long_id = first.submit("long")["run_id"]
+    wait_until(lambda: started(project, "long") == 1, "the long step to start")
+    one_id = first.submit("one")["run_id"]
+    (project / ".barca" / "serve.lock").unlink()
+
+    second = serve("--no-schedule", same_port=False)
+    log = second.stderr
+    assert REPLACED in log, log
+    assert "was interrupted" not in log and "resuming" not in log and SOCKET not in log, log
+    assert status(first, long_id) == "running"
+    assert [r["run_id"] for r in queue(first)["queued"]] == [one_id]
+    # The holder's socket is still the project's.
+    done = barca(project, "queue", "--json", env=_env())
+    assert done.returncode == 0, done.stderr
+    assert [r["run_id"] for r in json.loads(done.stdout)["queued"]] == [one_id]
+
+    first.kill()
+    wait_until(lambda: TOOK_OVER in second.stderr, "the second server to take over", timeout=20)
+    (project / "release-one").touch()
+    assert second.finished(one_id)["run"]["status"] == "success"
+    assert (started(project, "long"), started(project, "one")) == (1, 1)
+
+
+def test_the_server_that_takes_over_opens_the_project_socket(project, serve):
+    """`barca queue`, `barca queue pause` and `barca cancel` in the project find the server
+    that took over, and still do once the first one is started again beside it."""
+    first = serve("--no-schedule")
+    second = serve("--no-schedule", same_port=False)
+    assert SOCKET in first.stderr and SOCKET not in second.stderr
+    long_id = second.submit("long")["run_id"]
+    wait_until(lambda: started(project, "long") == 1, "the long step to start")
+    first.kill()
+    wait_until(lambda: TOOK_OVER in second.stderr, "the second server to take over", timeout=20)
+    wait_until(lambda: SOCKET in second.stderr, "the socket to open")
+
+    def in_project(*args: str) -> dict:
+        done = barca(project, *args, "--json", env=_env())
+        assert done.returncode == 0, (args, done.stderr)
+        return json.loads(done.stdout)
+
+    assert [r["run_id"] for r in in_project("queue")["running"]] == [long_id]
+    again = serve("--no-schedule")
+    assert "another server holds this environment" in again.stderr, again.stderr
+    assert SOCKET not in again.stderr
+    assert [r["run_id"] for r in in_project("queue")["running"]] == [long_id]
+    assert in_project("queue", "pause")["paused"] is True
+    assert queue(second)["paused"] is True
+    assert in_project("queue", "resume")["paused"] is False
+    done = barca(project, "cancel", long_id, env=_env())
+    assert done.returncode == 0, done.stderr
+    assert second.finished(long_id)["run"]["status"] == "cancelled"
+    # It is the second server's own socket, removed when it stops.
+    second.stop()
+    assert not (project / ".barca" / "serve.sock").exists()
+
+
+def test_a_server_started_beside_a_paused_holder_starts_paused(project, serve):
+    """The pause is one recorded value for the project: a server beside the holder reads it
+    as it starts and while it waits, so its own runs wait too, until the queue is resumed."""
+    first = serve("--no-schedule")
+    assert first.request("POST", "/queue/pause")[0] == 200
+    second = serve("--no-schedule", same_port=False)
+    assert "[barca] the run queue is paused (since" in second.stderr, second.stderr
+    assert queue(second)["paused"] is True
+    one_id = second.submit("one")["run_id"]
+    time.sleep(TWO_TRIES)
+    assert status(second, one_id) == "pending" and started(project, "one") == 0
+
+    assert first.request("POST", "/queue/resume")[0] == 200
+    wait_until(lambda: queue(second)["paused"] is False, "the second server to resume")
+    wait_until(lambda: started(project, "one") == 1, "its run to start")
+    (project / "release-one").touch()
+    assert second.finished(one_id)["run"]["status"] == "success"
+
+
+def test_a_pause_on_either_server_is_the_projects_and_outlasts_a_takeover(project, serve):
+    """Paused through the server beside the holder: the holder holds its runs back as well,
+    and the server that takes over stays paused until the queue is resumed."""
+    first = serve("--no-schedule")
+    second = serve("--no-schedule", same_port=False)
+    assert second.request("POST", "/queue/pause")[0] == 200
+    wait_until(lambda: queue(first)["paused"] is True, "the holder to read the pause")
+    # Pausing a paused queue changes nothing, on either server.
+    assert first.request("POST", "/queue/pause")[1]["paused_at"] == queue(second)["paused_at"]
+    one_id = first.submit("one")["run_id"]
+    long_id = second.submit("long")["run_id"]
+    first.kill()
+
+    wait_until(lambda: TOOK_OVER in second.stderr, "the second server to take over", timeout=20)
+    wait_until(lambda: "[barca] resuming 1 queued run" in second.stderr, "the resume")
+    time.sleep(TWO_TRIES)
+    view = queue(second)
+    assert view["paused"] is True and view["running"] == [], view
+    assert sorted(r["run_id"] for r in view["queued"]) == sorted([long_id, one_id]), view
+    assert (started(project, "long"), started(project, "one")) == (0, 0)
+
+    for name in ("long", "one"):
+        (project / f"release-{name}").touch()
+    assert second.request("POST", "/queue/resume")[0] == 200
+    for run_id in (long_id, one_id):
+        assert second.finished(run_id)["run"]["status"] == "success"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens a file of any mode")
+def test_a_lock_that_becomes_unreadable_while_a_server_waits_is_reported_once(project, serve):
+    first = serve("--no-schedule")
+    one_id = first.submit("one")["run_id"]
+    wait_until(lambda: started(project, "one") == 1, "the step to start")
+    second = serve("--no-schedule", same_port=False)
+    lock = project / ".barca" / "serve.lock"
+    lock.chmod(0o000)
+    try:
+        warning = "[barca] warning: could not take .barca/serve.lock ("
+        wait_until(lambda: warning in second.stderr, "the warning", timeout=20)
+        time.sleep(TWO_TRIES)
+        log = second.stderr
+        assert log.count(warning) == 1 and "Trying again every 2 s" in log, log
+        assert TOOK_OVER not in log and "was interrupted" not in log, log
+    finally:
+        lock.chmod(0o644)
+    first.kill()
+    wait_until(lambda: TOOK_OVER in second.stderr, "the second server to take over", timeout=20)
+    assert status(second, one_id) == "interrupted"

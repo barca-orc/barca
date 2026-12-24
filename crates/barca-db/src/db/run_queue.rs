@@ -61,6 +61,21 @@ pub async fn set_spec(conn: &Connection, run_id: &str, spec: &str) -> Result<u64
     .await
 }
 
+/// Replace the description of `run_id` with `spec` when it still is `was`: how a server takes
+/// a row another server accepted, so two that try take it once.
+pub async fn replace_spec(
+    conn: &Connection,
+    run_id: &str,
+    was: &str,
+    spec: &str,
+) -> Result<u64, libsql::Error> {
+    conn.execute(
+        "UPDATE run_queue SET spec = ?3 WHERE run_id = ?1 AND spec = ?2",
+        [run_id, was, spec],
+    )
+    .await
+}
+
 /// Set the `server_state` entry `key` to `value`.
 pub async fn set_state(conn: &Connection, key: &str, value: &str) -> Result<u64, libsql::Error> {
     conn.execute(
