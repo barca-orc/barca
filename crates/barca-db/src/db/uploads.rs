@@ -163,3 +163,29 @@ pub(crate) async fn claim(
     )
     .await
 }
+
+/// `run` gives back the upload of `store_path` it took ([`claim`]) and has not tried: the
+/// row, if it is still that run's (`in_flight`), says again what it said before the claim
+/// (`was_run`, `was_error`) and is the next command's to take. No attempt is counted.
+pub(crate) async fn give_back(
+    conn: &Connection,
+    store_path: &str,
+    run: &str,
+    in_flight: &str,
+    was_run: Option<&str>,
+    was_error: Option<&str>,
+) -> Result<u64, libsql::Error> {
+    let text = |v: Option<&str>| v.map_or(Value::Null, |v| Value::Text(v.to_string()));
+    conn.execute(
+        "UPDATE pending_uploads SET run_id = ?4, error = ?5, updated_at = datetime('now') \
+         WHERE store_path = ?1 AND run_id = ?2 AND error = ?3",
+        [
+            Value::Text(store_path.to_string()),
+            Value::Text(run.to_string()),
+            Value::Text(in_flight.to_string()),
+            text(was_run),
+            text(was_error),
+        ],
+    )
+    .await
+}

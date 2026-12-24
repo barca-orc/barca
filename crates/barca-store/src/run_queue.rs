@@ -277,6 +277,18 @@ pub async fn requeue(db_path: &str, run_id: &str, spec: Option<&str>) -> Result<
     .await
 }
 
+/// Take the row of `run_id` for the server that `spec` names, when its description still is
+/// `was`. `false` when it is not (another server took the row, or it left the queue): the
+/// caller then leaves the run alone.
+pub async fn claim(db_path: &str, run_id: &str, was: &str, spec: &str) -> Result<bool, BarcaError> {
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    let changed = db::run_queue::replace_spec(&conn, run_id, was, spec)
+        .await
+        .map_err(failed("taking a run over"))?;
+    Ok(changed == 1)
+}
+
 /// The predecessor's queue ownership is authoritative even when its host/PID cannot be
 /// checked here. Never overwrite a completed outcome. Remove the queue row atomically.
 pub async fn interrupt_predecessor(db_path: &str, run_id: &str) -> Result<(), BarcaError> {
@@ -663,6 +675,26 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(db::get_logs(&path, "r").await.unwrap()[0].line, "evidence");
+    }
+
+    #[tokio::test]
+    async fn a_row_is_taken_once_by_whoever_still_sees_its_description() {
+        let (_dir, path) = fresh().await;
+        push(&path, "r", "accepted by a", "t").await.unwrap();
+        assert!(
+            claim(&path, "r", "accepted by a", "taken by b")
+                .await
+                .unwrap()
+        );
+        // A second server that read the row before the first took it.
+        assert!(
+            !claim(&path, "r", "accepted by a", "taken by c")
+                .await
+                .unwrap()
+        );
+        assert_eq!(list(&path).await.unwrap()[0].spec, "taken by b");
+        // A row that left the queue.
+        assert!(!claim(&path, "gone", "x", "y").await.unwrap());
     }
 
     #[tokio::test]

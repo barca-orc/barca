@@ -366,7 +366,9 @@ The server announces itself with a Unix socket beside the environment's metadata
 `.barca/envs/<env>/serve.sock`), on which it serves the same HTTP API as on its TCP address
 ([OpenAPI](../interfaces/server-api.openapi.yaml), `x-project-socket`). Only the server that
 holds the environment's `serve.lock` opens it: a second server on the same environment (a
-read-only one beside a writer) serves on TCP only. The socket is removed when the server exits.
+read-only one beside a writer) serves on TCP only. A writing server that takes the environment
+over when the holder exits ([operations](operations.md)) opens it then, replacing the one the
+holder left. The socket is removed when the server exits.
 Access is by file permission and needs no token ([authentication](server-authentication.md)).
 A path too long for a Unix socket (107 bytes on Linux, 103 on macOS and the BSDs) leaves the
 server without a socket: it says so in a warning at startup and serves on TCP only.
