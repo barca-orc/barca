@@ -73,21 +73,34 @@ source:
   (`import sys as s`), or `from sys import modules`;
 - `builtins` or `sys` reached under another name. The module is one of them when an import
   in `shared` binds the name (`import builtins as b`, `from os import sys as s`), or as
-  `sys` on a name `os` or `importlib` is imported as (`os.sys`). What counts:
+  `sys` on a name `os` or `importlib` is imported as (`os.sys`), or on `os.path` or
+  `importlib.util` imported by name (`from os import path`; `path.sys`). What counts:
   - `eval` or `modules` as an attribute of it (`b.eval`, `s.modules`, `os.sys.modules`);
   - the module bound to another name: as the value of an assignment or a walrus, alone or
-    in a list, tuple, set, dict or conditional expression, as what a `for` or a
-    comprehension iterates over, or as a parameter's default (`B = builtins`, `s = os.sys`,
-    `for s in [sys]`, `def f(s=sys)`). barca does not follow the name;
+    in a list, tuple, set, dict, conditional or `or` / `and` expression, as what a `for`
+    or a comprehension iterates over, as a parameter's default, as what
+    `with nullcontext(...) as` hands back, or as the subject of a `match` with a case that
+    captures (`B = builtins`, `s = os.sys`, `for s in [sys]`, `def f(s=sys)`,
+    `mods = {"sys": sys}`, `x or sys`, `with contextlib.nullcontext(sys) as s`,
+    `match sys:` / `case s:`). barca does not follow the name, so this counts in a module
+    that never rebinds anything. Move the star import above the import from barca in the
+    file that has it (one line), or do not bind the module (`sys.stderr` where it is used);
   - `getattr` of it with a string literal: `"modules"` for `sys`; `"eval"`, `"exec"`,
-    `"__import__"`, `"globals"`, `"locals"`, `"vars"`, `"setattr"`, `"delattr"` or
-    `"__dict__"` for `builtins` (`getattr(builtins, "exec")`);
+    `"globals"`, `"locals"`, `"vars"`, `"setattr"`, `"delattr"` or `"__dict__"` for
+    `builtins` (`getattr(builtins, "exec")`);
 - a dynamic import of `builtins`, `sys` or the module itself: `__import__`, a name
-  `import_module` or `__import__` is imported as, or an attribute of either name
-  (`importlib.import_module`), called with a string literal that names `builtins` or `sys`
-  as the module, or as `package=` of a relative name
+  `import_module` or `__import__` is imported as, an attribute of either name
+  (`importlib.import_module`), or `getattr` of anything with either name as a string
+  literal (`getattr(builtins, "__import__")`), called with a string literal that names
+  `builtins` or `sys` as the module, or as `package=` of a relative name
   (`importlib.import_module(".", package="sys")`), or called with `__name__`
-  (`importlib.import_module(__name__)`);
+  (`importlib.import_module(__name__)`). One use of a call with the literal `"sys"` or
+  `"builtins"` does not count: an attribute taken from it at once that would be read on
+  the module's own name (`__import__("sys").stdout.write(...)` is `sys.stdout.write(...)`,
+  `importlib.import_module("sys").platform` is `sys.platform`). The call bound to a name,
+  passed on, subscripted or left as a statement counts, and so does `.modules` on `sys`
+  or `.eval`, `.exec` and the other names above on `builtins`
+  (`__import__("builtins").eval(...)`);
 - the string `"__all__"`.
 
 What does not count, and loads as it did up to 0.63.7:
@@ -95,9 +108,13 @@ What does not count, and loads as it did up to 0.63.7:
 - a method `eval` or an attribute `modules` of another object (`model.eval()`,
   `model.modules()`), and `sys.argv`, `builtins.len` or any other attribute of the two;
 - `getattr` or `hasattr` of `sys` or `builtins` with any other string literal
-  (`getattr(sys, "frozen", False)`, `hasattr(sys, "ps1")`), and `hasattr` with any name;
+  (`getattr(sys, "frozen", False)`, `hasattr(sys, "ps1")`,
+  `getattr(builtins, "__import__")`, which is `builtins.__import__`), and `hasattr` with
+  any name;
 - the module passed as an argument or compared (`mock.patch.object(sys, "argv", [])`,
-  `mock.patch.object(builtins, "open")`, `print(sys)`, `type(sys)`, `if sys is not None`);
+  `mock.patch.object(builtins, "open")`, `print(sys)`, `type(sys)`, `if sys is not None`),
+  also to a context manager other than `nullcontext`
+  (`with mock.patch.object(sys, "argv", []) as m`), and `match sys.platform:`;
 - a name `sys` or `builtins` that no import in `shared` binds (`sys = control.tf(...)`), a
   parameter of that name, and an attribute of that name on anything but `os` or `importlib`
   (`cfg.sys`);
@@ -125,21 +142,36 @@ those functions are nodes; with `import barca` in `common.py`, so are functions 
 
 When `common.py` is a project module barca does not read (one of the constructs above, or a
 syntax error), a node decorator (`@asset`, `@sensor`, `@task`, bare or called) written with
-a name that the file itself never binds is an error, exit 2: only the star import can bind the name, and barca cannot tell
-what it binds. The error names the file and the line of the use, the star import's line,
-and `common.py` with the construct and its line
+a name that the file itself never binds is an error, exit 2, in a file barca reads: only
+the star import can bind the name, and barca cannot tell what it binds. The error names
+the file and the line of the use, the star import's line, and `common.py` with the
+construct and its line
 (`... this file does not import `asset`, only `from common import *` (line 1) can bind it,
 and barca cannot read what it binds: common.py (line 3) uses `globals``). Import the name
-from barca in the file, below the star import. Up to 0.63.7 such a file listed no nodes,
-`barca plan` gave an empty plan and `barca get` reported success with no steps, without a
-message. A file is read as before, without its decorated functions and without a message,
-when `common.py` binds the name at its top level to something of its own (`def asset`,
-`from invoke import task`), when the file also has a star import of an installed or
-missing module (which may bind anything), and when it has no such decorator. A helper the
-file never binds (`partitions(...)`, `collect`, `Schedule`, `parallel()`) is not reported:
-in a file that imports its decorator from barca and takes the helper from a star import
-barca does not read, the helper is read as the module's own (an asset without its
-partitions), as up to 0.63.7.
+from barca in the file, below the star import. Up to 0.63.7 such a file, named on the
+command line, listed no nodes, `barca plan <file>` gave an empty plan and `barca get <file>`
+reported success with no steps, without a message.
+
+barca reads a file that is named on the command line (`barca list pipeline.py`), and in a
+walk (`barca list`, `barca list .`, `barca plan`, `barca status` or `barca serve` with no
+file) only a file with a line that starts `from barca` or `import barca`
+([Discovery](/reference/discovery/)). So a file whose only way to barca's names is a star import is
+never read by a walk, whether `common.py` is read or not: its nodes are not listed and
+nothing is reported, exit 0. Name the file, or give it an import line of its own
+(`from barca import asset`).
+
+A file is read as before, without its decorated functions and without a message, when
+`common.py` binds the name to something of its own, by a statement at its top level or
+inside a `try` (with its `except`, `else` and `finally`), an `if` or a `with` there, and no
+such statement binds barca's (`def asset`, `from invoke import task`, or
+`try: from invoke import task` / `except ImportError: task = None`); when the file also
+has a star import of an installed or missing module (which may bind anything); and when it
+has no such decorator. A helper the file never binds (`partitions(...)`, `collect`,
+`Schedule`, `parallel()`) is not reported: in a file that imports its decorator from barca
+and takes the helper from a star import barca does not read, the helper is read as the
+module's own, as up to 0.63.7. For `partitions(...)` that is an asset planned as one step
+without its partitions, with exit 0 and no message; import the helper from barca in the
+file.
 
 What the star import does to a name imported from barca depends on how `shared` binds it:
 
@@ -197,13 +229,15 @@ module that imports itself by name and sets an attribute (`import shared` then
 `shared.task = ...`, or `importlib.import_module("shared").task = ...`); a dynamic import
 whose module name is not a string literal (`name = "sys"` then
 `importlib.import_module(name)`), and `getattr(builtins, name)` with a name that is not
-one; `builtins` or `sys` passed as an argument to a function that uses it
-(`def f(s): s.modules[...]` then `f(sys)`) or returned from one; `sys` as an attribute of
-a module other than `os` or `importlib` (`logging.sys.modules`); an import in a class body
-used through the class (`class K: import sys as s` then `K.s.modules[...]`); `builtins`,
-`sys` or `import_module` fetched by a string (`getattr(os, "sys")`, `getattr(importlib,
-"import_module")`, `b.__getattribute__("exec")`, `operator.attrgetter`,
-`pkgutil.resolve_name("sys")`); a function's `__globals__` (`f.__globals__["task"] = ...`);
+one; the function that imports bound to a name and called (`load = importlib.import_module`
+then `load("sys")`); `builtins` or `sys` passed as an argument to a function that uses it
+(`def f(s): s.modules[...]` then `f(sys)`) or returned from one; the module in a list or
+tuple that is subscripted without being bound (`[sys][0].modules[...]`); `sys` as an
+attribute of a module other than `os` or `importlib` (`logging.sys.modules`); an import in
+a class body used through the class (`class K: import sys as s` then
+`K.s.modules[...]`); `builtins` or `sys` fetched by a string (`getattr(os, "sys")`,
+`b.__getattribute__("exec")`, `operator.attrgetter`, `pkgutil.resolve_name("sys")`); a
+function's `__globals__` (`f.__globals__["task"] = ...`);
 a frame's `f_globals` (`sys._getframe()`, `inspect.currentframe()`). A name the module binds to barca's own export other
 than by importing it from barca is read as the module's own, although Python keeps barca's:
 `import barca` then `task = barca.task`; `from barca import task as t` then `task = t`;
