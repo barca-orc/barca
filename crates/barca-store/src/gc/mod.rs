@@ -924,6 +924,8 @@ fn outside_kind(barca: &Path, path: &Path) -> Held {
         Some(rest) if rest.contains(".reset-") || rest.contains(".pre-restore") => Held::DbCopies,
         Some(_) => Held::Metadata,
         None if name == "serve.lock" || name == "serve.sock" => Held::Metadata,
+        // A writing server's own lock (`servers/<pid>.<ms>.lock`), beside `serve.lock`.
+        None if rel.parent().is_some_and(|p| p == Path::new("servers")) => Held::Metadata,
         None => Held::Other,
     }
 }
