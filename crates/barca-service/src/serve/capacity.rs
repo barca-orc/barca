@@ -516,13 +516,15 @@ impl SharedCapacity {
         self.source
     }
 
-    /// What a step of `weight` counts for: at least 1, at most the whole capacity.
+    /// What a step of `weight` counts for: at least 1, at most the whole capacity. A sensor
+    /// that is not counted (#1160) has weight 0 and takes nothing.
     pub(crate) fn weight_of(&self, weight: u32) -> u32 {
-        // A sensor that is not counted (#1160) takes nothing.
-        if weight == 0 {
-            return 0;
-        }
-        weight.clamp(1, self.total)
+        // One `min` (`total` is at least 1), not a test for 0 and then `clamp(1, ..)`: that is
+        // the shape rustc 1.95 to 1.100.1 compile into a function declared never to return 0
+        // (`barca_engine::coordinator::effective_weight`, #1359), and `admit` tests this
+        // result for 0. It was compiled correctly here, where the upper bound is a field and
+        // not a `max(1)`; the one `min` does not depend on that.
+        weight.min(self.total)
     }
 
     /// A receiver that sees every change after which a waiting run may be admitted.

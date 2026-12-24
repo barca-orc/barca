@@ -320,7 +320,10 @@ doing nothing; 160 assets that each sleep 50 ms on 8 workers, where the busiest 
 not run more than 15% above the mean and a worker's time per step must stay within a quarter
 of the sleep;
 `benchmarks/incremental_dag/bench.py` at 5,000 keys for the coordinator's memory and CPU on
-warm one-key and unchanged runs, with that harness's own work-count assertions; and a
+three warm one-key and three unchanged runs, with that harness's own work-count assertions
+(the memory limit of this check and of the trivial one is on the lowest peak of a case's
+runs, with every run within 1 MiB above it: the highest of several runs is mostly the spread
+between runs of one binary, and failed one merge group in nine at random); and a
 generated DAG of unpartitioned assets run from scratch at 2,000 and at 20,000 nodes
 (`benchmarks/scale/generate.py dag`), where what the run loop looks at for each node that ends
 is counted and must stay under 10 per node, and the coordinator's CPU per node early in the
@@ -341,7 +344,11 @@ coordinator's peak memory must grow by less than 3.8 KiB for each step the large
 more of, and the size check and the pack pass after the larger run must each hold at most
 20,000 rows of the metadata database at once, where holding every row is 100,001 (#655). A
 check over
-budget is measured once more from scratch and fails the job only if it fails again. Run it
+budget is measured once more from scratch and fails the job only if it fails again, and then
+says which measure was over which limit in an `::error::` annotation and at the top of the
+job summary, so `gh api repos/barca-orc/barca/check-runs/<id>/annotations` (or the check
+run's `output.summary`) shows it without the job's log. A Rust test that fails in
+`rust-tests` is reported the same way, with its output (`scripts/ci-rust-failures.py`). Run it
 locally with `BARCA_BIN=.venv/bin/barca python3 scripts/perf-gate.py`; on a loaded machine
 the wall-time check can fail without a regression. The modules a worker imports to start are
 a list in `python/tests/test_worker_startup.py` (in the quick subset): a new one fails the

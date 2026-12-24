@@ -64,13 +64,13 @@ about half a minute and the cold one about a quarter. The reference measurements
 | --- | --- | --- |
 | Trivial pipeline (`benchmarks/trivial`, `get --refresh-all`), median wall of 15 runs | <100 ms (150 until #1253) | 34.9-42.2 ms over three runs of the gate; 46.0-47.9 ms with the worker imports of 0.55.0; 53-55 ms on the CI runner at 0.55.0 |
 | Same, median coordinator CPU | <25 ms (50, the [resources](resources.md) ordinary-overhead target, until #1253) | 8.4-10.8 ms; 9.1 ms on the CI runner; 16.8 ms at worst on the reference machine with its CPUs shared |
-| Same, coordinator peak in every run | <19,531 KiB ([resources](resources.md) simple coordination) | 16,884-17,352 KiB (16.5-16.9 MiB) over 90 runs (2026-12-03) |
+| Same, coordinator peak: the lowest of the 15 runs, and every run (the memory limit, below) | lowest <19,531 KiB ([resources](resources.md) simple coordination); every run <20,555 KiB | 16,884-17,352 KiB (16.5-16.9 MiB) over 90 runs (2026-12-03) |
 | Worker start: CPU time of the worker's Python importing `barca._worker` over that of the same Python doing nothing (`python -c pass`), medians of 25 taken in turn | ratio <4.7 | 3.75-4.00 over seven runs (3.97-4.06 on Python 3.12); 5.38-5.91 (5.32-5.58) with the imports of 0.39.6 and 0.48.0 put back |
 | The modules a worker imports to start (`python/tests/test_worker_startup.py`, in the quick Python subset of every merge, not this script) | none outside its list of 49 standard-library names | 42 to 44 of them on Python 3.12, 3.13 and 3.14; 18 more with the imports of 0.55.0 (Python 3.14) |
 | Fan-out: 160 unpartitioned assets that sleep 50 ms, 8 workers, the worst of two runs after one that records their cost: steps run by the busiest worker over the mean | <1.15 | 1.00-1.05 (20 or 21 steps of 160) in every run; 1.35 (27 steps) on 0.46.3 to 0.55.0 |
 | Same runs, the backstop: first dispatch to last completion, times the workers, over the steps (what a worker spends per step), over the sleep | <1.25 | 1.03-1.08 (51.3-54.1 ms a step); 1.39-1.41 (69.3-70.4 ms) on 0.55.0 |
 | Same runs, coordinator CPU per step, the run's fixed cost included | <800 us | 283-337 us |
-| `incremental_dag/bench.py`, 5,000 keys, every warm one-key and unchanged run: coordinator peak | <19,531 KiB | 17,424-18,324 KiB (17.0-17.9 MiB) over 24 runs |
+| `incremental_dag/bench.py`, 5,000 keys, three warm one-key runs and three unchanged runs: coordinator peak, the lowest of each of the two cases, and every run | lowest <19,531 KiB; every run <20,555 KiB | 17,424-18,324 KiB (17.0-17.9 MiB) over 24 runs |
 | Same, coordinator CPU | <40 ms | 15.4-17.4 ms |
 | Long-lived database: 300 partition keys, each with 200 times its history (60k rows, a seventh of the copies failed), every key missed: median plan-reasons lookup of 3 runs (`BARCA_TRACE_TIMING`'s `plan reasons so far`) | <25 ms | 1.8-2.7 ms (76-87 ms before #1009) |
 | Unpartitioned DAG from scratch (`benchmarks/scale/generate.py dag`, layers of 50 assets that do no work), 4 workers, 2,000 and 20,000 nodes: what the run loop looked at to follow its nodes, per node read (`BARCA_TRACE_TIMING`'s `run_loop_work`) | <10 in both runs | 4.98 and 5.00 in every run (2026-12-04; the count does not depend on the machine); 155 at 300 nodes and 2,505 at 5,000 with one of the walks of #1237 put back |
@@ -95,6 +95,20 @@ alone, when the peak of the warm one-key run on the CI runner had grown from 18,
 0.53.0 to 19,168-19,804 KiB and the check failed at random; with the time zone tables gone
 (#1231) the same build measures 1.7 MB less, and the worst of the runs above is 1,207 KiB
 under the limit, against a spread of 900 KiB between runs of one binary.
+
+Since #1360 the limit is on the lowest peak of a case's runs, with every run under the limit
+plus 1,024 KiB of spread. It was on every run, and the highest of several runs of one binary
+is mostly that spread: over the merge groups of 2026-12-04 to 2026-12-24 the highest warm
+peak of the `incremental` check on the CI runner was 16,392 to 19,456 KiB in the 75
+measurements that passed and 19,644 to 20,340 KiB in the 10 merge groups that failed twice
+(of 85: one in nine, five of them one pull request queued five times in an hour). The lowest of a case's runs moves when what the run needs moves. This is
+a weaker statement than the [resources](resources.md) target, which is of every run: single
+runs on the CI runner are over 20,000,000 bytes (19,531 KiB) now, by up to about 800 KiB,
+and the gate no longer fails on them. The margin of the lowest run on the CI runner is not
+measured (the runs' rows were not kept; the job summary carries each case's peaks from this
+change on), and the highest run of a group that passed was 75 KiB under the limit, so the
+margin the paragraph above describes is used up: the next few hundred KiB of code fail the
+gate for a reason, and the remedy is the one of #1231, not a higher limit.
 
 The peak is not the coordinator's heap, which is 640 KiB on the trivial pipeline. It is the
 binary's own pages (`/proc/<pid>/smaps` at exit, medians, [results](../../benchmarks/RESULTS.md)):

@@ -24,6 +24,13 @@
 #               tier does. cargo nextest run --workspace -E <filter> + doc tests when
 #               cargo-nextest is installed, else cargo test -p <crate> ... (every test of a
 #               crate with a selected test)                                   [CI: rust-tests]
+#   types       ui/scripts/regen-types.sh, when a crate that exports the UI's wire types, the
+#               generated files or the script changed (the same rule as CI, from
+#               scripts/ci-rust-tests.py; always with --rust-all): the files it writes in
+#               ui/src/lib/generated must be the ones that were there. It leaves the
+#               regenerated files in place when they differ: review and commit them. About
+#               3 min the first time in a tree (the crates are built again with their `ts`
+#               feature), under 30 s after                                    [CI: rust-tests]
 #   leftovers   no crates/*/.barca: a Rust test that creates one ran in the source tree
 #               instead of a temporary directory (with cargo-test)            [local only]
 #   build       maturin develop --profile fast into the venv (the release optimization level
@@ -38,10 +45,9 @@
 #               or the manual changed                                         [CI: python (fast)]
 #
 # Not run here: CI's merge tier also runs `perf` (scripts/perf-gate.py, the performance
-# budgets; the prek pre-push hook runs benchmarks/perf/profile.py) and checks the UI's generated
-# types against Rust (ui/scripts/regen-types.sh). CI's full tier (a release) adds
-# tests/integration/*.sh, the benchmark smoke tests, the UI checks, the whole Python suite in
-# shards, the duckdb 1.x pass and the object-store emulator tests (they skip without
+# budgets; the prek pre-push hook runs benchmarks/perf/profile.py). CI's full tier (a release)
+# adds tests/integration/*.sh, the benchmark smoke tests, the UI checks, the whole Python suite
+# in shards, the duckdb 1.x pass and the object-store emulator tests (they skip without
 # BARCA_TEST_*). The minute checkpoint test runs when picked (unset
 # BARCA_TEST_MINUTE_CHECKPOINT); it takes 2 min. Set BARCA_POOL_SIZE=2 to reproduce CI-only
 # worker-pool failures.
@@ -59,7 +65,7 @@ while [ $# -gt 0 ]; do
         --python-all) PYTHON_MODE=all; shift ;;
         --no-python) PYTHON_MODE=none; shift ;;
         --rust-all) RUST_MODE=all; shift ;;
-        -h|--help) sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -131,7 +137,7 @@ step clippy cargo clippy --workspace --all-targets -- -D warnings
 
 # The Rust tests the change can affect, shared with CI's merge tier. Anything but a complete
 # answer from the script (it failed, python3 is missing) leaves the whole workspace selected.
-RUST_TESTS=all RUST_FILTER="" RUST_PACKAGES=--workspace RUST_DOC=--workspace
+RUST_TESTS=all RUST_FILTER="" RUST_PACKAGES=--workspace RUST_DOC=--workspace RUST_TYPES=true
 if [ "$RUST_MODE" = selected ]; then
     SELECTION=$(python3 scripts/ci-rust-tests.py --files-from - <<<"$CHANGED") || SELECTION=""
     if [ "$(grep -c '^rust_' <<<"$SELECTION")" -eq 5 ]; then
@@ -141,6 +147,7 @@ if [ "$RUST_MODE" = selected ]; then
                 rust_filter) RUST_FILTER=$value ;;
                 rust_packages) RUST_PACKAGES=$value ;;
                 rust_doc) RUST_DOC=$value ;;
+                rust_types) RUST_TYPES=$value ;;
             esac
         done <<<"$SELECTION"
     else
@@ -166,6 +173,26 @@ elif cargo nextest --version >/dev/null 2>&1; then
 else
     # shellcheck disable=SC2086
     step cargo-test cargo test $RUST_PACKAGES --no-fail-fast
+fi
+
+# The UI's wire types are generated from Rust (ui/ARCHITECTURE.md). CI's merge tier
+# regenerates them and fails on any difference from what is committed; a pull request's own
+# run does not, so stale files were first seen in the merge queue (#1360). Here the comparison
+# is with the files as they were before the step, so uncommitted regenerated files pass.
+generated_types() {
+    local out=ui/src/lib/generated before
+    before=$(mktemp -d "$LOG_DIR/types.XXXXXX") || return 1
+    cp -R "$out/." "$before/" || return 1
+    bash ui/scripts/regen-types.sh || return 1
+    diff -r "$before" "$out" || {
+        echo "ui/src/lib/generated was not what ui/scripts/regen-types.sh writes: it is now; review and commit it"
+        return 1
+    }
+}
+if [ "$RUST_TYPES" = true ]; then
+    step types generated_types
+else
+    skip types "no crate that exports the UI's types changed; --rust-all checks them"
 fi
 
 # A Rust test runs in its crate's directory, and barca creates `.barca` in the working

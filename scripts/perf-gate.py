@@ -7,8 +7,8 @@ Nine checks, each a few seconds (`cold` about fifteen):
 
 trivial   benchmarks/trivial/barca/assets.py (one asset, no work), `barca get --refresh-all`,
           TRIVIAL_RUNS runs after three warm-ups. The median wall time must be under
-          TRIVIAL_MAX_MS, the median coordinator CPU under TRIVIAL_MAX_CPU_MS and every run's
-          coordinator peak memory under COORDINATOR_MAX_KIB.
+          TRIVIAL_MAX_MS, the median coordinator CPU under TRIVIAL_MAX_CPU_MS and the
+          coordinator's peak memory within the memory budget (below).
 worker_start
           what a worker does before its first step, which is most of the fixed cost of a run
           (#1253): the CPU time (user and system) of the worker's Python importing
@@ -31,9 +31,10 @@ fan_out   FAN_OUT_STEPS unpartitioned assets that each sleep FAN_OUT_SLEEP_MS, o
             the sleep;
           - the coordinator's CPU per step under FAN_OUT_MAX_CPU_US.
 incremental
-          benchmarks/incremental_dag/bench.py at INCREMENTAL_KEYS keys: warm one-key updates
-          and an unchanged run, with its own work-count assertions and the native budgets
-          COORDINATOR_MAX_KIB and INCREMENTAL_MAX_CPU_MS.
+          benchmarks/incremental_dag/bench.py at INCREMENTAL_KEYS keys: three warm one-key
+          updates and three unchanged runs, with its own work-count assertions, the
+          coordinator's CPU under INCREMENTAL_MAX_CPU_MS in every run and its peak memory
+          within the memory budget (below), each of the two cases on its own.
 history   a long-lived database: HISTORY_KEYS partition keys of one asset, each key's history
           copied to HISTORY_MULT times its rows with sqlite3 (every seventh copy a failure), then
           HISTORY_RUNS runs that each change the asset's code, so every key misses and is
@@ -110,9 +111,22 @@ cold      a cold run over many partition keys (#655): the pipeline of
             of the metadata database at once (`most rows held N` on their lines in
             BARCA_TRACE_TIMING's output), where holding every row is 2 * COLD_KEYS + 1.
 
+The memory budget of `trivial` and `incremental` (#1360): the lowest peak of a case's runs
+must be under COORDINATOR_MAX_KIB, and every run under COORDINATOR_MAX_KIB +
+COORDINATOR_SPREAD_KIB. The peak of one binary on one machine has a floor, what the run needs,
+and runs land up to about 900 KiB above it (the pages of the binary the kernel maps around
+each one a run touches, a second mode some 600 KiB up in a third of the runs). The highest of
+several runs, which the limit was on, is therefore mostly that spread: with the floor 300 to
+500 KiB under the limit it was over in about one measurement in three, and in both
+measurements of one merge group in nine. The lowest moves when what a run needs moves, which
+is what the limit is on; the second limit is for a run far above the others, which the lowest
+would not show.
+
 A check that fails is measured once more from scratch and fails the gate only if it fails
 again: a regression fails both times, a burst of load on a shared runner rarely does.
-Exit 0 when every check passes, 1 otherwise.
+Exit 0 when every check passes, 1 otherwise. A check that fails says which measure was over
+which limit: on stderr, in the job summary ($GITHUB_STEP_SUMMARY) and as an `::error::`
+annotation, which `gh api repos/<repo>/check-runs/<id>` and `.../annotations` show.
 """
 
 import importlib.util
@@ -153,6 +167,10 @@ TRIVIAL_MAX_CPU_MS = float(os.environ.get("TRIVIAL_MAX_CPU_MS", "25"))
 WORKER_START_RUNS = int(os.environ.get("WORKER_START_RUNS", "25"))
 WORKER_START_MAX_RATIO = float(os.environ.get("WORKER_START_MAX_RATIO", "4.7"))
 COORDINATOR_MAX_KIB = int(os.environ.get("COORDINATOR_MAX_KIB", "19531"))
+# - memory, every run: the limit above plus the spread between runs of one binary on one
+#   machine, 900 KiB on the reference machine and on the CI runner (performance.md), 940 KiB
+#   over 120 runs in a container (2026-12-24), as 1 MiB.
+COORDINATOR_SPREAD_KIB = int(os.environ.get("COORDINATOR_SPREAD_KIB", "1024"))
 INCREMENTAL_KEYS = os.environ.get("INCREMENTAL_KEYS", "5000")
 INCREMENTAL_MAX_CPU_MS = os.environ.get("INCREMENTAL_MAX_CPU_MS", "40")
 # - history: the reference machine's `fast` wheel takes 2-3 ms at 300 keys and 200x history,
@@ -283,6 +301,28 @@ def children_cpu_ms() -> float:
     return (used.ru_utime + used.ru_stime) * 1000
 
 
+def over(row: dict) -> list[str]:
+    """The measures of `row` that are not under the limit of the same name, one phrase each.
+
+    Only the limits whose name is a measure of the row: a check with other limits decides
+    them itself, and its row carries the figures.
+    """
+    found = []
+    for name, limit in row.get("limits", {}).items():
+        value = row.get(name)
+        if isinstance(value, list):
+            value = max((v for v in value if isinstance(v, (int, float))), default=None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= limit:
+            found.append(f"{name} {value:g} is not under {limit:g}")
+    return found
+
+
+def failure(row: dict) -> str:
+    """One line for a check that failed twice: what was over, or where to look."""
+    reasons = over(row) + [str(line) for line in row.get("error", [])]
+    return f"{row['check']}: " + ("; ".join(reasons) or "over budget, see its row")
+
+
 def trivial(binary: str) -> tuple[bool, dict]:
     with tempfile.TemporaryDirectory(prefix="barca-perf-trivial-") as directory:
         project = Path(directory)
@@ -314,19 +354,16 @@ def trivial(binary: str) -> tuple[bool, dict]:
         "wall_ms_median": round(statistics.median(walls), 1),
         "wall_ms_range": [round(min(walls), 1), round(max(walls), 1)],
         "coordinator_cpu_ms_median": round(statistics.median(cpus), 1),
+        "coordinator_peak_kib_min": min(peaks),
         "coordinator_peak_kib_max": max(peaks),
         "limits": {
             "wall_ms_median": TRIVIAL_MAX_MS,
             "coordinator_cpu_ms_median": TRIVIAL_MAX_CPU_MS,
-            "coordinator_peak_kib_max": COORDINATOR_MAX_KIB,
+            "coordinator_peak_kib_min": COORDINATOR_MAX_KIB,
+            "coordinator_peak_kib_max": COORDINATOR_MAX_KIB + COORDINATOR_SPREAD_KIB,
         },
     }
-    ok = (
-        row["wall_ms_median"] < TRIVIAL_MAX_MS
-        and row["coordinator_cpu_ms_median"] < TRIVIAL_MAX_CPU_MS
-        and row["coordinator_peak_kib_max"] < COORDINATOR_MAX_KIB
-    )
-    return ok, row
+    return not over(row), row
 
 
 def worker_start(binary: str) -> tuple[bool, dict]:
@@ -439,7 +476,10 @@ def incremental(binary: str) -> tuple[bool, dict]:
         BARCA_BIN=binary,
         KEYS=INCREMENTAL_KEYS,
         REPEATS="3",
-        COORDINATOR_MAX_KIB=str(COORDINATOR_MAX_KIB),
+        UNCHANGED_REPEATS="3",
+        # The harness fails on the first run over a limit, so the one it is given is the one
+        # every run must meet; the lowest peak of each case is compared below.
+        COORDINATOR_MAX_KIB=str(COORDINATOR_MAX_KIB + COORDINATOR_SPREAD_KIB),
         COORDINATOR_MAX_CPU_MS=INCREMENTAL_MAX_CPU_MS,
     )
     env.pop("BASELINE_BIN", None)
@@ -454,23 +494,30 @@ def incremental(binary: str) -> tuple[bool, dict]:
         text=True,
     )
     rows = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
-    warm = [r for r in rows if r["case"] in ("one_key", "unchanged")]
+    cases = ("one_key", "unchanged")
+    warm = [r for r in rows if r["case"] in cases]
+    peaks = {case: [r["coordinator_peak_kib"] for r in warm if r["case"] == case] for case in cases}
     row = {
         "check": "incremental",
         "keys": INCREMENTAL_KEYS,
         "seconds": round(time.perf_counter() - start, 1),
         "warm_runs": len(warm),
         "coordinator_cpu_ms_max": max((r["coordinator_cpu_ms"] or 0 for r in warm), default=None),
+        "coordinator_peak_kib": peaks,
+        # The case that needs the most: the highest of the two cases' lowest peaks.
+        "coordinator_peak_kib_min": max((min(of) for of in peaks.values() if of), default=None),
         "coordinator_peak_kib_max": max((r["coordinator_peak_kib"] for r in warm), default=None),
         "wall_s_max": max((r["seconds"] for r in warm), default=None),
         "limits": {
-            "coordinator_cpu_ms": float(INCREMENTAL_MAX_CPU_MS),
-            "coordinator_peak_kib": COORDINATOR_MAX_KIB,
+            "coordinator_cpu_ms_max": float(INCREMENTAL_MAX_CPU_MS),
+            "coordinator_peak_kib_min": COORDINATOR_MAX_KIB,
+            "coordinator_peak_kib_max": COORDINATOR_MAX_KIB + COORDINATOR_SPREAD_KIB,
         },
     }
     if done.returncode != 0:
         row["error"] = done.stderr.strip().splitlines()[-1:] or ["exit " + str(done.returncode)]
-    return done.returncode == 0, row
+    # A run the harness stopped at is the last of its rows, and the cases after it have none.
+    return done.returncode == 0 and all(peaks.values()) and not over(row), row
 
 
 HISTORY_SOURCE = """\
@@ -981,6 +1028,7 @@ def main() -> int:
     print(f"perf-gate: {version.strip()} at {binary}", file=sys.stderr)
     failed = False
     lines = []
+    failures = []
     for check in (
         trivial,
         worker_start,
@@ -1001,9 +1049,19 @@ def main() -> int:
             print(json.dumps(row), flush=True)
         failed |= not ok
         lines.append(f"{'pass' if ok else 'FAIL'} {json.dumps(row)}")
+        if not ok:
+            failures.append(failure(row)[:1000])
+            print(f"perf-gate: FAIL {failures[-1]}", file=sys.stderr)
+            if os.environ.get("GITHUB_ACTIONS"):
+                # An annotation on the job's check run: one line, `%` and newlines escaped.
+                message = failures[-1].replace("%", "%25").replace("\r", " ").replace("\n", " ")
+                print(f"::error title=perf-gate::{message}", flush=True)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as out:
-            out.write("### Performance budgets\n\n```\n" + "\n".join(lines) + "\n```\n")
+            out.write("### Performance budgets\n\n")
+            # First, so that it is in the part of the summary a check run's output keeps.
+            out.writelines(f"- FAIL {line}\n" for line in failures)
+            out.write("\n```\n" + "\n".join(lines) + "\n```\n")
     print("perf-gate: " + ("FAIL" if failed else "all budgets met"), file=sys.stderr)
     return 1 if failed else 0
 

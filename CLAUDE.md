@@ -274,7 +274,8 @@ changes `site/` or `CHANGELOG.md` redeploys barca.sh.
   prints the reason for each crate in the `changes` job. A Rust test that reads a file outside
   its crate must be listed in `READERS` (`scripts/test-ci-rust-tests.py` fails otherwise).
   `scripts/check-fast.sh` runs the same gates locally, with the same Rust selection
-  (`--rust-all` for the whole workspace), except `perf` and the generated types, and fails
+  (`--rust-all` for the whole workspace) and the generated types when a crate that exports
+  them changed (about 3 min the first time in a tree, under 30 s after), except `perf`, and fails
   with one line when the tree has no `.venv` to run the Python tests against. A release runs
   the full tier: everything, the whole Rust workspace included, with integration, the UI
   checks, the proxy tests, the Python shards, the object-store
