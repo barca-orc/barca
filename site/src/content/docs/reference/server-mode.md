@@ -310,10 +310,36 @@ results could not be uploaded to the store (their upload is pending, [Remote Sto
 held: it prints `[barca] warning: run <id> is not recorded on the server <url> yet: some of its
 results are not in the artifact store yet ...`, and its post is kept `unsynced` (`barca status`
 shows its results `not_in_ledger`) without being sent, since the server would refuse it. The
-next command that opens the store uploads the pending results first and then posts the run
-(`[barca] recorded run <id> on the server ...`), before it decides its own steps, which are
-then hits; other machines get hits from then on. A pending result whose local file is gone is
+next command that opens the store and plans a node of that run uploads all of the run's
+pending results first, also those of nodes it does not plan (the post is sent only when none
+is pending), and then posts the run (`[barca] recorded run <id> on the server ...`), before it
+decides its own steps, which are then hits; other machines get hits from then on. It waits
+for those uploads only, each attempt within `transfer_timeout`, and prints `[barca] still
+waiting for pending uploads to <store> (15s): ...` on the progress interval. Pending results
+of held runs none of whose nodes it plans are uploaded while its steps run (`barca docs
+remote`), and those runs are posted when it ends. A pending result whose local file is gone is
 dropped ([Remote Storage](/reference/remote-storage/)) and taken out of the post, and the rest of the run is posted.
+
+When another run alive on this machine holds pending results the command needs for that (it
+took them and is uploading them beside its steps), the command waits for that run's upload
+of those results, prints `[barca] waiting for pending uploads to <store>: 3 pending results
+this run needs, held by run <id> on this machine, which has 4 left to upload`, and its steps
+are then hits; it does not compute them again. That holds for commands started at the same
+moment: one takes the results and the others wait for it. The wait can last as long as that
+run's backlog, since it uploads in the order it took them. The command takes a result over
+when that run's upload of it fails or that run dies, and stops waiting when that run has
+settled nothing for `transfer_timeout` ([Remote Storage: When an upload fails after the steps succeeded](/reference/remote-storage/#when-an-upload-fails-after-the-steps-succeeded)).
+
+A held post names the digest of the copy its run computed. When a later run on this machine
+computed the same result again with other bytes (two `get noisy` while the store refused
+uploads, `noisy` returning a random number), the object that is uploaded is the later copy,
+and the server would refuse the earlier run's post each time it was sent (`the object at
+<path> has digest <a>, the post says <b>`). The step is taken out of that post instead:
+`[barca] run <id>: pipeline.py:noisy left out of its post to the server: it was computed again
+since with other bytes, and the store holds the later copy; nothing of that run is left to
+record`, and the later run's post records the result. A `--refresh` of a node whose earlier
+result is still pending takes that result out of its held post before the server is told of
+the refresh, so the earlier copy is not recorded after it.
 
 A server that is draining before it stops (SIGTERM, [Scheduling With Cron](/scheduling/)) refuses posts with
 `503`; the run stays `unsynced` here and the next command against the server sends it again.

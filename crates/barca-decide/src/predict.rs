@@ -722,12 +722,19 @@ async fn explain_dag_once(
     }
     let capacity = sizing_for(cfg, None).capacity;
     warn_over_capacity(&weights, capacity, sizing_for(cfg, None).capacity_source);
-    // Results of an earlier run still waiting for the store: the real run uploads them first.
+    // Results of an earlier run still waiting for the store that the real run would take
+    // and upload beside its steps: not the ones a run alive on this machine holds, and for
+    // a command that takes its targets' only (`get -o url`), those.
     let uploads = if cfg.remote_artifacts() {
-        barca_db::pending_uploads::report(
-            &barca_db::pending_uploads::list(&cfg.db_path).await?,
-            None,
-        )
+        let mut taken = barca_db::pending_uploads::retryable(&cfg.db_path, None).await?;
+        if cfg.returned_uploads_only {
+            taken.retain(|p| {
+                targets
+                    .iter()
+                    .any(|(_, id)| id == recover::base_of(&p.node_id))
+            });
+        }
+        barca_db::pending_uploads::report(&taken, None)
     } else {
         None
     };
@@ -777,6 +784,7 @@ async fn explain_dag_once(
             summary,
             warnings,
             uploads,
+            uploads_before_steps: cfg.returned_uploads_only,
             capacity,
             memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
             partition_selection: narrowing.as_ref().map(|n| n.report()),

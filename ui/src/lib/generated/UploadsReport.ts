@@ -3,7 +3,7 @@
 /**
  * What a run did not publish to the artifact store: the run JSON's `uploads` object, and the
  * dry run's. Every step succeeded; these results are recorded and kept on this machine, and
- * the next command that opens the store uploads them before its own work.
+ * the next command that opens the store uploads them beside its own work.
  */
 export type UploadsReport = {
 /**

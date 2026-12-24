@@ -4,8 +4,8 @@ use super::io::io_task;
 use super::launch::{Launching, fail_all};
 use super::{
     ArtifactLayout, Failed, Outcome, Pending, ReplyRx, Request, TransferFailure, TransferReport,
-    UploadNotice, UploadProgress, UploadProgressReader, UploadTally, local_path,
-    upload_snapshot_prefix,
+    UploadFailedNotice, UploadNotice, UploadProgress, UploadProgressReader, UploadTally,
+    local_path, upload_snapshot_prefix,
 };
 use barca_model::BarcaError;
 use barca_model::config::ResolvedConfig;
@@ -186,14 +186,15 @@ impl TransferClient {
     }
 
     fn send(&mut self, build: impl FnOnce(u64) -> TransferRequest) -> ReplyRx {
-        self.send_observed(build, None, None)
+        self.send_observed(build, None, None, None)
     }
 
     fn send_observed(
         &mut self,
         build: impl FnOnce(u64) -> TransferRequest,
         uploaded: Option<UploadNotice>,
-        tally: Option<Arc<UploadTally>>,
+        failed: Option<UploadFailedNotice>,
+        tally: Option<(Arc<UploadTally>, u64)>,
     ) -> ReplyRx {
         self.start_deferred();
         self.next_id += 1;
@@ -202,10 +203,15 @@ impl TransferClient {
             frame: build(self.next_id),
             reply: tx,
             uploaded,
+            failed,
             tally,
         };
         if let Err(mpsc::error::SendError(request)) = self.req_tx.send(request) {
-            if let Some(tally) = &request.tally {
+            if let Some((tally, queued_bytes)) = &request.tally {
+                tally
+                    .answered_bytes
+                    .fetch_add(*queued_bytes, Ordering::Relaxed);
+                tally.failed.fetch_add(1, Ordering::Relaxed);
                 tally.answered.fetch_add(1, Ordering::Relaxed);
             }
             let _ = request.reply.send(Err(Failed {
@@ -220,7 +226,22 @@ impl TransferClient {
     /// Queue an upload of a worker-reported local artifact. Returns its store
     /// location, or None when `local` is not under the local artifact dir.
     pub fn upload(&mut self, key: &str, local: &str) -> Option<String> {
-        self.queue_upload(key, local, local, None)
+        self.queue_upload(key, local, local, None, None, false)
+    }
+
+    /// Queue the upload of a result an earlier run left pending (#1323), from its reusable
+    /// local path. The helper sends it beside this run's transfers, never ahead of them
+    /// (`earlier` of [`TransferRequest::Put`]); [`Self::drain`] collects it with the run's
+    /// own. `uploaded` is told when the store confirmed it, `failed` when the helper answers
+    /// that the upload failed: the run gives the result back then, not when it ends.
+    pub fn upload_earlier(
+        &mut self,
+        key: &str,
+        local: &str,
+        uploaded: UploadNotice,
+        failed: UploadFailedNotice,
+    ) -> Option<String> {
+        self.queue_upload(key, local, local, Some(uploaded), Some(failed), true)
     }
 
     pub fn upload_confirmed(
@@ -230,7 +251,7 @@ impl TransferClient {
         source: &str,
         uploaded: UploadNotice,
     ) -> Option<String> {
-        self.queue_upload(key, local, source, Some(uploaded))
+        self.queue_upload(key, local, source, Some(uploaded), None, false)
     }
 
     fn queue_upload(
@@ -239,23 +260,29 @@ impl TransferClient {
         local: &str,
         source: &str,
         uploaded: Option<UploadNotice>,
+        failed: Option<UploadFailedNotice>,
+        earlier: bool,
     ) -> Option<String> {
         let store = self.layout.store_for(local)?;
         self.uploads_queued += 1;
-        self.queued_bytes += std::fs::metadata(source).map_or(0, |m| m.len());
-        let tally = Some(self.tally.clone());
+        let bytes = std::fs::metadata(source).map_or(0, |m| m.len());
+        self.queued_bytes += bytes;
+        let tally = Some((self.tally.clone(), bytes));
         let rx = self.send_observed(
             |id| TransferRequest::Put {
                 id,
                 local: source.to_string(),
                 remote: store.clone(),
+                earlier,
             },
             uploaded,
+            failed,
             tally,
         );
         self.uploads.push_back(Pending {
             key: key.to_string(),
             store: store.clone(),
+            bytes,
             rx,
         });
         Some(store)
@@ -286,6 +313,7 @@ impl TransferClient {
             Pending {
                 key: key.to_string(),
                 store: store.to_string(),
+                bytes: 0,
                 rx,
             },
         );
@@ -411,6 +439,35 @@ impl TransferClient {
         }
     }
 
+    /// Stop waiting for the uploads queued since the last drain whose key `leave` accepts and
+    /// that have no answer yet: [`Self::drain`] then waits for the others only. A run that
+    /// failed leaves an earlier run's results this way (#1323). The helper still has them and
+    /// may finish some before it is stopped; their `uploaded` notice still runs then. Returns
+    /// the keys left. The ones already answered stay, for `drain` to report.
+    pub fn leave_unanswered(&mut self, leave: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut left = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.uploads.len());
+        for mut p in std::mem::take(&mut self.uploads) {
+            if !leave(&p.key) {
+                kept.push_back(p);
+                continue;
+            }
+            match p.rx.try_recv() {
+                Ok(outcome) => self.settled.push((p.key, p.store, outcome)),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.settled
+                        .push((p.key, p.store, Err(Failed::helper_exited())));
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    self.queued_bytes = self.queued_bytes.saturating_sub(p.bytes);
+                    left.push(p.key);
+                }
+            }
+        }
+        self.uploads = kept;
+        left
+    }
+
     /// Await every upload queued since the last drain.
     ///
     /// Safe to drop midway (a cancelled run does): an upload leaves the queue only together
@@ -428,6 +485,8 @@ impl TransferClient {
             queued: 0,
             bytes: self.tally.bytes.load(Ordering::Relaxed),
             queued_bytes: self.queued_bytes,
+            answered_bytes: self.tally.answered_bytes.load(Ordering::Relaxed),
+            failed: self.tally.failed.load(Ordering::Relaxed),
         };
         let mut report = TransferReport::default();
         for (key, store, outcome) in self.settled.drain(..) {
@@ -460,6 +519,7 @@ impl TransferClient {
             frame: TransferRequest::Shutdown,
             reply: oneshot::channel().0,
             uploaded: None,
+            failed: None,
             tally: None,
         });
         if tokio::time::timeout(Duration::from_secs(30), child.wait())

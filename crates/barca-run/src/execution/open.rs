@@ -85,6 +85,7 @@ async fn open_state(
             .await?
         };
         if let Some(ledger) = barca_store::ledger::attached(cfg) {
+            super::workers::forget_refreshed(&db_path, &scope).await?;
             ledger
                 .invalidate_refresh(&barca_store::ledger::RefreshRequest {
                     run_id: run_id.to_string(),
@@ -100,6 +101,7 @@ async fn open_state(
                 .await?;
         }
         db::materializations::invalidate_refresh_scope(&db_path, run_id, *since, &scope).await?;
+        started.refresh_scope = scope;
     }
 
     // Measured-cost model: seed from persisted estimates so batch sizing is

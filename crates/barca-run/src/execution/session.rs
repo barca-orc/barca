@@ -60,6 +60,14 @@ pub(super) struct RunStart {
     pub(super) upload_snapshots: Option<UploadSnapshots>,
     /// Where this run's steps prepare their sinks for its publisher (`publisher`).
     pub(super) sink_staging: std::path::PathBuf,
+    /// The step ids whose earlier results this run's `--refresh` supersedes; empty for a run
+    /// that does not refresh.
+    pub(super) refresh_scope: Vec<String>,
+    /// With a server: the store locations of this machine's pending uploads when the run
+    /// asked the ledger for its cache hits. Another run may have uploaded one and posted its
+    /// run since, so a run that had any asks again once it has taken its own
+    /// ([`super::workers`]).
+    pub(super) pending_at_lookup: std::collections::HashSet<String>,
 }
 impl RunStart {
     pub(super) fn begin(request: &ExecuteRequest<'_>) -> Result<Self, BarcaError> {
@@ -109,6 +117,8 @@ impl RunStart {
             sink_staging: publisher::staging_dir(&run_id)
                 .map_err(|e| BarcaError::Other(format!("sink staging: {e}")))?,
             run_id,
+            refresh_scope: Vec::new(),
+            pending_at_lookup: Default::default(),
         })
     }
 }

@@ -133,7 +133,9 @@ def test_a_failed_upload_after_the_steps_is_a_warning_and_the_next_get_uploads_i
     assert dry["uploads"]["pending"] == 2 and dry["uploads"]["nodes"] == uploads["nodes"], dry
     assert dry["summary"] == {"will_run": 0, "cached": 2, "unknown": 0}
     pretty = cli(root, store, "get", "total", "--dry-run", "--pretty")
-    assert "2 pending uploads from an earlier run, uploaded first" in pretty.stdout, pretty.stdout
+    assert "2 pending uploads from an earlier run, uploaded beside the run" in pretty.stdout, (
+        pretty.stdout
+    )
 
     # Still failing: a cached get serves the local copy, exits 0 and keeps them pending.
     again = cli(root, store, "get", "total", "-o", "value", "--json")

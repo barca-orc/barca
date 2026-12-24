@@ -534,9 +534,16 @@ async fn a_computed_step_is_recorded_before_its_upload_is_confirmed() {
     row.path = store.clone();
     row.output_hash = None;
     let until = barca_model::process::Until::done;
-    record_notes(&db_path, "r1", &[Note::Owed(row, owed)], None, until())
-        .await
-        .unwrap();
+    record_notes(
+        &db_path,
+        "r1",
+        &[Note::Owed(row, owed)],
+        None,
+        until(),
+        None,
+    )
+    .await
+    .unwrap();
     // Computed: the row is there, and the upload is owed.
     assert_eq!(rows(&db_path).await.len(), 1);
     let pending = barca_db::pending_uploads::list(&db_path).await.unwrap();
@@ -544,7 +551,7 @@ async fn a_computed_step_is_recorded_before_its_upload_is_confirmed() {
     assert_eq!(pending[0].store_path, store);
     // Confirmed: nothing is owed, and the receipt's digest is the row's.
     let receipt = Note::Confirmed(store.clone(), Some("received".to_string()));
-    record_notes(&db_path, "r1", &[receipt], None, until())
+    record_notes(&db_path, "r1", &[receipt], None, until(), None)
         .await
         .unwrap();
     assert!(
@@ -1915,7 +1922,8 @@ async fn finished_estimates_share_progress_and_the_unwritten_tail_reaches_the_le
             "missing",
             &notes,
             None,
-            barca_model::process::Until::done()
+            barca_model::process::Until::done(),
+            None,
         )
         .await
         .is_err()
@@ -1933,6 +1941,7 @@ async fn finished_estimates_share_progress_and_the_unwritten_tail_reaches_the_le
         &notes,
         None,
         barca_model::process::Until::done(),
+        None,
     )
     .await
     .unwrap();
@@ -1986,7 +1995,8 @@ async fn a_best_effort_estimate_failure_does_not_rollback_progress() {
             "r1",
             &notes,
             None,
-            barca_model::process::Until::done()
+            barca_model::process::Until::done(),
+            None,
         )
         .await
         .unwrap()

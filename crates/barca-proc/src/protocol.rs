@@ -325,6 +325,10 @@ pub enum TransferRequest {
         id: u64,
         local: String,
         remote: String,
+        /// A result an earlier run left pending (#1323): the helper sends it beside the
+        /// run's own transfers, never ahead of them. Absent for a run's own upload.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        earlier: bool,
     },
     /// Download an artifact from the store to a local path (atomic).
     Get {

@@ -180,12 +180,17 @@ type ReplyTx = oneshot::Sender<Outcome>;
 /// Coordinator-side upload observation; never runs for a failed/unconfirmed request.
 pub(crate) type UploadNotice = Box<dyn FnOnce(&Transferred) + Send>;
 
+/// Told that an upload failed, when the helper says so: its message and how many attempts
+/// it made. Not told when the helper is gone, or when the upload is abandoned.
+pub type UploadFailedNotice = Box<dyn FnOnce(&str, u32) + Send>;
+
 struct Request {
     frame: TransferRequest,
     reply: ReplyTx,
     uploaded: Option<UploadNotice>,
-    /// Counts the reply of an upload, confirmed or failed.
-    tally: Option<Arc<UploadTally>>,
+    failed: Option<UploadFailedNotice>,
+    /// Counts the reply of an upload, confirmed or failed, with the size it was queued with.
+    tally: Option<(Arc<UploadTally>, u64)>,
 }
 
 /// Uploads that have their answer from the helper, counted by the I/O loop as replies arrive
@@ -195,6 +200,10 @@ struct UploadTally {
     answered: AtomicU64,
     /// Bytes of the confirmed ones.
     bytes: AtomicU64,
+    /// The size each answered one was queued with, confirmed or failed.
+    answered_bytes: AtomicU64,
+    /// The answered ones that failed.
+    failed: AtomicU64,
 }
 
 /// Where the uploads queued since the last [`TransferClient::drain`] are: how many have their
@@ -206,6 +215,22 @@ pub struct UploadProgress {
     pub queued: u64,
     pub bytes: u64,
     pub queued_bytes: u64,
+    /// The queued size of the answered ones, confirmed or failed: `queued_bytes` less this
+    /// is the size of the `queued - answered` uploads still without an answer.
+    pub answered_bytes: u64,
+    /// The answered ones that failed.
+    pub failed: u64,
+}
+
+impl UploadProgress {
+    /// How many uploads have no answer yet, and their queued size: one set, so a line that
+    /// gives both never says `0 (28 B)` when every upload has failed.
+    pub fn unanswered(&self) -> (u64, u64) {
+        (
+            self.queued.saturating_sub(self.answered),
+            self.queued_bytes.saturating_sub(self.answered_bytes),
+        )
+    }
 }
 
 /// Reads the progress of the uploads a [`TransferClient::drain`] is waiting for, without the
@@ -234,6 +259,17 @@ impl UploadProgressReader {
                 .load(Ordering::Relaxed)
                 .saturating_sub(self.base.bytes),
             queued_bytes: self.queued_bytes,
+            answered_bytes: self
+                .tally
+                .answered_bytes
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.base.answered_bytes)
+                .min(self.queued_bytes),
+            failed: self
+                .tally
+                .failed
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.base.failed),
         }
     }
 }
@@ -241,6 +277,8 @@ impl UploadProgressReader {
 struct Pending {
     key: String,
     store: String,
+    /// An upload's size when it was queued; 0 for a fetch.
+    bytes: u64,
     rx: ReplyRx,
 }
 

@@ -117,6 +117,7 @@ impl Executed {
                     warnings: r.warnings,
                     partitions: r.partitions,
                     key_summary: r.key_summary,
+                    uploads: r.uploads,
                 }));
                 Err(BarcaError::WorkerFailed(Box::new(failed)))
             }
@@ -239,7 +240,7 @@ async fn execute_run(request: ExecuteRequest<'_>) -> Result<Executed, BarcaError
 
 async fn execute_started(
     mut request: ExecuteRequest<'_>,
-    started: RunStart,
+    mut started: RunStart,
 ) -> Result<Executed, BarcaError> {
     // Held from before anything is decided: until the plan is known, eviction in this process
     // keeps to leftovers and superseded results.
@@ -286,6 +287,13 @@ async fn execute_started(
     // server, post what this machine could not post before, then ask once for every run hash
     // known before anything runs.
     if let Some(ledger) = barca_store::ledger::attached(request.cfg) {
+        // Read before the lookup: a result pending now may be uploaded, and its run posted,
+        // by another run on this machine after the lookup has answered "not computed".
+        started.pending_at_lookup = barca_db::pending_uploads::list(&request.cfg.db_path)
+            .await?
+            .into_iter()
+            .map(|p| p.store_path)
+            .collect();
         ledger.prepare(request.cfg, true).await?;
         ledger
             .prefetch(barca_decide::cache::cone_keys(

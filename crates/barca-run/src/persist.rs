@@ -137,11 +137,19 @@ pub(crate) enum Note {
     /// The store confirmed the object at this location, with the digest of the bytes it
     /// received: the pending upload is cleared and a missing output hash filled.
     Confirmed(String, Option<String>),
+    /// The store confirmed the upload this run took from an earlier run (#1323), with the
+    /// digest: cleared like a confirmed one if the pending upload is still this run's, and
+    /// kept pending if another run computed the result again meanwhile.
+    Retried(barca_db::pending_uploads::PendingUpload, Option<String>),
+    /// The upload this run took from an earlier run failed again, at this store location
+    /// with this error: the pending upload, if still this run's, is given back with the
+    /// error now, for the next command or a run that waits for it, and not when the run ends.
+    GivenBack(String, String),
 }
 
 /// The store locations the store confirmed in this run, with each receipt's digest, in the
 /// order the store confirmed them: the order the recorder is told of them.
-type Receipts = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+type Receipts = Arc<std::sync::Mutex<Vec<(String, barca_db::pending_uploads::Settled)>>>;
 
 /// The receipts of a run and how many of them, from the first, the recorder has written
 /// ([`StepRecorder::receipt_log`]).
@@ -151,12 +159,21 @@ pub(crate) struct ReceiptLog {
     /// The recorder wrote the first this many. It stops counting at the first batch it could
     /// not write, so what it counts is always a prefix.
     written: Arc<AtomicU64>,
+    /// The store locations of the earlier runs' uploads the recorder found replaced by
+    /// another run when it wrote their receipt ([`barca_db::pending_uploads::REPLACED`]).
+    replaced: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl ReceiptLog {
     /// Every upload the store confirmed that the recorder has not written, as the
     /// pending-upload outcomes to settle when the run ends. Read it after
     /// [`StepRecorder::finish`]: until then the recorder may still be writing some of them.
+    /// The earlier runs' uploads the recorder found replaced by another run, by store
+    /// location. Read it after [`StepRecorder::finish`], like [`Self::unwritten`].
+    pub(crate) fn replaced(&self) -> Vec<String> {
+        self.replaced.lock().expect("replaced lock").clone()
+    }
+
     pub(crate) fn unwritten(&self) -> Vec<(String, barca_db::pending_uploads::Settled)> {
         let written = self.written.load(Ordering::Relaxed) as usize;
         self.receipts
@@ -164,12 +181,7 @@ impl ReceiptLog {
             .expect("receipts lock")
             .iter()
             .skip(written)
-            .map(|(store, hash)| {
-                (
-                    store.clone(),
-                    barca_db::pending_uploads::Settled::Uploaded(hash.clone()),
-                )
-            })
+            .cloned()
             .collect()
     }
 }
@@ -460,6 +472,7 @@ impl StepRecorder {
         let writes = busy.clone();
         let receipts = ReceiptLog::default();
         let receipts_written = receipts.written.clone();
+        let receipts_replaced = receipts.replaced.clone();
         let early = Arc::new(tokio::sync::Notify::new());
         let early_asked = early.clone();
         let backups = backups.map(Arc::new);
@@ -509,6 +522,7 @@ impl StepRecorder {
                             let recorded = record_notes(
                                 &db_path, &run_id, &batch, plan_pending.as_deref(),
                                 barca_model::process::Until::cancelled(&stopped),
+                                Some(&receipts_replaced),
                             ).await;
                             add_busy(&writes, writing);
                             // A write the end of the run interrupted did not fail: the end
@@ -530,7 +544,7 @@ impl StepRecorder {
                                 // is of the first receipts and the end settles the rest.
                                 let confirmed = batch
                                     .iter()
-                                    .filter(|n| matches!(n, Note::Confirmed(..)))
+                                    .filter(|n| matches!(n, Note::Confirmed(..) | Note::Retried(..)))
                                     .count() as u64;
                                 if receipts && receipts_in_order {
                                     receipts_written.fetch_add(confirmed, Ordering::Relaxed);
@@ -686,12 +700,50 @@ impl StepRecorder {
         let notes = self.notes.clone();
         let receipts = self.receipts.receipts.clone();
         move |hash| {
-            receipts
-                .lock()
-                .expect("receipts lock")
-                .push((store.clone(), hash.clone()));
+            receipts.lock().expect("receipts lock").push((
+                store.clone(),
+                barca_db::pending_uploads::Settled::Uploaded(hash.clone()),
+            ));
             notes.push(Note::Confirmed(store, hash));
         }
+    }
+
+    /// The receipt handler of a result an earlier run left pending, which the run `run` took
+    /// (`taken`, as claimed) and uploads beside its work (#1323): the store's confirmation
+    /// clears the pending upload and fills a missing output hash, as for the run's own
+    /// ([`Self::computed`]), if the pending upload is still that run's. If another run
+    /// computed the result again meanwhile, what was confirmed is the earlier copy: the
+    /// upload is kept pending ([`ReceiptLog::replaced`]). Only the transfer owner calls it.
+    /// Never blocks.
+    pub(crate) fn retried(
+        &self,
+        taken: barca_db::pending_uploads::PendingUpload,
+        run: String,
+    ) -> impl FnOnce(Option<String>) + Send + 'static {
+        let notes = self.notes.clone();
+        let receipts = self.receipts.receipts.clone();
+        move |hash| {
+            receipts.lock().expect("receipts lock").push((
+                taken.store_path.clone(),
+                barca_db::pending_uploads::Settled::Retried {
+                    run,
+                    upload: Box::new(taken.clone()),
+                    sha256: hash.clone(),
+                },
+            ));
+            notes.push(Note::Retried(taken, hash));
+        }
+    }
+
+    /// The handler of a failed upload of a result this run took from an earlier run
+    /// ([`Self::retried`]), at `store_path`: given the error, it has the pending upload
+    /// written back as no longer this run's ([`barca_db::pending_uploads::Settled::Released`])
+    /// while the run goes on. Until then the row read as in flight by this run, and a
+    /// command waiting for it waited until this run ended. The end of the run settles it the
+    /// same way again, which changes nothing once it is written. Never blocks.
+    pub(crate) fn retry_failed(&self, store_path: String) -> impl FnOnce(String) + Send + 'static {
+        let notes = self.notes.clone();
+        move |error| notes.push(Note::GivenBack(store_path, error))
     }
 
     /// The run's receipts, to settle the ones the recorder did not write when the run ends
@@ -783,7 +835,7 @@ impl StepRecorder {
                     }
                     unwritten.rows.push(row);
                 }
-                Note::Confirmed(..) => {}
+                Note::Confirmed(..) | Note::Retried(..) | Note::GivenBack(..) => {}
             }
         }
         (unwritten, checkpoint)
@@ -867,6 +919,7 @@ async fn record_notes(
     notes: &[Note],
     plan: Option<&str>,
     until: barca_model::process::Until<'_>,
+    replaced: Option<&std::sync::Mutex<Vec<String>>>,
 ) -> Result<(u64, bool), BarcaError> {
     let mut owed = Vec::new();
     let mut rows = Vec::new();
@@ -884,14 +937,33 @@ async fn record_notes(
                 store.clone(),
                 barca_db::pending_uploads::Settled::Uploaded(hash.clone()),
             )),
+            Note::Retried(taken, hash) => confirmed.push((
+                taken.store_path.clone(),
+                barca_db::pending_uploads::Settled::Retried {
+                    run: run_id.to_string(),
+                    upload: Box::new(taken.clone()),
+                    sha256: hash.clone(),
+                },
+            )),
+            Note::GivenBack(store, error) => confirmed.push((
+                store.clone(),
+                barca_db::pending_uploads::Settled::Released {
+                    run: run_id.to_string(),
+                    error: error.clone(),
+                },
+            )),
         }
     }
     barca_db::pending_uploads::record(db_path, &owed).await?;
     let written = record_steps_with_until(db_path, run_id, &rows, &estimates, plan, until).await?;
-    let settled = barca_db::pending_uploads::settle(db_path, &confirmed)
-        .await
-        .is_ok();
-    Ok((written, settled))
+    let settled = barca_db::pending_uploads::settle(db_path, &confirmed).await;
+    if let (Ok(found), Some(replaced)) = (&settled, replaced) {
+        replaced
+            .lock()
+            .expect("replaced lock")
+            .extend(found.iter().cloned());
+    }
+    Ok((written, settled.is_ok()))
 }
 
 async fn record_steps_with_until(

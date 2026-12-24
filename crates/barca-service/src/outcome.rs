@@ -911,6 +911,7 @@ mod tests {
                 warnings: vec![],
                 partitions: None,
                 key_summary: None,
+                uploads: None,
             })),
         }));
         let local = report::render_failed_run(&error, ResultFormat::Json);

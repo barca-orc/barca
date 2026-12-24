@@ -1,6 +1,9 @@
 //! The I/O loop that owns the helper's socket.
 
-use super::{Failed, ReplyTx, Request, Transferred, UploadNotice, UploadTally, diagnostic_uri};
+use super::{
+    Failed, ReplyTx, Request, Transferred, UploadFailedNotice, UploadNotice, UploadTally,
+    diagnostic_uri,
+};
 use barca_proc::protocol::{FrameReader, TransferReply, TransferRequest, encode_message};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,6 +21,12 @@ use tokio::sync::mpsc;
 /// stops the loop reading replies: the helper sends replies while it reads requests, and a
 /// loop that only read between whole writes could fill both directions of the socket and
 /// wait on the helper while the helper waited on it.
+///
+/// One upload per store location at a time, in the order they were queued (#1323): a result
+/// an earlier run left pending is uploaded beside the run, and the run can compute the same
+/// location again (a sensor poll, a refresh) while that upload is in flight. The later
+/// upload is sent when the earlier one has its answer, so the store ends with the later
+/// bytes.
 pub(super) async fn io_task(
     mut stream: tokio::net::UnixStream,
     mut req_rx: mpsc::UnboundedReceiver<Request>,
@@ -27,11 +36,17 @@ pub(super) async fn io_task(
     type Waiter = (
         ReplyTx,
         Option<UploadNotice>,
-        Option<Arc<UploadTally>>,
+        Option<UploadFailedNotice>,
+        Option<(Arc<UploadTally>, u64)>,
         Instant,
         String,
     );
     let mut pending: HashMap<u64, Waiter> = HashMap::new();
+    // Store location -> the uploads to it that wait for the one in flight, oldest first. A
+    // location is here for as long as an upload to it has no answer.
+    let mut uploading: HashMap<String, std::collections::VecDeque<Vec<u8>>> = HashMap::new();
+    // Request id of an upload in flight -> its store location.
+    let mut uploads: HashMap<u64, String> = HashMap::new();
     let (mut reader, mut writer) = stream.split();
     let mut replies = FrameReader::new();
     // Encoded requests not yet taken by the socket.
@@ -40,7 +55,7 @@ pub(super) async fn io_task(
     loop {
         tokio::select! {
             req = req_rx.recv(), if requests_open => {
-                let Some(Request { frame: req, reply: tx, uploaded, tally }) = req else {
+                let Some(Request { frame: req, reply: tx, uploaded, failed, tally }) = req else {
                     // No more requests: send what is queued, then stop.
                     requests_open = false;
                     if outgoing.is_empty() { break }
@@ -53,15 +68,30 @@ pub(super) async fn io_task(
                     TransferRequest::Stat { id, remote } => Some((*id, format!("stat {}", diagnostic_uri(remote)))),
                     TransferRequest::Shutdown => None,
                 };
-                match encode_message(&req) {
-                    Ok(frame) => outgoing.extend_from_slice(&frame),
+                let frame = match encode_message(&req) {
+                    Ok(frame) => frame,
                     Err(_) => {
                         let _ = tx.send(Err(Failed::helper_exited()));
                         continue;
                     }
+                };
+                match &req {
+                    TransferRequest::Put { id, remote, .. } => {
+                        uploads.insert(*id, remote.clone());
+                        match uploading.entry(remote.clone()) {
+                            std::collections::hash_map::Entry::Occupied(mut held) => {
+                                held.get_mut().push_back(frame);
+                            }
+                            std::collections::hash_map::Entry::Vacant(free) => {
+                                free.insert(Default::default());
+                                outgoing.extend_from_slice(&frame);
+                            }
+                        }
+                    }
+                    _ => outgoing.extend_from_slice(&frame),
                 }
                 if let Some((id, what)) = entry {
-                    pending.insert(id, (tx, uploaded, tally, Instant::now(), what));
+                    pending.insert(id, (tx, uploaded, failed, tally, Instant::now(), what));
                 }
             }
             // `write` is cancel safe: when another branch wins, nothing was written.
@@ -89,11 +119,25 @@ pub(super) async fn io_task(
                     }
                     Ok(None) | Err(_) => break,
                 };
-                if let Some((tx, uploaded, tally, t0, what)) = pending.remove(&id) {
-                    if let Some(tally) = tally {
-                        if let Ok(t) = &result {
-                            tally.bytes.fetch_add(t.bytes, Ordering::Relaxed);
+                // The next upload to this store location, if one waited for this answer.
+                if let Some(remote) = uploads.remove(&id)
+                    && let std::collections::hash_map::Entry::Occupied(mut held) =
+                        uploading.entry(remote)
+                {
+                    match held.get_mut().pop_front() {
+                        Some(frame) => outgoing.extend_from_slice(&frame),
+                        None => {
+                            held.remove();
                         }
+                    }
+                }
+                if let Some((tx, uploaded, failed, tally, t0, what)) = pending.remove(&id) {
+                    if let Some((tally, queued_bytes)) = tally {
+                        match &result {
+                            Ok(t) => tally.bytes.fetch_add(t.bytes, Ordering::Relaxed),
+                            Err(_) => tally.failed.fetch_add(1, Ordering::Relaxed),
+                        };
+                        tally.answered_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
                         tally.answered.fetch_add(1, Ordering::Relaxed);
                     }
                     if trace {
@@ -103,8 +147,17 @@ pub(super) async fn io_task(
                             t0.elapsed().as_secs_f64() * 1000.0
                         );
                     }
-                    if let (Ok(transferred), Some(uploaded)) = (&result, uploaded) {
-                        uploaded(transferred);
+                    match &result {
+                        Ok(transferred) => {
+                            if let Some(uploaded) = uploaded {
+                                uploaded(transferred);
+                            }
+                        }
+                        Err(f) => {
+                            if let Some(failed) = failed {
+                                failed(&f.message, f.attempts);
+                            }
+                        }
                     }
                     let _ = tx.send(result);
                 }

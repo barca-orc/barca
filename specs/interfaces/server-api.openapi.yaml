@@ -6406,7 +6406,7 @@ components:
       additionalProperties: false
       description: Results computed by this run's machine and not yet in the artifact store,
         present only when something is pending or failed to publish. Every step succeeded;
-        the next run that opens the store uploads them first.
+        the next run that opens the store uploads them beside its own steps.
       required:
       - pending
       - error

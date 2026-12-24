@@ -603,6 +603,153 @@ def test_a_result_that_cannot_reach_the_store_is_exit_3_naming_the_node(project,
     assert "barca doctor" in envelope["remediation"]
 
 
+HOLD_SHIM = str(Path(__file__).resolve().parent / "hold")
+
+
+def _pending(project: Path) -> dict[str, tuple[str, str]]:
+    """node -> (error, run) of this machine's pending uploads."""
+    from .served import snapshot
+
+    with snapshot(project) as db:
+        return {
+            node.rsplit(":", 1)[1]: (error, run)
+            for node, error, run in db.execute("select node_id, error, run_id from pending_uploads")
+        }
+
+
+def _held(store: dict, hold: Path) -> dict:
+    """`store` with every artifact upload waiting in the transfer helper until
+    `hold/release` exists (python/tests/hold)."""
+    hold.mkdir()
+    return {
+        **store,
+        "PYTHONPATH": HOLD_SHIM + os.pathsep + os.environ.get("PYTHONPATH", ""),
+        "BARCA_TEST_HOLD": f"put:{hold}",
+        "BARCA_TEST_STALL": "1",
+        "BARCA_PROGRESS_SECS": "1",
+    }
+
+
+def _start(cwd: Path, env: dict, err: Path, *args: str) -> subprocess.Popen:
+    with err.open("w") as stderr:
+        return subprocess.Popen(
+            [_find_binary(), *args],
+            cwd=cwd,
+            env={**clean_env("DD_"), **env},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            text=True,
+        )
+
+
+def test_get_o_url_uploads_its_targets_pending_result_and_no_other(project, store, tmp_path):
+    """Three results are pending: `total` and both keys of `sales`. `get total -o url`
+    takes the pending upload of `total`, waits for that object only, saying so, and signs
+    it. The two of `sales` stay pending as they were, for the next command (#1323)."""
+    refused = _failing_puts(tmp_path, store, times=100)
+    for target in ("total", "sales"):
+        left = _cli(project, refused, "get", target, "pipeline.py", "--json")
+        assert left.returncode == 0, left.stderr
+    before = _pending(project)
+    assert sorted(before) == ["sales[region=amer]", "sales[region=emea]", "total"], before
+    # Its dry run counts the one it would take, and says when: before its steps. Any other
+    # command would take all three and upload them beside its steps.
+    dry = [
+        _cli(project, store, "get", "total", "pipeline.py", *shape, "--dry-run", "--pretty")
+        for shape in (("-o", "url"), ())
+    ]
+    for said in dry:
+        assert said.returncode == 0, said.stderr
+    assert (
+        "1 pending upload from an earlier run, uploaded before the run's steps: "
+        "pipeline.py:total (" in dry[0].stdout
+    ), dry[0].stdout
+    assert "3 pending uploads from an earlier run, uploaded beside the run: " in dry[1].stdout, dry[
+        1
+    ].stdout
+
+    hold = tmp_path / "hold"
+    err = tmp_path / "url.err"
+    proc = _start(project, _held(store, hold), err, "get", "total", "pipeline.py", "-o", "url")
+    try:
+        wait_until(
+            lambda: "still waiting for pending uploads" in err.read_text(),
+            "the command to say it waits for its pending upload",
+            proc=proc,
+        )
+        said = err.read_text()
+        assert "0 of 1 confirmed" in said, said
+        assert "uploading 1 pending result " in said, said
+        # One upload is with the store, and the other two rows are nobody's.
+        assert len((hold / "put.pids").read_text().split()) == 1
+        now = _pending(project)
+        assert {n: now[n][0] for n in now if n != "total"} == {
+            n: before[n][0] for n in before if n != "total"
+        }, now
+    finally:
+        (hold / "release").write_text("")
+        out, _ = proc.communicate(timeout=SERVE)
+    said = err.read_text()
+    assert proc.returncode == 0, said
+    assert "uploaded 1 pending result" in said, said
+    (url,) = out.splitlines()
+    assert json.loads(_fetch(url)[1]) == {"total": 3}
+    assert sorted(_pending(project)) == ["sales[region=amer]", "sales[region=emea]"]
+
+    # The next command takes the rest.
+    rest = _cli(project, store, "get", "total", "pipeline.py", "--json")
+    assert rest.returncode == 0, rest.stderr
+    assert "uploading 2 pending results" in rest.stderr, rest.stderr
+    assert _pending(project) == {}
+
+
+def test_get_o_url_beside_the_run_that_uploads_its_result_waits_for_that_run(
+    project, store, tmp_path
+):
+    """The pending upload of `total` is held by a run still alive on this machine. `-o url`
+    waits for that run's upload of it, taking nothing from the run, then signs (#1323): it
+    was exit 3 naming the run."""
+    refused = _failing_puts(tmp_path, store, times=100)
+    assert _cli(project, refused, "get", "total", "pipeline.py", "--json").returncode == 0
+    assert sorted(_pending(project)) == ["total"]
+
+    hold = tmp_path / "hold"
+    err = tmp_path / "run.err"
+    url_err = tmp_path / "url.err"
+    run = _start(project, _held(store, hold), err, "get", "sales", "pipeline.py", "--json")
+    proc = None
+    try:
+        wait_until((hold / "put.started").exists, "the run to start the upload", proc=run)
+        wait_until(
+            lambda: "waiting for confirmation of" in err.read_text(),
+            "the run to wait for its uploads",
+            proc=run,
+        )
+        _, holder = _pending(project)["total"]
+        proc = _start(project, store, url_err, "get", "total", "pipeline.py", "-o", "url")
+        wait_until(
+            lambda: f"held by run {holder} on this machine" in url_err.read_text(),
+            "-o url to wait for the run",
+            proc=proc,
+        )
+        # It took nothing from the run.
+        assert _pending(project)["total"][1] == holder
+    finally:
+        (hold / "release").write_text("")
+        run.communicate(timeout=SERVE)
+        if proc is not None:
+            out, _ = proc.communicate(timeout=SERVE)
+    assert run.returncode == 0, err.read_text()
+    said = url_err.read_text()
+    assert proc.returncode == 0, said
+    assert "1 pending result this run needs" in said, said
+    assert "uploading 1 pending result" not in said, said
+    (url,) = out.splitlines()
+    assert json.loads(_fetch(url)[1]) == {"total": 3}
+    assert "total" not in _pending(project)
+
+
 def test_get_o_url_with_a_local_store_is_a_usage_error(project):
     proc = _cli(project, {}, "get", "total", "pipeline.py", "-o", "url")
     assert proc.returncode == 2

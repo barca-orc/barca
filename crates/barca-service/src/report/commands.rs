@@ -504,6 +504,10 @@ pub fn render_failed_get(
                 "steps": &run.steps,
                 "warnings": &run.warnings,
             });
+            // As on a successful run: present only when results are left to upload.
+            if let Some(uploads) = &run.uploads {
+                out["uploads"] = serde_json::json!(uploads);
+            }
             if let (Some(obj), Some(final_output)) = (
                 out.as_object_mut(),
                 returned.and_then(|r| r.final_output.clone()),
@@ -2091,9 +2095,16 @@ pub fn render_explain(
             if let Some(uploads) = &result.uploads {
                 line!(
                     rendered,
-                    "{} pending upload{} from an earlier run, uploaded first: {}{}",
+                    "{} pending upload{} from an earlier run, uploaded {}: {}{}",
                     uploads.pending,
                     if uploads.pending == 1 { "" } else { "s" },
+                    // `get -o url` takes its target's pending results and no others, and
+                    // uploads them before its steps: it signs objects the store holds.
+                    if result.uploads_before_steps {
+                        "before the run's steps"
+                    } else {
+                        "beside the run"
+                    },
                     uploads.nodes.join(", "),
                     uploads
                         .error
@@ -2259,7 +2270,7 @@ pub(crate) fn failed_run_body(err: &crate::BarcaError) -> Option<Value> {
         return None;
     };
     let run = f.run.as_ref()?;
-    Some(serde_json::json!({
+    let mut body = serde_json::json!({
         "status": "failed",
         "run_id": run.run_id,
         "elapsed_seconds": run.elapsed_seconds,
@@ -2269,7 +2280,12 @@ pub(crate) fn failed_run_body(err: &crate::BarcaError) -> Option<Value> {
         "error": f.summary(),
         "steps": &run.steps,
         "warnings": &run.warnings,
-    }))
+    });
+    // As on a successful run: present only when results of this machine are left to upload.
+    if let Some(uploads) = &run.uploads {
+        body["uploads"] = serde_json::json!(uploads);
+    }
+    Some(body)
 }
 
 pub fn render_failed_run(err: &crate::BarcaError, mode: ResultFormat) -> RenderedOutput {
