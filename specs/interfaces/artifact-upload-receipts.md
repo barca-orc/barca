@@ -1,6 +1,9 @@
 # Artifact upload receipts
 
-Specification version: 5. Status: implemented. Version 5 (#1323) uploads the results earlier
+Specification version: 6. Status: implemented. Version 6 (#1364) has a run give back the rows
+it claimed to upload beside its steps before it waits for another run's, and restarts the
+limit of that wait only on progress towards the awaited rows ("Earlier pending uploads").
+Version 5 (#1323) uploads the results earlier
 runs left pending beside the next run's steps instead of ahead of them, and records a retried
 upload only while the pending row is still the retrying run's ("Earlier pending uploads"). Version 4 (0.49.0, #1006) records a step when it is
 computed instead of when its upload is confirmed. This boundary covers atomic producer
@@ -186,8 +189,13 @@ of the node it returns: its run claims those rows and no others
 workers start, and leaves every other row as it was for the next command. A row a live run
 holds is not taken: the command waits for that run's upload of it, with a server or
 without, as a run with a server waits for a needed row (below), and signs when the row is
-gone. When that wait gives up the command exits 3 naming that run, and says to retry when
-it has ended. Conformance:
+gone. When that wait gives up, the command without a server exits 3 naming that run, and
+says to retry when it has ended. With a server it goes on as any run with a server does
+then: the ledger does not have the result, so it computes it again, uploads that copy and
+signs it (exit 0), and "Replaced while in flight" applies to the holder's upload of the
+earlier copy (`test_get_o_url_with_a_server_waits_for_the_run_that_uploads_its_result`,
+`test_get_o_url_with_a_server_computes_again_when_the_holding_run_settles_nothing`).
+Conformance:
 `test_get_o_url_beside_the_run_that_uploads_its_result_waits_for_that_run`. A result whose upload fails in that command's own run is uploaded
 once more before signing; those rows are claimed under an id no live run has, so the
 identity check above applies, but a run that starts meanwhile may claim and upload the same
@@ -231,13 +239,23 @@ once, afterwards: when no needed row is in the second set, or the wait gave up. 
 run that waits holds no row it is not uploading. A run that claimed the other rows before it
 waited kept them in flight and idle for the whole wait, and two runs that each held, that
 way, a row the other needed waited for each other until `transfer_timeout` and then both
-computed. One exception remains: the held posts are read once
-more after the claim of the other rows, and when that read names a new location (a run
-ended between the two) the needed rows are claimed again, and a wait that follows finds the
-run holding the other rows. Two runs in that state can wait for each other until
-`transfer_timeout` and then both compute (reproduced with delays injected around the claim
-of the other rows; not seen without them). Conformance:
-`test_a_command_that_waits_holds_no_result_it_uploads_beside_its_steps`.
+computed.
+
+The held posts are read once more after the claim of the other rows. When that read names a
+new location (a run ended between the two) the run gives the rows of that claim back and
+claims the needed rows again (version 6, #1364). `pending_uploads::give_back` writes, in one
+transaction, each row that is still the run's claim back to the `run_id` and `error` it had
+before the claim, and counts no attempt; a row that was the run's own in flight before the
+claim (a requeued run's first attempt left it) gets the error `the run that had this upload
+gave it back while it waited for another run's uploads` instead, so that no row stays in
+flight by a run that is not uploading it. The rows are claimed again by the claims that
+follow, by this run or another. Up to version 5 the run kept them, and a wait that followed
+found it holding them: two runs in that state waited for each other until
+`transfer_timeout` and then both computed (reproduced with each command stopped before and
+after its claim of the other rows while two other runs ended; not seen without the stops).
+Conformance: `test_a_command_that_waits_holds_no_result_it_uploads_beside_its_steps`,
+`workers::runtime_tests::a_command_that_waits_gives_back_what_it_took_to_upload_beside_its_steps`,
+`pending_uploads::tests::a_claim_given_back_is_as_it_was_and_is_held_by_no_run`.
 
 Two further rules close what the claim cannot see:
 
@@ -260,8 +278,9 @@ needs, held by run <id> on this machine, which has <m> left to upload`, and the 
 `[barca] still waiting for pending uploads to <store> (<secs>s):` on the progress interval;
 `<m>` is every row that run holds. When another run takes an awaited row over (the first
 holder was killed and a third command claimed the row before this one looked again) the
-line names that run from then on, and the limit below starts again
-(`test_the_wait_names_the_run_that_took_the_results_over`). The wait ends when no awaited
+line names that run from then on
+(`test_the_wait_names_the_run_that_took_the_results_over`); the limit below does not start
+again for it. The wait ends when no awaited
 row is held:
 
 - The rows the holder uploaded are gone. The laptop runs they held back are posted by
@@ -273,9 +292,17 @@ row is held:
 The holder uploads in the order it queued the rows and is not told which ones are awaited:
 the wait can last as long as the holder's whole backlog (with 304 rows held and uploads
 that take seconds each, a command that needed the last three waited for nearly all of
-them). It gives up when the holding runs have settled no row at all for `transfer_timeout`,
-the limit of one upload attempt (any row they hold counts, since the awaited ones may be
-behind others in the holder's queue). The run then warns, `[barca] warning: no longer
+them). It gives up when there was no progress towards the awaited rows for
+`transfer_timeout`, the limit of one upload attempt. Progress is an awaited row that is no
+longer held, or a row settled by a run that held awaited rows at the last look and still
+holds some (any row that run held counts, since the awaited ones may be behind others in
+its queue). Nothing else restarts the limit (version 6, #1364): not a row settled or
+claimed by a run that holds none of the awaited rows, not a row a holder adds (a step it
+computed), not another run holding the awaited rows now. Up to version 5 any change in the
+number of rows held on the host, and a change of holder, restarted it. Conformance:
+`workers::runtime_tests::only_progress_towards_the_awaited_results_restarts_the_limit_of_the_wait`,
+`workers::runtime_tests::the_wait_gives_up_on_a_run_that_settles_nothing_while_another_run_uploads`.
+The run then warns, `[barca] warning: no longer
 waiting for <n> pending results this run needs, held by run <id> on this machine, which has
 <m> left to upload: nothing was confirmed for <secs>s (transfer_timeout); what the server
 does not have is computed again`, and goes on: "Replaced while in flight" applies to what it
@@ -283,7 +310,8 @@ computes again, and the invariant above does not hold for that run. A cancelled 
 the run as cancelled. A run without a server, `get -o url` apart, does not wait and uploads
 nothing before its steps: this machine's own record is its cache, and a pending result is
 a hit there. A `get -o url` without a server that gives up prints the warning ending
-`...; the command goes on without them`, and exits 3 as above.
+`...; the command goes on without them`, and exits 3 as above; with a server it computes
+the result again, as above.
 
 **Held posts and a result computed again.** A held post names the digest of the copy its run
 computed. Two rules keep it from naming a copy the store will not hold:

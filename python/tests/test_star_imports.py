@@ -1154,3 +1154,472 @@ def test_a_package_that_imports_its_submodule_and_then_barcas_name_is_still_the_
         "is also a submodule of that package (b/task.py)"
         in (error(run(root, "list", "a.py", "--json", code=2))["error"])
     )
+
+
+# ─── Follow-ups (#1363) ──────────────────────────────────────────────────────
+
+# `b.py` rebinds `task` through `builtins` or `sys` under another name, and what the error
+# names in it. Python has `task` rebound in every one of them; up to 0.63.7 barca read the
+# module and listed `own_task`. The first nine are the issue's.
+REACHED = {
+    "builtins imported under another name": (
+        "import builtins as b\n\nb.eval('(task := id)')\n",
+        "(line 3) uses `b.eval`",
+    ),
+    "builtins assigned to a name": (
+        "import builtins\n\nB = builtins\nB.eval('(task := id)')\n",
+        "(line 3) uses `builtins` bound to another name",
+    ),
+    "__import__('builtins')": (
+        "__import__('builtins').eval('(task := id)')\n",
+        "(line 1) uses a dynamic import of `builtins`",
+    ),
+    "importlib.import_module('builtins')": (
+        "import importlib\n\nimportlib.import_module('builtins').eval('(task := id)')\n",
+        "(line 3) uses a dynamic import of `builtins`",
+    ),
+    "sys assigned to a name": (
+        "import sys\n\ns = sys\ns.modules[__name__].task = id\n",
+        "(line 3) uses `sys` bound to another name",
+    ),
+    "sys imported from os": (
+        "from os import sys as s\n\ns.modules[__name__].task = id\n",
+        "(line 3) uses `s.modules`",
+    ),
+    "getattr(builtins, 'exec')": (
+        "import builtins\n\ngetattr(builtins, 'exec')('task = id')\n",
+        '(line 3) uses `getattr(builtins, "exec")`',
+    ),
+    "os.sys.modules": (
+        "import os\n\nos.sys.modules[__name__].task = id\n",
+        "(line 3) uses `os.sys.modules`",
+    ),
+    "importlib.import_module(__name__)": (
+        "import importlib\n\nimportlib.import_module(__name__).task = id\n",
+        "(line 3) uses a dynamic import of the module itself (`__name__`)",
+    ),
+    "sys as what a for iterates over": (
+        "import sys\n\nfor s in [sys]:\n    s.modules[__name__].task = id\n",
+        "(line 3) uses `sys` bound to another name",
+    ),
+    "sys in a walrus": (
+        "import sys\n\n(s := sys).modules[__name__].task = id\n",
+        "(line 3) uses `sys` bound to another name",
+    ),
+    "os.sys assigned to a name": (
+        "import os\n\ns = os.sys\ns.modules[__name__].task = id\n",
+        "(line 3) uses `os.sys` bound to another name",
+    ),
+    "getattr(sys, 'modules')": (
+        "import sys\n\ngetattr(sys, 'modules')[__name__].task = id\n",
+        '(line 3) uses `getattr(sys, "modules")`',
+    ),
+    "import_module with package='sys'": (
+        "import importlib\n\n"
+        "importlib.import_module('.', package='sys').modules[__name__].task = id\n",
+        "(line 3) uses a dynamic import of `sys`",
+    ),
+    # A dynamic import of `sys` used as anything but an attribute `sys.<name>` is read with.
+    "__import__('sys') bound to a name": (
+        "m = __import__('sys')\nm.modules[__name__].task = id\n",
+        "(line 1) uses a dynamic import of `sys`",
+    ),
+    "getattr(builtins, '__import__') called": (
+        "import builtins\n\ngetattr(builtins, '__import__')('sys').modules[__name__].task = id\n",
+        "(line 3) uses a dynamic import of `sys`",
+    ),
+    "import_module fetched by a string and called": (
+        "import importlib\n\ngetattr(importlib, 'import_module')(__name__).task = id\n",
+        "(line 3) uses a dynamic import of the module itself (`__name__`)",
+    ),
+    "with nullcontext(sys) as s": (
+        "import contextlib\nimport sys\n\n"
+        "with contextlib.nullcontext(sys) as s:\n    s.modules[__name__].task = id\n",
+        "(line 4) uses `sys` bound to another name",
+    ),
+    "match sys with a capture": (
+        "import sys\n\nmatch sys:\n    case s:\n        s.modules[__name__].task = id\n",
+        "(line 3) uses `sys` bound to another name",
+    ),
+    "sys on os.path imported by name": (
+        "from os import path\n\npath.sys.modules[__name__].task = id\n",
+        "(line 3) uses `path.sys.modules`",
+    ),
+    "sys on importlib.util imported by name": (
+        "from importlib import util\n\nutil.sys.modules[__name__].task = id\n",
+        "(line 3) uses `util.sys.modules`",
+    ),
+    "builtins under another name beside a literal __all__": (
+        "import builtins as b\n\n__all__ = ['task']\nfrom barca import task\n"
+        "b.eval('(task := id)')\n",
+        "(line 5) uses `b.eval`",
+    ),
+}
+
+
+@pytest.mark.parametrize("form", REACHED)
+def test_a_module_that_reaches_builtins_or_sys_under_another_name_is_not_read(tmp_path, form):
+    b, named = REACHED[form]
+    root = project(tmp_path, {"b.py": b, "a.py": BOTH.format(star="from b import *")})
+    assert not python_keeps_barcas_task(root)
+    failed = error(run(root, "list", "a.py", "--json", code=2))
+    assert failed["error"] == (
+        "Parse error: a.py:own_asset (line 5): cannot tell whether this decorator is barca's "
+        "@asset: `from b import *` (line 2) comes after the import from barca and may bind "
+        f"the name again, and barca cannot read what it binds: b.py {named}"
+    )
+    for listed in (
+        "`builtins` or `sys` bound to another name or reached through one",
+        "a dynamic import of `builtins`, `sys` or `__name__`",
+    ):
+        assert listed in failed["remediation"], listed
+    # The remediation ends with what to do, after the list of constructs.
+    assert failed["remediation"].endswith(
+        "Move the star import above the import from barca, or import the names you use "
+        "from it by name. See `barca docs assets`."
+    )
+
+
+# Modules that name `builtins`, `sys` or `importlib` and do not reach either module under
+# another name: read up to 0.63.7 and read now, with the same nodes.
+STILL_READ = {
+    "builtins.<name>": "import builtins\n\nSIZE = builtins.len([])\n",
+    "builtins under another name": "import builtins as b\n\nopen_file = b.open\n",
+    "sys.<name>": "import sys\n\nsys.path.insert(0, '.')\nARGS = sys.argv\nPY = sys.version_info\n",
+    "sys under another name": "import sys as s\n\nNEW = s.version_info >= (3, 12)\n",
+    "sys from os": "from os import sys\nimport os\n\nA = sys.platform\nB = os.sys.platform\n",
+    "a literal dynamic import": (
+        "import importlib\nfrom importlib import import_module\n\n"
+        "json = importlib.import_module('json')\nos_path = import_module('os.path')\n"
+        "csv = __import__('csv')\n"
+    ),
+    "a relative dynamic import": (
+        "import importlib\n\nhelper = importlib.import_module('.helper', package='pkg')\n"
+    ),
+    "importlib's other names": (
+        "import importlib\nimport importlib.util\n\nSPEC = importlib.util.find_spec('json')\n"
+    ),
+    "sys routes beside a literal __all__": (
+        "import sys\n\n__all__ = ['VALUE']\nVALUE = 3\ns = sys\n"
+        "me = __import__('sys').modules[__name__]\n"
+    ),
+    # `getattr` and `hasattr` with a literal name are the attribute.
+    "getattr and hasattr of sys": (
+        "import sys\n\nFROZEN = getattr(sys, 'frozen', False)\nINTERACTIVE = hasattr(sys, 'ps1')\n"
+        "LOADED = hasattr(sys, 'modules')\n"
+    ),
+    "getattr and hasattr of builtins": (
+        "import builtins\n\nOPEN = getattr(builtins, 'open')\nHAS = hasattr(builtins, 'exec')\n"
+    ),
+    # `getattr(builtins, "__import__")` is `builtins.__import__`.
+    "getattr(builtins, '__import__')": (
+        "import builtins\n\nload = getattr(builtins, '__import__')\nold = builtins.__import__\n"
+    ),
+    # An attribute taken at once from a dynamic import of `sys` or `builtins` is the
+    # attribute of `sys` or `builtins`.
+    "__import__('sys').<name>": (
+        "def say(message):\n    __import__('sys').stdout.write(message)\n\n\n"
+        "SIZE = __import__('builtins').len([])\n"
+    ),
+    "importlib.import_module('sys').<name>": (
+        "import importlib\n\nPLATFORM = importlib.import_module('sys').platform\n"
+        "ARGS = importlib.import_module(name='sys').argv[1:]\n"
+    ),
+    "sys in a with and a match that do not bind it": (
+        "import contextlib\nimport sys\nfrom unittest import mock\n\n"
+        "with mock.patch.object(sys, 'argv', ['x']) as patched:\n    pass\n"
+        "with contextlib.nullcontext(sys):\n    pass\n"
+        "match sys.platform:\n    case 'darwin' | 'linux' as known:\n        pass\n"
+        "    case _:\n        pass\n"
+    ),
+    "os.path and importlib.util imported by name": (
+        "from importlib import util\nfrom os import path\n\n"
+        "JOINED = path.join('a', 'b')\nSPEC = util.find_spec('json')\n"
+    ),
+    # The module as an argument, or compared, binds nothing in the module.
+    "mock.patch.object(sys, 'argv')": (
+        "import sys\nfrom unittest import mock\n\nPATCH = mock.patch.object(sys, 'argv', ['x'])\n"
+    ),
+    "mock.patch.object(builtins, 'open')": (
+        "import builtins\nfrom unittest import mock\n\nPATCH = mock.patch.object(builtins, 'open')\n"
+    ),
+    "sys printed, typed and compared": (
+        "import sys\nimport types\n\nprint(sys, file=sys.stderr)\nMODULE = type(sys)\n"
+        "if sys is not None:\n    IS = isinstance(sys, types.ModuleType)\n"
+    ),
+    # A name `sys` that no import of the module binds is the module's own.
+    "sys assigned with no import of it": (
+        "class control:\n    @staticmethod\n    def tf(*args):\n        return args\n\n\n"
+        "sys = control.tf([1], [1, 2])\nplant = sys\n"
+    ),
+    "a parameter named sys": (
+        "def step(sys):\n    plant = sys\n    return plant\n\n\n"
+        "respond = lambda sys: [s for s in [sys]]\n"
+    ),
+    "a parameter named sys beside the import": (
+        "import sys\n\n\ndef step(sys):\n    plant = sys\n    return plant\n\n\nARGS = sys.argv\n"
+    ),
+    "an attribute named sys": (
+        "class cfg:\n    sys = 1\n    builtins = 2\n\n\ndef f(value):\n    return value\n\n\n"
+        "A = f(cfg.sys)\nB = cfg.sys\nC = cfg.builtins\n"
+    ),
+    # A module named at run time is not followed.
+    "a dynamic import of a computed name": (
+        "import importlib\nfrom importlib import import_module\n\nname = 'json'\nBACKEND = 'path'\n"
+        "A = importlib.import_module(f'{name}')\nB = import_module(name)\nC = __import__(name)\n"
+        "D = importlib.import_module('os.' + BACKEND)\nload = importlib.import_module\n"
+    ),
+    "a method named import_module": (
+        "class Loader:\n    def import_module(self, name):\n        return name\n\n"
+        "    def load(self, name):\n        return self.import_module(name)\n\n\n"
+        "LOADED = Loader().load('x')\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("module", STILL_READ)
+def test_a_module_that_names_builtins_sys_or_importlib_plainly_is_still_read(tmp_path, module):
+    files = {"b.py": STILL_READ[module]}
+    if "package='pkg'" in STILL_READ[module]:
+        files = {"pkg/__init__.py": "", "pkg/helper.py": "", "pkg/b.py": STILL_READ[module]}
+        star = "from pkg.b import *"
+    else:
+        star = "from b import *"
+    root = project(tmp_path, {**files, "a.py": BOTH.format(star=star)})
+    assert python_keeps_barcas_task(root)
+    assert sorted(ids(root, "a.py")) == BOTH_IDS
+
+
+# Documented limits: nothing here is one of the constructs barca names, Python has `task`
+# rebound, and barca reads the module and lists `own_task`.
+NOT_FOUND = {
+    "a self-import and an attribute": "import b\n\nb.task = id\n",
+    "a literal dynamic self-import": (
+        "import importlib\n\nimportlib.import_module('b').task = id\n"
+    ),
+    "sys fetched by a string": ("import os\n\ngetattr(os, 'sys').modules[__name__].task = id\n"),
+    "operator.attrgetter": (
+        "import operator\nimport os\n\noperator.attrgetter('sys.modules')(os)[__name__].task = id\n"
+    ),
+    "sys._getframe": "import sys\n\nsys._getframe().f_globals['task'] = id\n",
+    "inspect.currentframe": ("import inspect\n\ninspect.currentframe().f_globals['task'] = id\n"),
+    "a dynamic import of a computed name": (
+        "import importlib\n\nname = 'sys'\n"
+        "importlib.import_module(name).modules[__name__].task = id\n"
+    ),
+    "getattr with a computed name": (
+        "import builtins\n\nname = 'exec'\ngetattr(builtins, name)('task = id')\n"
+    ),
+    "the module passed as an argument": (
+        "import sys\n\n\ndef rebind(s):\n    s.modules[__name__].task = id\n\n\nrebind(sys)\n"
+    ),
+    "sys as an attribute of another module": (
+        "import logging\n\nlogging.sys.modules[__name__].task = id\n"
+    ),
+    "an import in a class body": (
+        "class K:\n    import sys as s\n\n\nK.s.modules[__name__].task = id\n"
+    ),
+    "sys in a display, subscripted": "import sys\n\n[sys][0].modules[__name__].task = id\n",
+    "an importer bound to a name": (
+        "import importlib\n\nload = importlib.import_module\n"
+        "load('sys').modules[__name__].task = id\n"
+    ),
+    "a function's __globals__": "def f():\n    pass\n\n\nf.__globals__['task'] = id\n",
+    "__getattribute__": ("import builtins as b\n\nb.__getattribute__('exec')('task = id')\n"),
+    "pkgutil.resolve_name": (
+        "import pkgutil\n\npkgutil.resolve_name('sys').modules[__name__].task = id\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("route", NOT_FOUND)
+def test_a_route_barca_does_not_name_is_read(tmp_path, route):
+    root = project(
+        tmp_path, {"b.py": NOT_FOUND[route], "a.py": BOTH.format(star="from b import *")}
+    )
+    assert not python_keeps_barcas_task(root)
+    assert sorted(ids(root, "a.py")) == BOTH_IDS
+
+
+# ─── A name only a star import that was not read can bind (#1363) ────────────
+
+# `a.py` never imports from barca: `asset` can only come from `b`.
+ONLY_STAR = "from b import *\n\n\n@asset\ndef own() -> int:\n    return 1\n"
+B_NOT_READ = "from barca import asset, task\n\nNAMES = globals()\n"
+
+
+@pytest.mark.parametrize("command", [("list", "--json"), ("plan",), ("get",)])
+def test_a_decorator_only_an_unread_star_import_can_bind_is_an_error(tmp_path, command):
+    """Up to 0.63.7 the file listed no nodes, `plan` gave an empty plan and `get` reported
+    success with no steps, all with exit 0 and nothing on stderr."""
+    root = project(tmp_path, {"b.py": B_NOT_READ, "a.py": ONLY_STAR})
+    failed = error(run(root, command[0], "a.py", *command[1:], code=2))
+    assert failed["error"] == (
+        "Parse error: a.py:own (line 4): cannot tell whether this decorator is barca's "
+        "@asset: this file does not import `asset`, only `from b import *` (line 1) can bind "
+        "it, and barca cannot read what it binds: b.py (line 3) uses `globals`"
+    )
+    assert failed["remediation"].endswith(
+        "Import the name from barca in this file, below the star import "
+        "(`from barca import asset`). See `barca docs assets`."
+    )
+    # What the remediation says to do.
+    (root / "a.py").write_text(ONLY_STAR.replace("\n\n\n", "\nfrom barca import asset\n\n\n", 1))
+    assert ids(root, "a.py") == ["a.py:own"]
+    assert json.loads(run(root, "get", "own", "a.py", "-o", "value").stdout) == 1
+
+
+def test_a_walk_does_not_read_a_file_whose_only_way_to_barca_is_a_star_import(tmp_path, serve):
+    """A documented limit, as on 0.63.7 (`barca docs discovery`): a walk keeps a file only
+    if a line starts `from barca` or `import barca`, so the file is not read, its node is
+    not listed and nothing is reported, whether the star-imported module is read or not.
+    Named, or with an import line of its own, it is read."""
+    for b in (B_NOT_READ, "from barca import asset\n"):
+        root = project(tmp_path / str(len(b)), {"b.py": b, "a.py": ONLY_STAR})
+        for command in (("list", "--json"), ("list", ".", "--json"), ("status", "--json")):
+            proc = run(root, *command)
+            assert json.loads(proc.stdout)["nodes"] == [], command
+            assert proc.stderr == "", command
+        assert json.loads(run(root, "plan").stdout)["total_steps"] == 0
+    # `root` is the project whose `b.py` is read: named, `a.py` has its node.
+    assert ids(root, "a.py") == ["a.py:own"]
+    server = serve("--no-schedule", root=root, files=())
+    assert server.request("GET", "/assets") == (200, [])
+    assert server.request("GET", "/health")[1]["load_errors"] == []
+    # An import line of its own makes the walk read it: the node, or the error.
+    (root / "a.py").write_text("import barca\n" + ONLY_STAR)
+    assert ids(root) == ["a.py:own"]
+    (root / "b.py").write_text(B_NOT_READ)
+    failed = error(run(root, "list", "--json", code=2))
+    assert "only `from b import *` (line 2) can bind it" in failed["error"]
+
+
+def test_a_branch_that_binds_barcas_name_is_not_the_modules_own(tmp_path):
+    """`try: from barca import asset` / `except ImportError: asset = None`: the name may be
+    barca's, so the file is not left without its node in silence."""
+    b = "try:\n    from barca import asset\nexcept ImportError:\n    asset = None\n\nN = globals()\n"
+    root = project(tmp_path, {"b.py": b, "a.py": ONLY_STAR})
+    failed = error(run(root, "list", "a.py", "--json", code=2))
+    assert "only `from b import *` (line 1) can bind it" in failed["error"]
+
+
+def test_a_star_import_of_a_module_with_a_syntax_error_is_named_too(tmp_path):
+    root = project(tmp_path, {"b.py": "def broken(:\n", "a.py": ONLY_STAR})
+    failed = error(run(root, "list", "a.py", "--json", code=2))
+    assert (
+        "this file does not import `asset`, only `from b import *` (line 1) can bind it"
+        in (failed["error"])
+    )
+    assert "b.py has a syntax error" in failed["error"]
+    assert failed["remediation"].startswith("Fix the syntax error in b.py, or import the name")
+
+
+def test_a_helper_only_an_unread_star_import_can_bind_is_read_as_the_modules(tmp_path):
+    """A documented limit, as on 0.63.7: `asset` is imported below the star import and is
+    barca's; `partitions` is not imported, and is read as somebody else's function, so the
+    asset is planned as one step, without its partitions (two steps when `b.py` is read)."""
+    a = (
+        "from b import *\nfrom barca import asset\n\n\n"
+        '@asset(partitions={"k": partitions(["x", "y"])})\ndef per(k):\n    return k\n'
+    )
+    root = project(
+        tmp_path, {"b.py": "from barca import partitions\n\nNAMES = globals()\n", "a.py": a}
+    )
+    assert ids(root, "a.py") == ["a.py:per"]
+    assert json.loads(run(root, "plan", "a.py").stdout)["total_steps"] == 1
+    (root / "b.py").write_text("from barca import partitions\n")
+    assert json.loads(run(root, "plan", "a.py").stdout)["total_steps"] == 2
+
+
+# Files that load as on 0.63.7: no decorator written with a name only the star import can
+# bind, or a star import that is not what leaves the name unbound.
+UNCHANGED = {
+    "no decorator": ("from b import *\n\n\ndef own() -> int:\n    return VALUE\n", B_NOT_READ),
+    "somebody else's decorator": (
+        "from b import *\n\n\n@cached\ndef own() -> int:\n    return 1\n",
+        "def cached(fn):\n    return fn\n\n\nNAMES = globals()\n",
+    ),
+    "a name the module binds to its own": (
+        ONLY_STAR,
+        "def asset(fn):\n    return fn\n\n\nNAMES = globals()\n",
+    ),
+    # In a `try`, an `if` or a `with` at the module's top level too, when no branch binds
+    # barca's.
+    "a name the module binds to its own in a try": (
+        ONLY_STAR,
+        "try:\n    from invoke import asset\nexcept ImportError:\n    asset = None\n\n"
+        "NAMES = globals()\n",
+    ),
+    "a name the module binds to its own in an if": (
+        ONLY_STAR,
+        "import os\n\nif os.environ.get('X'):\n    from invoke import asset\nelse:\n"
+        "    def asset(fn):\n        return fn\n\nNAMES = globals()\n",
+    ),
+    "a name the file binds": (
+        "from b import *\n\n\ndef asset(fn):\n    return fn\n\n\n@asset\ndef own():\n    return 1\n",
+        B_NOT_READ,
+    ),
+    "a star import of an installed module beside it": (
+        "from os.path import *\n" + ONLY_STAR,
+        B_NOT_READ,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", UNCHANGED)
+def test_a_file_without_such_a_decorator_lists_what_it_did(tmp_path, case):
+    a, b = UNCHANGED[case]
+    root = project(tmp_path, {"b.py": b, "a.py": a})
+    assert ids(root, "a.py") == []
+
+
+def test_the_all_refusal_names_the_line_of_the_statement(tmp_path):
+    """It named the line of the first `__all__` in the text: here the docstring's."""
+    b = '"""Sets __all__ below."""\n# __all__ is computed\nVALUE = 3\n\n__all__ = [n for n in ("VALUE",)]\n'
+    root = project(tmp_path, {"b.py": b, "a.py": OWN.format(star="from b import *")})
+    failed = error(run(root, "list", "a.py", "--json", code=2))
+    assert failed["error"].endswith(
+        "b.py (line 5) uses an `__all__` that is not set once to a literal list"
+    )
+
+
+ALIASED = (
+    "from barca import asset, collect as c, partitions\nfrom b import *\n\n\n"
+    '@asset(partitions={"k": partitions(["x", "y"])})\ndef per_region(k):\n    return k\n\n\n'
+    '@asset(inputs={"xs": c(per_region)})\ndef down(xs):\n    return xs\n'
+)
+
+
+def test_a_name_imported_under_an_alias_is_named_as_written(tmp_path):
+    """`from barca import collect as c` and a module that binds `c`: the error said the
+    module binds `collect` and suggested `from barca import collect`, which leaves `c` the
+    module's."""
+    root = project(tmp_path, {"b.py": "def c(xs):\n    return xs\n", "a.py": ALIASED})
+    failed = error(run(root, "list", "a.py", "--json", code=2))
+    assert failed["error"] == (
+        "Parse error: a.py:down (line 10): the inputs= key `xs` must name a step, got "
+        "`c(per_region)`: `c` here is b.py's, not barca's `collect`, since `from b import *` "
+        "(line 2) comes after the import from barca and b.py binds `c`"
+    )
+    assert "`from barca import collect as c`" in failed["remediation"]
+    assert "`from barca import collect`" not in failed["remediation"]
+    # What the remediation says to do.
+    (root / "a.py").write_text(
+        ALIASED.replace("from b import *\n", "from b import *\nfrom barca import collect as c\n")
+    )
+    assert sorted(ids(root, "a.py")) == ["a.py:down", "a.py:per_region"]
+
+
+def test_a_name_in_doubt_under_an_alias_suggests_the_alias(tmp_path):
+    """The module only may bind `c`: the error named `c`, and suggested an import that does
+    not bind it."""
+    root = project(tmp_path, {"b.py": "if False:\n    c = None\n", "a.py": ALIASED})
+    failed = error(run(root, "list", "a.py", "--json", code=2))
+    assert "cannot tell whether `c` here is barca's `collect`" in failed["error"]
+    assert "b.py (line 2) may bind `c` or not" in failed["error"]
+    assert "`from barca import collect as c`" in failed["remediation"]
+    assert "`from barca import collect`" not in failed["remediation"]
+    (root / "a.py").write_text(
+        ALIASED.replace("from b import *\n", "from b import *\nfrom barca import collect as c\n")
+    )
+    assert sorted(ids(root, "a.py")) == ["a.py:down", "a.py:per_region"]
