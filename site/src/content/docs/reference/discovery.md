@@ -80,16 +80,23 @@ the request is answered with the graph it has, which may be the one from before 
 change. Nothing keeps such a graph: the next request loads again, on every route, and the
 scheduler reads its jobs again every five seconds until a load ends with its files as it
 found them. With `--watch`, the watcher loads again once such files have been quiet for a
-moment. Files that are rewritten all the time (a generated module, a sync tool) therefore cost
-each request one load, not several.
+moment, and after one second when they are not: while a file keeps changing it loads, waits
+a second and loads again, so a change to another file shows on `GET /health` after about two
+loads and that second (`graph_stale` stays `true` until the files are still). Files that are
+rewritten all the time (a generated module, a sync tool) therefore cost each request one
+load, not several.
 
 With `--watch` those files are watched too, and a change to one reloads the graph and the
 schedule without a request. Outside the directories of the files the server was started
-with, a write to any other file loads nothing. A directory that did not exist at the last
-load is not watched, so what appears in it is seen by the next request and not by the
-schedule; from that request on its files are watched like the others. Renaming a watched
-directory away, or back, reloads nothing by itself: the next request sees its files gone or
-back, and an edit to one of them once the directory is back reloads as before.
+with, a write to any other file loads nothing. After each load the server watches the
+directories of the files that load read and stops watching the ones no file was read from
+any more. For a directory that did not exist at the last load it watches the nearest
+directory above it that does, up to the project root: when the missing directory is made the
+graph loads again, and its files are watched like the others. Deleting a watched directory,
+or renaming it away or back, reloads too. A missing directory outside the project root is
+not watched for: what appears in it is seen by the next request and not by the schedule.
+On macOS each watched directory holds one open file descriptor for itself and one for each
+directory above it.
 A walk finding no file importing barca remains an error (exit 2).
 
 Files you name explicitly are always read, whatever their name or location, and need not import

@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **`barca serve --watch` loads again while a file keeps changing, watches a directory that is deleted and made again, and gives up the directories it no longer reads (#1362).** Since 0.63.7 the watcher follows the files the graph was read from. Four defects in that: while such a file was rewritten more often than every 250 ms and each load saw it change, the watcher waited for it to be still and never loaded, so with only `GET /health` asked a change to another file was not reported for as long as the rewriting went on; it now waits one second at most. The set of watched directories only grew: a directory no file was read from any more stayed watched, on macOS with an open file descriptor for itself and each directory above it (16,246 descriptors for 120 helper packages eight directories deep, still held once the imports were removed; 46 now). A directory that was deleted, renamed away or not there at the last load was not noticed by the watcher: on macOS `rm -r` of one was often reported as the removal of the directory alone, which the watcher ignored, and on Linux a directory made again under the same name was not watched again. The watcher now loads when a directory the graph was read from, or one above it, is made, deleted or renamed, watches the nearest existing directory above a missing one (up to the project root), and after every load asks for each directory again. A request's load that ended while the watcher was at work on its own was not followed until the next load. Requests loaded for themselves throughout, so answers were right in each case. A request that need not load now asks for the state of each file once and not two or three times: at 200 files on macOS, `GET /assets` 1.6 to 1.2 ms and `GET /health` 0.56 to 0.39 ms. `barca docs discovery`.
+
 ## 0.63.7 (2026-12-24)
 
 ### Bug Fixes
