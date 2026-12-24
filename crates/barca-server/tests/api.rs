@@ -103,8 +103,18 @@ async fn state_targets_select_only_the_requested_upstream_cone() {
             .all(|n| n["name"] != "unrelated")
     );
     let (_, repeated) = send(&router, "GET", "/state?targets=first,first").await;
+    // `gap_seconds` is the time from `stale_since` to the request, rounded to the minute: it is
+    // 60 more when a minute ends between the two requests, which failed this test on a merge
+    // group (#1360). Everything else in a row is the same at any time.
+    let timeless = |mut rows: serde_json::Value| {
+        for row in rows.as_array_mut().unwrap() {
+            assert!(row.as_object_mut().unwrap().remove("gap_seconds").is_some());
+        }
+        rows
+    };
     assert_eq!(
-        repeated, first,
+        timeless(repeated),
+        timeless(first),
         "a targeted request does not reuse another cone"
     );
     for route in ["/state", "/state?targets="] {

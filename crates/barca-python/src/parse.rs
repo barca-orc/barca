@@ -108,7 +108,21 @@ pub fn extract_nodes(source: &str, file_path: &str) -> Result<Vec<ExtractedNode>
 const STAR_READABLE: &str = "either never mentions `__all__` or sets it once to a literal list, and \
      that uses none of: a star import of its own (other than `from barca import *`), \
      `globals`, `locals`, `vars`, `exec`, `eval`, `setattr`, `delattr`, `__dict__`, \
-     `__builtins__`, `sys.modules`, the string `\"__all__\"`";
+     `__builtins__`, `sys.modules`, `builtins` or `sys` bound to another name or reached \
+     through one (`import builtins as b; b.eval`, `s = sys`, `os.sys.modules`, \
+     `getattr(builtins, \"exec\")`), a dynamic import of `builtins`, `sys` or `__name__`, the \
+     string `\"__all__\"`";
+
+/// The import that binds `name` to barca's `export` again, as a remediation writes it: the
+/// name the file uses, which is not the export after `from barca import collect as c`
+/// (#1363).
+fn import_again(export: &str, name: &str) -> String {
+    if name == export {
+        format!("from barca import {export}")
+    } else {
+        format!("from barca import {export} as {name}")
+    }
+}
 
 /// The error for a barca name a star import may have bound again
 /// ([`crate::decorator_args::BarcaNames::shadowed_by_star`]): the line of the use, the star
@@ -153,9 +167,9 @@ fn star_doubt(
         )
     } else {
         format!(
-            "Import the name from barca again below the star import (`from barca \
-             import {export}`), or under another name (`from barca import {export} as \
-             barca_{export}`) and {with_that}."
+            "Import the name from barca again below the star import (`{}`), or under \
+             another name (`from barca import {export} as barca_{export}`) and {with_that}.",
+            import_again(export, name)
         )
     };
     let (message, fix) = match &shadowed.doubt {
@@ -219,6 +233,37 @@ fn star_doubt(
                  `class`, an assignment or an import). {again} See `barca docs assets`."
             ),
         ),
+        StarDoubt::OnlyFrom(why) => {
+            let (cannot_read, fix_module) = match why.as_ref() {
+                StarDoubt::SyntaxError { file, problem } => (
+                    format!("{file} has a syntax error ({problem})"),
+                    format!("Fix the syntax error in {file}, or import"),
+                ),
+                StarDoubt::Refused { file, what, line } => (
+                    format!("{file} (line {line}) uses {what}"),
+                    format!(
+                        "barca reads a star import without running it only from a module \
+                         that {STAR_READABLE}. Import"
+                    ),
+                ),
+                // Not built ([`crate::decorator_args::BarcaNames`]).
+                _ => (
+                    "it is not a module barca reads".to_string(),
+                    "Import".to_string(),
+                ),
+            };
+            (
+                format!(
+                    "cannot tell whether {what_is}: this file does not import `{name}`, only \
+                     `{written}` (line {star_line}) can bind it, and barca cannot read what \
+                     it binds: {cannot_read}"
+                ),
+                format!(
+                    "{fix_module} the name from barca in this file, below the star import \
+                     (`from barca import {export}`). See `barca docs assets`."
+                ),
+            )
+        }
         StarDoubt::MayNotRun { file } => (
             format!(
                 "cannot tell whether {what_is}: `{written}` \
@@ -881,9 +926,15 @@ fn extract_inputs(
             // `collect(x)` where a star import made `collect` its module's own: the usual
             // remediation would say to write what is written.
             if let Expr::Call(call) = &item.value
-                && let Some((export @ ("collect" | "asset_ref"), star, module)) =
+                && let Some((export @ ("collect" | "asset_ref"), name, star, module)) =
                     names.barca.taken_by_star(&call.func)
             {
+                // The name as the file wrote it: `c` after `from barca import collect as c`.
+                let was = if name == export {
+                    "barca's".to_string()
+                } else {
+                    format!("barca's `{export}`")
+                };
                 let at = star.min(source.len());
                 let written = source[at..].lines().next().unwrap_or("").trim();
                 let line = source[..at].matches('\n').count() + 1;
@@ -891,16 +942,16 @@ fn extract_inputs(
                     item.value.range().start().to_usize(),
                     format!(
                         "the inputs= key `{param_name}` must name a step, got `{}`: \
-                         `{export}` here is {module}'s, not barca's, since `{written}` \
+                         `{name}` here is {module}'s, not {was}, since `{written}` \
                          (line {line}) comes after the import from barca and {module} \
-                         binds `{export}`",
+                         binds `{name}`",
                         snippet(source, &item.value)
                     ),
                     format!(
-                        "Import the name from barca again below the star import (`from \
-                         barca import {export}`), or under another name (`from barca \
-                         import {export} as barca_{export}`) and use that. See `barca docs \
-                         assets`."
+                        "Import the name from barca again below the star import (`{}`), or \
+                         under another name (`from barca import {export} as \
+                         barca_{export}`) and use that. See `barca docs assets`.",
+                        import_again(export, name)
                     ),
                 ));
             }

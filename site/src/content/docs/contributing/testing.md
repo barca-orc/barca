@@ -341,7 +341,11 @@ coordinator's peak memory must grow by less than 3.8 KiB for each step the large
 more of, and the size check and the pack pass after the larger run must each hold at most
 20,000 rows of the metadata database at once, where holding every row is 100,001 (#655). A
 check over
-budget is measured once more from scratch and fails the job only if it fails again. Run it
+budget is measured once more from scratch and fails the job only if it fails again, and then
+says which measure was over which limit in an `::error::` annotation and at the top of the
+job summary, so `gh api repos/barca-orc/barca/check-runs/<id>/annotations` (or the check
+run's `output.summary`) shows it without the job's log. A Rust test that fails in
+`rust-tests` is reported the same way, with its output (`scripts/ci-rust-failures.py`). Run it
 locally with `BARCA_BIN=.venv/bin/barca python3 scripts/perf-gate.py`; on a loaded machine
 the wall-time check can fail without a regression. The modules a worker imports to start are
 a list in `python/tests/test_worker_startup.py` (in the quick subset): a new one fails the

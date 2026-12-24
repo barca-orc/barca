@@ -164,7 +164,8 @@ def benchmark(root):
                     "one_key" if changed == 1 else "batch",
                     changed,
                 )
-            measure(executable, project, count, label, "unchanged")
+            for _ in range(int(os.environ.get("UNCHANGED_REPEATS", "1"))):
+                measure(executable, project, count, label, "unchanged")
 
 
 if __name__ == "__main__":

@@ -642,7 +642,16 @@ async fn abort_returns_uploads_not_confirmed() {
     let bad = fx.write_local("fail/h.json", b"1");
     c.upload("fast", &fast).unwrap();
     c.upload("bad", &bad).unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Until both have their answer, not for a fixed time: the helper is a Python process,
+    // and on a loaded machine it had not started 150 ms later, so `fast` was not confirmed
+    // (#1360). `slow` is then queued and has none: the helper sleeps before it.
+    let answers = c.upload_progress_reader();
+    within(async {
+        while answers.read().answered < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
     c.upload("slow", &slow).unwrap();
     let (mut un, hashes) = within(c.abort()).await;
     un.sort();
