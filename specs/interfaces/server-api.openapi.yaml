@@ -3450,7 +3450,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/LedgerAccepted'
         '400':
-          description: Not a ledger post, or this server has no artifact store
+          description: Not a ledger post, a part that is 0 or above 1,000,000, or this server has no
+            artifact store
           content:
             application/json:
               schema:
@@ -3466,8 +3467,9 @@ paths:
             the posted digest (or size, for an object store); the error names the node. Or the request
             contradicts what the server holds of the run - the last request of a run in numbered parts
             without every request before it (reason ledger_parts_missing), a step the run already
-            recorded with another outcome, run hash or digest, or a step that is not one of a run
-            that is already recorded. Nothing from the request is recorded
+            recorded with another outcome, run hash or digest (while the run is not recorded yet), or
+            a step that is not one of a run that is already recorded. Nothing from the request is
+            recorded
           content:
             application/json:
               schema:
@@ -3524,25 +3526,43 @@ paths:
         digest rule above, whichever arrives first.
 
         Numbered requests. A request may carry part, its number among the requests of its run,
-        counted from 1. The server keeps which numbered requests of an unfinished run it recorded.
+        counted from 1 and at most 1,000,000: a request with part 0 or a larger number is refused
+        (400) before the database is read, and records nothing. barca fills a request with 2,000
+        step rows or 1,000,000 bytes of them, so the limit is a run of two billion steps or a
+        terabyte of step rows; it bounds what the server keeps and reads for one unfinished run
+        whatever number a client names. The server keeps which numbered requests of an unfinished
+        run it recorded.
         The last request (not partial) with part n above 1 is refused (409, reason
         ledger_parts_missing, nothing recorded and no run) unless requests 1 to n - 1 are held; the
+        error names the lowest missing requests, at most five, and says how many are missing when
+        there are more, and the
         client then sends the run from its first request. A request without part is not counted:
         a client of 0.63.7 or earlier does not number its requests, and for such a run the server
         does not check that every part arrived. barca numbers the requests of a run sent in
         several, sends parts of at most 1,000,000 bytes of step rows and 2,000 rows, and after a
         failure continues from the first request that was not answered 201.
 
-        One outcome a step. A request naming a step its run already recorded with another status,
-        run hash or digest is refused (409); nothing of it is recorded.
+        One outcome a step. Until the run is recorded, a request naming a step its run already
+        recorded with another status, run hash or digest is refused (409); nothing of it is
+        recorded.
 
         A recorded run. Once the run row exists, a request naming that client run id answers 201
         with its run_id and records nothing when the run holds every step the request names (its
         own row for the step, or a result of the step''s run hash another run recorded first). A
         request naming any other step is refused (409): a run takes no step after its last request.
+        What such a request says of a step the run holds is not compared with the run''s row: after
+        the last request, another status, run hash or digest for a step of the run is answered 201
+        and not recorded, where before the last request it is refused. The digest in a recorded row
+        can change after the run (a machine that finds other bytes at the result''s store location
+        records theirs), so a request sent again after a lost answer may differ from the row, and
+        a refusal would leave that client''s post waiting for good.
 
         An unfinished run. Until the last request is recorded, GET /assets/{name} does not list the
-        run''s step rows among recent_runs. A client that never sends the last request leaves the
+        run''s step rows among recent_runs or count them in total_runs. A run with a row in runs is
+        recorded whatever the server kept of its requests: a 0.63.7 server that recorded the last
+        request of a run this release began (a downgrade) leaves that record, which hides nothing
+        and is removed by the next request that records a run. A client that never sends the last
+        request leaves the
         verified results of its earlier requests in the ledger (POST /ledger/lookup keeps answering
         them) under a run id that names no run; the server does not remove them. Conformance:
         crates/barca-server/tests/api.rs
@@ -3550,8 +3570,11 @@ paths:
         the_last_request_of_a_run_is_refused_without_the_requests_before_it,
         a_request_after_the_last_one_is_refused_when_it_names_a_step_the_run_lacks,
         a_second_outcome_for_a_step_of_the_same_run_is_refused,
+        a_request_for_a_recorded_run_is_answered_as_the_run_and_records_nothing,
+        a_request_number_out_of_range_is_a_usage_error_decided_before_the_database,
         an_asset_lists_a_posted_run_only_once_the_run_is_recorded),
-        crates/barca-store/src/ledger.rs and python/tests/test_server_ledger_parts.py.'
+        crates/barca-db/src/db/ledger_parts.rs, crates/barca-store/src/ledger.rs and
+        python/tests/test_server_ledger_parts.py.'
   /runs:
     get:
       summary: List durable history joined with retained live runs
@@ -10114,8 +10137,10 @@ components:
         part:
           type: integer
           minimum: 1
+          maximum: 1000000
           description: The number of this request among the requests its run is sent in, counted
-            from 1. Absent on a run sent whole and from a client of 0.63.7 or earlier.
+            from 1. Absent on a run sent whole and from a client of 0.63.7 or earlier. A number
+            outside the range is refused (400).
     LedgerAccepted:
       type: object
       additionalProperties: false

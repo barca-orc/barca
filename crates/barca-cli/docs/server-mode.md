@@ -255,16 +255,18 @@ to 700 bytes (the node id, two 64-character hashes and the store path, which hol
 sent as several `POST /ledger/runs`, each with the run row and a consecutive slice of
 the step rows, at most 1,000,000 bytes and 2,000 rows of them, `"partial": true` on every
 request but the last, and its number in `"part"`, counted from 1. A 50,000-step run is 25 to
-35 requests.
+35 requests. The server takes numbers up to 1,000,000 (two billion steps at 2,000 a request)
+and answers `400` to 0 or a larger one, before it reads its database.
 
 - Each request is checked against the store and recorded on its own, in one transaction. The
   results of a request the server accepted are in the ledger from then on, and other machines
   get hits for them.
 - The run itself is recorded by the last request. Until then the server's `history` and
   `GET /runs` do not show it, and `GET /assets/{name}` does not list its step rows among the
-  asset's recent runs: they appear there with the run.
+  asset's recent runs or count them in its `total_runs`: they appear there with the run.
 - The server refuses the last request (`409`, `reason` `ledger_parts_missing`) unless it holds
-  every numbered request before it, so a run is not recorded with some of its steps. A client
+  every numbered request before it, so a run is not recorded with some of its steps. The error
+  names the lowest missing requests, five at most, and how many there are. A client
   of 0.63.7 or earlier does not number its requests, and the server cannot count them: it
   records such a run from whatever requests arrived, as before.
 - If a request is refused or does not arrive, the command stops sending, prints the warning
@@ -276,11 +278,17 @@ request but the last, and its number in `"part"`, counted from 1. A 50,000-step 
   sending it twice leaves one row a step. If the server no longer holds the acknowledged
   requests (its database was replaced), it says so and the command sends the run from its
   first request.
-- A request that names a step the run already recorded with another outcome, run hash or
-  digest is refused (`409`), and so is a request for a run that is already recorded when it
-  names a step that is not one of the run's. Nothing of such a request is recorded. Up to
-  0.63.7 the first was answered `201` and the earlier row kept, and the second was answered
-  `201` and nothing recorded.
+- Until the run is recorded, a request that names a step the run already recorded with another
+  outcome, run hash or digest is refused (`409`). A request for a run that is already recorded
+  is refused (`409`) when it names a step that is not one of the run's. Nothing of such a
+  request is recorded. Up to 0.63.7 the first was answered `201` and the earlier row kept, and
+  the second was answered `201` and nothing recorded.
+- A request for a run that is already recorded that names only steps of the run is answered
+  `201` with the run's id and records nothing, whatever it says of those steps: another
+  outcome, run hash or digest for a step is refused only before the last request. A recorded
+  digest can change after the run (a machine that finds other bytes at the result's store
+  location records theirs), so a request sent again after a lost answer may differ from the
+  row; refusing it would keep that machine's post `unsynced` for good.
 - Two machines that post the same result are handled as for a run in one request (below):
   the first one recorded stays, and the other is told if its bytes differ.
 

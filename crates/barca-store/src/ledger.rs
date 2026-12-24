@@ -105,8 +105,8 @@ pub struct RefreshAccepted {
 }
 
 pub use barca_model::ledger_post::{
-    LOOKUP_MAX_KEYS, LedgerPost, LedgerRun, LedgerStep, PART_MAX_BYTES, PART_MAX_STEPS,
-    POST_MAX_BYTES, PostAccepted, REASON_PARTS_MISSING, REFRESH_MAX_NODES,
+    LOOKUP_MAX_KEYS, LedgerPost, LedgerRun, LedgerStep, PART_MAX_BYTES, PART_MAX_NUMBER,
+    PART_MAX_STEPS, POST_MAX_BYTES, PostAccepted, REASON_PARTS_MISSING, REFRESH_MAX_NODES,
 };
 
 /// What a client needs from `GET /health`.
@@ -153,8 +153,8 @@ pub enum LedgerError {
     /// The post was not sent: it does not fit one request and the server takes no parts.
     NotSent(String),
     /// Request `part` of the `of` a run was sent in failed (`of` is not known for a run whose
-    /// step rows are read a request at a time). The steps of the requests before it are
-    /// recorded; the run is not.
+    /// step rows are read a request at a time). The server acknowledged the requests before
+    /// it (it holds their steps, unless it lost its database since); the run is not recorded.
     Part {
         part: usize,
         of: Option<usize>,
@@ -177,8 +177,8 @@ impl LedgerError {
             ),
             LedgerError::NotSent(why) => why.clone(),
             LedgerError::Part { part, of, error } => format!(
-                "request {part} of the {} failed ({}); the results of the requests before it \
-                 are recorded there, the run is not",
+                "request {part} of the {} failed ({}); the server acknowledged the requests \
+                 before it, and the run is not recorded there",
                 match of {
                     Some(of) => format!("{of} the run is sent in"),
                     None => "run".to_string(),
@@ -1866,6 +1866,10 @@ pub async fn accept(
     let client_run_id = post.run.run_id.trim();
     if client_run_id.is_empty() {
         return Err(Rejection::Usage("the post's run has no run_id".to_string()));
+    }
+    // Before the database is opened: the number is the client's (#1357).
+    if let Some(problem) = post.part_problem() {
+        return Err(Rejection::Usage(problem));
     }
     if let Some(dir) = std::path::Path::new(&cfg.db_path).parent() {
         std::fs::create_dir_all(dir)

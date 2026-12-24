@@ -241,11 +241,14 @@ pub async fn get_asset_stats(db_path: &str, node_id: &str) -> Result<AssetStats,
         }
     }
 
+    // The count and the list below follow one rule: the step rows of a run a client is still
+    // posting are not executions of a run yet (#1357).
+    let finished = finished_runs(&conn).await?;
     let total_runs: i64;
     {
         let mut rows = conn
             .query(
-                "SELECT COUNT(*) FROM materializations WHERE node_id = ?1",
+                &format!("SELECT COUNT(*) FROM materializations WHERE node_id = ?1{finished}"),
                 [node_id.to_string()],
             )
             .await
@@ -274,7 +277,9 @@ pub async fn get_asset_stats(db_path: &str, node_id: &str) -> Result<AssetStats,
     let cache_hit_rate = if total_runs > 1 {
         let mut rows = conn
             .query(
-                "SELECT COUNT(*) - COUNT(DISTINCT run_hash) FROM materializations WHERE node_id = ?1 AND run_hash IS NOT NULL AND run_hash != ''",
+                &format!(
+                    "SELECT COUNT(*) - COUNT(DISTINCT run_hash) FROM materializations WHERE node_id = ?1 AND run_hash IS NOT NULL AND run_hash != ''{finished}"
+                ),
                 [node_id.to_string()],
             )
             .await
@@ -314,7 +319,6 @@ pub async fn get_asset_stats(db_path: &str, node_id: &str) -> Result<AssetStats,
     let median_max_rss_bytes = (!all_rss.is_empty()).then(|| all_rss[(all_rss.len() - 1) / 2]);
 
     // Recent runs (last 10).
-    let finished = finished_runs(&conn).await?;
     let mut rows = conn
         .query(
             &format!(

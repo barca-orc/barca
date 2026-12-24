@@ -225,11 +225,14 @@ every database from before 0.29.2 (#629):
   such a body and skips the row: after a downgrade the post waits until an upgrade.
 - `ledger_parts` (#1357, on a server): `(run_id TEXT, part INTEGER, steps INTEGER, created_at
   TEXT, PRIMARY KEY (run_id, part))`, the requests of a run a client is posting in parts
-  (`POST /ledger/runs` with `partial`) that were recorded; `part` 0 for a request that did not
-  say which it is. A row means the run is not recorded yet: the last request is checked against
-  the rows and deletes them in the transaction that inserts the run, and `GET /assets/{name}`
-  leaves the step rows of such a run id out of `recent_runs`. A post its client never finishes
-  keeps its rows. Created by `init_db`; a reader of a database without the table (written by
+  (`POST /ledger/runs` with `partial`) that were recorded; `part` is 1 to 1,000,000, or 0 for a
+  request that did not say which it is. A row of a run id with no row in `runs` means the run
+  is not recorded yet: the last request is checked against the rows and deletes them in the
+  transaction that inserts the run, and `GET /assets/{name}` leaves the step rows of such a run
+  id out of `recent_runs` and `total_runs`. A post its client never finishes keeps its rows. A
+  row of a run that is in `runs` says nothing (a 0.63.7 server recorded the run's last request
+  and does not know the table): readers ignore it, and the next request that records a run
+  deletes it. Created by `init_db`; a reader of a database without the table (written by
   an earlier release, read as it is) leaves nothing out. Older binaries ignore it.
 - `idx_runs_client (client_run_id) WHERE client_run_id IS NOT NULL` (#1357, a partial index on
   `runs`): the run a client's post was recorded as, looked up by every `POST /ledger/runs`,

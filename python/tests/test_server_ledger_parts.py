@@ -208,7 +208,10 @@ def test_a_run_refused_part_way_keeps_what_was_verified_and_the_next_command_fin
         [line] = [line for line in err.splitlines() if "is still not recorded" in line]
         assert "request " in line and " of the run failed" in line, line
         assert f"the server refused it: {late['node_id']}: there is no object at" in line, line
-        assert "the results of the requests before it are recorded there" in line, line
+        assert (
+            "the server acknowledged the requests before it, and the run is not recorded there"
+            in line
+        ), line
         post = post_of(team.a, run_id)
         assert post["state"] == "unsynced"
         assert "no object" in post["error"]

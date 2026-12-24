@@ -364,6 +364,11 @@ pub async fn record_post(
         // client's run id up before it verified the objects ([`recorded_post`]); this is a
         // seek of the id every request of the run records under.
         if db::runs::run_exists(&conn, &run_id).await.map_err(failed)? {
+            // A release without `ledger_parts` (0.63.7 and earlier) that recorded the run
+            // left its rows: the run is recorded, so they say nothing any more.
+            db::ledger_parts::finish(&conn, &run_id)
+                .await
+                .map_err(failed)?;
             return match answer_recorded(&conn, run_id.clone(), post)
                 .await
                 .map_err(failed)?
@@ -378,27 +383,20 @@ pub async fn record_post(
                 .map_err(failed)?;
         } else {
             if let Some(last) = post.part.filter(|n| *n > 1) {
-                let held = db::ledger_parts::recorded(&conn, &run_id)
+                // Read from the rows held, never counted over `1..last`: the number is the
+                // client's, and this runs inside the transaction (#1357).
+                let missing = db::ledger_parts::missing_before(&conn, &run_id, last)
                     .await
                     .map_err(failed)?;
-                let missing: Vec<String> = (1..last)
-                    .filter(|n| !held.contains(n))
-                    .map(|n| n.to_string())
-                    .collect();
-                if !missing.is_empty() {
+                if missing.count > 0 {
                     return refuse(
                         &mut refused,
                         PostRefused::PartsMissing(format!(
                             "this is request {last} of the {last} run {client_run_id} is sent \
-                             in, and this server does not hold {} {} of it; nothing of this \
+                             in, and this server does not hold {} of it; nothing of this \
                              request was recorded and there is no run\n\
                              Send the run again from its first request.",
-                            if missing.len() == 1 {
-                                "request"
-                            } else {
-                                "requests"
-                            },
-                            missing.join(", ")
+                            missing.describe()
                         )),
                     );
                 }
@@ -406,7 +404,7 @@ pub async fn record_post(
             db::runs::insert_posted_run(&conn, &run_id, &post.run)
                 .await
                 .map_err(failed)?;
-            db::ledger_parts::finish(&conn, &run_id)
+            db::ledger_parts::finish_recorded(&conn, &run_id)
                 .await
                 .map_err(failed)?;
         }
