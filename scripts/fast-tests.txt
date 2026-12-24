@@ -20,6 +20,7 @@ test_folded_key_readiness.py
 test_get_output_shape.py
 test_group_preparation.py
 test_helper_hashing.py
+test_graph_conformance.py
 test_identity.py
 test_input_parameters.py
 test_key_readiness.py
