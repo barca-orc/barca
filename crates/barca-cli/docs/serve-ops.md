@@ -168,7 +168,10 @@ are dealt with by the holder (`interrupted`, or resumed) within a few seconds, w
 of a startup. A file nobody holds is removed by the holder once that server's rows are dealt
 with; the last server's own file stays until the next one starts. A row written by barca
 0.63.7 or earlier names no server and is taken by whichever server reconciles the queue, as
-before. When a server's file was deleted while it runs, its rows are judged by its pid on the
+before. That includes the rows of a 0.63.7 server that is still running beside newer ones:
+it has no file, so its queued run can start a second time and its executing run can be
+recorded `interrupted`, and the queue is now reconciled when any other server exits, not
+only when the holder starts. Upgrade every server of a project together. When a server's file was deleted while it runs, its rows are judged by its pid on the
 same host (a pid in use by another process reads as alive, and the rows wait); on another
 host they count as a dead server's.
 
