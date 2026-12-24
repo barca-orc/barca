@@ -20,13 +20,21 @@
 //!
 //! # When the guard is started
 //!
-//! Starting a process is not free: this binary takes about 1.3 ms of CPU to start and exit
-//! on Linux and several on macOS, which a run of one trivial step would pay in full. So the
+//! Starting a process is not free: a run with a guard used 1.6 ms more CPU on Linux and
+//! 8.8 ms more on macOS than one without, which a run of one trivial step would pay in full
+//! (started with the first worker it cost that run 2.8 ms on macOS, where this binary loads
+//! system frameworks before `main`). So the
 //! guard is started [`START_DELAY`] after the process started its first worker, by a timer
 //! of the runtime its pool runs on, and a command that is over before then starts none. A worker
 //! started after that time brings the guard with it if there is none, after the worker is
 //! started, never before: a worker has an interpreter to start meanwhile. What this costs is
 //! stated with the constant.
+//!
+//! "Gone" is when the kernel has closed the coordinator's descriptors, which it does once the
+//! last thread of the process has ended. A thread that is inside a system call that cannot
+//! be interrupted ends when the call returns: a coordinator killed while its recorder thread
+//! was in `fsync` kept the pipe open for up to 3.6 s (6 of 180 kills, on Docker Desktop's
+//! disk).
 //!
 //! # What crosses the pipe
 //!

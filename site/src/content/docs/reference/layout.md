@@ -139,16 +139,17 @@ barca history --json            # the run is `running`; `steps_executed` is the 
   the processes the step started, and a worker that is frozen while its `parallel()` branches
   run. Then the guard exits. Measured from `kill -9` of a `barca run` to the worker and a
   child process of its step being gone, 20 runs each: 2 ms median (54 ms at most) on macOS,
-  4 ms (5 ms) on Linux; for a frozen `parallel()` caller and its two branches 2 ms (4 ms) and
+  4 ms (5 ms; the last limit below is the exception) on Linux; for a frozen `parallel()` caller and its two branches 2 ms (4 ms) and
   3 ms (6 ms); for a killed `barca serve`, 10 runs, 2 ms (6 ms) and 4 ms (10 ms). A process
   that ignores SIGTERM goes with the SIGKILL, 0.2 s later. Through 0.63.7 a worker went on
   until its step returned, and a process the step had started went on after that.
 
   There is one guard per barca process, not one per worker or per run: a server keeps its
   guard for all its runs. Barca starts it half a second after it starts its first worker, and
-  a command that is over by then starts none, so a short run does not pay for it (starting it
-  takes about 1 ms of CPU on Linux and 5 ms on macOS; it holds about 0.5 MB of memory of its
-  own on Linux and 2 MB on macOS). A barca that exits by itself, Ctrl-C and SIGTERM included,
+  a command that is over by then starts none, so a short run does not pay for it (a run of
+  one 0.8 s step used 2 ms more CPU on Linux and 9 ms more on macOS with the guard than
+  without, once per barca process; the guard holds about 0.5 MB of memory of its own on Linux
+  and 2 MB on macOS). A barca that exits by itself, Ctrl-C and SIGTERM included,
   ends its guard and waits for it: no guard is left behind, running or as a zombie, also where
   process 1 does not reap (a container whose entrypoint is `barca serve`). The guard is in a
   process group of its own and ignores SIGINT, SIGHUP, SIGTERM and SIGQUIT: only the end of
@@ -160,7 +161,11 @@ barca history --json            # the run is `running`; `steps_executed` is the 
   (`subprocess.Popen(..., start_new_session=True)`, a daemon) is not in the worker's group and
   goes on; with its guard killed (`kill -9` of the guard's pid) a barca is unguarded until it
   starts its next worker, which starts a new guard; and nothing holds a later run of the same
-  node back until the killed run's processes are gone.
+  node back until the killed run's processes are gone. The pipe ends when the system has
+  closed the dead barca's files, and it does that only once every thread of barca is gone: a
+  thread that is in the middle of a write to disk finishes it first. With `.barca/` on Docker
+  Desktop's disk, 6 of 180 kills of a `barca run` took up to 3.6 s instead of milliseconds
+  for that reason (the thread that records finished steps was in `fsync`).
 - **History says so.** `barca history` reports a run whose process no longer exists as
   `interrupted`, with `finished_at` and `elapsed_seconds` `null` (nobody saw it end) and
   `steps_executed` at what it had recorded. It does so as soon as the process is gone, and

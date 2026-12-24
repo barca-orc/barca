@@ -325,7 +325,10 @@ the guard: a coordinator that exits by itself leaves no guard, running or zombie
 is started by a command that ends within the 500 ms. A worker's stdin is `/dev/null`. Not
 covered: a coordinator killed within 500 ms of starting its first worker; a coordinator
 whose guard was killed, until it starts its next worker; and the descendants of a leader the
-coordinator has already reaped, for the rest of the coordinator's own 200 ms grace. This
+coordinator has already reaped, for the rest of the coordinator's own 200 ms grace.
+End-of-file comes when the kernel has closed the dead coordinator's descriptors, which waits
+for a coordinator thread inside an uninterruptible system call (seen: `fsync` of the
+metadata database, up to 3.6 s). This
 orders nothing: a later run of the same node is not held until the group is confirmed empty.
 Conformance:
 [worker lifeline](../../python/tests/test_worker_lifeline.py) kills real `barca run` and
