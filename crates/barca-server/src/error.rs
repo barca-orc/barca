@@ -154,6 +154,23 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Why an event cursor (`Last-Event-ID`, `?after=`) cannot be resumed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorError {
+    Invalid,
+    Mismatch,
+    Expired,
+}
+impl CursorError {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid_event_cursor",
+            Self::Mismatch => "event_cursor_mismatch",
+            Self::Expired => "event_cursor_expired",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,22 +231,5 @@ mod tests {
             envelope.remediation.as_deref(),
             Some("GET /runs lists them.")
         );
-    }
-}
-
-/// Why an event cursor (`Last-Event-ID`, `?after=`) cannot be resumed from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CursorError {
-    Invalid,
-    Mismatch,
-    Expired,
-}
-impl CursorError {
-    pub fn reason(self) -> &'static str {
-        match self {
-            Self::Invalid => "invalid_event_cursor",
-            Self::Mismatch => "event_cursor_mismatch",
-            Self::Expired => "event_cursor_expired",
-        }
     }
 }

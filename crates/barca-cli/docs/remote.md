@@ -372,19 +372,29 @@ not uploaded` counts the ones that are still pending and that no other run has t
 that run is cancelled, fails or is killed, the command takes the results over and uploads
 them itself, and the `still waiting` line names the run that holds them now when another
 command took them first. It stops waiting when the runs that hold them have settled nothing
-at all for `transfer_timeout` (`[barca] warning: no longer waiting for 3 pending results this
+they held for `transfer_timeout` (`[barca] warning: no longer waiting for 3 pending results this
 run needs, held by run <id> on this machine, which has 4 left to upload: nothing was
 confirmed for 600s (transfer_timeout); what the server does not have is computed again`) and
-goes on as a run without the wait: it computes them. Without a server only `get -o url`
+goes on as a run without the wait: it computes them. Only those runs count: a result
+another run on the machine uploads, a result a holding run adds (a step it computed) and
+another run taking the awaited results over do not restart that limit. (With the awaited
+result held by a run that uploaded nothing and a second run that recorded and settled a
+result of its own every 0.3 s, `transfer_timeout` 1: the wait ended after 1 s. Up to 0.63.7
+it went on for as long as the second run did.) Without a server only `get -o url`
 waits (below); for any other command there is no wait and nothing is uploaded before the
 steps: this machine's own record is the cache, and a pending result is a hit.
 
 A command that waits holds no result it is not uploading: it takes the results it uploads
-beside its steps after the wait, when nothing it needs is held by another run. One case is
-left: when another run ends between that claim and the read of the held results after it,
-the command waits while it holds them, and two commands in that state can wait for each
-other until `transfer_timeout`, after which both go on and compute. (Up to this
-change it took them before it waited. With `noisy` held by a run W, a `get noisy` that
+beside its steps after the wait, when nothing it needs is held by another run. When another
+run ends between that claim and the command's next look at what earlier runs left, and the
+command has to wait after all, it first gives back the results it had just taken; they are
+as they were before, and the next claim, its own or another command's, takes them. (Up to
+0.63.7 it kept them. With two commands each stopped before and after that claim while two
+other runs ended with their uploads refused, each held the results the other needed: both
+printed `still waiting` for the whole `transfer_timeout`, 8 s in that run, and each then
+computed its node again. Now the first to look takes and uploads them, 0.2 s after both
+were let go, and neither runs a step. Without the stops this was not seen.) (Up to 0.63.6
+it took them before it waited. With `noisy` held by a run W, a `get noisy` that
 waited for W held the pending `feed` and `from_feed` meanwhile; W was killed and a
 `get from_feed` started before the first command looked again: it took `noisy` and waited
 for the first command, which then waited for it. Both printed `still waiting` for the whole
@@ -399,10 +409,18 @@ that run. (With `total` pending and held by a `get sales` whose uploads the stor
 answer, `get total -o url` printed `[barca] waiting for pending uploads to <store>: 1 pending
 result this run needs, held by run <id> on this machine, which has 3 left to upload`, and
 printed the link when the store answered.) When that run has settled nothing for
-`transfer_timeout` the command stops waiting (without a server the warning ends
-`...; the command goes on without them`) and
+`transfer_timeout` the command stops waiting. Without a server the warning ends
+`...; the command goes on without them` and the command
 is exit 3, `the result of pipeline.py:total is not in the store yet: run <id>, still running
-on this machine, has its upload`, which says to retry when that run has ended. A result
+on this machine, has its upload`, which says to retry when that run has ended. With a server
+it goes on as any command with a server does then: the server does not have the result, so
+the command computes it again, uploads that copy and prints its link, exit 0. (With `total`
+pending, held by a `get sales` whose uploads the store did not answer, a server configured
+and `transfer_timeout` 3: `get total -o url` printed the `no longer waiting` warning ending
+`what the server does not have is computed again`, ran `total` and printed the link; the
+`get sales`, let go afterwards, warned that `total` `was computed again by another run while
+this one uploaded the earlier copy` and kept that upload pending. When the store answered
+instead, `get total -o url` printed the link without running a step.) A result
 whose upload fails in the `-o url` command's own run is uploaded again before signing,
 outside a run: a run that starts at that moment may take the same pending result and upload
 the same file too.

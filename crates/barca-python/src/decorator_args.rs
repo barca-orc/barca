@@ -512,6 +512,10 @@ pub(crate) struct StarExports {
 pub(crate) struct StarRefusal {
     pub(crate) what: String,
     pub(crate) line: usize,
+    /// The barca names the module binds at its top level to something of its own (`def
+    /// task`, `from invoke import task`): what its star import gives under such a name is
+    /// not taken for barca's.
+    pub(crate) own: Vec<String>,
 }
 
 /// Where a module may bind a name without the source saying whether it does.
@@ -542,6 +546,9 @@ pub(crate) enum StarDoubt {
     /// The module (`file`) binds the name, and the star import is inside a block of the
     /// importing file (`if`, `try`), which may not run.
     MayNotRun { file: String },
+    /// The importing file never binds the name, and a star import that was not read is all
+    /// that can: why it was not read ([`Self::Refused`] or [`Self::SyntaxError`]).
+    OnlyFrom(Box<StarDoubt>),
 }
 
 /// A barca name that a later star import may have bound again
@@ -675,6 +682,11 @@ pub(crate) fn literal_star_exports(source: &str) -> Option<Vec<String>> {
     if safety.uncertain || safety.references != 1 {
         return None;
     }
+    // `builtins` under another name and a module named at run time reach `eval` and `exec`
+    // as surely as their names do. `sys` does not count here, as `sys.modules` does not.
+    if Reach::first(source, body, false).is_some() {
+        return None;
+    }
     let value = body.iter().find_map(|stmt| match stmt {
         ast::Stmt::Assign(a)
             if a.targets.len() == 1
@@ -779,38 +791,28 @@ pub(crate) fn star_refusal(source: &str) -> Option<StarRefusal> {
 /// one literal list. The first such construct other than `__all__` is the one named; a
 /// literal `__all__` beside `globals()` is unreadable for the `globals()`.
 fn refusal(source: &str, body: &[ast::Stmt]) -> Option<StarRefusal> {
-    /// The names `sys` goes by: `x.modules` is `sys.modules` only for one of them.
-    struct SysNames<'a>(Vec<&'a str>);
-    impl<'a> Visitor<'a> for SysNames<'a> {
-        fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
-            if let ast::Stmt::Import(i) = stmt {
-                for alias in i.names.iter().filter(|a| a.name.as_str() == "sys") {
-                    self.0
-                        .push(alias.asname.as_ref().map_or("sys", |n| n.as_str()));
-                }
-            }
-            visitor::walk_stmt(self, stmt);
-        }
-    }
-    /// The first construct found with its offset, whether `__all__` is mentioned, and how
-    /// deep the statement being visited is nested.
-    struct Refusal<'a> {
-        sys: Vec<&'a str>,
+    /// The first construct found with its offset, the statement that first mentions
+    /// `__all__`, the innermost statement being visited and how deep it is nested.
+    struct Refusal {
         found: Option<(String, usize)>,
-        all: bool,
+        all: Option<usize>,
+        stmt: usize,
         depth: usize,
     }
-    impl Refusal<'_> {
+    impl Refusal {
         fn found(&mut self, what: String, at: usize) {
             self.found.get_or_insert((what, at));
         }
+        fn all(&mut self) {
+            self.all.get_or_insert(self.stmt);
+        }
     }
-    impl<'a> Visitor<'a> for Refusal<'_> {
+    impl<'a> Visitor<'a> for Refusal {
         fn visit_expr(&mut self, expr: &'a Expr) {
             let at = expr.range().start().to_usize();
             match expr {
-                Expr::Name(n) if n.id.as_str() == "__all__" => self.all = true,
-                Expr::Attribute(a) if a.attr.as_str() == "__all__" => self.all = true,
+                Expr::Name(n) if n.id.as_str() == "__all__" => self.all(),
+                Expr::Attribute(a) if a.attr.as_str() == "__all__" => self.all(),
                 Expr::StringLiteral(s) if s.value.to_str() == "__all__" => {
                     self.found("the string `\"__all__\"`".to_string(), at)
                 }
@@ -824,12 +826,9 @@ fn refusal(source: &str, body: &[ast::Stmt]) -> Option<StarRefusal> {
                         _ => None,
                     };
                     // A method of an object (`model.eval()`, `net.modules()`) is neither the
-                    // builtin `eval` nor `sys.modules`: only those change a module's names.
-                    let refused = match attr {
-                        "eval" => on == Some("builtins"),
-                        "modules" => on.is_some_and(|n| self.sys.contains(&n)),
-                        _ => REFLECTION.contains(&attr),
-                    };
+                    // builtin `eval` nor `sys.modules`: only those change a module's names,
+                    // and [`Reach`] finds them under every name `builtins` and `sys` go by.
+                    let refused = !matches!(attr, "eval" | "modules") && REFLECTION.contains(&attr);
                     if refused {
                         let what = match on {
                             Some(on) => format!("`{on}.{attr}`"),
@@ -852,6 +851,12 @@ fn refusal(source: &str, body: &[ast::Stmt]) -> Option<StarRefusal> {
                 ast::Stmt::Import(i) => (&i.names[..], None),
                 _ => (&[], None),
             };
+            let outer = std::mem::replace(&mut self.stmt, at);
+            if let ast::Stmt::Global(g) = stmt
+                && g.names.iter().any(|n| n.as_str() == "__all__")
+            {
+                self.all();
+            }
             self.depth += 1;
             for alias in aliases {
                 let name = alias.name.as_str();
@@ -865,7 +870,7 @@ fn refusal(source: &str, body: &[ast::Stmt]) -> Option<StarRefusal> {
                         .as_ref()
                         .is_some_and(|n| n.as_str() == "__all__")
                 {
-                    self.all = true;
+                    self.all();
                 } else if from_sys && name == "modules" {
                     self.found("`sys.modules`".to_string(), at);
                 } else if IMPORTED_REFLECTION.contains(&name) {
@@ -874,30 +879,483 @@ fn refusal(source: &str, body: &[ast::Stmt]) -> Option<StarRefusal> {
             }
             visitor::walk_stmt(self, stmt);
             self.depth -= 1;
+            self.stmt = outer;
         }
     }
-    let mut sys = SysNames(vec!["sys"]);
-    visitor::walk_body(&mut sys, body);
     let mut refusal = Refusal {
-        sys: sys.0,
         found: None,
-        all: false,
+        all: None,
+        stmt: 0,
         depth: 0,
     };
     visitor::walk_body(&mut refusal, body);
     let line_of = |offset: usize| source[..offset.min(source.len())].matches('\n').count() + 1;
-    if let Some((what, at)) = refusal.found {
+    // The first of the two in the source is the one named.
+    let found = [refusal.found, Reach::first(source, body, true)]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(_, at)| *at);
+    let own = || {
+        let bindings = top_level_bindings(body);
+        let mut own: Vec<String> = exported_names()
+            .filter(|name| match bindings.get(*name) {
+                Some(TopLevel::Other) => true,
+                Some(TopLevel::Maybe(_)) => own_in_blocks(body, name),
+                _ => false,
+            })
+            .map(str::to_string)
+            .collect();
+        own.sort_unstable();
+        own
+    };
+    if let Some((what, at)) = found {
         return Some(StarRefusal {
             what,
             line: line_of(at),
+            own: own(),
         });
     }
-    // `__all__` bound by a `def`, a `class`, an `except ... as` or a pattern is a name
-    // bound at module scope like any other.
-    (refusal.all || BarcaNames::of(body).bound.contains("__all__")).then(|| StarRefusal {
+    // The statement that mentions `__all__` (#1363: not the first place the text is, which
+    // can be a comment or a docstring). `__all__` bound by a `def`, a `class`, an
+    // `except ... as` or a pattern is a name bound at module scope like any other, and the
+    // statement is the one that binds it.
+    let bound = || {
+        body.iter()
+            .find(|stmt| {
+                BarcaNames::of(std::slice::from_ref(*stmt))
+                    .bound
+                    .contains("__all__")
+            })
+            .map(|stmt| first_binding(stmt, "__all__"))
+    };
+    let at = refusal.all.or_else(bound)?;
+    Some(StarRefusal {
         what: "an `__all__` that is not set once to a literal list".to_string(),
-        line: line_of(source.find("__all__").unwrap_or(0)),
+        line: line_of(at),
+        own: own(),
     })
+}
+
+/// The ways a module reaches the module object `builtins` or `sys` under another name
+/// (#1363). [`refusal`] reads `builtins.<name>` and `sys.<name>` by the attribute's name;
+/// through any of these `eval`, `exec` and `sys.modules` bind a name of the module with no
+/// statement that names it:
+///
+/// - `.eval` or `.modules` on a name an import of the module gives `builtins` or `sys`
+///   (`import builtins as b`, `from os import sys as s`), or on `sys` as an attribute of a
+///   name `os` or `importlib` is imported as (`os.sys.modules`), or `os.path` or
+///   `importlib.util` (`from os import path`; `path.sys.modules`);
+/// - either module bound to another name: the value of an assignment or a walrus, what a
+///   `for` iterates over, a parameter's default, what `with nullcontext(...) as` hands
+///   back, the subject of a `match` with a case that captures (`B = builtins`,
+///   `s = os.sys`, `for s in [sys]`). What happens to the name is not followed;
+/// - `getattr` of either with a string literal that names what [`refusal`] refuses as an
+///   attribute (`getattr(builtins, "exec")`, `getattr(sys, "modules")`);
+/// - `__import__`, `import_module` imported from anywhere, an attribute of either name
+///   (`importlib.import_module`) or `getattr(..., "__import__")`, called with a string
+///   literal that names `builtins` or `sys`, as the module or as `package=`, or called
+///   with `__name__`, which names this module. One use of such a call is read: an attribute
+///   taken from it at once that is read on the module's name
+///   (`__import__("sys").stdout` is `sys.stdout`; [`Reach::attribute_of_import`]).
+///
+/// Only what a module that loaded before could not have meant otherwise is refused. A name
+/// `sys` or `builtins` that no import of the module binds, or that is a parameter, is the
+/// module's own (`sys = control.tf(...)`); the module passed as an argument binds nothing
+/// in the module (`mock.patch.object(sys, "argv", [])`, `type(sys)`), and neither does a
+/// comparison; `getattr(sys, "frozen", False)` is `sys.frozen`. A dynamic import of a
+/// module named at run time (`import_module(f"plugins.{name}")`) is not followed, and
+/// neither is a module the source never names this way (`getattr(os, "sys")`, a frame's
+/// `f_globals`): the manual states the limits.
+struct Reach<'a> {
+    source: &'a str,
+    /// The names imports of this module give `builtins` and `sys`.
+    builtins: Vec<&'a str>,
+    sys: Vec<&'a str>,
+    /// The names `import os` and `import importlib` give those modules: `os.sys` is `sys`.
+    carriers: Vec<&'a str>,
+    importers: Vec<&'a str>,
+    /// Whether a way to `sys` counts: not beside a literal `__all__`, where `sys.modules`
+    /// does not count either ([`literal_star_exports`]).
+    count_sys: bool,
+    /// The parameters of the functions and lambdas being visited: such a name is not the
+    /// module an import bound.
+    parameters: Vec<&'a str>,
+    found: Option<(String, usize)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reached {
+    Builtins,
+    Sys,
+}
+
+/// What `getattr(builtins, <literal>)` fetches that reaches a namespace: the names
+/// [`refusal`] refuses as attributes of anything, and `eval`, which it refuses on
+/// `builtins`. `"__import__"` is not one: `getattr(builtins, "__import__")` is
+/// `builtins.__import__`, which is read, and a call of either is a dynamic import
+/// ([`Reach::importer`]).
+const BUILTINS_FETCHED: [&str; 8] = [
+    "eval", "exec", "globals", "locals", "vars", "setattr", "delattr", "__dict__",
+];
+
+impl<'a> Reach<'a> {
+    /// The first such construct of a module, as an error names it, with its offset.
+    fn first(source: &'a str, body: &'a [ast::Stmt], count_sys: bool) -> Option<(String, usize)> {
+        /// The names imports give `builtins`, `sys`, `os`, `importlib` and the two
+        /// functions that import a module by name.
+        struct Imported<'r, 'a>(&'r mut Reach<'a>);
+        impl<'a> Visitor<'a> for Imported<'_, 'a> {
+            fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+                let (aliases, from): (&'a [ast::Alias], bool) = match stmt {
+                    ast::Stmt::Import(i) => (&i.names[..], false),
+                    ast::Stmt::ImportFrom(i) => (&i.names[..], true),
+                    _ => (&[], false),
+                };
+                // `from os import path` and `from importlib import util`: a submodule of
+                // either has `sys` as `os` has (`path.sys`).
+                let submodule = matches!(stmt, ast::Stmt::ImportFrom(i)
+                    if i.level == 0 && matches!(i.module.as_deref(), Some("os" | "importlib")));
+                for alias in aliases {
+                    let name = alias.name.as_str();
+                    let top = name.split('.').next().unwrap_or(name);
+                    let local = alias.asname.as_ref().map_or(top, |n| n.as_str());
+                    match name {
+                        "builtins" => self.0.builtins.push(local),
+                        "sys" => self.0.sys.push(local),
+                        "import_module" | "__import__" if from => self.0.importers.push(local),
+                        "path" | "util" if submodule => self.0.carriers.push(local),
+                        _ if !from && matches!(top, "os" | "importlib") => {
+                            self.0.carriers.push(local)
+                        }
+                        _ => {}
+                    }
+                }
+                visitor::walk_stmt(self, stmt);
+            }
+        }
+        let mut reach = Reach {
+            source,
+            builtins: Vec::new(),
+            sys: Vec::new(),
+            carriers: Vec::new(),
+            importers: vec!["__import__"],
+            count_sys,
+            parameters: Vec::new(),
+            found: None,
+        };
+        visitor::walk_body(&mut Imported(&mut reach), body);
+        visitor::walk_body(&mut reach, body);
+        reach.found
+    }
+
+    fn found(&mut self, what: String, at: usize) {
+        if self.found.as_ref().is_none_or(|(_, first)| at < *first) {
+            self.found = Some((what, at));
+        }
+    }
+
+    /// `expr` as the source has it, for an error: on one line and short, or its last name.
+    fn written(&self, expr: &Expr) -> String {
+        let range = expr.range();
+        let text = &self.source[range.start().to_usize()..range.end().to_usize()];
+        match expr {
+            Expr::Attribute(a) if text.contains('\n') || text.len() > 60 => format!(".{}", a.attr),
+            _ if text.contains('\n') || text.len() > 60 => "...".to_string(),
+            _ => text.to_string(),
+        }
+    }
+
+    fn counted(&self, reached: Reached) -> Option<Reached> {
+        (reached == Reached::Builtins || self.count_sys).then_some(reached)
+    }
+
+    /// Whether `expr`, where it is read, is the module `builtins` or `sys` under a name an
+    /// import of this module gave it.
+    fn module(&self, expr: &Expr) -> Option<Reached> {
+        let own = |name: &str| self.parameters.contains(&name);
+        let reached = match expr {
+            Expr::Name(n) if !n.ctx.is_load() || own(n.id.as_str()) => return None,
+            Expr::Name(n) if self.builtins.contains(&n.id.as_str()) => Reached::Builtins,
+            Expr::Name(n) if self.sys.contains(&n.id.as_str()) => Reached::Sys,
+            Expr::Attribute(a) if a.ctx.is_load() && a.attr.as_str() == "sys" => {
+                // `os.sys`, `os.path.sys`, `importlib.util.sys`.
+                let mut root = a.value.as_ref();
+                while let Expr::Attribute(inner) = root {
+                    root = inner.value.as_ref();
+                }
+                match root {
+                    Expr::Name(n) if self.carriers.contains(&n.id.as_str()) && !own(&n.id) => {
+                        Reached::Sys
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        self.counted(reached)
+    }
+
+    /// The same for `.eval` and `.modules`, which the names `builtins` and `sys` have had
+    /// refused whatever binds them.
+    fn named(&self, expr: &Expr) -> Option<Reached> {
+        match expr {
+            Expr::Name(n) if n.id.as_str() == "builtins" => self.counted(Reached::Builtins),
+            Expr::Name(n) if n.id.as_str() == "sys" => self.counted(Reached::Sys),
+            _ => self.module(expr),
+        }
+    }
+
+    /// Whether `expr` is a function that imports the module it is given the name of.
+    fn importer(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Name(n) => self.importers.contains(&n.id.as_str()),
+            Expr::Attribute(a) => matches!(a.attr.as_str(), "import_module" | "__import__"),
+            // `getattr(builtins, "__import__")` is `builtins.__import__`.
+            Expr::Call(call) if self.getattr(call) => matches!(
+                &call.arguments.args[..],
+                [_, Expr::StringLiteral(name), ..]
+                    if matches!(name.value.to_str(), "import_module" | "__import__")
+            ),
+            _ => false,
+        }
+    }
+
+    /// Whether `call` is a call of the builtin `getattr`.
+    fn getattr(&self, call: &ast::ExprCall) -> bool {
+        matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "getattr")
+            && !self.parameters.contains(&"getattr")
+    }
+
+    /// `__import__("sys").stdout`, `importlib.import_module("builtins").len`: an attribute,
+    /// read at once, of a dynamic import of exactly `sys` or `builtins` by a string
+    /// literal. It is `sys.stdout`, which is read; `.modules` and what `getattr` may not
+    /// fetch from `builtins` are not, and neither is the module used in any other way (bound
+    /// to a name, passed on, subscripted, left as a statement).
+    fn attribute_of_import(&self, attribute: &ast::ExprAttribute) -> bool {
+        let Expr::Call(call) = attribute.value.as_ref() else {
+            return false;
+        };
+        if !self.importer(&call.func) {
+            return false;
+        }
+        let arguments = &call.arguments;
+        let named = |k: &&ast::Keyword| k.arg.as_ref().is_some_and(|a| a == "name");
+        let module = arguments
+            .args
+            .first()
+            .or_else(|| arguments.keywords.iter().find(named).map(|k| &k.value));
+        let attr = attribute.attr.as_str();
+        match module {
+            Some(Expr::StringLiteral(module)) => match module.value.to_str() {
+                "sys" => attr != "modules",
+                "builtins" => !BUILTINS_FETCHED.contains(&attr),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether a case of `pattern` binds what is matched, or a part of it, to a name.
+    fn captures(pattern: &ast::Pattern) -> bool {
+        match pattern {
+            ast::Pattern::MatchAs(p) => p.name.is_some(),
+            ast::Pattern::MatchStar(p) => p.name.is_some(),
+            ast::Pattern::MatchOr(p) => p.patterns.iter().any(Self::captures),
+            ast::Pattern::MatchSequence(p) => p.patterns.iter().any(Self::captures),
+            _ => false,
+        }
+    }
+
+    /// `value` is bound to a name: the module in it, alone or in a display or a conditional,
+    /// is then under that name. A call's arguments and an attribute's object are not.
+    fn bound(&mut self, value: &Expr) {
+        match value {
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| self.bound(e)),
+            Expr::List(l) => l.elts.iter().for_each(|e| self.bound(e)),
+            Expr::Set(s) => s.elts.iter().for_each(|e| self.bound(e)),
+            Expr::Dict(d) => d.items.iter().for_each(|item| self.bound(&item.value)),
+            Expr::Starred(s) => self.bound(&s.value),
+            Expr::If(i) => {
+                self.bound(&i.body);
+                self.bound(&i.orelse);
+            }
+            Expr::BoolOp(b) => b.values.iter().for_each(|e| self.bound(e)),
+            _ => {
+                if self.module(value).is_some() {
+                    let written = self.written(value);
+                    let at = value.range().start().to_usize();
+                    self.found(format!("`{written}` bound to another name"), at);
+                }
+            }
+        }
+    }
+
+    fn defaults(&mut self, parameters: &ast::Parameters) {
+        for parameter in parameters.iter_non_variadic_params() {
+            if let Some(default) = parameter.default.as_deref() {
+                self.bound(default);
+            }
+        }
+    }
+
+    /// A call of a function that imports a module by name: of `builtins` or `sys`, or of
+    /// this module.
+    fn dynamic_import(&mut self, call: &ast::ExprCall) {
+        let arguments = &call.arguments;
+        let keyword = |name: &str| {
+            let named = |k: &&ast::Keyword| k.arg.as_ref().is_some_and(|a| a == name);
+            arguments.keywords.iter().find(named).map(|k| &k.value)
+        };
+        let at = call.range().start().to_usize();
+        let module = arguments.args.first().or_else(|| keyword("name"));
+        let package = keyword("package").or_else(|| arguments.args.get(1));
+        let count_sys = self.count_sys;
+        let refused = |top: &str| top == "builtins" || (top == "sys" && count_sys);
+        fn top(literal: &ast::ExprStringLiteral) -> &str {
+            let text = literal.value.to_str();
+            text.split('.').next().unwrap_or(text)
+        }
+        match module {
+            Some(Expr::StringLiteral(module)) if !module.value.to_str().starts_with('.') => {
+                let top = top(module);
+                if refused(top) {
+                    self.found(format!("a dynamic import of `{top}`"), at);
+                }
+                return;
+            }
+            Some(Expr::Name(n)) if n.id.as_str() == "__name__" && self.count_sys => {
+                let what = "a dynamic import of the module itself (`__name__`)";
+                self.found(what.to_string(), at);
+            }
+            _ => {}
+        }
+        // `import_module(".", package="sys")` is `sys`.
+        if let Some(Expr::StringLiteral(package)) = package {
+            let top = top(package);
+            if refused(top) {
+                self.found(format!("a dynamic import of `{top}`"), at);
+            }
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for Reach<'a> {
+    fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+        match stmt {
+            ast::Stmt::Assign(a) => self.bound(&a.value),
+            ast::Stmt::AnnAssign(a) => {
+                if let Some(value) = a.value.as_deref() {
+                    self.bound(value);
+                }
+            }
+            ast::Stmt::AugAssign(a) => self.bound(&a.value),
+            ast::Stmt::For(f) => self.bound(&f.iter),
+            // `with contextlib.nullcontext(sys) as s`: the one context manager that hands
+            // back what it is given. Any other call only takes the module as an argument
+            // (`with mock.patch.object(sys, "argv", []) as m`).
+            ast::Stmt::With(w) => {
+                for item in w.items.iter().filter(|item| item.optional_vars.is_some()) {
+                    if let Expr::Call(call) = &item.context_expr
+                        && match call.func.as_ref() {
+                            Expr::Name(n) => n.id.as_str() == "nullcontext",
+                            Expr::Attribute(a) => a.attr.as_str() == "nullcontext",
+                            _ => false,
+                        }
+                    {
+                        let arguments = &call.arguments;
+                        let named =
+                            |k: &&ast::Keyword| k.arg.as_ref().is_some_and(|a| a == "enter_result");
+                        let given = arguments
+                            .args
+                            .first()
+                            .or_else(|| arguments.keywords.iter().find(named).map(|k| &k.value));
+                        if let Some(given) = given {
+                            self.bound(given);
+                        }
+                    }
+                }
+            }
+            // `match sys:` with a case that captures (`case s:`).
+            ast::Stmt::Match(m) => {
+                if m.cases.iter().any(|case| Self::captures(&case.pattern)) {
+                    self.bound(&m.subject);
+                }
+            }
+            ast::Stmt::FunctionDef(f) => {
+                self.defaults(&f.parameters);
+                let outer = self.parameters.len();
+                self.parameters
+                    .extend(f.parameters.iter().map(|p| p.name().as_str()));
+                visitor::walk_stmt(self, stmt);
+                self.parameters.truncate(outer);
+                return;
+            }
+            _ => {}
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Call(call) if self.importer(&call.func) => self.dynamic_import(call),
+            // `getattr(sys, "frozen", False)` is `sys.frozen`, and `getattr(sys, "modules")`
+            // is `sys.modules`.
+            Expr::Call(call) if self.getattr(call) => {
+                if let [object, Expr::StringLiteral(name), ..] = &call.arguments.args[..]
+                    && let Some(reached) = self.module(object)
+                {
+                    let name = name.value.to_str();
+                    let fetched = match reached {
+                        Reached::Builtins => BUILTINS_FETCHED.contains(&name),
+                        Reached::Sys => name == "modules",
+                    };
+                    if fetched {
+                        let object = self.written(object);
+                        let at = expr.range().start().to_usize();
+                        self.found(format!("`getattr({object}, \"{name}\")`"), at);
+                    }
+                }
+            }
+            // `__import__("sys").stdout` is `sys.stdout`: the call is not visited as a
+            // dynamic import, what it is called with is.
+            Expr::Attribute(a) if self.attribute_of_import(a) => {
+                if let Expr::Call(call) = a.value.as_ref() {
+                    self.visit_expr(&call.func);
+                    visitor::walk_arguments(self, &call.arguments);
+                }
+                return;
+            }
+            Expr::Attribute(a) => {
+                if matches!(
+                    (self.named(&a.value), a.attr.as_str()),
+                    (Some(Reached::Builtins), "eval") | (Some(Reached::Sys), "modules")
+                ) {
+                    let what = format!("`{}`", self.written(expr));
+                    self.found(what, a.attr.range().start().to_usize());
+                }
+            }
+            Expr::Named(walrus) => self.bound(&walrus.value),
+            Expr::ListComp(ast::ExprListComp { generators, .. })
+            | Expr::SetComp(ast::ExprSetComp { generators, .. })
+            | Expr::DictComp(ast::ExprDictComp { generators, .. })
+            | Expr::Generator(ast::ExprGenerator { generators, .. }) => {
+                generators.iter().for_each(|g| self.bound(&g.iter));
+            }
+            Expr::Lambda(lambda) => {
+                let outer = self.parameters.len();
+                if let Some(parameters) = lambda.parameters.as_deref() {
+                    self.defaults(parameters);
+                    self.parameters
+                        .extend(parameters.iter().map(|p| p.name().as_str()));
+                }
+                visitor::walk_expr(self, expr);
+                self.parameters.truncate(outer);
+                return;
+            }
+            _ => {}
+        }
+        visitor::walk_expr(self, expr);
+    }
 }
 
 /// The names that reach a module's namespace without a statement that binds a name, as a
@@ -1090,6 +1548,72 @@ fn top_level_bindings(body: &[ast::Stmt]) -> std::collections::HashMap<String, T
             .or_insert(TopLevel::Maybe(index));
     }
     last
+}
+
+/// Whether a module that only may bind `name` ([`TopLevel::Maybe`]) binds it to something of
+/// its own whichever way it runs: every statement that binds the name is at module level,
+/// alone or inside a `try` (its `except`, `else` and `finally` too), an `if` or a `with`,
+/// and none of them binds it to barca's (`try: from invoke import task` /
+/// `except ImportError: task = None`). A name bound in a loop, by a function (`global`) or a
+/// class, deleted, or imported from barca in any branch is not: it may be barca's.
+fn own_in_blocks(body: &[ast::Stmt], name: &str) -> bool {
+    /// Whether an `as` target binds `name`.
+    fn target(expr: &Expr, name: &str) -> bool {
+        match expr {
+            Expr::Name(n) => n.id.as_str() == name,
+            Expr::Tuple(t) => t.elts.iter().any(|e| target(e, name)),
+            Expr::List(l) => l.elts.iter().any(|e| target(e, name)),
+            Expr::Starred(s) => target(&s.value, name),
+            _ => false,
+        }
+    }
+    /// The statements of the module with the blocks of `try`, `if` and `with` opened;
+    /// `false` when an `except ... as` or a `with ... as` binds the name.
+    fn flat<'a>(body: &'a [ast::Stmt], name: &str, into: &mut Vec<&'a ast::Stmt>) -> bool {
+        body.iter().all(|stmt| match stmt {
+            ast::Stmt::If(i) => {
+                flat(&i.body, name, into)
+                    && i.elif_else_clauses
+                        .iter()
+                        .all(|clause| flat(&clause.body, name, into))
+            }
+            ast::Stmt::Try(t) => {
+                flat(&t.body, name, into)
+                    && t.handlers.iter().all(|handler| {
+                        let ast::ExceptHandler::ExceptHandler(h) = handler;
+                        h.name.as_ref().is_none_or(|n| n.as_str() != name)
+                            && flat(&h.body, name, into)
+                    })
+                    && flat(&t.orelse, name, into)
+                    && flat(&t.finalbody, name, into)
+            }
+            ast::Stmt::With(w) => {
+                let bound = |item: &ast::WithItem| {
+                    item.optional_vars
+                        .as_deref()
+                        .is_some_and(|vars| target(vars, name))
+                };
+                !w.items.iter().any(bound) && flat(&w.body, name, into)
+            }
+            _ => {
+                into.push(stmt);
+                true
+            }
+        })
+    }
+    let mut statements = Vec::new();
+    if !flat(body, name, &mut statements) {
+        return false;
+    }
+    let mut bound = false;
+    for stmt in statements {
+        match top_level_bindings(std::slice::from_ref(stmt)).get(name) {
+            None => {}
+            Some(TopLevel::Other) => bound = true,
+            Some(TopLevel::Barca(_) | TopLevel::Unbound | TopLevel::Maybe(_)) => return false,
+        }
+    }
+    bound
 }
 
 /// The offset of the innermost statement of `stmt` that may bind `name`, the first in source
@@ -1341,15 +1865,19 @@ impl BarcaNames {
     }
 
     /// A name that was barca's `export` until a star import the file runs at its top level
-    /// bound it to something of its module's own: the export, the star import's offset and
-    /// the module's file. The name is the module's, as after an import by name; this is for
+    /// bound it to something of its module's own: the export, the name as the file wrote it
+    /// (`c` after `from barca import collect as c`), the star import's offset and the
+    /// module's file. The name is the module's, as after an import by name; this is for
     /// an error that would otherwise tell the user to write what they wrote.
-    pub(crate) fn taken_by_star(&self, expr: &Expr) -> Option<(&'static str, usize, &str)> {
+    pub(crate) fn taken_by_star<'e>(
+        &self,
+        expr: &'e Expr,
+    ) -> Option<(&'static str, &'e str, usize, &str)> {
         let Expr::Name(name) = expr else {
             return None;
         };
         let (export, star, file) = self.taken.get(name.id.as_str())?;
-        Some((export, *star, file))
+        Some((export, name.id.as_str(), *star, file))
     }
 
     /// The first name in doubt ([`Self::shadowed_by_star`]) anywhere inside `expr`, with its
@@ -1437,6 +1965,8 @@ impl BarcaNames {
         // may follow names the syntax error.
         // Likewise a module that parses and is not read: the error names what in it.
         let unread: std::cell::RefCell<HashMap<usize, StarDoubt>> = Default::default();
+        // The barca names such a module binds to something of its own.
+        let own: std::cell::RefCell<HashSet<String>> = Default::default();
         let exports = |import: &ast::StmtImportFrom| {
             let mut read = exports(import)?;
             let doubt = match (read.syntax_error.take(), read.refused.take()) {
@@ -1444,11 +1974,14 @@ impl BarcaNames {
                     file: read.file,
                     problem,
                 },
-                (None, Some(refused)) => StarDoubt::Refused {
-                    file: read.file,
-                    what: refused.what,
-                    line: refused.line,
-                },
+                (None, Some(refused)) => {
+                    own.borrow_mut().extend(refused.own);
+                    StarDoubt::Refused {
+                        file: read.file,
+                        what: refused.what,
+                        line: refused.line,
+                    }
+                }
                 (None, None) => return Some(read),
             };
             unread
@@ -1817,6 +2350,48 @@ impl BarcaNames {
             })
             .map(|(name, (canonical, _))| (name.clone(), *canonical))
             .collect();
+        // A node decorator's name the file never binds, when star imports of project modules
+        // that were not read are all that can bind it: the function is not left out in
+        // silence (#1363). A star import of a module outside the project (`Unreadable`) may
+        // bind anything, and a file with one is read as before. So is a helper
+        // (`partitions`): the file has loaded with it read as the module's own.
+        if remember_shadowed {
+            let unread = unread.borrow();
+            let own = own.borrow();
+            let mut not_read = bindings
+                .foreign_stars
+                .iter()
+                .filter(|(_, read)| read.is_none())
+                .map(|(star, _)| Some((*star, unread.get(star)?.clone())))
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
+            not_read.sort_unstable_by_key(|(star, _)| *star);
+            if let Some((star, doubt)) = not_read.into_iter().next() {
+                let read: HashSet<&str> = bindings
+                    .foreign_stars
+                    .iter()
+                    .filter_map(|(_, read)| read.as_ref())
+                    .flat_map(|read| {
+                        let names = read.names.iter().map(String::as_str);
+                        let barca = read.barca.iter().map(|(name, _)| name.as_str());
+                        let maybe = read.maybe.iter().map(|(name, _)| name.as_str());
+                        names.chain(barca).chain(maybe)
+                    })
+                    .collect();
+                for name in ["asset", "sensor", "task"] {
+                    if imported.contains_key(name)
+                        || bindings.rebound.contains(name)
+                        || bindings.mutated_exports.contains(name)
+                        || read.contains(name)
+                        || own.contains(name)
+                    {
+                        continue;
+                    }
+                    let doubt = StarDoubt::OnlyFrom(Box::new(doubt.clone()));
+                    shadowed.insert(name.to_string(), (name, star, doubt));
+                }
+            }
+        }
         let proven = if bindings.reflective_namespace {
             HashMap::new()
         } else {
@@ -1990,6 +2565,430 @@ mod tests {
         }
         // A module that does not parse has a syntax error, not a construct.
         assert_eq!(star_refusal("def f(:\n"), None);
+    }
+
+    /// `builtins` and `sys` under another name bind a name with no statement that names it
+    /// (#1363). Up to 0.63.7 every module here was read.
+    #[test]
+    fn builtins_and_sys_under_another_name_are_not_read() {
+        let refused = |source: &str| {
+            assert_eq!(
+                star_exports(source).is_none(),
+                star_refusal(source).is_some(),
+                "{source}"
+            );
+            star_refusal(source).map(|r| (r.what, r.line))
+        };
+        let at = |what: &str, line: usize| Some((what.to_string(), line));
+        let cases = [
+            (
+                "import builtins as b\nb.eval('(task := 1)')\n",
+                at("`b.eval`", 2),
+            ),
+            (
+                "import builtins\nB = builtins\nB.eval('(task := 1)')\n",
+                at("`builtins` bound to another name", 2),
+            ),
+            (
+                "X = 1\n__import__('builtins').eval('(task := 1)')\n",
+                at("a dynamic import of `builtins`", 2),
+            ),
+            (
+                "import importlib\nimportlib.import_module('builtins').eval('(task := 1)')\n",
+                at("a dynamic import of `builtins`", 2),
+            ),
+            (
+                "import importlib\nimportlib.import_module(name='sys').modules\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "import importlib\nimportlib.import_module('.', package='sys')\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "from importlib import import_module as im\nim('.', 'builtins')\n",
+                at("a dynamic import of `builtins`", 2),
+            ),
+            (
+                "import sys\ns = sys\ns.modules[__name__].task = 1\n",
+                at("`sys` bound to another name", 2),
+            ),
+            (
+                "import sys\nfor s in [sys]:\n    pass\n",
+                at("`sys` bound to another name", 2),
+            ),
+            (
+                "import sys\nX = [s for s in (sys,)]\n",
+                at("`sys` bound to another name", 2),
+            ),
+            (
+                "import sys\n(s := sys)\n",
+                at("`sys` bound to another name", 2),
+            ),
+            (
+                "import sys\ndef f(s=sys):\n    pass\n",
+                at("`sys` bound to another name", 2),
+            ),
+            (
+                "import sys, os\nmods = {'sys': sys, 'os': os}\n",
+                at("`sys` bound to another name", 2),
+            ),
+            (
+                "import sys\nx = None\ny = x or sys\n",
+                at("`sys` bound to another name", 3),
+            ),
+            (
+                "import builtins\nb: object = builtins if True else None\n",
+                at("`builtins` bound to another name", 2),
+            ),
+            (
+                "from os import sys as s\ns.modules[__name__].task = 1\n",
+                at("`s.modules`", 2),
+            ),
+            (
+                "import builtins\ngetattr(builtins, 'exec')('task = 1')\n",
+                at("`getattr(builtins, \"exec\")`", 2),
+            ),
+            // `getattr(builtins, "__import__")` is `builtins.__import__`: read alone, and a
+            // dynamic import when called.
+            (
+                "import builtins as b\ngetattr(b, '__import__')('sys').modules\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "import builtins\nm = getattr(builtins, '__import__')('builtins')\n",
+                at("a dynamic import of `builtins`", 2),
+            ),
+            (
+                "import builtins\nbuiltins.__import__('sys').modules\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "import builtins\ngetattr(builtins, 'eval')('(task := 1)')\n",
+                at("`getattr(builtins, \"eval\")`", 2),
+            ),
+            // A dynamic import of `sys` or `builtins` used as anything but an attribute
+            // that `sys.<name>` / `builtins.<name>` would be read with.
+            (
+                "X = 1\n__import__('sys')\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\nm = __import__('sys')\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\nif (m := __import__('sys')):\n    pass\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\nfor m in [__import__('sys')]:\n    pass\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\nwith __import__('sys') as m:\n    pass\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\ndef f(m=__import__('sys')):\n    pass\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\nM = [__import__('sys')]\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\nf(__import__('sys'))\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\n__import__('sys')['modules']\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\n__import__('sys').modules[__name__].task = 1\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\ngetattr(__import__('sys'), 'modules')\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\n__import__('builtins').exec('task = 1')\n",
+                at("a dynamic import of `builtins`", 2),
+            ),
+            (
+                "X = 1\n__import__('builtins').globals()\n",
+                at("a dynamic import of `builtins`", 2),
+            ),
+            (
+                "import importlib\nimportlib.import_module('builtins').__dict__\n",
+                at("a dynamic import of `builtins`", 2),
+            ),
+            (
+                "import importlib\nimportlib.import_module('.', package='sys').platform\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            // The safe attribute of one import does not cover another inside it.
+            (
+                "X = 1\n__import__('sys').stdout.write(__import__('sys').modules)\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\n__import__('builtins').__import__('sys').modules\n",
+                at("a dynamic import of `sys`", 2),
+            ),
+            (
+                "X = 1\n__import__(__name__).platform\n",
+                at("a dynamic import of the module itself (`__name__`)", 2),
+            ),
+            // `with nullcontext(sys) as s` and a `match` that captures bind the module.
+            (
+                "import sys, contextlib\nwith contextlib.nullcontext(sys) as s:\n    s.modules[__name__].task = 1\n",
+                at("`sys` bound to another name", 2),
+            ),
+            (
+                "import sys\nfrom contextlib import nullcontext\nwith nullcontext(enter_result=sys) as s:\n    pass\n",
+                at("`sys` bound to another name", 3),
+            ),
+            (
+                "import sys\nmatch sys:\n    case s:\n        s.modules[__name__].task = 1\n",
+                at("`sys` bound to another name", 2),
+            ),
+            (
+                "import builtins\nmatch (builtins, 1):\n    case (b, _):\n        pass\n",
+                at("`builtins` bound to another name", 2),
+            ),
+            // `sys` on a submodule of `os` or `importlib` imported by name.
+            (
+                "from os import path\npath.sys.modules[__name__].task = 1\n",
+                at("`path.sys.modules`", 2),
+            ),
+            (
+                "from importlib import util as u\nu.sys.modules[__name__].task = 1\n",
+                at("`u.sys.modules`", 2),
+            ),
+            (
+                "import sys\ngetattr(sys, 'modules')[__name__].task = 1\n",
+                at("`getattr(sys, \"modules\")`", 2),
+            ),
+            (
+                "import os\nos.sys.modules[__name__].task = 1\n",
+                at("`os.sys.modules`", 2),
+            ),
+            (
+                "import os.path as p\np.sys.modules[__name__].task = 1\n",
+                at("`p.sys.modules`", 2),
+            ),
+            (
+                "import importlib.util\nimportlib.util.sys.modules\n",
+                at("`importlib.util.sys.modules`", 2),
+            ),
+            (
+                "import os\ns = os.sys\n",
+                at("`os.sys` bound to another name", 2),
+            ),
+            (
+                "import importlib\nimportlib.import_module(__name__).task = 1\n",
+                at("a dynamic import of the module itself (`__name__`)", 2),
+            ),
+            (
+                "X = 1\n__import__(name=__name__).task = 1\n",
+                at("a dynamic import of the module itself (`__name__`)", 2),
+            ),
+            // As on 0.63.7, whatever binds the name.
+            ("sys.modules[__name__].task = 1\n", at("`sys.modules`", 1)),
+            ("X = builtins.eval\n", at("`builtins.eval`", 1)),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(refused(source), expected, "{source}");
+        }
+        // Beside a literal `__all__` the ways to `builtins` count, and the ways to `sys` do
+        // not, as `sys.modules` does not.
+        let listed = |source: &str| literal_star_exports(&format!("__all__ = ['task']\n{source}"));
+        for source in [
+            "import builtins as b\nb.eval('(task := 1)')\n",
+            "import builtins\nB = builtins\n",
+            "__import__('builtins').eval('(task := 1)')\n",
+            "import builtins\ngetattr(builtins, 'exec')\n",
+        ] {
+            assert_eq!(listed(source), None, "{source}");
+            assert!(refused(&format!("__all__ = ['task']\n{source}")).is_some());
+        }
+        for source in [
+            "import sys\nsys.modules[__name__].task = 1\n",
+            "import sys\ns = sys\n",
+            "from os import sys as s\ns.modules[__name__].task = 1\n",
+            "import os\nos.sys.modules[__name__].task = 1\n",
+            "__import__('sys')\n",
+            "import sys\ngetattr(sys, 'modules')\n",
+            "import importlib\nimportlib.import_module(__name__).task = 1\n",
+        ] {
+            assert_eq!(listed(source), Some(vec!["task".to_string()]), "{source}");
+        }
+    }
+
+    /// What a module that names `builtins`, `sys` or `importlib` does without reaching the
+    /// module under another name: read as on 0.63.7.
+    #[test]
+    fn plain_uses_of_builtins_sys_and_importlib_are_read() {
+        for source in [
+            "import builtins\nX = builtins.len([])\n",
+            "import builtins as b\nopen = b.open\n",
+            "import sys\nX = sys.argv\nsys.path.insert(0, '.')\nsys.exit\n",
+            "import sys as s\nX = s.version_info >= (3, 12)\n",
+            "from os import sys\nX = sys.platform\n",
+            "import os\nX = os.sys.platform\n",
+            "import sys\ndel sys\n",
+            "import importlib\njson = importlib.import_module('json')\n",
+            "import importlib\nm = importlib.import_module('.sibling', package='pkg')\n",
+            "import importlib\nm = importlib.import_module('.sibling', __name__)\n",
+            "import importlib\nm = importlib.import_module('json', package='sys')\n",
+            "import importlib\nm = importlib.import_module(name='pkg.mod')\n",
+            "from importlib import import_module\nm = import_module('pkg.mod')\n",
+            "np = __import__('numpy')\n",
+            "import importlib\nimportlib.reload\nimportlib.util.find_spec('json')\n",
+            "def f(model, system):\n    return model.sysconfig, system.modules\n",
+            "class A:\n    def import_modules(self):\n        return self.builtin\n",
+            // `getattr` and `hasattr` with a literal are the attribute.
+            "import sys\nF = getattr(sys, 'frozen', False)\nI = hasattr(sys, 'ps1')\n",
+            "import sys\nM = hasattr(sys, 'modules')\n",
+            "import builtins\nO = getattr(builtins, 'open')\nH = hasattr(builtins, 'exec')\n",
+            // The module as an argument, or compared, binds nothing in the module.
+            "import sys\nfrom unittest import mock\nP = mock.patch.object(sys, 'argv', [])\n",
+            "import builtins\nfrom unittest import mock\nP = mock.patch.object(builtins, 'open')\n",
+            "import sys\nprint(sys)\nT = type(sys)\nif sys is not None:\n    pass\n",
+            "import sys\nY = sys is None\nZ = [sys.argv, sys.path]\n",
+            // A name no import of the module binds is the module's own.
+            "sys = control.tf(1)\nother = sys\n",
+            "builtins = {}\nB = builtins\n",
+            "def f(sys):\n    s = sys\n    return [sys for _ in [sys]]\n",
+            "import sys\ndef f(sys, builtins=None):\n    s = sys\n    return getattr(sys, 'modules')\n",
+            "import sys\nf = lambda sys: [s for s in [sys]]\n",
+            "V = f(cfg.sys)\nW = cfg.sys\nB = cfg.builtins\n",
+            "import os\nfrom app import cfg\nW = cfg.sys\nV = os.path.join(cfg.sys.root)\n",
+            // A module named at run time is not followed.
+            "import importlib\nm = importlib.import_module(f'plugins.{name}')\n",
+            "from importlib import import_module\nm = import_module(name)\n",
+            "m = __import__(name)\n",
+            "import importlib\nm = importlib.import_module('stores.' + BACKEND)\n",
+            "import importlib\nload = importlib.import_module\n",
+            "import builtins\nload = builtins.__import__\n",
+            "import builtins\nload = getattr(builtins, '__import__')\n",
+            "import builtins as b\ngetattr(b, '__import__')\n",
+            "import builtins\njson = getattr(builtins, '__import__')('json')\n",
+            // An attribute of a dynamic import of `sys` or `builtins` is `sys.<name>`.
+            "def say(m):\n    __import__('sys').stdout.write(m)\n",
+            "import importlib\nP = importlib.import_module('sys').platform\n",
+            "import importlib\nP = importlib.import_module(name='sys').argv[1:]\n",
+            "from importlib import import_module as im\nL = im('builtins').len([])\n",
+            "L = __import__('builtins').open\nI = __import__('builtins').__import__\n",
+            "import builtins\nP = getattr(builtins, '__import__')('sys').platform\n",
+            "__import__('sys').path.insert(0, __import__('os').getcwd())\n",
+            // A context manager or a `match` that does not bind the module.
+            "import sys\nfrom unittest import mock\nwith mock.patch.object(sys, 'argv', []) as m:\n    pass\n",
+            "import sys, contextlib\nwith contextlib.nullcontext(sys):\n    pass\n",
+            "import sys\nmatch sys.platform:\n    case 'darwin' | 'linux' as p:\n        pass\n",
+            "import sys\nmatch sys:\n    case object(platform='darwin'):\n        pass\n",
+            "from os import path\nX = path.join('a', 'b')\nfrom importlib import util\nS = util.find_spec('json')\n",
+            "class L:\n    def import_module(self, n):\n        return n\n    def go(self, n):\n        return self.import_module(n)\n",
+            "import importlib\nm = importlib.import_module(f'{__name__}.sub')\n",
+        ] {
+            assert_eq!(star_refusal(source), None, "{source}");
+            assert!(star_exports(source).is_some(), "{source}");
+            let listed = format!("__all__ = ['X']\n{source}");
+            assert_eq!(
+                literal_star_exports(&listed),
+                Some(vec!["X".to_string()]),
+                "{source}"
+            );
+        }
+    }
+
+    /// The barca names a module that is not read binds to something of its own: a file that
+    /// gets such a name from its star import alone does not have barca's.
+    #[test]
+    fn a_refusal_lists_the_barca_names_the_module_binds_to_its_own() {
+        let own = |source: &str| star_refusal(source).unwrap().own;
+        assert_eq!(
+            own("from barca import task, asset\nG = globals()\n"),
+            [""; 0]
+        );
+        assert_eq!(
+            own("from invoke import task\ndef asset(f):\n    return f\nG = globals()\n"),
+            ["asset", "task"]
+        );
+        // Inside a `try`, an `if` or a `with` at module level too, when no branch binds
+        // barca's.
+        for source in [
+            "try:\n    from invoke import task\nexcept ImportError:\n    task = None\nG = globals()\n",
+            "try:\n    from invoke import task\nexcept ImportError as e:\n    task = None\nelse:\n    pass\nfinally:\n    G = globals()\n",
+            "if X:\n    task = None\nG = globals()\n",
+            "if X:\n    from invoke import task\nelif Y:\n    def task(f):\n        return f\nelse:\n    task = None\nG = globals()\n",
+            "with open('x') as f:\n    task = f.read()\nG = globals()\n",
+            "try:\n    if X:\n        from invoke import task\nfinally:\n    pass\nG = globals()\n",
+        ] {
+            assert_eq!(own(source), ["task"], "{source}");
+        }
+        for source in [
+            // A branch that binds barca's.
+            "try:\n    from barca import task\nexcept ImportError:\n    task = None\nG = globals()\n",
+            "from barca import task\nif X:\n    task = None\nG = globals()\n",
+            "if X:\n    from barca import *\nelse:\n    task = None\nG = globals()\n",
+            // Not at module level, or not a statement that binds it for certain.
+            "def f():\n    global task\n    task = None\nG = globals()\n",
+            "class K:\n    task = None\nG = globals()\n",
+            "for task in []:\n    pass\nG = globals()\n",
+            "try:\n    pass\nexcept ImportError as task:\n    pass\nG = globals()\n",
+            "with open('x') as task:\n    pass\nG = globals()\n",
+            "if X:\n    task = None\n    del task\nG = globals()\n",
+            "if X:\n    while Y:\n        task = None\nG = globals()\n",
+        ] {
+            assert_eq!(own(source), [""; 0], "{source}");
+        }
+    }
+
+    /// The refusal for `__all__` names the line of the statement, not of the first place
+    /// the text `__all__` is (#1363: a docstring, a comment).
+    #[test]
+    fn the_all_refusal_names_the_statement() {
+        let line = |source: &str| {
+            let refusal = star_refusal(source).expect(source);
+            assert_eq!(
+                refusal.what,
+                "an `__all__` that is not set once to a literal list"
+            );
+            refusal.line
+        };
+        let head = "\"\"\"Sets __all__ below.\"\"\"\n# __all__ is computed\nX = 1\n\n";
+        assert_eq!(line(&format!("{head}__all__ = [n for n in ('X',)]\n")), 5);
+        assert_eq!(
+            line(&format!("{head}__all__ = ['X']\n\n__all__ += ['Y']\n")),
+            5
+        );
+        assert_eq!(line(&format!("{head}if X:\n    __all__ = ['X']\n")), 6);
+        assert_eq!(
+            line(&format!(
+                "{head}def f():\n    global __all__\n    __all__ = []\n"
+            )),
+            6
+        );
+        assert_eq!(line(&format!("{head}from other import __all__\n")), 5);
+        assert_eq!(line(&format!("{head}import other\nother.__all__\n")), 6);
+        assert_eq!(line(&format!("{head}def __all__():\n    pass\n")), 5);
+        assert_eq!(line(&format!("{head}class __all__:\n    pass\n")), 5);
+        assert_eq!(
+            line(&format!(
+                "{head}try:\n    pass\nexcept E as __all__:\n    pass\n"
+            )),
+            7
+        );
+        assert_eq!(
+            line(&format!(
+                "{head}match X:\n    case [*__all__]:\n        pass\n"
+            )),
+            5
+        );
     }
 
     #[test]
