@@ -407,6 +407,12 @@ pub(crate) struct ProjectCones {
     /// For each pipeline file (canonical path), the first project module it imports, directly
     /// or through other project modules, that does not parse ([`ProjectCones::validate_imports`]).
     broken: std::collections::BTreeMap<PathBuf, BrokenImport>,
+    /// How many modules [`ProjectCones::validate_imports_once`] read the imports of.
+    #[cfg(test)]
+    modules_walked: std::cell::Cell<usize>,
+    /// [`ProjectCones::validate_imports`] walked file by file.
+    #[cfg(test)]
+    walked_by_file: std::cell::Cell<bool>,
 }
 
 /// A project module a pipeline file imports that does not parse (#550). The worker's import of
@@ -460,6 +466,10 @@ impl ProjectCones {
             packages: HashMap::new(),
             import_paths: HashMap::new(),
             broken: std::collections::BTreeMap::new(),
+            #[cfg(test)]
+            modules_walked: std::cell::Cell::new(0),
+            #[cfg(test)]
+            walked_by_file: std::cell::Cell::new(false),
         }
     }
 
@@ -495,7 +505,211 @@ impl ProjectCones {
     /// Refuse source selections that a shared Python process cannot make
     /// consistently. External modules remain external: off-path stems alone
     /// provide no evidence that an ordinary installed/stdlib import is invalid.
+    ///
+    /// Each module is walked once for the files that share an import path
+    /// ([`ProjectCones::validate_imports_once`]), so the work grows with the number of
+    /// modules, not with files times the modules each one reaches (#1346). A project that walk
+    /// cannot answer for is walked file by file ([`ProjectCones::validate_imports_by_file`]).
     pub(crate) fn validate_imports(
+        &mut self,
+        nodes: &[Vec<crate::extracted::ExtractedNode>],
+    ) -> std::collections::BTreeMap<PathBuf, String> {
+        match self.validate_imports_once(nodes) {
+            Some(errors) => errors,
+            None => {
+                #[cfg(test)]
+                self.walked_by_file.set(true);
+                self.validate_imports_by_file(nodes)
+            }
+        }
+    }
+
+    /// [`ProjectCones::validate_imports`] for a project with no conflicting import: what
+    /// [`ProjectCones::validate_imports_by_file`] returns and records for it, each module's
+    /// imports resolved once per import path instead of once per file that reaches it.
+    ///
+    /// The files of one import path resolve every name alike, so the walk from a module finds
+    /// the same imports whichever file it started from. What differs per file is only which
+    /// module that does not parse its walk meets first, and that is the first one below the
+    /// file's first import that reaches any: kept per module, read for each file.
+    ///
+    /// `None` when the answer may depend on the file the walk starts from, before anything is
+    /// looked up that the walk by file would not look up:
+    /// - a name bound to two files, or a file imported under two names: the errors name the
+    ///   files in the order the walk by file met them;
+    /// - a module that does not parse in a project with an import cycle: which one a file
+    ///   meets first then depends on where its walk entered the cycle;
+    /// - a module imported under a pipeline file's own name from another file: the walk from
+    ///   that pipeline file skips it.
+    fn validate_imports_once(
+        &mut self,
+        nodes: &[Vec<crate::extracted::ExtractedNode>],
+    ) -> Option<std::collections::BTreeMap<PathBuf, String>> {
+        let root = self.root.clone();
+        let label = |file: &Path| {
+            file.strip_prefix(&root)
+                .unwrap_or(file)
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        // The one file each name is bound to (`None`: no project module), and the one name
+        // each file is imported under. A pipeline file starts with its own.
+        let mut bindings: HashMap<String, Option<PathBuf>> = HashMap::new();
+        let mut identities: HashMap<PathBuf, String> = self
+            .pipelines
+            .iter()
+            .map(|file| (file.path.clone(), qualified_path(&file.path, &self.root)))
+            .collect();
+        // Per import path: the pipeline files on it by the name each is walked under.
+        type PathKey = (PathBuf, Vec<PathBuf>);
+        let mut own_names: HashMap<PathKey, HashMap<String, PathBuf>> = HashMap::new();
+        for index in 0..self.pipelines.len() {
+            let file = self.pipelines[index].path.clone();
+            let pipeline = self.pipeline(index);
+            own_names
+                .entry((pipeline.modules.dir.clone(), pipeline.modules.path.clone()))
+                .or_default()
+                .insert(pipeline.module.name.clone(), file);
+        }
+        // Per import path: for each module walked, the first module below it that does not
+        // parse; the modules being walked.
+        #[derive(Default)]
+        struct Walked {
+            below: HashMap<String, Option<Rc<BrokenImport>>>,
+            open: std::collections::HashSet<String>,
+        }
+        struct Frame {
+            /// `None` for the pipeline file the walk starts from.
+            name: Option<String>,
+            file: PathBuf,
+            /// The project modules it imports, in the order the walk by file reaches them.
+            imports: Vec<(Rc<Module>, PathBuf)>,
+            next: usize,
+            first: Option<Rc<BrokenImport>>,
+        }
+        let mut walked: HashMap<PathKey, Walked> = HashMap::new();
+        let (mut any_broken, mut any_cycle) = (false, false);
+        let mut errors = std::collections::BTreeMap::new();
+        let mut broken = std::collections::BTreeMap::new();
+        #[cfg(test)]
+        let mut modules_walked = 0;
+        for (index, source_nodes) in nodes.iter().enumerate() {
+            let source = self.pipelines[index].path.clone();
+            let pipeline = self.pipeline(index);
+            let key = (pipeline.modules.dir.clone(), pipeline.modules.path.clone());
+            let own_names = &own_names[&key];
+            let walked = walked.entry(key).or_default();
+            // A module's imports, each resolved and checked against every import seen so far.
+            let mut imports_of = |module: &Module| -> Option<Vec<(Rc<Module>, PathBuf)>> {
+                #[cfg(test)]
+                {
+                    modules_walked += 1;
+                }
+                let mut imports = Vec::new();
+                for name in module.import_modules() {
+                    let selected = match pipeline.modules.find(&name) {
+                        Found::Module(module, _, file) => {
+                            let file = file.canonicalize().unwrap_or(file);
+                            if *identities
+                                .entry(file.clone())
+                                .or_insert_with(|| name.clone())
+                                != name
+                                || own_names.get(&name).is_some_and(|own| *own != file)
+                            {
+                                return None;
+                            }
+                            imports.push((module, file.clone()));
+                            Some(file)
+                        }
+                        _ => None,
+                    };
+                    if *bindings.entry(name).or_insert_with(|| selected.clone()) != selected {
+                        return None;
+                    }
+                }
+                // The walk by file takes the last import first.
+                imports.reverse();
+                Some(imports)
+            };
+            let mut stack = vec![Frame {
+                name: None,
+                file: source.clone(),
+                imports: imports_of(&pipeline.module)?,
+                next: 0,
+                first: None,
+            }];
+            let first = loop {
+                let frame = stack.last_mut().expect("the pipeline file's frame");
+                let Some((module, file)) = frame.imports.get(frame.next).cloned() else {
+                    let done = stack.pop().expect("the frame just looked at");
+                    let Some(name) = done.name else {
+                        break done.first;
+                    };
+                    walked.open.remove(&name);
+                    walked.below.insert(name, done.first.clone());
+                    let importer = stack.last_mut().expect("a module has an importer");
+                    if importer.first.is_none() {
+                        importer.first = done.first;
+                    }
+                    continue;
+                };
+                frame.next += 1;
+                let first = if let Some(below) = walked.below.get(&module.name) {
+                    below.clone()
+                } else if walked.open.contains(&module.name) {
+                    // A module that imports itself (`from . import x` in a package's
+                    // `__init__.py`) is skipped by either walk: not a cycle to enter.
+                    any_cycle |= frame.name.as_deref() != Some(module.name.as_str());
+                    None
+                } else {
+                    let imports = imports_of(&module)?;
+                    match module.syntax_error() {
+                        // Nothing is below it, and who imports it differs per importer.
+                        Some(problem) => {
+                            any_broken = true;
+                            Some(Rc::new(BrokenImport {
+                                file: label(&file),
+                                imported_by: label(&frame.file),
+                                problem: problem.clone(),
+                            }))
+                        }
+                        None => {
+                            walked.open.insert(module.name.clone());
+                            stack.push(Frame {
+                                name: Some(module.name.clone()),
+                                file,
+                                imports,
+                                next: 0,
+                                first: None,
+                            });
+                            continue;
+                        }
+                    }
+                };
+                if frame.first.is_none() {
+                    frame.first = first;
+                }
+            };
+            if any_broken && any_cycle {
+                return None;
+            }
+            if let Some(first) = first {
+                broken.insert(source.clone(), (*first).clone());
+            }
+            if let Some(error) = off_path_input(pipeline.modules, &source, source_nodes) {
+                errors.insert(source, error);
+            }
+        }
+        #[cfg(test)]
+        self.modules_walked.set(modules_walked);
+        self.broken = broken;
+        Some(errors)
+    }
+
+    /// [`ProjectCones::validate_imports`], walking from each pipeline file every module it
+    /// reaches: the reference for what is refused and in which words, and the walk used when
+    /// imports conflict.
+    fn validate_imports_by_file(
         &mut self,
         nodes: &[Vec<crate::extracted::ExtractedNode>],
     ) -> std::collections::BTreeMap<PathBuf, String> {
@@ -630,30 +844,8 @@ impl ProjectCones {
                     }
                 }
             }
-            for node in source_nodes {
-                for reference in node.inputs.iter().map(|input| &input.upstream).chain(
-                    node.partitions.values().filter_map(|p| match p {
-                        barca_model::model::PartitionSpec::DerivedFrom { source_ref } => {
-                            Some(source_ref)
-                        }
-                        _ => None,
-                    }),
-                ) {
-                    if let barca_model::model::NodeRef::Imported { module, name } = reference
-                        && matches!(
-                            pipeline.modules.find(module),
-                            Found::Missing | Found::Namespace(_)
-                        )
-                        && let Some(file) = pipeline.modules.pipelines_named(module).next()
-                    {
-                        errors.entry(source.clone()).or_insert_with(|| format!(
-                            "input '{name}' in '{}' imports off-path project source '{}' as '{module}'; use an explicit qualified import: `from {} import {name}`",
-                            source.display(),
-                            file.path.display(),
-                            qualified_path(&file.path, &pipeline.modules.root),
-                        ));
-                    }
-                }
+            if let Some(error) = off_path_input(pipeline.modules, &source, source_nodes) {
+                errors.entry(source.clone()).or_insert(error);
             }
         }
         self.broken = broken;
@@ -686,6 +878,39 @@ impl ProjectCones {
         paths.sort_by(|a, b| a.0.cmp(&b.0));
         paths
     }
+}
+
+/// The error for the first input (or `partitions_from` source) of `nodes` whose import names
+/// no module on the file's import path while a pipeline file in another directory has that
+/// stem. Every such reference is looked up, the first or not.
+fn off_path_input(
+    modules: &ImportPath,
+    source: &Path,
+    nodes: &[crate::extracted::ExtractedNode],
+) -> Option<String> {
+    let mut error = None;
+    for node in nodes {
+        for reference in node.inputs.iter().map(|input| &input.upstream).chain(
+            node.partitions.values().filter_map(|p| match p {
+                barca_model::model::PartitionSpec::DerivedFrom { source_ref } => Some(source_ref),
+                _ => None,
+            }),
+        ) {
+            if let barca_model::model::NodeRef::Imported { module, name } = reference
+                && matches!(modules.find(module), Found::Missing | Found::Namespace(_))
+                && let Some(file) = modules.pipelines_named(module).next()
+                && error.is_none()
+            {
+                error = Some(format!(
+                    "input '{name}' in '{}' imports off-path project source '{}' as '{module}'; use an explicit qualified import: `from {} import {name}`",
+                    source.display(),
+                    file.path.display(),
+                    qualified_path(&file.path, &modules.root),
+                ));
+            }
+        }
+    }
+    error
 }
 
 fn qualified_path(file: &Path, root: &Path) -> String {

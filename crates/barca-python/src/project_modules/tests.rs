@@ -786,3 +786,254 @@ fn a_star_imported_package_is_read_once_for_the_files_that_share_an_import_path(
         "{probed:?}"
     );
 }
+
+// ─── One walk per module (#1346) ─────────────────────────────────────────────
+
+/// What validating the imports of `pipelines` returns and records, by the walk named:
+/// the errors, each file's broken import, the paths looked at, and (for the walk that
+/// [`ProjectCones::validate_imports`] picks) how many modules it read the imports of, `None`
+/// when it walked file by file.
+type Validated = (
+    Vec<(PathBuf, String)>,
+    Vec<Option<BrokenImport>>,
+    Vec<PathBuf>,
+);
+
+fn validated(project: &Project, pipelines: &[&str], by_file: bool) -> (Validated, Option<usize>) {
+    let sources: Vec<(PathBuf, Rc<str>)> = pipelines
+        .iter()
+        .map(|rel| {
+            let path = project.root.join(rel);
+            (path.clone(), fs::read_to_string(&path).unwrap().into())
+        })
+        .collect();
+    let mut cones = ProjectCones::new(
+        &project.root,
+        sources.iter().map(|(p, s)| (p.as_path(), s.clone())),
+    );
+    let nodes = vec![Vec::new(); sources.len()];
+    let errors = if by_file {
+        cones.validate_imports_by_file(&nodes)
+    } else {
+        cones.validate_imports(&nodes)
+    };
+    let broken = (0..sources.len())
+        .map(|index| cones.broken_import(index).cloned())
+        .collect();
+    let probed = cones.paths_probed().into_iter().map(|(p, _)| p).collect();
+    let walked = (!by_file && !cones.walked_by_file.get()).then(|| cones.modules_walked.get());
+    ((errors.into_iter().collect(), broken, probed), walked)
+}
+
+/// The walk [`ProjectCones::validate_imports`] picks answers as the walk by file does;
+/// returns how many modules it read the imports of (`None`: it walked by file).
+fn assert_same_as_by_file(project: &Project, pipelines: &[&str]) -> Option<usize> {
+    let (picked, walked) = validated(project, pipelines, false);
+    let (by_file, _) = validated(project, pipelines, true);
+    assert_eq!(picked, by_file, "pipelines {pipelines:?}");
+    walked
+}
+
+/// `files` pipeline files, each importing a name from the one before it.
+fn chain(files: usize) -> (Project, Vec<String>) {
+    let project = Project::new(&[("stage_0.py", "def step_0():\n    return 0\n")]);
+    for i in 1..files {
+        let p = i - 1;
+        project.write(
+            &format!("stage_{i}.py"),
+            &format!("from stage_{p} import step_{p}\n\n\ndef step_{i}():\n    return step_{p}\n"),
+        );
+    }
+    let names = (0..files).map(|i| format!("stage_{i}.py")).collect();
+    (project, names)
+}
+
+#[test]
+fn a_chain_of_files_is_walked_once_per_module() {
+    // Each file is walked as the pipeline file it is, and every one but the last as the
+    // module the next one imports: twice the files, not their square (#1346).
+    for files in [10, 40, 160] {
+        let (project, names) = chain(files);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(
+            assert_same_as_by_file(&project, &names),
+            Some(2 * files - 1),
+            "{files} files"
+        );
+    }
+}
+
+#[test]
+fn a_chain_ending_in_a_module_that_does_not_parse_is_walked_once_per_module() {
+    let (project, names) = chain(30);
+    project.write(
+        "stage_0.py",
+        "from helpers import compute\n\n\ndef step_0():\n    return compute()\n",
+    );
+    project.write("helpers.py", "def compute()\n    return 1\n");
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    // The helper is looked at once per importer, which names it: `stage_0.py` as the pipeline
+    // file and as the module `stage_1.py` imports.
+    assert_eq!(assert_same_as_by_file(&project, &names), Some(2 * 30 + 1));
+    let found = broken(&project, &names);
+    for (index, found) in found.iter().enumerate() {
+        let (file, importer, _) = found.as_ref().expect("every file reaches the helper");
+        assert_eq!(
+            (file.as_str(), importer.as_str()),
+            ("helpers.py", "stage_0.py"),
+            "file {index}"
+        );
+    }
+}
+
+#[test]
+fn the_first_module_that_does_not_parse_is_the_one_the_walk_by_file_meets() {
+    const BAD: &str = "def compute()\n    return 1\n";
+    // Two broken modules behind a diamond: which one a file reports depends on the order of
+    // its imports, and on which of its imports reaches one.
+    let project = Project::new(&[
+        ("bad_a.py", BAD),
+        ("bad_z.py", BAD),
+        ("left.py", "import bad_a\nimport fine\n"),
+        ("right.py", "import bad_z\nimport left\n"),
+        ("fine.py", "X = 1\n"),
+        ("top.py", "import left\nimport right\nimport fine\n"),
+        ("other.py", "import right\nimport fine\n"),
+        ("clean.py", "import fine\n"),
+        ("sub/inner.py", "import right\nimport top\n"),
+        ("pkg/__init__.py", "from . import deep\n"),
+        ("pkg/deep.py", "def f():\n    import left\n"),
+        ("uses_pkg.py", "import pkg.deep\n"),
+    ]);
+    let all = [
+        "top.py",
+        "other.py",
+        "clean.py",
+        "sub/inner.py",
+        "uses_pkg.py",
+        "left.py",
+        "right.py",
+    ];
+    assert!(assert_same_as_by_file(&project, &all).is_some());
+    let mut reversed = all;
+    reversed.reverse();
+    assert!(assert_same_as_by_file(&project, &reversed).is_some());
+    assert!(assert_same_as_by_file(&project, &["sub/inner.py", "top.py"]).is_some());
+}
+
+#[test]
+fn an_import_cycle_is_walked_once_per_module_while_every_module_parses() {
+    let project = Project::new(&[
+        ("a.py", "import b\n"),
+        ("b.py", "import c\n"),
+        ("c.py", "def f():\n    import a\n"),
+        ("d.py", "import a\nimport helpers\n"),
+        ("helpers.py", HELPER),
+    ]);
+    let all = ["a.py", "b.py", "c.py", "d.py"];
+    assert!(assert_same_as_by_file(&project, &all).is_some());
+    // A module that does not parse, with a cycle: which one a file meets first depends on
+    // where its walk entered the cycle, so each file is walked.
+    project.write("helpers.py", "def compute()\n    return 1\n");
+    project.write("c.py", "import helpers\n\n\ndef f():\n    import a\n");
+    assert_eq!(assert_same_as_by_file(&project, &all), None);
+    let found = broken(&project, &all);
+    assert!(found.iter().all(Option::is_some), "{found:?}");
+}
+
+#[test]
+fn conflicting_imports_are_reported_by_the_walk_by_file() {
+    // `helpers` is one file from `east/` and another from `west/`.
+    let project = Project::new(&[
+        ("east/p.py", USES_HELPERS),
+        ("east/helpers.py", HELPER),
+        ("west/p.py", USES_HELPERS),
+        ("west/helpers.py", HELPER),
+    ]);
+    let pipelines = ["east/p.py", "west/p.py"];
+    assert_eq!(assert_same_as_by_file(&project, &pipelines), None);
+    let ((errors, _, _), _) = validated(&project, &pipelines, false);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    // One file under two names.
+    let project = Project::new(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/helpers.py", HELPER),
+        ("pkg/p.py", "import pkg.helpers\n"),
+        ("loose/q.py", "import helpers\n"),
+        ("loose/helpers.py", HELPER),
+        ("r.py", "import loose.helpers\n"),
+    ]);
+    let pipelines = ["pkg/p.py", "loose/q.py", "r.py"];
+    assert_eq!(assert_same_as_by_file(&project, &pipelines), None);
+    let ((errors, _, _), _) = validated(&project, &pipelines, false);
+    assert!(!errors.is_empty());
+}
+
+#[test]
+fn generated_projects_validate_as_the_walk_by_file_does() {
+    // Small projects with every shape of import between their modules: chains, diamonds,
+    // cycles, two import paths, modules that do not parse. A fixed sequence, not a seed from
+    // the clock.
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = |below: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % below
+    };
+    let (mut once, mut by_file) = (0, 0);
+    for case in 0..150 {
+        const MODULES: usize = 7;
+        // Modules 0..5 in the root, 5..7 in `sub/` (their own directory first on the path).
+        let name = |i: usize| format!("m{i}");
+        let rel = |i: usize| {
+            if i < 5 {
+                format!("m{i}.py")
+            } else {
+                format!("sub/m{i}.py")
+            }
+        };
+        let acyclic = case % 3 != 0;
+        let mut files = Vec::new();
+        for i in 0..MODULES {
+            let mut source = String::new();
+            for j in 0..MODULES {
+                if j == i || (acyclic && j <= i) || next(100) >= 35 {
+                    continue;
+                }
+                match next(3) {
+                    0 => source.push_str(&format!("import {}\n", name(j))),
+                    1 => source.push_str(&format!("from {} import X\n", name(j))),
+                    _ => source.push_str(&format!("def f{j}():\n    import {}\n", name(j))),
+                }
+            }
+            source.push_str("X = 1\n");
+            if next(100) < 12 {
+                source.push_str("def broken(:\n");
+            }
+            files.push((rel(i), source));
+        }
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(rel, source)| (rel.as_str(), source.as_str()))
+            .collect();
+        let project = Project::new(&files);
+        let mut pipelines: Vec<String> = (0..MODULES).filter(|_| next(100) < 60).map(rel).collect();
+        if pipelines.is_empty() {
+            pipelines.push(rel(0));
+        }
+        if next(2) == 0 {
+            pipelines.reverse();
+        }
+        let pipelines: Vec<&str> = pipelines.iter().map(String::as_str).collect();
+        match assert_same_as_by_file(&project, &pipelines) {
+            Some(_) => once += 1,
+            None => by_file += 1,
+        }
+    }
+    // Both walks are exercised.
+    assert!(
+        once >= 40 && by_file >= 10,
+        "once {once}, by file {by_file}"
+    );
+}

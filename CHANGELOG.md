@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **Loading a project whose pipeline files import each other in a long chain no longer takes time that grows with the square of the number of files (#1346).** Every command that loads the project checks each pipeline file's imports of project modules (one name bound to two files, one file imported under two names, a module that does not parse). It followed those imports from each file anew, so with 500 files that each take an input from the asset of the file before, each file's check read the imports of every file before it: 125,000 module visits, each resolving a path and parsing a file. The files that share an import path now share one walk, and each module's imports are read once for them. `barca list` on such a chain (`benchmarks/file_chain`, release build, CPU time on a machine busy with other builds): 50 files 81 ms to 30 ms, 100 files 284 ms to 50 ms, 200 files 0.94 s to 85 ms, 500 files 9.8 s to 0.2 s (wall 13.5 s to 0.24 s), and 1,000 files now 0.4 s where 0.63.7 took 32 s. What is loaded is unchanged: `barca list --json`, `barca plan` and the run hashes in `barca status --json` are the same on 0.63.7 and this build for the chain and 12 benchmark and example projects. Not changed: a project with conflicting imports, or with a module that does not parse while its modules import each other in a cycle, is still checked file by file, at the earlier cost.
+
 ## 0.63.7 (2026-12-24)
 
 ### Bug Fixes

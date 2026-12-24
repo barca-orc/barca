@@ -1063,6 +1063,10 @@ pass; the idle-memory part needs a writable cgroup and printed nothing.
 
 - `benchmarks/tree_discovery` (1,000 `.py` files, 100 pipelines, 20 runs): `barca list` by
   discovery 21.6 ± 3.0 ms, 12.6 MiB; naming the 100 files 18.1 ± 2.1 ms.
+- `benchmarks/file_chain` (each pipeline file reads the asset of the file before it, #1346;
+  2026-12-24, a machine busy with other builds, 10 runs): `barca list` at 50, 100, 200, 500,
+  1,000 and 2,000 files 51 ± 20 ms, 79 ± 24 ms, 99 ± 16 ms, 235 ± 65 ms, 406 ± 37 ms and
+  1.6 ± 0.4 s (CPU 30, 50, 85, 196, 387 and 860 ms); 0.63.7 took 13.5 ± 1.7 s at 500 files.
 - `benchmarks/transfer_hash`: SHA-256 of a local file, 256 MB in 0.141 s (0.56 s/GB), 1,024 MB
   in 0.495 s (0.50 s/GB).
 - `benchmarks/planning_pipeline/bench.sh --scale 67 --pool 4` (22.3M forecast rows): cold run of
