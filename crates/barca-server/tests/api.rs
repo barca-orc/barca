@@ -2458,14 +2458,15 @@ async fn two_runs_posted_in_parts_at_once_record_each_shared_result_once() {
     }
 }
 
-/// A body over the limit `GET /health` reports is `413` on both ledger routes, and one at the
+/// A body over the limit `GET /health` reports is `413` on every ledger route (#1357:
+/// `POST /ledger/refresh` had the default limit and answered in plain text), and one at the
 /// limit is read.
 #[tokio::test]
 async fn a_ledger_request_over_the_reported_limit_is_413() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(ledger_config(dir.path()));
     let limit = barca_service::ledger::POST_MAX_BYTES;
-    for route in ["/ledger/runs", "/ledger/lookup"] {
+    for route in ["/ledger/runs", "/ledger/lookup", "/ledger/refresh"] {
         for (len, expected) in [
             (limit + 1, StatusCode::PAYLOAD_TOO_LARGE),
             // Not JSON, so `400` once it was read whole.
@@ -2502,6 +2503,302 @@ async fn a_ledger_request_over_the_reported_limit_is_413() {
             }
         }
     }
+}
+
+/// One request of a run in numbered parts: `part` of `client`, with the step rows `steps`.
+fn numbered_part(
+    config: &ServeConfig,
+    client: &str,
+    part: u32,
+    partial: bool,
+    steps: &[(&str, &str, &str)],
+) -> serde_json::Value {
+    let bytes = br#"{"n": 1}"#;
+    let mut post = ledger_part(client, "", "", bytes, partial);
+    post["part"] = serde_json::json!(part);
+    post["run"]["steps_executed"] = serde_json::json!(5000);
+    post["steps"] = steps
+        .iter()
+        .map(|(node, hash, status)| {
+            if *status == "failed" {
+                return serde_json::json!({
+                    "node_id": node, "run_hash": hash, "status": "failed", "error": "boom"
+                });
+            }
+            let path = store_object(config, node, hash, bytes);
+            serde_json::json!({
+                "node_id": node, "run_hash": hash, "status": "success", "path": path,
+                "format": "json", "size_bytes": bytes.len(), "digest": sha256_hex(bytes),
+                "attempts": 1
+            })
+        })
+        .collect();
+    post
+}
+
+/// #1357: the last request of a run in numbered parts is refused unless the server holds
+/// every request before it, so a run is not recorded with a fraction of its steps.
+#[tokio::test]
+async fn the_last_request_of_a_run_is_refused_without_the_requests_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ledger_config(dir.path());
+    let app = app(config.clone());
+    let step = |node: &'static str| [(node, "h", "success")];
+
+    // The last of three, alone: 409 naming the requests that are missing, and no run.
+    let last = numbered_part(&config, "n-1", 3, false, &step("pipeline.py:c"));
+    let (status, error) = send_json(&app, "POST", "/ledger/runs", last.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["reason"], "ledger_parts_missing", "{error}");
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not hold requests 1, 2 of it"),
+        "{error}"
+    );
+    assert!(
+        error["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("from its first request"),
+        "{error}"
+    );
+    assert_eq!(
+        lookup_one(&app, "pipeline.py:c", "h").await["exists"],
+        false
+    );
+    let (_, history) = send(&app, "GET", "/history?limit=5").await;
+    assert_eq!(history["total"], 0, "{history}");
+
+    // With one of the two before it: still refused, for the other.
+    let first = numbered_part(&config, "n-1", 1, true, &step("pipeline.py:a"));
+    let (status, answer) = send_json(&app, "POST", "/ledger/runs", first).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let (status, error) = send_json(&app, "POST", "/ledger/runs", last.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not hold request 2 of it"),
+        "{error}"
+    );
+
+    // With both: recorded, with the steps of all three.
+    let second = numbered_part(&config, "n-1", 2, true, &step("pipeline.py:b"));
+    let (status, answer) = send_json(&app, "POST", "/ledger/runs", second).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let (status, done) = send_json(&app, "POST", "/ledger/runs", last).await;
+    assert_eq!(status, StatusCode::CREATED, "{done}");
+    let run_id = done["run_id"].as_str().unwrap();
+    assert_eq!(
+        run_steps(&app, run_id).await,
+        ["pipeline.py:a", "pipeline.py:b", "pipeline.py:c"]
+    );
+
+    // A run sent whole, and the requests of a client that does not number them (0.63.7 and
+    // earlier), are recorded as before: the server cannot count those.
+    let mut unnumbered = numbered_part(&config, "n-2", 1, false, &step("pipeline.py:d"));
+    unnumbered.as_object_mut().unwrap().remove("part");
+    let (status, answer) = send_json(&app, "POST", "/ledger/runs", unnumbered).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+}
+
+/// #1357: a request naming a run that is already recorded is that run only when the run holds
+/// the steps it names. One that would add a step was answered `201` and recorded nothing.
+#[tokio::test]
+async fn a_request_after_the_last_one_is_refused_when_it_names_a_step_the_run_lacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ledger_config(dir.path());
+    let app = app(config.clone());
+    let first = numbered_part(
+        &config,
+        "d-1",
+        1,
+        true,
+        &[("pipeline.py:a", "h", "success")],
+    );
+    let last = numbered_part(
+        &config,
+        "d-1",
+        2,
+        false,
+        &[("pipeline.py:b", "h", "success")],
+    );
+    for request in [&first, &last] {
+        let (status, answer) = send_json(&app, "POST", "/ledger/runs", request.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+    }
+    let (_, history) = send(&app, "GET", "/history?limit=5").await;
+    let run_id = history["runs"][0]["run_id"].as_str().unwrap().to_string();
+
+    for partial in [true, false] {
+        let late = numbered_part(
+            &config,
+            "d-1",
+            3,
+            partial,
+            &[("pipeline.py:late", "h", "success")],
+        );
+        let (status, error) = send_json(&app, "POST", "/ledger/runs", late).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        let message = error["error"].as_str().unwrap();
+        assert!(message.contains("is already recorded here"), "{error}");
+        assert!(
+            message.contains("pipeline.py:late is not one of its steps"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        lookup_one(&app, "pipeline.py:late", "h").await["exists"],
+        false
+    );
+    assert_eq!(
+        run_steps(&app, &run_id).await,
+        ["pipeline.py:a", "pipeline.py:b"]
+    );
+
+    // A request of the run sent again (its answer was lost) is still the run, and so is one
+    // naming a result another run recorded first, for which the run has no row of its own.
+    let other = numbered_part(
+        &config,
+        "d-2",
+        1,
+        false,
+        &[("pipeline.py:shared", "h", "success")],
+    );
+    let (status, answer) = send_json(&app, "POST", "/ledger/runs", other).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let shared = numbered_part(
+        &config,
+        "d-1",
+        1,
+        true,
+        &[("pipeline.py:shared", "h", "success")],
+    );
+    for again in [first, last, shared] {
+        let (status, answer) = send_json(&app, "POST", "/ledger/runs", again).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(answer["run_id"], run_id.as_str());
+    }
+}
+
+/// #1357: a second row for a step of the same run that says something else of it is refused.
+/// The first row would shadow it: the run kept `failed` for a step posted as `success`.
+#[tokio::test]
+async fn a_second_outcome_for_a_step_of_the_same_run_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ledger_config(dir.path());
+    let app = app(config.clone());
+    let node = "pipeline.py:x";
+    let failed = numbered_part(&config, "s-1", 1, true, &[(node, "h", "failed")]);
+    let (status, answer) = send_json(&app, "POST", "/ledger/runs", failed.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+
+    let succeeded = numbered_part(
+        &config,
+        "s-1",
+        2,
+        false,
+        &[("pipeline.py:y", "h", "success"), (node, "h", "success")],
+    );
+    let (status, error) = send_json(&app, "POST", "/ledger/runs", succeeded).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    let message = error["error"].as_str().unwrap();
+    assert!(
+        message.contains("pipeline.py:x: run s-1 already recorded this step as failed"),
+        "{error}"
+    );
+    assert!(message.contains("this request says success"), "{error}");
+    // Nothing of the refused request: not its other step, and no run.
+    assert_eq!(
+        lookup_one(&app, "pipeline.py:y", "h").await["exists"],
+        false
+    );
+    assert_eq!(lookup_one(&app, node, "h").await["exists"], false);
+    let (_, history) = send(&app, "GET", "/history?limit=5").await;
+    assert_eq!(history["total"], 0, "{history}");
+
+    // Another run hash for the step is refused the same way; the same row again is a repeat.
+    let rehashed = numbered_part(&config, "s-1", 2, true, &[(node, "other", "failed")]);
+    let (status, error) = send_json(&app, "POST", "/ledger/runs", rehashed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    let (status, answer) = send_json(&app, "POST", "/ledger/runs", failed).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let last = numbered_part(
+        &config,
+        "s-1",
+        2,
+        false,
+        &[("pipeline.py:y", "h", "success")],
+    );
+    let (status, done) = send_json(&app, "POST", "/ledger/runs", last).await;
+    assert_eq!(status, StatusCode::CREATED, "{done}");
+    let (_, view) = send(
+        &app,
+        "GET",
+        &format!("/runs/{}?all=true", done["run_id"].as_str().unwrap()),
+    )
+    .await;
+    let outcomes: Vec<(&str, &str)> = view["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["node_id"].as_str().unwrap(),
+                s["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(outcomes.len(), 2, "{view}");
+    assert!(outcomes.contains(&(node, "failed")), "{view}");
+}
+
+/// #1357: `GET /assets/{name}` lists no execution under a run id that `GET /runs/{id}` does
+/// not know: the step rows of a run still being posted appear with the run.
+#[tokio::test]
+async fn an_asset_lists_a_posted_run_only_once_the_run_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ledger_config(dir.path());
+    let app = app(config.clone());
+    let (_, asset) = send(&app, "GET", "/assets/first").await;
+    let node = asset["asset"]["id"].as_str().unwrap().to_string();
+    let node = node.as_str();
+    let recent = |app: axum::Router| async move {
+        let (status, asset) = send(&app, "GET", "/assets/first").await;
+        assert_eq!(status, StatusCode::OK, "{asset}");
+        asset["stats"]["recent_runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["run_id"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let first = numbered_part(&config, "u-1", 1, true, &[(node, "h", "success")]);
+    let (status, answer) = send_json(&app, "POST", "/ledger/runs", first).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let run_id = answer["run_id"].as_str().unwrap().to_string();
+    // The result is in the ledger; the run is not, and the asset does not name it.
+    assert_eq!(lookup_one(&app, node, "h").await["exists"], true);
+    let (status, _) = send(&app, "GET", &format!("/runs/{run_id}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(recent(app.clone()).await, Vec::<String>::new());
+
+    let last = numbered_part(
+        &config,
+        "u-1",
+        2,
+        false,
+        &[("pipeline.py:other", "h", "success")],
+    );
+    let (status, done) = send_json(&app, "POST", "/ledger/runs", last).await;
+    assert_eq!(status, StatusCode::CREATED, "{done}");
+    let (status, _) = send(&app, "GET", &format!("/runs/{run_id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(recent(app.clone()).await, [run_id]);
 }
 
 #[tokio::test]

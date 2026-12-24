@@ -314,9 +314,12 @@ pub async fn get_asset_stats(db_path: &str, node_id: &str) -> Result<AssetStats,
     let median_max_rss_bytes = (!all_rss.is_empty()).then(|| all_rss[(all_rss.len() - 1) / 2]);
 
     // Recent runs (last 10).
+    let finished = finished_runs(&conn).await?;
     let mut rows = conn
         .query(
-            "SELECT elapsed_seconds, status, created_at, error_message, attempts, run_id, cpu_seconds, max_rss_bytes, rows FROM materializations WHERE node_id = ?1 ORDER BY id DESC LIMIT 10",
+            &format!(
+                "SELECT elapsed_seconds, status, created_at, error_message, attempts, run_id, cpu_seconds, max_rss_bytes, rows FROM materializations WHERE node_id = ?1{finished} ORDER BY id DESC LIMIT 10"
+            ),
             [node_id.to_string()],
         )
         .await
@@ -359,6 +362,21 @@ pub async fn get_asset_stats(db_path: &str, node_id: &str) -> Result<AssetStats,
     })
 }
 
+/// ` AND ...` for a list of a node's executions by run: without the step rows of a run a
+/// client is still posting in parts (`super::ledger_parts`, #1357), whose run id names no run
+/// until the last request records it. Empty for a database without the table (one read as an
+/// earlier release wrote it).
+async fn finished_runs(conn: &libsql::Connection) -> Result<String, BarcaError> {
+    let has = super::ledger_parts::has_table(conn)
+        .await
+        .map_err(|e| BarcaError::Db(format!("failed to read the schema: {e}")))?;
+    Ok(if has {
+        format!(" AND {}", super::ledger_parts::NOT_UNFINISHED)
+    } else {
+        String::new()
+    })
+}
+
 /// `WHERE` over the rows of a node's keys: `node[`..`node\\`, `\\` being the byte after `[`.
 pub(super) const KEY_ROWS: &str = "node_id >= ?1 || '[' AND node_id < ?1 || '\\'";
 
@@ -386,12 +404,13 @@ async fn partitioned_stats(
     node_id: &str,
 ) -> Result<AssetStats, BarcaError> {
     let failure = |e: libsql::Error| BarcaError::Db(format!("failed to query key history: {e}"));
+    let finished = finished_runs(conn).await?;
     let mut rows = conn
         .query(
             &format!(
                 "SELECT SUM(elapsed_seconds), MAX(created_at), MIN(error_message), MAX(attempts), MAX(NULLIF(run_id, '')), SUM(cpu_seconds), MAX(max_rss_bytes), COUNT(DISTINCT node_id), COUNT(DISTINCT CASE WHEN status = 'failed' THEN node_id END), \
                  CASE WHEN COUNT(rows) = SUM(status = 'success') THEN SUM(rows) END, COUNT(DISTINCT CASE WHEN status = 'success' AND rows = 0 THEN node_id END) \
-                 FROM materializations WHERE {KEY_ROWS} \
+                 FROM materializations WHERE {KEY_ROWS}{finished} \
                  GROUP BY COALESCE(NULLIF(run_id, ''), 'row:' || id) ORDER BY MAX(id) DESC"
             ),
             [node_id],

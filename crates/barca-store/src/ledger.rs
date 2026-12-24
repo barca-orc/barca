@@ -44,6 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 mod reader;
+mod rows;
 pub use reader::{CacheReader, lookup_cached};
 
 // ─── Wire types ──────────────────────────────────────────────────────────────
@@ -105,7 +106,7 @@ pub struct RefreshAccepted {
 
 pub use barca_model::ledger_post::{
     LOOKUP_MAX_KEYS, LedgerPost, LedgerRun, LedgerStep, PART_MAX_BYTES, PART_MAX_STEPS,
-    POST_MAX_BYTES, PostAccepted,
+    POST_MAX_BYTES, PostAccepted, REASON_PARTS_MISSING, REFRESH_MAX_NODES,
 };
 
 /// What a client needs from `GET /health`.
@@ -151,11 +152,12 @@ pub enum LedgerError {
     TooLarge(usize),
     /// The post was not sent: it does not fit one request and the server takes no parts.
     NotSent(String),
-    /// Request `part` of the `of` a run was sent in failed. The steps of the requests before
-    /// it are recorded; the run is not.
+    /// Request `part` of the `of` a run was sent in failed (`of` is not known for a run whose
+    /// step rows are read a request at a time). The steps of the requests before it are
+    /// recorded; the run is not.
     Part {
         part: usize,
-        of: usize,
+        of: Option<usize>,
         error: Box<LedgerError>,
     },
 }
@@ -175,8 +177,12 @@ impl LedgerError {
             ),
             LedgerError::NotSent(why) => why.clone(),
             LedgerError::Part { part, of, error } => format!(
-                "request {part} of the {of} the run is sent in failed ({}); the results of \
-                 the requests before it are recorded there, the run is not",
+                "request {part} of the {} failed ({}); the results of the requests before it \
+                 are recorded there, the run is not",
+                match of {
+                    Some(of) => format!("{of} the run is sent in"),
+                    None => "run".to_string(),
+                },
                 error.describe()
             ),
         }
@@ -465,16 +471,39 @@ impl Ledger {
             "the server does not support refresh invalidation; upgrade the server before refreshing against its ledger".to_string()))
     }
 
+    /// `POST /ledger/refresh`, in as many requests as the step ids need to stay under the
+    /// server's body limit (#1357): each names at most [`REFRESH_MAX_NODES`] ids and
+    /// [`PART_MAX_BYTES`] of them, with the same `run_id` and `accepted_at`, and invalidates
+    /// the ids it names. Every one must be accepted before the refresh computes.
     pub async fn invalidate_refresh(&self, request: &RefreshRequest) -> Result<(), BarcaError> {
-        let accepted = self
-            .transport()
-            .refresh(request)
-            .await
-            .map_err(|e| unreachable_error(self.url(), "POST /ledger/refresh", &e))?;
-        if accepted.run_id != request.run_id {
-            return Err(BarcaError::Other(
-                "the server acknowledged a different refresh run".to_string(),
-            ));
+        let sizes: Vec<usize> = request.nodes.iter().map(json_len).collect();
+        let mut parts = part_ranges(&sizes, PART_MAX_BYTES, REFRESH_MAX_NODES);
+        if parts.is_empty() {
+            parts.push(0..0);
+        }
+        let whole = parts.len() == 1;
+        for range in parts {
+            let part;
+            let request = if whole {
+                request
+            } else {
+                part = RefreshRequest {
+                    run_id: request.run_id.clone(),
+                    accepted_at: request.accepted_at,
+                    nodes: request.nodes[range].to_vec(),
+                };
+                &part
+            };
+            let accepted = self
+                .transport()
+                .refresh(request)
+                .await
+                .map_err(|e| unreachable_error(self.url(), "POST /ledger/refresh", &e))?;
+            if accepted.run_id != request.run_id {
+                return Err(BarcaError::Other(
+                    "the server acknowledged a different refresh run".to_string(),
+                ));
+            }
         }
         // Existing prefetch answers were taken before invalidation. The caller reloads
         // the cone so unaffected results remain reusable.
@@ -513,7 +542,7 @@ impl Ledger {
         // is pending) is not posted now: the server would refuse objects it cannot find, and
         // the team must not be told of results only this machine holds. Its post is kept
         // `unsynced`, and the command whose retry uploads them sends it (#507).
-        let post = match build_post(&cfg.db_path, run_id, dag).await {
+        let mut post = match build_post(&cfg.db_path, run_id, dag).await {
             Ok(Some(post)) => post,
             Ok(None) => return Vec::new(),
             Err(e) => {
@@ -525,7 +554,7 @@ impl Ledger {
                 return Vec::new();
             }
         };
-        if is_held(&post, &pending_paths(cfg).await) {
+        if is_held(&cfg.db_path, &post, &pending_paths(cfg).await).await {
             let kept = posts::record(&cfg.db_path, self.url(), &post, Err(NOT_UPLOADED)).await;
             barca_model::run_line!(
                 Always,
@@ -539,8 +568,8 @@ impl Ledger {
             );
             return Vec::new();
         }
-        match self.send(cfg, &post).await {
-            Ok(accepted) => post.warns_for(accepted.bytes_changed),
+        match self.send(cfg, &mut post).await {
+            Ok(accepted) => post.post.warns_for(accepted.bytes_changed),
             Err(e) => {
                 barca_model::run_line!(
                     Always,
@@ -559,12 +588,17 @@ impl Ledger {
     async fn send(
         &self,
         cfg: &barca_model::config::ResolvedConfig,
-        post: &LedgerPost,
+        post: &mut Outgoing,
     ) -> Result<PostAccepted, LedgerError> {
-        let result = self.send_requests(post).await;
-        if let Ok(accepted) = &result {
-            self.remember(post, &accepted.bytes_changed);
-        }
+        let result = if post.rows.is_some() {
+            self.send_rows(&cfg.db_path, post).await
+        } else {
+            let result = self.send_requests(&post.post).await;
+            if let Ok(accepted) = &result {
+                self.remember(&post.post.steps, &accepted.bytes_changed);
+            }
+            result
+        };
         let outcome = match &result {
             Ok(accepted) => Ok(accepted.run_id.clone()),
             Err(e) => Err(e.describe()),
@@ -580,10 +614,137 @@ impl Ledger {
             barca_model::run_line!(
                 Always,
                 "[barca] warning: could not record the ledger post of run {}: {e}",
-                post.run.run_id
+                post.post.run.run_id
             );
         }
         result
+    }
+
+    /// Send a post kept as where its step rows are ([`rows::Rows`], #1357): each request's
+    /// rows are read from this machine's database, sent and dropped, so what is held of the
+    /// run is the request being sent and the one after it (read first, to know whether this
+    /// one is the last). Each `201` is kept in `ledger_posts` before the next request, and a
+    /// post that failed part way is taken up after its last acknowledged request: the
+    /// requests the server answered are not sent again. A server that says it does not hold
+    /// them ([`REASON_PARTS_MISSING`]: another database since) gets the run from its first
+    /// request, once.
+    async fn send_rows(
+        &self,
+        db_path: &str,
+        out: &mut Outgoing,
+    ) -> Result<PostAccepted, LedgerError> {
+        let run_id = out.post.run.run_id.clone();
+        let unread =
+            |e: BarcaError| LedgerError::NotSent(format!("its step rows could not be read: {e}"));
+        let wire = |steps: Vec<LedgerStep>, partial: bool, part: Option<u32>| LedgerPost {
+            run: out.post.run.clone(),
+            steps,
+            partial,
+            part,
+            bytes_unchecked: Vec::new(),
+        };
+        let Some(limit) = self.post_bytes().await? else {
+            // A server of 0.63.4 or earlier: one request, when the run fits it.
+            let source = out.rows.clone().unwrap_or_default();
+            let room = POST_MAX_BYTES.saturating_sub(json_len(&out.post.run) + 32);
+            let first = rows::next_part(db_path, &run_id, &source, 0, room, usize::MAX)
+                .await
+                .map_err(unread)?;
+            let (steps, through) = first.map_or((Vec::new(), 0), |p| (p.steps, p.through));
+            let more = rows::next_part(db_path, &run_id, &source, through, 1, 1)
+                .await
+                .map_err(unread)?;
+            if more.is_some() {
+                return Err(LedgerError::NotSent(format!(
+                    "its post is over the {POST_MAX_BYTES} bytes a request to this server \
+                     carries, and this server does not take a run in several requests \
+                     (barca 0.63 or earlier): upgrade the server"
+                )));
+            }
+            let whole = wire(steps, false, None);
+            let accepted = self.transport().post_run(&whole).await?;
+            self.remember(&whole.steps, &accepted.bytes_changed);
+            return Ok(accepted);
+        };
+        let budget = (limit / 2).clamp(1, PART_MAX_BYTES);
+        // The post is kept before its first request, so that what the server acknowledges
+        // can be kept with it as it goes.
+        let _ = posts::begin(db_path, self.url(), out).await;
+        let mut restarted = false;
+        'run: loop {
+            let source = out.rows.clone().unwrap_or_default();
+            let (mut index, mut after) = (source.parts, source.through);
+            let mut accepted = PostAccepted {
+                run_id: String::new(),
+                bytes_changed: source.bytes_changed.clone(),
+            };
+            let mut current =
+                rows::next_part(db_path, &run_id, &source, after, budget, PART_MAX_STEPS)
+                    .await
+                    .map_err(unread)?;
+            loop {
+                let (steps, through) = current
+                    .take()
+                    .map_or((Vec::new(), after), |part| (part.steps, part.through));
+                let next = if steps.is_empty() {
+                    None
+                } else {
+                    rows::next_part(db_path, &run_id, &source, through, budget, PART_MAX_STEPS)
+                        .await
+                        .map_err(unread)?
+                };
+                index += 1;
+                let last = next.is_none();
+                let part = wire(steps, !last, (index > 1 || !last).then_some(index));
+                match self.transport().post_run(&part).await {
+                    Ok(answer) => {
+                        self.remember(&part.steps, &answer.bytes_changed);
+                        accepted.run_id = answer.run_id;
+                        accepted.bytes_changed.extend(answer.bytes_changed);
+                        if last {
+                            return Ok(accepted);
+                        }
+                        after = through;
+                        if let Some(kept) = out.rows.as_mut() {
+                            kept.parts = index;
+                            kept.through = through;
+                            kept.bytes_changed.clone_from(&accepted.bytes_changed);
+                        }
+                        // Not kept (a database that cannot be written): the next attempt
+                        // sends these requests again, as before.
+                        let _ = posts::keep(db_path, out).await;
+                        current = next;
+                    }
+                    Err(LedgerError::Rejected(envelope))
+                        if envelope.reason.as_deref() == Some(REASON_PARTS_MISSING)
+                            && source.parts > 0
+                            && !restarted =>
+                    {
+                        restarted = true;
+                        if let Some(kept) = out.rows.as_mut() {
+                            kept.parts = 0;
+                            kept.through = 0;
+                            kept.bytes_changed.clear();
+                        }
+                        let _ = posts::keep(db_path, out).await;
+                        barca_model::run_line!(
+                            Always,
+                            "[barca] run {run_id}: the server no longer holds the requests of \
+                             its post that it acknowledged; sending the run from its first \
+                             request"
+                        );
+                        continue 'run;
+                    }
+                    Err(error) => {
+                        return Err(LedgerError::Part {
+                            part: index as usize,
+                            of: None,
+                            error: Box::new(error),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     /// Remember what `health` says of the size of a post.
@@ -609,9 +770,10 @@ impl Ledger {
 
     /// Send `post` in as many requests as its size needs (`specs/interfaces/server-api.openapi.yaml`):
     /// one when it fits, otherwise parts of at most [`PART_MAX_BYTES`] and
-    /// [`PART_MAX_STEPS`], each marked `partial` except the last, which records the run. A
-    /// part is built, sent and dropped before the next, so what is held beyond the post
-    /// itself is one part.
+    /// [`PART_MAX_STEPS`], each marked `partial` except the last, which records the run. For
+    /// a post that carries its step rows: one that fits a request, or one an earlier release
+    /// kept. Every request is sent again after a failure ([`Ledger::send_rows`] is how a
+    /// larger run is sent).
     async fn send_requests(&self, post: &LedgerPost) -> Result<PostAccepted, LedgerError> {
         let sizes: Vec<usize> = post.steps.iter().map(json_len).collect();
         let whole = json_len(&post.run) + sizes.iter().sum::<usize>() + sizes.len() + 32;
@@ -638,6 +800,7 @@ impl Ledger {
                 run: post.run.clone(),
                 steps: post.steps[range].to_vec(),
                 partial: index + 1 < of,
+                part: Some(index as u32 + 1),
                 bytes_unchecked: Vec::new(),
             };
             let answer =
@@ -646,7 +809,7 @@ impl Ledger {
                     .await
                     .map_err(|error| LedgerError::Part {
                         part: index + 1,
-                        of,
+                        of: Some(of),
                         error: Box::new(error),
                     })?;
             accepted.run_id = answer.run_id;
@@ -657,14 +820,14 @@ impl Ledger {
 
     /// The steps of an accepted post are hits for the rest of this command: a run whose post
     /// was held for its uploads, posted once the retry uploaded them, is not computed again.
-    fn remember(&self, post: &LedgerPost, bytes_changed: &[String]) {
+    fn remember(&self, steps: &[LedgerStep], bytes_changed: &[String]) {
         // Posting changes the authority; no earlier replay may outlive that change.
         if let Some(replay) = &self.inner.replay {
             *replay.lock().unwrap() = replay::Replay::default();
         }
         let bytes_changed: HashSet<&str> = bytes_changed.iter().map(String::as_str).collect();
         let mut answers = self.inner.answers.lock().unwrap();
-        for step in &post.steps {
+        for step in steps {
             if step.status != "success" {
                 continue;
             }
@@ -714,7 +877,7 @@ impl Ledger {
         if !std::path::Path::new(&cfg.db_path).exists() {
             return;
         }
-        let unsynced = match posts::unsynced(&cfg.db_path, self.url()).await {
+        let unsynced = match posts::waiting(&cfg.db_path, self.url()).await {
             Ok(unsynced) => unsynced,
             Err(e) => {
                 barca_model::run_line!(
@@ -726,15 +889,20 @@ impl Ledger {
         };
         let pending = pending_paths(cfg).await;
         for mut post in unsynced {
-            let run_id = post.run.run_id.clone();
-            if is_held(&post, &pending) || only.is_some_and(|only| !is_held(&post, only)) {
+            let run_id = post.post.run.run_id.clone();
+            if is_held(&cfg.db_path, &post, &pending).await {
+                continue;
+            }
+            if let Some(only) = only
+                && !is_held(&cfg.db_path, &post, only).await
+            {
                 continue;
             }
             // A result another run computed again since, with other bytes, is at the same
             // store location: the object there is not the one this post names, and the
             // server would refuse the post each time it is sent (#1323).
             match posts::drop_superseded(&cfg.db_path, &mut post).await {
-                Ok(dropped) if !dropped.is_empty() => {
+                Ok((dropped, empty)) if !dropped.is_empty() => {
                     barca_model::run_line!(
                         Always,
                         "[barca] run {run_id}: {} left out of its post to the server: {} computed again since with other bytes, and the store holds the later copy{}",
@@ -744,13 +912,13 @@ impl Ledger {
                         } else {
                             "they were"
                         },
-                        if post.steps.is_empty() {
+                        if empty {
                             "; nothing of that run is left to record"
                         } else {
                             ""
                         }
                     );
-                    if post.steps.is_empty() {
+                    if empty {
                         continue;
                     }
                 }
@@ -767,7 +935,7 @@ impl Ledger {
                     "[barca] warning: could not read the digests of run {run_id}: {e}"
                 );
             }
-            match self.send(cfg, &post).await {
+            match self.send(cfg, &mut post).await {
                 Ok(accepted) => {
                     barca_model::run_line!(
                         Always,
@@ -775,7 +943,7 @@ impl Ledger {
                         accepted.run_id
                     );
                     // The same rule as a post sent at the end of its run (#570).
-                    for node in post.warns_for(accepted.bytes_changed) {
+                    for node in post.post.warns_for(accepted.bytes_changed) {
                         barca_model::run_line!(Always, "{}", bytes_changed_warning(&node));
                     }
                 }
@@ -853,10 +1021,25 @@ async fn pending_paths(cfg: &barca_model::config::ResolvedConfig) -> HashSet<Str
 }
 
 /// Whether one of `post`'s results is at one of `paths`.
-fn is_held(post: &LedgerPost, paths: &HashSet<String>) -> bool {
-    post.steps
-        .iter()
-        .any(|s| s.path.as_ref().is_some_and(|p| paths.contains(p)))
+async fn is_held(db_path: &str, post: &Outgoing, paths: &HashSet<String>) -> bool {
+    match &post.rows {
+        Some(rows) => rows::any_at(db_path, &post.post.run.run_id, rows, paths)
+            .await
+            .unwrap_or(false),
+        None => post
+            .post
+            .steps
+            .iter()
+            .any(|s| s.path.as_ref().is_some_and(|p| paths.contains(p))),
+    }
+}
+
+/// A post as this machine keeps and sends it: with its step rows when they fit one request,
+/// otherwise with where they are ([`rows::Rows`], and `post.steps` is empty).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Outgoing {
+    pub(crate) post: LedgerPost,
+    pub(crate) rows: Option<rows::Rows>,
 }
 
 /// The warning for a step whose bytes differ from what was recorded for the same run hash
@@ -934,59 +1117,76 @@ fn unreachable_error(url: &str, route: &str, e: &LedgerError) -> BarcaError {
 /// machine's database. Sensors and tasks are never cache hits (and a sensor's recorded hash is
 /// of its value, not its bytes), so their rows stay here. `None` for a run that is not posted:
 /// one that did not succeed (its steps that did stay on this machine), or that computed no
-/// asset.
+/// asset. A run whose step rows do not fit one request ([`PART_MAX_STEPS`],
+/// [`PART_MAX_BYTES`]) is not read whole: its post says where they are ([`rows::Rows`]).
 async fn build_post(
     db_path: &str,
     run_id: &str,
     dag: &barca_model::dag::Dag,
-) -> Result<Option<LedgerPost>, BarcaError> {
+) -> Result<Option<Outgoing>, BarcaError> {
     let Some(run) = db::get_run(db_path, run_id).await? else {
         return Ok(None);
     };
     if run.status != "success" {
         return Ok(None);
     }
-    let mut steps = posts::run_steps(db_path, run_id).await?;
-    steps.retain(|step| {
-        let id = barca_model::StepId::parse(&step.node_id);
-        // A `parallel()` branch stays on this machine (it is never uploaded).
-        !id.partition.contains_key("_branch")
-            && dag
-                .get_node(id.base_id())
-                .is_some_and(|n| n.kind() == barca_model::NodeKind::Asset)
+    let mut bases = rows::run_bases(db_path, run_id).await?;
+    bases.retain(|base| {
+        dag.get_node(base)
+            .is_some_and(|n| n.kind() == barca_model::NodeKind::Asset)
     });
-    if steps.is_empty() {
+    let source = rows::Rows {
+        bases,
+        ..Default::default()
+    };
+    let Some(first) =
+        rows::next_part(db_path, run_id, &source, 0, PART_MAX_BYTES, PART_MAX_STEPS).await?
+    else {
         return Ok(None);
-    }
-    let mut bytes_unchecked: Vec<String> = steps
-        .iter()
-        .map(|step| {
-            barca_model::StepId::parse(&step.node_id)
-                .base_id()
-                .to_string()
-        })
+    };
+    let more = rows::next_part(db_path, run_id, &source, first.through, 1, 1)
+        .await?
+        .is_some();
+    let steps = if more { Vec::new() } else { first.steps };
+    let posted: HashSet<String> = if more {
+        source.bases.iter().cloned().collect()
+    } else {
+        steps
+            .iter()
+            .map(|step| {
+                barca_model::StepId::parse(&step.node_id)
+                    .base_id()
+                    .to_string()
+            })
+            .collect()
+    };
+    let mut bytes_unchecked: Vec<String> = posted
+        .into_iter()
         .filter(|base| dag.get_node(base).is_some_and(|n| !n.checks_bytes()))
         .collect();
     bytes_unchecked.sort();
-    bytes_unchecked.dedup();
-    Ok(Some(LedgerPost {
-        run: LedgerRun {
-            run_id: run.run_id,
-            command: run.command,
-            files: run.files,
-            target: run.target,
-            status: run.status,
-            steps_total: run.steps_total,
-            steps_executed: run.steps_executed,
-            steps_cached: run.steps_cached,
-            started_at: run.started_at,
-            finished_at: run.finished_at,
-            elapsed_seconds: run.elapsed_seconds,
-            host: Some(barca_model::process::local_host()),
+    Ok(Some(Outgoing {
+        post: LedgerPost {
+            run: LedgerRun {
+                run_id: run.run_id,
+                command: run.command,
+                files: run.files,
+                target: run.target,
+                status: run.status,
+                steps_total: run.steps_total,
+                steps_executed: run.steps_executed,
+                steps_cached: run.steps_cached,
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                elapsed_seconds: run.elapsed_seconds,
+                host: Some(barca_model::process::local_host()),
+            },
+            steps,
+            partial: false,
+            part: None,
+            bytes_unchecked,
         },
-        steps,
-        partial: false,
-        bytes_unchecked,
+        rows: more.then_some(source),
     }))
 }
 
@@ -998,7 +1198,7 @@ async fn build_post(
 /// never been used with a server has no table, and every reader treats that as empty. It is an
 /// additive table of metadata format 1 (`specs/interfaces/metadata-schema.md`).
 pub mod posts {
-    use super::{LedgerPost, LedgerStep};
+    use super::{LedgerPost, LedgerStep, Outgoing, rows};
     use barca_db::db;
     use barca_model::BarcaError;
     use std::collections::HashSet;
@@ -1026,28 +1226,59 @@ pub mod posts {
         bytes_unchecked: &'a [String],
     }
 
+    /// A post too large for one request as `ledger_posts.body` keeps it (#1357): the run and
+    /// where its step rows are, and no `steps`, so a release that does not know the form
+    /// (0.63.7 or earlier) does not read the row as a post without steps.
+    #[derive(serde::Serialize)]
+    struct StoredRows<'a> {
+        run: &'a super::LedgerRun,
+        rows: &'a rows::Rows,
+        #[serde(skip_serializing_if = "<[String]>::is_empty")]
+        bytes_unchecked: &'a [String],
+    }
+
     #[derive(serde::Deserialize)]
     struct Read {
-        #[serde(flatten)]
-        post: LedgerPost,
+        run: super::LedgerRun,
+        #[serde(default)]
+        steps: Option<Vec<LedgerStep>>,
+        #[serde(default)]
+        rows: Option<rows::Rows>,
         /// Missing from a post kept by 0.28 and earlier: every step is then checked, as before.
         #[serde(default)]
         bytes_unchecked: Vec<String>,
     }
 
-    pub(super) fn encode(post: &LedgerPost) -> Result<String, BarcaError> {
-        serde_json::to_string(&Stored {
-            post,
-            bytes_unchecked: &post.bytes_unchecked,
-        })
+    pub(super) fn encode(out: &Outgoing) -> Result<String, BarcaError> {
+        let post = &out.post;
+        match &out.rows {
+            Some(rows) => serde_json::to_string(&StoredRows {
+                run: &post.run,
+                rows,
+                bytes_unchecked: &post.bytes_unchecked,
+            }),
+            None => serde_json::to_string(&Stored {
+                post,
+                bytes_unchecked: &post.bytes_unchecked,
+            }),
+        }
         .map_err(|e| BarcaError::Other(format!("ledger post: {e}")))
     }
 
-    pub(super) fn decode(body: &str) -> Option<LedgerPost> {
+    pub(super) fn decode(body: &str) -> Option<Outgoing> {
         let read: Read = serde_json::from_str(body).ok()?;
-        Some(LedgerPost {
-            bytes_unchecked: read.bytes_unchecked,
-            ..read.post
+        if read.steps.is_none() && read.rows.is_none() {
+            return None;
+        }
+        Some(Outgoing {
+            post: LedgerPost {
+                run: read.run,
+                steps: read.steps.unwrap_or_default(),
+                partial: false,
+                part: None,
+                bytes_unchecked: read.bytes_unchecked,
+            },
+            rows: read.rows,
         })
     }
 
@@ -1087,7 +1318,7 @@ pub mod posts {
     pub(crate) async fn record(
         db_path: &str,
         server: &str,
-        post: &LedgerPost,
+        post: &Outgoing,
         outcome: Result<&str, &str>,
     ) -> Result<(), BarcaError> {
         let body = encode(post)?;
@@ -1102,7 +1333,7 @@ pub mod posts {
             .map_err(failed("creating the table"))?;
         db::ledger_posts::upsert(
             &conn,
-            &post.run.run_id,
+            &post.post.run.run_id,
             server,
             &body,
             state,
@@ -1114,21 +1345,66 @@ pub mod posts {
         Ok(())
     }
 
-    /// The posts to `server` that were not accepted, oldest first.
-    pub async fn unsynced(db_path: &str, server: &str) -> Result<Vec<LedgerPost>, BarcaError> {
+    /// Keep `post` as waiting to be sent to `server`, unless it is kept already: before the
+    /// first request of a post sent in parts, whose acknowledged requests [`keep`] records.
+    pub(crate) async fn begin(
+        db_path: &str,
+        server: &str,
+        post: &Outgoing,
+    ) -> Result<(), BarcaError> {
+        let body = encode(post)?;
+        let _g = db::db_guard().await;
+        let (_db, conn) = db::open_conn(db_path).await?;
+        conn.execute(CREATE, ())
+            .await
+            .map_err(failed("creating the table"))?;
+        db::ledger_posts::insert_waiting(&conn, &post.post.run.run_id, server, &body)
+            .await
+            .map_err(failed("keeping a post"))?;
+        Ok(())
+    }
+
+    /// Keep what `post` now says (how far the server acknowledged it, which steps it leaves
+    /// out) in its row.
+    pub(crate) async fn keep(db_path: &str, post: &Outgoing) -> Result<(), BarcaError> {
+        let body = encode(post)?;
+        let _g = db::db_guard().await;
+        let (_db, conn) = db::open_conn(db_path).await?;
+        db::ledger_posts::set_body(&conn, &post.post.run.run_id, &body)
+            .await
+            .map_err(failed("updating a post"))?;
+        Ok(())
+    }
+
+    /// The bodies of the posts that were not accepted (to `server`, when given), oldest first.
+    async fn waiting_bodies(
+        db_path: &str,
+        server: Option<&str>,
+    ) -> Result<Vec<Outgoing>, BarcaError> {
         let _g = db::db_guard().await;
         let (_db, conn) = db::open_conn(db_path).await?;
         if !has_table(&conn).await? {
             return Ok(Vec::new());
         }
-        let mut rows = conn
-            .query(
-                "SELECT body FROM ledger_posts WHERE state = ?1 AND server = ?2 \
-                 ORDER BY created_at, client_run_id",
-                [super::posts::UNSYNCED, server],
-            )
-            .await
-            .map_err(failed("reading posts"))?;
+        let mut rows = match server {
+            Some(server) => {
+                conn.query(
+                    "SELECT body FROM ledger_posts WHERE state = ?1 AND server = ?2 \
+                     ORDER BY created_at, client_run_id",
+                    [UNSYNCED, server],
+                )
+                .await
+            }
+            None => {
+                conn.query(
+                    "SELECT body FROM ledger_posts WHERE state = ?1 \
+                     ORDER BY created_at, client_run_id",
+                    [UNSYNCED],
+                )
+                .await
+            }
+        }
+        .map_err(failed("reading posts"))?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().await.map_err(failed("reading posts"))? {
             let body = row.get::<String>(0).map_err(failed("reading posts"))?;
@@ -1139,6 +1415,57 @@ pub mod posts {
         Ok(out)
     }
 
+    /// The posts to `server` that were not accepted, oldest first, as they are kept: a large
+    /// one without its step rows.
+    pub(crate) async fn waiting(db_path: &str, server: &str) -> Result<Vec<Outgoing>, BarcaError> {
+        waiting_bodies(db_path, Some(server)).await
+    }
+
+    /// The posts to `server` that were not accepted, oldest first, each with every step row
+    /// it carries: for a reader that needs them all (`barca status`, the uploads a run takes
+    /// first). The step rows of a large post are read from the run's rows for it.
+    pub async fn unsynced(db_path: &str, server: &str) -> Result<Vec<LedgerPost>, BarcaError> {
+        let mut posts = Vec::new();
+        for out in waiting(db_path, server).await? {
+            let mut post = out.post;
+            if let Some(rows) = &out.rows {
+                post.steps = rows::all_steps(db_path, &post.run.run_id, rows).await?;
+            }
+            posts.push(post);
+        }
+        Ok(posts)
+    }
+
+    /// Whether nothing of `post` is left to send: no step, and no request the server
+    /// acknowledged (whose run the last request still has to record).
+    async fn nothing_left(db_path: &str, post: &Outgoing) -> Result<bool, BarcaError> {
+        Ok(match &post.rows {
+            Some(rows) => {
+                rows.parts == 0
+                    && rows::next_part(db_path, &post.post.run.run_id, rows, 0, 1, 1)
+                        .await?
+                        .is_none()
+            }
+            None => post.post.steps.is_empty(),
+        })
+    }
+
+    /// Keep `post` after steps were taken out of it, or remove it when nothing is left.
+    /// Returns whether it was removed.
+    async fn keep_or_remove(db_path: &str, post: &Outgoing) -> Result<bool, BarcaError> {
+        let empty = nothing_left(db_path, post).await?;
+        if empty {
+            let _g = db::db_guard().await;
+            let (_db, conn) = db::open_conn(db_path).await?;
+            db::ledger_posts::delete(&conn, &post.post.run.run_id)
+                .await
+                .map_err(failed("removing a post"))?;
+        } else {
+            keep(db_path, post).await?;
+        }
+        Ok(empty)
+    }
+
     /// One row of `ledger_posts`, as `barca status` and the tests read it.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct PostRecord {
@@ -1147,7 +1474,8 @@ pub mod posts {
         pub state: String,
         pub server_run_id: Option<String>,
         pub error: Option<String>,
-        /// The step ids the post carries.
+        /// The step ids the post carries; none for a post too large for one request, whose
+        /// step rows are not in its row.
         pub nodes: Vec<String>,
     }
 
@@ -1171,7 +1499,7 @@ pub mod posts {
             let text = |i| row.get::<String>(i).ok().filter(|s| !s.is_empty());
             let nodes = text(5)
                 .and_then(|b| decode(&b))
-                .map(|p| p.steps.into_iter().map(|s| s.node_id).collect())
+                .map(|p| p.post.steps.into_iter().map(|s| s.node_id).collect())
                 .unwrap_or_default();
             out.push(PostRecord {
                 client_run_id: text(0).unwrap_or_default(),
@@ -1186,15 +1514,18 @@ pub mod posts {
     }
 
     /// Fill in the digest of each successful step of `post` that has none from this
-    /// machine's rows: a retried upload records the digest it confirmed (#507).
+    /// machine's rows: a retried upload records the digest it confirmed (#507). A large post
+    /// reads its step rows when it is sent, with the digests they have then.
     pub(crate) async fn refresh_digests(
         db_path: &str,
-        post: &mut LedgerPost,
+        out: &mut Outgoing,
     ) -> Result<(), BarcaError> {
-        if !post
-            .steps
-            .iter()
-            .any(|s| s.status == "success" && s.digest.is_none())
+        let post = &mut out.post;
+        if out.rows.is_some()
+            || !post
+                .steps
+                .iter()
+                .any(|s| s.status == "success" && s.digest.is_none())
         {
             return Ok(());
         }
@@ -1214,11 +1545,29 @@ pub mod posts {
     /// step's store location is another run's, with another digest. The store holds, or will
     /// hold, that later copy, so the server would refuse this post for as long as it names
     /// the earlier digest. The later run's own post carries the result. The change is kept
-    /// (`ledger_posts.body`); a post with no step left is removed. Returns the step ids.
+    /// (`ledger_posts.body`); a post with nothing left is removed. Returns the step ids, and
+    /// whether the post was removed.
     pub(crate) async fn drop_superseded(
         db_path: &str,
-        post: &mut LedgerPost,
-    ) -> Result<Vec<String>, BarcaError> {
+        out: &mut Outgoing,
+    ) -> Result<(Vec<String>, bool), BarcaError> {
+        let dropped = match &out.rows {
+            Some(rows) => rows::superseded(db_path, &out.post.run.run_id, rows).await?,
+            None => superseded(db_path, &out.post).await?,
+        };
+        if dropped.is_empty() {
+            return Ok((dropped, false));
+        }
+        match &mut out.rows {
+            Some(rows) => rows.left_out.extend(dropped.iter().cloned()),
+            None => out.post.steps.retain(|s| !dropped.contains(&s.node_id)),
+        }
+        let removed = keep_or_remove(db_path, out).await?;
+        Ok((dropped, removed))
+    }
+
+    /// [`drop_superseded`] for a post that carries its step rows: the ids to take out.
+    async fn superseded(db_path: &str, post: &LedgerPost) -> Result<Vec<String>, BarcaError> {
         let _g = db::db_guard().await;
         let (_db, conn) = db::open_conn(db_path).await?;
         let mut dropped = Vec::new();
@@ -1252,27 +1601,12 @@ pub mod posts {
                 dropped.push(step.node_id.clone());
             }
         }
-        if dropped.is_empty() {
-            return Ok(dropped);
-        }
-        post.steps.retain(|s| !dropped.contains(&s.node_id));
-        let run = post.run.run_id.clone();
-        if post.steps.is_empty() {
-            db::ledger_posts::delete(&conn, &run)
-                .await
-                .map_err(failed("removing a post"))?;
-        } else {
-            let body = encode(post)?;
-            db::ledger_posts::set_body(&conn, &run, &body)
-                .await
-                .map_err(failed("updating a post"))?;
-        }
         Ok(dropped)
     }
 
     /// Take the steps whose result is at one of `store_paths` out of the posts still waiting
     /// to be sent: a pending upload that was dropped (its local file is gone) leaves an object
-    /// the server would never find. A post with no step left is removed.
+    /// the server would never find. A post with nothing left is removed.
     pub async fn forget_steps(
         db_path: &str,
         store_paths: &HashSet<String>,
@@ -1280,39 +1614,27 @@ pub mod posts {
         if store_paths.is_empty() {
             return Ok(());
         }
-        let _g = db::db_guard().await;
-        let (_db, conn) = db::open_conn(db_path).await?;
-        if !has_table(&conn).await? {
-            return Ok(());
-        }
-        let mut rows = conn
-            .query("SELECT body FROM ledger_posts WHERE state = ?1", [UNSYNCED])
-            .await
-            .map_err(failed("reading posts"))?;
-        let mut waiting: Vec<LedgerPost> = Vec::new();
-        while let Some(row) = rows.next().await.map_err(failed("reading posts"))? {
-            if let Some(post) = row.get::<String>(0).ok().and_then(|b| decode(&b)) {
-                waiting.push(post);
+        for mut out in waiting_bodies(db_path, None).await? {
+            match &mut out.rows {
+                Some(rows) => {
+                    let at =
+                        rows::steps_at(db_path, &out.post.run.run_id, rows, store_paths).await?;
+                    if at.is_empty() {
+                        continue;
+                    }
+                    rows.left_out.extend(at);
+                }
+                None => {
+                    let before = out.post.steps.len();
+                    out.post
+                        .steps
+                        .retain(|s| !s.path.as_ref().is_some_and(|p| store_paths.contains(p)));
+                    if out.post.steps.len() == before {
+                        continue;
+                    }
+                }
             }
-        }
-        for mut post in waiting {
-            let before = post.steps.len();
-            post.steps
-                .retain(|s| !s.path.as_ref().is_some_and(|p| store_paths.contains(p)));
-            if post.steps.len() == before {
-                continue;
-            }
-            let run = post.run.run_id.clone();
-            if post.steps.is_empty() {
-                db::ledger_posts::delete(&conn, &run)
-                    .await
-                    .map_err(failed("removing a post"))?;
-            } else {
-                let body = encode(&post)?;
-                db::ledger_posts::set_body(&conn, &run, &body)
-                    .await
-                    .map_err(failed("updating a post"))?;
-            }
+            keep_or_remove(db_path, &out).await?;
         }
         Ok(())
     }
@@ -1475,8 +1797,12 @@ fn miss(node_id: &str, run_hash: &str) -> LookupEntry {
 /// Why the server did not accept a post.
 #[derive(Debug)]
 pub enum Rejection {
-    /// `409`: an object is missing or does not match; nothing was recorded.
+    /// `409`: an object is missing or does not match, or the request contradicts what the
+    /// run already recorded; nothing was recorded.
     Conflict(String),
+    /// `409` with the envelope reason [`REASON_PARTS_MISSING`]: the last request of a run in
+    /// parts, and the server does not hold every request before it.
+    PartsMissing(String),
     /// `400`: the post itself is wrong, or this server cannot take posts.
     Usage(String),
     /// `500`: the store or the database failed.
@@ -1486,6 +1812,16 @@ pub enum Rejection {
 impl From<BarcaError> for Rejection {
     fn from(e: BarcaError) -> Self {
         Rejection::Infra(e)
+    }
+}
+
+impl From<barca_db::recording::PostRefused> for Rejection {
+    fn from(refused: barca_db::recording::PostRefused) -> Self {
+        use barca_db::recording::PostRefused;
+        match refused {
+            PostRefused::PartsMissing(message) => Rejection::PartsMissing(message),
+            PostRefused::Conflict(message) => Rejection::Conflict(message),
+        }
     }
 }
 
@@ -1536,12 +1872,9 @@ pub async fn accept(
             .map_err(|e| BarcaError::Db(format!("failed to create {}: {e}", dir.display())))?;
     }
     db::init_db(&cfg.db_path).await?;
-    if let Some(run_id) = recorded_post(&cfg.db_path, client_run_id).await? {
+    if let Some(answer) = barca_db::recording::recorded_post(&cfg.db_path, post).await? {
         // The client did not see the answer to an earlier post of this run.
-        return Ok(PostAccepted {
-            run_id,
-            bytes_changed: Vec::new(),
-        });
+        return answer.map_err(Rejection::from);
     }
 
     // Every successful step with an artifact is checked; a step without one is never a cache
@@ -1606,16 +1939,9 @@ pub async fn accept(
             }
         }
     }
-    Ok(barca_db::recording::record_post(&cfg.db_path, post).await?)
-}
-
-/// The server run id an earlier post of `client_run_id` was recorded under.
-async fn recorded_post(db_path: &str, client_run_id: &str) -> Result<Option<String>, BarcaError> {
-    let _g = db::db_guard().await;
-    let (_db, conn) = db::open_conn(db_path).await?;
-    db::runs::posted_run_id(&conn, client_run_id)
-        .await
-        .map_err(|e| BarcaError::Db(format!("failed to read posted runs: {e}")))
+    barca_db::recording::record_post(&cfg.db_path, post)
+        .await?
+        .map_err(Rejection::from)
 }
 
 #[cfg(test)]
@@ -1656,6 +1982,7 @@ mod tests {
             },
             steps: vec![step("p.py:pinned[day=a]"), step("p.py:noisy")],
             partial: false,
+            part: None,
             bytes_unchecked: bytes_unchecked.iter().map(|s| s.to_string()).collect(),
         }
     }
@@ -1665,8 +1992,11 @@ mod tests {
     struct Recorder {
         post_bytes: Option<u64>,
         fail_at: Mutex<Option<usize>>,
+        /// The 1-based request it answers `409` with [`REASON_PARTS_MISSING`].
+        lost_at: Mutex<Option<usize>>,
         posts: Mutex<Vec<LedgerPost>>,
         lookups: Mutex<Vec<LookupRequest>>,
+        refreshes: Mutex<Vec<RefreshRequest>>,
     }
 
     impl Recorder {
@@ -1674,8 +2004,10 @@ mod tests {
             Arc::new(Self {
                 post_bytes,
                 fail_at: Mutex::new(None),
+                lost_at: Mutex::new(None),
                 posts: Mutex::new(Vec::new()),
                 lookups: Mutex::new(Vec::new()),
+                refreshes: Mutex::new(Vec::new()),
             })
         }
     }
@@ -1696,9 +2028,14 @@ mod tests {
         }
         fn refresh<'a>(
             &'a self,
-            _: &'a RefreshRequest,
+            request: &'a RefreshRequest,
         ) -> BoxFuture<'a, Result<RefreshAccepted, LedgerError>> {
-            panic!("not used")
+            Box::pin(async move {
+                self.refreshes.lock().unwrap().push(request.clone());
+                Ok(RefreshAccepted {
+                    run_id: request.run_id.clone(),
+                })
+            })
         }
         fn post_run<'a>(
             &'a self,
@@ -1711,6 +2048,14 @@ mod tests {
                     return Err(LedgerError::TooLarge(
                         serde_json::to_vec(post).unwrap().len(),
                     ));
+                }
+                if *self.lost_at.lock().unwrap() == Some(posts.len()) {
+                    let mut envelope = ErrorEnvelope::from_prose(
+                        crate::envelope::ErrorKind::Usage,
+                        "this server does not hold request 1 of it",
+                    );
+                    envelope.reason = Some(REASON_PARTS_MISSING.to_string());
+                    return Err(LedgerError::Rejected(Box::new(envelope)));
                 }
                 Ok(PostAccepted {
                     run_id: "server-run".to_string(),
@@ -1867,6 +2212,306 @@ mod tests {
         assert!(!sent.last().unwrap().partial);
     }
 
+    /// A database holding the run `run_id` with the step rows of `wide(n)`, and its post as
+    /// [`build_post`] makes it for a run of that size: where the rows are.
+    async fn kept_run(dir: &std::path::Path, n: usize) -> (String, Outgoing, Vec<LedgerStep>) {
+        let path = dir.join("metadata.db").display().to_string();
+        db::init_db(&path).await.unwrap();
+        // Recorded as a server records a post: a run and a step row each, under one run id.
+        let source = wide(n);
+        barca_db::recording::record_post(&path, &source)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut post = source.clone();
+        post.run.run_id = source.server_run_id();
+        post.steps = Vec::new();
+        let out = Outgoing {
+            post,
+            rows: Some(rows::Rows {
+                bases: vec!["p.py:wide".to_string()],
+                ..Default::default()
+            }),
+        };
+        // As the rows read back: a row without `attempts` has the column's default.
+        let mut steps = source.steps;
+        for step in &mut steps {
+            step.attempts = Some(1);
+        }
+        (path, out, steps)
+    }
+
+    /// The post `ledger_posts` keeps for the run of `out`.
+    async fn kept(path: &str, out: &Outgoing) -> (String, Outgoing) {
+        let (_db, conn) = db::open_conn(path).await.unwrap();
+        let mut rows = conn
+            .query(
+                "SELECT state, body FROM ledger_posts WHERE client_run_id = ?1",
+                [out.post.run.run_id.as_str()],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let body = row.get::<String>(1).unwrap();
+        (row.get::<String>(0).unwrap(), posts::decode(&body).unwrap())
+    }
+
+    /// #1357: a run too large for one request is not read whole. Each request's rows are read
+    /// from the run's rows, numbered, and the body kept for the post has no step row.
+    #[tokio::test]
+    async fn a_large_run_is_read_and_sent_a_request_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut out, steps) = kept_run(dir.path(), 9000).await;
+        let server = Recorder::new(Some(POST_MAX_BYTES as u64));
+        let ledger = Ledger::new(server.clone());
+        let accepted = ledger.send_rows(&path, &mut out).await.unwrap();
+        let sent = server.posts.lock().unwrap();
+        assert!(sent.len() >= 5, "{}", sent.len());
+        for (i, part) in sent.iter().enumerate() {
+            assert_eq!(part.run, out.post.run);
+            assert_eq!(part.partial, i + 1 < sent.len());
+            assert_eq!(part.part, Some(i as u32 + 1));
+            assert!(!part.steps.is_empty() && part.steps.len() <= PART_MAX_STEPS);
+            let bytes = serde_json::to_vec(part).unwrap().len();
+            assert!(bytes <= PART_MAX_BYTES + 1024, "{bytes}");
+        }
+        let all: Vec<&LedgerStep> = sent.iter().flat_map(|p| &p.steps).collect();
+        assert_eq!(all.len(), steps.len());
+        assert!(all.iter().zip(&steps).all(|(a, b)| *a == b));
+        let firsts: Vec<String> = sent.iter().map(|p| p.steps[0].node_id.clone()).collect();
+        assert_eq!(accepted.bytes_changed, firsts);
+        // What is kept of the post: the run and where its rows are, in under a kilobyte.
+        let body = posts::encode(&out).unwrap();
+        assert!(body.len() < 1024, "{}", body.len());
+        assert!(!body.contains("\"steps\""), "{body}");
+        // Every step is a hit for the rest of the command.
+        let last = steps.last().unwrap();
+        assert!(matches!(
+            ledger.answer(&last.node_id, &last.run_hash),
+            Some(Some(_))
+        ));
+    }
+
+    /// #1357: a post that failed part way is taken up after the last request the server
+    /// acknowledged; the requests before it are not sent again.
+    #[tokio::test]
+    async fn a_post_that_failed_part_way_resumes_after_its_last_acknowledged_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut out, steps) = kept_run(dir.path(), 9000).await;
+        let server = Recorder::new(Some(POST_MAX_BYTES as u64));
+        let ledger = Ledger::new(server.clone());
+        *server.fail_at.lock().unwrap() = Some(3);
+        let error = ledger.send_rows(&path, &mut out).await.unwrap_err();
+        let why = error.describe();
+        assert!(why.starts_with("request 3 of the run failed"), "{why}");
+        assert!(why.contains("413"), "{why}");
+        assert_eq!(server.posts.lock().unwrap().len(), 3);
+        // The two acknowledged requests are kept with the post, which is waiting.
+        let (state, on_disk) = kept(&path, &out).await;
+        assert_eq!(state, posts::UNSYNCED);
+        let progress = on_disk.rows.unwrap();
+        assert_eq!(progress.parts, 2);
+        assert_eq!(progress.bytes_changed.len(), 2);
+        let acknowledged: usize = server.posts.lock().unwrap()[..2]
+            .iter()
+            .map(|p| p.steps.len())
+            .sum();
+
+        // The next command reads the post as it was kept, and sends from request 3.
+        *server.fail_at.lock().unwrap() = None;
+        server.posts.lock().unwrap().clear();
+        let mut waiting = posts::waiting(&path, "http://recorder").await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        let accepted = Ledger::new(server.clone())
+            .send_rows(&path, &mut waiting[0])
+            .await
+            .unwrap();
+        let sent = server.posts.lock().unwrap();
+        assert_eq!(sent[0].part, Some(3));
+        assert_eq!(sent[0].steps[0], steps[acknowledged]);
+        assert_eq!(
+            sent.iter().map(|p| p.steps.len()).sum::<usize>(),
+            steps.len() - acknowledged
+        );
+        assert!(!sent.last().unwrap().partial);
+        // What the acknowledged requests answered is still part of the post's answer.
+        assert_eq!(accepted.bytes_changed.len(), 2 + sent.len());
+        assert_eq!(accepted.bytes_changed[0], steps[0].node_id);
+    }
+
+    /// #1357: a server that no longer holds the acknowledged requests (another database
+    /// since) says so, and the run is sent from its first request, once.
+    #[tokio::test]
+    async fn a_server_that_lost_the_acknowledged_requests_gets_the_run_from_its_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut out, steps) = kept_run(dir.path(), 9000).await;
+        let server = Recorder::new(Some(POST_MAX_BYTES as u64));
+        *server.fail_at.lock().unwrap() = Some(3);
+        Ledger::new(server.clone())
+            .send_rows(&path, &mut out)
+            .await
+            .unwrap_err();
+        *server.fail_at.lock().unwrap() = None;
+        server.posts.lock().unwrap().clear();
+        // The first request of the second attempt (request 3) is refused for the parts.
+        *server.lost_at.lock().unwrap() = Some(1);
+        Ledger::new(server.clone())
+            .send_rows(&path, &mut out)
+            .await
+            .unwrap();
+        {
+            let sent = server.posts.lock().unwrap();
+            assert_eq!(sent[0].part, Some(3));
+            assert_eq!(sent[1].part, Some(1));
+            assert_eq!(
+                sent[1..].iter().map(|p| p.steps.len()).sum::<usize>(),
+                steps.len()
+            );
+        }
+        // A server that refuses again after the restart is an error, not a loop: here the
+        // resumed request 3 is refused for the parts, and request 1 of the restart fails.
+        let (_, mut again) = kept(&path, &out).await;
+        again.rows.as_mut().unwrap().parts = 2;
+        let lost = Recorder::new(Some(POST_MAX_BYTES as u64));
+        *lost.lost_at.lock().unwrap() = Some(1);
+        *lost.fail_at.lock().unwrap() = Some(2);
+        let error = Ledger::new(lost.clone())
+            .send_rows(&path, &mut again)
+            .await
+            .unwrap_err();
+        assert!(error.describe().contains("request 1 of the run failed"));
+        assert_eq!(lost.posts.lock().unwrap().len(), 2);
+    }
+
+    /// #1357: a large post leaves out the steps another run computed again with other bytes
+    /// and those whose pending upload was dropped, without holding its step rows.
+    #[tokio::test]
+    async fn steps_are_left_out_of_a_large_post_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut out, steps) = kept_run(dir.path(), 4500).await;
+        posts::record(&path, "http://recorder", &out, Err("not sent"))
+            .await
+            .unwrap();
+        // The pending upload of one result was dropped.
+        let gone: HashSet<String> = [steps[7].path.clone().unwrap()].into();
+        assert!(is_held(&path, &out, &gone).await);
+        posts::forget_steps(&path, &gone).await.unwrap();
+        // Another run computed a second one again, with other bytes at the same location.
+        let mut later = wide(1);
+        later.run.run_id = "later".to_string();
+        later.steps[0] = steps[9].clone();
+        later.steps[0].run_hash = "c".repeat(64);
+        later.steps[0].digest = Some("e".repeat(64));
+        barca_db::recording::record_post(&path, &later)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut waiting = posts::waiting(&path, "http://recorder").await.unwrap();
+        let (dropped, removed) = posts::drop_superseded(&path, &mut waiting[0])
+            .await
+            .unwrap();
+        assert_eq!(dropped, [steps[9].node_id.clone()]);
+        assert!(!removed);
+        let left_out = &waiting[0].rows.as_ref().unwrap().left_out;
+        assert_eq!(
+            left_out,
+            &[steps[7].node_id.clone(), steps[9].node_id.clone()]
+        );
+        assert!(!is_held(&path, &waiting[0], &gone).await);
+
+        let server = Recorder::new(Some(POST_MAX_BYTES as u64));
+        Ledger::new(server.clone())
+            .send_rows(&path, &mut waiting[0])
+            .await
+            .unwrap();
+        let sent: Vec<String> = server
+            .posts
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p.steps.iter().map(|s| s.node_id.clone()))
+            .collect();
+        assert_eq!(sent.len(), steps.len() - 2);
+        assert!(!sent.contains(&steps[7].node_id) && !sent.contains(&steps[9].node_id));
+        // A reader that needs every step (`barca status`) gets the same ones.
+        out.rows = waiting[0].rows.clone();
+        let all = posts::unsynced(&path, "http://recorder").await.unwrap();
+        assert_eq!(all[0].steps.len(), steps.len() - 2);
+    }
+
+    /// A server of 0.63.4 or earlier takes a run in one request: a large post is sent whole
+    /// when it fits one, and not at all when it does not.
+    #[tokio::test]
+    async fn a_large_post_goes_to_a_server_that_takes_no_parts_in_one_request_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut out, steps) = kept_run(dir.path(), 5000).await;
+        let server = Recorder::new(None);
+        Ledger::new(server.clone())
+            .send_rows(&path, &mut out)
+            .await
+            .unwrap();
+        {
+            let sent = server.posts.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].steps, steps);
+            let wire = serde_json::to_value(&sent[0]).unwrap();
+            assert!(wire.get("partial").is_none() && wire.get("part").is_none());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut out, _) = kept_run(dir.path(), 9000).await;
+        let error = Ledger::new(server.clone())
+            .send_rows(&path, &mut out)
+            .await
+            .unwrap_err();
+        assert_eq!(server.posts.lock().unwrap().len(), 1);
+        let why = error.describe();
+        assert!(
+            why.contains("does not take a run in several requests"),
+            "{why}"
+        );
+        assert!(why.contains("upgrade the server"), "{why}");
+    }
+
+    /// #1357: `POST /ledger/refresh` had the default 2 MiB limit and no parts: a refresh of
+    /// some 70,000 step ids was a `413`. The ids are sent in several requests, each under
+    /// the limit, with the same run and time.
+    #[tokio::test]
+    async fn a_large_refresh_is_sent_in_several_requests_under_the_limit() {
+        let server = Recorder::new(None);
+        let ledger = Ledger::new(server.clone());
+        let nodes: Vec<String> = (0..90_000)
+            .map(|i| format!("pipeline.py:wide[k={i:06}]"))
+            .collect();
+        let request = RefreshRequest {
+            run_id: "r1".to_string(),
+            accepted_at: 1_750_000_000.5,
+            nodes: nodes.clone(),
+        };
+        assert!(serde_json::to_vec(&request).unwrap().len() > POST_MAX_BYTES);
+        ledger.invalidate_refresh(&request).await.unwrap();
+        let sent = server.refreshes.lock().unwrap().clone();
+        assert!(sent.len() >= 3, "{}", sent.len());
+        let mut named = Vec::new();
+        for part in &sent {
+            assert_eq!(part.run_id, "r1");
+            assert_eq!(part.accepted_at, request.accepted_at);
+            assert!(part.nodes.len() <= REFRESH_MAX_NODES);
+            assert!(serde_json::to_vec(part).unwrap().len() <= PART_MAX_BYTES + 128);
+            named.extend(part.nodes.iter().cloned());
+        }
+        assert_eq!(named, nodes);
+        // A refresh that fits is one request, as before; so is one that names nothing.
+        for nodes in [vec!["pipeline.py:a".to_string()], Vec::new()] {
+            server.refreshes.lock().unwrap().clear();
+            let small = RefreshRequest {
+                nodes,
+                ..request.clone()
+            };
+            ledger.invalidate_refresh(&small).await.unwrap();
+            assert_eq!(server.refreshes.lock().unwrap().len(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn a_large_cone_is_looked_up_in_several_requests_in_order() {
         let server = Recorder::new(None);
@@ -1906,11 +2551,18 @@ mod tests {
         let wire = serde_json::to_value(&held).unwrap();
         assert!(wire.get("bytes_unchecked").is_none(), "{wire}");
         // The kept body round-trips it.
-        let kept = posts::decode(&posts::encode(&held).unwrap()).unwrap();
-        assert_eq!(kept, held);
+        let whole = Outgoing {
+            post: held.clone(),
+            rows: None,
+        };
+        let kept = posts::decode(&posts::encode(&whole).unwrap()).unwrap();
+        assert_eq!(kept, whole);
+        let kept = kept.post;
         assert_eq!(kept.bytes_unchecked, ["p.py:pinned"]);
         // A body kept by 0.28 (no list) still reads, with every step checked.
-        let legacy = posts::decode(&serde_json::to_string(&held).unwrap()).unwrap();
+        let legacy = posts::decode(&serde_json::to_string(&held).unwrap())
+            .unwrap()
+            .post;
         assert!(legacy.bytes_unchecked.is_empty());
         assert_eq!(legacy.steps, held.steps);
     }
@@ -1934,12 +2586,14 @@ mod tests {
         first.steps[0].observation_hash = Some("observation1".into());
         barca_db::recording::record_post(&path, &first)
             .await
+            .unwrap()
             .unwrap();
         let mut next = first.clone();
         next.run.run_id = "r2".into();
         next.steps[0].observation_hash = Some("observation2".into());
         barca_db::recording::record_post(&path, &next)
             .await
+            .unwrap()
             .unwrap();
         let cache = CacheReader::open(&path).await.unwrap();
         let revisions = db::last_output_hashes(&cache, &[first.steps[0].node_id.as_str()])
@@ -1974,6 +2628,7 @@ mod tests {
         let posted = post(&[]);
         barca_db::recording::record_post(&path, &posted)
             .await
+            .unwrap()
             .unwrap();
         let node = "p.py:noisy";
         let store = format!("/store/{node}.json");

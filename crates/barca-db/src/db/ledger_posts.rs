@@ -33,6 +33,22 @@ pub async fn upsert(
     .await
 }
 
+/// Keep the post of `client_run_id` as waiting to be sent to `server`, unless it has a row:
+/// no attempt is counted.
+pub async fn insert_waiting(
+    conn: &Connection,
+    client_run_id: &str,
+    server: &str,
+    body: &str,
+) -> Result<u64, libsql::Error> {
+    conn.execute(
+        "INSERT INTO ledger_posts (client_run_id, server, body, state, attempts) \
+         VALUES (?1, ?2, ?3, 'unsynced', 0) ON CONFLICT(client_run_id) DO NOTHING",
+        [client_run_id, server, body],
+    )
+    .await
+}
+
 pub async fn delete(conn: &Connection, client_run_id: &str) -> Result<u64, libsql::Error> {
     conn.execute(
         "DELETE FROM ledger_posts WHERE client_run_id = ?1",

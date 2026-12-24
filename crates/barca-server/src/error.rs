@@ -25,6 +25,11 @@ pub enum ApiError {
     NotFound(String),
     /// Ambiguous lookup, or a request that conflicts with the state of a run.
     Conflict(String),
+    /// A conflict a client may handle on its own: `409` with this envelope `reason`.
+    ConflictBecause {
+        message: String,
+        reason: &'static str,
+    },
     /// Refused by server mode (e.g. a run requested of a `--read-only` server).
     Forbidden(String),
     /// The request cannot be served as asked (e.g. `POST /get/{target}` naming a task).
@@ -88,6 +93,11 @@ impl ApiError {
             }
             ApiError::NotFound(msg) => usage(StatusCode::NOT_FOUND, msg),
             ApiError::Conflict(msg) => usage(StatusCode::CONFLICT, msg),
+            ApiError::ConflictBecause { message, reason } => {
+                let (status, mut envelope) = usage(StatusCode::CONFLICT, message);
+                envelope.reason = Some(reason.into());
+                (status, envelope)
+            }
             ApiError::Forbidden(msg) => usage(StatusCode::FORBIDDEN, msg),
             ApiError::BadRequest(msg) => usage(StatusCode::BAD_REQUEST, msg),
             ApiError::Timeout(msg) => usage(StatusCode::REQUEST_TIMEOUT, msg),

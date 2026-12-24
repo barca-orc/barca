@@ -166,7 +166,8 @@ pub struct ErrorEnvelope {
     /// `step_failed` only: the failing step's artifact directory (local path or URI).
     pub artifact_dir: Option<String>,
     /// A stable name for an error a client may handle on its own, when barca has one:
-    /// `metadata_unusable`, `authentication_required` or `invalid_token`. Absent otherwise.
+    /// `metadata_unusable`, `authentication_required`, `invalid_token` or
+    /// `ledger_parts_missing`. Absent otherwise.
     pub reason: Option<String>,
     pub outcomes: Option<Vec<Value>>,
     /// Human-mode text (the existing prose).

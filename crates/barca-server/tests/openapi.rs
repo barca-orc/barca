@@ -1913,7 +1913,20 @@ async fn ledger_lookup_and_post_match_contract() {
     let limit = health["capabilities"]["ledger_post_bytes"]
         .as_u64()
         .unwrap() as usize;
-    for route in ["/ledger/runs", "/ledger/lookup"] {
+    // The last request of a run in numbered parts, without the ones before it (#1357).
+    let mut last = post.clone();
+    last["run"]["run_id"] = json!("c-3");
+    last["part"] = json!(3);
+    validate(
+        &contract()["paths"]["/ledger/runs"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"],
+        &last,
+    );
+    let (status, body) = request_json(&router, "POST", "/ledger/runs", last).await;
+    assert_eq!(status, 409, "{body}");
+    validate(&response("/ledger/runs", 409), &body);
+    assert_eq!(body["reason"], "ledger_parts_missing");
+    for route in ["/ledger/runs", "/ledger/lookup", "/ledger/refresh"] {
         let over = json!({"padding": "x".repeat(limit)});
         let (status, body) = request_json(&router, "POST", route, over).await;
         assert_eq!(status, 413, "{body}");

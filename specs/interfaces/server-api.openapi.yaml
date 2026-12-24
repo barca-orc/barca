@@ -3392,6 +3392,13 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: The body is over capabilities.ledger_post_bytes of GET /health; nothing is read
+            from it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           description: Metadata error
           content:
@@ -3410,10 +3417,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-      description: The client supplies the planned refresh identities after applying selection,
+      description: 'The client supplies the planned refresh identities after applying selection,
         cutoff and pin rules. Matching successes older than accepted_at (Unix seconds) cease to be
         ordinary cache hits. History and explicit pins remain readable. The server commits before
         acknowledging run_id; clients must not compute when acceptance fails or is unsupported.
+        A body is at most capabilities.ledger_post_bytes of GET /health (413 with the error
+        envelope beyond it). A client names more identities in several requests with the same
+        run_id and accepted_at; each request invalidates the identities it names and is
+        acknowledged on its own, and the client computes only after every one is acknowledged.
+        barca sends at most 20,000 identities and 1,000,000 bytes of them a request.
+        Conformance: crates/barca-server/tests/api.rs
+        (a_ledger_request_over_the_reported_limit_is_413) and crates/barca-store/src/ledger.rs
+        (a_large_refresh_is_sent_in_several_requests_under_the_limit).'
   /ledger/runs:
     post:
       summary: Record a run another machine computed
@@ -3448,8 +3463,11 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: An object the post names is missing from the store, outside it, or does not have
-            the posted digest (or size, for an object store); the error names the node. Nothing from the
-            request is recorded
+            the posted digest (or size, for an object store); the error names the node. Or the request
+            contradicts what the server holds of the run - the last request of a run in numbered parts
+            without every request before it (reason ledger_parts_missing), a step the run already
+            recorded with another outcome, run hash or digest, or a step that is not one of a run
+            that is already recorded. Nothing from the request is recorded
           content:
             application/json:
               schema:
@@ -3501,14 +3519,38 @@ paths:
         of the requests it accepted (POST /ledger/lookup answers them to every machine) and no run:
         history, GET /runs and GET /runs/{run_id} do not show it. A request that is refused (409)
         or fails records nothing of itself and leaves what earlier requests recorded. A request sent
-        again adds nothing for a step the run already has a row for, so a client repeats a run from
-        its first request after any failure. Once the run row exists, every request naming that
-        client run id answers 201 with its run_id and records nothing. Requests of different runs
-        that name the same result follow the digest rule above, whichever arrives first. The server
-        does not check that every part arrived: the client sends the last request only after a 201
-        for each one before it. barca sends parts of at most 1,000,000 bytes of step rows and 2,000
-        rows. Conformance: crates/barca-server/tests/api.rs
-        (a_run_posted_in_parts_records_each_verified_part_and_the_run_with_the_last),
+        again adds nothing for a step the run already has the same row for, so a client repeats
+        any request after a failure. Requests of different runs that name the same result follow the
+        digest rule above, whichever arrives first.
+
+        Numbered requests. A request may carry part, its number among the requests of its run,
+        counted from 1. The server keeps which numbered requests of an unfinished run it recorded.
+        The last request (not partial) with part n above 1 is refused (409, reason
+        ledger_parts_missing, nothing recorded and no run) unless requests 1 to n - 1 are held; the
+        client then sends the run from its first request. A request without part is not counted:
+        a client of 0.63.7 or earlier does not number its requests, and for such a run the server
+        does not check that every part arrived. barca numbers the requests of a run sent in
+        several, sends parts of at most 1,000,000 bytes of step rows and 2,000 rows, and after a
+        failure continues from the first request that was not answered 201.
+
+        One outcome a step. A request naming a step its run already recorded with another status,
+        run hash or digest is refused (409); nothing of it is recorded.
+
+        A recorded run. Once the run row exists, a request naming that client run id answers 201
+        with its run_id and records nothing when the run holds every step the request names (its
+        own row for the step, or a result of the step''s run hash another run recorded first). A
+        request naming any other step is refused (409): a run takes no step after its last request.
+
+        An unfinished run. Until the last request is recorded, GET /assets/{name} does not list the
+        run''s step rows among recent_runs. A client that never sends the last request leaves the
+        verified results of its earlier requests in the ledger (POST /ledger/lookup keeps answering
+        them) under a run id that names no run; the server does not remove them. Conformance:
+        crates/barca-server/tests/api.rs
+        (a_run_posted_in_parts_records_each_verified_part_and_the_run_with_the_last,
+        the_last_request_of_a_run_is_refused_without_the_requests_before_it,
+        a_request_after_the_last_one_is_refused_when_it_names_a_step_the_run_lacks,
+        a_second_outcome_for_a_step_of_the_same_run_is_refused,
+        an_asset_lists_a_posted_run_only_once_the_run_is_recorded),
         crates/barca-store/src/ledger.rs and python/tests/test_server_ledger_parts.py.'
   /runs:
     get:
@@ -4900,7 +4942,9 @@ components:
           description: A stable name for an error a client may handle on its own, present
             only when barca has one. metadata_unusable means the metadata DB is there but this
             barca cannot use it (empty, not SQLite, a newer format or a malformed schema); the
-            error names the file and the remediation says what to do.
+            error names the file and the remediation says what to do. ledger_parts_missing is the
+            409 of POST /ledger/runs for the last request of a run whose earlier numbered
+            requests the server does not hold.
           type: string
           enum:
           - metadata_unusable
@@ -4910,6 +4954,7 @@ components:
           - invalid_event_cursor
           - event_cursor_mismatch
           - event_cursor_expired
+          - ledger_parts_missing
     SchedulerLiveness:
       type: object
       additionalProperties: false
@@ -10066,6 +10111,11 @@ components:
           type: boolean
           description: True when more step rows of this run follow in a later request. Absent or false
             on a run sent whole and on the last request of a run sent in parts.
+        part:
+          type: integer
+          minimum: 1
+          description: The number of this request among the requests its run is sent in, counted
+            from 1. Absent on a run sent whole and from a client of 0.63.7 or earlier.
     LedgerAccepted:
       type: object
       additionalProperties: false
