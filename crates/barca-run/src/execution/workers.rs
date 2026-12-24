@@ -64,33 +64,34 @@ pub(super) async fn start_workers(
                 .map(|step| step.step_id.base_id().to_string()),
         );
     }
-    let refreshed = Refreshed(&started.refresh_scope);
-    if let Some(ledger) = ledger {
-        // Their pending results that another run alive here holds are that run's to upload:
-        // this one waits for them instead of computing them again (#1323).
-        if await_held_uploads(cfg, ledger, cancel, &planned, &refreshed).await? {
-            // The run that held them may have posted the runs they held back itself, after
-            // this run asked the ledger: what it answered "not computed" is asked again.
-            ledger.forget_misses();
-            ledger
-                .prefetch(barca_decide::cache::cone_keys(
-                    &prepared.dag,
-                    &prepared.exec_plan.phases,
-                ))
-                .await?;
-        }
+    let mut first = First {
+        ledger,
+        planned,
+        returned: Default::default(),
+        refreshed: Refreshed(&started.refresh_scope),
+        only: cfg.returned_uploads_only,
+        posted: Default::default(),
+    };
+    if cfg.returned_uploads_only {
+        first.returned.extend(returned_nodes(prepared));
     }
     // A store checked in the last five minutes is not checked again (#593): the client starts
     // its helper at the first transfer, and a run that transfers nothing starts none. Results
-    // an earlier command could not upload end that: the run takes them, as below.
-    if started.store_checked
-        && !barca_db::pending_uploads::retryable(db_path, Some(run_id))
-            .await?
-            .is_empty()
-    {
-        started.store_checked = false;
-        started.transfer_start = Some(TransferClient::launch(python, cfg, run_id)?);
+    // an earlier command could not upload end that: the run takes them, as below, or waits
+    // for the ones it needs that another run has taken.
+    if started.store_checked {
+        first.read_posts(cfg).await?;
+        // One read: a result is one this run could take, or one another run holds.
+        let now = barca_db::pending_uploads::takeable_or_held(db_path, run_id, |p| first.takes(p))
+            .await?;
+        if !now.taken.is_empty() || now.held.iter().any(|(p, _)| first.waits_for(p)) {
+            started.store_checked = false;
+            started.transfer_start = Some(TransferClient::launch(python, cfg, run_id)?);
+        }
     }
+    // What is settled and may let a held post go, and whether the run waited for another.
+    let mut settled: std::collections::HashSet<String> = Default::default();
+    let mut waited = false;
     let mut earlier = Vec::new();
     let store: Option<StoreSync> = if started.store_checked {
         trace_point!(
@@ -138,51 +139,53 @@ pub(super) async fn start_workers(
         barca_store::gc::remember_store_check(cfg);
         // Results an earlier command computed here and could not upload (#390) are this
         // run's to upload now, beside its steps and not ahead of them (#1323): they are
-        // queued when the recorder is up, below.
-        // With a server, its ledger decides this run's cache hits, and it reports a result
-        // only once its object is in the store: a pending result of a node this run plans
-        // would be computed again. Those are uploaded before the steps are decided, and the
-        // runs they held back are posted (#507). So are the pending results of the nodes a
-        // `get -o url` returns, which it signs: that command takes no other, and the rest
-        // stay for the next command (`returned_uploads_only`).
-        let mut first_nodes = planned;
-        if cfg.returned_uploads_only {
-            first_nodes.extend(returned_nodes(prepared));
+        // queued when the recorder is up, below. The ones it must have in the store before
+        // its steps are decided ([`First`]) are uploaded, or waited for, here.
+        let taken = TakePending {
+            cfg,
+            run_id,
+            cancel,
+            location: &location,
         }
-        let is_first = |p: &barca_db::pending_uploads::PendingUpload| {
-            first_nodes.contains(recover::base_of(&p.node_id))
-        };
-        let only_first = cfg.returned_uploads_only;
-        let taken = match take_pending_uploads(cfg, client.layout(), run_id, |p| {
-            !only_first || is_first(p)
-        })
-        .await
-        {
-            Ok(taken) => taken,
+        .run(&mut client, &mut first)
+        .await;
+        earlier = match taken {
+            Ok(taken) => {
+                settled = taken.settled;
+                waited = taken.waited;
+                taken.beside
+            }
             Err(error) => {
                 client.abort().await;
                 return Err(error);
             }
         };
-        let (first, beside): (Vec<_>, Vec<_>) = taken.into_iter().partition(is_first);
-        if !first.is_empty() {
-            match upload_and_wait(&mut client, db_path, cancel, &location, run_id, first).await {
-                Ok(uploaded) => {
-                    if let Some(ledger) = ledger {
-                        ledger.post_uploaded(cfg, &uploaded).await;
-                    }
-                }
-                Err(error) => {
-                    client.abort().await;
-                    return Err(error);
-                }
-            }
-        }
-        earlier = beside;
         Some(StoreSync::new(client, cancel.clone()))
     } else {
         None
     };
+    if let Some(ledger) = first.ledger {
+        // The runs the pending results held back are posted now, before this run's steps
+        // are decided: by this run or by the one that uploaded them, whichever gets there
+        // first. A post with a result still pending stays held. That includes a post whose
+        // results another run uploaded since this run asked the ledger and has not sent yet:
+        // it was held when this run sent the others (`Ledger::prepare`).
+        settled.extend(started.pending_at_lookup.iter().cloned());
+        ledger.post_uploaded(cfg, &settled).await;
+        if waited || !started.pending_at_lookup.is_empty() {
+            // Another run may have uploaded a result that was pending when this run asked
+            // the ledger, and posted its run since: what the ledger answered "not computed"
+            // is asked again, now that every result this run needs is in the store, this
+            // run's to upload, or given up on.
+            ledger.forget_misses();
+            ledger
+                .prefetch(barca_decide::cache::cone_keys(
+                    &prepared.dag,
+                    &prepared.exec_plan.phases,
+                ))
+                .await?;
+        }
+    }
     // Where this machine keeps the local copies `barca gc` packed (`[cache] pack_small`): a
     // cache hit recorded in the store is read from its pack when it is there.
     let store = match store {
@@ -326,78 +329,243 @@ pub(super) async fn forget_refreshed(db_path: &str, scope: &[String]) -> Result<
     barca_store::ledger::posts::forget_steps(db_path, &paths).await
 }
 
-/// How often [`await_held_uploads`] looks at what the holding run has uploaded.
+/// The pending results a run must have in the store before its steps are decided: the rest
+/// it uploads beside them (#1323).
+///
+/// With a server, its ledger decides the run's cache hits, and reports a result only once
+/// its object is in the store and the run that computed it is posted. A held post is sent
+/// when none of its results is pending. So such a run needs, before its steps, every pending
+/// result of each held post that carries a result of a node it plans: with one of them
+/// still pending the post stays held and the planned node is computed again, which a run
+/// that uploaded everything first never did. It also uploads the pending results of the
+/// nodes it plans first, so that a step it computes again does not upload beside the earlier
+/// copy. A `get -o url` needs the pending results of the nodes it returns, which it signs.
+struct First<'a> {
+    ledger: Option<&'a barca_store::ledger::Ledger>,
+    /// The base ids of the nodes the run plans, with a server.
+    planned: std::collections::HashSet<String>,
+    /// The nodes a `get -o url` returns.
+    returned: std::collections::HashSet<String>,
+    refreshed: Refreshed<'a>,
+    /// A `get -o url` takes these and no other pending result (`returned_uploads_only`).
+    only: bool,
+    /// The store locations of the results of this machine's held posts that carry a result
+    /// of a planned node, as last read ([`Self::read_posts`]).
+    posted: std::collections::HashSet<String>,
+}
+
+impl First<'_> {
+    /// Read this machine's held posts again. Returns whether they name a store location the
+    /// last read did not: a run that ended meanwhile left a post.
+    async fn read_posts(
+        &mut self,
+        cfg: &barca_model::config::ResolvedConfig,
+    ) -> Result<bool, BarcaError> {
+        let Some(ledger) = self.ledger else {
+            return Ok(false);
+        };
+        let mut grew = false;
+        for post in barca_store::ledger::posts::unsynced(&cfg.db_path, ledger.url()).await? {
+            let carries = post.steps.iter().any(|step| {
+                step.status == "success"
+                    && step.path.is_some()
+                    && self.planned.contains(recover::base_of(&step.node_id))
+            });
+            if carries {
+                for at in post.steps.into_iter().filter_map(|step| step.path) {
+                    grew |= self.posted.insert(at);
+                }
+            }
+        }
+        Ok(grew)
+    }
+
+    /// Whether `p` is uploaded before the run's steps are decided.
+    fn has(&self, p: &barca_db::pending_uploads::PendingUpload) -> bool {
+        let node = recover::base_of(&p.node_id);
+        self.posted.contains(&p.store_path)
+            || self.planned.contains(node)
+            || self.returned.contains(node)
+    }
+
+    /// Whether the run takes `p` at all.
+    fn takes(&self, p: &barca_db::pending_uploads::PendingUpload) -> bool {
+        !self.only || self.has(p)
+    }
+
+    /// Whether the run waits for `p`, which another run alive on this machine holds: a
+    /// result of a held post it needs sent, or one it refreshes (it computes that again
+    /// whatever the ledger says, and must not upload beside the earlier copy). A step the
+    /// holding run computed itself is in no held post and is not waited for: its run is
+    /// posted when it ends, so the wait would get no hit.
+    fn waits_for(&self, p: &barca_db::pending_uploads::PendingUpload) -> bool {
+        self.ledger.is_some()
+            && (self.posted.contains(&p.store_path)
+                || (self.planned.contains(recover::base_of(&p.node_id)) && self.refreshed.has(p)))
+    }
+}
+
+/// Taking this machine's pending results for a run ([`TakePending::run`]).
+struct TakePending<'a> {
+    cfg: &'a barca_model::config::ResolvedConfig,
+    run_id: &'a str,
+    cancel: &'a CancellationToken,
+    location: &'a str,
+}
+
+/// What [`TakePending::run`] did.
+struct Taken {
+    /// The pending results to upload beside the run's steps.
+    beside: Vec<barca_db::pending_uploads::PendingUpload>,
+    /// The store locations settled before the steps: uploaded or dropped by this run, or
+    /// waited for.
+    settled: std::collections::HashSet<String>,
+    /// The run waited for another run's uploads.
+    waited: bool,
+}
+
+impl TakePending<'_> {
+    /// Make the results earlier commands on this machine left pending (#390) this run's to
+    /// upload ([`barca_db::pending_uploads::claim_or_held`]), upload the ones it needs before
+    /// its steps ([`First`]) and wait for them, and return the others, to upload beside the
+    /// steps ([`queue_earlier_uploads`]). One whose local file is gone has nothing left to
+    /// upload and is dropped, and taken out of its run's held ledger post (#507).
+    ///
+    /// A needed result another run alive on this machine holds is that run's to upload:
+    /// this one waits for it ([`wait_for_held`]) instead of computing it again. What to
+    /// wait for is decided from the claim itself, not before it: one transaction puts every
+    /// pending result of this machine in exactly one of three sets, this run's, another
+    /// live run's, or one this run does not take. So a needed result is uploaded here or
+    /// waited for, whatever other commands start at the same moment. When the wait ends the
+    /// claim is made again, and takes what the holding run gave back (its upload failed,
+    /// or it was cancelled or killed); that repeats until nothing needed is held by another
+    /// run. The caller then sends the held posts and asks the ledger again.
+    async fn run(
+        &self,
+        client: &mut TransferClient,
+        first: &mut First<'_>,
+    ) -> Result<Taken, BarcaError> {
+        use barca_db::pending_uploads::PendingUpload;
+        let cfg = self.cfg;
+        let db_path = &cfg.db_path;
+        first.read_posts(cfg).await?;
+        // The store locations this run has uploaded, queued or kept for beside its steps:
+        // each is tried once in a command.
+        let mut tried: std::collections::HashSet<String> = Default::default();
+        let mut beside: Vec<PendingUpload> = Vec::new();
+        // What is settled and may let a held post go: uploaded or dropped here, or waited for.
+        let mut settled: std::collections::HashSet<String> = Default::default();
+        let mut waited = false;
+        loop {
+            let claimed = barca_db::pending_uploads::claim_or_held(db_path, self.run_id, |p| {
+                !tried.contains(&p.store_path) && first.takes(p)
+            })
+            .await?;
+            // A run that ended between the read of the posts and the claim left a post the
+            // claim did not know: with it, claim again. What was taken stays this run's.
+            if first.read_posts(cfg).await? {
+                continue;
+            }
+            let (kept, dropped) = drop_gone(client.layout(), db_path, claimed.taken).await?;
+            settled.extend(dropped);
+            let (now, later): (Vec<_>, Vec<_>) = kept.into_iter().partition(|p| first.has(p));
+            tried.extend(now.iter().chain(&later).map(|p| p.store_path.clone()));
+            beside.extend(later);
+            if !now.is_empty() {
+                settled.extend(
+                    upload_and_wait(
+                        client,
+                        db_path,
+                        self.cancel,
+                        self.location,
+                        self.run_id,
+                        now,
+                    )
+                    .await?,
+                );
+            }
+            let waiting: Vec<(PendingUpload, String)> = claimed
+                .held
+                .into_iter()
+                .filter(|(p, _)| first.waits_for(p))
+                .collect();
+            if waiting.is_empty() {
+                break;
+            }
+            waited = true;
+            settled.extend(waiting.iter().map(|(p, _)| p.store_path.clone()));
+            if !wait_for_held(cfg, self.cancel, &waiting).await? {
+                break;
+            }
+        }
+        Ok(Taken {
+            beside,
+            settled,
+            waited,
+        })
+    }
+}
+
+/// How often [`wait_for_held`] looks at what the holding run has uploaded.
 const HELD_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// Wait for the pending results of the nodes this run plans (`planned`) that another run
-/// alive on this machine holds ([`barca_db::pending_uploads::held`]): that run uploads them
-/// beside its steps, and no other run may (#1323). With a server, a result is a cache hit
-/// only once its object is in the store and the run that computed it is posted, so without
-/// the wait this run found no hit and computed the results again, beside the upload of the
-/// earlier copy to the same store location.
+/// Wait for the pending results `waiting`, each with the run alive on this machine that
+/// holds it ([`barca_db::pending_uploads::held`]), until none of them is held by a live run
+/// other than this one: uploaded (the row is gone), or given back (the upload failed, or the
+/// run was cancelled, failed or died), which the caller's next claim takes.
 ///
-/// It waits for those results and no others: the ones a held post of this machine carries
-/// (uploading them is what gets the post sent), and the ones this run refreshes (it computes
-/// them again whatever the ledger says, and must not upload beside the earlier copy). A step
-/// the holding run computed itself is not waited for: its run is posted when it ends.
-///
-/// The wait ends when the holding run has settled them: uploaded (their held runs are then
-/// posted here, before this run's steps are decided), or released, when that run was
-/// cancelled, failed or died, and this run takes them as any other pending result
-/// ([`take_pending_uploads`]). It gives up, with a warning, when the holding run has
-/// confirmed nothing for `transfer_timeout`, the limit of one upload attempt: the run then
-/// goes on as it did before, and computes again what the ledger does not have. Returns
-/// whether it waited.
-async fn await_held_uploads(
+/// The holding run uploads in the order it queued them, and these may be behind the rest of
+/// what it holds: the wait can last as long as that run's whole backlog, and the lines say
+/// how many results that run still holds. It gives up, with a warning, when the holding runs
+/// have settled nothing at all for `transfer_timeout`, the limit of one upload attempt: the
+/// run then goes on, and computes again what the ledger does not have. Returns false then.
+async fn wait_for_held(
     cfg: &barca_model::config::ResolvedConfig,
-    ledger: &barca_store::ledger::Ledger,
     cancel: &CancellationToken,
-    planned: &std::collections::HashSet<String>,
-    refreshed: &Refreshed<'_>,
+    waiting: &[(barca_db::pending_uploads::PendingUpload, String)],
 ) -> Result<bool, BarcaError> {
     use barca_db::pending_uploads::{PendingUpload, held};
     let db_path = &cfg.db_path;
-    let all = held(db_path).await?;
-    if all.is_empty() {
-        return Ok(false);
-    }
-    let posted: std::collections::HashSet<String> =
-        barca_store::ledger::posts::unsynced(db_path, ledger.url())
-            .await?
-            .into_iter()
-            .flat_map(|post| post.steps)
-            .filter_map(|step| step.path)
-            .collect();
-    let awaited: Vec<(PendingUpload, String)> = all
-        .iter()
-        .filter(|(p, _)| planned.contains(recover::base_of(&p.node_id)))
-        .filter(|(p, _)| posted.contains(&p.store_path) || refreshed.has(p))
-        .cloned()
-        .collect();
-    if awaited.is_empty() {
-        return Ok(false);
-    }
     let wanted: std::collections::HashSet<&str> =
-        awaited.iter().map(|(p, _)| p.store_path.as_str()).collect();
+        waiting.iter().map(|(p, _)| p.store_path.as_str()).collect();
     let location = barca_store::transfer::diagnostic_uri(&cfg.artifact_root);
-    // What is still held of them, and by which runs.
-    let describe = |left: &[(PendingUpload, String)]| {
+    // What is still held of them, by which runs, and how much those runs hold in all.
+    let describe = |left: &[&(PendingUpload, String)], all: &[(PendingUpload, String)]| {
         let mut runs: Vec<&str> = left.iter().map(|(_, run)| run.as_str()).collect();
         runs.sort_unstable();
         runs.dedup();
+        let theirs = all
+            .iter()
+            .filter(|(_, run)| runs.contains(&run.as_str()))
+            .count();
         format!(
-            "{} pending result{} this run plans, held by run {} on this machine",
+            "{} pending result{} this run needs, held by run {} on this machine, which has {theirs} left to upload",
             left.len(),
             if left.len() == 1 { "" } else { "s" },
-            runs.join(", ")
+            runs.join(", "),
         )
+    };
+    let still_of = |all: &[(PendingUpload, String)]| -> usize {
+        all.iter()
+            .filter(|(p, _)| wanted.contains(p.store_path.as_str()))
+            .count()
+    };
+    let all = held(db_path).await?;
+    if still_of(&all) == 0 {
+        return Ok(true);
+    }
+    let first_line = {
+        let still: Vec<_> = all
+            .iter()
+            .filter(|(p, _)| wanted.contains(p.store_path.as_str()))
+            .collect();
+        describe(&still, &all)
     };
     barca_model::run_line!(
         Always,
-        "[barca] waiting for pending uploads to {location}: {}",
-        describe(&awaited)
+        "[barca] waiting for pending uploads to {location}: {first_line}"
     );
-    let left = std::sync::Arc::new(std::sync::Mutex::new(describe(&awaited)));
+    let left = std::sync::Arc::new(std::sync::Mutex::new(first_line));
     let said = left.clone();
     let waiting_at = location.clone();
     let _heartbeat = super::progress::Heartbeat::start(move |secs| {
@@ -418,46 +586,28 @@ async fn await_held_uploads(
             _ = tokio::time::sleep(HELD_POLL) => {}
         }
         let all = held(db_path).await?;
-        let still: Vec<(PendingUpload, String)> = all
+        let still: Vec<_> = all
             .iter()
             .filter(|(p, _)| wanted.contains(p.store_path.as_str()))
-            .cloned()
             .collect();
         if still.is_empty() {
-            break;
+            return Ok(true);
         }
         if all.len() != held_before {
             held_before = all.len();
             progressed = std::time::Instant::now();
-            *left.lock().unwrap() = describe(&still);
+            *left.lock().unwrap() = describe(&still, &all);
         }
         if progressed.elapsed() >= limit {
             barca_model::run_line!(
                 Always,
                 "[barca] warning: no longer waiting for {}: nothing was confirmed for {}s (transfer_timeout); what the server does not have is computed again",
-                describe(&still),
+                describe(&still, &all),
                 limit.as_secs()
             );
-            return Ok(true);
+            return Ok(false);
         }
     }
-    drop(_heartbeat);
-    // The ones that run uploaded: the runs they held back are posted now, and are hits for
-    // this run. The ones it released are still pending, and this run takes them.
-    let pending: std::collections::HashSet<String> = barca_db::pending_uploads::list(db_path)
-        .await?
-        .into_iter()
-        .map(|p| p.store_path)
-        .collect();
-    let uploaded: Vec<PendingUpload> = awaited
-        .into_iter()
-        .map(|(p, _)| p)
-        .filter(|p| !pending.contains(&p.store_path))
-        .collect();
-    let uploaded: std::collections::HashSet<String> =
-        uploaded.into_iter().map(|p| p.store_path).collect();
-    ledger.post_uploaded(cfg, &uploaded).await;
-    Ok(true)
 }
 
 /// Why a pending result has nothing to upload any more, if so: its local file is gone, or
@@ -529,29 +679,7 @@ fn returned_nodes(prepared: &Prepared) -> Vec<String> {
     nodes
 }
 
-/// Make the results earlier commands on this machine left pending (#390) that `take` accepts
-/// this run's to upload ([`barca_db::pending_uploads::claim`]): no other run uploads the
-/// same pending result while this run is alive. One whose local file is gone
-/// has nothing left to upload and is dropped, and taken out of its run's held ledger post,
-/// which is then posted (#507). Returns the ones to upload ([`queue_earlier_uploads`]).
-async fn take_pending_uploads(
-    cfg: &barca_model::config::ResolvedConfig,
-    layout: &barca_store::transfer::ArtifactLayout,
-    run_id: &str,
-    take: impl Fn(&barca_db::pending_uploads::PendingUpload) -> bool,
-) -> Result<Vec<barca_db::pending_uploads::PendingUpload>, BarcaError> {
-    let taken = barca_db::pending_uploads::claim(&cfg.db_path, run_id, take).await?;
-    if taken.is_empty() {
-        return Ok(taken);
-    }
-    let (kept, dropped) = drop_gone(layout, &cfg.db_path, taken).await?;
-    if let Some(ledger) = barca_store::ledger::attached(cfg) {
-        ledger.post_uploaded(cfg, &dropped).await;
-    }
-    Ok(kept)
-}
-
-/// Queue the uploads this run took from earlier runs ([`take_pending_uploads`]), beside its
+/// Queue the uploads this run took from earlier runs ([`TakePending::run`]), beside its
 /// steps (#1323): no step waits for them. Before this, a run uploaded them and waited for
 /// every one before it started a worker, and a slow store held a server's runs for as long.
 ///
@@ -571,12 +699,22 @@ fn queue_earlier_uploads(
         let size = std::fs::metadata(&p.local_path).map_or(0, |m| m.len());
         let confirmed = recorder.retried(p.clone(), run_id.to_string());
         let behind = superseded.clone();
+        // One that fails again is given back when it fails, with its error: until the row
+        // says so it reads as in flight by this run, and a command that waits for it would
+        // wait until this run ended.
+        let given_back = recorder.retry_failed(p.store_path.clone());
+        let (failed_behind, failed_at) = (superseded.clone(), p.store_path.clone());
         let queued = store.client.upload_earlier(
             &p.store_path,
             &p.local_path,
             Box::new(move |receipt| {
                 if !behind.load(std::sync::atomic::Ordering::Relaxed) {
                     confirmed(receipt.sha256.clone());
+                }
+            }),
+            Box::new(move |message, attempts| {
+                if !failed_behind.load(std::sync::atomic::Ordering::Relaxed) {
+                    given_back(upload_failed(&failed_at, attempts, message));
                 }
             }),
         );
@@ -708,12 +846,15 @@ async fn upload_and_wait(
 
 /// The error a failed upload is kept pending with.
 pub(super) fn failed_upload(f: &barca_store::transfer::TransferFailure) -> String {
+    upload_failed(&f.store, f.attempts, &f.message)
+}
+
+/// [`failed_upload`], of an upload to `store` that failed with `message` after `attempts`.
+fn upload_failed(store: &str, attempts: u32, message: &str) -> String {
     format!(
-        "upload to {} failed ({} attempt{}): {}",
-        barca_store::transfer::diagnostic_uri(&f.store),
-        f.attempts,
-        if f.attempts == 1 { "" } else { "s" },
-        f.message
+        "upload to {} failed ({attempts} attempt{}): {message}",
+        barca_store::transfer::diagnostic_uri(store),
+        if attempts == 1 { "" } else { "s" },
     )
 }
 

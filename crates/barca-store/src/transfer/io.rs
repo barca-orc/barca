@@ -1,6 +1,9 @@
 //! The I/O loop that owns the helper's socket.
 
-use super::{Failed, ReplyTx, Request, Transferred, UploadNotice, UploadTally, diagnostic_uri};
+use super::{
+    Failed, ReplyTx, Request, Transferred, UploadFailedNotice, UploadNotice, UploadTally,
+    diagnostic_uri,
+};
 use barca_proc::protocol::{FrameReader, TransferReply, TransferRequest, encode_message};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,6 +36,7 @@ pub(super) async fn io_task(
     type Waiter = (
         ReplyTx,
         Option<UploadNotice>,
+        Option<UploadFailedNotice>,
         Option<(Arc<UploadTally>, u64)>,
         Instant,
         String,
@@ -51,7 +55,7 @@ pub(super) async fn io_task(
     loop {
         tokio::select! {
             req = req_rx.recv(), if requests_open => {
-                let Some(Request { frame: req, reply: tx, uploaded, tally }) = req else {
+                let Some(Request { frame: req, reply: tx, uploaded, failed, tally }) = req else {
                     // No more requests: send what is queued, then stop.
                     requests_open = false;
                     if outgoing.is_empty() { break }
@@ -87,7 +91,7 @@ pub(super) async fn io_task(
                     _ => outgoing.extend_from_slice(&frame),
                 }
                 if let Some((id, what)) = entry {
-                    pending.insert(id, (tx, uploaded, tally, Instant::now(), what));
+                    pending.insert(id, (tx, uploaded, failed, tally, Instant::now(), what));
                 }
             }
             // `write` is cancel safe: when another branch wins, nothing was written.
@@ -127,7 +131,7 @@ pub(super) async fn io_task(
                         }
                     }
                 }
-                if let Some((tx, uploaded, tally, t0, what)) = pending.remove(&id) {
+                if let Some((tx, uploaded, failed, tally, t0, what)) = pending.remove(&id) {
                     if let Some((tally, queued_bytes)) = tally {
                         if let Ok(t) = &result {
                             tally.bytes.fetch_add(t.bytes, Ordering::Relaxed);
@@ -142,8 +146,17 @@ pub(super) async fn io_task(
                             t0.elapsed().as_secs_f64() * 1000.0
                         );
                     }
-                    if let (Ok(transferred), Some(uploaded)) = (&result, uploaded) {
-                        uploaded(transferred);
+                    match &result {
+                        Ok(transferred) => {
+                            if let Some(uploaded) = uploaded {
+                                uploaded(transferred);
+                            }
+                        }
+                        Err(f) => {
+                            if let Some(failed) = failed {
+                                failed(&f.message, f.attempts);
+                            }
+                        }
                     }
                     let _ = tx.send(result);
                 }

@@ -41,12 +41,24 @@ class Started:
     """A `barca` command of project copy A running in the background, its stderr in a file
     the test reads while it runs. With `hold`, its uploads wait there until released."""
 
-    def __init__(self, team: Team, name: str, *args: str, hold: Path | None = None, **more: str):
+    def __init__(
+        self,
+        team: Team,
+        name: str,
+        *args: str,
+        hold: Path | None = None,
+        point: str = "put",
+        **more: str,
+    ):
         env = clean_env(BARCA_POOL_SIZE="2", BARCA_PROGRESS_SECS="1", **more)
         if hold is not None:
             env["PYTHONPATH"] = HOLD_SHIM + os.pathsep + env.get("PYTHONPATH", "")
-            env["BARCA_TEST_HOLD"] = f"put:{hold}"
-            env["BARCA_TEST_STALL"] = "1"
+            env["BARCA_TEST_HOLD"] = f"{point}:{hold}"
+            if point == "put":
+                env["BARCA_TEST_STALL"] = "1"
+            else:
+                # `remote-access` reads the store's root from here; it is the configured one.
+                env["BARCA_REMOTE_URI"] = str(team.store)
         self.err_path = team.a.parent / f"{name}.err"
         with self.err_path.open("w") as err:
             self.proc = subprocess.Popen(
@@ -87,6 +99,15 @@ def left_pending(team: Team, *args: str) -> dict:
             folder.chmod(stat.S_IRWXU)
     assert result["uploads"]["pending"] >= 1, result
     return result
+
+
+def upload_errors(root: Path) -> dict[str, str]:
+    """node -> the error its pending upload is kept with."""
+    with snapshot(root) as db:
+        return {
+            n.rsplit(":", 1)[1]: error
+            for n, error in db.execute("select node_id, error from pending_uploads")
+        }
 
 
 def upload_rows(root: Path) -> dict[str, str]:
@@ -209,7 +230,7 @@ def test_the_wait_ends_when_the_holding_run_confirms_nothing_for_the_transfer_ti
         assert y_code == 0, y.stderr
         gave_up = [line for line in y.stderr.splitlines() if "no longer waiting for" in line]
         assert len(gave_up) == 1, y.stderr
-        assert f"3 pending results this run plans, held by run {x_run}" in gave_up[0], gave_up
+        assert f"3 pending results this run needs, held by run {x_run}" in gave_up[0], gave_up
         assert "nothing was confirmed for 2s (transfer_timeout)" in gave_up[0], gave_up
         result = json.loads(y_out)
         assert computed(result) == {f"pipeline.py:{n}" for n in ("base", "middle", "report")}
@@ -296,3 +317,212 @@ def test_a_refresh_takes_the_earlier_result_out_of_its_held_post(team):
     assert result_b["final_output"] == new
     assert computed(result_b) == set(), result_b
     assert "is not the one this result was recorded with" not in err_b, err_b
+
+
+def test_a_command_uploads_the_whole_held_post_of_a_node_it_plans(team):
+    """One held post carries `base`, `middle` and `report`. `get base` plans `base` only; the
+    post is sent once none of its results is pending, so all three are uploaded before the
+    step is decided, and `base` is a hit. Uploading `base` alone left the post held and
+    computed `base` again."""
+    first = left_pending(team, "report")
+    assert first["uploads"]["pending"] == 3, first
+    result, err = get(team.a, "base")
+    assert computed(result) == set(), err
+    assert "[barca] uploading 3 pending results" in err, err
+    assert "beside this run's steps" not in err, err
+    assert f"[barca] recorded run {first['run_id']} on the server" in err, err
+    assert upload_rows(team.a) == {}
+    assert unsynced(team.a) == []
+    result_b, _ = get(team.b, "report")
+    assert computed(result_b) == set(), result_b
+
+
+def test_a_command_leaves_the_held_posts_of_other_nodes_beside_its_steps(team):
+    """Two held posts: one of `report` (with `base` and `middle`), one of `noisy`. `get
+    noisy` uploads its own post's result before its step and the other three beside it."""
+    left_pending(team, "report")
+    first = left_pending(team, "noisy")
+    result, err = get(team.a, "noisy")
+    assert computed(result) == set(), err
+    assert result["final_output"] == first["final_output"]
+    assert "[barca] uploading 1 pending result " in err, err
+    assert "[barca] uploading 3 pending results" in err and "beside this run's steps" in err, err
+    assert upload_rows(team.a) == {}
+    assert unsynced(team.a) == []
+
+
+def test_a_command_waits_for_the_whole_held_post_another_run_is_uploading(team, tmp_path):
+    """As the first test of this file, with a command that plans one of the three nodes the
+    held post carries: it waits for the three, since the post is sent only when all are in
+    the store."""
+    first = left_pending(team, "report")
+    hold = tmp_path / "hold"
+    hold.mkdir()
+    x, x_run = holder(team, hold, "noisy", {"base", "middle", "report"})
+    y = Started(team, "y", "get", "base", "-o", "value", "--json")
+    try:
+        wait_until(
+            lambda: "still waiting for pending uploads" in y.stderr,
+            "command Y to say what it waits for",
+            proc=y.proc,
+        )
+        waiting = [line for line in y.stderr.splitlines() if "waiting for pending" in line]
+        assert all(
+            f"3 pending results this run needs, held by run {x_run}" in line for line in waiting
+        ), y.stderr
+        assert "step:" not in y.stderr, y.stderr
+    finally:
+        (hold / "release").write_text("")
+        x_code, _ = x.finish()
+        y_code, y_out = y.finish()
+    assert (x_code, y_code) == (0, 0), x.stderr + y.stderr
+    result = json.loads(y_out)
+    assert computed(result) == set(), y.stderr
+    assert f"[barca] recorded run {first['run_id']} on the server" in x.stderr + y.stderr
+    assert upload_rows(team.a) == {}
+    assert unsynced(team.a) == []
+
+
+def test_two_commands_started_together_compute_nothing(team, tmp_path):
+    """Two commands plan the node whose result is pending. Y is stopped at its store check
+    (its transfer helper's first access to the store), after it has looked at this
+    machine's pending uploads and found none held. X then takes the upload and is held in
+    it. Y, let go, finds the result taken: it must wait for X and get the ledger's hit. A
+    command that decided what to wait for before the store check claimed nothing here, got
+    no hit, and computed `noisy` again with other bytes beside X's upload."""
+    first = left_pending(team, "noisy")
+    at_check = tmp_path / "at-check"
+    at_check.mkdir()
+    hold = tmp_path / "hold"
+    hold.mkdir()
+    y = Started(
+        team, "y", "get", "noisy", "-o", "value", "--json", hold=at_check, point="remote-access"
+    )
+    x = None
+    try:
+        wait_until(
+            lambda: (at_check / "remote-access.started").exists(),
+            "command Y to reach its store check",
+            proc=y.proc,
+        )
+        assert upload_rows(team.a) == {"noisy": first["run_id"]}
+        x = Started(team, "x", "get", "noisy", "-o", "value", "--json", hold=hold)
+        wait_until(lambda: (hold / "put.started").exists(), "run X to upload", proc=x.proc)
+        [x_run] = set(upload_rows(team.a).values())
+        assert x_run != first["run_id"]
+        (at_check / "release").write_text("")
+        wait_until(
+            lambda: f"held by run {x_run}" in y.stderr,
+            "command Y to wait for run X",
+            proc=y.proc,
+        )
+        assert "step:" not in y.stderr, y.stderr
+    finally:
+        (at_check / "release").write_text("")
+        (hold / "release").write_text("")
+        y_code, y_out = y.finish()
+        x_code, x_out = x.finish() if x is not None else (None, "")
+    assert (x_code, y_code) == (0, 0), x.stderr + y.stderr
+    for out, err in ((x_out, x.stderr), (y_out, y.stderr)):
+        result = json.loads(out)
+        assert computed(result) == set(), err
+        assert result["final_output"] == first["final_output"], err
+    assert in_store(team, "noisy") == [first["final_output"]]
+    assert upload_rows(team.a) == {}
+    assert unsynced(team.a) == []
+    result_b, err_b = get(team.b, "noisy")
+    assert computed(result_b) == set(), result_b
+    assert result_b["final_output"] == first["final_output"]
+    assert "is not the one this result was recorded with" not in err_b, err_b
+
+
+def test_a_result_another_run_uploaded_after_the_lookup_is_a_hit(team, tmp_path):
+    """Y has asked the ledger (`noisy`: not computed, its post is held) and is stopped at its
+    store check. X uploads the pending result and posts the run, and ends. Y, let go, finds
+    nothing pending and nothing held: it asks the ledger again, since a result was pending
+    when it asked first, and gets the hit. It computed `noisy` again."""
+    first = left_pending(team, "noisy")
+    at_check = tmp_path / "at-check"
+    at_check.mkdir()
+    y = Started(
+        team, "y", "get", "noisy", "-o", "value", "--json", hold=at_check, point="remote-access"
+    )
+    try:
+        wait_until(
+            lambda: (at_check / "remote-access.started").exists(),
+            "command Y to reach its store check",
+            proc=y.proc,
+        )
+        result_x, err_x = get(team.a, "noisy")
+        assert computed(result_x) == set(), err_x
+        assert f"[barca] recorded run {first['run_id']} on the server" in err_x, err_x
+        assert upload_rows(team.a) == {}
+    finally:
+        (at_check / "release").write_text("")
+        y_code, y_out = y.finish()
+    assert y_code == 0, y.stderr
+    result = json.loads(y_out)
+    assert computed(result) == set(), y.stderr
+    assert result["final_output"] == first["final_output"]
+    assert in_store(team, "noisy") == [first["final_output"]]
+    assert unsynced(team.a) == []
+
+
+def test_three_commands_started_together_compute_nothing(team):
+    """Not ordered by a hold: three commands that plan the three pending nodes, started at
+    once. Whichever takes the results, the others wait for it or find them uploaded."""
+    first = left_pending(team, "report")
+    started = [Started(team, f"r{i}", "get", "report", "-o", "value", "--json") for i in range(3)]
+    done = [(r, *r.finish()) for r in started]
+    for r, code, out in done:
+        assert code == 0, r.stderr
+        assert computed(json.loads(out)) == set(), r.stderr
+    assert upload_rows(team.a) == {}
+    assert unsynced(team.a) == []
+    everything = "".join(r.stderr for r, _, _ in done)
+    assert f"[barca] recorded run {first['run_id']} on the server" in everything
+
+
+def test_a_failed_upload_is_given_back_while_the_run_that_took_it_goes_on(team):
+    """Run X takes the three pending results while the store still refuses uploads: its
+    uploads fail at once, and X runs a long step. The results are given back when they
+    fail, with the error, so a second command takes and uploads them while X is still in
+    its step. They read as in flight until X ended, and the second command waited for it."""
+    first = left_pending(team, "report")
+    artifacts = team.store / "default" / "artifacts"
+    folders = [artifacts, *(p for p in artifacts.rglob("*") if p.is_dir())]
+    for folder in folders:
+        folder.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        x = Started(team, "x", "get", "slow", "--json")
+        wait_until(lambda: (team.a / "slow.started").exists(), "slow to start", proc=x.proc)
+        wait_until(
+            lambda: all("failed" in (e or "") for e in upload_errors(team.a).values()),
+            "run X to give the failed uploads back",
+            proc=x.proc,
+            timeout=20,
+        )
+    except BaseException:
+        (team.a / "release").write_text("")
+        x.finish()
+        raise
+    finally:
+        for folder in folders:
+            folder.chmod(stat.S_IRWXU)
+    try:
+        assert set(upload_errors(team.a)) == {"base", "middle", "report"}
+        result, err = get(team.a, "report")
+        assert x.proc.poll() is None, "run X ended before the second command did"
+        assert computed(result) == set(), err
+        assert "waiting for pending uploads" not in err, err
+        assert "[barca] uploaded 3 pending results" in err, err
+        assert f"[barca] recorded run {first['run_id']} on the server" in err, err
+        assert upload_rows(team.a) == {}
+    finally:
+        (team.a / "release").write_text("")
+        x_code, x_out = x.finish()
+    assert x_code == 0, x.stderr
+    # X says what became of the three it took, and records nothing over the other command's.
+    assert "3 pending results still not uploaded" in x.stderr, x.stderr
+    assert set(upload_rows(team.a)) <= {"slow"}
+    assert first["run_id"] not in unsynced(team.a)

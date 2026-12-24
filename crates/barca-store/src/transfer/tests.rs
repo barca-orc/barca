@@ -456,7 +456,8 @@ async fn uploads_to_one_store_location_go_one_at_a_time_in_the_order_queued() {
         c.upload_earlier(
             key,
             &local,
-            Box::new(move |receipt| tx.send(receipt.bytes).unwrap())
+            Box::new(move |receipt| tx.send(receipt.bytes).unwrap()),
+            Box::new(|_, _| {})
         )
         .as_deref(),
         Some(key)
@@ -534,6 +535,31 @@ async fn failed_and_abandoned_uploads_never_notify_as_confirmed() {
     let (unconfirmed, _) = within(c.abort()).await;
     assert_eq!(unconfirmed, ["held"]);
     assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+/// #1323: the run that took an earlier run's result is told that its upload failed when the
+/// helper answers, while its other uploads are still out, so it can give the result back.
+#[tokio::test]
+async fn a_failed_earlier_upload_is_told_when_it_fails_and_not_at_the_drain() {
+    let fx = Fixture::new();
+    let mut c = fx.client().await;
+    let denied = fx.write_local("fail/h.json", b"1");
+    let held = fx.write_local("hold/h.json", b"1");
+    c.upload("held", &held).unwrap();
+    let (tx, failed) = oneshot::channel();
+    c.upload_earlier(
+        "denied",
+        &denied,
+        Box::new(|_| panic!("a failed upload is not confirmed")),
+        Box::new(move |message, attempts| tx.send((message.to_string(), attempts)).unwrap()),
+    )
+    .unwrap();
+    // Nothing is drained: the other upload has no answer.
+    let (message, attempts) = within(failed).await.unwrap();
+    assert!(!message.is_empty());
+    assert!(attempts >= 1);
+    assert_eq!(c.pending_uploads(), 2);
+    within(c.abort()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -711,12 +737,13 @@ async fn uploads_left_unanswered_are_not_waited_for() {
     let done = fx.write_local("done/h.json", b"1");
     let own = fx.write_local("own/h.json", b"22");
     let (tx, confirmed) = oneshot::channel();
-    c.upload_earlier("earlier-held", &held, Box::new(|_| {}))
+    c.upload_earlier("earlier-held", &held, Box::new(|_| {}), Box::new(|_, _| {}))
         .unwrap();
     c.upload_earlier(
         "earlier-done",
         &done,
         Box::new(move |_| tx.send(()).unwrap()),
+        Box::new(|_, _| {}),
     )
     .unwrap();
     c.upload("own", &own).unwrap();
@@ -934,6 +961,7 @@ async fn requests_sent_while_a_reply_is_half_read_lose_no_reply() {
                 },
                 reply: tx,
                 uploaded: None,
+                failed: None,
                 tally: None,
             })
             .expect("the I/O loop ended: the connection lost its framing");
@@ -1004,6 +1032,7 @@ async fn a_request_waiting_for_room_does_not_stop_replies_being_read() {
                 frame: TransferRequest::Stat { id, remote },
                 reply: tx,
                 uploaded: None,
+                failed: None,
                 tally: None,
             })
             .unwrap();

@@ -4,8 +4,8 @@ use super::io::io_task;
 use super::launch::{Launching, fail_all};
 use super::{
     ArtifactLayout, Failed, Outcome, Pending, ReplyRx, Request, TransferFailure, TransferReport,
-    UploadNotice, UploadProgress, UploadProgressReader, UploadTally, local_path,
-    upload_snapshot_prefix,
+    UploadFailedNotice, UploadNotice, UploadProgress, UploadProgressReader, UploadTally,
+    local_path, upload_snapshot_prefix,
 };
 use barca_model::BarcaError;
 use barca_model::config::ResolvedConfig;
@@ -186,13 +186,14 @@ impl TransferClient {
     }
 
     fn send(&mut self, build: impl FnOnce(u64) -> TransferRequest) -> ReplyRx {
-        self.send_observed(build, None, None)
+        self.send_observed(build, None, None, None)
     }
 
     fn send_observed(
         &mut self,
         build: impl FnOnce(u64) -> TransferRequest,
         uploaded: Option<UploadNotice>,
+        failed: Option<UploadFailedNotice>,
         tally: Option<(Arc<UploadTally>, u64)>,
     ) -> ReplyRx {
         self.start_deferred();
@@ -202,6 +203,7 @@ impl TransferClient {
             frame: build(self.next_id),
             reply: tx,
             uploaded,
+            failed,
             tally,
         };
         if let Err(mpsc::error::SendError(request)) = self.req_tx.send(request) {
@@ -223,20 +225,22 @@ impl TransferClient {
     /// Queue an upload of a worker-reported local artifact. Returns its store
     /// location, or None when `local` is not under the local artifact dir.
     pub fn upload(&mut self, key: &str, local: &str) -> Option<String> {
-        self.queue_upload(key, local, local, None, false)
+        self.queue_upload(key, local, local, None, None, false)
     }
 
     /// Queue the upload of a result an earlier run left pending (#1323), from its reusable
     /// local path. The helper sends it beside this run's transfers, never ahead of them
     /// (`earlier` of [`TransferRequest::Put`]); [`Self::drain`] collects it with the run's
-    /// own. `uploaded` is told when the store confirmed it.
+    /// own. `uploaded` is told when the store confirmed it, `failed` when the helper answers
+    /// that the upload failed: the run gives the result back then, not when it ends.
     pub fn upload_earlier(
         &mut self,
         key: &str,
         local: &str,
         uploaded: UploadNotice,
+        failed: UploadFailedNotice,
     ) -> Option<String> {
-        self.queue_upload(key, local, local, Some(uploaded), true)
+        self.queue_upload(key, local, local, Some(uploaded), Some(failed), true)
     }
 
     pub fn upload_confirmed(
@@ -246,7 +250,7 @@ impl TransferClient {
         source: &str,
         uploaded: UploadNotice,
     ) -> Option<String> {
-        self.queue_upload(key, local, source, Some(uploaded), false)
+        self.queue_upload(key, local, source, Some(uploaded), None, false)
     }
 
     fn queue_upload(
@@ -255,6 +259,7 @@ impl TransferClient {
         local: &str,
         source: &str,
         uploaded: Option<UploadNotice>,
+        failed: Option<UploadFailedNotice>,
         earlier: bool,
     ) -> Option<String> {
         let store = self.layout.store_for(local)?;
@@ -270,6 +275,7 @@ impl TransferClient {
                 earlier,
             },
             uploaded,
+            failed,
             tally,
         );
         self.uploads.push_back(Pending {
@@ -511,6 +517,7 @@ impl TransferClient {
             frame: TransferRequest::Shutdown,
             reply: oneshot::channel().0,
             uploaded: None,
+            failed: None,
             tally: None,
         });
         if tokio::time::timeout(Duration::from_secs(30), child.wait())

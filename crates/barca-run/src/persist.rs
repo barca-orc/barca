@@ -141,6 +141,10 @@ pub(crate) enum Note {
     /// digest: cleared like a confirmed one if the pending upload is still this run's, and
     /// kept pending if another run computed the result again meanwhile.
     Retried(barca_db::pending_uploads::PendingUpload, Option<String>),
+    /// The upload this run took from an earlier run failed again, at this store location
+    /// with this error: the pending upload, if still this run's, is given back with the
+    /// error now, for the next command or a run that waits for it, and not when the run ends.
+    GivenBack(String, String),
 }
 
 /// The store locations the store confirmed in this run, with each receipt's digest, in the
@@ -731,6 +735,17 @@ impl StepRecorder {
         }
     }
 
+    /// The handler of a failed upload of a result this run took from an earlier run
+    /// ([`Self::retried`]), at `store_path`: given the error, it has the pending upload
+    /// written back as no longer this run's ([`barca_db::pending_uploads::Settled::Released`])
+    /// while the run goes on. Until then the row read as in flight by this run, and a
+    /// command waiting for it waited until this run ended. The end of the run settles it the
+    /// same way again, which changes nothing once it is written. Never blocks.
+    pub(crate) fn retry_failed(&self, store_path: String) -> impl FnOnce(String) + Send + 'static {
+        let notes = self.notes.clone();
+        move |error| notes.push(Note::GivenBack(store_path, error))
+    }
+
     /// The run's receipts, to settle the ones the recorder did not write when the run ends
     /// ([`ReceiptLog::unwritten`]). Every receipt was written again then, one commit each:
     /// 21 s at the end of a run of 40,000 small artifacts (#1192).
@@ -820,7 +835,7 @@ impl StepRecorder {
                     }
                     unwritten.rows.push(row);
                 }
-                Note::Confirmed(..) | Note::Retried(..) => {}
+                Note::Confirmed(..) | Note::Retried(..) | Note::GivenBack(..) => {}
             }
         }
         (unwritten, checkpoint)
@@ -928,6 +943,13 @@ async fn record_notes(
                     run: run_id.to_string(),
                     upload: Box::new(taken.clone()),
                     sha256: hash.clone(),
+                },
+            )),
+            Note::GivenBack(store, error) => confirmed.push((
+                store.clone(),
+                barca_db::pending_uploads::Settled::Released {
+                    run: run_id.to_string(),
+                    error: error.clone(),
                 },
             )),
         }

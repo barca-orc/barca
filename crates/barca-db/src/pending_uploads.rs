@@ -179,6 +179,17 @@ pub async fn held(db_path: &str) -> Result<Vec<(PendingUpload, String)>, BarcaEr
         .collect())
 }
 
+/// What one [`claim_or_held`] found, read and written in one transaction: at that moment
+/// every pending upload of this host is in `taken`, in `held`, or was refused by `take`.
+#[derive(Debug, Default)]
+pub struct Claimed {
+    /// The uploads that are `run`'s now: the ones it took, and the ones it already had.
+    pub taken: Vec<PendingUpload>,
+    /// The uploads a run alive on this machine other than `run` holds ([`held`]), with that
+    /// run, whether `take` accepts them or not: they could not be taken.
+    pub held: Vec<(PendingUpload, String)>,
+}
+
 /// The ones of [`retryable`] that `take` accepts, each made `run`'s to upload, in one
 /// transaction (#1323): the row says the upload is in flight ([`IN_FLIGHT`]) by `run`, so
 /// while `run` is alive no other run on this machine uploads the same pending result, and
@@ -190,37 +201,85 @@ pub async fn claim(
     run: &str,
     take: impl Fn(&PendingUpload) -> bool,
 ) -> Result<Vec<PendingUpload>, BarcaError> {
+    Ok(claim_or_held(db_path, run, take).await?.taken)
+}
+
+/// [`claim`], and in the same transaction the uploads `run` could not take because another
+/// run alive on this machine holds them. A run that must have a pending result in the store
+/// before it goes on decides from this one answer: the result is its own to upload, or it is
+/// another live run's and is waited for. Looking for held uploads first and claiming
+/// afterwards left a moment in which another run took them unseen.
+pub async fn claim_or_held(
+    db_path: &str,
+    run: &str,
+    take: impl Fn(&PendingUpload) -> bool,
+) -> Result<Claimed, BarcaError> {
     if !std::path::Path::new(db_path).exists() {
-        return Ok(Vec::new());
+        return Ok(Claimed::default());
     }
     let _g = db::db_guard().await;
     let (_db, conn) = db::open_conn(db_path).await?;
     if !has_table(&conn).await? {
-        return Ok(Vec::new());
+        return Ok(Claimed::default());
     }
-    let host = barca_model::process::local_host();
     db::with_tx(&conn, "BEGIN IMMEDIATE", "pending uploads", async {
-        let mut uploads = read(&conn, &host).await?;
-        if uploads
-            .iter()
-            .any(|u| u.error.as_deref() == Some(IN_FLIGHT))
-        {
-            let alive = db::runs_alive_here(&conn, db_path).await;
-            uploads.retain(|u| {
-                u.error.as_deref() != Some(IN_FLIGHT)
-                    || u.run_id.as_deref() == Some(run)
-                    || !u.run_id.as_ref().is_some_and(|run| alive.contains(run))
-            });
-        }
-        uploads.retain(&take);
-        for u in &uploads {
+        let claimed = sorted(&conn, db_path, run, take).await?;
+        for u in &claimed.taken {
             db::uploads::claim(&conn, &u.store_path, run, IN_FLIGHT)
                 .await
                 .map_err(failed("claiming"))?;
         }
-        Ok(uploads)
+        Ok(claimed)
     })
     .await
+}
+
+/// What [`claim_or_held`] would answer for `run` now, with nothing taken: one read, so a
+/// pending upload is in `taken` (the run could take it), in `held`, or refused by `take`.
+pub async fn takeable_or_held(
+    db_path: &str,
+    run: &str,
+    take: impl Fn(&PendingUpload) -> bool,
+) -> Result<Claimed, BarcaError> {
+    if !std::path::Path::new(db_path).exists() {
+        return Ok(Claimed::default());
+    }
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    sorted(&conn, db_path, run, take).await
+}
+
+/// This host's pending uploads from one read, each in the set `run` finds it in.
+async fn sorted(
+    conn: &Connection,
+    db_path: &str,
+    run: &str,
+    take: impl Fn(&PendingUpload) -> bool,
+) -> Result<Claimed, BarcaError> {
+    let uploads = read(conn, &barca_model::process::local_host()).await?;
+    let alive = if uploads
+        .iter()
+        .any(|u| u.error.as_deref() == Some(IN_FLIGHT))
+    {
+        db::runs_alive_here(conn, db_path).await
+    } else {
+        Vec::new()
+    };
+    let mut claimed = Claimed::default();
+    for u in uploads {
+        let holder = u
+            .run_id
+            .as_ref()
+            .filter(|_| u.error.as_deref() == Some(IN_FLIGHT))
+            .filter(|holder| holder.as_str() != run && alive.contains(holder))
+            .cloned();
+        match holder {
+            Some(holder) => claimed.held.push((u, holder)),
+            None if take(&u) => claimed.taken.push(u),
+            None => {}
+        }
+    }
+    Ok(claimed)
 }
 
 /// Keep `uploads` as pending (replacing an earlier row for the same object).
@@ -580,6 +639,104 @@ mod tests {
     /// if it is still that run's. When another run computed the result again meanwhile, what
     /// was confirmed is the earlier copy: nothing is recorded as uploaded, and the upload is
     /// kept, or put back, for the next command. That run's own confirmation does not clear it.
+    /// #1323: one answer says which pending uploads are the run's and which another live
+    /// run holds, so a run that needs one either uploads it or waits for it. A failed upload
+    /// given back while the holding run is alive is no longer held.
+    #[tokio::test]
+    async fn a_claim_names_what_another_live_run_holds_and_a_released_upload_is_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh(&dir, "m.db").await;
+        record(
+            &path,
+            &[
+                upload("s/a/h.json", "p.py:a"),
+                upload("s/b/h.json", "p.py:b"),
+                upload("s/c/h.json", "p.py:c"),
+            ],
+        )
+        .await
+        .unwrap();
+        alive(&path, "r2").await;
+        alive(&path, "r3").await;
+        let nodes = |claimed: &Claimed| {
+            let taken: Vec<String> = claimed.taken.iter().map(|u| u.node_id.clone()).collect();
+            let held: Vec<(String, String)> = claimed
+                .held
+                .iter()
+                .map(|(u, run)| (u.node_id.clone(), run.clone()))
+                .collect();
+            (taken, held)
+        };
+        let first = claim_or_held(&path, "r2", |u| u.node_id != "p.py:c")
+            .await
+            .unwrap();
+        assert_eq!(
+            nodes(&first),
+            (vec!["p.py:a".to_string(), "p.py:b".to_string()], vec![])
+        );
+        // The other run takes what is left, and is told of the two it could not take,
+        // whether it asked for them or not.
+        let second = claim_or_held(&path, "r3", |u| u.node_id != "p.py:b")
+            .await
+            .unwrap();
+        assert_eq!(
+            nodes(&second),
+            (
+                vec!["p.py:c".to_string()],
+                vec![
+                    ("p.py:a".to_string(), "r2".to_string()),
+                    ("p.py:b".to_string(), "r2".to_string())
+                ]
+            )
+        );
+        // Looking takes nothing.
+        let looked = takeable_or_held(&path, "r4", |_| true).await.unwrap();
+        assert_eq!(nodes(&looked).0, Vec::<String>::new());
+        assert_eq!(looked.held.len(), 3);
+        // `r2`'s upload of `a` fails: given back while `r2` is alive, `r3` takes it.
+        settle(
+            &path,
+            &[(
+                "s/a/h.json".to_string(),
+                Settled::Released {
+                    run: "r2".to_string(),
+                    error: "upload failed".to_string(),
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        let third = claim_or_held(&path, "r3", |u| u.node_id == "p.py:a")
+            .await
+            .unwrap();
+        assert_eq!(
+            nodes(&third),
+            (
+                vec!["p.py:a".to_string()],
+                vec![("p.py:b".to_string(), "r2".to_string())]
+            )
+        );
+        // `r2` settling the same failure again when it ends changes nothing of `r3`'s.
+        settle(
+            &path,
+            &[(
+                "s/a/h.json".to_string(),
+                Settled::Released {
+                    run: "r2".to_string(),
+                    error: "upload failed".to_string(),
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        let rows = list(&path).await.unwrap();
+        let a = rows.iter().find(|u| u.node_id == "p.py:a").unwrap();
+        assert_eq!(
+            (a.run_id.as_deref(), a.error.as_deref()),
+            (Some("r3"), Some(IN_FLIGHT))
+        );
+    }
+
     #[tokio::test]
     async fn a_retried_upload_another_run_replaced_is_not_recorded_as_uploaded() {
         let dir = tempfile::tempdir().unwrap();

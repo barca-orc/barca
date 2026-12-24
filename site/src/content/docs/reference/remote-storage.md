@@ -333,34 +333,60 @@ run`, then `[barca] still waiting for pending uploads to <store> (15s): ...` on 
 interval. There are two. `barca get -o url` takes the pending results of the node it returns,
 uploads them before its steps and signs them; it takes no other pending result, so the rest
 stay pending for the next command (they are in the run JSON's `uploads`, and its dry run
-counts only the ones it would take). A `get` or `run` with a server configured ([Server Mode: a Shared Ledger and --server](/reference/server-mode/))
-uploads the pending results of the nodes it plans before its steps are decided, because the
-server's ledger decides its cache hits and reports a result only once its object is in the
-store. When another run alive on this machine holds those results, the command waits for that
-run's upload of them, and of no other result, before it opens the store:
+counts only the ones it would take). A `get` or `run` with a server configured (`barca docs
+server-mode`) is the other: the server's ledger decides its cache hits, and reports a result
+only once its object is in the store and the run that computed it is recorded on the server.
+A run whose uploads failed is recorded there (posted) when none of its results is pending
+any more. So before its steps are decided the command uploads every pending result of each
+such run that has a result of a node it plans, and the pending results of the nodes it plans;
+it then posts those runs, and its steps are hits. The other pending results go beside its
+steps. With `base`, `middle` and `report` pending from one `get report`, a later `get base`
+prints `[barca] uploading 3 pending results to <store> from an earlier run`, `[barca] uploaded
+3 pending results`, `[barca] recorded run <id> on the server (run <id>)`, and computes
+nothing; with a pending `noisy` from another run as well, that one is uploaded beside the
+steps.
+
+When another run alive on this machine holds one of the results the command needs, the
+command waits for that run's upload of them, and of no other result:
 
 ```
-[barca] waiting for pending uploads to <store>: 3 pending results this run plans, held by run 02fa13b57938 on this machine
-[barca] still waiting for pending uploads to <store> (15s): 3 pending results this run plans, held by run 02fa13b57938 on this machine
+[barca] waiting for pending uploads to <store>: 3 pending results this run needs, held by run 02fa13b57938 on this machine, which has 304 left to upload
+[barca] still waiting for pending uploads to <store> (15s): 3 pending results this run needs, held by run 02fa13b57938 on this machine, which has 305 left to upload
 ```
 
-When that run has uploaded them the command's steps are cache hits (three results held by a
-`get` of another node whose uploads were held in the transfer helper: the second `get`
-printed the lines above, ran no step, and ended with `steps_executed` 0 once the uploads were
-let go; before, it computed all three again). If that run is cancelled, fails or is killed,
-the command takes the results over and uploads them itself. It stops waiting when that run
-has had nothing confirmed for `transfer_timeout` (`[barca] warning: no longer waiting for 3
-pending results this run plans, held by run <id> on this machine: nothing was confirmed for
-600s (transfer_timeout); what the server does not have is computed again`) and goes on as a
-run without the wait: it computes them. Without a server there is no wait: this machine's
-own record is the cache, and a pending result is a hit.
+The command takes what it can and looks at what is held in one step, so two or three
+commands started at the same moment do not each find the results free: one takes them, the
+others wait for it. (Two `get noisy` with `noisy` pending, one stopped at its store check
+until the other had taken the upload: the stopped one printed the first line above and ran no
+step. Three `get report` started together with three results pending: none ran a step.) When
+that run has uploaded them the command's steps are cache hits. A command also asks the
+server again, once, when a result was pending at the time it first asked: another run may
+have uploaded it in between.
 
-A pending result that a run alive on this machine holds is that run's until it ends,
-also when its upload has already failed there: `get -o url` of it is exit 3, `the result of
-pipeline.py:total is not in the store yet: run <id>, still running on this machine, has its
-upload`, and says to retry when that run has ended. A result whose upload fails in the
-`-o url` command's own run is uploaded again before signing, outside a run: a run that starts
-at that moment may take the same pending result and upload the same file too.
+The holding run uploads in the order it took the results, and does not put the awaited ones
+first: the wait can last as long as that run's whole backlog. The count at the end of the
+line is how many results that run still holds (the awaited ones included, and its own steps'
+uploads in flight). If that run's upload of a result fails, it gives the result back at
+once, with the error, while it goes on with its steps, and the waiting command takes and
+uploads it. (A `get slow` that took three pending results while the store refused uploads,
+then the store made writable: a `get report` started during the slow step uploaded the three
+and ran no step, and `get slow` ended later with `[barca] 3 pending results still not
+uploaded (0 uploaded): ...`.) If that run is cancelled, fails or is killed, the command takes
+the results over and uploads them itself. It stops waiting when that run has settled nothing
+at all for `transfer_timeout` (`[barca] warning: no longer waiting for 3 pending results this
+run needs, held by run <id> on this machine, which has 4 left to upload: nothing was
+confirmed for 600s (transfer_timeout); what the server does not have is computed again`) and
+goes on as a run without the wait: it computes them. Without a server there is no wait and
+nothing is uploaded before the steps: this machine's own record is the cache, and a pending
+result is a hit.
+
+A pending result that a run alive on this machine holds is that run's until the store has
+answered for it or that run ends: `get -o url` of it without a server is exit 3, `the result
+of pipeline.py:total is not in the store yet: run <id>, still running on this machine, has
+its upload`, and says to retry when that run has ended (with a server the command waits, as
+above, when the result is one an earlier run left pending). A result whose upload fails in
+the `-o url` command's own run is uploaded again before signing, outside a run: a run that
+starts at that moment may take the same pending result and upload the same file too.
 
 A step is recorded when it is computed, not when its upload is confirmed (0.49.0, #1006).
 While a run goes on, each step that finished is in the metadata database at its store

@@ -180,10 +180,15 @@ type ReplyTx = oneshot::Sender<Outcome>;
 /// Coordinator-side upload observation; never runs for a failed/unconfirmed request.
 pub(crate) type UploadNotice = Box<dyn FnOnce(&Transferred) + Send>;
 
+/// Told that an upload failed, when the helper says so: its message and how many attempts
+/// it made. Not told when the helper is gone, or when the upload is abandoned.
+pub type UploadFailedNotice = Box<dyn FnOnce(&str, u32) + Send>;
+
 struct Request {
     frame: TransferRequest,
     reply: ReplyTx,
     uploaded: Option<UploadNotice>,
+    failed: Option<UploadFailedNotice>,
     /// Counts the reply of an upload, confirmed or failed, with the size it was queued with.
     tally: Option<(Arc<UploadTally>, u64)>,
 }

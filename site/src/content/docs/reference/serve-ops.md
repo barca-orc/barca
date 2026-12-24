@@ -350,7 +350,8 @@ server's runs for 11 minutes, with `capacity.in_use` 0 and nothing saying why. W
 waits is the end of the run that took them, when its steps succeeded. It stays `running` until
 the store has answered for each (confirmed, or failed and kept pending). A run whose step
 failed waits for its own uploads only and leaves the rest pending for the next run that
-executes. `barca queue` and `GET /runs/{id}` show
+executes. An upload of an earlier result that fails again is given back when it fails, not
+when the run that took it ends, so the next run that executes takes it. `barca queue` and `GET /runs/{id}` show
 `running` and nothing else for that time (`steps_executed` is written when the run ends); what
 it is waiting for is in the server's log and, the first line, in the run's own logs
 (`barca logs RUN_ID`), followed there by what became of them (`[barca] uploaded 262 pending

@@ -303,22 +303,26 @@ results could not be uploaded to the store (their upload is pending, `barca docs
 held: it prints `[barca] warning: run <id> is not recorded on the server <url> yet: some of its
 results are not in the artifact store yet ...`, and its post is kept `unsynced` (`barca status`
 shows its results `not_in_ledger`) without being sent, since the server would refuse it. The
-next command that opens the store uploads the pending results of the nodes it plans first and
-then posts the run (`[barca] recorded run <id> on the server ...`), before it decides its own
-steps, which are then hits; other machines get hits from then on. It waits for those uploads
-only, each attempt within `transfer_timeout`, and prints `[barca] still waiting for pending
-uploads to <store> (15s): ...` on the progress interval. Pending results of nodes it does not
-plan are uploaded while its steps run (`barca docs remote`), and the runs they hold are posted
-when it ends. A pending result whose local file is gone is
+next command that opens the store and plans a node of that run uploads all of the run's
+pending results first, also those of nodes it does not plan (the post is sent only when none
+is pending), and then posts the run (`[barca] recorded run <id> on the server ...`), before it
+decides its own steps, which are then hits; other machines get hits from then on. It waits
+for those uploads only, each attempt within `transfer_timeout`, and prints `[barca] still
+waiting for pending uploads to <store> (15s): ...` on the progress interval. Pending results
+of held runs none of whose nodes it plans are uploaded while its steps run (`barca docs
+remote`), and those runs are posted when it ends. A pending result whose local file is gone is
 dropped (`barca docs remote`) and taken out of the post, and the rest of the run is posted.
 
-When another run alive on this machine holds the pending results of nodes the command plans
-(it took them and is uploading them beside its steps), the command waits for that run's
-upload of those results before it opens the store, prints `[barca] waiting for pending
-uploads to <store>: 3 pending results this run plans, held by run <id> on this machine`, and
-its steps are then hits; it does not compute them again. It takes them over if that run dies,
-and stops waiting when that run has had nothing confirmed for `transfer_timeout` (`barca docs
-remote`, "When an upload fails after the steps succeeded").
+When another run alive on this machine holds pending results the command needs for that (it
+took them and is uploading them beside its steps), the command waits for that run's upload
+of those results, prints `[barca] waiting for pending uploads to <store>: 3 pending results
+this run needs, held by run <id> on this machine, which has 4 left to upload`, and its steps
+are then hits; it does not compute them again. That holds for commands started at the same
+moment: one takes the results and the others wait for it. The wait can last as long as that
+run's backlog, since it uploads in the order it took them. The command takes a result over
+when that run's upload of it fails or that run dies, and stops waiting when that run has
+settled nothing for `transfer_timeout` (`barca docs remote`, "When an upload fails after the
+steps succeeded").
 
 A held post names the digest of the copy its run computed. When a later run on this machine
 computed the same result again with other bytes (two `get noisy` while the store refused

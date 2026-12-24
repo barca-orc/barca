@@ -1434,12 +1434,12 @@ pub(super) async fn drain_store(ctx: DrainStore<'_>, trace: &impl Fn(&str)) -> b
                 }
                 if took.contains_key(&f.key) {
                     first_error.get_or_insert_with(|| f.message.clone());
-                    earlier.not_uploaded.push((
-                        f.key.clone(),
-                        barca_db::pending_uploads::Settled::Failed(super::workers::failed_upload(
-                            f,
-                        )),
-                    ));
+                    // Given back when it failed (`StepRecorder::retry_failed`); again here
+                    // in case that was not written. Only if still this run's: another run
+                    // may have taken it since, and uploaded it.
+                    earlier
+                        .not_uploaded
+                        .push((f.key.clone(), released(&super::workers::failed_upload(f))));
                 }
                 !took.contains_key(&f.key) && !superseded.contains_key(&f.key)
             });
