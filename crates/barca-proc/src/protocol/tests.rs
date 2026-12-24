@@ -863,7 +863,7 @@ async fn frame_reader_survives_a_read_dropped_at_every_byte() {
     for byte in &bytes {
         a.write_all(std::slice::from_ref(byte)).await.unwrap();
         // Poll once and drop the read, as a `select!` that another branch won would.
-        let mut read = Box::pin(reader.next::<_, serde_json::Value>(&mut b));
+        let mut read = std::pin::pin!(reader.next::<_, serde_json::Value>(&mut b));
         if let std::task::Poll::Ready(frame) = read
             .as_mut()
             .poll(&mut std::task::Context::from_waker(noop))

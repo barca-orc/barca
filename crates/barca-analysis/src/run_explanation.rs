@@ -1010,7 +1010,7 @@ fn progress(run: RunFacts<'_>, now: f64) -> RunProgress {
     let elapsed = started.map_or(0.0, |s| (now - s as f64).max(0.0));
     let left = total.map_or(0, |t| t.saturating_sub(done));
     let eta_seconds = (executed > 0 && elapsed > 0.0 && left > 0)
-        .then(|| left as f64 / (executed as f64 / elapsed));
+        .then_some(left as f64 / (executed as f64 / elapsed));
     RunProgress {
         done,
         total,
