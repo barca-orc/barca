@@ -471,6 +471,10 @@ pub struct BarcaNames {
     /// barca cannot tell. Nothing else in the file rebinds them. Filled only when a project
     /// resolver was asked ([`Self::with_star_exports`]).
     shadowed: std::collections::HashMap<String, (&'static str, usize, StarDoubt)>,
+    /// Names imported from barca that a later star import bound for certain to something of
+    /// its module's own: the name, with the export it was imported as, the offset of that
+    /// star import and the module's file. Filled like [`Self::shadowed`].
+    taken: std::collections::HashMap<String, (&'static str, usize, String)>,
     /// The star imports that were read, by the offset of their statement.
     stars: std::collections::HashMap<usize, StarExports>,
 }
@@ -496,6 +500,18 @@ pub(crate) struct StarExports {
     /// `m` does not parse, and where: nothing else is filled in, and the star import counts
     /// as one that could not be read. Filled in by the project resolver.
     pub(crate) syntax_error: Option<String>,
+    /// `m` parses and is not read, and why ([`star_refusal`]): nothing else is filled in, and
+    /// the star import counts as one that could not be read. Filled in by the project
+    /// resolver.
+    pub(crate) refused: Option<StarRefusal>,
+}
+
+/// What in a module keeps barca from reading the names it binds, as an error names it
+/// (`` `globals` ``, `a star import of its own`), and its line in the module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StarRefusal {
+    pub(crate) what: String,
+    pub(crate) line: usize,
 }
 
 /// Where a module may bind a name without the source saying whether it does.
@@ -515,6 +531,12 @@ pub(crate) enum StarDoubt {
     Unreadable,
     /// The module (`file`) does not parse: `problem` is where and why.
     SyntaxError { file: String, problem: String },
+    /// The module (`file`) parses and is not read, for `what` on `line` of it.
+    Refused {
+        file: String,
+        what: String,
+        line: usize,
+    },
     /// The module (`file`) may bind the name, at `at`.
     MayBind { file: String, at: MayBind },
     /// The module (`file`) binds the name, and the star import is inside a block of the
@@ -566,19 +588,24 @@ pub(crate) fn literal_star_exports(source: &str) -> Option<Vec<String>> {
             if name == Some("__all__") {
                 self.references += 1;
             }
-            if name.is_some_and(|n| {
-                matches!(
-                    n,
-                    "globals"
-                        | "locals"
-                        | "vars"
-                        | "exec"
-                        | "eval"
-                        | "__builtins__"
-                        | "setattr"
-                        | "delattr"
-                )
-            }) {
+            // A method of an object (`model.eval()`) is not the builtin.
+            let method = matches!(expr, Expr::Attribute(a) if a.attr.as_str() == "eval"
+                && !matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == "builtins"));
+            if !method
+                && name.is_some_and(|n| {
+                    matches!(
+                        n,
+                        "globals"
+                            | "locals"
+                            | "vars"
+                            | "exec"
+                            | "eval"
+                            | "__builtins__"
+                            | "setattr"
+                            | "delattr"
+                    )
+                })
+            {
                 self.uncertain = true;
             }
             if matches!(expr, Expr::StringLiteral(s) if s.value.to_str() == "__all__") {
@@ -677,8 +704,8 @@ pub(crate) fn literal_star_exports(source: &str) -> Option<Vec<String>> {
 /// names of a literal `__all__` ([`literal_star_exports`]), or, in a module that never
 /// mentions `__all__`, every name bound at module scope that does not start with an
 /// underscore, as Python has it. `None` when it cannot be read: a computed or mutated
-/// `__all__`, namespace reflection (`globals()`, `exec`, `setattr`, `sys.modules`), or a star
-/// import of its own of anything but barca (what that binds is in another module).
+/// `__all__`, namespace reflection, `sys.modules`, or a star import of its own of anything
+/// but barca (what that binds is in another module): [`star_refusal`] says which.
 ///
 /// A name is bound for certain only by a statement at the top level of the module, outside
 /// any block: a `def`, a `class`, an assignment or an import ([`top_level_bindings`]). A name
@@ -689,84 +716,8 @@ pub(crate) fn star_exports(source: &str) -> Option<StarExports> {
     let parsed = ruff_python_parser::parse_module(source).ok()?;
     let body = &parsed.syntax().body;
     let listed = literal_star_exports(source);
-    if listed.is_none() {
-        /// Whether anything makes the module unreadable, and how deep the statement being
-        /// visited is nested.
-        struct Unreadable(bool, usize);
-        impl<'a> Visitor<'a> for Unreadable {
-            fn visit_expr(&mut self, expr: &'a Expr) {
-                let name = match expr {
-                    Expr::Name(n) => Some(n.id.as_str()),
-                    Expr::Attribute(a) => Some(a.attr.as_str()),
-                    _ => None,
-                };
-                if name.is_some_and(|n| {
-                    matches!(
-                        n,
-                        "__all__"
-                            | "globals"
-                            | "locals"
-                            | "vars"
-                            | "exec"
-                            | "eval"
-                            | "__builtins__"
-                            | "__dict__"
-                            | "setattr"
-                            | "delattr"
-                    )
-                }) || matches!(expr, Expr::StringLiteral(s) if s.value.to_str() == "__all__")
-                    // `sys.modules[__name__].task = ...` sets a name of the module without
-                    // a statement that binds it.
-                    || matches!(expr, Expr::Attribute(a) if a.attr.as_str() == "modules" && a.value.is_name_expr())
-                {
-                    self.0 = true;
-                }
-                visitor::walk_expr(self, expr);
-            }
-            fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
-                let aliases = match stmt {
-                    // `from barca import *` at the top level binds barca's names to barca's
-                    // ([`top_level_bindings`]).
-                    ast::Stmt::ImportFrom(i) if self.1 == 0 && from_barca(i) => &[],
-                    ast::Stmt::ImportFrom(i) => {
-                        if i.level == 0
-                            && i.module.as_ref().is_some_and(|m| m.as_str() == "sys")
-                            && i.names.iter().any(|a| a.name.as_str() == "modules")
-                        {
-                            self.0 = true;
-                        }
-                        &i.names[..]
-                    }
-                    ast::Stmt::Import(i) => &i.names[..],
-                    _ => &[],
-                };
-                self.1 += 1;
-                if aliases.iter().any(|a| {
-                    matches!(
-                        a.name.as_str(),
-                        "*" | "__all__"
-                            | "globals"
-                            | "locals"
-                            | "vars"
-                            | "exec"
-                            | "eval"
-                            | "setattr"
-                            | "delattr"
-                    ) || a.asname.as_ref().is_some_and(|n| n.as_str() == "__all__")
-                }) {
-                    self.0 = true;
-                }
-                visitor::walk_stmt(self, stmt);
-                self.1 -= 1;
-            }
-        }
-        let mut unreadable = Unreadable(false, 0);
-        visitor::walk_body(&mut unreadable, body);
-        // `__all__` bound by a `def`, a `class`, an `except ... as` or a pattern is a name
-        // bound at module scope like any other.
-        if unreadable.0 || BarcaNames::of(body).bound.contains("__all__") {
-            return None;
-        }
+    if listed.is_none() && refusal(source, body).is_some() {
+        return None;
     }
     let bindings = top_level_bindings(body);
     let line_of = |index: usize, name: &str| {
@@ -812,6 +763,162 @@ pub(crate) fn star_exports(source: &str) -> Option<StarExports> {
     }
     Some(exports)
 }
+
+/// Why [`star_exports`] does not read a module that parses, for the error to name: the
+/// construct and its line. `None` for a module that is read, or does not parse.
+pub(crate) fn star_refusal(source: &str) -> Option<StarRefusal> {
+    let parsed = ruff_python_parser::parse_module(source).ok()?;
+    if literal_star_exports(source).is_some() {
+        return None;
+    }
+    refusal(source, &parsed.syntax().body)
+}
+
+/// What in a module without a literal `__all__` keeps its names from being read: namespace
+/// reflection, a star import of its own of anything but barca, or an `__all__` that is not
+/// one literal list. The first such construct other than `__all__` is the one named; a
+/// literal `__all__` beside `globals()` is unreadable for the `globals()`.
+fn refusal(source: &str, body: &[ast::Stmt]) -> Option<StarRefusal> {
+    /// The names `sys` goes by: `x.modules` is `sys.modules` only for one of them.
+    struct SysNames<'a>(Vec<&'a str>);
+    impl<'a> Visitor<'a> for SysNames<'a> {
+        fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+            if let ast::Stmt::Import(i) = stmt {
+                for alias in i.names.iter().filter(|a| a.name.as_str() == "sys") {
+                    self.0
+                        .push(alias.asname.as_ref().map_or("sys", |n| n.as_str()));
+                }
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+    }
+    /// The first construct found with its offset, whether `__all__` is mentioned, and how
+    /// deep the statement being visited is nested.
+    struct Refusal<'a> {
+        sys: Vec<&'a str>,
+        found: Option<(String, usize)>,
+        all: bool,
+        depth: usize,
+    }
+    impl Refusal<'_> {
+        fn found(&mut self, what: String, at: usize) {
+            self.found.get_or_insert((what, at));
+        }
+    }
+    impl<'a> Visitor<'a> for Refusal<'_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            let at = expr.range().start().to_usize();
+            match expr {
+                Expr::Name(n) if n.id.as_str() == "__all__" => self.all = true,
+                Expr::Attribute(a) if a.attr.as_str() == "__all__" => self.all = true,
+                Expr::StringLiteral(s) if s.value.to_str() == "__all__" => {
+                    self.found("the string `\"__all__\"`".to_string(), at)
+                }
+                Expr::Name(n) if REFLECTION.contains(&n.id.as_str()) => {
+                    self.found(format!("`{}`", n.id), at)
+                }
+                Expr::Attribute(a) => {
+                    let attr = a.attr.as_str();
+                    let on = match a.value.as_ref() {
+                        Expr::Name(n) => Some(n.id.as_str()),
+                        _ => None,
+                    };
+                    // A method of an object (`model.eval()`, `net.modules()`) is neither the
+                    // builtin `eval` nor `sys.modules`: only those change a module's names.
+                    let refused = match attr {
+                        "eval" => on == Some("builtins"),
+                        "modules" => on.is_some_and(|n| self.sys.contains(&n)),
+                        _ => REFLECTION.contains(&attr),
+                    };
+                    if refused {
+                        let what = match on {
+                            Some(on) => format!("`{on}.{attr}`"),
+                            None => format!("`.{attr}`"),
+                        };
+                        self.found(what, a.attr.range().start().to_usize());
+                    }
+                }
+                _ => {}
+            }
+            visitor::walk_expr(self, expr);
+        }
+        fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+            let at = stmt.range().start().to_usize();
+            let (aliases, from): (&[ast::Alias], Option<&ast::StmtImportFrom>) = match stmt {
+                // `from barca import *` at the top level binds barca's names to barca's
+                // ([`top_level_bindings`]).
+                ast::Stmt::ImportFrom(i) if self.depth == 0 && from_barca(i) => (&[], None),
+                ast::Stmt::ImportFrom(i) => (&i.names[..], Some(i)),
+                ast::Stmt::Import(i) => (&i.names[..], None),
+                _ => (&[], None),
+            };
+            self.depth += 1;
+            for alias in aliases {
+                let name = alias.name.as_str();
+                let from_sys =
+                    from.is_some_and(|i| i.level == 0 && i.module.as_deref() == Some("sys"));
+                if name == "*" {
+                    self.found("a star import of its own".to_string(), at);
+                } else if name == "__all__"
+                    || alias
+                        .asname
+                        .as_ref()
+                        .is_some_and(|n| n.as_str() == "__all__")
+                {
+                    self.all = true;
+                } else if from_sys && name == "modules" {
+                    self.found("`sys.modules`".to_string(), at);
+                } else if IMPORTED_REFLECTION.contains(&name) {
+                    self.found(format!("`{name}`"), at);
+                }
+            }
+            visitor::walk_stmt(self, stmt);
+            self.depth -= 1;
+        }
+    }
+    let mut sys = SysNames(vec!["sys"]);
+    visitor::walk_body(&mut sys, body);
+    let mut refusal = Refusal {
+        sys: sys.0,
+        found: None,
+        all: false,
+        depth: 0,
+    };
+    visitor::walk_body(&mut refusal, body);
+    let line_of = |offset: usize| source[..offset.min(source.len())].matches('\n').count() + 1;
+    if let Some((what, at)) = refusal.found {
+        return Some(StarRefusal {
+            what,
+            line: line_of(at),
+        });
+    }
+    // `__all__` bound by a `def`, a `class`, an `except ... as` or a pattern is a name
+    // bound at module scope like any other.
+    (refusal.all || BarcaNames::of(body).bound.contains("__all__")).then(|| StarRefusal {
+        what: "an `__all__` that is not set once to a literal list".to_string(),
+        line: line_of(source.find("__all__").unwrap_or(0)),
+    })
+}
+
+/// The names that reach a module's namespace without a statement that binds a name, as a
+/// name or as an attribute of anything (`builtins.exec`, `self.__dict__`). `eval` and
+/// `modules` as attributes are narrower ([`refusal`]).
+const REFLECTION: [&str; 9] = [
+    "globals",
+    "locals",
+    "vars",
+    "exec",
+    "eval",
+    "__builtins__",
+    "__dict__",
+    "setattr",
+    "delattr",
+];
+
+/// The same, as names an import can bind (`from builtins import exec`).
+const IMPORTED_REFLECTION: [&str; 7] = [
+    "globals", "locals", "vars", "exec", "eval", "setattr", "delattr",
+];
 
 /// `from barca import ...`.
 fn from_barca(import: &ast::StmtImportFrom) -> bool {
@@ -1233,6 +1340,18 @@ impl BarcaNames {
         })
     }
 
+    /// A name that was barca's `export` until a star import the file runs at its top level
+    /// bound it to something of its module's own: the export, the star import's offset and
+    /// the module's file. The name is the module's, as after an import by name; this is for
+    /// an error that would otherwise tell the user to write what they wrote.
+    pub(crate) fn taken_by_star(&self, expr: &Expr) -> Option<(&'static str, usize, &str)> {
+        let Expr::Name(name) = expr else {
+            return None;
+        };
+        let (export, star, file) = self.taken.get(name.id.as_str())?;
+        Some((export, *star, file))
+    }
+
     /// The first name in doubt ([`Self::shadowed_by_star`]) anywhere inside `expr`, with its
     /// offset.
     pub(crate) fn first_shadowed_in(&self, expr: &Expr) -> Option<(usize, Shadowed)> {
@@ -1316,19 +1435,26 @@ impl BarcaNames {
 
         // A module that does not parse is a star import that was not read; the error that
         // may follow names the syntax error.
-        let syntax_errors: std::cell::RefCell<HashMap<usize, (String, String)>> =
-            Default::default();
+        // Likewise a module that parses and is not read: the error names what in it.
+        let unread: std::cell::RefCell<HashMap<usize, StarDoubt>> = Default::default();
         let exports = |import: &ast::StmtImportFrom| {
             let mut read = exports(import)?;
-            match read.syntax_error.take() {
-                Some(problem) => {
-                    syntax_errors
-                        .borrow_mut()
-                        .insert(import.range().start().to_usize(), (read.file, problem));
-                    None
-                }
-                None => Some(read),
-            }
+            let doubt = match (read.syntax_error.take(), read.refused.take()) {
+                (Some(problem), _) => StarDoubt::SyntaxError {
+                    file: read.file,
+                    problem,
+                },
+                (None, Some(refused)) => StarDoubt::Refused {
+                    file: read.file,
+                    what: refused.what,
+                    line: refused.line,
+                },
+                (None, None) => return Some(read),
+            };
+            unread
+                .borrow_mut()
+                .insert(import.range().start().to_usize(), doubt);
+            None
         };
         let mut imported: HashMap<String, (&'static str, usize)> = HashMap::new();
         let mut top_level_imports: HashSet<usize> = HashSet::new();
@@ -1623,13 +1749,13 @@ impl BarcaNames {
                     continue;
                 }
                 let found = match exports {
-                    None => Some(match syntax_errors.borrow().get(star) {
-                        Some((file, problem)) => StarDoubt::SyntaxError {
-                            file: file.clone(),
-                            problem: problem.clone(),
-                        },
-                        None => StarDoubt::Unreadable,
-                    }),
+                    None => Some(
+                        unread
+                            .borrow()
+                            .get(star)
+                            .cloned()
+                            .unwrap_or(StarDoubt::Unreadable),
+                    ),
                     Some(read) => {
                         let runs = star_bindings.contains(star);
                         let may_not_run = || StarDoubt::MayNotRun {
@@ -1637,7 +1763,7 @@ impl BarcaNames {
                         };
                         if read.names.iter().any(|n| n == name) {
                             if runs {
-                                return Err(());
+                                return Err((*star, read.file.clone()));
                             }
                             Some(may_not_run())
                         } else if let Some((_, at)) = read.maybe.iter().find(|(n, _)| n == name) {
@@ -1665,6 +1791,7 @@ impl BarcaNames {
             Ok(doubt)
         };
         let mut shadowed = HashMap::new();
+        let mut taken = HashMap::new();
         let candidates: HashMap<String, &'static str> = imported
             .iter()
             .filter(|(name, (canonical, at))| {
@@ -1673,7 +1800,12 @@ impl BarcaNames {
                     return false;
                 }
                 match after(name, canonical, *at) {
-                    Err(()) => false,
+                    Err((star, file)) => {
+                        if remember_shadowed {
+                            taken.insert((*name).clone(), (*canonical, star, file));
+                        }
+                        false
+                    }
                     Ok(Some((star, doubt))) => {
                         if remember_shadowed {
                             shadowed.insert((*name).clone(), (*canonical, star, doubt));
@@ -1701,6 +1833,7 @@ impl BarcaNames {
             bound,
             mutated_exports: bindings.mutated_exports,
             shadowed,
+            taken,
             stars,
         }
     }
@@ -1775,6 +1908,88 @@ mod tests {
             .join("../..")
             .canonicalize()
             .unwrap()
+    }
+
+    /// A module that is not read says what in it and on which line; a method of an object
+    /// that shares a builtin's name is not that builtin.
+    #[test]
+    fn a_module_that_is_not_read_names_the_construct_and_its_line() {
+        let refused = |source: &str| {
+            assert_eq!(
+                star_exports(source).is_none(),
+                star_refusal(source).is_some(),
+                "{source}"
+            );
+            star_refusal(source).map(|r| (r.what, r.line))
+        };
+        let at = |what: &str, line: usize| Some((what.to_string(), line));
+        assert_eq!(refused("X = 1\nglobals()['a'] = 1\n"), at("`globals`", 2));
+        for name in ["locals", "vars", "exec", "eval", "setattr", "delattr"] {
+            assert_eq!(
+                refused(&format!("X = 1\n\n{name}(X)\n")),
+                at(&format!("`{name}`"), 3)
+            );
+            assert_eq!(
+                refused(&format!("from builtins import {name}\n")),
+                at(&format!("`{name}`"), 1)
+            );
+        }
+        assert_eq!(
+            refused("class A:\n    def f(self):\n        return self.__dict__\n"),
+            at("`self.__dict__`", 3)
+        );
+        assert_eq!(refused("X = f().__dict__\n"), at("`.__dict__`", 1));
+        assert_eq!(refused("X = __builtins__\n"), at("`__builtins__`", 1));
+        assert_eq!(
+            refused("import builtins\nbuiltins.exec('a = 1')\n"),
+            at("`builtins.exec`", 2)
+        );
+        assert_eq!(
+            refused("import builtins\nbuiltins.eval('1')\n"),
+            at("`builtins.eval`", 2)
+        );
+        assert_eq!(
+            refused("X = '__all__'\n"),
+            at("the string `\"__all__\"`", 1)
+        );
+        assert_eq!(
+            refused("import sys\nsys.modules[__name__].a = 1\n"),
+            at("`sys.modules`", 2)
+        );
+        assert_eq!(
+            refused("def f():\n    s.modules\nimport sys as s\n"),
+            at("`s.modules`", 2)
+        );
+        assert_eq!(refused("from sys import modules\n"), at("`sys.modules`", 1));
+        assert_eq!(
+            refused("X = 1\nfrom other import *\n"),
+            at("a star import of its own", 2)
+        );
+        let all = "an `__all__` that is not set once to a literal list";
+        assert_eq!(
+            refused("X = 1\n__all__ = [n for n in ('a',)]\n"),
+            at(all, 2)
+        );
+        assert_eq!(refused("__all__ = ['a']\n__all__ += ['b']\n"), at(all, 1));
+        assert_eq!(refused("def __all__():\n    pass\n"), at(all, 1));
+        // A literal `__all__` beside reflection is refused for the reflection.
+        assert_eq!(
+            refused("__all__ = ['a']\na = 1\nglobals()\n"),
+            at("`globals`", 3)
+        );
+        // Not the builtin `eval`, and not `sys.modules`.
+        for source in [
+            "def f(model):\n    model.eval()\n",
+            "def f(model):\n    return list(model.modules())\n",
+            "import torch\nfor m in torch.modules:\n    pass\n",
+            "__all__ = ['f']\ndef f(model):\n    model.eval()\n",
+            "from barca import *\n",
+            "X = 1\n",
+        ] {
+            assert_eq!(refused(source), None, "{source}");
+        }
+        // A module that does not parse has a syntax error, not a construct.
+        assert_eq!(star_refusal("def f(:\n"), None);
     }
 
     #[test]

@@ -184,6 +184,13 @@ struct ImportPath {
     by_stem: Rc<HashMap<String, Vec<Rc<PipelineFile>>>>,
     files: Rc<SourceFiles>,
     found: RefCell<HashMap<String, Found>>,
+    /// What a star import of each module binds ([`ImportPath::star_exports`]), read once for
+    /// the files that share this path: a package's submodules are a directory listing and a
+    /// lookup per barca name.
+    star_exports: RefCell<HashMap<String, Option<crate::decorator_args::StarExports>>>,
+    /// How many of those were read rather than answered from the map.
+    #[cfg(test)]
+    star_exports_read: std::cell::Cell<usize>,
 }
 
 impl ImportPath {
@@ -241,6 +248,110 @@ impl ImportPath {
         } else {
             Found::Namespace(portions)
         }
+    }
+
+    /// What a star import of the module `name` binds, read once however many files of this
+    /// path star-import it. The paths looked up stay in the source cache, so the files this
+    /// graph was read from include them whichever file asked first.
+    fn star_exports(&self, name: &str) -> Option<crate::decorator_args::StarExports> {
+        if let Some(read) = self.star_exports.borrow().get(name) {
+            return read.clone();
+        }
+        #[cfg(test)]
+        self.star_exports_read.set(self.star_exports_read.get() + 1);
+        let read = self.read_star_exports(name);
+        self.star_exports
+            .borrow_mut()
+            .insert(name.to_string(), read.clone());
+        read
+    }
+
+    fn read_star_exports(&self, name: &str) -> Option<crate::decorator_args::StarExports> {
+        use crate::decorator_args::MayBind;
+        let Found::Module(module, package_dir, path) = self.find(name) else {
+            return None;
+        };
+        let label = |path: &Path| {
+            let relative = path.strip_prefix(&self.root).unwrap_or(path);
+            relative.to_string_lossy().replace('\\', "/")
+        };
+        let Some(mut exports) = module.star_exports() else {
+            // A module that does not parse: the error names the syntax error. One that
+            // parses and is not read: the error names what in it and the line.
+            let syntax_error = module.syntax_error().map(ToString::to_string);
+            let refused = match syntax_error {
+                Some(_) => None,
+                None => crate::decorator_args::star_refusal(&module.source),
+            };
+            if syntax_error.is_none() && refused.is_none() {
+                return None;
+            }
+            return Some(crate::decorator_args::StarExports {
+                file: label(&path),
+                syntax_error,
+                refused,
+                ..Default::default()
+            });
+        };
+        exports.file = label(&path);
+        // A package's submodules are names of the package once they are imported, by this
+        // file or any other, before or after the package's own statements ran: Python binds
+        // `pkg.task` to the module `pkg/task.py`. Which of the two a star import finds is
+        // not in the source, unless the package binds the name to something of its own
+        // either way. The names barca exports (a decorator, a helper) are looked up through the
+        // source cache, so that such a submodule appearing later is a change of the files
+        // this graph was read from; any other name (an alias of one of them in the importing
+        // file) is taken from the directory as it is now.
+        if let Some(dir) = package_dir {
+            let usual: Vec<&str> = crate::decorator_args::exported_names()
+                .chain(["barca"])
+                .collect();
+            let mut submodules: Vec<(String, PathBuf)> = Vec::new();
+            for &candidate in &usual {
+                match self.find(&format!("{name}.{candidate}")) {
+                    Found::Module(_, _, path) => submodules.push((candidate.to_string(), path)),
+                    Found::Namespace(_) => {
+                        submodules.push((candidate.to_string(), dir.join(candidate)))
+                    }
+                    Found::Missing => {}
+                }
+            }
+            let mut listed: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    let submodule = match path.extension() {
+                        Some(extension) => extension == "py",
+                        None => path.is_dir(),
+                    };
+                    let stem = path.file_stem()?.to_str()?.to_string();
+                    (submodule
+                        && !stem.starts_with('_')
+                        && !usual.contains(&stem.as_str())
+                        && stem.chars().all(|c| c.is_alphanumeric() || c == '_')
+                        && !stem.starts_with(|c: char| c.is_numeric()))
+                    .then_some((stem, path))
+                })
+                .collect();
+            listed.sort();
+            submodules.extend(listed);
+            for (candidate, submodule) in submodules {
+                let bound_here = exports.barca.iter().any(|(n, _)| *n == candidate);
+                if exports.names.contains(&candidate)
+                    || exports.maybe.iter().any(|(n, _)| *n == candidate)
+                    || (exports.literal_all && !bound_here)
+                {
+                    continue;
+                }
+                exports.barca.retain(|(n, _)| *n != candidate);
+                exports
+                    .maybe
+                    .push((candidate, MayBind::Submodule(label(&submodule))));
+            }
+        }
+        Some(exports)
     }
 
     /// Pipeline files in other directories whose stem is the top-level name `name`.
@@ -363,6 +474,9 @@ impl ProjectCones {
                 by_stem: self.by_stem.clone(),
                 files: self.files.clone(),
                 found: RefCell::new(HashMap::new()),
+                star_exports: RefCell::new(HashMap::new()),
+                #[cfg(test)]
+                star_exports_read: std::cell::Cell::new(0),
             });
         PipelineCones {
             module: Module::new(layout.module, file.source.clone(), layout.is_package),
@@ -599,83 +713,15 @@ impl PipelineCones<'_> {
         &self,
         import: &ruff_python_ast::StmtImportFrom,
     ) -> Option<crate::decorator_args::StarExports> {
-        use crate::decorator_args::MayBind;
-        let name = self.module.star_import_module(import)?;
-        let Found::Module(module, package_dir, path) = self.modules.find(&name) else {
-            return None;
-        };
-        let label = |path: &Path| {
-            let relative = path.strip_prefix(&self.modules.root).unwrap_or(path);
-            relative.to_string_lossy().replace('\\', "/")
-        };
-        let Some(mut exports) = module.star_exports() else {
-            // A module that does not parse: the error names the syntax error.
-            let problem = module.syntax_error()?;
-            return Some(crate::decorator_args::StarExports {
-                file: label(&path),
-                syntax_error: Some(problem.to_string()),
-                ..Default::default()
-            });
-        };
-        exports.file = label(&path);
-        // A package's submodules are names of the package once they are imported, by this
-        // file or any other, before or after the package's own statements ran: Python binds
-        // `pkg.task` to the module `pkg/task.py`. Which of the two a star import finds is
-        // not in the source, unless the package binds the name to something of its own
-        // either way. The names barca exports (a decorator, a helper) are looked up through the
-        // source cache, so that such a submodule appearing later is a change of the files
-        // this graph was read from; any other name (an alias of one of them in the importing
-        // file) is taken from the directory as it is now.
-        if let Some(dir) = package_dir {
-            let usual: Vec<&str> = crate::decorator_args::exported_names()
-                .chain(["barca"])
-                .collect();
-            let mut submodules: Vec<(String, PathBuf)> = Vec::new();
-            for &candidate in &usual {
-                match self.modules.find(&format!("{name}.{candidate}")) {
-                    Found::Module(_, _, path) => submodules.push((candidate.to_string(), path)),
-                    Found::Namespace(_) => {
-                        submodules.push((candidate.to_string(), dir.join(candidate)))
-                    }
-                    Found::Missing => {}
-                }
-            }
-            let mut listed: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|entry| {
-                    let path = entry.path();
-                    let submodule = match path.extension() {
-                        Some(extension) => extension == "py",
-                        None => path.is_dir(),
-                    };
-                    let stem = path.file_stem()?.to_str()?.to_string();
-                    (submodule
-                        && !stem.starts_with('_')
-                        && !usual.contains(&stem.as_str())
-                        && stem.chars().all(|c| c.is_alphanumeric() || c == '_')
-                        && !stem.starts_with(|c: char| c.is_numeric()))
-                    .then_some((stem, path))
-                })
-                .collect();
-            listed.sort();
-            submodules.extend(listed);
-            for (candidate, submodule) in submodules {
-                let bound_here = exports.barca.iter().any(|(n, _)| *n == candidate);
-                if exports.names.contains(&candidate)
-                    || exports.maybe.iter().any(|(n, _)| *n == candidate)
-                    || (exports.literal_all && !bound_here)
-                {
-                    continue;
-                }
-                exports.barca.retain(|(n, _)| *n != candidate);
-                exports
-                    .maybe
-                    .push((candidate, MayBind::Submodule(label(&submodule))));
-            }
-        }
-        Some(exports)
+        self.modules
+            .star_exports(&self.module.star_import_module(import)?)
+    }
+
+    /// How many star-imported modules were read for the files sharing this file's import
+    /// path, rather than answered from what an earlier file's star import read.
+    #[cfg(test)]
+    fn star_exports_read(&self) -> usize {
+        self.modules.star_exports_read.get()
     }
 
     #[cfg(test)]

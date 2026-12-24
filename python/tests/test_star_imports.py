@@ -103,11 +103,19 @@ UNREADABLE = {
     "no such module": ({}, "from nowhere import *"),
     "not a project file": ({}, "from os.path import *"),
     "a computed __all__": (
-        {"b.py": "__all__ = [n for n in ('VALUE',)]\nVALUE = 3\n"},
+        {"b.py": "VALUE = 3\n__all__ = [n for n in ('VALUE',)]\n"},
         "from b import *",
     ),
     "its own star import": ({"b.py": "from c import *\n", "c.py": HELPER}, "from b import *"),
     "namespace reflection": ({"b.py": "globals()['VALUE'] = 3\n"}, "from b import *"),
+}
+
+# What the error says of a project module that parses and is not read: the construct and
+# its line in the module.
+REFUSED = {
+    "a computed __all__": ": b.py (line 2) uses an `__all__` that is not set once to a literal list",
+    "its own star import": ": b.py (line 1) uses a star import of its own",
+    "namespace reflection": ": b.py (line 1) uses `globals`",
 }
 
 
@@ -121,7 +129,7 @@ def test_a_star_import_that_cannot_be_read_is_an_error_naming_both_lines(tmp_pat
         assert failed["error"] == (
             "Parse error: a.py:own (line 5): cannot tell whether this decorator is barca's "
             f"@asset: `{star}` (line 2) comes after the import from barca and may bind the "
-            "name again, and barca cannot read what it binds"
+            "name again, and barca cannot read what it binds" + REFUSED.get(module, "")
         )
         assert "Move the star import above the import from barca" in failed["remediation"]
 
@@ -462,7 +470,9 @@ def test_a_star_import_in_a_block_of_a_module_that_does_not_bind_the_name(tmp_pa
     assert (
         "cannot tell whether this decorator is barca's @asset: `from b import *`" in failed["error"]
     )
-    assert failed["error"].endswith("and barca cannot read what it binds")
+    assert failed["error"].endswith(
+        "and barca cannot read what it binds: b.py (line 1) uses `globals`"
+    )
 
 
 # ─── A package's submodules ──────────────────────────────────────────────────
@@ -762,8 +772,15 @@ def test_a_helper_the_module_binds_for_certain_is_as_if_imported_by_name(tmp_pat
         )
         out = proc.stdout.replace(str(root), "") + proc.stderr.replace(str(root), "")
         results.append((proc.returncode, out))
-    assert results[0] == results[1]
     assert "cannot tell whether" not in results[0][1]
+    if name in ("collect", "asset_ref"):
+        # Both are refused as an `inputs=` value that names no step; under the star import
+        # the error says whose the name is, since the file does import it from barca.
+        assert [code for code, _ in results] == [2, 2]
+        assert f"`{name}` here is b.py's, not barca's" in results[0][1]
+        assert f"`{name}` here is" not in results[1][1]
+        return
+    assert results[0] == results[1]
 
 
 def test_the_layouts_of_the_second_review(tmp_path):
@@ -877,8 +894,229 @@ def test_a_module_that_names_sys_modules_is_not_read(tmp_path):
     root = project(tmp_path, {"b.py": b, "a.py": BOTH.format(star="from b import *")})
     assert not python_keeps_barcas_task(root)
     failed = error(run(root, "list", "a.py", "--json", code=2))
-    assert failed["error"].endswith("and barca cannot read what it binds")
+    assert failed["error"].endswith(
+        "and barca cannot read what it binds: b.py (line 3) uses `sys.modules`"
+    )
     assert "`sys.modules`" in failed["remediation"]
+
+
+# `b.py`, and what the error names in it. Every construct that keeps a module from being
+# read: the remediation lists them all.
+REFUSED_FOR = {
+    "globals": ("VALUE = 3\nglobals()['x'] = 1\n", "(line 2) uses `globals`"),
+    "locals": ("VALUE = 3\nlocals()['x'] = 1\n", "(line 2) uses `locals`"),
+    "vars": ("VALUE = 3\nvars()['x'] = 1\n", "(line 2) uses `vars`"),
+    "exec": ("exec('x = 1')\n", "(line 1) uses `exec`"),
+    "eval": ("VALUE = eval('3')\n", "(line 1) uses `eval`"),
+    "builtins.eval": (
+        "import builtins\n\nV = builtins.eval('3')\n",
+        "(line 3) uses `builtins.eval`",
+    ),
+    "setattr": ("import b\n\nsetattr(b, 'x', 1)\n", "(line 3) uses `setattr`"),
+    "delattr": ("import b\n\n\ndef f():\n    delattr(b, 'x')\n", "(line 5) uses `delattr`"),
+    "__dict__ of an object": (
+        "class Row:\n    def fields(self):\n        return self.__dict__\n",
+        "(line 3) uses `self.__dict__`",
+    ),
+    "__builtins__": ("NAMES = __builtins__\n", "(line 1) uses `__builtins__`"),
+    'the string "__all__"': ("NAME = '__all__'\n", '(line 1) uses the string `"__all__"`'),
+    "sys.modules under an alias": (
+        "import sys as s\n\nme = s.modules[__name__]\n",
+        "(line 3) uses `s.modules`",
+    ),
+    "from sys import modules": ("from sys import modules\n", "(line 1) uses `sys.modules`"),
+    "an imported exec": ("from builtins import exec\n", "(line 1) uses `exec`"),
+    "a literal __all__ beside reflection": (
+        "__all__ = ['VALUE']\nVALUE = 3\nvars()['x'] = 1\n",
+        "(line 3) uses `vars`",
+    ),
+}
+
+
+@pytest.mark.parametrize("construct", REFUSED_FOR)
+def test_a_module_that_is_not_read_is_named_with_the_construct_and_its_line(tmp_path, construct):
+    """The error listed `globals()`, `exec`, `setattr`, `sys.modules` and a star import
+    whatever the module had, and gave no line in it."""
+    b, named = REFUSED_FOR[construct]
+    root = project(tmp_path, {"b.py": b, "a.py": OWN.format(star="from b import *")})
+    failed = error(run(root, "list", "a.py", "--json", code=2))
+    assert failed["error"] == (
+        "Parse error: a.py:own (line 5): cannot tell whether this decorator is barca's "
+        "@asset: `from b import *` (line 2) comes after the import from barca and may bind "
+        f"the name again, and barca cannot read what it binds: b.py {named}"
+    )
+    for listed in (
+        "a star import of its own",
+        "`globals`",
+        "`locals`",
+        "`vars`",
+        "`exec`",
+        "`eval`",
+        "`setattr`",
+        "`delattr`",
+        "`__dict__`",
+        "`__builtins__`",
+        "`sys.modules`",
+        'the string `"__all__"`',
+    ):
+        assert listed in failed["remediation"], listed
+    assert "Move the star import above the import from barca" in failed["remediation"]
+
+
+# A method that shares a name with the builtin `eval` or with `sys.modules` is neither.
+METHODS = {
+    "model.eval()": "def score(model):\n    model.eval()\n    return model\n",
+    "model.modules()": "def layers(model):\n    return list(model.modules())\n",
+    "an attribute named modules": "import torch\n\nKINDS = torch.nn.modules\nALL = torch.modules\n",
+    "model.eval() beside a literal __all__": (
+        "__all__ = ['score']\n\n\ndef score(model):\n    model.eval()\n    return model\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_a_method_named_like_eval_or_modules_does_not_keep_a_module_from_being_read(
+    tmp_path, method
+):
+    """These were the error, with causes listed that the module did not have."""
+    root = project(tmp_path, {"b.py": METHODS[method], "a.py": BOTH.format(star="from b import *")})
+    assert sorted(ids(root, "a.py")) == BOTH_IDS
+
+
+# ─── A file with no import from barca of its own ─────────────────────────────
+
+NO_IMPORT = (
+    "from common import *\n\n\n@asset\ndef one():\n    return 1\n\n\n"
+    '@asset(partitions={"k": partitions(["x", "y"])})\ndef two(k):\n    return k\n'
+)
+VIA_MODULE = (
+    "from common import *\n\n\n@barca.asset\ndef one():\n    return 1\n\n\n"
+    "@barca.asset\ndef two():\n    return 2\n"
+)
+# `common.py` and `a.py`.
+THROUGH_A_STAR_IMPORT = {
+    "the names": ("from barca import asset, partitions\n", NO_IMPORT),
+    "a literal __all__": (
+        '__all__ = ["asset", "partitions"]\nfrom barca import asset, partitions\n',
+        NO_IMPORT,
+    ),
+    "the module": ("import barca\n", VIA_MODULE),
+}
+
+
+@pytest.mark.parametrize("layout", THROUGH_A_STAR_IMPORT)
+def test_a_file_gets_barcas_names_through_a_readable_star_import(tmp_path, layout):
+    """`a.py` has no import from barca: the star-imported module passes barca's names on,
+    as in Python, and the decorated functions are nodes. Up to 0.63.5 such a file listed
+    no nodes, so they appear on upgrade."""
+    common, a = THROUGH_A_STAR_IMPORT[layout]
+    root = project(tmp_path, {"common.py": common, "a.py": a})
+    check = "import a, barca; print(getattr(a, 'asset', None) is barca.asset or a.barca is barca)"
+    proc = subprocess.run(
+        [sys.executable, "-c", check], cwd=root, capture_output=True, text=True, timeout=QUICK
+    )
+    assert proc.stdout.strip() == "True", proc.stderr
+    nodes = json.loads(run(root, "status", "a.py", "--json").stdout)["nodes"]
+    assert sorted(node["id"] for node in nodes) == ["a.py:one", "a.py:two"]
+    if a is NO_IMPORT:
+        assert {node["id"]: node["partitioned"] for node in nodes} == {
+            "a.py:one": False,
+            "a.py:two": True,
+        }
+    run(root, "get", "a.py")
+    assert json.loads(run(root, "get", "one", "a.py", "-o", "value").stdout) == 1
+
+
+# `common.py` and `a.py`: Python makes these nodes' decorators barca's; barca lists none.
+NOT_FOLLOWED = {
+    "import barca.api in the module": ("import barca.api\n", VIA_MODULE),
+    "the star import in a try": (
+        "from barca import asset, partitions\n",
+        "try:\n    from common import *\nexcept ImportError:\n    pass\n\n\n"
+        "@asset\ndef one():\n    return 1\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("layout", NOT_FOLLOWED)
+def test_what_a_file_without_an_import_from_barca_does_not_get(tmp_path, layout):
+    """Documented limits, as on 0.63.5: no nodes and no message."""
+    common, a = NOT_FOLLOWED[layout]
+    root = project(tmp_path, {"common.py": common, "a.py": a})
+    assert ids(root, "a.py") == []
+
+
+# `b.py` (or the package `shared`), `a.py`, and what Python makes of the name: barca's
+# (`True`), or the submodule (`False`).
+CERTAIN_IN_PYTHON = {
+    'under if __name__ == "__main__"': (
+        {"b.py": 'LIMIT = 1\nif __name__ == "__main__":\n    task = None\n'},
+        "from barca import asset, task\nfrom b import *\n\n\n@task\ndef job():\n    return 1\n",
+        True,
+        "b.py (line 3) may bind `task` or not",
+    ),
+    "a data directory named like a helper": (
+        {"shared/__init__.py": "LIMIT = 3\n", "shared/partitions/part-0.csv": "k\n"},
+        "from barca import asset, partitions\nfrom shared import *\n\n\n"
+        '@asset(partitions={"k": partitions(["x"])})\ndef two(k):\n    return k\n',
+        True,
+        "`partitions` is also a submodule of that package (shared/partitions)",
+    ),
+    "a package that imports its own sink submodule": (
+        {
+            "shared/__init__.py": "from .sink import write\n",
+            "shared/sink.py": "def write():\n    pass\n",
+        },
+        "from barca import asset, sink\nfrom shared import *\n\n\n"
+        "RESULT = sink\n\n\n@asset\ndef rows():\n    return []\n",
+        False,
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("layout", CERTAIN_IN_PYTHON)
+def test_what_python_is_certain_of_and_barca_reports_as_in_doubt(tmp_path, layout):
+    """Documented limits: Python has one answer for each, and barca exits 2 when a node
+    uses the name."""
+    files, a, kept, named = CERTAIN_IN_PYTHON[layout]
+    name = a.split("import asset, ")[1].split("\n")[0]
+    root = project(tmp_path, {**files, "a.py": a})
+    assert python_keeps(root, name) is kept
+    if named is None:
+        # No node uses the name here; with `@sink(...)` on a node Python fails the import.
+        a = a.replace("RESULT = sink\n\n\n@asset", '@sink("out/")\n@asset')
+        (root / "a.py").write_text(a)
+        named = "`sink` is also a submodule of that package (shared/sink.py)"
+    failed = error(run(root, "list", "a.py", "--json", code=2))
+    assert "cannot tell whether" in failed["error"]
+    assert named in failed["error"]
+
+
+def test_a_collect_the_star_import_made_the_modules_own_says_so(tmp_path):
+    """`def collect` at the top level of `b.py`: the name is `b`'s for certain. The error
+    said the value must name a step and to write `collect(upstream)`, which is what the
+    file has."""
+    a = (
+        "from barca import asset, collect, partitions\nfrom b import *\n\n\n"
+        '@asset(partitions={"k": partitions(["x", "y"])})\ndef per_region(k):\n    return k\n\n\n'
+        '@asset(inputs={"xs": collect(per_region)})\ndef down(xs):\n    return xs\n'
+    )
+    root = project(tmp_path, {"b.py": "def collect(xs):\n    return xs\n", "a.py": a})
+    assert not python_keeps(root, "collect")
+    failed = error(run(root, "list", "a.py", "--json", code=2))
+    assert failed["error"] == (
+        "Parse error: a.py:down (line 10): the inputs= key `xs` must name a step, got "
+        "`collect(per_region)`: `collect` here is b.py's, not barca's, since `from b import *` "
+        "(line 2) comes after the import from barca and b.py binds `collect`"
+    )
+    assert "collect(upstream)" not in failed["remediation"]
+    assert "`from barca import collect`" in failed["remediation"]
+    # What the remediation says to do.
+    (root / "a.py").write_text(
+        a.replace("from b import *\n", "from b import *\nfrom barca import collect\n")
+    )
+    assert sorted(ids(root, "a.py")) == ["a.py:down", "a.py:per_region"]
 
 
 # `b.py` binds `task` to barca's own export, in a way barca does not follow.

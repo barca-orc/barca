@@ -738,3 +738,47 @@ fn a_pipeline_file_imported_by_another_is_not_read_again() {
     assert!(!hashes[0].is_empty());
     assert!(read.is_empty(), "read {read:?}");
 }
+
+/// The submodules of a star-imported package are a directory listing and a lookup per barca
+/// name: read once for the files that share an import path, not once per importing file.
+#[test]
+fn a_star_imported_package_is_read_once_for_the_files_that_share_an_import_path() {
+    const STAR: &str =
+        "from shared import *\nfrom barca import asset\n\n@asset\ndef step():\n    return 1\n";
+    let p = Project::new(&[
+        ("a.py", STAR),
+        ("b.py", STAR),
+        ("c.py", STAR),
+        ("shared/__init__.py", "LIMIT = 3\n"),
+        ("shared/task.py", "X = 1\n"),
+    ]);
+    let sources: Vec<(PathBuf, Rc<str>)> = ["a.py", "b.py", "c.py"]
+        .iter()
+        .map(|rel| (p.root.join(rel), Rc::from(STAR)))
+        .collect();
+    let mut cones = ProjectCones::new(
+        &p.root,
+        sources.iter().map(|(p, s)| (p.as_path(), s.clone())),
+    );
+    let parsed = ruff_python_parser::parse_module(STAR).unwrap();
+    let import = parsed.syntax().body[0].as_import_from_stmt().unwrap();
+    let mut read = Vec::new();
+    for index in 0..sources.len() {
+        let pipeline = cones.pipeline(index);
+        read.push(pipeline.star_exports(import).unwrap());
+        assert_eq!(
+            pipeline.star_exports_read(),
+            1,
+            "file {index} read it again"
+        );
+    }
+    // Each file gets the same answer, the submodule included.
+    assert!(read[0].maybe.iter().any(|(name, _)| name == "task"));
+    assert_eq!(read[0], read[1]);
+    assert_eq!(read[0], read[2]);
+    // The paths looked up are among those the graph was read from, so a server notices
+    // `shared/asset.py` appearing.
+    let probed = cones.paths_probed();
+    let root = p.root.canonicalize().unwrap();
+    assert!(probed.contains(&root.join("shared/asset.py")), "{probed:?}");
+}

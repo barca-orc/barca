@@ -103,6 +103,13 @@ pub fn extract_nodes(source: &str, file_path: &str) -> Result<Vec<ExtractedNode>
     Ok(nodes)
 }
 
+/// What a module must be for barca to read the names its star import binds; the manual
+/// (`assets.md`) has the same list.
+const STAR_READABLE: &str = "either never mentions `__all__` or sets it once to a literal list, and \
+     that uses none of: a star import of its own (other than `from barca import *`), \
+     `globals`, `locals`, `vars`, `exec`, `eval`, `setattr`, `delattr`, `__dict__`, \
+     `__builtins__`, `sys.modules`, the string `\"__all__\"`";
+
 /// The error for a barca name a star import may have bound again
 /// ([`crate::decorator_args::BarcaNames::shadowed_by_star`]): the line of the use, the star
 /// import's line and what in the star-imported module leaves the name in doubt, with the fix.
@@ -125,7 +132,7 @@ fn star_doubt(
     let (export, name) = (shadowed.export, &shadowed.name);
     let star_line = line_of(star);
     let decorator = matches!(export, "asset" | "sensor" | "task");
-    let what = if decorator {
+    let what_is = if decorator {
         format!("this decorator is barca's @{export}")
     } else if name == "barca" {
         format!("`barca.{export}` here is barca's")
@@ -154,21 +161,34 @@ fn star_doubt(
     let (message, fix) = match &shadowed.doubt {
         StarDoubt::Unreadable => (
             format!(
-                "cannot tell whether {what}: `{written}` \
+                "cannot tell whether {what_is}: `{written}` \
                  (line {star_line}) comes after the import from barca and may bind the \
                  name again, and barca cannot read what it binds"
             ),
-            "barca reads a star import without running it only from a project module \
-             that either never mentions `__all__` or sets it once to a literal list, \
-             and that uses no star import, `globals()`, `exec`, `setattr` or `sys.modules` \
-             itself. \
-             Move the star import above the import from barca, or import the names \
-             you use from it by name. See `barca docs assets`."
-                .to_string(),
+            format!(
+                "barca reads a star import without running it only from a module of the \
+                 project (not an installed or missing one) that {STAR_READABLE}. \
+                 Move the star import above the import from barca, or import the names \
+                 you use from it by name. See `barca docs assets`."
+            ),
+        ),
+        StarDoubt::Refused { file, what, line } => (
+            format!(
+                "cannot tell whether {what_is}: `{written}` \
+                 (line {star_line}) comes after the import from barca and may bind the \
+                 name again, and barca cannot read what it binds: {file} (line {line}) \
+                 uses {what}"
+            ),
+            format!(
+                "barca reads a star import without running it only from a module that \
+                 {STAR_READABLE}. \
+                 Move the star import above the import from barca, or import the names \
+                 you use from it by name. See `barca docs assets`."
+            ),
         ),
         StarDoubt::SyntaxError { file, problem } => (
             format!(
-                "cannot tell whether {what}: `{written}` \
+                "cannot tell whether {what_is}: `{written}` \
                  (line {star_line}) comes after the import from barca and may bind the \
                  name again, and barca cannot read what it binds: {file} has a syntax \
                  error ({problem})"
@@ -180,7 +200,7 @@ fn star_doubt(
         ),
         StarDoubt::MayBind { file, at } => (
             format!(
-                "cannot tell whether {what}: `{written}` \
+                "cannot tell whether {what_is}: `{written}` \
                  (line {star_line}) comes after the import from barca, and {}",
                 match at {
                     MayBind::Line(line) => format!(
@@ -201,7 +221,7 @@ fn star_doubt(
         ),
         StarDoubt::MayNotRun { file } => (
             format!(
-                "cannot tell whether {what}: `{written}` \
+                "cannot tell whether {what_is}: `{written}` \
                  (line {star_line}) comes after the import from barca inside a block \
                  that may not run, and {file} binds `{name}`"
             ),
@@ -858,6 +878,32 @@ fn extract_inputs(
             ));
         };
         let Some((upstream, collected)) = input_reference(&item.value, names) else {
+            // `collect(x)` where a star import made `collect` its module's own: the usual
+            // remediation would say to write what is written.
+            if let Expr::Call(call) = &item.value
+                && let Some((export @ ("collect" | "asset_ref"), star, module)) =
+                    names.barca.taken_by_star(&call.func)
+            {
+                let at = star.min(source.len());
+                let written = source[at..].lines().next().unwrap_or("").trim();
+                let line = source[..at].matches('\n').count() + 1;
+                return Err((
+                    item.value.range().start().to_usize(),
+                    format!(
+                        "the inputs= key `{param_name}` must name a step, got `{}`: \
+                         `{export}` here is {module}'s, not barca's, since `{written}` \
+                         (line {line}) comes after the import from barca and {module} \
+                         binds `{export}`",
+                        snippet(source, &item.value)
+                    ),
+                    format!(
+                        "Import the name from barca again below the star import (`from \
+                         barca import {export}`), or under another name (`from barca \
+                         import {export} as barca_{export}`) and use that. See `barca docs \
+                         assets`."
+                    ),
+                ));
+            }
             // A `collect` or `asset_ref` that is not barca's names no step either: refused
             // like any other value (before #665 it read as a step named `collect`).
             return Err((
