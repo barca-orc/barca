@@ -311,10 +311,12 @@ Limits, stated plainly:
   submitted up to a quarter of a second before the cancel: 20 times of 50 (measured in
   0.64.0). A run that has the step next in its queue does count, with or without capacity or
   a free worker for it (up to 0.64.1 a run whose step waited for the shared `--capacity`,
-  or for its own capacity or a worker, did not). One case of it is left: a run
-  that had the step next in its queue before the other run started it, and has waited for
-  capacity since, looks again only when the capacity changes, and does not count until then.
-  That case was not reproduced.
+  or for its own capacity or a worker, did not). Two cases of it are left, neither
+  reproduced. A run whose shared step stands behind a step of its own that cannot start yet
+  (no capacity or worker for it) does not count until that step starts: only the step next
+  in the queue is looked up. And a run that had the step next in its queue before the other
+  run started it, and has waited for capacity since, looks again only when capacity is
+  released or the line moves, and does not count until then.
 - **`parallel()`.** A step that called `parallel()` and is waiting for its branches is not
   kept: the waiting run executes it from the start. Its worker is stopped only when the
   cancelled run ends, so if the cancelled run also keeps another step, a run that wants the

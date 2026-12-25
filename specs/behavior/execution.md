@@ -764,8 +764,9 @@ up to 0.64.1, when a step was looked up only as it was leased; it now waits for 
 (above; [shared steps](../../python/tests/test_serve_shared_steps.py), a run that had no
 capacity for the step). What is left of that: a run whose step was at the head of its queue
 before the owner claimed it, and has waited for capacity since, looks again only when it is
-woken (a change of the shared capacity, or an event of its own), and is not a waiter until
-then; not reproduced. A step stopped in `parallel()` when its run is
+woken (capacity released or the line moving, or an event of its own), and is not a waiter
+until then; and a run whose shared step is behind a head step of its own that cannot start is
+not a waiter until that step starts. Neither was reproduced. A step stopped in `parallel()` when its run is
 cancelled is not kept, since its branches would have to start: the waiting run executes it
 from the start, and when the cancelled run keeps another step, only once that one has ended
 (its claim ends with the pool, above). A worker that was handed several steps in one batch and holds a waited one

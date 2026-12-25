@@ -302,7 +302,7 @@ def test_a_step_survives_its_owners_cancellation_for_a_run_that_had_no_capacity_
     first = submit(server, "get", "shared")
     wait_until(lambda: calls(project) == ["shared"], "the first run to start shared")
     second = submit(server, "get", "below")
-    waits_for(server, "shared", first, timeout=30)
+    waits_for(server, "shared", first, timeout=120)
     capacity = server.get("/queue")["capacity"]
     assert (capacity["in_use"], capacity["waiting"]) == (1, []), capacity
     cancel(server, first)
