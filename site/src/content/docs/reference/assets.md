@@ -859,8 +859,8 @@ its run reserves for it).
 - A default above the budget counts as the whole budget, like an estimate above it: steps with
   no estimate then run one at a time, rather than never.
 - A sensor that is not counted against the capacity reserves nothing, as without the default.
-- Every key of a batched call and every `parallel()` branch with no estimate reserves the
-  default, once per call and once per branch.
+- Not tested yet: how a batched call and a `parallel()` branch with no estimate are counted
+  under the default.
 - When such a step waits, the run says:
   `[barca] mem_a waits for memory: no estimate, the default 6 GB, 6 GB of the 10 GB memory budget in use`.
 - `barca get pipeline.py --dry-run --json` has `memory_default` (bytes; absent when not set)
