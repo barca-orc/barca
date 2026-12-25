@@ -29,9 +29,51 @@ project to anchor it.
 ## What a walk finds
 
 With no file arguments, barca walks the whole root. A directory argument walks that directory.
-A walk keeps a `.py` file only if a line starts with `from barca` or `import barca`; helper
-modules, notebooks exported to `.py` and scratch scripts are never parsed as pipelines (they
-are still read when a step imports them, for cache hashing).
+A walk keeps a `.py` file only if a line starts with `from barca` or `import barca`, or if the
+file star-imports a project module with such a line (`from common import *`, where `common.py`
+has `from barca import asset`), directly or through that module's own star imports, and has
+something that can be barca's: a line that starts with `@` (a decorator) or the word `group`.
+Such a file gets barca's names through the star import, so the walk reads it as it is read
+when named: its nodes are listed, or an error says why barca cannot tell what the star import
+binds ([Assets, Sensors and Inputs](/reference/assets/)). The modules are found without importing anything, on the import
+path a step of the file would have. Helper modules, notebooks exported to `.py` and scratch
+scripts are never parsed as pipelines (they are still read when a step imports them, for
+cache hashing).
+
+Both tests read the text of the file and parse nothing. A star import is found at the start
+of a line, after a `;` or a `:` (`import os; from common import *`, `try: from common import
+*`), written with tabs, continued with a backslash (`from common \` / `import *`) and after
+a byte order mark; a byte order mark before a first line `from barca import asset` is not
+part of the line either. Text of that shape inside a string or a comment counts too: such a
+file is read and has no nodes.
+
+A walk does not read:
+
+- a file whose star imports reach only modules that are not the project's (installed,
+  missing) or project modules without such a line;
+- a file that reaches such a module and has no decorator line and no `group`: a settings
+  module that star-imports another, the modules in the middle of a chain. (A `group(...)`
+  declared under another name, `from barca import group as g` in the star-imported module,
+  in a file with no decorator is the one thing this leaves out.)
+
+Its decorated functions are not listed and nothing is reported. Name the file on the command
+line, or give it an import line of its own.
+
+A file kept for its star import is read like any other, and one file that cannot be read
+fails the command (exit 2, no nodes printed; a server reports it in `load_errors` and keeps
+the rest). That includes layouts a walk passed over up to 0.63.9, each with its example and
+its fix in [Assets, Sensors and Inputs](/reference/assets/): a chain of star imports two or more deep (`leaf.py`: `from m1
+import *`, `m1.py`: `from m0 import *`, `m0.py`: `from barca import asset`; also `from pkg
+import *` where `pkg/__init__.py` has `from .common import *`), a sibling module in a
+directory that is not a package (`jobs/use.py`: `from common import *` with `jobs/common.py`
+a pipeline file), a syntax error in the file, and a file that is not a pipeline whose bare
+`@task` only a star import of a project module barca does not read can bind. To pass over
+such a file again, exclude it:
+
+```toml
+[discovery]
+exclude = ["leaf.py", "jobs/use.py"]
+```
 
 A walk skips:
 
@@ -79,7 +121,9 @@ once. If a file changed during the second load too, or during the load before th
 the request is answered with the graph it has, which may be the one from before the last
 change. Nothing keeps such a graph: the next request loads again, on every route, and the
 scheduler reads its jobs again every five seconds until a load ends with its files as it
-found them. With `--watch`, the watcher loads again once such files have been quiet for a
+found them. A read of the jobs that fails changes nothing: the scheduler keeps the jobs it
+has, prints `[barca] scheduler load failed: ...` once for as long as the failure stays the
+same, and reads again every five seconds until a load succeeds. With `--watch`, the watcher loads again once such files have been quiet for a
 moment, and after one second when they are not: while a file keeps changing it loads, waits
 a second and loads again, so a change to another file shows on `GET /health` after about two
 loads and that second (`graph_stale` stays `true` until the files are still). Files that are
@@ -108,12 +152,43 @@ they are; what is late is the watcher's own reload, and with it the schedule and
   all by a server: an input or a group member that leads there is reported as not loaded.
 - A directory the graph is read from that is a symlink, pointed at another directory later,
   is not noticed. Edits to the files behind the link are.
-- On macOS each watched directory holds one open file descriptor for itself and one for each
-  directory above it. At a low descriptor limit (`ulimit -n 256`, the default for a process
-  started by launchd) the watcher stops watching some directories without a message, and
-  with a few dozen followed directories many levels deep the server exits on a signal after
-  its first load with nothing on stderr (issue #1380). Raise the limit (`ulimit -n 4096`)
-  before starting the server.
+- On macOS each watched directory holds one open file descriptor for itself, one for each
+  directory above it and two more: 17 for a directory 14 levels below `/` (measured on
+  macOS 26). A process started by launchd may open 256 files (soft limit; the hard limit
+  is usually unlimited there). When `--watch` starts on macOS the server raises its own
+  soft limit to the hard limit, and to 8192 at most, and says so:
+  `[barca] watch: open file limit raised from 256 to 8192`. macOS itself then adds 2304 to
+  the soft limit of a process when it starts its first file-event stream, up to the hard
+  limit, whatever the limit was: such a server ends at 10496, and one started at 20000 at
+  22304. The workers the server starts inherit that limit (through 0.63.9 they inherited
+  2560 under `--watch`, and 256 without it).
+  Watching uses at most half the limit, and no more than leaves 32 descriptors free beside
+  what else is open. The directories that do not fit are not watched: the directories of
+  the files the server was started with come first, then the others in the order of their
+  paths. One line on stderr says how many are not watched, names three of them and gives
+  the reason; it is printed again only when the directories that are not watched change,
+  and `[barca] watch: every directory is watched again` when none is left:
+
+  ```
+  [barca] watch: 25 of 32 directories are not watched: h14, h15, h16 and 22 more (open file limit 256: raise it with `ulimit -n` before starting the server). Edits there are seen on the next request.
+  ```
+
+  That is what a server prints whose hard limit is 256 too (`ulimit -n 256`), with 30
+  followed directories 14 levels deep: 7 of 32 directories watched, 144 descriptors open.
+  0.63.9 exited there on SIGSEGV or SIGBUS after its first load with nothing on stderr
+  (issue #1380): asked for more descriptors than the process may open, macOS makes no event
+  stream, and the file-watching library (notify 9.0.0 and 9.0.1) then frees the stream's
+  memory twice. The server counts the descriptors and does not ask. A stream that macOS
+  refuses for another reason would still end the server that way.
+- On Linux a watch costs no descriptor, and the limits are the kernel's on inotify. At the
+  limit on watches (`fs.inotify.max_user_watches`) the directories the kernel refuses are
+  not watched and the same line names them, with
+  `(the system's limit on watches is reached: raise fs.inotify.max_user_watches)`; which
+  ones they are depends on the order they were first watched in. At the limit on instances
+  (`fs.inotify.max_user_instances`) no watcher can be made: the server prints
+  `[barca] watch disabled: Too many open files (os error 24) ...` and runs as it does
+  without `--watch`. Both seen with the limits lowered to 12 watches and to 0 instances;
+  before, a refused directory was dropped without a message.
 
 A walk finding no file importing barca remains an error (exit 2).
 

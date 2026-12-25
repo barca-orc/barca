@@ -73,11 +73,18 @@ pub(super) struct Steps {
     pub(super) awaiting: HashMap<ItemId, JoinHandle<()>>,
     /// Steps another run finished for this one, by display id: cache hits, not executed here.
     pub(super) from_others: Vec<String>,
+    /// For a cancelled run: each task that waits for a worker the run stopped to be gone and
+    /// then releases the claims on what the worker had leased ([`EngineLoop::keep_wanted`]).
+    pub(super) releasing: Vec<JoinHandle<()>>,
 }
 
 impl Drop for Steps {
     fn drop(&mut self) {
         for (_, task) in self.awaiting.drain() {
+            task.abort();
+        }
+        // The workers are gone: what these would release, `leave_steps` releases.
+        for task in self.releasing.drain(..) {
             task.abort();
         }
         self.host.leave_steps(&self.run_id);
@@ -281,6 +288,73 @@ impl EngineLoop {
             }
             keep
         });
+    }
+
+    /// The run waits for no other run's step any more (it was cancelled): the waits are
+    /// dropped, so the runs that own those steps no longer count this run among their waiters.
+    pub(super) fn stop_waiting(&mut self) {
+        if let Some(steps) = self.steps.as_mut() {
+            for (_, task) in steps.awaiting.drain() {
+                task.abort();
+            }
+        }
+    }
+
+    /// For a cancelled run ([`Self::run_wanted`]): stop every worker that holds no step
+    /// another run is waiting for, and return the display ids of the steps that are waited
+    /// for, sorted. A worker that holds one keeps what else it has leased (a batch is sent
+    /// whole). A step stopped in `parallel()` is not kept: its branches would have to start.
+    ///
+    /// The claim on a stopped worker's step is released when the worker is gone
+    /// ([`crate::runtime::Runtime::stop`]), not here: released here, a run that came for the
+    /// step would start it while this run's attempt is still being stopped. Released then, and
+    /// not when the pool is shut down, another run can execute the step while this run still
+    /// keeps a different one going. The claim of a step stopped in `parallel()` does stay
+    /// until the pool is shut down: its worker is not stopped before that.
+    pub(super) fn keep_wanted(&mut self, coord: &Coordinator) -> Vec<String> {
+        let Some(steps) = self.steps.as_mut() else {
+            return Vec::new();
+        };
+        let mut kept = Vec::new();
+        let mut stop = Vec::new();
+        for (worker, handle) in &self.workers {
+            let before = kept.len();
+            for &id in &handle.leases {
+                if let Some(key) = share_key(coord.item(id))
+                    && steps.held.contains(&key)
+                    && steps.host.step_wanted(&steps.run_id, &key)
+                {
+                    kept.push(key.0);
+                }
+            }
+            if kept.len() == before {
+                stop.push(*worker);
+            }
+        }
+        steps.releasing.retain(|task| !task.is_finished());
+        for worker in stop {
+            let handle = self.workers.remove(&worker).expect("listed above");
+            let claimed: Vec<crate::run_host::StepKey> = handle
+                .leases
+                .iter()
+                .filter_map(|&id| share_key(coord.item(id)))
+                .filter(|key| steps.held.remove(key))
+                .collect();
+            let gone = self.runtimes.get(worker.runtime).stop(worker.id);
+            if claimed.is_empty() {
+                continue;
+            }
+            let host = steps.host.clone();
+            let run_id = steps.run_id.clone();
+            steps.releasing.push(tokio::spawn(async move {
+                gone.await;
+                for key in &claimed {
+                    host.release_step(&run_id, key);
+                }
+            }));
+        }
+        kept.sort();
+        kept
     }
 
     /// What the head of the ready queue asks of the shared capacity: its weight and, under a
