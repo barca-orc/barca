@@ -8,4 +8,9 @@ export type RunScope = { command: string, targets: Array<string>, files: Array<s
 /**
  * Canonical JSON accepted by the partition selector; absent means all keys.
  */
-partition: string | null, batch: Array<string>, pin_manual: boolean, hold_paused: boolean, allow_paused_targets: boolean, tick: string | null, values: boolean, timeout: number | null, queue: string, };
+partition: string | null,
+/**
+ * `--with-upstream` (`with_upstream` of `POST /runs`): the run could execute steps
+ * outside `partition` that its selected keys read whole. Absent when it could not.
+ */
+with_upstream?: boolean, batch: Array<string>, pin_manual: boolean, hold_paused: boolean, allow_paused_targets: boolean, tick: string | null, values: boolean, timeout: number | null, queue: string, };

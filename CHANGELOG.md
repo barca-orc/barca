@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **`--with-upstream` works on a barca server (#1390).** `barca get <target> --partition k=a --with-upstream --server` (and `run`, a configured server, the project's own `barca serve`, `barca.get(..., with_upstream=True, server=...)`) was a usage error on the client: a request did not carry the flag, so on a server a target below a fan-in could be computed for some keys only when everything it reads whole was already cached there. The request now carries it (`with_upstream` in the body of `POST /runs`, experimental), and the server applies the local rule from its own cache: without the flag, steps outside the selection must be cache hits or the command is the same usage error (exit 2) with the same count; with it they run; when they are all cached no flag is needed; `partition_selection.upstream_nodes` is in the result. `--dry-run --server` makes the same check. The flag stays with a run that waits in the server's queue, over a restart of the server, and with a replay of the run (`POST /runs/{run_id}/replay`; the recorded `scope` has `with_upstream`). `with_upstream` without `partition` or without a target is `400`, as the CLI refuses the flag. A server says it takes the flag in `capabilities.with_upstream` of `GET /health`; a server that does not (0.64.0 and earlier) is refused on the client with a usage error before anything is sent, instead of running without it. A client without the flag sends the request an older server knows. Scheduled runs are unchanged: a schedule has no key selection, so none carries the flag. `barca docs partitions`, "Selecting keys".
+
 ## 0.64.0 (2026-12-25)
 
 ### Features

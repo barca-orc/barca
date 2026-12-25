@@ -317,8 +317,10 @@ def get(
     with a selected dimension computes only those keys, and a ``collect()`` fan-in over
     them is skipped. It works without a target too (``get("pipeline.py", partition=...)``).
     A target below a fan-in reads it whole: the fan-in and every key of what it collects
-    must be cached, or ``with_upstream=True`` (``--with-upstream``, experimental, not sent to
-    a server) lets the run compute them before the selected keys. ``with_upstream`` needs a
+    must be cached, or ``with_upstream=True`` (``--with-upstream``, experimental) lets the
+    run compute them before the selected keys; with ``server=`` the server applies it, and one
+    that does not take it (0.64.0 and earlier) raises :class:`BarcaError` (``kind ==
+    "usage"``). ``with_upstream`` needs a
     target: with a file only it raises :class:`BarcaError` (``kind == "usage"``).
     Without ``partition``, a target of more than 1000 keys raises :class:`BarcaError`: a
     run lists only the keys it computed then, so select the keys to read.

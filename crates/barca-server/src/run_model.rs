@@ -96,7 +96,7 @@ pub(crate) struct RunSpec {
     pub trigger: Trigger,
     /// `get -o value`: the outcome's `final_output` holds values, not pointers.
     pub values: bool,
-    /// `get --partition`.
+    /// `--partition`, with `--with-upstream` on it (`with_upstream` of `POST /runs`).
     pub partition: Option<barca_service::selection::PartitionSelection>,
     /// `--batch` (RFC-0013), each as the flag takes it.
     pub batch: Vec<String>,
@@ -137,6 +137,7 @@ impl RunSpec {
             refresh_all,
             cascade,
             partition: self.partition.as_ref().map(|p| p.to_json().to_string()),
+            with_upstream: self.partition.as_ref().is_some_and(|p| p.with_upstream),
             batch: self.batch.clone(),
             pin_manual: self.rules.pin_manual,
             hold_paused: self.rules.hold_paused,

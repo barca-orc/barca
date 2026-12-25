@@ -344,6 +344,44 @@ mod tests {
         assert_eq!(back.partition, spec.partition);
     }
 
+    /// `with_upstream` (#1390) is on the row of a run that waits, so the run a restarted
+    /// server starts from it may still execute steps outside the selection. A row without
+    /// the field (written before it, or by a run without the flag) reads back without it.
+    #[test]
+    fn a_queued_run_keeps_with_upstream_and_an_older_row_has_none() {
+        let selection = |with_upstream: bool| {
+            let mut selection = barca_service::selection::PartitionSelection::parse("k=a").unwrap();
+            selection.with_upstream = with_upstream;
+            Some(selection)
+        };
+        let spec = |with_upstream: bool| RunSpec {
+            partition: selection(with_upstream),
+            ..RunSpec::api(
+                RunCommand::Get,
+                vec!["share".into()],
+                vec!["p.py:share".into()],
+            )
+        };
+        let row = store(&spec(true), 1.0, None);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&row).unwrap()["with_upstream"],
+            true
+        );
+        let (back, _) = load(&row).unwrap();
+        assert_eq!(back.partition, selection(true));
+        assert!(back.scope(&[]).with_upstream);
+
+        let row = store(&spec(false), 1.0, None);
+        assert!(!row.contains("with_upstream"), "{row}");
+        let (back, _) = load(&row).unwrap();
+        assert_eq!(back.partition, selection(false));
+        assert!(
+            !serde_json::to_string(&back.scope(&[]))
+                .unwrap()
+                .contains("with_upstream")
+        );
+    }
+
     #[test]
     fn a_stored_run_reads_back_as_it_was_accepted() {
         let mut selection = BTreeMap::new();

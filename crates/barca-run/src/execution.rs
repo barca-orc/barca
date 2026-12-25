@@ -213,6 +213,7 @@ impl ExecuteRequest<'_> {
             refresh_all,
             cascade,
             partition: self.partition.as_ref().map(|p| p.to_json().to_string()),
+            with_upstream: self.partition.as_ref().is_some_and(|p| p.with_upstream),
             batch: self.options.batch.to_flags(),
             pin_manual: self.rules.pin_manual,
             hold_paused: self.rules.hold_paused,

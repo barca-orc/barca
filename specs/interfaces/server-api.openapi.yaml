@@ -5039,6 +5039,11 @@ components:
               description: The largest body, in bytes, POST /ledger/runs and POST /ledger/lookup read. A server
                 that reports it accepts a run in several requests (partial in LedgerPost); a server
                 without it (0.63 and earlier) records the first request of a run as the whole run.
+            with_upstream:
+              type: boolean
+              const: true
+              description: POST /runs takes with_upstream. Absent from a server that does not (0.64.0 and
+                earlier); a client given --with-upstream sends no run to such a server. Experimental.
         started_at:
           type: string
           description: When this server process started, RFC 3339 UTC with milliseconds.
@@ -6485,8 +6490,8 @@ components:
           type: array
           description: The nodes computed over their whole domain because the selected keys of a
             target read them (a fan-in above the target, what it collects). Absent when there
-            are none. A request cannot ask for them to be run (--with-upstream is not part of
-            RunRequest), so on a server they are cache hits or the request is a usage error.
+            are none. Their steps outside the selection are cache hits, or run when the request
+            has with_upstream; otherwise the request is a usage error that counts them.
           items:
             type: string
     CacheReport:
@@ -9148,6 +9153,15 @@ components:
           description: --partition of get or run, as the flag takes it (region=emea,amer, or a JSON object
             for compound keys, or a JSON array of exact key objects). It narrows every partitioned node of the run with a named dimension;
             400 when it does not parse.
+        with_upstream:
+          type: boolean
+          description: --with-upstream of get or run, with partition and a target. The run may also execute
+            the steps outside the selection that the selected keys read whole (a fan-in above the
+            target, every key of what it collects). Without it those steps must be cache hits, or
+            the run fails with a usage error that counts them (a dry run answers 400 with it). 400
+            without partition or without a target. Kept with a queued run, over a restart, and by
+            a replay. A server that takes it reports capabilities.with_upstream in GET /health; an
+            older one answers 400 to a body with this field. Experimental.
         allow_paused:
           type: boolean
           description: --allow-paused. Run a target that is paused (POST /pauses); without it a request
@@ -9633,6 +9647,7 @@ components:
         refresh_all: {type: boolean}
         cascade: {type: boolean}
         partition: {type: [string, 'null'], description: Canonical JSON partition selection}
+        with_upstream: {type: boolean, description: with_upstream of the request; absent when false}
         batch: {type: array, items: {type: string}}
         pin_manual: {type: boolean}
         hold_paused: {type: boolean}

@@ -113,6 +113,15 @@ pub struct RunRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub partition: Option<String>,
+    /// `--with-upstream` of `get` or `run`, with `partition` and a target: the run may also
+    /// execute the steps outside the selection that the selected keys read whole (a fan-in
+    /// above the target, every key of what it collects). Without it those steps must be cache
+    /// hits, or the run is refused with a usage error that counts them. A server that takes
+    /// it says so in `capabilities.with_upstream` of `GET /health`; one that does not
+    /// refuses a body with this field (`400`). Experimental.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+    pub with_upstream: bool,
     /// `--batch` of `get` or `run` (RFC-0013), each as the flag takes it: `"all"`, `"none"`,
     /// `"20"`, or `"scored=all"` for one node. Experimental.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -158,6 +167,7 @@ impl RunRequest {
             agent: false,
             values: false,
             partition: None,
+            with_upstream: false,
             batch: Vec::new(),
             allow_paused: false,
             queue: QueuePlace::Next,
@@ -192,14 +202,38 @@ impl RunRequest {
         }
     }
 
-    /// `partition`, parsed as `--partition` is.
+    /// `partition`, parsed as `--partition` is, with `with_upstream` on it. `with_upstream`
+    /// without `partition`, or without a target, is refused as the CLI refuses the flag: it
+    /// would be ignored.
     pub fn partition_selection(
         &self,
     ) -> Result<Option<crate::selection::PartitionSelection>, String> {
-        self.partition
+        let selection = self
+            .partition
             .as_deref()
             .map(crate::selection::PartitionSelection::parse)
-            .transpose()
+            .transpose()?;
+        if !self.with_upstream {
+            return Ok(selection);
+        }
+        let Some(mut selection) = selection else {
+            return Err(
+                "`with_upstream` needs `partition`: it applies to a selection of keys
+Send                  the keys to compute in `partition`, or leave `with_upstream` out."
+                    .into(),
+            );
+        };
+        if self.targets.is_empty() {
+            // With no target the selection skips fan-ins instead of computing them.
+            return Err(
+                "`with_upstream` needs a target: with no target, `partition` skips a fan-in \
+                 and the nodes below it instead of computing them\nName the node whose \
+                 selected keys to compute in `targets`, or leave `with_upstream` out."
+                    .into(),
+            );
+        }
+        selection.with_upstream = true;
+        Ok(Some(selection))
     }
 }
 
@@ -775,6 +809,45 @@ mod metadata_envelope_tests;
 mod tests {
     use super::*;
     use crate::results::TargetOutcome;
+
+    /// `with_upstream` is additive on the wire (#1390): a request without the flag is the
+    /// body a server before the field accepts (it refuses unknown fields), and a body
+    /// without the field reads as a request without the flag.
+    #[test]
+    fn with_upstream_is_absent_from_a_request_without_it_and_on_the_selection_with_it() {
+        let mut request = RunRequest::get(&["share"]);
+        request.partition = Some("k=a".into());
+        let body = serde_json::to_value(&request).unwrap();
+        assert!(body.get("with_upstream").is_none(), "{body}");
+        let selection = request.partition_selection().unwrap().unwrap();
+        assert!(!selection.with_upstream);
+
+        request.with_upstream = true;
+        let body = serde_json::to_value(&request).unwrap();
+        assert_eq!(body["with_upstream"], true);
+        let back: RunRequest = serde_json::from_value(body).unwrap();
+        assert!(back.partition_selection().unwrap().unwrap().with_upstream);
+        let old: RunRequest =
+            serde_json::from_str(r#"{"command":"get","targets":["share"],"partition":"k=a"}"#)
+                .unwrap();
+        assert!(!old.with_upstream);
+
+        // Where the flag would be ignored it is refused, as the CLI refuses it.
+        request.partition = None;
+        let error = request.partition_selection().unwrap_err();
+        assert!(
+            error.starts_with("`with_upstream` needs `partition`"),
+            "{error}"
+        );
+        let mut request = RunRequest::get(&[]);
+        request.partition = Some("k=a".into());
+        request.with_upstream = true;
+        let error = request.partition_selection().unwrap_err();
+        assert!(
+            error.starts_with("`with_upstream` needs a target"),
+            "{error}"
+        );
+    }
 
     fn result() -> GetResult {
         GetResult {

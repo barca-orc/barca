@@ -23,6 +23,7 @@ fn health_is_the_body_the_route_built_by_hand() {
         capabilities: Capabilities {
             event_resume: 1,
             ledger_post_bytes: 2_097_152,
+            with_upstream: true,
         },
         env: "dev".into(),
         graph_stale: Some(false),
@@ -64,7 +65,7 @@ fn health_is_the_body_the_route_built_by_hand() {
         },
         "version": "0.45.0",
         "api_version": 1,
-        "capabilities": { "event_resume": 1, "ledger_post_bytes": 2_097_152 },
+        "capabilities": { "event_resume": 1, "ledger_post_bytes": 2_097_152, "with_upstream": true },
         "env": "dev",
         "store_uri": null,
         "read_only": false,

@@ -63,7 +63,7 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     ),
     (
         "get --with-upstream",
-        "new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet",
+        "new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server takes it when `capabilities.with_upstream` of its `GET /health` says so",
     ),
     (
         "run --with-upstream",

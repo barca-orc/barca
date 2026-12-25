@@ -26,6 +26,11 @@ pub struct Capabilities {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub ledger_post_bytes: u64,
+    /// `POST /runs` takes `with_upstream` (#1390). Absent from a server that does not (0.64.0
+    /// and earlier), which a client that was given `--with-upstream` refuses to send a run
+    /// to. Experimental.
+    #[serde(default)]
+    pub with_upstream: bool,
 }
 
 /// `cache` of `GET /health`: `.barca/` against its size limit, as last measured.

@@ -158,6 +158,10 @@ struct Stored {
     values: bool,
     #[serde(default)]
     partition: Option<serde_json::Value>,
+    /// `with_upstream` of `POST /runs` (#1390): the run may execute steps outside
+    /// `partition`. Absent when it may not, and in a row written before the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    with_upstream: bool,
     /// `--batch` (RFC-0013).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     batch: Vec<String>,
@@ -225,6 +229,7 @@ pub(crate) fn store(spec: &RunSpec, accepted_at: f64, owner: Option<&str>) -> St
         trigger: spec.trigger.clone(),
         values: spec.values,
         partition: spec.partition.as_ref().map(|p| p.to_json()),
+        with_upstream: spec.partition.as_ref().is_some_and(|p| p.with_upstream),
         batch: spec.batch.clone(),
         pin_manual: spec.rules.pin_manual,
         hold_paused: spec.rules.hold_paused,
@@ -263,7 +268,11 @@ pub(crate) fn load(text: &str) -> Result<(RunSpec, f64), String> {
         partition: stored
             .partition
             .map(|value| barca_service::selection::PartitionSelection::parse(&value.to_string()))
-            .transpose()?,
+            .transpose()?
+            .map(|mut selection| {
+                selection.with_upstream = stored.with_upstream;
+                selection
+            }),
         batch: stored.batch,
         rules: barca_service::freshness::RunRules {
             pin_manual: stored.pin_manual,

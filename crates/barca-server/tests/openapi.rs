@@ -412,6 +412,12 @@ fn spec_matches_router_paths_and_methods_and_all_schemas_compile() {
     assert!(
         request.is_valid(&json!({"command":"get","targets":["a"],"values":true,"partition":"k=a"}))
     );
+    assert!(request.is_valid(
+        &json!({"command":"get","targets":["a"],"partition":"k=a","with_upstream":true})
+    ));
+    assert!(!request.is_valid(
+        &json!({"command":"get","targets":["a"],"partition":"k=a","with_upstream":"yes"})
+    ));
     assert!(request.is_valid(&json!({"command":"run","targets":["task"],"include_manual":true})));
     assert!(!request.is_valid(&json!({"command":"run","include_manual":"yes"})));
     assert!(!request.is_valid(&json!({"command":"sql"})));
@@ -2730,4 +2736,164 @@ async fn replay_request_and_recorded_scope_match_contract() {
     .await;
     assert!(!view["run"]["scope"]["files"].as_array().unwrap().is_empty());
     assert_eq!(view["run"]["scope"]["refresh_all"], false);
+}
+
+/// `with_upstream` of `POST /runs` (#1390): the server decides as a local run does. A target
+/// below a fan-in whose upstream is not cached is refused with the count unless the request
+/// has the flag; the dry run agrees; the recorded scope keeps the flag and a replay runs
+/// with it.
+#[tokio::test]
+async fn with_upstream_is_carried_by_a_run_its_dry_run_its_scope_and_its_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), false);
+    std::fs::write(
+        dir.path().join("pipeline.py"),
+        r#"
+from barca import asset, collect, partitions
+@asset(partitions={"k": partitions(["a", "b", "c"])})
+def base(k: str) -> int:
+    return len(k)
+@asset(inputs={"values": collect(base)})
+def total(values: list) -> int:
+    return sum(values)
+@asset(partitions={"k": partitions(["a", "b", "c"])}, inputs={"b": base, "t": total})
+def share(k: str, b: int, t: int) -> str:
+    return f"{k}: {b} of {t}"
+"#,
+    )
+    .unwrap();
+    let router = app(cfg);
+    let health = checked(&router, "GET", "/health", "/health", 200).await;
+    assert_eq!(health["capabilities"]["with_upstream"], true);
+
+    let select = |with_upstream: bool, dry_run: bool| {
+        let mut body = json!({"command": "get", "targets": ["share"], "partition": "k=a"});
+        if with_upstream {
+            body["with_upstream"] = json!(true);
+        }
+        if dry_run {
+            body["dry_run"] = json!(true);
+        }
+        validate(&contract()["components"]["schemas"]["RunRequest"], &body);
+        body
+    };
+    // The nodes computed whole, by name (the test's files are absolute paths).
+    let upstream = |result: &Value| -> Vec<String> {
+        result["partition_selection"]["upstream_nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|id| id.as_str().unwrap().rsplit(':').next().unwrap().to_owned())
+            .collect()
+    };
+    let refusal = "--partition: the selected keys read 'base', 'total' whole, and bringing them \
+                   up to date would run 3 steps outside the selection (base: 2 keys; total).";
+    let envelope = &contract()["components"]["schemas"]["Error"];
+
+    // The flag where it has nothing to apply to is refused, as the CLI refuses it.
+    for body in [
+        json!({"command": "get", "targets": ["share"], "with_upstream": true}),
+        json!({"command": "get", "partition": "k=a", "with_upstream": true}),
+    ] {
+        let (status, error) = request_json(&router, "POST", "/runs", body).await;
+        assert_eq!(status, 400, "{error}");
+        validate(envelope, &error);
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("`with_upstream` needs")
+        );
+    }
+
+    // The dry run: refused with the count, or the steps the flag lets run.
+    let (status, error) = request_json(&router, "POST", "/runs", select(false, true)).await;
+    assert_eq!(status, 400, "{error}");
+    validate(envelope, &error);
+    assert_eq!(error["error"], refusal);
+    assert_eq!(error["kind"], "usage");
+    assert!(
+        error["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("--with-upstream")
+    );
+    let (status, plan) = request_json(&router, "POST", "/runs", select(true, true)).await;
+    assert_eq!(status, 200, "{plan}");
+    assert_eq!(upstream(&plan), ["base", "total"]);
+
+    // The run: without the flag it ends as the same usage error and computes nothing.
+    let (status, accepted) = request_json(&router, "POST", "/runs", select(false, false)).await;
+    assert_eq!(status, 202, "{accepted}");
+    let refused = accepted["run_id"].as_str().unwrap().to_owned();
+    wait(&router, &refused).await;
+    let view = checked(
+        &router,
+        "GET",
+        &format!("/runs/{refused}"),
+        "/runs/{run_id}",
+        200,
+    )
+    .await;
+    assert_eq!(view["run"]["outcome"]["envelope"]["error"], refusal);
+    assert_eq!(view["run"]["outcome"]["envelope"]["code"], 2);
+    assert!(view["run"]["scope"].get("with_upstream").is_none());
+
+    // With it: the fan-in over every key, then the selected key only.
+    let (status, accepted) = request_json(&router, "POST", "/runs", select(true, false)).await;
+    assert_eq!(status, 202, "{accepted}");
+    let run = accepted["run_id"].as_str().unwrap().to_owned();
+    wait(&router, &run).await;
+    let view = checked(
+        &router,
+        "GET",
+        &format!("/runs/{run}"),
+        "/runs/{run_id}",
+        200,
+    )
+    .await;
+    assert_eq!(view["run"]["status"], "success", "{view}");
+    assert_eq!(view["run"]["outcome"]["steps_executed"], 5, "{view}");
+    assert_eq!(upstream(&view["run"]["outcome"]), ["base", "total"]);
+    assert_eq!(view["run"]["scope"]["with_upstream"], true);
+
+    // Cached now: no flag is needed.
+    let (status, accepted) = request_json(&router, "POST", "/runs", select(false, false)).await;
+    assert_eq!(status, 202, "{accepted}");
+    let cached = accepted["run_id"].as_str().unwrap().to_owned();
+    wait(&router, &cached).await;
+    let view = checked(
+        &router,
+        "GET",
+        &format!("/runs/{cached}"),
+        "/runs/{run_id}",
+        200,
+    )
+    .await;
+    assert_eq!(view["run"]["status"], "success", "{view}");
+    assert_eq!(view["run"]["outcome"]["steps_executed"], 0, "{view}");
+
+    // A replay that recomputes: the run with the flag runs again, the one without is refused
+    // again (every step outside the selection would run).
+    for (original, status) in [(&run, "success"), (&cached, "failed")] {
+        let (code, accepted) = request_json(
+            &router,
+            "POST",
+            &format!("/runs/{original}/replay"),
+            json!({"cache": "refresh_all"}),
+        )
+        .await;
+        assert_eq!(code, 202, "{accepted}");
+        let replay = accepted["run_id"].as_str().unwrap().to_owned();
+        wait(&router, &replay).await;
+        let view = checked(
+            &router,
+            "GET",
+            &format!("/runs/{replay}"),
+            "/runs/{run_id}",
+            200,
+        )
+        .await;
+        assert_eq!(view["run"]["status"], status, "{view}");
+    }
 }

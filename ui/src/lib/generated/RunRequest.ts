@@ -51,6 +51,15 @@ values?: boolean,
  */
 partition?: string,
 /**
+ * `--with-upstream` of `get` or `run`, with `partition` and a target: the run may also
+ * execute the steps outside the selection that the selected keys read whole (a fan-in
+ * above the target, every key of what it collects). Without it those steps must be cache
+ * hits, or the run is refused with a usage error that counts them. A server that takes
+ * it says so in `capabilities.with_upstream` of `GET /health`; one that does not
+ * refuses a body with this field (`400`). Experimental.
+ */
+with_upstream?: boolean,
+/**
  * `--batch` of `get` or `run` (RFC-0013), each as the flag takes it: `"all"`, `"none"`,
  * `"20"`, or `"scored=all"` for one node. Experimental.
  */

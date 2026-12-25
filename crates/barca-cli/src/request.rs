@@ -634,7 +634,6 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
         selection.with_upstream = with_upstream;
         selection
     });
-    with_upstream_here(with_upstream, side)?;
     let (target, files) = split_targets_files(args);
     if with_upstream && target.is_none() {
         // With no target the selection skips fan-ins instead of computing them: there is no
@@ -759,7 +758,6 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
         selection.with_upstream = with_upstream;
         selection
     });
-    with_upstream_here(with_upstream, side)?;
     let (target, files) = split_targets_files(args);
     match side {
         Side::Server => server_files("run", &files, refresh.as_deref())?,
@@ -1045,21 +1043,6 @@ fn poll_sensors_here(sub: &str, poll_sensors: bool, side: Side) -> Result<(), Cl
 fn parse_batch(values: &[String]) -> Result<barca_service::batch::BatchOverride, CliError> {
     barca_service::batch::BatchOverride::parse(values)
         .map_err(|msg| CliError::from_prose(ErrorKind::Usage, format!("error: {msg}")))
-}
-
-/// `--with-upstream` is decided on the machine that runs the steps, and a server request does
-/// not carry it yet: a usage error under `--server`.
-fn with_upstream_here(with_upstream: bool, side: Side) -> Result<(), CliError> {
-    if with_upstream && side == Side::Server {
-        return Err(CliError::from_prose(
-            ErrorKind::Usage,
-            "error: --with-upstream is not sent to a server yet: a server request computes what \
-             the selected keys read whole only from cache\nRun it on this machine with --local, \
-             or bring the upstream up to date on the server without --partition."
-                .to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// `--partition`, parsed; a usage error naming the accepted forms when it does not parse.

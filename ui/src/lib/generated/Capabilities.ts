@@ -12,4 +12,10 @@ event_resume: number,
  * The largest body `POST /ledger/runs` and `POST /ledger/lookup` accept, in bytes. A
  * server that reports it accepts a run in parts (`partial` in the post).
  */
-ledger_post_bytes: number, };
+ledger_post_bytes: number,
+/**
+ * `POST /runs` takes `with_upstream` (#1390). Absent from a server that does not (0.64.0
+ * and earlier), which a client that was given `--with-upstream` refuses to send a run
+ * to. Experimental.
+ */
+with_upstream: boolean, };

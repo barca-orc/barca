@@ -592,10 +592,16 @@ across server restarts. JSON reports include `exact_keys` alongside the dimensio
       without `--partition` to compute it.
   - `--refresh` of an upstream node recomputes every key of it, since every key of it is
     planned.
-  - On a server (`--server`, `RunRequest.partition`) the same rule applies with cache hits only:
-    the request does not carry `--with-upstream` yet, so an upstream that is not cached there is
-    the usage error, and `--with-upstream --server` is refused on the client. Bring the upstream
-    up to date on the server without `--partition` first.
+  - On a server (`--server`, `RunRequest.partition`) the same rule applies, decided there from
+    the server's cache: an upstream that is cached there needs no flag, one that is not is the
+    same usage error (exit 2) with the same count, and `--with-upstream`
+    (`RunRequest.with_upstream`) runs it. `--dry-run --server` makes the same check. The flag
+    stays with a run that waits in the server's queue, over a restart of the server too, and
+    with a replay of it (`POST /runs/{run_id}/replay`). A server that does not take the flag
+    (0.64.0 and earlier: no `capabilities.with_upstream` in its `GET /health`) is refused on
+    the client, a usage error before anything is sent: upgrade it, or bring the upstream up
+    to date there without `--partition` first. A scheduled run has no selection, so no
+    schedule carries the flag.
 - **No target** means the default `get` target set, every asset and sensor, for those keys; the
   return value is that of the last asset planned, as without the flag. `barca run` needs a task:
   the selection narrows its cone, and a task the selection would skip is a usage error.
@@ -611,7 +617,7 @@ across server restarts. JSON reports include `exact_keys` alongside the dimensio
   below a fan-in made the run compute nodes whole, `upstream_nodes`. `--server`
   (`RunRequest.partition`) and `barca.get(..., partition=...)`, `barca.run` and `barca.plan` take
   the same selection with the same meaning; `barca.get` and `barca.run` also take
-  `with_upstream=True` (`--with-upstream`).
+  `with_upstream=True` (`--with-upstream`, `RunRequest.with_upstream` with `server=`).
 - **Planning cost.** Only the selected keys of a narrowed node are built: on a three-asset chain
   with 200,000 keys, planning 10 keys takes about 70 ms, against about 380 ms (and over 850 MB) for
   every key.
