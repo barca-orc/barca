@@ -2390,3 +2390,50 @@ async fn explicit_task_skips_preserve_failure_streak_and_next_tick_runs() {
     assert!(count_outcomes(&st, &jobs, &mut book, None).await);
     assert_eq!(book.failures(&jobs[0]), 0);
 }
+
+/// The defect (#1362): a read of the jobs that failed gave no jobs, as the graph's to keep
+/// (`(Vec::new(), true)`). Without `--watch` nothing reads them again after that: a server
+/// whose startup load was of files that were changing, and whose read five seconds later
+/// failed, scheduled nothing until it was restarted. A failed read gives no jobs at all now:
+/// the scheduler keeps the ones it has and reads again.
+#[tokio::test]
+async fn a_read_of_the_jobs_that_fails_gives_none_to_replace_the_ones_there_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pipeline.py");
+    let source = concat!(
+        "from barca import asset, Schedule\n\n",
+        "@asset(freshness=Schedule(\"0 6 * * *\"))\n",
+        "def daily_report() -> dict:\n    return {}\n",
+    );
+    std::fs::write(&path, source).unwrap();
+    let mut config = (*app_state().config).clone();
+    config.files = vec![path.display().to_string()];
+    config.resolved = barca_service::config::resolve_in(None, dir.path()).unwrap();
+    config.resolved.db_path = dir.path().join("metadata.db").display().to_string();
+    let active = barca_service::submitted::active_path(&config.resolved);
+    let state = AppState::new(config);
+    let mut failure = None;
+    let (jobs, _) = jobs_read(reload_jobs(&state).await, 0, &mut failure).expect("no jobs");
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].id.ends_with(":daily_report"), "{}", jobs[0].id);
+
+    // The next load fails: the record of the submitted graphs cannot be read.
+    std::fs::create_dir_all(active.parent().unwrap()).unwrap();
+    std::fs::write(&active, "not json").unwrap();
+    let read = reload_jobs(&state).await;
+    let error = match &read {
+        Ok((jobs, kept)) => panic!("a load that failed gave {} jobs, kept: {kept}", jobs.len()),
+        Err(error) => error.clone(),
+    };
+    assert!(jobs_read(read, jobs.len(), &mut failure).is_none());
+    assert_eq!(failure, Some(error.clone()));
+    // The same failure five seconds later: the same answer, and it is not a new failure.
+    assert!(jobs_read(reload_jobs(&state).await, jobs.len(), &mut failure).is_none());
+    assert_eq!(failure, Some(error));
+
+    // A load that works again gives the graph's jobs and forgets the failure.
+    std::fs::remove_file(&active).unwrap();
+    let (jobs, _) = jobs_read(reload_jobs(&state).await, 1, &mut failure).expect("no jobs");
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(failure, None);
+}

@@ -153,11 +153,22 @@ impl Concerns {
     /// read from ([`target`]). Only the latter are kept to the project root `root`: a
     /// configured file is watched for wherever it is (`barca serve ../ext/base.py`), so
     /// that its directory made again after it was deleted is seen.
-    fn needed(&self, root: &Path) -> HashSet<PathBuf> {
+    ///
+    /// Each one once, the configured ones first and the others by name: where not all of them
+    /// can be watched ([`Watches::set`]) the first ones are, and the same ones after each load.
+    fn needed(&self, root: &Path) -> Vec<PathBuf> {
         let read_dirs = self.read_dirs.read().unwrap();
+        let mut read: Vec<PathBuf> = read_dirs
+            .iter()
+            .filter_map(|dir| target(dir, Some(root)))
+            .collect();
+        read.sort();
         let configured = self.dirs.iter().filter_map(|dir| target(dir, None));
-        let read = read_dirs.iter().filter_map(|dir| target(dir, Some(root)));
-        configured.chain(read).collect()
+        let mut seen = HashSet::new();
+        configured
+            .chain(read)
+            .filter(|dir| seen.insert(dir.clone()))
+            .collect()
     }
 }
 
@@ -234,14 +245,70 @@ fn resolved(path: &Path) -> PathBuf {
     }
 }
 
+/// Why a needed directory is not watched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Why {
+    /// It would take more open descriptors than watching may use (macOS,
+    /// [`crate::watch_budget`]): the limit on them.
+    Descriptors(u64),
+    /// The watcher's limit on watches, or the system's (inotify's `max_user_watches`).
+    Limit,
+    /// The watcher refused it for another reason: its message.
+    Refused(String),
+}
+
+impl Why {
+    fn of(error: &notify::Error) -> Self {
+        match error.kind {
+            notify::ErrorKind::MaxFilesWatch => Why::Limit,
+            _ => Why::Refused(error.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Why::Descriptors(limit) => write!(
+                f,
+                "open file limit {limit}: raise it with `ulimit -n` before starting the server"
+            ),
+            Why::Limit if cfg!(target_os = "linux") => f.write_str(
+                "the system's limit on watches is reached: raise fs.inotify.max_user_watches",
+            ),
+            Why::Limit => f.write_str("the watcher's limit on watched directories is reached"),
+            Why::Refused(message) => f.write_str(message),
+        }
+    }
+}
+
 /// The directories a watcher watches, kept to the ones needed.
 struct Watches<W> {
     watcher: W,
+    /// The directories the watcher was asked for and did not refuse.
     watched: HashSet<PathBuf>,
+    /// The watcher could not start after the last change, so `watched` reports nothing.
+    stopped: bool,
 }
 
 impl<W: Watcher> Watches<W> {
-    /// Watch `needed` and nothing else (#1362).
+    fn new(watcher: W) -> Self {
+        Self {
+            watcher,
+            watched: HashSet::new(),
+            stopped: false,
+        }
+    }
+
+    /// Watch `needed` and nothing else (#1362), as far as the open descriptors allow
+    /// (#1380). The directories that are not watched, each with the reason.
+    fn set(&mut self, needed: Vec<PathBuf>) -> Vec<(PathBuf, Why)> {
+        let held = self.watched.iter().filter(|_| !self.stopped);
+        let budget = crate::watch_budget::budget(held);
+        self.set_within(needed, budget)
+    }
+
+    /// [`Watches::set`] with `budget` descriptors for watching (`None`: as many as needed).
     ///
     /// Every needed directory is asked for again, watched already or not. inotify watches the
     /// directory that was at a path, not the path: once that directory is deleted its watch
@@ -250,15 +317,28 @@ impl<W: Watcher> Watches<W> {
     ///
     /// A directory no longer needed is given up. The set only grew before, and on macOS each
     /// watched directory holds one open descriptor for itself and each directory above it.
-    fn set(&mut self, needed: &HashSet<PathBuf>) {
+    ///
+    /// Those descriptors are counted before the watcher is asked. Asked for more than the
+    /// process may open, FSEvents makes no stream, and the watching library then frees
+    /// memory twice ([`crate::watch_budget`]): the server died on a signal. So the first
+    /// needed directories that fit are asked for, and the rest are returned as not watched.
+    fn set_within(&mut self, needed: Vec<PathBuf>, budget: Option<u64>) -> Vec<(PathBuf, Why)> {
+        let (needed, over) = crate::watch_budget::admit(needed, budget);
+        let limit = crate::watch_budget::limit().unwrap_or(0);
+        let mut unwatched: Vec<(PathBuf, Why)> = over
+            .into_iter()
+            .map(|dir| (dir, Why::Descriptors(limit)))
+            .collect();
+        let mut watched: HashSet<PathBuf> = needed.iter().cloned().collect();
+        // What is given up comes first, so that its place is free for what is asked for.
         let mut ops: Vec<PathOp> = self
             .watched
-            .difference(needed)
+            .difference(&watched)
             .cloned()
             .map(PathOp::unwatch)
             .collect();
-        ops.extend(needed.iter().cloned().map(PathOp::watch_non_recursive));
-        let mut watched = needed.clone();
+        ops.extend(needed.into_iter().map(PathOp::watch_non_recursive));
+        self.stopped = false;
         // One call for all of them: FSEvents starts its stream again once, not once for
         // each directory. It stops at the first that fails, and says what is left.
         while !ops.is_empty() {
@@ -266,22 +346,95 @@ impl<W: Watcher> Watches<W> {
                 break;
             };
             match &error.origin {
-                // Deleted since it was looked at, or over the watcher's limit: not watched.
+                // Deleted since it was looked at: the load that sees it gone asks again.
                 Some(PathOp::Watch(path, _)) => {
                     watched.remove(path);
+                    if !matches!(error.source.kind, notify::ErrorKind::PathNotFound) {
+                        unwatched.push((path.clone(), Why::of(&error.source)));
+                    }
                 }
                 // A deleted directory's watch may be gone already. Any other failure is
                 // tried again after the next load.
-                Some(PathOp::Unwatch(path))
-                    if !matches!(error.source.kind, notify::ErrorKind::WatchNotFound) =>
-                {
-                    watched.insert(path.clone());
+                Some(PathOp::Unwatch(path)) => {
+                    if !matches!(error.source.kind, notify::ErrorKind::WatchNotFound) {
+                        watched.insert(path.clone());
+                    }
                 }
-                _ => {}
+                // No other operation is asked for.
+                Some(_) => {}
+                // Every directory was taken, and the watcher did not start with them: none
+                // reports anything. They are asked for again after the next load.
+                None => {
+                    self.stopped = true;
+                    let why = Why::of(&error.source);
+                    unwatched.extend(watched.iter().map(|dir| (dir.clone(), why.clone())));
+                }
             }
             ops = error.remaining;
         }
         self.watched = watched;
+        unwatched
+    }
+}
+
+/// How many directories a line about the ones not watched names.
+const NAMED: usize = 3;
+
+/// Says on stderr which needed directories are not watched (#1380): one line when there are
+/// some, however many, and one more only when they change. Nothing was said before: an edit
+/// in such a directory was loaded by the next request and never by the watcher.
+#[derive(Default)]
+struct Unwatched {
+    /// What the last line was about.
+    said: Vec<(PathBuf, Why)>,
+}
+
+impl Unwatched {
+    /// The line to print after `unwatched` of `needed` directories were not watched, if
+    /// that is news. Paths are shown from the project root `root` where they are in it.
+    fn line(
+        &mut self,
+        mut unwatched: Vec<(PathBuf, Why)>,
+        needed: usize,
+        root: &Path,
+    ) -> Option<String> {
+        unwatched.sort_by(|a, b| a.0.cmp(&b.0));
+        if unwatched == self.said {
+            return None;
+        }
+        self.said = unwatched;
+        if self.said.is_empty() {
+            return Some("[barca] watch: every directory is watched again".into());
+        }
+        let name = |dir: &Path| match dir.strip_prefix(root) {
+            Ok(inside) if inside.as_os_str().is_empty() => ".".to_string(),
+            Ok(inside) => inside.display().to_string(),
+            Err(_) => dir.display().to_string(),
+        };
+        let names: Vec<String> = self.said.iter().take(NAMED).map(|(d, _)| name(d)).collect();
+        let mut names = names.join(", ");
+        if self.said.len() > NAMED {
+            names.push_str(&format!(" and {} more", self.said.len() - NAMED));
+        }
+        let mut reasons: Vec<String> = Vec::new();
+        for (_, why) in &self.said {
+            let why = why.to_string();
+            if !reasons.contains(&why) {
+                reasons.push(why);
+            }
+        }
+        let count = self.said.len();
+        Some(format!(
+            "[barca] watch: {count} of {needed} {} not watched: {} ({}). Edits there are seen \
+             on the next request.",
+            if needed == 1 {
+                "directory is"
+            } else {
+                "directories are"
+            },
+            names,
+            reasons.join("; "),
+        ))
     }
 }
 
@@ -365,6 +518,23 @@ async fn quiet(changes: &mut tokio::sync::watch::Receiver<()>, settled: bool, wa
     }
 }
 
+/// What is printed when no watcher can be made ([`spawn`] fails): the server runs without
+/// one. On Linux that is the limit on inotify instances of the user when the error is "too
+/// many open files" (seen with `fs.inotify.max_user_instances` at 0), which the error does
+/// not name.
+pub fn disabled_line(error: &notify::Error) -> String {
+    let too_many = matches!(
+        &error.kind,
+        notify::ErrorKind::Io(io) if io.raw_os_error() == Some(libc::EMFILE)
+    );
+    let hint = if too_many && cfg!(target_os = "linux") {
+        " (the limit on inotify instances may be reached: fs.inotify.max_user_instances)"
+    } else {
+        ""
+    };
+    format!("[barca] watch disabled: {error}{hint}. Edits are seen on the next request.")
+}
+
 /// Watch original configured sources, including files currently excluded from the graph, and
 /// the other files the loaded graph was read from.
 pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
@@ -385,7 +555,14 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
     let concerns = Arc::new(concerns);
     let seen = concerns.clone();
     let reported = generation.clone();
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+    // Watching costs open descriptors on macOS, and a process started by launchd may open
+    // 256 (#1380).
+    if crate::watch_budget::COSTS_DESCRIPTORS
+        && let Some((before, after)) = crate::watch_budget::raise_limit()
+    {
+        barca_service::errln!("[barca] watch: open file limit raised from {before} to {after}");
+    }
+    let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else { return };
         if !seen.of(&event) {
             return;
@@ -395,17 +572,22 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
         reported.fetch_add(1, Ordering::Relaxed);
         changed.send_replace(());
     })?;
-    for dir in &concerns.dirs {
-        watcher.watch(dir, notify::RecursiveMode::NonRecursive)?;
-    }
-    let mut watches = Watches {
-        watcher,
-        watched: concerns.dirs.iter().cloned().collect(),
-    };
+    let mut watches = Watches::new(watcher);
+    let mut report = Unwatched::default();
 
     let sources = state.reads.sources.clone();
     let root = &state.config.resolved.project_root;
     let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+    // The directories of the configured files, before anything is loaded.
+    let mut watch = move |concerns: &Concerns| {
+        let needed = concerns.needed(&root);
+        let count = needed.len();
+        let unwatched = watches.set(needed);
+        if let Some(line) = report.line(unwatched, count, &root) {
+            barca_service::errln!("{line}");
+        }
+    };
+    watch(&concerns);
     let mut loads = sources.loads.subscribe();
     let task = tokio::spawn(async move {
         // A file the graph was read from outside those directories (a helper module, a
@@ -416,7 +598,7 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
         // there, the nearest directory above it is watched ([`target`]).
         let mut follow = |dag: &barca_service::dag::Dag| {
             concerns.read(&dag.files_read);
-            watches.set(&concerns.needed(&root));
+            watch(&concerns);
         };
         let mut checked = 0;
         loop {
@@ -452,8 +634,8 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Concerns, DEBOUNCE, QUIET_CAP, Wake, Watches, follow_loaded, next_change, quiet, resolved,
-        target,
+        Concerns, DEBOUNCE, QUIET_CAP, Unwatched, Wake, Watches, Why, follow_loaded, next_change,
+        quiet, resolved, target,
     };
     use notify::Watcher;
     use notify::event::{
@@ -551,10 +733,10 @@ mod tests {
         );
     }
 
-    /// The defect (#1344, review 2): on a filesystem that ignores case, a reference written
-    /// `other/B.py` loads `other/b.py`, the watcher reports `other/b.py`, and the two were
-    /// compared as written, so an edit loaded nothing. Where the filesystem tells the two
-    /// spellings apart there is no such file to load and nothing to check.
+    /// A file is read under the name a reference gives it and reported under the name its
+    /// directory has: the two are compared as the watcher reports them. The spellings every
+    /// filesystem has, `..` segments and a directory that is a symlink (the test of the other
+    /// one, letter case, checked nothing on a filesystem that tells case apart, #1362).
     #[test]
     fn a_file_read_under_another_spelling_of_its_name_concerns_the_graph() {
         let dir = tempfile::tempdir().unwrap();
@@ -562,17 +744,69 @@ mod tests {
         let other = real.join("other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("b.py"), "x = 1\n").unwrap();
-        if !other.join("B.py").is_file() {
-            return;
+        std::fs::write(other.join("c.py"), "x = 1\n").unwrap();
+        std::os::unix::fs::symlink(&other, real.join("link")).unwrap();
+        let concerns = Concerns::default();
+        // As references spell them: through `..`, through the link, and one not there yet.
+        concerns.read(&[
+            real.join("other/../other/b.py"),
+            real.join("link/c.py"),
+            real.join("link/../link/later.py"),
+        ]);
+        assert_eq!(concerns.read_dirs(), [other.clone()].into_iter().collect());
+        let write = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        let create = EventKind::Create(CreateKind::File);
+        let remove = EventKind::Remove(RemoveKind::File);
+        for (kind, name) in [
+            (write, "b.py"),
+            (remove, "b.py"),
+            (write, "c.py"),
+            (create, "later.py"),
+        ] {
+            assert!(
+                concerns.of(&event(kind, &other.join(name))),
+                "{kind:?} {name}"
+            );
         }
+        assert!(!concerns.of(&event(write, &other.join("d.py"))));
+        // The link itself replaced or removed is the directory going or coming.
+        let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        assert!(concerns.of(&event(renamed, &other)));
+    }
+
+    /// The defect (#1344, review 2): on a filesystem that ignores case, a reference written
+    /// `other/B.py` loads `other/b.py`, the watcher reports `other/b.py`, and the two were
+    /// compared as written, so an edit loaded nothing. Where the filesystem tells the two
+    /// spellings apart they are two files: `B.py` is not there, and a write to `b.py` is not
+    /// a change of it.
+    #[test]
+    fn a_file_read_under_another_case_of_its_name_concerns_the_graph_where_case_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        let other = real.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("b.py"), "x = 1\n").unwrap();
         let concerns = Concerns::default();
         // As the reference spells them: one file that is there, one that is not yet.
         concerns.read(&[other.join("B.py"), other.join("Later.py")]);
         let write = EventKind::Modify(ModifyKind::Data(DataChange::Any));
         let create = EventKind::Create(CreateKind::File);
         let remove = EventKind::Remove(RemoveKind::File);
-        assert!(concerns.of(&event(write, &other.join("b.py"))));
         assert!(!concerns.of(&event(write, &other.join("c.py"))));
+        if !other.join("B.py").is_file() {
+            // Case is told apart (Linux): the file that was looked for is `B.py`.
+            assert!(!concerns.of(&event(write, &other.join("b.py"))));
+            assert!(!concerns.of(&event(create, &other.join("later.py"))));
+            assert!(concerns.of(&event(create, &other.join("B.py"))));
+            assert!(concerns.of(&event(create, &other.join("Later.py"))));
+            // Both are there: each is itself, and neither is taken for the other.
+            std::fs::write(other.join("B.py"), "x = 1\n").unwrap();
+            concerns.read(&[other.join("B.py")]);
+            assert!(concerns.of(&event(write, &other.join("B.py"))));
+            assert!(!concerns.of(&event(write, &other.join("b.py"))));
+            return;
+        }
+        assert!(concerns.of(&event(write, &other.join("b.py"))));
         // Deleted: nothing is there to ask the filesystem about, and the name it had is known.
         std::fs::remove_file(other.join("b.py")).unwrap();
         assert!(concerns.of(&event(remove, &other.join("b.py"))));
@@ -710,10 +944,8 @@ mod tests {
             root.join("later/combos.py"),
             real.join("outside/lib/x.py"),
         ]);
-        assert_eq!(
-            concerns.needed(&root),
-            [root.join("pkg"), root.clone()].into_iter().collect()
-        );
+        // The configured file's directory first.
+        assert_eq!(concerns.needed(&root), [root.join("pkg"), root.clone()]);
         // A configured file outside the project root whose directory is not there: the
         // directory above it is watched, and reports the directory being made.
         let served = Concerns {
@@ -721,15 +953,12 @@ mod tests {
             ..Default::default()
         };
         served.read(&[real.join("ext/pipeline/base.py"), real.join("ext/lib/x.py")]);
-        assert_eq!(served.needed(&root), [real.clone()].into_iter().collect());
+        assert_eq!(served.needed(&root), std::slice::from_ref(&real));
         let created = EventKind::Create(CreateKind::Folder);
         assert!(served.of(&event(created, &real.join("ext"))));
         assert!(!served.of(&event(created, &real.join("other"))));
         std::fs::create_dir_all(real.join("ext/pipeline")).unwrap();
-        assert_eq!(
-            served.needed(&root),
-            [real.join("ext/pipeline")].into_iter().collect()
-        );
+        assert_eq!(served.needed(&root), [real.join("ext/pipeline")]);
         // Under a symlinked directory, a file in a directory that is not there is named as a
         // watcher will report it once the directory is made.
         std::os::unix::fs::symlink(&root, real.join("link")).unwrap();
@@ -756,26 +985,25 @@ mod tests {
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
         let (events, reported) = std::sync::mpsc::channel();
-        let mut watches = Watches {
-            watcher: notify::recommended_watcher(events).unwrap(),
-            watched: HashSet::new(),
-        };
-        let both: HashSet<PathBuf> = [a.clone(), b.clone()].into_iter().collect();
-        watches.set(&both);
+        let mut watches = Watches::new(notify::recommended_watcher(events).unwrap());
+        let set =
+            |dirs: &[&PathBuf]| -> HashSet<PathBuf> { dirs.iter().copied().cloned().collect() };
+        let both = set(&[&a, &b]);
+        assert_eq!(watches.set(vec![a.clone(), b.clone()]), []);
         assert_eq!(watched(&watches), both);
         // Asked for again: nothing changes.
-        watches.set(&both);
+        assert_eq!(watches.set(vec![a.clone(), b.clone()]), []);
         assert_eq!(watched(&watches), both);
 
-        let only_b: HashSet<PathBuf> = [b.clone()].into_iter().collect();
-        watches.set(&only_b);
+        let only_b = set(&[&b]);
+        assert_eq!(watches.set(vec![b.clone()]), []);
         assert_eq!(watched(&watches), only_b, "a is no longer read from");
         assert_eq!(watches.watched, only_b);
 
         // Deleted and made again under the same name, then asked for again as after a load.
         std::fs::remove_dir_all(&b).unwrap();
         std::fs::create_dir_all(&b).unwrap();
-        watches.set(&only_b);
+        assert_eq!(watches.set(vec![b.clone()]), []);
         assert_eq!(watched(&watches), only_b);
         std::fs::write(b.join("x.py"), "x = 1\n").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -790,14 +1018,229 @@ mod tests {
             }
         }
 
-        // One that is not there is not recorded as watched; one that was deleted is given up
+        // One that is not there is not recorded as watched, and is not reported either: the
+        // load that sees it gone asks for what is there. One that was deleted is given up
         // without an error.
         std::fs::remove_dir_all(&b).unwrap();
-        let gone: HashSet<PathBuf> = [a.clone(), real.join("gone")].into_iter().collect();
-        watches.set(&gone);
-        let only_a: HashSet<PathBuf> = [a].into_iter().collect();
+        assert_eq!(watches.set(vec![a.clone(), real.join("gone")]), []);
+        let only_a = set(&[&a]);
         assert_eq!(watches.watched, only_a);
         assert_eq!(watched(&watches), only_a);
+    }
+
+    /// The defect (#1380): at a limit of 256 open descriptors (a process started by launchd)
+    /// the server asked for every needed directory. With 24 of them 13 levels deep FSEvents
+    /// made no stream and the watching library freed memory twice: the server died on
+    /// SIGSEGV or SIGBUS after its first load. Only the directories whose descriptors fit are
+    /// asked for now, in order, and the rest are returned to be reported. The real watcher is
+    /// used: with FSEvents the descriptors are real ones.
+    #[test]
+    fn directories_beyond_the_descriptors_for_watching_are_not_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        let dirs: Vec<PathBuf> = (0..30).map(|n| real.join(format!("h{n:02}"))).collect();
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let each = crate::watch_budget::cost(&dirs[0]);
+        let (events, _reported) = std::sync::mpsc::channel();
+        let mut watches = Watches::new(notify::recommended_watcher(events).unwrap());
+        // Descriptors for four of them and a part of the fifth.
+        let unwatched = watches.set_within(dirs.clone(), Some(4 * each + each / 2));
+        let first: HashSet<PathBuf> = dirs[..4].iter().cloned().collect();
+        assert_eq!(watched(&watches), first);
+        assert_eq!(watches.watched, first);
+        let refused: Vec<&PathBuf> = unwatched.iter().map(|(dir, _)| dir).collect();
+        assert_eq!(refused, dirs[4..].iter().collect::<Vec<_>>());
+        assert!(
+            unwatched
+                .iter()
+                .all(|(_, why)| matches!(why, Why::Descriptors(_))),
+            "{unwatched:?}"
+        );
+        // The same answer after the next load, and all of them once there is room.
+        assert_eq!(
+            watches.set_within(dirs.clone(), Some(4 * each)).len(),
+            dirs.len() - 4
+        );
+        assert_eq!(watches.set_within(dirs.clone(), None), []);
+        assert_eq!(watched(&watches).len(), dirs.len());
+        // With no descriptors at all nothing is watched, and what was is given up.
+        assert_eq!(watches.set_within(dirs.clone(), Some(0)).len(), dirs.len());
+        assert_eq!(watched(&watches), HashSet::new());
+    }
+
+    /// A watcher that takes `room` directories and refuses the rest as the system does at
+    /// its limit on watches (inotify's `max_user_watches`), or that cannot start.
+    struct Limited {
+        room: usize,
+        watched: Vec<PathBuf>,
+        starts: bool,
+    }
+
+    impl Watcher for Limited {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            unreachable!("made by the tests")
+        }
+
+        fn watch(&mut self, path: &Path, _: notify::RecursiveMode) -> notify::Result<()> {
+            if self.watched.iter().any(|watched| watched == path) {
+                return Ok(());
+            }
+            if self.watched.len() >= self.room {
+                return Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+            }
+            self.watched.push(path.to_path_buf());
+            Ok(())
+        }
+
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            let at = self.watched.iter().position(|watched| watched == path);
+            let at = at.ok_or_else(notify::Error::watch_not_found)?;
+            self.watched.remove(at);
+            Ok(())
+        }
+
+        fn update_paths(
+            &mut self,
+            ops: Vec<notify::PathOp>,
+        ) -> Result<(), notify::UpdatePathsError> {
+            let mut ops = ops.into_iter();
+            while let Some(op) = ops.next() {
+                let done = match &op {
+                    notify::PathOp::Watch(path, _) => {
+                        self.watch(path, notify::RecursiveMode::NonRecursive)
+                    }
+                    notify::PathOp::Unwatch(path) => self.unwatch(path),
+                    _ => unreachable!("no other operation is asked for"),
+                };
+                if let Err(source) = done {
+                    let left = ops.collect();
+                    return Err(notify::UpdatePathsError::new(source, Some(op), left));
+                }
+            }
+            if self.starts {
+                return Ok(());
+            }
+            // As FSEvents does when its stream cannot start: every path is taken first.
+            let source = notify::Error::generic("no stream");
+            Err(notify::UpdatePathsError::new(source, None, Vec::new()))
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    /// The defect (#1380): a directory the watcher refused was dropped without a word, on
+    /// Linux too (inotify's `max_user_watches`), and edits in it were loaded by the next
+    /// request only. Each one is returned with the reason, the ones after it are still
+    /// asked for, and it is asked for again after the next load.
+    #[test]
+    fn a_directory_the_watcher_refuses_is_reported_and_asked_for_again() {
+        let dirs: Vec<PathBuf> = ["/p/a", "/p/b", "/p/c", "/p/d"].map(PathBuf::from).into();
+        let mut watches = Watches::new(Limited {
+            room: 2,
+            watched: Vec::new(),
+            starts: true,
+        });
+        let limit = |dir: &PathBuf| (dir.clone(), Why::Limit);
+        let unwatched = watches.set_within(dirs.clone(), None);
+        assert_eq!(unwatched, [limit(&dirs[2]), limit(&dirs[3])]);
+        assert_eq!(watches.watcher.watched, dirs[..2]);
+        assert_eq!(watches.watched, dirs[..2].iter().cloned().collect());
+        // The first is no longer needed: its place goes to the next one.
+        let unwatched = watches.set_within(dirs[1..].to_vec(), None);
+        assert_eq!(unwatched, [limit(&dirs[3])]);
+        assert_eq!(watches.watcher.watched, dirs[1..3]);
+        // The limit was raised meanwhile.
+        watches.watcher.room = 4;
+        assert_eq!(watches.set_within(dirs.clone(), None), []);
+        assert_eq!(watches.watcher.watched.len(), 4);
+
+        // A watcher that does not start reports nothing from any directory: all of them are
+        // returned, and asked for again once it does.
+        watches.watcher.starts = false;
+        let unwatched = watches.set_within(dirs.clone(), None);
+        assert_eq!(unwatched.len(), 4);
+        assert!(watches.stopped);
+        assert!(
+            unwatched.iter().all(
+                |(_, why)| matches!(why, Why::Refused(message) if message.contains("no stream"))
+            ),
+            "{unwatched:?}"
+        );
+        watches.watcher.starts = true;
+        assert_eq!(watches.set_within(dirs.clone(), None), []);
+        assert!(!watches.stopped);
+    }
+
+    /// A server that cannot make a watcher says so and runs without one, as before; the line
+    /// now says what that means, and on Linux which limit "too many open files" is.
+    #[test]
+    fn a_watcher_that_cannot_be_made_is_reported_with_what_follows() {
+        let error = notify::Error::io(std::io::Error::from_raw_os_error(libc::EMFILE));
+        let line = super::disabled_line(&error);
+        assert!(line.starts_with("[barca] watch disabled: "), "{line}");
+        assert!(
+            line.ends_with(". Edits are seen on the next request."),
+            "{line}"
+        );
+        assert_eq!(
+            line.contains("fs.inotify.max_user_instances"),
+            cfg!(target_os = "linux"),
+            "{line}"
+        );
+        let other = super::disabled_line(&notify::Error::generic("no backend"));
+        assert_eq!(
+            other,
+            "[barca] watch disabled: no backend. Edits are seen on the next request."
+        );
+    }
+
+    /// The defect (#1380): nothing said that a directory was not watched. One line says so,
+    /// however many there are, names three of them from the project root, and is printed
+    /// again only when the directories change.
+    #[test]
+    fn the_directories_that_are_not_watched_are_named_in_one_line() {
+        let root = Path::new("/work/project");
+        let mut report = Unwatched::default();
+        assert_eq!(report.line(Vec::new(), 30, root), None, "all are watched");
+        let over = |name: &str| (root.join(name), Why::Descriptors(256));
+        let unwatched: Vec<_> = ["h07", "h04", "h05", "h06", "h08"].map(over).into();
+        let line = report.line(unwatched.clone(), 30, root).unwrap();
+        assert_eq!(
+            line,
+            "[barca] watch: 5 of 30 directories are not watched: h04, h05, h06 and 2 more \
+             (open file limit 256: raise it with `ulimit -n` before starting the server). \
+             Edits there are seen on the next request."
+        );
+        assert_eq!(line.lines().count(), 1);
+        // After the next load, the same ones in another order: nothing more is said.
+        let mut again = unwatched.clone();
+        again.reverse();
+        assert_eq!(report.line(again, 30, root), None);
+        // Other ones, for other reasons, outside the project root and the root itself.
+        let unwatched = vec![
+            (PathBuf::from("/work/ext"), Why::Limit),
+            (root.to_path_buf(), Why::Refused("no stream".into())),
+            (root.join("lib"), Why::Limit),
+        ];
+        let line = report.line(unwatched, 3, root).unwrap();
+        assert!(
+            line.starts_with(
+                "[barca] watch: 3 of 3 directories are not watched: /work/ext, ., lib ("
+            )
+        );
+        assert!(line.contains("; no stream)"), "{line}");
+        assert_eq!(line.matches("limit").count(), 1, "each reason once: {line}");
+        let line = report.line(vec![over("only")], 1, root).unwrap();
+        assert!(line.starts_with("[barca] watch: 1 of 1 directory is not watched: only ("));
+        assert_eq!(
+            report.line(Vec::new(), 1, root).unwrap(),
+            "[barca] watch: every directory is watched again"
+        );
+        assert_eq!(report.line(Vec::new(), 1, root), None);
     }
 
     /// The defect (#1362): while a file the graph was read from was rewritten more often than
