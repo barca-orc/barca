@@ -29,6 +29,7 @@ impl EngineLoop {
             held: Default::default(),
             awaiting: HashMap::new(),
             from_others: Vec::new(),
+            releasing: Vec::new(),
         });
         Ok(Self {
             config,

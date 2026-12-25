@@ -32,7 +32,9 @@
 //! # Cancellation
 //!
 //! There is no cancel operation. A cancelled run stops leasing and its caller calls
-//! [`Runtime::shutdown`], which ends every worker, whatever it is doing.
+//! [`Runtime::shutdown`], which ends every worker, whatever it is doing. A cancelled run that
+//! keeps some workers for another run's sake first ends the others one by one
+//! ([`Runtime::stop`]).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -294,6 +296,12 @@ pub trait Runtime: Send {
 
     /// Stop `worker`, which has nothing leased or is no longer sound. Not waited for.
     fn retire(&mut self, worker: WorkerId);
+
+    /// Stop `worker` whatever it is doing, as [`Runtime::retire`] does, and say when it is
+    /// gone: the answer ends once nothing of the worker runs any more, so what it was running
+    /// can be started somewhere else without running beside it. The loop does not wait for
+    /// it. For a worker the runtime no longer has, the answer ends at once.
+    fn stop(&mut self, worker: WorkerId) -> Waiting<'static, ()>;
 
     /// `worker` said [`Event::Gone`]: stop what is left of it. With `running`, a unit was in
     /// its hands, and the answer is how the worker ended when that is known (`exited with
