@@ -80,6 +80,8 @@ impl SensorPoller {
             agent_mode: false,
             upload_snapshot_prefix: None,
             sink_staging: None,
+            // A sensor may ask where a declared target is redirected to (`barca.sink_path`).
+            sinks: self.cfg.sinks.as_setting(),
             process_memory_budget: self.cfg.process_memory_budget,
             sink_staging_budget: None,
         };

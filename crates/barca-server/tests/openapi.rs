@@ -1404,6 +1404,51 @@ async fn partial_and_empty_graph_health_and_run_admission_match_contract() {
     checked(&tasks_only, "POST", "/run", "/run", 400).await;
 }
 
+/// A server whose environment does not write sinks as declared (#1389) says so on `/health`
+/// and on each run, as the contract describes them; once its barca.toml says another mode
+/// than the one it started with, it starts no run.
+#[tokio::test]
+async fn a_server_with_sinks_off_reports_the_mode_and_starts_no_run_once_it_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = dir.path().join("barca.toml");
+    std::fs::write(&toml, "[env.default]\nsinks = \"off\"\n").unwrap();
+    let cfg = config(dir.path(), false);
+    assert_eq!(
+        cfg.resolved.sinks,
+        barca_service::sinks_mode::SinksMode::Off
+    );
+    let router = app(cfg);
+    let health = checked(&router, "GET", "/health", "/health", 200).await;
+    assert_eq!(health["sinks_mode"], json!({"mode": "off"}));
+    let handle = checked(&router, "POST", "/get/first", "/get/{target}", 200).await;
+    let state = wait(&router, handle["run_id"].as_str().unwrap()).await;
+    assert_eq!(state["run"]["status"], "success", "{state}");
+    assert_eq!(
+        state["run"]["outcome"]["sinks_mode"],
+        json!({"mode": "off"}),
+        "{state}"
+    );
+    // `barca history --server` reads it from the history.
+    let runs = checked(&router, "GET", "/history", "/history", 200).await;
+    assert!(
+        runs.to_string().contains(r#""sinks_mode":{"mode":"off"}"#),
+        "{runs}"
+    );
+
+    std::fs::write(&toml, "").unwrap();
+    let handle = checked(&router, "POST", "/get/second", "/get/{target}", 200).await;
+    let state = wait(&router, handle["run_id"].as_str().unwrap()).await;
+    assert_eq!(state["run"]["status"], "failed", "{state}");
+    let text = state.to_string();
+    assert!(
+        text.contains("started with sinks off") && text.contains("now say as declared"),
+        "{text}"
+    );
+    // The mode it reports is still the one it runs with.
+    let health = checked(&router, "GET", "/health", "/health", 200).await;
+    assert_eq!(health["sinks_mode"], json!({"mode": "off"}));
+}
+
 #[tokio::test]
 async fn run_loader_infrastructure_failure_matches_contract() {
     let dir = tempfile::tempdir().unwrap();

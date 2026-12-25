@@ -383,6 +383,14 @@ every database from before 0.29.2 (#629):
   its step. An entry of `sinks_json` has `status` `ok`, `owed` (with `error`) or, on a row of a
   run that ended before its publisher answered, `prepared`; a row with a `prepared` or `owed`
   entry does not stand in for a missing record.
+  With the run's sinks redirected (0.64.0, #1389, experimental) the `sink` of a row is the
+  redirected path, and an entry of `sinks_json` carries `redirected_from`, the declared path;
+  a row with such an entry does not stand in for a declared path's missing record. A step
+  computed with sinks off or redirected records each declared path as owed.
+- `runs.sinks_mode` (TEXT, nullable, 0.64.0, #1389, experimental): `off` or `local:<absolute
+  directory>` on a run that wrote no `@sink` at its declared destination; NULL on a run that
+  wrote them as declared, on a run recorded without executing and on older rows. Additive
+  column; older binaries ignore it. Read by `barca history` as `sinks_mode` `{mode, dir}`.
 - `asset_pins (node_id, run_hash, pinned_at, pinned_by, reason)` (0.41.0, `barca docs pins`),
   primary key `node_id`: an asset held at the successful materialization with `run_hash`.
   `pinned_at` is RFC 3339 UTC; `pinned_by` (`user@host` or `token:<name>`) and `reason` are

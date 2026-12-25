@@ -216,6 +216,25 @@ publisher is gone is owed.
 Conformance: [sink publication](../../python/tests/test_sink_publication.py) and
 [the publisher client](../../crates/barca-run/src/execution/publisher.rs).
 
+## The run's sinks setting
+
+Experimental (0.64.0, #1389). A run whose sinks are off or redirected
+([artifact formats](artifact-formats.md), "Sinks off or redirected") changes its steps before
+they reach a worker: a step's `sinks` are the ones the run writes (none with sinks off, the
+redirected paths otherwise), and a redirected sink carries `declared`, the path the code
+declares. A sink entry of a result for such a sink carries `redirected_from`, that declared
+path, and `sink` and `path` are the redirected one. Both fields are additive optional metadata
+within protocol version 6.
+
+The coordinator sets `BARCA_SINKS` for its workers, its sink publisher, its republishing and
+its dataset pruning to the resolved setting (`off` or `local:<absolute dir>`) and removes it
+when sinks are written as declared. A Python process that writes a sink checks every
+destination against it and raises before opening one outside it: any destination with `off`,
+one not under the directory with `local:` (after symbolic links are resolved), any destination
+with a value it cannot read. `barca.sink_path(declared)` answers from the same variable.
+Conformance: [the sinks setting](../../python/tests/test_sinks_mode.py) and
+[the mapping](../../crates/barca-model/src/sinks_mode.rs).
+
 ## A worker after a failed step
 
 Error details optionally include `worker_continues: true`: the step raised an exception that

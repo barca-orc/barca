@@ -20,8 +20,10 @@ pub(crate) async fn run_cmd(
     partition: Option<barca_service::selection::PartitionSelection>,
     batch: barca_service::batch::BatchOverride,
     allow_paused: bool,
+    sinks: Option<String>,
 ) -> Result<(), barca_service::BarcaError> {
     let mut cfg = barca_service::config::resolve(env)?;
+    cfg.sinks_flag(sinks.as_deref())?;
     // The configured server's ledger, unless --local (RFC-0007 section 4.1).
     cfg.ledger = ledger.map(barca_service::ledger::Ledger::attach);
     // The server backs up the ledger; this machine backs up nothing (barca docs server-mode).

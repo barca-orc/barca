@@ -128,6 +128,7 @@ async fn the_workers_a_wave_needs_start_together_and_no_more() {
             sink_staging: None,
             process_memory_budget: None,
             sink_staging_budget: None,
+            sinks: None,
         };
         let mut runtimes = Runtimes::new(pool_size);
         runtimes

@@ -52,6 +52,10 @@ pub(crate) const RUN_COLUMNS: &[&str] = &[
     // Why a cancelled run was cancelled (`barca_model::run_explain::Cancellation`, JSON; #925).
     // NULL otherwise and on older rows.
     "cancellation TEXT",
+    // Where the run wrote its `@sink`s when not at the declared paths (`--sinks`, #1389):
+    // `off` or `local:<absolute dir>`. NULL for a run that wrote them as declared and on
+    // older rows.
+    "sinks_mode TEXT",
 ];
 
 /// A schedule held back by `POST /schedule/{id}/pause` (#435): since when and until when

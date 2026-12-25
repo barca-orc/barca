@@ -26,6 +26,11 @@ pub(super) struct RunResults {
     /// Sinks that were not published: (step, declared sink path, why), in the order found.
     /// Their steps are recorded; the next run publishes them (#1006).
     pub(super) owed_sinks: Vec<(String, String, String)>,
+    /// A run with sinks off or redirected (`--sinks`, #1389): the nodes that declare sinks,
+    /// by base id, and the steps of them this run computed, whose declared sinks it did not
+    /// write. Both empty in a run that writes sinks as declared.
+    pub(super) withholds_sinks: HashSet<String>,
+    pub(super) sinks_withheld: Vec<String>,
     pub(super) timings: HashMap<String, (Option<f64>, Option<u64>)>,
     /// Rows each executed step's tabular result holds, when its worker counted them.
     pub(super) rows: HashMap<String, u64>,
@@ -171,6 +176,9 @@ impl RunResults {
         } else {
             // Its call is on the row the recorder has.
             self.batches.remove(node_id);
+        }
+        if planned && here && self.withholds_sinks.contains(step.base_id()) {
+            self.sinks_withheld.push(node_id.to_string());
         }
         let keep = unrecorded || self.keep_evidence;
         // Attempts belong to this exact lease, including its partition key.
@@ -378,6 +386,25 @@ impl RunResults {
     /// run hash. A sink that is owed is recorded as holding nothing barca knows of
     /// ([`barca_db::sink_publications::OWED`]), so the next run publishes it.
     pub(super) fn note_written_sinks(&mut self, dag: &Dag, run_hashes: &HashMap<String, String>) {
+        // Sinks off or redirected (#1389): the declared destination does not hold what the
+        // step computed. It is owed there, so a later run that writes sinks as declared
+        // publishes it from the cached result, and `barca status` says so until then.
+        let mut withheld = std::mem::take(&mut self.sinks_withheld);
+        withheld.sort();
+        withheld.dedup();
+        for id in withheld {
+            let declared = dag
+                .get_node(barca_model::StepId::parse(&id).base_id())
+                .and_then(|node| node.decl.declared_sinks.as_ref());
+            for sink in declared.into_iter().flatten() {
+                self.publications
+                    .push(barca_db::sink_publications::Publication {
+                        node_id: id.clone(),
+                        sink: sink.path.clone(),
+                        run_hash: barca_db::sink_publications::OWED.to_string(),
+                    });
+            }
+        }
         let mut ids: Vec<&String> = self.sinks.keys().collect();
         ids.sort();
         for id in ids {

@@ -703,6 +703,11 @@ pub struct NewMaterialization {
     pub(crate) components: Option<String>,
     /// The batched call that computed it (RFC-0013).
     pub(crate) batch: Option<String>,
+    /// The declared sinks the step's run did not write (sinks off or redirected, #1389):
+    /// each is recorded as owed in the transaction that writes this row ([`StepInsert`]), so
+    /// a run killed after the row is written still leaves the destination owed. Empty in a
+    /// run that writes its sinks as declared.
+    pub(crate) owed_sinks: Box<[String]>,
 }
 
 impl NewMaterialization {
@@ -744,7 +749,14 @@ impl NewMaterialization {
             observation_hash: None,
             components: None,
             batch: str_of("batch").map(str::to_string),
+            owed_sinks: Box::default(),
         }
+    }
+
+    /// With the declared sinks the step's run does not write ([`Self::owed_sinks`]).
+    pub fn with_owed_sinks(mut self, declared: Vec<String>) -> Self {
+        self.owed_sinks = declared.into_boxed_slice();
+        self
     }
 
     pub fn with_observation(mut self, revision: Option<String>) -> Self {
@@ -763,7 +775,17 @@ impl NewMaterialization {
 /// run hash. A run requeued and resumed on new code keeps its run id, so a step it re-executes
 /// under a new run hash gets a new row rather than leaving the earlier attempt's (#794).
 /// Prepared once per transaction and rebound for each row (#460).
-pub struct StepInsert(Prepared);
+///
+/// A row that names sinks its run did not write ([`NewMaterialization::owed_sinks`]) marks
+/// them owed here, in the caller's transaction, so the result and the mark are recorded
+/// together or not at all (#1389): a later run that writes sinks as declared publishes them
+/// from the cached result whether or not this run reached its end.
+pub struct StepInsert {
+    insert: Prepared,
+    conn: Connection,
+    /// Prepared on the first row that owes a sink, with this host's name.
+    owed: Option<(super::sink_publications::UpsertPublication, String)>,
+}
 
 impl StepInsert {
     // Turso otherwise intersects the node and run indexes, scanning this run
@@ -777,7 +799,11 @@ impl StepInsert {
     );
 
     pub async fn prepare(conn: &Connection) -> Result<Self, libsql::Error> {
-        prepare(conn, Self::SQL).await.map(Self)
+        Ok(Self {
+            insert: prepare(conn, Self::SQL).await?,
+            conn: conn.clone(),
+            owed: None,
+        })
     }
 
     /// Rows written: 1, or 0 when the run already recorded the node under this run hash.
@@ -786,8 +812,42 @@ impl StepInsert {
         row: &NewMaterialization,
         run_id: &str,
     ) -> Result<u64, libsql::Error> {
+        let written = self.insert_row(row, run_id).await?;
+        if written > 0 && !row.owed_sinks.is_empty() {
+            let (upsert, host) = match &mut self.owed {
+                Some(owed) => owed,
+                None => {
+                    self.conn
+                        .execute(crate::sink_publications::CREATE, ())
+                        .await?;
+                    self.owed.insert((
+                        super::sink_publications::UpsertPublication::prepare(&self.conn).await?,
+                        barca_model::process::local_host(),
+                    ))
+                }
+            };
+            for sink in &row.owed_sinks {
+                upsert
+                    .run(
+                        &row.node_id,
+                        sink,
+                        crate::sink_publications::OWED,
+                        host,
+                        run_id,
+                    )
+                    .await?;
+            }
+        }
+        Ok(written)
+    }
+
+    async fn insert_row(
+        &mut self,
+        row: &NewMaterialization,
+        run_id: &str,
+    ) -> Result<u64, libsql::Error> {
         let opt = |v: Option<String>| v.unwrap_or_default();
-        self.0
+        self.insert
             .execute([
                 row.node_id.clone(),
                 row.run_hash.clone(),

@@ -55,6 +55,17 @@ pub struct BarcaToml {
     pub server: Option<ServerToml>,
     pub execution: Option<ExecutionToml>,
     pub telemetry: Option<TelemetryToml>,
+    /// `[env.<name>]`: settings of one environment.
+    pub env: Option<BTreeMap<String, EnvToml>>,
+}
+
+/// `[env.<name>]`: what holds for every run in the environment `<name>`.
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct EnvToml {
+    /// Where the environment's runs write their `@sink`s (#1389): `off`, `local:<dir>` or
+    /// `declared`. `--sinks` and `BARCA_SINKS` come first.
+    pub sinks: Option<String>,
 }
 
 /// `[telemetry]`: what the telemetry integrations need beyond their environment variables.
@@ -588,6 +599,11 @@ pub struct ResolvedConfig {
     /// How many bytes of prepared sinks may wait to be published before a step publishes its
     /// own: `BARCA_SINK_STAGING_MAX_SIZE` > `[execution] sink_staging_max_size` > 8 GiB.
     pub sink_staging_max_size: crate::cache_size::MaxSize,
+    /// Where this environment's runs write their `@sink`s (#1389): `--sinks` (which the CLI
+    /// sets here) > `BARCA_SINKS` > `sinks` under `[env.<name>]` > as declared.
+    pub sinks: crate::sinks_mode::SinksMode,
+    /// Which setting chose [`Self::sinks`].
+    pub sinks_source: crate::sinks_mode::SinksSource,
     /// `[server] drain_timeout`: seconds `barca serve` waits for in-flight runs once told to
     /// stop, before it cancels them. Only `serve` reads it.
     pub drain_timeout_secs: u64,
@@ -643,6 +659,40 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// `--sinks`: where this command's run writes its `@sink`s, before `BARCA_SINKS` and
+    /// barca.toml (#1389). `None` leaves what those said.
+    pub fn sinks_flag(&mut self, flag: Option<&str>) -> Result<(), BarcaError> {
+        if let Some(raw) = flag {
+            self.sinks = crate::sinks_mode::SinksMode::parse(raw, "--sinks", &self.project_root)?;
+            self.sinks_source = crate::sinks_mode::SinksSource::Flag;
+        }
+        Ok(())
+    }
+
+    /// For a `barca serve`, before each run: an error when the sinks mode its settings give
+    /// now ([`sinks_now`]) is not the one it started with (#1389). The server reads its
+    /// configuration once; a `sinks` written to barca.toml afterwards would otherwise be
+    /// ignored by every run until a restart, and the declared destinations written. A
+    /// barca.toml that cannot be read now is refused too: what it says is not known.
+    pub fn sinks_unchanged(&self) -> Result<(), BarcaError> {
+        let stale = |now: String| {
+            BarcaError::Usage(format!(
+                "this barca server started with sinks {} ({}) and its settings now say {now} \
+                 for env {}; a server reads its configuration when it starts, so it starts no \
+                 run until it is restarted\nRestart `barca serve` to run with the new setting, \
+                 or put the setting back (barca docs sinks).",
+                self.sinks.describe(),
+                self.sinks_source.describe(),
+                self.env
+            ))
+        };
+        match sinks_now(&self.project_root, &self.env) {
+            Ok((now, _)) if now == self.sinks => Ok(()),
+            Ok((now, source)) => Err(stale(format!("{} ({})", now.describe(), source.describe()))),
+            Err(e) => Err(stale(format!("something it cannot read ({e})"))),
+        }
+    }
+
     /// Disposable evidence must outlive a server reader's temporary metadata view.
     pub fn inspection_cache_path(&self) -> PathBuf {
         self.project_root
@@ -1112,6 +1162,7 @@ pub fn resolve_with(
     let cache_metadata_max_size = cache_metadata_max_size(vars, file.cache.as_ref())?;
     let cache_pack_small = cache_pack_small(vars, file.cache.as_ref())?;
     let sink_staging_max_size = sink_staging_max_size(vars, file.execution.as_ref())?;
+    let (sinks, sinks_source) = sinks_mode(vars, file.env.as_ref(), &env, cwd)?;
     let capacity = capacity_setting_with(vars, file.execution.as_ref())?;
     let pool_size = pool_setting_with(vars, file.execution.as_ref())?;
     let file_budget = file
@@ -1180,6 +1231,8 @@ pub fn resolve_with(
                 cache_metadata_max_size,
                 cache_pack_small,
                 sink_staging_max_size,
+                sinks,
+                sinks_source,
                 drain_timeout_secs,
                 server_max_runs,
                 server_auth,
@@ -1304,6 +1357,8 @@ pub fn resolve_with(
         cache_metadata_max_size,
         cache_pack_small,
         sink_staging_max_size,
+        sinks,
+        sinks_source,
         drain_timeout_secs,
         server_max_runs,
         server_auth,
@@ -1418,6 +1473,125 @@ fn sink_staging_max_size(
              bytes, got {other}"
         ))),
     }
+}
+
+/// Where the runs of `env` write their sinks: `BARCA_SINKS` > `sinks` under `[env.<env>]`.
+fn sinks_mode(
+    vars: Vars<'_>,
+    file: Option<&BTreeMap<String, EnvToml>>,
+    env: &str,
+    root: &Path,
+) -> Result<(crate::sinks_mode::SinksMode, crate::sinks_mode::SinksSource), BarcaError> {
+    use crate::sinks_mode::{ENV_VAR, SinksMode, SinksSource};
+    if let Some(raw) = vars.get(ENV_VAR) {
+        return Ok((SinksMode::parse(&raw, ENV_VAR, root)?, SinksSource::EnvVar));
+    }
+    match file
+        .and_then(|envs| envs.get(env))
+        .and_then(|e| e.sinks.as_ref())
+    {
+        Some(raw) => Ok((
+            SinksMode::parse(raw, &format!("[env.{env}] sinks"), root)?,
+            SinksSource::Toml,
+        )),
+        None => Ok((SinksMode::Declared, SinksSource::BuiltIn)),
+    }
+}
+
+/// What a command that a barca server runs says about sinks on this machine (#1389): the
+/// client's own `--sinks` > `BARCA_SINKS` > `sinks` under `[env.<env>]` of the barca.toml at or
+/// above `cwd`. A request does not carry the setting, so the client compares this with the
+/// mode the server reports (`GET /health`) and refuses a run the server would write
+/// differently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientSinks {
+    pub mode: crate::sinks_mode::SinksMode,
+    pub source: crate::sinks_mode::SinksSource,
+    /// The setting as written (`off`, `local:out/x`), for the message.
+    pub raw: String,
+    /// The directory of a `local:` setting as written, when it is relative: each side reads
+    /// it under its own project root.
+    pub relative_dir: Option<String>,
+    /// The environment whose `[env.<env>]` was read.
+    pub env: String,
+}
+
+/// [`ClientSinks`] for a command typed in `cwd`: `None` when this machine sets nothing, in
+/// which case the server's own setting is the only one. `server_env` is the environment the
+/// server runs (the run's), which is the `[env.<name>]` read; without it, the client's own
+/// (`cli_env` > `BARCA_ENV` > `default_env` > `default`).
+pub fn client_sinks(
+    cwd: &Path,
+    flag: Option<&str>,
+    cli_env: Option<&str>,
+    server_env: Option<&str>,
+) -> Result<Option<ClientSinks>, BarcaError> {
+    client_sinks_with(cwd, flag, cli_env, server_env, Vars::Process)
+}
+
+fn client_sinks_with(
+    cwd: &Path,
+    flag: Option<&str>,
+    cli_env: Option<&str>,
+    server_env: Option<&str>,
+    vars: Vars<'_>,
+) -> Result<Option<ClientSinks>, BarcaError> {
+    use crate::sinks_mode::{ENV_VAR, SinksMode, SinksSource};
+    let root = find_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let file = load_toml(&root)?.unwrap_or_default();
+    let env = server_env
+        .map(str::to_string)
+        .or_else(|| cli_env.map(str::to_string))
+        .or_else(|| vars.get("BARCA_ENV"))
+        .or(file.default_env)
+        .unwrap_or_else(|| DEFAULT_ENV.to_string());
+    let (raw, name, source) = if let Some(raw) = flag {
+        (raw.to_string(), "--sinks".to_string(), SinksSource::Flag)
+    } else if let Some(raw) = vars.get(ENV_VAR) {
+        (raw, ENV_VAR.to_string(), SinksSource::EnvVar)
+    } else if let Some(raw) = file
+        .env
+        .as_ref()
+        .and_then(|envs| envs.get(&env))
+        .and_then(|e| e.sinks.clone())
+    {
+        (raw, format!("[env.{env}] sinks"), SinksSource::Toml)
+    } else {
+        return Ok(None);
+    };
+    let mode = SinksMode::parse(&raw, &name, &root)?;
+    let relative_dir = raw
+        .trim()
+        .strip_prefix("local:")
+        .filter(|dir| !Path::new(dir).is_absolute())
+        .map(|dir| normalize_lexically(Path::new(dir)).display().to_string());
+    Ok(Some(ClientSinks {
+        mode,
+        source,
+        raw: raw.trim().to_string(),
+        relative_dir,
+        env,
+    }))
+}
+
+/// The sinks mode `BARCA_SINKS` and `[env.<env>]` of the barca.toml in `root` give now. A
+/// `barca serve` reads its configuration once, at startup; it asks this before each run and
+/// starts none while the answer is not the mode it started with (#1389), so a setting made
+/// after the server started is never silently ignored.
+pub fn sinks_now(
+    root: &Path,
+    env: &str,
+) -> Result<(crate::sinks_mode::SinksMode, crate::sinks_mode::SinksSource), BarcaError> {
+    sinks_now_with(root, env, Vars::Process)
+}
+
+fn sinks_now_with(
+    root: &Path,
+    env: &str,
+    vars: Vars<'_>,
+) -> Result<(crate::sinks_mode::SinksMode, crate::sinks_mode::SinksSource), BarcaError> {
+    let file = load_toml(root)?.unwrap_or_default();
+    sinks_mode(vars, file.env.as_ref(), env, root)
 }
 
 /// Refuse the settings of the shared history, which 0.26.0 removed (RFC-0009), by name: a

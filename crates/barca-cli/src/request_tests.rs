@@ -63,6 +63,37 @@ fn files_are_checked_for_the_side_they_go_to() {
     }
 }
 
+/// `--sinks` is kept as typed wherever the command runs: a run here applies it, and a run
+/// on a server compares it with the mode the server reports and is refused when they differ
+/// (`client::runs::sinks_agree`, #1389; `python/tests/test_sinks_mode.py` runs both).
+#[test]
+fn sinks_is_kept_for_a_run_here_and_for_the_check_against_a_server() {
+    for command in ["get", "run"] {
+        for value in ["off", "local:out", "declared"] {
+            let line = format!("barca {command} total p.py --sinks {value}");
+            for side in [Side::Here, Side::Server] {
+                let (Request::Get { run, .. } | Request::Run { run, .. }) =
+                    request(&line, side).unwrap()
+                else {
+                    panic!("{line}");
+                };
+                assert_eq!(run.sinks.as_deref(), Some(value));
+            }
+        }
+    }
+    // It does not go with a read that runs nothing.
+    let argv = [
+        "barca",
+        "get",
+        "total",
+        "p.py",
+        "--cached-only",
+        "--sinks",
+        "off",
+    ];
+    assert!(Cli::try_parse_from(argv).is_err());
+}
+
 /// `--poll-sensors` runs the sensors on this machine: a server's dry run starts nothing, so
 /// the flag is refused there instead of ignored, and it is a dry run's flag only.
 #[test]

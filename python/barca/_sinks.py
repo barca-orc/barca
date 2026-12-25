@@ -85,8 +85,108 @@ STAGING_ENV = "BARCA_SINK_STAGING"
 STAGING_BUDGET_ENV = "BARCA_SINK_STAGING_BUDGET"
 
 
+# Where the run writes its sinks (#1389): unset or `declared` (at the paths the code declares),
+# `off` (nowhere) or `local:<absolute dir>` (under that directory). The coordinator decides:
+# it hands a step, the publisher and the helpers the paths the run writes, and sets this for
+# them. Nothing here redirects a write. `_guard` refuses one that is outside the mode, so a
+# path that reached this module some other way is an error and never a write to a declared
+# destination.
+MODE_ENV = "BARCA_SINKS"
+
+
 class SinkError(Exception):
     """A sink could not be written. The step that returned the value fails."""
+
+
+def mode() -> tuple[str, str | None]:
+    """The run's sinks mode: ``("declared", None)``, ``("off", None)`` or ``("local", dir)``.
+    A value that is none of those is ``("invalid", raw)``: every sink write is then refused."""
+    raw = os.environ.get(MODE_ENV, "").strip()
+    if raw in ("", "declared"):
+        return ("declared", None)
+    if raw == "off":
+        return ("off", None)
+    if raw.startswith("local:") and raw[len("local:") :] and "://" not in raw:
+        return ("local", raw[len("local:") :].rstrip("/") or "/")
+    return ("invalid", raw)
+
+
+def _guard(dest: str) -> None:
+    """Refuse to write a sink at `dest` unless the run's mode allows it: called before every
+    write, claim, swap and deletion at a sink's path. Under ``off`` nothing is allowed; under
+    ``local:<dir>`` only a local path inside ``<dir>``, symlinks resolved."""
+    kind, value = mode()
+    if kind == "declared":
+        return
+    if kind == "off":
+        raise SinkError(f"sinks are off for this run ({MODE_ENV}=off): refusing to write {dest}")
+    if kind == "invalid":
+        raise SinkError(
+            f"{MODE_ENV}={value} is not off, local:<dir> or declared: refusing to write {dest}"
+        )
+    assert value is not None
+    local = _storage.local_path_of(str(dest))
+    root = os.path.realpath(value)
+    real = os.path.realpath(local) if local is not None else None
+    if real is None or not (real == root or real.startswith(root.rstrip(os.sep) + os.sep)):
+        raise SinkError(
+            f"sinks are redirected to {value}/ for this run ({MODE_ENV}): refusing to write "
+            f"{dest}, which is outside it"
+        )
+
+
+def _segment(raw: str) -> str:
+    if raw == "":
+        return "%2F"
+    if raw == ".":
+        return "%2E"
+    if raw == "..":
+        return "%2E%2E"
+    return raw.replace("%", "%25")
+
+
+def local_target(directory: str, declared: str) -> str:
+    """Where ``local:<directory>`` writes a sink declared at `declared`. The same mapping as
+    `barca_model::sinks_mode::local_target`, which decides it for a run; both are tested
+    against one table (`crates/barca-model/src/sinks_mode_cases.json`)."""
+    dataset = declared.endswith("/")
+    body = declared[:-1] if dataset else declared
+    scheme, sep, rest = body.partition("://")
+    valid = (
+        bool(sep)
+        and scheme[:1].isascii()
+        and scheme[:1].isalpha()
+        and all(c.isascii() and (c.isalnum() or c in "+.-") for c in scheme)
+    )
+    if valid and scheme.lower() == "file":
+        top, local = "file", True
+    elif valid:
+        top, local = scheme, False
+    elif body.startswith("/"):
+        top, rest, local = "_abs", body, True
+    else:
+        top, rest, local = "_rel", body, True
+    parts = [directory, top]
+    for raw in rest.split("/"):
+        if local and raw in ("", "."):
+            continue
+        parts.append(_segment(raw))
+    return "/".join(parts) + ("/" if dataset else "")
+
+
+def redirected(declared: str) -> str | None:
+    """Where this run writes a sink declared at `declared` (`barca.sink_path`): the path
+    itself when sinks are written as declared, the path under the redirect directory, or
+    None when sinks are off."""
+    kind, value = mode()
+    if kind == "declared":
+        return declared
+    if kind == "local":
+        assert value is not None
+        return local_target(value, declared)
+    if kind == "off":
+        return None
+    raise SinkError(f"{MODE_ENV}={value} is not off, local:<dir> or declared")
 
 
 def is_dataset(path: str) -> bool:
@@ -455,6 +555,9 @@ def _parquet_to_json_lines(src: Path, dest: Path) -> None:
 
 
 def _target(prefix: str):
+    # Every operation on a dataset prefix goes through its target: the claim, the marker,
+    # the staging beside a local prefix, the swap and the pruning.
+    _guard(prefix)
     if _storage.is_remote(prefix):
         return _RemoteTarget(prefix)
     return _LocalTarget(prefix)
@@ -498,6 +601,24 @@ class _LocalTarget:
         self.root = Path(os.path.realpath(local))
         self.staging = self.root.parent / f".{self.root.name}{_STAGING_SUFFIX}"
 
+    def _no_symlink(self, path: Path) -> None:
+        """With sinks redirected (#1389), refuse `path` when a symlink is on the way to it
+        below the dataset, or is it: called before anything is created, replaced or removed
+        there. The prefix was checked to be inside the redirect directory (`_guard`), and a
+        symlink below it leads wherever it points, so a key directory that is one would take
+        the run's writes and deletions out of the directory. A run that writes sinks as
+        declared follows such a link, as it always did."""
+        if mode()[0] == "declared":
+            return
+        real = os.path.realpath(path)
+        if real != os.path.normpath(str(path)):
+            raise SinkError(
+                f"sinks are redirected for this run ({MODE_ENV}): {path} is reached through "
+                f"a symlink (it is {real}); refusing to write or delete through it. Remove "
+                "the symlink, or redirect to another directory"
+            )
+        _guard(real)
+
     def _read_marker(self) -> dict | None:
         try:
             with open(self.root / MARKER) as f:
@@ -539,6 +660,7 @@ class _LocalTarget:
         # A prepared key outlives the worker that staged it: it is named for the coordinator,
         # so no writer takes it for a dead writer's leftovers (`_clean_dead_stages`).
         owner = _owner_pid(root) if root is not None else os.getpid()
+        self._no_symlink(self.staging)
         while True:
             self.staging.mkdir(parents=True, exist_ok=True)
             try:
@@ -566,6 +688,8 @@ class _LocalTarget:
             dest = self.root
         else:
             dest = self.root / rel
+            # Before the key's parents are made: none of them, nor the key, is a symlink.
+            self._no_symlink(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
         if not dest.exists():
             os.rename(stage, dest)
@@ -592,6 +716,20 @@ class _LocalTarget:
             return {"removed": 0}
         _check_owner(self.shown, marker, asset)
         removed = 0
+
+        def levels(directory: Path, depth: int) -> None:
+            # The directories `walk` descends into, before it removes anything: with sinks
+            # redirected, one that is a symlink is refused (`_no_symlink`), and nothing of
+            # the dataset is removed.
+            for entry in sorted(os.listdir(directory)):
+                path = directory / entry
+                if entry.startswith(f"{dims[depth]}=") and path.is_dir():
+                    self._no_symlink(path)
+                    if depth + 2 < len(dims):
+                        levels(path, depth + 1)
+
+        if len(dims) > 1 and self.root.is_dir() and mode()[0] != "declared":
+            levels(self.root, 0)
 
         def walk(directory: Path, depth: int, rel: str) -> None:
             nonlocal removed
@@ -857,19 +995,22 @@ def write_sink(
     """
     started = time.perf_counter()
     dest = sink.get("path", "")
+    _guard(dest)
     if is_dataset(dest):
         base = node_id.split("[", 1)[0]
         outcome = write(result, sink, _partition_values(step, node_id), base)
         outcome["seconds"] = time.perf_counter() - started
-        return outcome
+        return _note_redirect(outcome, sink)
     fmt = file_format(sink, primary_fmt)
     if fmt not in ("json", "pickle", "parquet", "csv"):
         raise ValueError(
             f"sink serializer '{fmt}' is not supported yet (supported: json, pickle, parquet, csv)"
         )
     dest = _sink_dest(dest, node_id)
+    final = _through_symlink(dest)
+    _guard(final)
     if source is not None and fmt == primary_fmt:
-        size = copy_file(source, _through_symlink(dest))
+        size = copy_file(source, final)
     else:
         if fmt == "parquet" and resolve_format(result, fmt, warn=False) != "parquet":
             # An artifact may fall back to pickle (barca picks its file name), but a sink's
@@ -878,13 +1019,23 @@ def write_sink(
                 f"a {type(result).__name__} cannot be written as parquet; return a DataFrame, "
                 "Arrow table or DuckDB relation, or sink it as json or pickle"
             )
-        size = serialize(result, _through_symlink(dest), fmt)
-    return {
-        "path": str(dest),
-        "status": "ok",
-        "size_bytes": size,
-        "seconds": time.perf_counter() - started,
-    }
+        size = serialize(result, final, fmt)
+    return _note_redirect(
+        {
+            "path": str(dest),
+            "status": "ok",
+            "size_bytes": size,
+            "seconds": time.perf_counter() - started,
+        },
+        sink,
+    )
+
+
+def _note_redirect(outcome: dict, sink: dict) -> dict:
+    """Record on a sink's outcome the path its code declares, when the run redirected it."""
+    if sink.get("declared"):
+        outcome["redirected_from"] = sink["declared"]
+    return outcome
 
 
 def write_sinks(
@@ -975,6 +1126,7 @@ def prepare_sink(
 
     started = time.perf_counter()
     declared = sink.get("path", "")
+    _guard(declared)
     if is_dataset(declared):
         base = node_id.split("[", 1)[0]
         staged = _stage(result, sink, _partition_values(step, node_id), base, root)
@@ -1022,7 +1174,7 @@ def prepare_sink(
             "publish": {"kind": "file", "staged": str(staged_file)},
         }
     outcome.update(sink=declared, status="prepared", seconds=time.perf_counter() - started)
-    return outcome
+    return _note_redirect(outcome, sink)
 
 
 def discard_prepared(outcome: dict) -> None:
@@ -1090,7 +1242,9 @@ def publish_one(item: dict) -> dict:
                 target.drop_stage(stage)
         else:
             try:
-                copy_file(item["staged"], _through_symlink(item["path"]))
+                final = _through_symlink(item["path"])
+                _guard(final)
+                copy_file(item["staged"], final)
             finally:
                 Path(item["staged"]).unlink(missing_ok=True)
         answer["status"] = "ok"

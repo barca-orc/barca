@@ -163,6 +163,11 @@ when a node is out of date and when it is expected fresh or only rechecked are `
   destination refused it, or the run ended first); `detail` names the sink. The next `get` or
   `run` that reaches the node publishes it from the cached result (`barca docs sinks`,
   "Computed and published"). A partitioned node has it when a sink of any of its keys is owed.
+  A step computed by a run whose sinks were off or redirected (`--sinks`, `BARCA_SINKS`,
+  `[env.<name>] sinks`; experimental) has it too, and `detail` says so: its declared sinks were
+  never written. When the environment's own setting is not `declared`, status checks the sinks
+  that setting writes, prints a `Sinks:` line and adds `sinks_mode` to its JSON (`barca docs
+  sinks`, "Redirecting or disabling sinks for a run").
 - `local_only`, `store_only`, `mismatch`: only with an artifact store. `local_only`: the result
   is on this machine and not in the store, or its upload is pending (`detail` then carries the
   upload's last error); the next `get` or `run` uploads it. `store_only`: in the store, not on

@@ -497,6 +497,7 @@ fn coverage_counts_what_was_measured_and_an_unmeasured_asset_is_not_ok_for_data(
         as_of: None,
         rollup: None,
         filter: None,
+        sinks_mode: None,
     };
     let (_, pinned, late) = none();
     attach(

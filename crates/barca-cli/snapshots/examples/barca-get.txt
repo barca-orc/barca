@@ -63,6 +63,9 @@ Options:
       --env <ENV>
           Use a separate cache and history for this environment
 
+      --sinks <off|local:<dir>|declared>
+          Write no @sink (off) or all under a directory (local:<dir>) (experimental)
+
       --allow-paused
           Run a target even though it is paused (experimental)
 
@@ -136,6 +139,9 @@ Examples:
   barca get total --server https://barca.example.com --json   # on that server (barca docs server-mode)
   barca get total --local                  # run in this process: not on this project's barca serve, nothing sent to a configured server
   barca get total pipeline.py --allow-paused   # run it even though it is paused (barca docs incidents)
+  barca get pipeline.py --sinks off --env experiment   # an experiment: every step runs or is read from cache, no @sink is written (barca docs sinks)
+  barca get pipeline.py --sinks local:out/experiment   # every @sink is written under out/experiment/ instead of its declared path
+  BARCA_SINKS=local:out/experiment barca get pipeline.py   # the same from the environment; the flag wins
   barca get sales --server --queue last --refresh-all   # a backfill that waits its turn behind the server's scheduled runs (barca docs serve-ops)
   barca get --examples                     # the complete example collection; runs nothing
 

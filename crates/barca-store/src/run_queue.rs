@@ -430,6 +430,7 @@ mod tests {
             job: None,
             trigger: &trigger,
             traced: false,
+            sinks: None,
             scope: None,
         };
         push_with_record(

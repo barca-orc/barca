@@ -242,6 +242,7 @@ pub(super) async fn start_workers(
             .as_ref()
             .map(|s| s.prefix.to_string_lossy().into_owned()),
         sink_staging: Some(started.sink_staging.to_string_lossy().into_owned()),
+        sinks: cfg.sinks.as_setting(),
         process_memory_budget: cfg.process_memory_budget,
         sink_staging_budget: cfg
             .sink_staging_max_size
