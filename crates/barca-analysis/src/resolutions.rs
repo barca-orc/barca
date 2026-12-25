@@ -7,8 +7,8 @@
 //! (`barca_db::db::resolutions`). This joins that record to `materializations` a page of
 //! step ids at a time and hands each line to the caller as it is found, so the lines of a run
 //! are never all held. The run's record is: its set, decoded, and the keys of one node at a
-//! time (some 60 MB for a run of 100,000 keys that all resolved to an older result, a few MB
-//! for a warm run of as many).
+//! time. Measured at 100,000 keys of one node, the command peaks at about 60 MiB for a warm
+//! run and about 100 MiB for a run whose every key resolved to an older result.
 //!
 //! The rule: a run hash, artifact, content hash or computing run on a line is the one the run
 //! used, or the line says it is not known.
@@ -177,11 +177,12 @@ impl<'a> Tally<'a> {
 
     fn key(&mut self, resolved: Resolved, emit: &mut impl FnMut(Line)) {
         let line = key_line(self.base, self.partitioned, self.exact, resolved);
+        let cached = barca_model::step_status::StepStatus::Cached.as_str();
         *match line.status.as_str() {
             "computed" => &mut self.line.computed,
-            "cached" => &mut self.line.cached,
             "skipped" => &mut self.line.skipped,
             "failed" => &mut self.line.failed,
+            status if status == cached => &mut self.line.cached,
             _ => &mut self.line.unknown,
         } += 1;
         self.line.listed += 1;

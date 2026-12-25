@@ -4157,16 +4157,52 @@ runs that between them have every status:
 `run` line:
 
 <!-- BEGIN GENERATED schema history_keys_run -->
+| Key | Type | Present |
+|---|---|---|
+| `reason` | string | sometimes |
+| `recorded` | boolean | always |
+| `run_id` | string | always |
+| `status` | string | always |
+| `type` | string | always |
 <!-- END GENERATED schema history_keys_run -->
 
 `key` line:
 
 <!-- BEGIN GENERATED schema history_keys_key -->
+| Key | Type | Present |
+|---|---|---|
+| `artifact` | null \| string | always |
+| `computed_at` | null \| string | always |
+| `computed_by` | null \| string | always |
+| `content_hash` | null \| string | always |
+| `exact` | boolean | always |
+| `format` | null \| string | always |
+| `node` | string | always |
+| `node_id` | string | always |
+| `partition` | null \| string | always |
+| `run_hash` | null \| string | always |
+| `size_bytes` | integer \| null | always |
+| `status` | string | always |
+| `type` | string | always |
 <!-- END GENERATED schema history_keys_key -->
 
 `node` line:
 
 <!-- BEGIN GENERATED schema history_keys_node -->
+| Key | Type | Present |
+|---|---|---|
+| `cached` | integer | always |
+| `computed` | integer | always |
+| `exact` | boolean | always |
+| `expected` | integer | always |
+| `failed` | integer | always |
+| `keys` | string | always |
+| `listed` | integer | always |
+| `node` | string | always |
+| `partitioned` | boolean | always |
+| `skipped` | integer | always |
+| `type` | string | always |
+| `unknown` | integer | always |
 <!-- END GENERATED schema history_keys_node -->
 
 | Line | Key | Values |

@@ -473,11 +473,10 @@ impl Pages {
             .collect::<Vec<_>>()
             .join(",");
         // Three rows of each step: the run's own; the newest it could have read, which leaves
-        // out what a refresh set aside before the run started (the refreshing run's
-        // `runs.id` is lower) unless it is the next one; and the newest set aside by a
-        // refreshing run that started before this run and is not known to have ended before
-        // it started. That one was readable or not depending on which came first, and the
-        // rows do not say.
+        // out what a refresh set aside unless the refreshing run started after this one
+        // (its `runs.id` is higher); and the newest set aside by a refreshing run that
+        // started before this run and is not known to have ended before it started. That one
+        // was readable or not depending on which came first, and the rows do not say.
         let finished = SECOND.replace("{}", "x.finished_at");
         let sql = format!(
             "WITH wanted(node_id, run_hash) AS (VALUES {wanted}) SELECT w.node_id, \

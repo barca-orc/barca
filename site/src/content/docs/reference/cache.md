@@ -237,12 +237,12 @@ What is recorded, and when the answer is exact:
   node with the same keys, so a key that has left the node's partitions is not listed. A run
   that decided a selection (`--partition`, a refresh) recorded the keys it decided
   (`"listed"`).
-- `keys: "counted"`: the run could tell how many keys the node had and not which (the output
-  of its partition source could not be read when the run ended). The keys listed are then
-  those with a result up to the run. When their number is not the number the run counted, a
-  key that had left the node is among them with its last result: every `key` line of the
-  node then has `exact: false` (a `?` after the status in the text output), and so has the
-  `node` line.
+- `keys: "counted"`: the run could tell how many keys the node had and not which (for
+  example, the output of its partition source could not be read when the run was recorded).
+  The keys listed are then those with a result up to the run. When their number is not the
+  number the run counted, a key that had left the node is among them with its last result:
+  every `key` line of the node then has `exact: false` (a `?` after the status in the text
+  output), and so has the `node` line.
 - `unknown`: the run had the key, and which result it resolved to cannot be told. The
   metadata trim has since deleted a result of that step (one superseded and evicted,
   [Disk Use](/reference/disk/)), which may be the one the run read or the one it computed, so the
@@ -261,7 +261,8 @@ What is recorded, and when the answer is exact:
 - It reads this machine's metadata database: it takes `--env`, and `--server` is refused.
 - Memory: the lines are written as they are read, but the run's record is read whole: its
   nodes, the keys of one node at a time, and the keys that resolved to an older result.
-  @@MEM@@
+  Measured at 100,000 keys of one node: a peak of about 60 MiB for a warm run, and about
+  100 MiB for a run whose every key resolved to an older result.
 
 To compare two runs in one query, write each to a file and join them:
 
