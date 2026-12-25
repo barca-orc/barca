@@ -185,6 +185,14 @@ every database from before 0.29.2 (#629):
   `host`, `error`, `attempts`, timestamps). A database without it (opened read-only, or a copy
   being validated) reads as having no pending uploads. Only rows of this host are read, retried
   or shown. Older binaries ignore the table.
+- `pending_uploads.awaited_at` (TEXT, nullable, #1364): when a command on this machine began
+  to wait for the upload, which a live run holds (UTC text in SQLite's `datetime('now')`
+  format); `NULL` when none has. The holding run uploads those rows next
+  ([artifact-upload-receipts.md](artifact-upload-receipts.md), "Awaited rows go next"). A
+  database from an earlier release gains the column in the additive migration, with `NULL`
+  in every row. Older binaries ignore it: they name the columns they read and write, so a
+  row they record again has `NULL` there, and a run of an older binary that holds an awaited
+  row uploads it in its turn, as before.
 - `runs.triggered_by` (`manual`, `api`, `schedule`, `client`), `runs.scheduled_at`,
   `runs.schedule_id` and `runs.outcome_json` (all TEXT, nullable, 0.27.0, #393): what started a
   run, the tick and schedule of a scheduled run, and the full outcome of a run `barca serve`

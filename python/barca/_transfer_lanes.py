@@ -98,6 +98,14 @@ class _Lane:
             return False
         return True
 
+    def tell(self, msg: dict) -> None:
+        """Pass on a request that has no reply (`first`)."""
+        try:
+            with self._send:
+                _send_frame(self._sock, msg)
+        except OSError:
+            pass  # the lane is gone: what it had is answered as failed
+
     def _relay(self) -> None:
         while True:
             try:
@@ -170,6 +178,13 @@ class _Lanes:
         with self._lock:
             self._here += 1
         return False
+
+    def tell(self, msg: dict) -> None:
+        """Pass a request that has no reply (`first`) on to every other process: the one
+        that has a put it names serves it ahead of its turn, the others know none of them."""
+        for lane in self._lanes:
+            if lane.alive:
+                lane.tell(msg)
 
     def close(self) -> None:
         for lane in self._lanes:

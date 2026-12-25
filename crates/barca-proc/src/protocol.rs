@@ -347,6 +347,10 @@ pub enum TransferRequest {
     /// a plain directory, its SHA-256 in `sha256`); an `Error` with `missing` when it is not
     /// there. Moves no bytes (RFC-0009: `get` repairs an `unsynced` target).
     Stat { id: u64, remote: String },
+    /// Send the uploads with these request ids next, ahead of the uploads queued before
+    /// them (#1364): a command on this machine waits for them. One that has started, has
+    /// its answer or is not known is left as it is. Has no reply.
+    First { ids: Vec<u64> },
     /// Finish in-flight transfers, then exit.
     Shutdown,
 }

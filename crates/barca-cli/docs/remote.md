@@ -191,7 +191,9 @@ of it, including what a backup contains, the cadence settings and a server's bac
   of their own, half of `transfer_concurrency` (2) at a time, so they are never in front of a
   fetch a step waits for or of an upload of the run; they share the connection to the store
   with the run's transfers. The small ones go with the run's small uploads, in the order they
-  were queued, so a backlog of them is ahead of the run's own small uploads. Two uploads to
+  were queued, so a backlog of them is ahead of the run's own small uploads. The ones another
+  command on the machine waits for go next, up to 4 at a time, ahead of both queues ("When an
+  upload fails after the steps succeeded"). Two uploads to
   the same store location by one run are sent one after the other, in the order queued.
 - How a file is uploaded: to S3, a file of 10 MiB or more goes as a multipart upload of 5 to
   50 MiB parts, 10 at a time (a file up to 500 MiB goes in one round of parts); a smaller one
@@ -359,10 +361,16 @@ that run has uploaded them the command's steps are cache hits. A command also as
 server again, once, when a result was pending at the time it first asked: another run may
 have uploaded it in between.
 
-The holding run uploads in the order it took the results, and does not put the awaited ones
-first: the wait can last as long as that run's whole backlog. The count at the end of the
-line is how many results that run still holds (the awaited ones included, and its own steps'
-uploads in flight). If that run's upload of a result fails, it gives the result back at
+The holding run uploads the awaited results next, ahead of the rest of what it took: it
+looks for them twice a second, and an upload it has already started is not sent again. So
+the wait lasts about as long as the uploads of those results, not as long as that run's
+whole backlog. (A run holding 323 pending results, the three a `get report` needed queued
+last, against a store that took 2 s an upload: the `get report` had its hits after 2.7 s,
+with 257 results still to upload. Through 0.63.9 it waited 12.3 s, until the last one.) The
+count at the end of the line is how many results that run still holds (the awaited ones
+included, and its own steps' uploads in flight). Only results taken from earlier runs are
+moved: a `get -o url` that waits for a step the holding run computed itself waits behind the
+uploads that run queued before it. If that run's upload of a result fails, it gives the result back at
 once, with the error, while it goes on with its steps, and the waiting command takes and
 uploads it. (A `get slow` that took three pending results while the store refused uploads,
 then the store made writable: a `get report` started during the slow step uploaded the three

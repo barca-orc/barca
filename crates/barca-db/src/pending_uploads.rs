@@ -26,8 +26,15 @@ pub(crate) const CREATE: &str = "CREATE TABLE IF NOT EXISTS pending_uploads (
     error TEXT,
     attempts INTEGER DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now')),
-    updated_at TEXT DEFAULT (datetime('now'))
+    updated_at TEXT DEFAULT (datetime('now')),
+    awaited_at TEXT
 )";
+
+/// `awaited_at` (#1364): when a command began to wait for the upload, which a run alive on
+/// this machine holds ([`ask_first`]); NULL when none has. The holding run uploads those next
+/// ([`asked_first`]). Added within format 1: a database from an earlier release gains it in
+/// the additive migration, and an earlier release ignores it.
+pub(crate) const COLUMNS: &[&str] = &["awaited_at TEXT"];
 
 /// One result whose upload has not succeeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +288,48 @@ pub async fn give_back(
         Ok(())
     })
     .await
+}
+
+/// Say that a command waits for the uploads at `store_paths`, which runs alive on this
+/// machine hold: each holding run reads it ([`asked_first`]) and uploads those next, ahead
+/// of the rest of what it holds (#1364). Without it a command waited for the holder's whole
+/// queue when the results it needed were at the end of it. A row no run holds is not marked:
+/// the next claim takes it. The mark stays when another run takes the row over, and goes
+/// with the row, or when a run records the location again.
+pub async fn ask_first(db_path: &str, store_paths: &[&str]) -> Result<(), BarcaError> {
+    if store_paths.is_empty() || !std::path::Path::new(db_path).exists() {
+        return Ok(());
+    }
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    if !has_table(&conn).await? {
+        return Ok(());
+    }
+    db::with_tx(&conn, "BEGIN IMMEDIATE", "pending uploads", async {
+        for at in store_paths {
+            db::uploads::ask_first(&conn, at, IN_FLIGHT)
+                .await
+                .map_err(failed("marking an awaited upload"))?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The uploads `run` holds on this machine: how many, and the store locations of the ones a
+/// command waits for ([`ask_first`]), the longest awaited first. Read-only.
+pub async fn asked_first(db_path: &str, run: &str) -> Result<(u64, Vec<String>), BarcaError> {
+    if !std::path::Path::new(db_path).exists() {
+        return Ok((0, Vec::new()));
+    }
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    if !has_table(&conn).await? {
+        return Ok((0, Vec::new()));
+    }
+    db::uploads::asked_first(&conn, run, IN_FLIGHT, &barca_model::process::local_host())
+        .await
+        .map_err(failed("reading the awaited uploads"))
 }
 
 /// What [`claim_or_held`] would answer for `run` now, with nothing taken: one read, so a
@@ -563,6 +612,90 @@ mod tests {
         assert!(list(&path).await.unwrap().is_empty());
         let (_db, conn) = db::open_conn(&path).await.unwrap();
         assert!(!has_table(&conn).await.unwrap());
+    }
+
+    /// #1364: a command that waits for uploads a run holds marks them, and the holding run
+    /// reads which of its uploads are awaited. The mark is on held rows only, stays when
+    /// another run takes the row over, and goes when the location is recorded again.
+    #[tokio::test]
+    async fn a_holding_run_reads_which_of_its_uploads_a_command_waits_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh(&dir, "m.db").await;
+        assert_eq!(asked_first(&path, "r2").await.unwrap(), (0, vec![]));
+        let rows = [
+            upload("s/a/h.json", "p.py:a"),
+            upload("s/b/h.json", "p.py:b"),
+            upload("s/c/h.json", "p.py:c"),
+        ];
+        record(&path, &rows).await.unwrap();
+        // No run holds it: the next claim takes it, and nothing is marked.
+        ask_first(&path, &["s/a/h.json"]).await.unwrap();
+        assert_eq!(claim(&path, "r2", |_| true).await.unwrap().len(), 3);
+        assert_eq!(asked_first(&path, "r2").await.unwrap(), (3, vec![]));
+        ask_first(&path, &["s/c/h.json", "s/none/h.json"])
+            .await
+            .unwrap();
+        ask_first(&path, &["s/b/h.json", "s/c/h.json"])
+            .await
+            .unwrap();
+        let (held, awaited) = asked_first(&path, "r2").await.unwrap();
+        assert_eq!(held, 3);
+        assert_eq!(
+            awaited.iter().collect::<std::collections::BTreeSet<_>>(),
+            ["s/b/h.json".to_string(), "s/c/h.json".to_string()]
+                .iter()
+                .collect()
+        );
+        assert_eq!(asked_first(&path, "r3").await.unwrap(), (0, vec![]));
+        // `r2` is not alive: `r3` takes its uploads, and finds the awaited ones.
+        assert_eq!(claim(&path, "r3", |_| true).await.unwrap().len(), 3);
+        assert_eq!(asked_first(&path, "r3").await.unwrap().1.len(), 2);
+        assert_eq!(asked_first(&path, "r2").await.unwrap(), (0, vec![]));
+        // Computed again: another result at that location, which nobody has asked for.
+        let again = PendingUpload {
+            run_id: Some("r3".to_string()),
+            error: Some(IN_FLIGHT.to_string()),
+            ..rows[2].clone()
+        };
+        record(&path, &[again]).await.unwrap();
+        assert_eq!(
+            asked_first(&path, "r3").await.unwrap(),
+            (3, vec!["s/b/h.json".to_string()])
+        );
+        // Uploaded: the mark goes with the row.
+        let done = Settled::Retried {
+            run: "r3".to_string(),
+            upload: Box::new(rows[1].clone()),
+            sha256: None,
+        };
+        settle(&path, &[("s/b/h.json".to_string(), done)])
+            .await
+            .unwrap();
+        assert_eq!(asked_first(&path, "r3").await.unwrap(), (2, vec![]));
+    }
+
+    /// A database of an earlier release has no `awaited_at`: it gains the column when a
+    /// command of this release opens it, and its rows are kept.
+    #[tokio::test]
+    async fn a_database_of_an_earlier_release_gains_the_awaited_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh(&dir, "m.db").await;
+        record(&path, &[upload("s/a/h.json", "p.py:a")])
+            .await
+            .unwrap();
+        {
+            let (_db, conn) = db::open_conn(&path).await.unwrap();
+            conn.execute("ALTER TABLE pending_uploads DROP COLUMN awaited_at", ())
+                .await
+                .unwrap();
+        }
+        db::init_db(&path).await.unwrap();
+        assert_eq!(claim(&path, "r2", |_| true).await.unwrap().len(), 1);
+        ask_first(&path, &["s/a/h.json"]).await.unwrap();
+        assert_eq!(
+            asked_first(&path, "r2").await.unwrap(),
+            (1, vec!["s/a/h.json".to_string()])
+        );
     }
 
     /// #1323: a run takes the uploads earlier runs left, and until it settles them no other

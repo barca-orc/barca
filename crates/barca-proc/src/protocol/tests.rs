@@ -634,6 +634,11 @@ fn transfer_request_wire_shapes() {
         serde_json::json!({"type": "put", "id": 9, "local": "/w/a", "remote": "s3://b/a",
                 "earlier": true})
     );
+    // The uploads a command waits for (#1364), by the ids of their `put`s.
+    assert_eq!(
+        serde_json::to_value(TransferRequest::First { ids: vec![9, 4] }).unwrap(),
+        serde_json::json!({"type": "first", "ids": [9, 4]})
+    );
     let get = TransferRequest::Get {
         id: 8,
         remote: "s3://b/x".into(),

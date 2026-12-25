@@ -15,6 +15,11 @@ reply carries the request id.
        waits in a queue of its own (`_earlier_concurrency`), so it is never in front of a
        fetch or an upload of the run that started this helper; a small one goes with the
        other small uploads, in the order it arrived.
+  → {"type": "first", "ids": [id, ...]}         send these "earlier" puts next (#1364)
+       A command on this machine waits for them: each one no thread has started is sent
+       now, ahead of the puts queued before it, by threads of their own (`_FIRST_CONCURRENCY`
+       at a time). One that has started, has its reply or is not known is left as it is.
+       No reply of its own: each put still gets exactly one.
   → {"type": "get", "id", "remote", "local"}    download remote → local (atomic)
        optional "sha256": the hash recorded for the artifact. A local copy with that hash
        is kept as it is; any other is replaced by the store's copy.
@@ -73,6 +78,9 @@ _DEFAULT_CONCURRENCY = 4
 _SMALL_CONCURRENCY = 64
 _SMALL_BYTES = 8 * 1024 * 1024
 _SMALL_BUDGET = 16 * _SMALL_BYTES
+# Uploads sent ahead of their turn (`first`) at once. They wait for neither the small
+# uploads' budget of bytes nor the queue of large earlier uploads.
+_FIRST_CONCURRENCY = 4
 # How many processes may share the small uploads (`_Lanes`), this one included.
 _MAX_PROCESSES = 4
 _DEFAULT_RETRIES = 3
@@ -192,6 +200,8 @@ def _transfer(msg: dict, observer=None) -> dict:
 
 def _handle(msg: dict, requests: _Requests, retries: int, backoff: float, observer=None) -> None:
     req_id = msg["id"]
+    if not requests.take(req_id):
+        return  # served ahead of its turn (`first`), or resolved already
     attempt = 0
     while True:
         attempt += 1
@@ -298,7 +308,7 @@ def serve(
     _runtime.adopt(sock)
     # A connection for every request that may be in flight: the small uploads, and the parts
     # of the large ones.
-    large = max(1, concurrency) + _earlier_concurrency(concurrency)
+    large = max(1, concurrency) + _earlier_concurrency(concurrency) + _FIRST_CONCURRENCY
     _storage.want_connections(_SMALL_CONCURRENCY + large * _storage.S3_CONCURRENCY)
     requests = _Requests(timeout)
     stop = threading.Event()
@@ -314,6 +324,10 @@ def serve(
     )
     small = ThreadPoolExecutor(
         max_workers=_SMALL_CONCURRENCY, thread_name_prefix="barca-xfer-small"
+    )
+    # Earlier uploads a command waits for (`first`): ahead of the others, whatever their size.
+    first = ThreadPoolExecutor(
+        max_workers=_FIRST_CONCURRENCY, thread_name_prefix="barca-xfer-first"
     )
     budget = _Budget(_SMALL_BUDGET)
     lanes = _Lanes(processes, requests, inspection_cache)
@@ -331,13 +345,27 @@ def serve(
                 # attempt may still be stuck, and must not hold up exit.
                 requests.wait_idle()
                 return
+            if kind == "first":
+                # The thread whose turn it is finds the request taken and leaves it. A put
+                # another process has (`_Lanes`) is that process's to move.
+                for req_id in msg.get("ids", ()):
+                    queued = requests.ahead(req_id)
+                    if queued is not None:
+                        first.submit(_handle, queued, requests, retries, backoff, observer)
+                lanes.tell(msg)
+                continue
             if kind in ("put", "get", "probe", "stat"):
                 requests.accept(msg["id"])
                 size = _small_size(msg.get("local")) if kind == "put" else None
+                left_earlier = kind == "put" and msg.get("earlier")
                 if size is None:
-                    queue = earlier if kind == "put" and msg.get("earlier") else pool
+                    if left_earlier:
+                        requests.movable(msg)
+                    queue = earlier if left_earlier else pool
                     queue.submit(_handle, msg, requests, retries, backoff, observer)
                 elif not lanes.take(msg, size):
+                    if left_earlier:
+                        requests.movable(msg)
                     small.submit(
                         _served_here, lanes, budget, size, msg, requests, retries, backoff, observer
                     )
@@ -347,6 +375,7 @@ def serve(
         pool.shutdown(wait=False, cancel_futures=True)
         earlier.shutdown(wait=False, cancel_futures=True)
         small.shutdown(wait=False, cancel_futures=True)
+        first.shutdown(wait=False, cancel_futures=True)
 
 
 def _earlier_concurrency(concurrency: int) -> int:

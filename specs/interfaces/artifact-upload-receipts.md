@@ -1,6 +1,8 @@
 # Artifact upload receipts
 
-Specification version: 7. Status: implemented. Version 7 (#1371) restarts the limit of a
+Specification version: 8. Status: implemented. Version 8 (#1364) has the run that holds
+rows another command waits for upload those next ("Earlier pending uploads"). Version 7
+(#1371) restarts the limit of a
 wait for another run's rows the first time an awaited row changes holder ("Earlier pending
 uploads"). Version 6 (#1364) has a run give back the rows
 it claimed to upload beside its steps before it waits for another run's, and restarts the
@@ -142,6 +144,33 @@ computes a location again while its earlier upload is in flight (a sensor poll, 
 the run's upload follows it and the store ends with the run's bytes. That earlier upload's
 answer is then ignored; the run's own receipt settles the row. The order holds within one
 run's helper, not across runs.
+
+**Awaited rows go next (version 8, #1364).** A command that waits for rows a live run holds
+("Before a run that asks a server's ledger" below) writes the time into `awaited_at` of each
+such row (`pending_uploads::ask_first`: only a row whose `error` is the in-flight marker,
+and only once), and again for a row it sees held by another run than when it asked. A run
+that queued earlier uploads reads its awaited rows every 500 ms
+(`pending_uploads::asked_first`) and sends its helper `first` with the request ids of the
+ones it has not asked for yet ([worker-protocol.md](worker-protocol.md)). The helper serves
+each such upload that no thread has started on threads of their own, 4 at a time, ahead of
+the large earlier queue and of the small-upload queue and its budget of bytes; the thread
+whose turn comes later finds the request taken, so the object is uploaded once and gets one
+reply. An upload that has started is not sent again, and one waiting behind another upload
+to the same store location has not been sent to the helper and is not moved. The mark stays
+when another run claims the row, so the run that takes a dead holder's rows over finds them
+awaited at its first look; it goes with the row, and `RecordPending` clears it when a run
+records the location again. It is never cleared when the waiting command stops waiting: a
+row stays ahead of the others for no one. Only a run that queued earlier uploads looks, so
+a run's own step uploads are not moved (a `get -o url` that waits for one still waits behind
+the small uploads queued before it). Up to version 7 the holder was not told, and the wait
+lasted as long as its queue in front of the awaited rows.
+
+Conformance: `test_the_run_that_holds_a_backlog_uploads_first_what_another_command_waits_for`
+(320 rows of one run ahead of the three a command needs, each upload 2 s: the command had its
+hits after 2.7 s with 257 rows still held, and after 12.3 s with none held in version 7),
+`TestEarlierUploads::test_an_earlier_upload_asked_for_first_goes_ahead_of_the_ones_queued_before_it`,
+`transfer::tests::the_helper_is_asked_to_send_the_awaited_earlier_uploads_next`,
+`pending_uploads::tests::a_holding_run_reads_which_of_its_uploads_a_command_waits_for`.
 
 **Settled like the run's own, if the row still is the run's.** A confirmation is handed to
 the step recorder as it arrives. It deletes the pending row, filling a missing `output_hash`,
@@ -291,10 +320,10 @@ row is held:
 - The rows the holder gave back (an upload failed, it was cancelled, it failed, or it was
   killed and is no longer alive) are claimed and uploaded by the waiting run.
 
-The holder uploads in the order it queued the rows and is not told which ones are awaited:
-the wait can last as long as the holder's whole backlog (with 304 rows held and uploads
-that take seconds each, a command that needed the last three waited for nearly all of
-them). It gives up when there was no progress towards the awaited rows for
+The holder uploads the awaited rows next ("Awaited rows go next" above), so the wait lasts
+as long as their own uploads and the ones the holder had started, not its whole backlog (up
+to version 7: with 304 rows held and uploads that take seconds each, a command that needed
+the last three waited for nearly all of them). It gives up when there was no progress towards the awaited rows for
 `transfer_timeout`, the limit of one upload attempt. Progress is an awaited row that is no
 longer held, or a row settled by a run that held awaited rows at the last look and still
 holds some (any row that run held counts, since the awaited ones may be behind others in
@@ -362,9 +391,10 @@ file, the store holds the earlier bytes at that location. A second machine that 
 result then gets the value in the store, exit 0, with `[barca] warning: <node>: the copy at
 <path> is not the one this result was recorded with (another run overwrote it, or it was
 changed). Using it. Recompute with --refresh <node>.` when the digest the server recorded is
-the later one. A run that waits for rows another run holds can wait for that run's whole
-backlog (above); telling the holder which rows are awaited, so that it uploads them next,
-needs a mark on the row and a reordering request to the transfer helper, and is not done. A
+the later one. A run that waits for a step the holding run computed itself (a `get -o url`)
+still waits behind the uploads that run queued before it: only earlier uploads are moved
+("Awaited rows go next"). The small uploads of a helper with more than one process are
+moved by the process that has them; that path is from the code and was not run. A
 `--refresh` that reaches the server while another run on this host is sending a held post
 that still names the refreshed result is not ordered against that post (from the code; not
 run). A row the store refuses every time is
