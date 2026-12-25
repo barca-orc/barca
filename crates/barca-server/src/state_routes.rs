@@ -37,6 +37,7 @@ pub async fn health(State(state): State<AppState>) -> Json<ServerHealth> {
         capabilities: Capabilities {
             event_resume: 1,
             ledger_post_bytes: barca_service::ledger::POST_MAX_BYTES as u64,
+            with_upstream: true,
         },
         env: cfg.env.clone(),
         // The artifact store this server writes to, so a client can refuse a mismatched

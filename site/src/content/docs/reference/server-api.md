@@ -92,6 +92,7 @@ Content-Type: application/json
   "dry_run": false,
   "batch": ["scored=1000"],     // optional --batch overrides for nodes declaring batch=
   "partition": "region=emea",   // optional --partition, as the flag takes it (a JSON object or array for exact keys)
+  "with_upstream": true,        // optional --with-upstream, with partition and a target: also run what the selected keys read whole (experimental)
   "values": false,              // get -o value: final_output holds the values, not artifact pointers
   "allow_paused": false,        // --allow-paused: run a target that `barca pause` paused
   "queue": "next",              // --queue: "last" joins the run queue behind every waiting run, scheduled ones included (experimental)

@@ -11,9 +11,8 @@ from pathlib import Path
 import barca
 import pytest
 
-from .helpers import RUN, clean_env
+from .helpers import RUN
 from .helpers import barca as run_barca
-from .served import Serve
 
 PIPELINE = """
 from barca import asset, collect, partitions, task
@@ -372,23 +371,3 @@ def share(k: str, f: int, t: int) -> str:
         )
         d = doc(cli(project, *select, "--with-upstream", "--json", "-o", "value"))
         assert d["final_output"] == {"k=a": "a: 1 of 6"}
-
-
-def test_a_server_request_computes_a_cached_upstream_and_refuses_the_flag(project):
-    server = Serve(project, "--no-schedule", env=clean_env(BARCA_POOL_SIZE="2"))
-    url = f"http://127.0.0.1:{server.port}"
-    try:
-        select = ("get", "report", "--partition", "k=a", "--server", url)
-        e = error(cli(project, *select, "--json", code=2))
-        assert "would run 3 steps outside the selection" in e["error"]
-        err = cli(project, *select, "--with-upstream", code=2)
-        assert "--with-upstream is not sent to a server yet" in err.stderr
-        cli(project, "get", "total", "--server", url)
-        d = doc(cli(project, *select, "--json"))
-        assert ran(d) == {"share": ["k=a"], "report": ["k=a"]}
-        assert d["partition_selection"]["upstream_nodes"] == [
-            "pipeline.py:base",
-            "pipeline.py:total",
-        ]
-    finally:
-        server.stop()

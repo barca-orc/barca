@@ -15,6 +15,11 @@ pub struct RunScope {
     pub cascade: bool,
     /// Canonical JSON accepted by the partition selector; absent means all keys.
     pub partition: Option<String>,
+    /// `--with-upstream` (`with_upstream` of `POST /runs`): the run could execute steps
+    /// outside `partition` that its selected keys read whole. Absent when it could not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+    pub with_upstream: bool,
     pub batch: Vec<String>,
     pub pin_manual: bool,
     pub hold_paused: bool,

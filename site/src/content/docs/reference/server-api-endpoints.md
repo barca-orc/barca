@@ -114,7 +114,7 @@ GET /health
 { "status": "ok", "version": "0.42.0", "api_version": 1, "env": "default", "store_uri": null,
   "read_only": false, "scheduler": true, "scheduler_enabled": true, "metadata_error": null,
   "load_errors": [], "cache": { "size_bytes": 1830000000, "limit_bytes": 20000000000 },
-  "capabilities": { "event_resume": 1, "ledger_post_bytes": 2097152 },
+  "capabilities": { "event_resume": 1, "ledger_post_bytes": 2097152, "with_upstream": true },
   "started_at": "2026-11-09T20:02:23.000Z",
   "queue": { "running": 0, "queued": 0, "paused": false, "max_runs": 16, "capacity": null } }
 ```
@@ -124,7 +124,8 @@ GET /health
 `GET /queue` reports it, `started_at` when this server started, and `capabilities` the optional
 protocol features it supports (`event_resume`: run event streams resume from `Last-Event-ID`;
 `ledger_post_bytes`: the largest body `POST /ledger/runs`, `POST /ledger/lookup` and `POST /ledger/refresh` read, reported
-by a server that takes a run in several requests).
+by a server that takes a run in several requests; `with_upstream`: `POST /runs` takes
+`with_upstream`, absent from a server that does not, experimental).
 With `--auth token`, `/health` needs a bearer token like every other API route.
 
 `api_version` is the major version of this API (`1`); a client refuses another, and additive

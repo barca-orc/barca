@@ -61,7 +61,7 @@ command is experimental with it):
 | `barca graph` | local graph document syntax and execution capabilities may evolve |
 | `barca get --poll-sensors` | new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use |
 | `barca run --poll-sensors` | new in 0.59 (#1160): as `get --poll-sensors` |
-| `barca get --with-upstream` | new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet |
+| `barca get --with-upstream` | new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server takes it when `capabilities.with_upstream` of its `GET /health` says so |
 | `barca run --with-upstream` | new after 0.63.9 (#1390): as `get --with-upstream` |
 | `barca get --cached-only` | new in 0.47: completed-result reads and per-key outcome shapes may evolve |
 | `barca tokens` | new in 0.36 (RFC-0016): local bootstrap for opt-in project token access |
@@ -151,6 +151,7 @@ stability; the row adds the keys and routes that go with it.
 | `--server [<URL>]` and `--local` on `get`, `run`, `status`, `list`, `history`, `stats`, `logs`, `sql`, `queue`, `pause`, `resume`, `cancel`, `pin`, `unpin`, `gc`, `doctor`; `BARCA_SERVER` and `[server] url` | server mode is new (RFC-0007). A `--server` command prints what the local command prints, with the differences `barca docs server-mode` lists (the server's paths, `triggered_by: api`, lines the Python workers print themselves stay on the server). Without `--server`, a configured server is the ledger of a local `get`/`run` (`POST /ledger/lookup`, `POST /ledger/runs`) and answers `status` (with `nodes[].local` and the `unsynced`/`not_in_ledger` state), `history`, `stats` and `logs`; `sql` resolves its views and barca's tables from it and runs the query here; `--local` ignores it. How the server is chosen and the client's own messages may change |
 | The project socket: a `barca serve` running in the project is used by the commands typed there (`.barca/serve.sock`, `POST /gc`, `barca gc --server` / `--local`) | new in 0.46.0 (#1056). With a server running in the project and neither `--local` nor `--server`: `get` and `run` join its queue, `status`, `history`, `stats`, `logs`, `queue`, `pause`, `resume`, `pin`, `unpin` and `cancel` are answered by it, `sql` resolves from it, `gc` is run by it, and stderr says once `[barca] server .barca/serve.sock (this project's barca serve; --local runs on this machine)`. `--local` ignores it. No token is asked on the socket. `state restore` and `state reset` refuse while the server is up (exit 3). Which commands are routed, the socket's path, the announcement's wording, the 5-second answer limit and the `POST /gc` body may change after field use (`barca docs server-mode`) |
 | `barca sql` with a server (`GET /sql/views`, `GET /materializations`) and the `barca` schema (`barca.runs`, `barca.materializations`, `barca.nodes`, `barca.schedules`, `barca.ticks`, `barca.queue`) | new in 0.29.3 (the last three in 0.44.1): the columns of barca's tables, the limit of rows read from a server and the wording of the notes may change after field use; the result JSON is `sql`'s |
+| `barca.resolutions` in `barca sql`, and `resolution_notes` in its JSON | new (#1387): the table's columns, how a query names the runs it reads (their ids as strings of the query), the keys of `resolution_notes`, the wording of the notes and of the usage errors, and that the table is read on this machine only may change after field use |
 | `barca sql` with a server, for a query that names only barca's tables (`POST /sql/query`) | new in 0.44.0: the server answers it instead of this machine. Which queries are sent to the server, its limits (5 seconds, 10000 rows and 4MB an answer, 100000 rows a table, four queries at once), the `notes` and the wording of its refusals may change; the result JSON is `sql`'s, a refusal is exit 2 with the standard envelope |
 | `logs -f/--follow` | new in 0.29.2: the end-of-run line on stderr (`barca: run <run_id> ended: <status>`) and the choice of the run to follow without a run id may change after field use; the exit codes (0 succeeded, 130 cancelled, 1 otherwise) and the JSON Lines on stdout are stable |
 | `status --problems`, `nodes[].schedule` and `filter` in `status --json` (and `GET /nodes?state=&problems=`) | new in 0.29.3: what counts as needing attention may grow (ordered by cause weight; work already in hand is omitted unless the cause is requested); `schedule.state` and `refresh_path.state` identify paused, held, late, overrunning or on-time schedules. `schedule.state_detail` explains the standing. These objects may gain keys. `--state` and the summary counting every node are stable |
@@ -357,7 +358,7 @@ default, and any aliases.
 | `--json` | - | default `false` | stable | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | stable | Emit human-readable output (the default when stdout is a terminal) |
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | stable | Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped |
-| `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet | With --partition and a target: also run what the selected keys read whole (a fan-in above the target). Experimental |
+| `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server takes it when `capabilities.with_upstream` of its `GET /health` says so | With --partition and a target: also run what the selected keys read whole (a fan-in above the target). Experimental |
 | `--batch` | `[NODE=]none\|all\|N` | - | experimental: new in 0.32.0 (RFC-0013): batched partitions; the override's forms and the dry run's batch object may change after field use | Override declared batching: none, all, N or NODE=N (experimental) |
 | `--refresh` | comma-separated names | - | stable | Recompute assets or selected keys and their dependents: --refresh a,b |
 | `--no-cascade` | - | default `false` | stable | Refresh only named assets; cached downstream results may be outdated |
@@ -789,8 +790,12 @@ computed whole (absent when there are none). Steps outside the selection may onl
 unless `--with-upstream` (experimental) is given: otherwise the command is a usage error
 (exit 2) before anything runs, whose `remediation` names the flag. `--with-upstream` requires
 `--partition` and, on `get`, a target (with none the selection skips fan-ins, so the flag has
-nothing to apply to: a usage error), and `--with-upstream --server` is a usage error: a server
-request does not carry it yet (`barca docs partitions`, "Selecting keys"). An input with the
+nothing to apply to: a usage error). With `--server` the request carries it
+(`RunRequest.with_upstream`) and the server decides as a local run does, from its own cache:
+the same usage error with the same count, or the run. A server that does not report
+`capabilities.with_upstream` in `GET /health` (0.64.0 and earlier) is refused on the client
+with a usage error (exit 2) before anything is sent (`barca docs partitions`, "Selecting
+keys"). An input with the
 target's dimensions that lacks a selected key is such a node too (#1403): the key reads every
 key of it, so it is listed in `upstream_nodes` and not in `nodes`. With no target, the node
 that has such a key is in `skipped_nodes`.
@@ -2890,8 +2895,8 @@ result: `node_id`, `partition`, `run_id`, `run_hash`, `status`, `created_at`, `e
 `cpu_seconds`, `max_rss_bytes`, `attempts`, `format`, `size_bytes`, `artifact`, `content_hash`,
 `error_type`, `error_message`), `barca.nodes` (`barca status --json` nodes, flattened),
 `barca.schedules` (one row per scheduled node: its `schedule` block), `barca.ticks` (one row per
-recorded tick of a schedule) and `barca.queue` (one row per run in a server's run queue; empty
-without a server, with a note on stderr). `barca docs sql` lists their columns. `show
+recorded tick of a schedule), `barca.queue` (one row per run in a server's run queue; empty
+without a server, with a note on stderr) and `barca.resolutions` (below). `barca docs sql` lists their columns. `show
 tables` lists the views and those tables (`barca.runs`). Their rows are the query's result like any
 other; the JSON is the same.
 
@@ -2918,6 +2923,22 @@ current key may show its stale last successful result; an unknown derived key se
 requires its source to materialize first, and zero current keys have no result
 view. Excluded historical remote artifacts are not fetched for that view.
 
+Experimental `barca.resolutions` (#1387) has one row per step and partition key of each run
+the query names: the run's `run_id`, then the keys of a `key` line of `barca history RUN_ID
+--keys --json` without `type`, with that line's values (`history`, below). It is loaded for
+the runs whose ids the query writes as strings in single quotes, and for no other. A query
+that names the table (`barca.resolutions`, with its schema) and no run is exit 2 (`usage`),
+except `describe barca.resolutions` alone; so is one typed with a server (`--server`, or a
+configured one without `--local`): the table is this machine's metadata database, and
+`POST /sql/query` does not have it. A run that did not record what its cached keys resolved
+to (`recorded: false`) has no row. `resolution_notes` is always present: an array with one
+object for each run the query names, `run_id`, `status`, `recorded`, `reason` (`null` when
+recorded, else `run_not_successful` or `not_recorded`), `rows` (the run's rows in the
+table), `unknown_keys` (rows with status `unknown`) and `inexact_keys` (rows with `exact`
+false); empty for a query that does not name the table. stderr says the same in words for a
+run that is not recorded or has such rows. For a file of statements (`-f`) the key is at the
+top of the document, once for the file. `barca docs sql`, "Which result a run read".
+
 `view_notes` (new with #1388, experimental: its keys may change after field use) is always
 present: an array with one object for each partitioned asset the query names that has a
 current key shown at its latest successful result instead of the result for its current code
@@ -2932,6 +2953,7 @@ statements (`-f`) the key is at the top of the document, once for the file.
 |---|---|---|
 | `columns` | array | always |
 | `columns[]` | string | always |
+| `resolution_notes` | array | always |
 | `rows` | `<user value>` | always |
 | `total` | integer | always |
 | `truncated` | boolean | always |
@@ -2940,12 +2962,12 @@ statements (`-f`) the key is at the top of the document, once for the file.
 
 Experimental: `barca sql -f FILE` prints one document for the statements of a SQL file, which
 run in order in one DuckDB (`barca docs sql`, "Several queries in one call"). `statements` has
-one entry per statement that ran: the document above without `view_notes`, with the
+one entry per statement that ran: the document above without `view_notes` and `resolution_notes`, with the
 statement's SQL as `statement` (and `hint` when its rows were cut off), or, for the statement that failed, `statement` and
 `error`. `statements_total` counts the statements of the file; the ones past the end of
 `statements` did not run. `failed` is the index in `statements` of the failing statement and
 `error` its message, both `null` when every statement succeeded; a file DuckDB cannot split
-into statements runs none and has `error` alone. `view_notes` is the file's, as above. The exit code is the failing statement's (2,
+into statements runs none and has `error` alone. `view_notes` and `resolution_notes` are the file's, as above. The exit code is the failing statement's (2,
 or 3 for a remote result that cannot be fetched), with the standard error envelope on stderr
 after the document on stdout.
 
@@ -2954,6 +2976,7 @@ after the document on stdout.
 |---|---|---|
 | `error` | null \| string | always |
 | `failed` | integer \| null | always |
+| `resolution_notes` | array | always |
 | `statements` | array | always |
 | `statements[]` | object | always |
 | `statements[].columns` | array | sometimes |

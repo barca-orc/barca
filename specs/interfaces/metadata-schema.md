@@ -587,8 +587,8 @@ Conformance: `refresh_invalidations_survive_reopen_and_agree_across_lookup_paths
 
 A cache hit writes no row of `materializations`, and a node a freshness proof covers is not
 expanded into keys, so a run cannot afford a row or a lookup per cached key. What a run
-records instead lets a reader join the answer at read time (`barca history RUN_ID --keys`,
-`barca_analysis::resolutions`). The reader's rule: it answers with a row only when that row
+records instead lets a reader join the answer at read time (`barca history RUN_ID --keys`
+and `barca.resolutions` in `barca sql`, both through `barca_analysis::resolutions`). The reader's rule: it answers with a row only when that row
 is the one the run used, and otherwise that the result is not known.
 
 - `runs.resolved_from` (INTEGER, nullable): the highest `materializations.id` when the run

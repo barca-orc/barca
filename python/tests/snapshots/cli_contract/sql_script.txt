@@ -1,6 +1,7 @@
 # barca sql -f queries.sql pipeline.py --json -l 1  (stdout, exit 2)
 error : null|string
 failed : integer|null
+resolution_notes : array
 statements : array
 statements[] : object
 statements[].columns : array  (optional)
