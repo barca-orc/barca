@@ -996,6 +996,64 @@ processes, as recorded and with one artifact deleted): the change 196-280 ms and
 in both, expanding in neither; 0.56.0 280 ms and 41.4 MiB as recorded, 729 ms and 147.6 MiB
 expanded with the artifact deleted.
 
+#### What the full prediction holds (#656, 2026-12-26)
+
+The heap profile the section above lacks. `fast` profile builds of 0.64.1 and of the change
+on one laptop (Apple M-series, macOS 26, Python 3.14, load 15 to 30 from other builds), the
+`chain` and `mixed` projects of `benchmarks/partition_audit/full_prediction.py`. Memory is
+the process's peak footprint (`/usr/bin/time -l`), which leaves out the binary's own pages:
+resident size is about 11 MiB more.
+
+At 200,000 keys an asset (400,000 partition keys), `get --dry-run --json` after a code edit:
+
+| What | How measured | Held |
+|---|---|---:|
+| The prediction's own state (Rust heap at its peak) | `dhat` as the global allocator, removed afterwards | 6.1 MiB in 47,528 blocks (2.5 MiB at 20,000 keys an asset, where a window is 1,250 keys) |
+| of it, one window's run hashes by step id (`cache::hash_step`) | same | 1.9 MiB |
+| of it, one window's lookup: the JSON of 4,096 `(id, run hash)` pairs, its bound copy and the rows found | same | 1.3 MiB |
+| Everything `malloc` had live mid-prediction | `malloc_history -callTree` on the running process | 46.2 MiB in 45,537 blocks |
+| of it, SQLite's page cache (`pcache1Alloc`, 8,446 pages) | same | 41.2 MiB |
+
+The prediction allocates 3.06 GB in 47 million blocks on the way (about 120 allocations a
+partition key), and none of it outlives its window. What grew with the keys was the page
+cache of the connection the process writes through, up to its 32 MiB: `status` reads through
+a view (2 MiB) and held 9.9 MiB at its high-water mark on the same project
+(`malloc_history -highWaterMark`).
+
+With the cache bounded while keys are decided in windows (three runs each, old and new taken
+in turn; the JSON is the same in every pair):
+
+| Project | Case | Command | 0.64.1 | Change |
+|---|---|---|---:|---:|
+| chain, 20,000 keys an asset | as recorded | `get --dry-run --json` | 47-49 MiB, 0.43-0.87 s CPU | 16-18 MiB, 0.44-0.46 s |
+| | code of `scored` edited | `get --dry-run --json` | 31-33 MiB | 14 MiB |
+| | code of `scored` edited | `status --json` | 12-14 MiB | 13-14 MiB |
+| chain, 200,000 | as recorded | `get --dry-run --json` | 60-67 MiB, 5.3-7.8 s CPU | 26-28 MiB, 4.6-4.8 s |
+| | code of `scored` edited | `get --dry-run --json` | 63-67 MiB, 5.2-7.1 s | 23-28 MiB, 4.6 s |
+| | code of `scored` edited | `status --json` | 28-31 MiB | 29-30 MiB |
+| | one key added | `get --dry-run --json` | 64-67 MiB | 23-29 MiB |
+| | one key added | `status --json` | 29-30 MiB | 30-31 MiB |
+| | one key failed | `get --dry-run --json` | 66 MiB | 28-29 MiB |
+| | one key failed | `status --json` | 26 MiB | 26-27 MiB |
+| chain, 400,000 | as recorded | `get --dry-run --json` | 66-67 MiB, 17-20 s CPU | 29-30 MiB, 15-19 s |
+| | code of `scored` edited | `get --dry-run --json` | 66 MiB | 28-29 MiB |
+| | code of `scored` edited | `status --json` | 30-35 MiB | 30-32 MiB |
+| mixed, 100,000 | as recorded | `get --dry-run --json` | 59-67 MiB, 2.1-2.2 s CPU | 22-28 MiB, 2.0 s |
+| | code of `scored` edited | `get --dry-run --json` | 58-66 MiB | 24-29 MiB |
+| | code of `scored` edited | `status --json` | 24-29 MiB | 24 MiB |
+
+From 400,000 to 800,000 partition keys the dry run grows by 1 to 3 MiB and `status` by 1 to
+2. Below 100,000 keys an asset a window is smaller than 4,096 keys, which is why the smaller
+projects hold less. The answers of the two builds were also compared on a 20,000-key chain in
+seven states (nothing recorded, as recorded, an artifact missing, code edited, a key added, a
+key removed, a key failed), eight commands each (`status`, dry runs with and without a
+target, `--refresh`, `--partition`, `--poll-sensors`): 56 of 56 the same, durations and
+`as_of` aside; on the 16 metadata fixtures of earlier releases, an empty database file and
+`examples/chain_100` and `examples/scheduler`: 22 of 22, with the same files beside the
+database afterwards; and on a server's `GET /state`, `GET /nodes?sample=0` and
+`POST /runs` with `dry_run`, as recorded and with the code edited. Not measured: release
+builds, Linux, a remote store, a server's ledger.
+
 ## Server and store
 
 ### Bounded run records

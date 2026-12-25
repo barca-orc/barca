@@ -365,8 +365,17 @@ async fn initialize_libsql() -> Result<(), BarcaError> {
 /// keys peaked at 100 to 145 MiB of page cache alone, whatever the answer held (#656). A view's
 /// pages come from the operating system's cache, so a small one costs the reads nothing:
 /// every read route and both status paths took the same time with 2 MiB as with 32
-/// (`benchmarks/RESULTS.md`). The writer keeps 32 MiB ([`connect_write`]).
-const VIEW_CACHE_KIB: u32 = 2048;
+/// (`benchmarks/RESULTS.md`). The writer keeps 32 MiB ([`WRITER_CACHE_KIB`]).
+pub(crate) const VIEW_CACHE_KIB: u32 = 2048;
+
+/// The page cache of the connection a process writes through, in KiB (allocated as pages
+/// are read). SQLite's default is small enough that one pass over the results of a node with
+/// 200k partition keys reads its pages from disk several times over: 2.8 s against 0.25 s
+/// (benchmarks/keyed_partitions). A prediction that decides its keys a window at a time
+/// reads each page once and lowers this for as long as it reads
+/// ([`CacheReader::bound_page_cache`]); the next operation on the connection puts it back
+/// ([`connection_for`]).
+pub(crate) const WRITER_CACHE_KIB: u32 = 32768;
 
 /// A read-only connection to a [`ReadView`]'s database.
 async fn connect_view(path: &str) -> Result<(libsql::Database, libsql::Connection), BarcaError> {
@@ -632,6 +641,11 @@ async fn connection_for(
         // The pages the last operation read are let go, as they were when its connection
         // closed: a process's memory is what its largest operation needs, not their sum.
         let _ = conn.execute("PRAGMA shrink_memory", ()).await;
+        // And the cache is a writer's again, whatever the last operation left it at
+        // ([`CacheReader::bound_page_cache`]).
+        let _ = conn
+            .execute(&format!("PRAGMA cache_size = -{WRITER_CACHE_KIB}"), ())
+            .await;
         // What every open read: a database a newer barca rewrote meanwhile is refused now.
         if let Err(e) = crate::db::schema::ddl::check(&conn).await {
             let dropped = OWNED.lock().unwrap().remove(path);
@@ -1358,10 +1372,9 @@ async fn connect_write(path: &str) -> Result<(libsql::Database, libsql::Connecti
         .connect()
         .map_err(|e| BarcaError::Db(format!("failed to connect: {e}")))?;
     wait_when_busy(&conn)?;
-    // A page cache of up to 32 MiB (allocated as pages are read). The default is small enough
-    // that one pass over the results of a node with 200k partition keys reads its pages from
-    // disk several times over: 2.8 s against 0.25 s (benchmarks/keyed_partitions).
-    let _ = conn.execute("PRAGMA cache_size = -32768", ()).await;
+    let _ = conn
+        .execute(&format!("PRAGMA cache_size = -{WRITER_CACHE_KIB}"), ())
+        .await;
     // A checkpoint hands back the log file past this size. It otherwise stays at the size the
     // largest transaction left it.
     let _ = conn.query("PRAGMA journal_size_limit = 67108864", ()).await;
