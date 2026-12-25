@@ -146,3 +146,33 @@ async fn a_server_that_does_not_answer_is_given_the_configured_wait() {
     assert!(why.contains("[server] health_timeout_seconds"), "{why}");
     task.abort();
 }
+
+/// `--with-upstream` is sent only to a server that says it takes it (#1390): one that does
+/// not would run the request without the flag. Without the flag nothing is asked of it.
+#[test]
+fn with_upstream_is_refused_for_a_server_that_does_not_take_it() {
+    let server = Server::new("http://host:8400".into(), None, false).unwrap();
+    let new =
+        json!({"version": "0.65.0", "capabilities": {"event_resume": 1, "with_upstream": true}});
+    let old = json!({"version": "0.64.0", "capabilities": {"event_resume": 1}});
+    assert!(runs::takes_with_upstream(&server, &new, true).is_ok());
+    assert!(runs::takes_with_upstream(&server, &new, false).is_ok());
+    assert!(runs::takes_with_upstream(&server, &old, false).is_ok());
+    assert!(runs::takes_with_upstream(&server, &json!({}), false).is_ok());
+    for health in [
+        old,
+        json!({"capabilities": {"with_upstream": false}}),
+        json!({}),
+    ] {
+        let err = runs::takes_with_upstream(&server, &health, true).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Usage);
+        let text = err.render(false);
+        assert!(
+            text.contains("--with-upstream is not taken by the barca server at http://host:8400"),
+            "{text}"
+        );
+        assert!(text.contains("pass --local"), "{text}");
+    }
+    let err = runs::takes_with_upstream(&server, &json!({"version": "0.64.0"}), true).unwrap_err();
+    assert!(err.render(false).contains("(barca 0.64.0)"));
+}

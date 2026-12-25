@@ -304,3 +304,29 @@ fn refresh_words_after_the_value_are_an_error() {
         );
     }
 }
+
+/// `--with-upstream` is the same request for a server as for this machine (#1390): the
+/// selection carries it, and with no target it is a usage error on both sides.
+#[test]
+fn with_upstream_goes_to_either_side_and_needs_a_target() {
+    for side in [Side::Here, Side::Server] {
+        for command in ["get", "run"] {
+            let line = format!("barca {command} share p.py --partition k=a --with-upstream");
+            let (Ok(Request::Get { run, .. }) | Ok(Request::Run { run, .. })) =
+                request(&line, side)
+            else {
+                panic!("{line} ({side:?})");
+            };
+            assert!(run.selection.is_some_and(|s| s.with_upstream), "{line}");
+            let line = format!("barca {command} share p.py --partition k=a");
+            let (Ok(Request::Get { run, .. }) | Ok(Request::Run { run, .. })) =
+                request(&line, side)
+            else {
+                panic!("{line} ({side:?})");
+            };
+            assert!(run.selection.is_some_and(|s| !s.with_upstream), "{line}");
+        }
+        let none = usage("barca get p.py --partition k=a --with-upstream", side);
+        assert!(none.contains("--with-upstream needs a target"), "{none}");
+    }
+}

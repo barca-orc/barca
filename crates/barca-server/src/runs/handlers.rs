@@ -230,12 +230,17 @@ pub async fn replay_run(
         }
     };
     let files = check_files(&state, &scope.files)?;
+    // A replay runs with the flag the original had (`with_upstream`), narrowed or not.
     let partition = scope
         .partition
         .as_deref()
         .map(barca_service::selection::PartitionSelection::parse)
         .transpose()
-        .map_err(ApiError::BadRequest)?;
+        .map_err(ApiError::BadRequest)?
+        .map(|mut selection| {
+            selection.with_upstream = scope.with_upstream;
+            selection
+        });
     barca_service::batch::BatchOverride::parse(&scope.batch).map_err(ApiError::BadRequest)?;
     // Scheduled scopes can contain both the sensor and task followers.
     let verb = if scope.tick.is_some() {

@@ -580,6 +580,10 @@ json|pretty` on `run`, `--fields`, `--limit` and `--agent` apply here as they do
 `--json` `final_output` is the server's `_barca_artifact` pointer. With `-o value` the server
 reads the values (`RunRequest.values`) and they print as locally, partitioned targets included.
 `--partition` selects keys across the cone as locally, on `get` and `run` (`RunRequest.partition`).
+`--with-upstream` goes with it (`RunRequest.with_upstream`, experimental): the server refuses
+or runs the steps outside the selection as a local run does, from its own cache, and a server
+that does not take the flag (no `capabilities.with_upstream` in `GET /health`: 0.64.0 and
+earlier) is a usage error on the client ([Partitions: Selecting keys](/reference/partitions/#selecting-keys)).
 `get -o url` is a usage error
 (exit 2) with `--server`: run the command with `--local`. A step's own output (`[node] line`) is
 printed on stderr as a local run prints it.
@@ -1104,7 +1108,8 @@ requests skip paused targets unless overridden. Prediction and queue recovery pr
 
 `POST /runs/{run_id}/replay` accepts `{"cache":"original"}` to replay the recorded
 request, `{"cache":"cached"}` to reuse successful work, or `{"cache":"refresh_all"}`
-to recompute the selected cone. All three preserve the original partition selection, batch
+to recompute the selected cone. All three preserve the original partition selection (with its
+`with_upstream`), batch
 settings, Manual/pause overrides and tick rules. Add `"step":"pipeline.py:node[region=emea]"`
 to narrow to one recorded step. A task follower is retried as a task. The new request uses
 the current caller's identity and a new refresh cutoff. Older runs with no recorded scope

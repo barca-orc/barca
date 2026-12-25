@@ -30,6 +30,9 @@ pub(crate) struct RunArgs {
     pub(crate) values: bool,
     /// `get --partition`, as typed.
     pub(crate) partition: Option<String>,
+    /// `--with-upstream`: sent as `with_upstream`, to a server that takes it
+    /// ([`takes_with_upstream`]).
+    pub(crate) with_upstream: bool,
     /// `--batch`, as typed (each `V` or `NODE=V`).
     pub(crate) batch: Vec<String>,
     pub(crate) fields: Option<Vec<String>>,
@@ -48,6 +51,7 @@ pub(crate) async fn run(server: &Server, args: RunArgs, ctx: &Context) -> Result
     let window = reconnect_window()?;
     let health = server.health(args.env.as_deref()).await?;
     sinks_agree(server, &health, &args)?;
+    takes_with_upstream(server, &health, args.with_upstream)?;
     let files = server.deployed_files(&args.files).await?;
     let request = RunRequest {
         command: args.command,
@@ -61,6 +65,7 @@ pub(crate) async fn run(server: &Server, args: RunArgs, ctx: &Context) -> Result
         agent: args.agent,
         values: args.values,
         partition: args.partition.clone(),
+        with_upstream: args.with_upstream,
         batch: args.batch.clone(),
         allow_paused: args.allow_paused,
         queue: args.queue,
@@ -164,6 +169,33 @@ fn sinks_agree(server: &Server, health: &Value, args: &RunArgs) -> Result<(), Cl
             args.command.as_str(),
             mine.env,
             barca_service::sinks_mode::ENV_VAR,
+            server.instead(),
+        ),
+    ))
+}
+
+/// `--with-upstream` goes to a server that takes it (#1390): `capabilities.with_upstream` of
+/// its `GET /health`. A server that does not say so (0.64.0 and earlier) would run the request
+/// without the flag, or refuse a body it does not know, so the command is a usage error here,
+/// before anything is sent, naming the server's version. Without the flag nothing is checked
+/// and nothing is sent: such a request is the one an older server knows.
+pub(super) fn takes_with_upstream(
+    server: &Server,
+    health: &Value,
+    with_upstream: bool,
+) -> Result<(), CliError> {
+    if !with_upstream || health["capabilities"]["with_upstream"].as_bool() == Some(true) {
+        return Ok(());
+    }
+    let version = health["version"].as_str().unwrap_or("unknown");
+    Err(CliError::from_prose(
+        ErrorKind::Usage,
+        format!(
+            "error: --with-upstream is not taken by the barca server at {} (barca {version}): \
+             it computes what the selected keys read whole only from cache\nUpgrade the server \
+             (a barca after 0.64.0 takes the flag), or bring the upstream up to date there \
+             without --partition and leave --with-upstream out. {} (barca docs partitions)",
+            server.shown_url,
             server.instead(),
         ),
     ))

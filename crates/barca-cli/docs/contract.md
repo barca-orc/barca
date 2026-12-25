@@ -61,7 +61,7 @@ command is experimental with it):
 | `barca graph` | local graph document syntax and execution capabilities may evolve |
 | `barca get --poll-sensors` | new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use |
 | `barca run --poll-sensors` | new in 0.59 (#1160): as `get --poll-sensors` |
-| `barca get --with-upstream` | new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet |
+| `barca get --with-upstream` | new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server takes it when `capabilities.with_upstream` of its `GET /health` says so |
 | `barca run --with-upstream` | new after 0.63.9 (#1390): as `get --with-upstream` |
 | `barca get --cached-only` | new in 0.47: completed-result reads and per-key outcome shapes may evolve |
 | `barca tokens` | new in 0.36 (RFC-0016): local bootstrap for opt-in project token access |
@@ -357,7 +357,7 @@ default, and any aliases.
 | `--json` | - | default `false` | stable | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | stable | Emit human-readable output (the default when stdout is a terminal) |
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | stable | Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped |
-| `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet | With --partition and a target: also run what the selected keys read whole (a fan-in above the target). Experimental |
+| `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server takes it when `capabilities.with_upstream` of its `GET /health` says so | With --partition and a target: also run what the selected keys read whole (a fan-in above the target). Experimental |
 | `--batch` | `[NODE=]none\|all\|N` | - | experimental: new in 0.32.0 (RFC-0013): batched partitions; the override's forms and the dry run's batch object may change after field use | Override declared batching: none, all, N or NODE=N (experimental) |
 | `--refresh` | comma-separated names | - | stable | Recompute assets or selected keys and their dependents: --refresh a,b |
 | `--no-cascade` | - | default `false` | stable | Refresh only named assets; cached downstream results may be outdated |
@@ -789,8 +789,12 @@ computed whole (absent when there are none). Steps outside the selection may onl
 unless `--with-upstream` (experimental) is given: otherwise the command is a usage error
 (exit 2) before anything runs, whose `remediation` names the flag. `--with-upstream` requires
 `--partition` and, on `get`, a target (with none the selection skips fan-ins, so the flag has
-nothing to apply to: a usage error), and `--with-upstream --server` is a usage error: a server
-request does not carry it yet (`barca docs partitions`, "Selecting keys"). An input with the
+nothing to apply to: a usage error). With `--server` the request carries it
+(`RunRequest.with_upstream`) and the server decides as a local run does, from its own cache:
+the same usage error with the same count, or the run. A server that does not report
+`capabilities.with_upstream` in `GET /health` (0.64.0 and earlier) is refused on the client
+with a usage error (exit 2) before anything is sent (`barca docs partitions`, "Selecting
+keys"). An input with the
 target's dimensions that lacks a selected key is such a node too (#1403): the key reads every
 key of it, so it is listed in `upstream_nodes` and not in `nodes`. With no target, the node
 that has such a key is in `skipped_nodes`.
