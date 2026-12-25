@@ -27,9 +27,13 @@ pub struct Proof {
     pub selected: HashMap<String, String>,
 }
 
+/// The version in the key changes when a release decides freshness differently: proofs an
+/// earlier release published are then never read, and each node is decided once more
+/// through the cache. v5: up to 0.63.9 a proof could stand for a key that reads its upstream
+/// whole after another key of that upstream had changed (#1410).
 pub fn key(cfg: &barca_model::config::ResolvedConfig, revision: i64) -> String {
     format!(
-        "freshness-v4:{revision}:{}",
+        "freshness-v5:{revision}:{}",
         barca_model::hash::hex(&Sha256::digest(
             serde_json::to_vec(&(&cfg.artifact_root, &cfg.local_artifact_dir)).unwrap()
         ))

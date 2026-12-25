@@ -148,7 +148,9 @@ def summary(all_sales: list[dict]) -> dict:
   `second[k=a]` is called with `first[k=a]`'s value, and `second[k=q]`, a key `first` does not
   have, with the list of every key's value of `first`, sorted by key as text like
   `collect(first)`. Such a key starts once every key of `first` is over, and its run hash
-  covers every key of `first`: adding a key to `first` re-runs `q` and leaves `a` cached. The
+  covers every key of `first`: when any key of `first` is computed again with other inputs,
+  added or removed, `q` re-runs, and `a` stays cached unless `first[k=a]` is the key that
+  changed (if `first` loses `a`, `second[k=a]` reads the list from then on, and re-runs). The
   list and the run hash are the same whether `first` ran in this run or was cached, and
   whatever the pool size. When `first` has no key at all (its `partitions_from` source returned
   none) the list is empty: every key of `second` is called with `[]`, also when the parameter
@@ -160,6 +162,18 @@ def summary(all_sales: list[dict]) -> dict:
     computed from those keys is still served from cache after the upgrade, until the upstream
     changes: nothing is invalidated. Run `barca get second pipeline.py --refresh second` once
     for each step that has keys its upstream lacks (#1386).
+  - **Stale lists from 0.63.9 and earlier (#1410).** Up to 0.63.9 a run that computed one
+    key of `first` again, or found a key added to or removed from the source of its keys,
+    left `second[k=q]` cached with the list of the old values, where a run from nothing
+    gives the new one. Nothing to do for these: the first run after the upgrade decides every
+    step through the cache once and recomputes such a key. One case is not found that way.
+    When `first` takes its keys from a source that returns a dict (`partitions_from`) and a
+    run found only keys removed from it, what read `first` whole in that run (a
+    `collect(first)`, or a key `first` lacks) was recorded under the run hash of a `first`
+    with no key at all, and a second removal in a row was served the result of the first.
+    Such a result is still served from cache when `first` later has no key. If keys were ever
+    removed from such a source, run `barca get <reader> pipeline.py --refresh <reader>` once
+    for each step that reads `first` whole.
   - With `batch=` the input is a dict of the call's keys, as for any input read key for key
     (`barca docs batched-partitions`): a key the upstream has with its value, a key it lacks
     with the list. A lazy table annotation (`duckdb.DuckDBPyRelation`, `polars.LazyFrame`,

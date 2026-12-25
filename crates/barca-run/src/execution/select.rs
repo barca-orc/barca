@@ -279,14 +279,7 @@ fn reads_whole<'d>(
     domains: &mut HashMap<&'d str, Option<Domain>>,
 ) -> bool {
     let base = step.step_id.base_id();
-    if step.partition_keys.is_empty() || dag.partition_sources(base).contains(&up) {
-        return false;
-    }
-    let declared_alike = dag.get_node(base).is_some_and(|reader| {
-        dag.get_node(up)
-            .is_some_and(|upstream| reader.decl.partitions == upstream.decl.partitions)
-    });
-    if declared_alike {
+    if step.partition_keys.is_empty() || crate::incremental::key_for_key(dag, base, up) {
         return false;
     }
     let domain = domains.entry(up).or_insert_with(|| {
