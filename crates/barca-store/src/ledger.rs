@@ -95,6 +95,9 @@ pub struct LookupResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RefreshRequest {
     pub run_id: String,
+    /// Unix seconds of the request. A server of 0.63.9 or earlier invalidates only what it
+    /// recorded before this; a later one invalidates what it holds and does not read it
+    /// (#1381).
     pub accepted_at: f64,
     pub nodes: Vec<String>,
 }
@@ -473,8 +476,9 @@ impl Ledger {
 
     /// `POST /ledger/refresh`, in as many requests as the step ids need to stay under the
     /// server's body limit (#1357): each names at most [`REFRESH_MAX_NODES`] ids and
-    /// [`PART_MAX_BYTES`] of them, with the same `run_id` and `accepted_at`, and invalidates
-    /// the ids it names. Every one must be accepted before the refresh computes.
+    /// [`PART_MAX_BYTES`] of them, with the same `run_id`, and invalidates the ids it names
+    /// (`accepted_at` is sent with each and a server after 0.63.9 does not read it). Every
+    /// one must be accepted before the refresh computes.
     pub async fn invalidate_refresh(&self, request: &RefreshRequest) -> Result<(), BarcaError> {
         let sizes: Vec<usize> = request.nodes.iter().map(json_len).collect();
         let mut parts = part_ranges(&sizes, PART_MAX_BYTES, REFRESH_MAX_NODES);
@@ -1770,16 +1774,19 @@ pub async fn invalidate_refresh(
         ));
     }
     db::init_db(&cfg.db_path).await?;
-    db::materializations::invalidate_refresh_scope(
-        &cfg.db_path,
-        &request.run_id,
-        request.accepted_at,
-        &request.nodes,
-    )
-    .await?;
+    // `accepted_at` is not what decides which rows are invalidated: every success held when
+    // the request is recorded is (#1381).
+    barca_db::recording::accept_refresh(&cfg.db_path, &request.run_id, &request.nodes).await?;
     Ok(RefreshAccepted {
         run_id: request.run_id.clone(),
     })
+}
+
+/// When a server starts: drop the step ids of refreshes whose runs were never recorded and
+/// that are 30 days old (`ledger_refreshes`). A refresh request and a recorded post do the
+/// same, so this is for a server that gets neither for a long time. How many were dropped.
+pub async fn prune_refreshes(cfg: &barca_model::config::ResolvedConfig) -> Result<u64, BarcaError> {
+    barca_db::recording::prune_refreshes(&cfg.db_path).await
 }
 
 fn miss(node_id: &str, run_hash: &str) -> LookupEntry {
@@ -1851,6 +1858,12 @@ impl ObjectStat for HelperStat<'_> {
 /// `POST /ledger/runs` on the server: verify every object the post names, then record the run
 /// (`triggered_by: client`) and its steps. A missing or mismatched object rejects the whole
 /// request, and nothing of it is recorded (earlier `partial` requests of the run stay).
+///
+/// An object is compared by SHA-256 when the store reports one (a local directory) and by
+/// size otherwise (an object store). A size says the object is there and as long as the
+/// post's result, not that it is those bytes, so a step checked that way does not replace a
+/// result recorded between this run's refresh and this post: both are invalidated
+/// (`barca_db::recording::record_checked_post`).
 pub async fn accept(
     cfg: &barca_model::config::ResolvedConfig,
     store: &dyn ObjectStat,
@@ -1908,6 +1921,9 @@ pub async fn accept(
         }
     }
     let paths: Vec<String> = artifacts.iter().filter_map(|s| s.path.clone()).collect();
+    // The steps whose object the store gave no digest of (an object store gives a size only):
+    // their bytes are not known to be the post's (`record_checked_post`).
+    let mut by_size = HashSet::new();
     if !paths.is_empty() {
         let objects = store.stat(&paths).await.map_err(|why| {
             Rejection::Infra(BarcaError::Other(format!(
@@ -1926,6 +1942,7 @@ pub async fn accept(
                     format!("the object at {path} has digest {sha}, the post says {digest}")
                 })
             } else {
+                by_size.insert(step.node_id.clone());
                 match (object.size_bytes, step.size_bytes) {
                     (Some(have), Some(said)) if have != said => Some(format!(
                         "the object at {path} has {have} bytes, the post says {said}"
@@ -1943,7 +1960,7 @@ pub async fn accept(
             }
         }
     }
-    barca_db::recording::record_post(&cfg.db_path, post)
+    barca_db::recording::record_checked_post(&cfg.db_path, post, &by_size)
         .await?
         .map_err(Rejection::from)
 }
@@ -2665,5 +2682,118 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(held(path).await, Some(store));
+    }
+
+    /// A store holding one object, whose bytes a test changes: it reports the length, and the
+    /// SHA-256 only when `digests` (a local directory does, an object store does not).
+    struct OneObject {
+        digests: bool,
+        bytes: Mutex<Vec<u8>>,
+    }
+
+    impl ObjectStat for OneObject {
+        fn stat<'a>(
+            &'a self,
+            paths: &'a [String],
+        ) -> BoxFuture<'a, Result<Vec<StoreObject>, String>> {
+            Box::pin(async move {
+                let bytes = self.bytes.lock().unwrap().clone();
+                Ok(paths
+                    .iter()
+                    .map(|_| StoreObject {
+                        exists: true,
+                        size_bytes: Some(bytes.len() as u64),
+                        sha256: self.digests.then(|| barca_model::hash::sha256_hex(&bytes)),
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    /// The post of client run `run`: one step whose result is `bytes`.
+    fn post_of(run: &str, bytes: &[u8]) -> LedgerPost {
+        let mut post = post(&[]);
+        post.run.run_id = run.to_string();
+        post.steps.truncate(1);
+        post.steps[0].size_bytes = Some(bytes.len() as u64);
+        post.steps[0].digest = Some(barca_model::hash::sha256_hex(bytes));
+        post
+    }
+
+    /// #1381 on a store that reports only a size. Machine A refreshes; machine B finds nothing
+    /// valid, computes, overwrites the object and posts; then A's post arrives, describing
+    /// bytes the store no longer holds. With the store's digest the post is refused. With a
+    /// size alone it passes the check, and it must not replace B's row with a digest the
+    /// store does not hold: neither row answers, and the next machine's result does.
+    #[tokio::test]
+    async fn a_refresh_run_checked_by_size_never_leaves_a_digest_the_store_may_not_hold() {
+        barca_db::db::isolate_thread();
+        for digests in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = barca_model::config::resolve_with(
+                None,
+                dir.path(),
+                barca_model::config::Vars::NONE,
+            )
+            .unwrap();
+            cfg.db_path = dir.path().join("metadata.db").display().to_string();
+            cfg.artifact_root = "/store".to_string();
+            cfg.local_artifact_dir = dir.path().join("local").display().to_string();
+            let node = post_of("a", b"").steps[0].node_id.clone();
+            let answer = || async {
+                let request = LookupRequest {
+                    hashes: vec![LedgerKey {
+                        node_id: node.clone(),
+                        run_hash: "h".to_string(),
+                    }],
+                    nodes: Vec::new(),
+                };
+                lookup(&cfg, &request)
+                    .await
+                    .unwrap()
+                    .results
+                    .remove(0)
+                    .digest
+            };
+            let digest = |bytes: &[u8]| Some(barca_model::hash::sha256_hex(bytes));
+            let store = OneObject {
+                digests,
+                bytes: Mutex::new(Vec::new()),
+            };
+            let write = |bytes: &[u8]| *store.bytes.lock().unwrap() = bytes.to_vec();
+
+            let refresh = RefreshRequest {
+                run_id: "a".to_string(),
+                accepted_at: 1.0,
+                nodes: vec![node.clone()],
+            };
+            invalidate_refresh(&cfg, &refresh).await.unwrap();
+            // A wrote first, B last: the store holds B's bytes, as long as A's.
+            write(b"from a");
+            write(b"from b");
+            accept(&cfg, &store, &post_of("b", b"from b"))
+                .await
+                .unwrap();
+            assert_eq!(answer().await, digest(b"from b"));
+
+            let late = accept(&cfg, &store, &post_of("a", b"from a")).await;
+            if digests {
+                assert!(matches!(late, Err(Rejection::Conflict(_))), "{late:?}");
+                assert_eq!(answer().await, digest(b"from b"));
+                continue;
+            }
+            assert_eq!(late.unwrap().bytes_changed, std::slice::from_ref(&node));
+            assert_eq!(
+                answer().await,
+                None,
+                "no row claims bytes that were not verified"
+            );
+            // The next machine finds nothing, computes and posts: that is the answer.
+            write(b"from c");
+            accept(&cfg, &store, &post_of("c", b"from c"))
+                .await
+                .unwrap();
+            assert_eq!(answer().await, digest(b"from c"));
+        }
     }
 }

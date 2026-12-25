@@ -122,9 +122,10 @@ async fn post_inner(reads: Reads, lifecycle: Lifecycle, body: &[u8]) -> Result<R
     }
 }
 
-/// Invalidate the old successes of a remote refresh before it can compute new inputs. A
-/// refresh of more step ids than one body holds is sent in several requests with the same
-/// `run_id` and `accepted_at`: each invalidates the ids it names.
+/// Invalidate the successes held for the step ids of a remote refresh before it can compute
+/// new inputs. A refresh of more step ids than one body holds is sent in several requests
+/// with the same `run_id`: each invalidates the ids it names (`accepted_at` is required in
+/// each and not compared with anything, #1381).
 pub async fn refresh(
     State(reads): State<Reads>,
     State(lifecycle): State<Lifecycle>,
@@ -133,7 +134,7 @@ pub async fn refresh(
     async {
         let body = read(
             body,
-            "Name the step ids in several requests with the same run_id and accepted_at.",
+            "Name the step ids in several requests with the same run_id.",
         )?;
         refuse_if_read_only(&reads.config)?;
         if lifecycle.is_draining() || lifecycle.shutdown.is_cancelled() {
