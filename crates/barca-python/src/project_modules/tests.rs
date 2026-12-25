@@ -1053,3 +1053,117 @@ fn a_package_shadowing_a_pipeline_files_own_name_is_walked_by_file() {
     assert_eq!(assert_same_as_by_file(&project, &["c.py", "a.py"]), None);
     assert!(assert_same_as_by_file(&project, &["c.py"]).is_some());
 }
+
+/// Whether a file's star imports reach a module that mentions barca: through the modules
+/// the file's own import path finds, any number of star imports deep, and never through a
+/// module that is not a project file (#1374).
+#[test]
+fn star_imports_reach_a_module_through_other_star_imports() {
+    let project = Project::new(&[
+        ("common.py", "from barca import asset\n"),
+        ("middle.py", "from common import *\n"),
+        ("plain.py", "VALUE = 1\n"),
+        ("jobs/common.py", "VALUE = 2\n"),
+        ("pkg/__init__.py", ""),
+        ("pkg/shared.py", "import barca\n"),
+        ("loop_a.py", "from loop_b import *\n"),
+        ("loop_b.py", "from loop_a import *\n"),
+    ]);
+    let reach = |rel: &str, source: &str| {
+        let files = [(project.root.join(rel), Rc::from(source))];
+        star_imports_reach(&project.root, &files, |source| source.contains("barca"))[0]
+    };
+    assert!(reach("a.py", "from common import *\n"));
+    assert!(reach("a.py", "from middle import *\n"));
+    assert!(reach("a.py", "if X:\n    from middle import *\n"));
+    assert!(reach("pkg/a.py", "from .shared import *\n"));
+    assert!(reach("pkg/a.py", "from pkg.shared import *\n"));
+    assert!(!reach("a.py", "from plain import *\n"));
+    assert!(!reach(
+        "a.py",
+        "from os.path import *\nfrom nowhere import *\n"
+    ));
+    assert!(!reach("a.py", "from common import asset\nimport middle\n"));
+    assert!(!reach("loop_a.py", "from loop_b import *\n"));
+    assert!(!reach("a.py", "from plain import *\ndef f(:\n"));
+    // A sibling shadows the root's module of that name, as in the worker, for the modules
+    // the file reaches too.
+    assert!(!reach("jobs/a.py", "from common import *\n"));
+    assert!(!reach("jobs/a.py", "from middle import *\n"));
+    assert!(reach("jobs/a.py", "from pkg.shared import *\n"));
+}
+
+/// A walk reads and scans each module once for the files that share an import path, however
+/// many of them reach it and however the star imports are written; a module that is wanted is
+/// not looked past, and a circle ends.
+#[test]
+fn star_imports_reach_scans_a_module_once() {
+    let mut files: Vec<(String, String)> = vec![
+        ("barca_names.py".into(), "from barca import asset\n".into()),
+        ("past.py".into(), "VALUE = 1\n".into()),
+        (
+            "m0.py".into(),
+            "from barca_names import *\nfrom past import *\n".into(),
+        ),
+        (
+            "loop_a.py".into(),
+            "from loop_b import *\nfrom m3 import *\n".into(),
+        ),
+        ("loop_b.py".into(), "from loop_a import *\n".into()),
+        ("dead_a.py".into(), "from dead_b import *\n".into()),
+        (
+            "dead_b.py".into(),
+            "from dead_a import *\nfrom os import *\n".into(),
+        ),
+    ];
+    for n in 1..=3 {
+        files.push((format!("m{n}.py"), format!("from m{} import *\n", n - 1)));
+    }
+    let on_disk: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(f, s)| (f.as_str(), s.as_str()))
+        .collect();
+    let project = Project::new(&on_disk);
+    let walked: Vec<(PathBuf, Rc<str>)> = [
+        "from m3 import *\n",
+        "from m3 import *\nfrom m1 import *\n",
+        "import os; from m2 import *\n",
+        "from loop_b import *\n",
+        "from loop_a import *\n",
+        "from dead_a import *\n",
+        "from dead_b import *\n",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(n, source)| {
+        (
+            project.root.join(format!("walked_{n}.py")),
+            Rc::from(*source),
+        )
+    })
+    .collect();
+    let mut cones = ProjectCones::new(
+        &project.root,
+        walked
+            .iter()
+            .map(|(path, source)| (path.as_path(), source.clone())),
+    );
+    let wanted = |source: &str| source.contains("barca import");
+    let reach: Vec<bool> = (0..walked.len())
+        .map(|index| {
+            let pipeline = cones.pipeline(index);
+            let stars = pipeline.module.star_import_lines();
+            stars
+                .iter()
+                .any(|star| pipeline.modules.star_reach(star, &wanted))
+        })
+        .collect();
+    assert_eq!(reach, [true, true, true, true, true, false, false]);
+    // m3, m2, m1, m0, barca_names, past (m0 is not wanted and both of its star imports are
+    // followed), loop_b, loop_a, dead_a, dead_b: ten modules, each once. `os` is not one.
+    assert_eq!(cones.pipeline(0).modules.star_reach_scanned.get(), 10);
+    assert_eq!(
+        star_imports_reach(&project.root, &walked, wanted),
+        [true, true, true, true, true, false, false]
+    );
+}
