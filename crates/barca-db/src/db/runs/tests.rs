@@ -41,6 +41,7 @@ async fn a_run_records_its_trigger_and_a_served_run_its_outcome() {
             job: Some("p.py:a"),
             trigger: &trigger,
             traced: false,
+            sinks: None,
             scope: None,
         },
     )
@@ -79,6 +80,7 @@ async fn a_run_records_its_trigger_and_a_served_run_its_outcome() {
             job: None,
             trigger: &barca_model::trigger::Trigger::api(),
             traced: false,
+            sinks: None,
             scope: None,
         },
         "cancelled",

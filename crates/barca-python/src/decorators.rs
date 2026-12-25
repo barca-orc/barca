@@ -37,6 +37,7 @@ pub(crate) fn try_extract_sink(expr: &Expr, barca: &BarcaNames) -> Option<SinkDe
             partition_by,
             rows_per_file,
             dims: Vec::new(),
+            declared: None,
         });
     }
     None

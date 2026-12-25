@@ -46,7 +46,7 @@ client prints it as it would print the local command's.
 | `GET`  | `/nodes?targets=a,b&sample=N` | `barca status --json --all`, for the server's ledger |
 | `GET`  | `/history?limit=N&all=1` | `barca history --json` (`-l N`, `--all`); with `status=running`, each run in flight carries `now` as on `GET /runs?status=running` |
 | `GET`  | `/stats/{name}` | `barca stats --json` |
-| `GET`  | `/sql/views?files=a.py,b.py` | Which result each `barca sql` view reads in the ledger: `{"views": [{name, node, kind, partitioned, format, files: [{path, partition, content_hash}], stale, run_hash}], "missing": [{name, node, kind, partitioned, command, keys_unknown?}], "duplicates": [{name, ids}]}`, by the function a local `barca sql` uses. The client runs the query: the server never runs SQL over results or files. |
+| `GET`  | `/sql/views?files=a.py,b.py` | Which result each `barca sql` view reads in the ledger: `{"views": [{name, node, kind, partitioned, format, files: [{path, partition, content_hash}], stale, run_hash, fallback_keys?, absent_keys?}], "missing": [{name, node, kind, partitioned, command, keys_unknown?}], "duplicates": [{name, ids}]}`, by the function a local `barca sql` uses: a partitioned asset's key at the result for the run hash the deployed code gives it, else at its latest successful one (`fallback_keys` counts those files; `absent_keys` the current keys with no result). The client runs the query: the server never runs SQL over results or files. |
 | `POST` | `/sql/query` | One `SELECT` over barca's own tables (`barca.runs`, `barca.materializations`, `barca.nodes`, `barca.schedules`, `barca.ticks`, `barca.queue`), run by the server: body `{"query": "select ...", "limit": 1000}` (`limit` defaults to 1000, at most 10000), answer `{columns, rows, total, truncated, hint?, notes?}`, the document `barca sql --json` prints. A read: served by a `--read-only` server, and behind a token with `--auth token`. `400` (usage envelope) for a result view or any other relation, a file or URL, a statement that is not a `SELECT`, a second statement, a write inside a `SELECT` or a SQL error; An answer holds at most 4MB of rows (more is a `400`, refused before the rows are read to the end). `408` when the query has not finished within 5 seconds (it is cancelled); `429` with `Retry-After` when four queries are admitted already (one running, three waiting); `503` when the server's Python environment has no DuckDB or the query helper stopped. The query runs in one long-lived helper process whose in-memory DuckDB holds only those tables, with external access off (no file, network or extension), in a read-only transaction, in an empty directory outside the project and without the server's credentials. Its tables hold the error text of failed steps and artifact paths, like the other read routes: see [server mode](/reference/server-mode/). `barca sql --server` sends a query that names only barca's tables here. |
 | `GET`  | `/materializations?limit=N&offset=M` | Step results, newest first: `{"materializations": [{node_id, partition, run_id, run_hash, status, created_at, elapsed_seconds, cpu_seconds, max_rss_bytes, attempts, format, size_bytes, artifact, content_hash, error_type, error_message, rows}], total, limit, offset}` (`rows`: a tabular result's row count, `null` when not counted); `limit` defaults to 1000, at most 10000. `barca sql`'s `barca.materializations`. |
 | `GET`  | `/project` | The deployed tree: `{api_version, root, env, deployed_at, commit, files: [{path, sha256}], telemetry: {datadog_url}}` |
@@ -131,6 +131,15 @@ With `--auth token`, `/health` needs a bearer token like every other API route.
 fields do not bump it. `env` is the environment the server runs in. `store_uri` is the artifact
 store the server writes to (`null` when artifacts stay on its machine), so a client can refuse
 a mismatched `[remote]`.
+
+`sinks_mode` (from 0.64.0, experimental) is the mode every run of this server writes its
+`@sink`s in when that is not as declared: `{"mode": "off"}` or `{"mode": "local", "dir":
+"/srv/app/out"}`, from `BARCA_SINKS` or `sinks` under `[env.<name>]` in the server's
+barca.toml, read when it starts. It is absent when sinks are written as declared. The CLI
+compares it with the mode set on the client's machine and sends no `get` or `run` when they
+differ; a request carries no mode. Once the server's settings say another mode than the one
+it started with, it starts no run until it is restarted
+([Sinks](/reference/sinks/#redirecting-or-disabling-sinks-for-a-run)).
 
 `cache` (from 0.25, experimental) is `.barca/` against its size limit as the server last
 measured it, after a run or on its once-a-minute check (see

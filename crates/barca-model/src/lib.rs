@@ -48,6 +48,7 @@ pub mod reports;
 pub mod resolutions;
 pub mod run_explain;
 pub mod run_scope;
+pub mod sinks_mode;
 #[doc(hidden)]
 pub mod source_observation;
 // The lexer the source-scanning guards of every crate share (layering, write boundary, status

@@ -5042,6 +5042,13 @@ components:
         started_at:
           type: string
           description: When this server process started, RFC 3339 UTC with milliseconds.
+        sinks_mode:
+          $ref: '#/components/schemas/SinksMode'
+          description: The mode every run of this server writes its sinks in, when it is not as
+            declared; absent otherwise and from a server before 0.64.0. A client that sets a
+            mode of its own (--sinks, BARCA_SINKS, its barca.toml) refuses to send a run when
+            this is another. The server reads the setting when it starts, and starts no run
+            (the run fails) once its settings say another mode. Experimental.
         queue:
           $ref: '#/components/schemas/QueueHealth'
         status:
@@ -6397,6 +6404,8 @@ components:
           $ref: '#/components/schemas/Uploads'
         sinks:
           $ref: '#/components/schemas/Sinks'
+        sinks_mode:
+          $ref: '#/components/schemas/SinksMode'
         timings:
           $ref: '#/components/schemas/Timings'
         partition_selection:
@@ -6451,6 +6460,14 @@ components:
                 minimum: 0
         skipped_nodes:
           type: array
+          items:
+            type: string
+        upstream_nodes:
+          type: array
+          description: The nodes computed over their whole domain because the selected keys of a
+            target read them (a fan-in above the target, what it collects). Absent when there
+            are none. A request cannot ask for them to be run (--with-upstream is not part of
+            RunRequest), so on a server they are cache hits or the request is a usage error.
           items:
             type: string
     CacheReport:
@@ -6573,6 +6590,22 @@ components:
           type: array
           items:
             type: string
+    SinksMode:
+      type: object
+      additionalProperties: false
+      description: Where runs write their @sink destinations when not at the declared paths
+        (BARCA_SINKS, or sinks under [env.<name>] in the server's barca.toml, read when the
+        server starts; #1389). Absent wherever sinks are written as declared. Experimental.
+      required:
+      - mode
+      properties:
+        mode:
+          enum: [off, local]
+          description: off writes no sink; local writes every sink under dir and never at its
+            declared destination.
+        dir:
+          type: string
+          description: The absolute directory of mode local, on the server's machine.
     Cache:
       type: object
       additionalProperties: false
@@ -9205,6 +9238,9 @@ components:
       properties:
         partition_selection:
           $ref: '#/components/schemas/PartitionSelection'
+        sinks_mode:
+          $ref: '#/components/schemas/SinksMode'
+          description: Where the run would write its sinks; absent when as declared.
         capacity:
           type: integer
           minimum: 0
@@ -9286,6 +9322,8 @@ components:
               where outputs holds only the keys the run computed (at most 1000).'
           partition_selection:
             $ref: '#/components/schemas/PartitionSelection'
+          sinks_mode:
+            $ref: '#/components/schemas/SinksMode'
           targets:
             type: object
             description: 'Several targets: each target by name, in the order given.'
@@ -9832,6 +9870,9 @@ components:
       - rollup
       description: barca status --json --all for the server ledger.
       properties:
+        sinks_mode:
+          $ref: '#/components/schemas/SinksMode'
+          description: Present when the server's environment does not write sinks as declared.
         as_of:
           type: string
           format: date-time
@@ -10279,6 +10320,9 @@ components:
         principal: *id_principal
         trigger_reason: *id_trigger_reason
         cancellation: *id_cancellation
+        sinks_mode:
+          $ref: '#/components/schemas/SinksMode'
+          description: On a run whose sinks were off or redirected; absent otherwise.
         line:
           $ref: '#/components/schemas/RunLine'
           description: In a list, the run in the words of a list row. Experimental.
@@ -10432,6 +10476,19 @@ components:
         run_hash:
           type: string
           description: The run hash the node's code and inputs give now, when known.
+        fallback_keys:
+          type: integer
+          description: >-
+            Of a partitioned asset: how many of files are a key's latest successful result,
+            because the key has no result for the run hash its code and inputs give now, or
+            has one a run would not take (evicted). The other files are the results for
+            those run hashes. Absent for any other view.
+        absent_keys:
+          type: integer
+          description: >-
+            Of a partitioned asset: how many current keys have no successful result (without
+            an artifact store, none that was not evicted), and so no file. Absent for any
+            other view.
     SqlMissing:
       type: object
       additionalProperties: false

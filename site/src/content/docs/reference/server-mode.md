@@ -424,8 +424,9 @@ took them and is uploading them beside its steps), the command waits for that ru
 of those results, prints `[barca] waiting for pending uploads to <store>: 3 pending results
 this run needs, held by run <id> on this machine, which has 4 left to upload`, and its steps
 are then hits; it does not compute them again. That holds for commands started at the same
-moment: one takes the results and the others wait for it. The wait can last as long as that
-run's backlog, since it uploads in the order it took them. The command takes a result over
+moment: one takes the results and the others wait for it. That run uploads the awaited
+results next, ahead of the rest of its backlog, so the wait lasts about as long as their own
+uploads. The command takes a result over
 when that run's upload of it fails or that run dies, and stops waiting when that run has
 settled nothing for `transfer_timeout` ([Remote Storage: When an upload fails after the steps succeeded](/reference/remote-storage/#when-an-upload-fails-after-the-steps-succeeded)).
 
@@ -808,9 +809,9 @@ streams are idle. Auth-off mode rejects token administration.
 | Route | Body | Answer |
 |---|---|---|
 | `POST /ledger/lookup` | `{"hashes": [{"node_id", "run_hash"}]}`, at most 2 MiB | `{"results": [{"node_id", "run_hash", "exists", "path", "format", "size_bytes", "digest"}]}`, one per pair, in order; only `exists: false` for a miss; `413` with the error envelope for a larger body |
-| `GET /sql/views?files=a.py` | - | `{"views": [{"name", "node", "kind", "partitioned", "format", "files": [{"path", "partition", "content_hash"}], "stale", "run_hash"}], "missing": [{"name", "node", "command", ...}], "duplicates": [{"name", "ids"}]}`: which result each `barca sql` view reads |
+| `GET /sql/views?files=a.py` | - | `{"views": [{"name", "node", "kind", "partitioned", "format", "files": [{"path", "partition", "content_hash"}], "stale", "run_hash", "fallback_keys"?, "absent_keys"?}], "missing": [{"name", "node", "command", ...}], "duplicates": [{"name", "ids"}]}`: which result each `barca sql` view reads. A partitioned asset's key is read at the result for the run hash the deployed code gives it; `fallback_keys` counts the files that are a key's latest successful result instead, `absent_keys` the current keys with no result |
 | `GET /materializations?limit=N&offset=M` | - | `{"materializations": [...], "total", "limit", "offset"}`: step results, newest first (`barca.materializations`); `limit` defaults to 1000, at most 10000 |
-| `POST /sql/query` | `{"query": "select ...", "limit": 1000}` | `{"columns", "rows", "total", "truncated", "hint"?, "notes"?}`: the document `barca sql --json` prints, for one `SELECT` over barca's tables (`barca.runs`, `barca.materializations`, `barca.nodes`, `barca.schedules`, `barca.ticks`, `barca.queue`); `400` for anything else or rows past 4MB, `408` past 5 seconds, `429` beyond four queries at once, `503` without DuckDB |
+| `POST /sql/query` | `{"query": "select ...", "limit": 1000}` | `{"columns", "rows", "total", "truncated", "hint"?, "notes"?}`: the document `barca sql --json` prints without its `view_notes` (the route reads no result view) and with `notes` (strings, which `barca sql` prints on stderr), for one `SELECT` over barca's tables (`barca.runs`, `barca.materializations`, `barca.nodes`, `barca.schedules`, `barca.ticks`, `barca.queue`); `400` for anything else or rows past 4MB, `408` past 5 seconds, `429` beyond four queries at once, `503` without DuckDB |
 | `POST /ledger/refresh` | `{"run_id", "accepted_at", "nodes": [...]}`: the step ids a refresh is about to compute, at most 2 MiB; a larger refresh in several requests with the same `run_id`. `accepted_at` (Unix seconds) is required and not read: every success held for those ids is invalidated | `200 {"run_id"}` once the successes held for those ids are invalidated; `413` with the error envelope for a larger body; `403` on a `--read-only` server, `503` while it shuts down |
 | `POST /ledger/runs` | `{"run": {...}, "steps": [...]}`: the run row and its step rows, at most 2 MiB; with `"partial": true`, the run row and some of its step rows, more to follow; `"part"`: the request's number among those of its run, from 1 | `201 {"run_id", "bytes_changed"}`, or `409` with the error envelope naming the node and nothing of the request recorded; `413` for a larger body; `400` on a server with no store, `403` on a `--read-only` one, `503` while it shuts down |
 

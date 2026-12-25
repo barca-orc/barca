@@ -47,6 +47,7 @@ pub async fn record_unstarted_run(
             job: None,
             trigger: run.trigger,
             traced: false,
+            sinks: None,
             scope: run.scope,
         },
         status,
@@ -75,6 +76,7 @@ pub async fn record_cached_run(
             job: Some(job),
             trigger: run.trigger,
             traced: false,
+            sinks: None,
             scope: run.scope,
         },
         elapsed_seconds,
@@ -106,6 +108,7 @@ pub async fn record_queued_run(
             job: None,
             trigger: run.trigger,
             traced: false,
+            sinks: None,
             scope: run.scope,
         }),
     )

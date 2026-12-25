@@ -55,6 +55,11 @@ pub struct GetResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub sinks: Option<SinksReport>,
+    /// Where the run wrote its `@sink`s when not at the declared paths (`--sinks`, #1389).
+    /// Absent for a run that wrote them as declared. Experimental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub sinks_mode: Option<barca_model::reports::SinksModeReport>,
     /// Where the run's wall time went (#1160). Absent for a dry run. Experimental.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -116,6 +121,9 @@ pub struct MultiResult {
     /// See [`GetResult::sinks`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sinks: Option<SinksReport>,
+    /// See [`GetResult::sinks_mode`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sinks_mode: Option<barca_model::reports::SinksModeReport>,
     /// See [`GetResult::timings`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<RunTimings>,
@@ -307,6 +315,25 @@ pub struct SqlResult {
     /// Notes for stderr (stale views, renamed views); not part of the JSON result.
     #[serde(skip)]
     pub notes: Vec<String>,
+    /// The views the query names that are not wholly the current code's results:
+    /// `view_notes` of the JSON document, which a script reads where a person reads stderr
+    /// (#1388). Not `notes`: that key is the server's (`POST /sql/query`), a list of strings.
+    #[serde(skip)]
+    pub view_notes: Vec<SqlViewNote>,
+}
+
+/// A partitioned asset's view some of whose current keys have no result for the run hash their
+/// code and inputs give now: what the count lines on stderr say, as numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SqlViewNote {
+    /// The view's name, as the query names it.
+    pub view: String,
+    /// Keys in the view that show their latest successful result instead.
+    pub fallback_keys: u64,
+    /// Current keys with no successful result: they have no row in the view.
+    pub absent_keys: u64,
+    /// The node's current keys: the keys in the view and the absent ones.
+    pub current_keys: u64,
 }
 
 /// One statement of a file of SQL (`barca sql -f`) that ran.
@@ -329,6 +356,8 @@ pub struct SqlScript {
     pub statements: usize,
     /// Notes for stderr, of the whole file.
     pub notes: Vec<String>,
+    /// [`SqlResult::view_notes`], of the whole file.
+    pub view_notes: Vec<SqlViewNote>,
 }
 
 // ─── the JSON form of a result's output ─────────────────────────────────────────
@@ -694,6 +723,7 @@ mod multi_result_tests {
             cache: None,
             uploads: None,
             sinks: None,
+            sinks_mode: None,
             timings: None,
             metadata_seconds: None,
             partition_selection: None,

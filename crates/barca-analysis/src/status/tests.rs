@@ -378,6 +378,7 @@ fn a_filter_keeps_matching_nodes_and_leaves_the_summary_alone() {
         rollup: None,
         nodes,
         filter: None,
+        sinks_mode: None,
     };
     let summary = result.summary.clone();
     StatusFilter {

@@ -62,6 +62,14 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
         "new in 0.59 (#1160): as `get --poll-sensors`",
     ),
     (
+        "get --with-upstream",
+        "new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet",
+    ),
+    (
+        "run --with-upstream",
+        "new after 0.63.9 (#1390): as `get --with-upstream`",
+    ),
+    (
         "get --cached-only",
         "new in 0.47: completed-result reads and per-key outcome shapes may evolve",
     ),
@@ -172,6 +180,14 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     (
         "run --queue",
         "new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use",
+    ),
+    (
+        "get --sinks",
+        "new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use",
+    ),
+    (
+        "run --sinks",
+        "new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use",
     ),
     (
         "serve",

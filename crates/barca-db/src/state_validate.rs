@@ -69,6 +69,7 @@ pub(crate) const RUN_COLUMNS: &[&str] = &[
     "cancellation",
     "resolved_from",
     "resolution_set",
+    "sinks_mode",
 ];
 
 /// Every column of `materializations` except its row id.
@@ -155,6 +156,7 @@ pub(crate) const TABLES: &[(&str, &[&str])] = &[
             "attempts",
             "created_at",
             "updated_at",
+            "awaited_at",
         ],
     ),
     (

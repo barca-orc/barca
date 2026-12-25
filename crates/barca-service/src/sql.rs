@@ -58,6 +58,16 @@ pub struct View {
     /// The run hash the node's code and inputs give now, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_hash: Option<String>,
+    /// Of a partitioned asset: how many of `files` are a key's latest successful result
+    /// because the key has none for the run hash its code and inputs give now (#1388). The
+    /// other files are the results for those run hashes. `None` for any other view, and from
+    /// a server that does not count them (its files are every key's latest success).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_keys: Option<u64>,
+    /// Of a partitioned asset: how many current keys have no successful result, and so no
+    /// file. `None` as for `fallback_keys`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absent_keys: Option<u64>,
 }
 
 /// A node with no queryable result: no view.
@@ -278,9 +288,14 @@ async fn named_catalog(
     if !named.is_empty() {
         // A node id that also ends another's (`a.py:x`, `sub/a.py:x`) is an ambiguous target:
         // any failure here leaves the answer to the status of the whole graph.
-        let (st, membership) = crate::loaded::status_of(cfg, &named, dag, python, false)
-            .await
-            .ok()?;
+        let mut hashes = crate::cache::KeyHashes {
+            of: Some(named.iter().cloned().collect()),
+            ..Default::default()
+        };
+        let (st, membership) =
+            crate::loaded::status_of(cfg, &named, dag, python, false, &mut hashes)
+                .await
+                .ok()?;
         let wanted: std::collections::HashSet<&str> = named.iter().map(String::as_str).collect();
         let nodes = st
             .nodes
@@ -288,9 +303,16 @@ async fn named_catalog(
             .filter(|n| wanted.contains(n.id.as_str()))
             .collect();
         let shared = |name: &str| by_name.get(name).is_some_and(|ids| ids.len() > 1);
-        resolve_nodes(cfg, nodes, &membership, shared, &mut catalog)
-            .await
-            .ok()?;
+        resolve_nodes(
+            cfg,
+            nodes,
+            &membership,
+            &hashes.hashes,
+            shared,
+            &mut catalog,
+        )
+        .await
+        .ok()?;
     } else if Path::new(&cfg.db_path).exists() {
         // What a status does before it reads. A file that is no database is refused, which
         // is the whole graph's status to say; a database an earlier release wrote is
@@ -379,8 +401,22 @@ async fn local(
     }
 
     // Every view: the query can list them, or reads every node's status.
-    let (st, membership) = crate::loaded::status_of(read_cfg, &[], &dag, python, true).await?;
-    let catalog = resolve(read_cfg, &st, &membership, |_| true).await?;
+    // A view the query does not name is listed with one file, whichever: only the views it
+    // names, or every view when it can read one it does not name, are read at run hashes.
+    let named = |id: &&str| {
+        let node = dag.get_node(id);
+        names(query, id) || node.is_some_and(|node| names(query, declared_name(node)))
+    };
+    let mut hashes = crate::cache::KeyHashes {
+        of: (!reads_unnamed(query)).then(|| {
+            let ids = dag.topo_order().into_iter().filter(named);
+            ids.map(str::to_string).collect()
+        }),
+        ..Default::default()
+    };
+    let (st, membership) =
+        crate::loaded::status_of(read_cfg, &[], &dag, python, true, &mut hashes).await?;
+    let catalog = resolve(read_cfg, &st, &membership, &hashes.hashes, |_| true).await?;
     let tables = tables::local(read_cfg, query, &st.nodes, &dag).await?;
     drop(read);
     crate::text::trace_since("sql: every view", t0);
@@ -405,9 +441,10 @@ pub async fn catalog_from_dag(
     python: &std::path::Path,
     keep: impl Fn(&str) -> bool,
 ) -> Result<Catalog, BarcaError> {
+    let mut hashes = crate::cache::KeyHashes::default();
     let (st, membership) =
-        status::status_from_dag_with_membership(cfg, &[], dag, python, 0, false).await?;
-    resolve(cfg, &st, &membership, keep).await
+        status::status_from_dag_with_key_hashes(cfg, &[], dag, python, &mut hashes).await?;
+    resolve(cfg, &st, &membership, &hashes.hashes, keep).await
 }
 
 /// Several nodes with one name, by name.
@@ -431,6 +468,7 @@ async fn resolve(
     cfg: &ResolvedConfig,
     st: &status::StatusResult,
     membership: &crate::cache::ExpandedMembership,
+    hashes: &HashMap<String, String>,
     keep: impl Fn(&str) -> bool,
 ) -> Result<Catalog, BarcaError> {
     let nodes: Vec<&status::NodeStatus> = st.nodes.iter().filter(|n| keep(&n.id)).collect();
@@ -443,17 +481,23 @@ async fn resolve(
     }
     let mut catalog = Catalog::default();
     let shared = |name: &str| by_name[name].len() > 1;
-    resolve_nodes(cfg, nodes, membership, shared, &mut catalog).await?;
+    resolve_nodes(cfg, nodes, membership, hashes, shared, &mut catalog).await?;
     catalog.duplicates = duplicates(&by_name);
     Ok(catalog)
 }
 
 /// The view or the missing entry of each of `nodes`, added to `catalog`. `shared` says
 /// whether several nodes have a name: their views are named by id.
+///
+/// A partitioned asset's current key is read at the result for the run hash the prediction
+/// gives it (`hashes`, by `<node>[key]`), which is the one `barca get` reuses: after a switch
+/// back to code whose results are cached, the view shows those, not the newest (#1388). A key
+/// with no such result is read at its latest successful one, and the view counts those.
 async fn resolve_nodes(
     cfg: &ResolvedConfig,
     nodes: Vec<&status::NodeStatus>,
     membership: &crate::cache::ExpandedMembership,
+    hashes: &HashMap<String, String>,
     shared: impl Fn(&str) -> bool,
     catalog: &mut Catalog,
 ) -> Result<(), BarcaError> {
@@ -482,14 +526,21 @@ async fn resolve_nodes(
             files,
             stale,
             run_hash: n.cache.run_hash.clone(),
+            fallback_keys: None,
+            absent_keys: None,
         };
         if n.partitioned {
             let Some(current) = membership.get(&n.id) else {
                 catalog.missing.push(missing(Some(n.cache.detail.clone())));
                 continue;
             };
+            // A task always runs: its view is its last successful results, as an
+            // unpartitioned task's is.
+            let by_hash = n.kind == "asset";
+            let none = HashMap::new();
+            let expected = if by_hash { hashes } else { &none };
             let mut files = if Path::new(&cfg.db_path).exists() {
-                crate::db::partition_artifacts_for_config(cfg, &n.id).await?
+                crate::db::partition_artifacts_for_config(cfg, &n.id, expected).await?
             } else {
                 Vec::new()
             };
@@ -498,6 +549,8 @@ async fn resolve_nodes(
                 catalog.missing.push(missing(None));
                 continue;
             }
+            let fallback = files.iter().filter(|a| !a.matched).count() as u64;
+            let absent = (current.len() - files.len()) as u64;
             let format = files[0].format.clone();
             let files = files
                 .into_iter()
@@ -512,9 +565,12 @@ async fn resolve_nodes(
                     content_hash: a.content_hash,
                 })
                 .collect();
-            catalog
-                .views
-                .push(view(format, files, n.cache.state != CacheState::Cached));
+            let mut view = view(format, files, n.cache.state != CacheState::Cached);
+            if by_hash {
+                view.fallback_keys = Some(fallback);
+                view.absent_keys = Some(absent);
+            }
+            catalog.views.push(view);
             continue;
         }
         let last = n.last_materialization.as_ref();
@@ -585,8 +641,10 @@ fn one(mut script: SqlScript) -> Result<SqlResult, BarcaError> {
         total: 0,
         truncated: false,
         notes: Vec::new(),
+        view_notes: Vec::new(),
     });
     result.notes = script.notes;
+    result.view_notes = script.view_notes;
     Ok(result)
 }
 
@@ -696,12 +754,53 @@ async fn answer(
             ids.join(", ")
         ));
     }
+    let mut view_notes = Vec::new();
     for v in &views {
         if !names(query, &v.name) {
             continue;
         }
         let name = &v.name;
-        if v.stale {
+        // A partitioned asset says which of its keys are not the current code's results;
+        // any other view, and one from a server that does not count them, that it is stale.
+        let counted = match (v.fallback_keys, v.absent_keys) {
+            (Some(fallback), absent) => {
+                let absent = absent.unwrap_or(0);
+                if fallback > 0 {
+                    let shown = v.files.len();
+                    let has = if fallback == 1 { "has" } else { "have" };
+                    notes.push(format!(
+                        "'{name}': {fallback} of the {shown} key{} in the view {has} no result \
+                         for the current code and inputs (stale): the view shows the latest \
+                         successful result of each. Run `barca get {name}` to refresh them.",
+                        if shown == 1 { "" } else { "s" }
+                    ));
+                }
+                if absent > 0 {
+                    let current = v.files.len() as u64 + absent;
+                    let (has, is) = if absent == 1 {
+                        ("has", "is")
+                    } else {
+                        ("have", "are")
+                    };
+                    notes.push(format!(
+                        "'{name}': {absent} of its {current} current key{} {has} no result and \
+                         {is} not in the view. Run `barca get {name}` to compute them.",
+                        if current == 1 { "" } else { "s" }
+                    ));
+                }
+                if fallback > 0 || absent > 0 {
+                    view_notes.push(crate::results::SqlViewNote {
+                        view: name.clone(),
+                        fallback_keys: fallback,
+                        absent_keys: absent,
+                        current_keys: v.files.len() as u64 + absent,
+                    });
+                }
+                fallback > 0 || absent > 0
+            }
+            (None, _) => false,
+        };
+        if v.stale && !counted {
             notes.push(format!(
                 "'{name}' is stale (its code or inputs changed since it ran): the view shows its \
                  last result. Run `barca get {name}` to refresh it."
@@ -921,6 +1020,7 @@ async fn answer(
                     total: out.total,
                     truncated: out.truncated,
                     notes: Vec::new(),
+                    view_notes: Vec::new(),
                 },
             }),
         },
@@ -940,6 +1040,7 @@ async fn answer(
                             total: s.total,
                             truncated: s.truncated,
                             notes: Vec::new(),
+                            view_notes: Vec::new(),
                         },
                     }),
                 }
@@ -961,6 +1062,7 @@ async fn answer(
         failed,
         statements,
         notes,
+        view_notes,
     })
 }
 
@@ -1106,6 +1208,8 @@ mod lists_views_tests {
             files: vec![file("a"), file("b"), file("c")],
             stale: true,
             run_hash: None,
+            fallback_keys: Some(2),
+            absent_keys: Some(0),
         };
         let one = listed(&view);
         assert_eq!(one.files, [file("a")]);

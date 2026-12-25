@@ -152,7 +152,8 @@ def test_an_aggregate_over_barca_runs_is_answered_by_the_server(project, server,
         "truncated": False,
         "columns": ["status", "runs", "steps"],
     }
-    # The same document `barca sql --json` prints on the server's machine.
+    # The same document `barca sql --json` prints on the server's machine, which also says
+    # that no view fell back (`view_notes`, #1388): the route reads no result view.
     local = helpers.barca(
         project,
         "sql",
@@ -161,7 +162,7 @@ def test_an_aggregate_over_barca_runs_is_answered_by_the_server(project, server,
         env=_env(),
         timeout=QUICK,
     )
-    assert json.loads(local.stdout) == body, local.stderr
+    assert json.loads(local.stdout) == {**body, "view_notes": []}, local.stderr
 
     # Every one of barca's tables, joined; `limit` cuts the rows and `total` counts them.
     status, body = ask(

@@ -97,6 +97,12 @@ pub struct PartitionSelectionReport {
     /// The nodes not run: each reads a narrowed node across keys, or is below one. Each is also
     /// a `steps` entry with status `skipped` and reason `partition_selection`.
     pub skipped_nodes: Vec<String>,
+    /// The nodes computed over their whole domain because the selected keys of a target read
+    /// them (#1390): a fan-in, what it collects, a node between it and the target that is not
+    /// narrowed. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub upstream_nodes: Option<Vec<String>>,
 }
 
 /// One narrowed node of a [`PartitionSelectionReport`].
@@ -174,6 +180,19 @@ pub struct SinksReport {
     /// The steps (partition keys included) whose sinks are owed, sorted.
     #[serde(default)]
     pub nodes: Vec<String>,
+}
+
+/// Where a run wrote its `@sink`s when not at the declared paths (`--sinks`, #1389): the run
+/// JSON's `sinks_mode` object, absent for a run that wrote them as declared. Experimental.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct SinksModeReport {
+    /// The directory of a `local` run, absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub dir: Option<String>,
+    /// `off` (no sink was written) or `local` (every sink was written under `dir`).
+    pub mode: String,
 }
 
 /// A plan-time warning about one step, found by static analysis (no user code is imported).
@@ -533,6 +552,9 @@ pub struct ExplainResult {
     /// The sensors of the plan and where the value the prediction used for each came from
     /// (#1160). Absent when the plan has no sensor.
     pub sensors: Option<SensorsReport>,
+    /// See `barca_service::results::GetResult::sinks_mode`: where the real run would write
+    /// its `@sink`s when not at the declared paths (#1389).
+    pub sinks_mode: Option<SinksModeReport>,
 }
 
 /// Where a dry run took a sensor's value from.
@@ -668,6 +690,9 @@ impl Serialize for ExplainResult {
         if let Some(selection) = &self.partition_selection {
             s.serialize_field("partition_selection", selection)?;
         }
+        if let Some(mode) = &self.sinks_mode {
+            s.serialize_field("sinks_mode", mode)?;
+        }
         s.end()
     }
 }
@@ -696,6 +721,8 @@ impl<'de> Deserialize<'de> for ExplainResult {
             partition_selection: Option<PartitionSelectionReport>,
             #[serde(default)]
             sensors: Option<SensorsReport>,
+            #[serde(default)]
+            sinks_mode: Option<SinksModeReport>,
         }
         let wire = WireExplain::deserialize(deserializer)?;
         if !wire.targets.is_empty() && (wire.targets.len() < 2 || wire.target.is_some()) {
@@ -717,6 +744,7 @@ impl<'de> Deserialize<'de> for ExplainResult {
             memory_budget: wire.memory_budget,
             partition_selection: wire.partition_selection,
             sensors: wire.sensors,
+            sinks_mode: wire.sinks_mode,
         })
     }
 }

@@ -72,6 +72,7 @@ pub(crate) async fn perform(
             run.fields.as_deref(),
             ledger,
             run.allow_paused,
+            run.sinks,
         )
         .await
         .map_err(target_error),
@@ -90,6 +91,7 @@ pub(crate) async fn perform(
             run.selection,
             run.batch,
             run.allow_paused,
+            run.sinks,
         )
         .await
         .map_err(target_error),

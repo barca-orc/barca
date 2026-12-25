@@ -280,6 +280,7 @@ def get(
     partition: "str | dict[str, Any] | list[dict[str, Any]] | None" = None,
     server: bool | str = False,
     batch: "str | int | dict[str, str | int] | None" = None,
+    with_upstream: bool = False,
 ) -> Any:
     """Get asset value(s).
 
@@ -315,6 +316,10 @@ def get(
     (``--partition``). The selection applies to the whole cone: every partitioned asset
     with a selected dimension computes only those keys, and a ``collect()`` fan-in over
     them is skipped. It works without a target too (``get("pipeline.py", partition=...)``).
+    A target below a fan-in reads it whole: the fan-in and every key of what it collects
+    must be cached, or ``with_upstream=True`` (``--with-upstream``, experimental, not sent to
+    a server) lets the run compute them before the selected keys. ``with_upstream`` needs a
+    target: with a file only it raises :class:`BarcaError` (``kind == "usage"``).
     Without ``partition``, a target of more than 1000 keys raises :class:`BarcaError`: a
     run lists only the keys it computed then, so select the keys to read.
     With ``server=``, the values are read on the server and come back as JSON (a table as a
@@ -339,6 +344,8 @@ def get(
             args += ["-o", "value"]
     args += _refresh_args(refresh, refresh_all, cascade)
     args += _batch_args(batch)
+    if with_upstream:
+        args += ["--with-upstream"]
     if partition is not None:
         args += ["--partition", partition if isinstance(partition, str) else json.dumps(partition)]
         if server and not cached_only:
@@ -385,6 +392,7 @@ def run(
     partition: "str | dict[str, Any] | list[dict[str, Any]] | None" = None,
     server: bool | str = False,
     batch: "str | int | dict[str, str | int] | None" = None,
+    with_upstream: bool = False,
 ) -> Any:
     """Run a task (and its cone). The task always re-runs.
 
@@ -396,7 +404,8 @@ def run(
     asset downstream of them in the task's cone; add ``cascade=False``
     (``--no-cascade``) to re-materialize only the named assets. Pass
     ``refresh_all=True`` to refresh every upstream asset. ``partition=`` selects partition
-    keys across the task's cone, as for :func:`get` (``--partition``). ``server=`` runs it
+    keys across the task's cone, as for :func:`get` (``--partition``), and
+    ``with_upstream=True`` lets it compute a fan-in the selected keys read. ``server=`` runs it
     on a barca server, and ``batch=`` overrides ``batch=``, as for :func:`get`.
 
     A partitioned task returns a dict of partition key to value (tables as JSON rows),
@@ -406,6 +415,8 @@ def run(
     args: list[str] = ["run", target, *files, "--json"]
     args += _refresh_args(refresh, refresh_all, cascade)
     args += _batch_args(batch)
+    if with_upstream:
+        args += ["--with-upstream"]
     if partition is not None:
         args += ["--partition", partition if isinstance(partition, str) else json.dumps(partition)]
     args += _server_args(server)
@@ -498,6 +509,32 @@ def signed_url(uri: str, expires: "int | float | datetime.timedelta" = 3600) -> 
     return url
 
 
+def sink_path(declared: str) -> "str | None":
+    """Where the current run writes the ``@sink`` declared at ``declared``. Experimental.
+
+    For code that reads a sink's file itself (a sensor that watches it, a step that opens
+    it): call this with the path as written in ``@sink(...)`` instead of repeating the
+    literal, and the code follows a run whose sinks are redirected. Returns ``declared``
+    unchanged in a run that writes sinks where they are declared (and outside a run), the
+    path under the directory of ``--sinks local:<dir>`` (``barca docs sinks`` has the
+    mapping), and ``None`` in a run with ``--sinks off``, which writes no sink.
+
+    The path is the one given to ``@sink``: for a partitioned asset's file sink the key is
+    still inserted before the extension, and a dataset sink (a path ending in ``/``) is a
+    directory. It says where the file is written, not that it exists: a sink is published
+    after its step, so declare the asset as an input when the order matters.
+    """
+    from barca import _sinks
+
+    try:
+        return _sinks.redirected(declared)
+    except _sinks.SinkError as exc:
+        error = BarcaError(str(exc))
+        error.kind = "usage"
+        error.code = 2
+        raise error from None
+
+
 def sql(
     query: str,
     *files: str,
@@ -508,8 +545,11 @@ def sql(
 ) -> dict:
     """Query cached results with DuckDB SQL without executing assets.
 
-    Returns the CLI envelope: columns, rows (row dictionaries), total and truncated,
-    plus hint when truncated. Files default to project discovery. Requires duckdb.
+    Returns the CLI envelope: columns, rows (row dictionaries), total, truncated and
+    view_notes, plus hint when truncated. view_notes lists the partitioned views that are
+    not wholly the results for the current code and inputs (view, fallback_keys,
+    absent_keys, current_keys); it is empty when every key is. The notes barca prints on
+    stderr are not returned. Files default to project discovery. Requires duckdb.
     ``all=True`` returns every row; otherwise ``limit`` defaults to 100.
     ``env`` selects an environment; ``server`` queries a configured or explicit server.
     Raises BarcaError when the query or command fails.

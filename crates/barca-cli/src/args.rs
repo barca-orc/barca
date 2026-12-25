@@ -245,6 +245,8 @@ Examples:
   barca get sales pipeline.py --partition region=emea --refresh sales   # recompute only that key
   barca get pipeline.py --partition region=emea   # no target: every asset and sensor, for emea only
   barca get pipeline.py --partition region=emea --dry-run   # what runs for emea, which fan-ins are skipped
+  barca get share pipeline.py --partition region=emea --with-upstream   # a target below a fan-in: also run the fan-in, over every key it collects
+  barca get share pipeline.py --partition region=emea --with-upstream --dry-run   # what that would run, before running it
   barca get scored pipeline.py --batch all       # a backfill: every key that needs to run in one call (batch= nodes only)
   barca get scored pipeline.py --batch 20        # at most 20 keys per call, in key order
   barca get scored pipeline.py --batch none      # one key per call, to find the key that fails
@@ -259,6 +261,9 @@ Examples:
   barca get total --server https://barca.example.com --json   # on that server (barca docs server-mode)
   barca get total --local                  # run in this process: not on this project's barca serve, nothing sent to a configured server
   barca get total pipeline.py --allow-paused   # run it even though it is paused (barca docs incidents)
+  barca get pipeline.py --sinks off --env experiment   # an experiment: every step runs or is read from cache, no @sink is written (barca docs sinks)
+  barca get pipeline.py --sinks local:out/experiment   # every @sink is written under out/experiment/ instead of its declared path
+  BARCA_SINKS=local:out/experiment barca get pipeline.py   # the same from the environment; the flag wins
   barca get sales --server --queue last --refresh-all   # a backfill that waits its turn behind the server's scheduled runs (barca docs serve-ops)
   barca get --examples                     # the complete example collection; runs nothing
 
@@ -277,6 +282,7 @@ Examples:
   barca run deploy pipeline.py --dry-run --refresh fetch   # preview: which steps run, which are cached
   barca run deploy pipeline.py --dry-run --poll-sensors    # preview with the sensors evaluated now; nothing is recorded
   barca run notify pipeline.py --partition region=emea   # the task's cone, for the emea keys only
+  barca run notify pipeline.py --partition region=emea --with-upstream   # also run a fan-in above the task, over every key it collects
   barca run notify pipeline.py --batch all             # override batch= of the cone's batched nodes for this run
   barca run deploy pipeline.py --json                  # JSON even in a terminal (the default when piped)
   barca run deploy pipeline.py --pretty                # summary for humans (the default in a terminal)
@@ -287,6 +293,8 @@ Examples:
   barca run deploy --server --agent                    # run it on the configured barca server (barca docs server-mode)
   barca run deploy pipeline.py --local                 # run in this process: not on this project's barca serve, nothing posted to a configured server
   barca run deploy pipeline.py --allow-paused          # run it even though it is paused (barca docs incidents)
+  barca run deploy pipeline.py --sinks off             # the task and its cone, with no @sink written (barca docs sinks)
+  barca run deploy pipeline.py --sinks local:out/experiment   # every @sink of the cone under out/experiment/ instead of its declared path
   barca run deploy --server --queue last               # behind the server's waiting runs, scheduled ones included (barca docs serve-ops)
   barca list pipeline.py                               # not sure of the name? list assets and tasks first
 
@@ -683,7 +691,7 @@ pub(crate) enum Cli {
     #[command(after_help = quick_help("get", GET_HELP), after_long_help = GET_HELP, long_about = None)]
     Get {
         /// Read completed results without execution; local excludes every store call
-        #[arg(long, num_args = 0..=1, default_missing_value = "store", require_equals = true, value_parser = ["store", "local"], conflicts_with_all = ["refresh", "refresh_all", "no_cascade", "dry_run", "batch", "queue", "allow_paused"])]
+        #[arg(long, num_args = 0..=1, default_missing_value = "store", require_equals = true, value_parser = ["store", "local"], conflicts_with_all = ["refresh", "refresh_all", "no_cascade", "dry_run", "batch", "queue", "allow_paused", "sinks"])]
         cached_only: Option<String>,
         /// [TARGET ...] [file.py|dir/ ...] — both optional; several targets are separated by
         /// spaces or commas (`a b` or `a,b`); no target gets every asset
@@ -710,6 +718,13 @@ pub(crate) enum Cli {
         #[arg(long, value_name = "KEY=VALUE[,VALUE]|JSON")]
         #[arg(help = "Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped", long_help = None)]
         partition: Option<String>,
+        /// With --partition and a target: let the run execute steps outside the selection that
+        /// the selected keys read whole (a `collect()` fan-in above the target, every key of
+        /// what it collects). Without it those steps must all be cache hits. A usage error
+        /// without a target. Experimental
+        #[arg(long, requires = "partition")]
+        #[arg(help = "With --partition and a target: also run what the selected keys read whole (a fan-in above the target). Experimental", long_help = None)]
+        with_upstream: bool,
         /// Override `batch=` for this run: `none` (one key per call), `all` or a whole number,
         /// for every node that declares `batch=`; `NODE=V` (repeatable) for one node only.
         /// Nodes without `batch=` are never batched. Experimental
@@ -756,6 +771,14 @@ pub(crate) enum Cli {
         #[arg(long)]
         #[arg(help = "Use a separate cache and history for this environment", long_help = None)]
         env: Option<String>,
+        /// Where this run writes its `@sink`s: `off` (nowhere), `local:<dir>` (under that
+        /// directory, at a path made from each declared one) or `declared`. No sink writes
+        /// its declared destination unless it is `declared`. Before BARCA_SINKS and `sinks`
+        /// under `[env.<name>]` in barca.toml. A usage error when the command runs on a
+        /// server whose own mode is another. Experimental
+        #[arg(long, value_name = "off|local:<dir>|declared")]
+        #[arg(help = "Write no @sink (off) or all under a directory (local:<dir>) (experimental)", long_help = None)]
+        sinks: Option<String>,
         /// Run a target that is paused (`barca pause`); without it, naming a paused node is a
         /// usage error. Experimental
         #[arg(long)]
@@ -802,6 +825,12 @@ pub(crate) enum Cli {
         #[arg(long, value_name = "KEY=VALUE[,VALUE]|JSON")]
         #[arg(help = "Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped", long_help = None)]
         partition: Option<String>,
+        /// With --partition and a target: let the run execute steps outside the selection that
+        /// the selected keys read whole (a `collect()` fan-in above the target, every key of
+        /// what it collects). Without it those steps must all be cache hits. Experimental
+        #[arg(long, requires = "partition")]
+        #[arg(help = "With --partition: also run what the selected keys read whole (a fan-in above the target). Experimental", long_help = None)]
+        with_upstream: bool,
         /// Override `batch=` for this run, as for `barca get --batch`. Experimental
         #[arg(long, value_name = "[NODE=]none|all|N")]
         #[arg(help = "Override declared batching: none, all, N or NODE=N (experimental)", long_help = None)]
@@ -836,6 +865,14 @@ pub(crate) enum Cli {
         #[arg(long)]
         #[arg(help = "Use a separate cache and history for this environment", long_help = None)]
         env: Option<String>,
+        /// Where this run writes its `@sink`s: `off` (nowhere), `local:<dir>` (under that
+        /// directory, at a path made from each declared one) or `declared`. No sink writes
+        /// its declared destination unless it is `declared`. Before BARCA_SINKS and `sinks`
+        /// under `[env.<name>]` in barca.toml. A usage error when the command runs on a
+        /// server whose own mode is another. Experimental
+        #[arg(long, value_name = "off|local:<dir>|declared")]
+        #[arg(help = "Write no @sink (off) or all under a directory (local:<dir>) (experimental)", long_help = None)]
+        sinks: Option<String>,
         /// Run a target that is paused (`barca pause`); without it, naming a paused node is a
         /// usage error. Experimental
         #[arg(long)]

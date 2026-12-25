@@ -70,7 +70,7 @@ pub fn signatures(dag: &Dag, ids: &HashSet<String>) -> HashMap<String, String> {
                 &n.resolved_inputs,
                 &n.resolved_collected,
                 &n.decl.freshness,
-                &n.decl.sinks,
+                n.decl.hashed_sinks(),
                 &n.decl.partitions,
                 env,
                 upstream,

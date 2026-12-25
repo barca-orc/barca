@@ -253,6 +253,7 @@ fn to_ir(
             inherited_partitions: node.inherited_partitions,
             batch: node.batch,
             sinks: node.sinks,
+            declared_sinks: None,
             artifact_serializer: node.artifact_serializer,
             env: node.env,
             timeout_seconds: node.timeout_seconds,

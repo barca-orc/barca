@@ -29,8 +29,10 @@ pub(crate) async fn get_cmd(
     fields: Option<&[String]>,
     ledger: Option<barca_service::ledger::Ledger>,
     allow_paused: bool,
+    sinks: Option<String>,
 ) -> Result<(), barca_service::BarcaError> {
     let mut cfg = barca_service::config::resolve(env)?;
+    cfg.sinks_flag(sinks.as_deref())?;
     if let Some(tier) = mode.cached_only {
         let request = barca_service::cached::Request {
             targets,

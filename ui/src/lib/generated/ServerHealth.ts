@@ -5,6 +5,7 @@ import type { HealthQueue } from "./HealthQueue";
 import type { HealthStatus } from "./HealthStatus";
 import type { LoadError } from "./LoadError";
 import type { SchedulerLiveness } from "./SchedulerLiveness";
+import type { SinksModeReport } from "./SinksModeReport";
 import type { WalCheckpoint } from "./WalCheckpoint";
 
 /**
@@ -54,6 +55,13 @@ scheduler: boolean,
  * `scheduler`, and false while stopped on a metadata error until a successful restart.
  */
 scheduler_enabled: boolean, scheduler_liveness?: SchedulerLiveness,
+/**
+ * Where this server's runs write their `@sink`s when not at the declared paths
+ * (`BARCA_SINKS`, `sinks` under `[env.<name>]`; #1389): absent when they are written as
+ * declared, and from a server before 0.64.0. A client that sets a mode of its own
+ * refuses a run this differs from. Experimental.
+ */
+sinks_mode?: SinksModeReport,
 /**
  * When this server started (RFC 3339): a client that reconnects tells a restart by it.
  */

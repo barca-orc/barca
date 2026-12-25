@@ -119,6 +119,13 @@ pub struct ServerHealth {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub scheduler_liveness: Option<super::SchedulerLiveness>,
+    /// Where this server's runs write their `@sink`s when not at the declared paths
+    /// (`BARCA_SINKS`, `sinks` under `[env.<name>]`; #1389): absent when they are written as
+    /// declared, and from a server before 0.64.0. A client that sets a mode of its own
+    /// refuses a run this differs from. Experimental.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub sinks_mode: Option<barca_model::reports::SinksModeReport>,
     /// When this server started (RFC 3339): a client that reconnects tells a restart by it.
     pub started_at: String,
     pub status: HealthStatus,

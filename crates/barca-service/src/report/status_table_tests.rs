@@ -100,6 +100,7 @@ fn the_table_shows_the_error_the_schedule_and_the_filter() {
         rollup: None,
         nodes,
         filter: None,
+        sinks_mode: None,
     };
     StatusFilter {
         problems: true,

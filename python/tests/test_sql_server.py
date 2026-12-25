@@ -98,7 +98,10 @@ def test_metadata_tables_come_from_the_server(team):
     # list row, computed from these columns, not one of them.
     history = json.loads(barca(team.b, "history", "--json").stdout)["runs"][0]
     code, body, _ = sql(team.b, "select * from barca.runs")
-    assert set(body["columns"]) == set(history) - {"line"}
+    # `sinks_mode` is a column of the table always, and a key of a history row only for a run
+    # whose sinks were off or redirected (#1389).
+    assert set(body["columns"]) - {"sinks_mode"} == set(history) - {"line", "sinks_mode"}
+    assert "sinks_mode" in body["columns"]
     assert body["rows"][0]["run_id"] == history["run_id"]
 
     code, body, err = sql(

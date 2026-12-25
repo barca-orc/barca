@@ -703,6 +703,11 @@ pub struct NewMaterialization {
     pub(crate) components: Option<String>,
     /// The batched call that computed it (RFC-0013).
     pub(crate) batch: Option<String>,
+    /// The declared sinks the step's run did not write (sinks off or redirected, #1389):
+    /// each is recorded as owed in the transaction that writes this row ([`StepInsert`]), so
+    /// a run killed after the row is written still leaves the destination owed. Empty in a
+    /// run that writes its sinks as declared.
+    pub(crate) owed_sinks: Box<[String]>,
 }
 
 impl NewMaterialization {
@@ -744,7 +749,14 @@ impl NewMaterialization {
             observation_hash: None,
             components: None,
             batch: str_of("batch").map(str::to_string),
+            owed_sinks: Box::default(),
         }
+    }
+
+    /// With the declared sinks the step's run does not write ([`Self::owed_sinks`]).
+    pub fn with_owed_sinks(mut self, declared: Vec<String>) -> Self {
+        self.owed_sinks = declared.into_boxed_slice();
+        self
     }
 
     pub fn with_observation(mut self, revision: Option<String>) -> Self {
@@ -763,7 +775,17 @@ impl NewMaterialization {
 /// run hash. A run requeued and resumed on new code keeps its run id, so a step it re-executes
 /// under a new run hash gets a new row rather than leaving the earlier attempt's (#794).
 /// Prepared once per transaction and rebound for each row (#460).
-pub struct StepInsert(Prepared);
+///
+/// A row that names sinks its run did not write ([`NewMaterialization::owed_sinks`]) marks
+/// them owed here, in the caller's transaction, so the result and the mark are recorded
+/// together or not at all (#1389): a later run that writes sinks as declared publishes them
+/// from the cached result whether or not this run reached its end.
+pub struct StepInsert {
+    insert: Prepared,
+    conn: Connection,
+    /// Prepared on the first row that owes a sink, with this host's name.
+    owed: Option<(super::sink_publications::UpsertPublication, String)>,
+}
 
 impl StepInsert {
     // Turso otherwise intersects the node and run indexes, scanning this run
@@ -777,7 +799,11 @@ impl StepInsert {
     );
 
     pub async fn prepare(conn: &Connection) -> Result<Self, libsql::Error> {
-        prepare(conn, Self::SQL).await.map(Self)
+        Ok(Self {
+            insert: prepare(conn, Self::SQL).await?,
+            conn: conn.clone(),
+            owed: None,
+        })
     }
 
     /// Rows written: 1, or 0 when the run already recorded the node under this run hash.
@@ -786,8 +812,42 @@ impl StepInsert {
         row: &NewMaterialization,
         run_id: &str,
     ) -> Result<u64, libsql::Error> {
+        let written = self.insert_row(row, run_id).await?;
+        if written > 0 && !row.owed_sinks.is_empty() {
+            let (upsert, host) = match &mut self.owed {
+                Some(owed) => owed,
+                None => {
+                    self.conn
+                        .execute(crate::sink_publications::CREATE, ())
+                        .await?;
+                    self.owed.insert((
+                        super::sink_publications::UpsertPublication::prepare(&self.conn).await?,
+                        barca_model::process::local_host(),
+                    ))
+                }
+            };
+            for sink in &row.owed_sinks {
+                upsert
+                    .run(
+                        &row.node_id,
+                        sink,
+                        crate::sink_publications::OWED,
+                        host,
+                        run_id,
+                    )
+                    .await?;
+            }
+        }
+        Ok(written)
+    }
+
+    async fn insert_row(
+        &mut self,
+        row: &NewMaterialization,
+        run_id: &str,
+    ) -> Result<u64, libsql::Error> {
         let opt = |v: Option<String>| v.unwrap_or_default();
-        self.0
+        self.insert
             .execute([
                 row.node_id.clone(),
                 row.run_hash.clone(),
@@ -1185,7 +1245,7 @@ pub fn key_range(base: &str) -> (String, String) {
     (format!("{base}["), format!("{base}\\"))
 }
 
-/// The latest successful result of one key of a partitioned node.
+/// The result one key of a partitioned node is read at.
 #[derive(Debug, Clone)]
 pub struct PartitionArtifact {
     /// `<base>[key]`.
@@ -1193,24 +1253,38 @@ pub struct PartitionArtifact {
     pub path: String,
     pub format: String,
     pub content_hash: Option<String>,
+    /// The result has the run hash expected of the key. Otherwise it is the key's latest
+    /// successful one.
+    pub matched: bool,
 }
 
+/// One result of each key of `base_id` that has a successful one: the cache hit for the run
+/// hash `expected` gives the key (by `<base>[key]`; as a run finds it, the newest successful
+/// result at that hash that no refresh invalidated), else its latest successful result (#1388).
+/// `expected` has no hash for a key a run would compute. Without an artifact store a result
+/// `barca gc` evicted is not one of them: its file is gone and nothing can bring it back, so a
+/// key whose results were all evicted has none. With a store an evicted result is fetched.
 pub async fn partition_artifacts_for_config(
     cfg: &barca_model::config::ResolvedConfig,
     base_id: &str,
+    expected: &std::collections::HashMap<String, String>,
 ) -> Result<Vec<PartitionArtifact>, BarcaError> {
-    latest_partition_artifacts_scoped(
+    partition_artifacts_scoped(
         &cfg.db_path,
         base_id,
         cfg.remote_off.then_some(cfg.local_artifact_dir.as_str()),
+        expected,
+        cfg.remote_artifacts() && !cfg.remote_off,
     )
     .await
 }
 
-async fn latest_partition_artifacts_scoped(
+async fn partition_artifacts_scoped(
     db_path: &str,
     base_id: &str,
     local_dir: Option<&str>,
+    expected: &std::collections::HashMap<String, String>,
+    evicted: bool,
 ) -> Result<Vec<PartitionArtifact>, BarcaError> {
     let _g = db_guard_for(db_path).await;
     let (_db, conn) = open_conn(db_path).await?;
@@ -1218,17 +1292,18 @@ async fn latest_partition_artifacts_scoped(
     let mut rows = conn
         .query(
             concat!(
-                "SELECT node_id, artifact_path, artifact_format, output_hash FROM materializations ",
+                "SELECT node_id, artifact_path, artifact_format, output_hash, run_hash, \
+                 refresh_invalidated_by IS NULL FROM materializations ",
                 by_node_run!(),
                 " WHERE node_id >= ?1 AND node_id < ?2 \
                  AND status = 'success' AND artifact_path IS NOT NULL AND artifact_path != '' \
-                 ORDER BY id DESC"
+                 AND (?3 OR evicted_at IS NULL) ORDER BY id DESC"
             ),
-            [lo, hi],
+            libsql::params![lo, hi, evicted],
         )
         .await
         .map_err(|e| BarcaError::Db(format!("failed to query materializations: {e}")))?;
-    let mut seen = std::collections::BTreeMap::new();
+    let mut seen: std::collections::BTreeMap<String, PartitionArtifact> = Default::default();
     while let Some(row) = rows
         .next()
         .await
@@ -1240,12 +1315,23 @@ async fn latest_partition_artifacts_scoped(
             continue;
         }
         let node_id = row.get::<String>(0).unwrap_or_default();
-        seen.entry(node_id).or_insert_with(|| PartitionArtifact {
+        // Newest first: a key's first row is its latest success, and the first one at the
+        // expected hash replaces it.
+        let matched = row.get::<i64>(5).is_ok_and(|valid| valid == 1)
+            && expected
+                .get(&node_id)
+                .is_some_and(|hash| row.get::<String>(4).is_ok_and(|h| h == *hash));
+        if seen.get(&node_id).is_some_and(|a| a.matched || !matched) {
+            continue;
+        }
+        let artifact = PartitionArtifact {
             node_id: String::new(),
             path: row.get::<String>(1).unwrap_or_default(),
             format: row.get::<String>(2).unwrap_or_default(),
             content_hash: row.get::<String>(3).ok().filter(|h| !h.is_empty()),
-        });
+            matched,
+        };
+        seen.insert(node_id, artifact);
     }
     Ok(seen
         .into_iter()

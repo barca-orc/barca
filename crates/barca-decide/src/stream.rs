@@ -920,6 +920,28 @@ impl Streamed {
         Ok(())
     }
 
+    /// The run hash of each decided key of the windowed nodes `wanted` names, by display id,
+    /// as a prediction holding every key keeps them ([`DecideState::run_hashes`]): without
+    /// the keys predicted to run, or to run again because their result is gone, when it wants
+    /// the cached ones only.
+    pub(crate) fn list_hashes(
+        &self,
+        wanted: &mut crate::cache::KeyHashes,
+    ) -> Result<(), BarcaError> {
+        for (base, node) in &self.nodes {
+            if !wanted.wants(base) {
+                continue;
+            }
+            for at in 0..node.len() {
+                let runs = wanted.cached && (node.will_run.get(at)? || node.lost.get(at)?);
+                if node.written_positions.get(at)? && !runs {
+                    wanted.hashes.insert(node.id(at)?, node.hash(at)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Stop predicting a window at a time: `why` is not something this module decides.
     pub(crate) fn stop(&self, why: &str) -> BarcaError {
         self.stopped.store(true, Ordering::Relaxed);

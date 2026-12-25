@@ -51,6 +51,8 @@ pub async fn health(State(state): State<AppState>) -> Json<ServerHealth> {
         // `scheduler`, and false once the scheduler stopped on an error.
         scheduler_enabled: state.scheduler_enabled(),
         scheduler_liveness,
+        // The mode this server's runs write their sinks in, when not as declared (#1389).
+        sinks_mode: cfg.sinks.report(),
         // Why the metadata DB cannot be used, while it cannot; null otherwise.
         metadata_wal: state.reads.metadata_wal.read().unwrap().clone(),
         metadata_error: state.reads.metadata_error.read().unwrap().clone(),

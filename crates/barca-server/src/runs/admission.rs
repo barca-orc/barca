@@ -491,6 +491,9 @@ async fn fresh_read(
             .len()
             != spec.targets.len()
         || spec.rules.tick.is_some()
+        // With sinks off or redirected for this environment (#1389) every request is a run:
+        // a cache read publishes nothing to the redirect directory.
+        || !state.config.resolved.sinks.is_declared()
     {
         return None;
     }
@@ -553,6 +556,7 @@ async fn fresh_read(
         cache: answer.cache.clone(),
         uploads: prediction.uploads,
         sinks: None,
+        sinks_mode: None,
         timings: None,
         metadata_seconds: None,
         partition_selection: prediction.partition_selection,
@@ -621,6 +625,7 @@ async fn fresh_read(
         cache: answer.cache.clone(),
         uploads: result.uploads,
         sinks: result.sinks,
+        sinks_mode: result.sinks_mode,
         timings: result.timings,
         metadata_seconds: None,
         partition_selection: result.partition_selection,

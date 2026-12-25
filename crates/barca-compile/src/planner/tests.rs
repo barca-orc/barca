@@ -1671,3 +1671,107 @@ fn a_selected_static_product_is_planned_without_materializing_either_domain() {
     assert!(steps[0].partition_keys.is_empty());
     assert!(steps[0].keyed.order.is_none());
 }
+
+/// How often each key of `base` is planned (held keys), and how often each ordinal is (a
+/// plan of ranges).
+fn times_planned(p: &ExecutionPlan, base: &str) -> Vec<usize> {
+    let mut by_key: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for step in p
+        .phases
+        .iter()
+        .flat_map(|ph| &ph.streams)
+        .flat_map(|s| &s.steps)
+    {
+        if step.step_id.base_id() != base {
+            continue;
+        }
+        for pk in &step.partition_keys {
+            *by_key.entry(pk.display_id(base)).or_default() += 1;
+        }
+        for ordinal in step.partition_range.clone().unwrap_or(0..0) {
+            *by_key.entry(format!("{ordinal:09}")).or_default() += 1;
+        }
+    }
+    by_key.into_values().collect()
+}
+
+#[test]
+fn a_chained_step_with_another_key_count_has_each_key_in_exactly_one_chunk() {
+    // #1391: `detail(k, day)` is the only consumer of `base(k)`, so the two are one chain. A
+    // chained step whose key count differed from the first one's was copied whole into every
+    // chunk, and each of its keys ran once per chunk: 15 steps for 9 at pool 2, 21 at pool 3.
+    for keys in [3usize, 8, 50] {
+        let names: Vec<String> = (0..keys).map(|i| format!("k{i}")).collect();
+        let ks: Vec<&str> = names.iter().map(String::as_str).collect();
+        let dag = build_partitioned_dag(&[
+            ("base", &[], &[("k", &ks)]),
+            ("detail", &["base"], &[("k", &ks), ("day", &["d1", "d2"])]),
+            // The same the other way round: the wider node first.
+            ("wide", &[], &[("k", &ks), ("day", &["d1", "d2"])]),
+            ("thin", &["wide"], &[("k", &ks)]),
+        ]);
+        for pool in [1usize, 2, 3, 8, 64] {
+            for ranges in [false, true] {
+                let p = if ranges {
+                    plan_from_dag_ranges(&dag, &cfg(pool))
+                } else {
+                    plan_from_dag(&dag, &cfg(pool))
+                };
+                for (base, count) in [
+                    ("test.py:base", keys),
+                    ("test.py:detail", keys * 2),
+                    ("test.py:wide", keys * 2),
+                    ("test.py:thin", keys),
+                ] {
+                    assert_eq!(
+                        times_planned(&p, base),
+                        vec![1; count],
+                        "{base}: keys={keys} pool={pool} ranges={ranges}"
+                    );
+                }
+                assert_eq!(p.total_steps, keys * 6, "keys={keys} pool={pool}");
+            }
+        }
+    }
+}
+
+#[test]
+fn chained_steps_with_the_same_keys_stay_together_beside_one_with_another_count() {
+    // Two steps with the same keys above a wider one: every key once, and the two alike are
+    // still cut alike, so a stream holds the same keys of both.
+    for pool in [1usize, 2, 3, 8] {
+        let dag = build_partitioned_dag(&[
+            ("first", &[], &[("k", &["a", "b", "c", "d"])]),
+            ("second", &["first"], &[("k", &["a", "b", "c", "d"])]),
+            (
+                "third",
+                &["second"],
+                &[("k", &["a", "b", "c", "d"]), ("day", &["d1", "d2"])],
+            ),
+        ]);
+        let p = plan_from_dag(&dag, &cfg(pool));
+        for (base, count) in [("first", 4), ("second", 4), ("third", 8)] {
+            assert_eq!(
+                times_planned(&p, &format!("test.py:{base}")),
+                vec![1; count],
+                "{base}: pool={pool}"
+            );
+        }
+        // Steps with the same keys stay together, chunk for chunk.
+        for stream in &p.phases[0].streams {
+            let keys_of = |base: &str| -> Vec<String> {
+                stream
+                    .steps
+                    .iter()
+                    .filter(|s| s.step_id.base_id() == base)
+                    .flat_map(|s| s.partition_keys.iter().map(|pk| pk.display_id("")))
+                    .collect()
+            };
+            assert_eq!(
+                keys_of("test.py:first"),
+                keys_of("test.py:second"),
+                "pool={pool}"
+            );
+        }
+    }
+}

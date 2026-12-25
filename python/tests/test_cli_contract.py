@@ -375,6 +375,32 @@ SENSOR_CASES: list[tuple[str, list[str], str, int]] = [
         1,
     ),
 ]
+# A target below a fan-in (#1390): `share` reads `total = collect(base)`, so its selected key
+# needs every key of `base` and `total`, which `partition_selection.upstream_nodes` names. The
+# dry run first, on the fresh project, then the run, both with `--with-upstream`.
+UPSTREAM_PIPELINE = """
+from barca import asset, collect, partitions
+
+
+@asset(partitions={"k": partitions(["a", "b", "c"])})
+def base(k: str) -> int:
+    return len(k)
+
+
+@asset(inputs={"values": collect(base)})
+def total(values: list) -> int:
+    return sum(values)
+
+
+@asset(inputs={"b": base, "t": total}, partitions={"k": partitions(["a", "b", "c"])})
+def share(k: str, b: int, t: int) -> str:
+    return f"{k}: {b} of {t}"
+"""
+_UPSTREAM_ARGV = ["get", "share", "pipeline.py", "--partition", "k=a", "--with-upstream"]
+UPSTREAM_CASES: list[tuple[str, list[str], str, int]] = [
+    ("get_partition_upstream_dry_run", [*_UPSTREAM_ARGV, "--dry-run", "--json"], "stdout", 0),
+    ("get_partition_upstream", [*_UPSTREAM_ARGV, "--json"], "stdout", 0),
+]
 PARTITION_RUN_CASE = ("run_partitioned", ["run", "per_key", "pipeline.py", "--json"], "stdout", 0)
 # An asset with a `@sink` (#1004): its step reports `sink_seconds` in the run and in history.
 SINK_CASES: list[tuple[str, list[str], str, int]] = [
@@ -383,6 +409,20 @@ SINK_CASES: list[tuple[str, list[str], str, int]] = [
 ]
 # An asset whose `@sink` cannot be published (#1006): the run succeeds and reports it owed.
 SINK_OWED_CASE = ("get_sinks_owed", ["get", "exported", "pipeline.py", "--json"], "stdout", 0)
+# A run whose sinks are redirected (#1389): the run reports `sinks_mode`.
+SINKS_MODE_CASE = (
+    "get_sinks_mode",
+    ["get", "exported", "pipeline.py", "--sinks", "local:redirected", "--json"],
+    "stdout",
+    0,
+)
+# Its dry run reports the same `sinks_mode` and writes nothing.
+SINKS_MODE_DRY_RUN_CASE = (
+    "get_dry_run_sinks_mode",
+    ["get", "exported", "pipeline.py", "--sinks", "off", "--dry-run", "--json"],
+    "stdout",
+    0,
+)
 ATTEMPT_CASES = [
     ("history_requeued", ["history", "RUN_ID", "--json"], "stdout", 0),
     ("history_attempt", ["history", "ATTEMPT_ID", "--json"], "stdout", 0),
@@ -419,9 +459,10 @@ ALL_CASES = (
     + [TIMING_CASE, CACHE_CASE]
     + CHANGED_CASES
     + SENSOR_CASES
+    + UPSTREAM_CASES
     + [PARTITION_RUN_CASE]
     + SINK_CASES
-    + [SINK_OWED_CASE]
+    + [SINK_OWED_CASE, SINKS_MODE_CASE, SINKS_MODE_DRY_RUN_CASE]
     + ATTEMPT_CASES
     + [CANCEL_CASE]
     + KEYS_CASES
@@ -773,6 +814,26 @@ def runs(tmp_path_factory) -> dict:
         s = command_schema(json.loads(polled.stdout))
         out[case] = (s, render_snapshot(argv, stream, code, s), polled)
 
+    upstream_case = tmp_path_factory.mktemp("contract_upstream")
+    (upstream_case / "pipeline.py").write_text(UPSTREAM_PIPELINE)
+    for case, argv, stream, code in UPSTREAM_CASES:
+        below = subprocess.run(
+            [binary, *argv],
+            cwd=upstream_case,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=RUN,
+        )
+        assert below.returncode == code, below.stderr
+        doc = json.loads(below.stdout)
+        assert doc["partition_selection"]["upstream_nodes"] == [
+            "pipeline.py:base",
+            "pipeline.py:total",
+        ]
+        s = command_schema(doc)
+        out[case] = (s, render_snapshot(argv, stream, code, s), below)
+
     agent: set[str] = set()
     for line in proc.stderr.splitlines():
         if line.startswith(
@@ -860,6 +921,32 @@ def runs(tmp_path_factory) -> dict:
     s = command_schema(doc)
     out[case] = (s, render_snapshot(argv, stream, code, s), proc)
     out.update(_keys_runs(binary, tmp_path_factory.mktemp("contract_keys"), env))
+    mode_case = tmp_path_factory.mktemp("contract_sinks_mode")
+    (mode_case / "pipeline.py").write_text(
+        "from barca import asset, sink\n"
+        "@asset()\n@sink('out.json')\ndef exported() -> dict:\n    return {'x': 1}\n"
+    )
+    case, argv, stream, code = SINKS_MODE_CASE
+    proc = subprocess.run(
+        [binary, *argv], cwd=mode_case, env=env, capture_output=True, text=True, timeout=RUN
+    )
+    assert proc.returncode == code, proc.stderr
+    doc = json.loads(proc.stdout)
+    assert doc["sinks_mode"]["mode"] == "local" and not (mode_case / "out.json").exists(), doc
+    assert (mode_case / "redirected" / "_rel" / "out.json").exists()
+    s = command_schema(doc)
+    out[case] = (s, render_snapshot(argv, stream, code, s), proc)
+    case, argv, stream, code = SINKS_MODE_DRY_RUN_CASE
+    proc = subprocess.run(
+        [binary, *argv], cwd=mode_case, env=env, capture_output=True, text=True, timeout=RUN
+    )
+    assert proc.returncode == code, proc.stderr
+    doc = json.loads(proc.stdout)
+    assert doc["dry_run"] and doc["sinks_mode"] == {"mode": "off"}, doc
+    assert "[barca] sinks: off for this run (--sinks)" in proc.stderr, proc.stderr
+    assert not (mode_case / "out.json").exists()
+    s = command_schema(doc)
+    out[case] = (s, render_snapshot(argv, stream, code, s), proc)
     from .served import Serve
 
     cancel_root = cwd / "cancel-project"
