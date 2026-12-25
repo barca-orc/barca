@@ -173,7 +173,46 @@ pub fn decompose(dag: &Dag) -> Topology {
 
 fn decompose_ordered(dag: &Dag, order: Vec<&str>) -> Topology {
     let chains = detect_chains(dag, &order);
+    topology_of(dag, chains)
+}
 
+/// The topology of `chains`, which together hold every node of the DAG being planned once.
+///
+/// Phases are assigned in dependency order of the chains, and a chain in a cycle is never
+/// reached: every step of it and of what reads it would be left out of the plan, with no error
+/// (#1404). `detect_chains` fuses no step into a chain that the step also reads from below
+/// (`reads_below`), which looks at one chain. Two chains can still read each other: `a(k)`
+/// then `b(k)`, and `x(d)` then `y(d)`, where `b` collects `x` and `y` collects `a`. The chains
+/// that the dependency order does not reach (those of a cycle, and those that read them) are
+/// planned node by node. The chains it does reach read only each other, so they stay as they
+/// are, and the DAG's own order keeps the single nodes acyclic.
+fn topology_of(dag: &Dag, chains: Vec<Chain>) -> Topology {
+    let chain_deps = chain_dependencies(dag, &chains);
+    let reached = topo_sort_indices(chains.len(), &chain_deps);
+    if reached.len() == chains.len() {
+        return Topology { chains, chain_deps };
+    }
+    let mut keep = vec![false; chains.len()];
+    for idx in reached {
+        keep[idx] = true;
+    }
+    let mut split = Vec::with_capacity(chains.len());
+    for (chain, keep) in chains.into_iter().zip(keep) {
+        if keep || chain.nodes.len() == 1 {
+            split.push(chain);
+        } else {
+            split.extend(chain.nodes.into_iter().map(|id| Chain { nodes: vec![id] }));
+        }
+    }
+    let chain_deps = chain_dependencies(dag, &split);
+    Topology {
+        chains: split,
+        chain_deps,
+    }
+}
+
+/// Which chains each chain reads, by any edge.
+fn chain_dependencies(dag: &Dag, chains: &[Chain]) -> HashMap<usize, HashSet<usize>> {
     // Build node → chain lookup.
     let mut node_to_chain: HashMap<String, usize> = HashMap::new();
     for (idx, chain) in chains.iter().enumerate() {
@@ -198,8 +237,45 @@ fn decompose_ordered(dag: &Dag, order: Vec<&str>) -> Topology {
         }
         chain_deps.insert(idx, deps);
     }
+    chain_deps
+}
 
-    Topology { chains, chain_deps }
+/// True when `next` reads, by an edge a chain does not follow (a `collect()` or a
+/// `partitions_from` source), something outside `chain` that is computed from a node of
+/// `chain`. Fused into the chain, `next` would make the chain depend on what depends on it
+/// (#1404): `base(k)`, a fan-in over it, and `out(k)` reading both `base` and something below
+/// that fan-in.
+///
+/// A node of the chain read that way is not counted, and nothing above it is looked at:
+/// `score(k)` reading `clean` and `collect(raw)` joins `raw(k)` then `clean(k)`, since the
+/// chain then reads no other chain for it. Every path from a node of the chain up to an
+/// earlier one stays inside the chain, because each node joined under this same rule.
+fn reads_below(dag: &Dag, allowed: &HashSet<&str>, chain: &[String], next: &str) -> bool {
+    let in_chain = |id: &str| chain.iter().any(|node| node == id);
+    let followed = dag.execution_upstream(next);
+    let mut pending: Vec<&str> = dag
+        .upstream(next)
+        .into_iter()
+        .filter(|up| allowed.contains(up) && !followed.contains(up) && !in_chain(up))
+        .collect();
+    if pending.is_empty() {
+        return false;
+    }
+    let mut seen: HashSet<&str> = pending.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        for up in dag.upstream(id) {
+            if !allowed.contains(up) {
+                continue;
+            }
+            if in_chain(up) {
+                return true;
+            }
+            if seen.insert(up) {
+                pending.push(up);
+            }
+        }
+    }
+    false
 }
 
 /// True if the node declares partitions, static or dynamic (`partitions_from`).
@@ -263,6 +339,11 @@ fn detect_chains(dag: &Dag, topo: &[&str]) -> Vec<Chain> {
             // A sensor or a `Manual` asset ends its chain (#183, #548): its consumers' run
             // hashes include its output, so they are decided in a later phase, after it ran.
             if barca_model::dag::folds_output(dag, &current) {
+                break;
+            }
+            // Nor into a node that also reads, through a fan-in, what the chain produces: it
+            // runs after that fan-in, which runs after the chain (#1404).
+            if reads_below(dag, &allowed, &nodes, next) {
                 break;
             }
             nodes.push(next.to_string());
