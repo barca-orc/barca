@@ -313,6 +313,13 @@ pub(super) async fn open_run<'a, 'r>(
             .collect(),
     )
     .await?;
+    state.resolved_from = match &state.incremental {
+        Some(incremental) => Some(incremental.generation()),
+        None if request.cfg.ledger.is_none() => {
+            crate::incremental::opened_at(request.cfg).await.ok()
+        }
+        None => None,
+    };
     state.decide_state.pinned = prepared.pinned.clone();
     state
         .decide_state

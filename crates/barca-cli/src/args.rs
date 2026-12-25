@@ -373,6 +373,9 @@ Examples:
   barca history 7f30b3e9 --limit 50   # one run's first 50 recorded steps (failed steps always listed)
   barca history 7f30b3e9 --all --json # every step the run recorded
   barca history --status failed --json --fields run_id,failed_node,error   # why each run failed
+  barca history 7f30b3e9 --keys          # every step and partition key: computed or cached, run hash, artifact
+  barca history 7f30b3e9 --keys --json   # one object per line: {type: run}, then {type: key, ...} per key and {type: node, ...} per node
+  barca history 7f30b3e9 --keys --node scored --json   # one node's keys: which result each resolved to in that run
 
 More: barca docs agents, barca docs cache";
 
@@ -949,6 +952,14 @@ pub(crate) enum Cli {
         /// how its worker ended
         #[arg(value_name = "RUN_ID", conflicts_with_all = ["reconcile", "fields", "status", "target", "triggered_by", "not_triggered_by", "since", "until", "search", "activity"])]
         run_id: Option<String>,
+        /// With a RUN_ID: every step and partition key of the run with the stored result it
+        /// resolved to, computed or taken from the cache, one line each (with --json, one JSON
+        /// object per line); reads this machine's history
+        #[arg(long, requires = "run_id", conflicts_with_all = ["limit", "all"])]
+        keys: bool,
+        /// With --keys: only this node (a function name or node id)
+        #[arg(long, value_name = "NAME", requires = "keys")]
+        node: Option<String>,
         /// After verifying a run stopped, record it as interrupted; refuses a proven live owner.
         /// `all`: every run still recorded as running whose owner is not seen alive
         #[arg(long, value_name = "RUN_ID|all", conflicts_with_all = ["limit", "all", "status", "target", "triggered_by", "not_triggered_by", "since", "until", "search"])]

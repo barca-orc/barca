@@ -15,6 +15,8 @@ const ROWS: &[&[&str]] = &[
     &["mismatch", "poll", "telemetry"],
     // A run's rows and its report; publication and freshness proofs.
     &["incremental", "persist"],
+    // What a run's steps resolved to, from its proofs and its decisions.
+    &["resolutions"],
     // Prepare, decide, dispatch a phase, finalize.
     &["execution"],
     // The get and run entry points.

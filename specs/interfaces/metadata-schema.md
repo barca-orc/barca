@@ -207,6 +207,9 @@ every database from before 0.29.2 (#629):
   omitted}`, at most 64 reasons), written as each phase is decided and with the outcome; and for
   a run a server cancelled, `{by, principal, started, waiting_behind, same_as}`. `NULL` otherwise
   and on older rows. Older binaries ignore them.
+- `runs.resolved_from` (INTEGER, nullable) and `runs.resolution_set` (TEXT, nullable), with
+  the tables `resolution_sets` and `trimmed_results` (0.64.0, #1387): see "What a run resolved
+  to" below. Older binaries ignore the columns and the tables.
 - `ledger_posts` (0.27.0, RFC-0007): on a machine that runs against a server's ledger, one row per
   run it posted or has yet to post (`client_run_id` primary key, `server`, the post `body` as
   JSON, `state` `unsynced` or `shared`, `server_run_id`, the last `error`, `attempts`,
@@ -545,3 +548,45 @@ leave later successes eligible. The marker is independent of run retention and s
 backup/restore. Older snapshots gain the nullable column through additive migration.
 Conformance: `refresh_invalidations_survive_reopen_and_agree_across_lookup_paths` and
 `python/tests/test_refresh_failure_retry.py`.
+
+## What a run resolved to (#1387)
+
+A cache hit writes no row of `materializations`, and a node a freshness proof covers is not
+expanded into keys, so a run cannot afford a row or a lookup per cached key. What a run
+records instead lets a reader join the answer at read time (`barca history RUN_ID --keys`,
+`barca_analysis::resolutions`):
+
+- `runs.resolved_from` (INTEGER, nullable): the highest `materializations.id` when the run
+  opened. A step the run did not write a row for resolved to the newest successful result of
+  that step with an id at or below it, unless the set below names another.
+- `runs.resolution_set` (TEXT, nullable): the `digest` of a row of
+  `resolution_sets(digest TEXT PRIMARY KEY, body TEXT NOT NULL)`. `digest` is the SHA-256 of
+  `body`; a body is written once for all the runs that have it. `body` is JSON,
+  `{"v": 1, "nodes": {"<node id>": {"keys": N, "listed": [...], "selected": {...}}}}`:
+  `keys` is the number of keys of a partitioned node the run took whole; `listed` the keys
+  (the text between the brackets of a step id) of a partitioned node the run decided without a
+  proof of the whole (a `--partition` selection, a refresh); `selected` maps a key (the empty
+  string for an unpartitioned node) to the run hash it resolved to, for the keys that resolved
+  to something other than their step's newest successful result at `resolved_from`. An
+  unpartitioned node has neither `keys` nor `listed`. A reader refuses a `v` it does not know.
+- Both columns are written in the transaction that records the run's terminal row, and only
+  for a run that ended `success` or `skipped` and was not decided against a server's ledger.
+  They are `NULL` on every other run and on older rows.
+- A row of `materializations` with the run's `run_id` is a step the run computed (or failed,
+  or skipped): it takes precedence over the two rules above.
+- A result a refresh set aside (`refresh_invalidated_by`) counts as readable by a run when the
+  run named there started after it (`runs.id`), and not otherwise.
+- `trimmed_results(node_id TEXT PRIMARY KEY, through INTEGER NOT NULL)`: before the metadata
+  trim deletes successful results ("Bounded size", step 3), it writes, per step id, the
+  highest id it deletes that is at or below the newest `resolved_from` on record. A reader
+  that would answer with a row older than `through` answers that the result is not known
+  instead. At most one row per step id; the table is emptied once no run has a
+  `resolution_set`.
+- The trim clears both columns with `outcome_json` (step 2: every run but the last 100), and
+  deletes the `resolution_sets` rows no run names, there and after it deletes runs (step 4).
+
+Not covered: a trim by a binary older than 0.64.0 writes no `trimmed_results` row, so a reader
+of a newer run on a database such a binary trimmed afterwards can answer with an older result
+of a step. Which keys a node had is recorded as a count, or as the keys of a selection: a key
+that left a node's partitions before the run is listed with its last result, and the count
+shows the difference.

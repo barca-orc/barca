@@ -357,6 +357,9 @@ from cache:
   "hint": "200000 keys, more than 1000: outputs lists only the keys this run computed; ..."}}
 ```
 
+- The keys served from cache are not listed here. `barca history RUN_ID --keys` lists every key
+  of a run with the result it resolved to, cached ones included (`barca docs cache`, "Which
+  result a run read").
 - `outputs` holds what the 1000-key object would hold for those keys: pointers, values under
   `-o value`, links under `-o url`. A cold run computes every key: `outputs` lists the first
   1000 by key and `truncated` is `true`.

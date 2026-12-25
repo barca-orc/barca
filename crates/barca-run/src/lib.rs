@@ -23,4 +23,5 @@ pub mod mismatch;
 #[doc(hidden)]
 pub mod persist;
 pub mod poll;
+mod resolutions;
 pub mod telemetry;

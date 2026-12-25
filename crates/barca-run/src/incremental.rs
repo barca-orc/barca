@@ -521,6 +521,29 @@ impl Incremental {
             _ => false,
         }
     }
+    /// The metadata generation the run opened at.
+    pub(crate) fn generation(&self) -> i64 {
+        self.generation
+    }
+    /// For `crate::resolutions`: each planned node with its number of keys and, when its
+    /// earlier proof kept keys of it fresh, the keys that proof selected at an older result
+    /// than their newest. `None` when not every planned node was reached.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn resolved(
+        &self,
+    ) -> Option<impl Iterator<Item = (&str, usize, Option<&HashMap<String, String>>)>> {
+        (self.next.nodes.len() == self.templates.len()).then(|| {
+            self.next.nodes.iter().map(|(id, proof)| {
+                (
+                    id.as_str(),
+                    proof.count,
+                    self.can_seed_base(id)
+                        .then(|| self.previous.nodes.get(id).map(|old| &old.selected))
+                        .flatten(),
+                )
+            })
+        })
+    }
     pub(crate) fn unseeded_fresh(&self, id: &str) -> bool {
         self.cached.contains_key(id) && !self.seeded.contains(id)
     }
@@ -990,10 +1013,17 @@ async fn generation(conn: &libsql::Connection) -> Result<i64, BarcaError> {
         .get::<i64>(0)
         .map_err(db_error)
 }
-const LOOKUP_WINDOW: usize = 500;
+/// The metadata generation now, for a run without proofs (`crate::resolutions`).
+pub(crate) async fn opened_at(
+    cfg: &barca_model::config::ResolvedConfig,
+) -> Result<i64, BarcaError> {
+    let cache = barca_decide::cache::CacheReader::for_config(cfg).await?;
+    generation(cache.conn()).await
+}
+pub(crate) const LOOKUP_WINDOW: usize = 500;
 
 /// Fetch only needed identities, in bounded SQL calls rather than one call per returned key.
-async fn latest_many(
+pub(crate) async fn latest_many(
     cache: &barca_decide::cache::CacheReader,
     ids: &[String],
     through: i64,

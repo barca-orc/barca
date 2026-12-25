@@ -160,6 +160,9 @@ pub(crate) async fn perform(
                     limit,
                     select,
                 } => run_detail_cmd(env, &run_id, limit, history.json, &select, &python).await,
+                HistoryView::Keys { run_id, node } => {
+                    run_keys_cmd(env, &run_id, node.as_deref(), history.json).await
+                }
                 HistoryView::Activity { filter } => activity_cmd(env, &filter, history.json).await,
                 HistoryView::Runs {
                     limit,

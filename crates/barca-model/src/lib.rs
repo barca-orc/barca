@@ -45,6 +45,7 @@ pub mod process;
 #[doc(hidden)]
 pub mod python_content;
 pub mod reports;
+pub mod resolutions;
 pub mod run_explain;
 pub mod run_scope;
 #[doc(hidden)]

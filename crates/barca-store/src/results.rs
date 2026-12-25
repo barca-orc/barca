@@ -402,7 +402,8 @@ pub fn keyed_output(
 fn key_summary_hint(s: &KeySummary) -> String {
     format!(
         "{} keys, more than {}: outputs lists only the keys this run computed{}; select keys \
-         with --partition to list their paths, or read every key with barca sql",
+         with --partition to list their paths, read every key with barca sql, or list the \
+         result each key of this run resolved to with barca history RUN_ID --keys",
         s.keys,
         LISTED_KEYS,
         if s.computed > LISTED_KEYS {

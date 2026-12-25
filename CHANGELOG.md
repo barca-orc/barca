@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **`barca history RUN_ID --keys` lists the stored result every step and partition key of a run resolved to, cached or computed (#1387, experimental).** A step a run takes from the cache writes no row, so `barca.materializations` and `barca get --json` past 1,000 keys showed only what a run computed, and a comparison of two versions of a pipeline that fell back to "the newest result of this key" for the cached keys read the other version's results. `--keys` prints one line per step and key with `status` (`computed`, `cached`, `failed`, `skipped`), `run_hash`, `artifact` and the run that computed the result, one JSON object per line with `--json`, written as it is read; `--node NAME` narrows it to one node. Nothing is written per cache hit: a successful run records the highest result id when it opened and, once for all runs that resolved alike, its nodes and the keys that resolved to an older result than the newest (two columns of `runs` and the tables `resolution_sets` and `trimmed_results`, added to an existing database when it is opened; barca 0.63 reads and writes the database afterwards). A run that did not succeed, ran on an earlier barca or against a server's ledger lists what it computed and says the rest was not recorded; a key whose result the metadata trim deleted is `unknown`, never another result; a key that had left a node's partitions before the run is listed with its last result, and the node's line says the listing is not exact. Local only: `--server` is refused, and there is no `barca.resolutions` table yet (`barca docs cache`, "Which result a run read", shows the join of two runs' lines in `barca sql`).
+
 ## 0.63.9 (2026-12-24)
 
 ### Bug Fixes

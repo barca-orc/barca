@@ -68,6 +68,9 @@ pub struct RunLedger<'a> {
     /// Why the run executed what it did (`barca_model::run_explain::PlanReasons` as JSON, #925),
     /// `None` when it executed nothing.
     pub plan_reasons: Option<String>,
+    /// What the run's steps resolved to (`crate::db::resolutions`, #1387): of a successful
+    /// run only.
+    pub resolution: Option<db::resolutions::Resolution>,
     pub task_skips: &'a [barca_model::step_result::TaskSkip],
     pub worker_failures: &'a [barca_model::run_explain::WorkerFailure],
 }
@@ -251,6 +254,15 @@ pub async fn write_terminal_ledger(
         db::runs::set_plan_reasons(conn, l.run_id, plan)
             .await
             .map_err(|e| BarcaError::Db(format!("failed to record plan reasons: {e}")))?;
+    }
+    if let Some(resolution) = l
+        .resolution
+        .as_ref()
+        .filter(|_| matches!(l.status, "success" | "skipped"))
+    {
+        db::resolutions::record_in(conn, l.run_id, resolution)
+            .await
+            .map_err(|e| BarcaError::Db(format!("failed to record resolutions: {e}")))?;
     }
     Ok(())
 }

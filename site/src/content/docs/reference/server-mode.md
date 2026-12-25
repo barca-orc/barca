@@ -55,7 +55,7 @@ With a server running here, and neither `--local` nor `--server` on the command 
 | `get`, `run` | join the server's run queue; the command follows the run and prints its result, as with `--server` |
 | `gc` | run by the server (`POST /gc`), between its own writes |
 | `state restore`, `state reset` | refused (exit 3), naming the server: stop it first, or for a reset use `POST /state/reset` or the web UI |
-| `list`, `plan`, `graph`, `doctor`, `docs`, `tokens`, `state backups`, `history --reconcile` | run here, as without a server |
+| `list`, `plan`, `graph`, `doctor`, `docs`, `tokens`, `state backups`, `history --reconcile`, `history --keys` | run here, as without a server |
 
 ```bash
 barca get daily_report            # queued on this project's server; its result prints here
@@ -488,7 +488,9 @@ server's failures, stale results and failing or paused schedules among them, plu
 machine's `not_in_ledger` results; each scheduled node carries the server scheduler's view in
 `schedule` ([barca status: Schedules](/reference/cli/status/#schedules)). `barca doctor` checks the server itself.
 
-`barca history --reconcile` writes this machine's history and runs here. Add `--local` to see
+`barca history --reconcile` writes this machine's history and runs here, and
+`barca history RUN_ID --keys` reads this machine's metadata database: a run recorded only on
+the server is an unknown run id to it. Add `--local` to see
 this machine's own runs, statuses and timings.
 
 ## Running a command on the server: `--server`

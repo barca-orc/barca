@@ -159,6 +159,11 @@ pub(crate) enum HistoryView {
         limit: Option<usize>,
         select: String,
     },
+    /// `RUN_ID --keys`: what each step and partition key of the run resolved to.
+    Keys {
+        run_id: String,
+        node: Option<String>,
+    },
     /// `--activity`.
     Activity { filter: HistoryFilter },
     /// The table of runs; `reconcile` is `--reconcile RUN_ID` (this machine only).
@@ -880,10 +885,26 @@ fn history(cli: Cli, side: Side) -> Result<Request, CliError> {
         fields,
         env,
         server,
+        keys,
+        node,
     } = cli
     else {
         unreachable!("called for `barca history`")
     };
+    if side == Side::Server && keys {
+        return Err(CliError::from_prose(
+            ErrorKind::Usage,
+            "error: --keys reads this machine's metadata database; it does not take \
+             --server\nRun it on the machine that ran the run, without --server.",
+        ));
+    }
+    if let (true, Some(run_id)) = (keys, run_id.clone()) {
+        return Ok(Request::History(HistoryRequest {
+            json: is_json(format),
+            env,
+            view: HistoryView::Keys { run_id, node },
+        }));
+    }
     if side == Side::Server && reconcile.is_some() {
         return Err(CliError::from_prose(
             ErrorKind::Usage,
