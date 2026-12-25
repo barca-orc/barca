@@ -171,6 +171,7 @@ pub fn expand_pending_partitions(
         phase,
         all_outputs,
         pool_size,
+        &mut SourceReads::default(),
         |_, _, _| None,
         |_, _| {},
     )
@@ -188,11 +189,125 @@ pub fn selected_source(
     barca_model::source_observation::Source::project_file(&output.path, &selected).ok()
 }
 
+/// What the expansions of one run read of its `partitions_from` sources, so that the nodes
+/// that take their keys from one source share what was read of it (#655). Each node used to
+/// read the source's artifact itself and hold its own map of every key to its value's hash,
+/// and its own map of every key to its position, although they are the same for all of them:
+/// two strings and two table slots a key, for each node of a chain.
+///
+/// A source's entry is for one artifact as it was when it was read: a source computed again
+/// has another path, and a file written again at the same path has another size or
+/// modification time, and is read again. The keys are kept for the run; the hashes and the
+/// positions for as long as a step holds them.
+#[derive(Default)]
+pub struct SourceReads {
+    by_source: HashMap<String, SourceRead>,
+}
+
+struct SourceRead {
+    path: String,
+    /// The artifact file's size and modification time when it was read ([`file_stamp`]).
+    stamp: Option<(u64, std::time::SystemTime)>,
+    keys: std::sync::Arc<Vec<String>>,
+    /// `None` for a list. A dict whose map no step holds any more is read again.
+    hashes: Option<std::sync::Weak<HashMap<String, String>>>,
+    /// The position of each key ([`barca_model::keyed::StepKeyed::order`]) of the nodes that
+    /// have every key of this source and no other dimension, by dimension.
+    orders: HashMap<String, std::sync::Weak<HashMap<String, usize>>>,
+}
+
+type SharedSource = (
+    std::sync::Arc<Vec<String>>,
+    Option<std::sync::Arc<HashMap<String, String>>>,
+);
+
+/// The size and modification time of the file at `path`; `None` when it has none to give (a
+/// result inside a pack file is not a file of its own).
+fn file_stamp(path: &str) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+impl SourceReads {
+    /// The entry of `source_id`, when it is for the artifact at `path` as it is now.
+    fn entry(&self, source_id: &str, path: &str) -> Option<&SourceRead> {
+        self.by_source
+            .get(source_id)
+            .filter(|r| r.path == path && r.stamp == file_stamp(path))
+    }
+
+    /// How many sources are held: one entry a source, whatever the number of its readers.
+    pub fn len(&self) -> usize {
+        self.by_source.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_source.is_empty()
+    }
+
+    fn get(&self, source_id: &str, path: &str) -> Option<SharedSource> {
+        let read = self.entry(source_id, path)?;
+        let hashes = match &read.hashes {
+            Some(weak) => Some(weak.upgrade()?),
+            None => None,
+        };
+        Some((read.keys.clone(), hashes))
+    }
+
+    fn put(&mut self, source_id: &str, path: &str, shared: &SharedSource) {
+        self.by_source.insert(
+            source_id.to_string(),
+            SourceRead {
+                path: path.to_string(),
+                stamp: file_stamp(path),
+                keys: shared.0.clone(),
+                hashes: shared.1.as_ref().map(std::sync::Arc::downgrade),
+                orders: HashMap::new(),
+            },
+        );
+    }
+
+    /// The positions another node remembered for exactly `keys` of dimension `dim`: every
+    /// key of the source at `path`, in its order.
+    fn order(
+        &self,
+        source_id: &str,
+        path: &str,
+        dim: &str,
+        keys: &[String],
+    ) -> Option<std::sync::Arc<HashMap<String, usize>>> {
+        let read = self.entry(source_id, path)?;
+        if read.keys.as_slice() != keys {
+            return None;
+        }
+        read.orders.get(dim)?.upgrade()
+    }
+
+    fn remember_order(
+        &mut self,
+        source_id: &str,
+        path: &str,
+        dim: &str,
+        keys: &[String],
+        order: &std::sync::Arc<HashMap<String, usize>>,
+    ) {
+        if let Some(read) = self
+            .by_source
+            .get_mut(source_id)
+            .filter(|r| r.path == path && r.keys.as_slice() == keys)
+        {
+            read.orders
+                .insert(dim.to_string(), std::sync::Arc::downgrade(order));
+        }
+    }
+}
+
 pub fn expand_pending_partitions_filtered(
     dag: &barca_model::dag::Dag,
     phase: &Phase,
     all_outputs: &HashMap<String, OutputRef>,
     pool_size: usize,
+    reads: &mut SourceReads,
     project: impl Fn(&str, &str, &str) -> Option<(usize, barca_model::keyed::SourceKeys)>,
     filter: impl Fn(&str, &mut HashMap<String, Vec<String>>),
 ) -> Expansion {
@@ -249,6 +364,9 @@ pub fn expand_pending_partitions_filtered(
             let mut failure: Option<String> = None;
             let mut dims: Vec<(&String, &String)> = step.pending_partitions.iter().collect();
             dims.sort();
+            // The one dimension of the step and the artifact its keys were read from.
+            let mut only: Option<(String, String, String)> = None;
+            let one_dim = dims.len() == 1;
             for (dim, source_name) in dims {
                 let source_id = partition_source_id(dag, all_outputs, &base, source_name);
                 let Some(source_id) = source_id else {
@@ -272,19 +390,20 @@ pub fn expand_pending_partitions_filtered(
                                 )),
                             };
                         }
-                        let text = source_text(oref, source_name)?;
-                        match barca_model::keyed::read_source(&text) {
-                            Ok(SourceKeys::List(keys)) => {
-                                Ok((oref.path.clone(), keys.len(), Arc::new(keys), None))
-                            }
-                            Ok(SourceKeys::Keyed(keys, hashes)) => Ok((
-                                oref.path.clone(),
-                                keys.len(),
-                                Arc::new(keys),
-                                Some(Arc::new(hashes)),
-                            )),
-                            Err(why) => Err(source_unreadable(source_name, &why)),
+                        // Every key of the source: what another node read of this artifact.
+                        if let Some((keys, hashes)) = reads.get(&source_id, &oref.path) {
+                            return Ok((oref.path.clone(), keys.len(), keys, hashes));
                         }
+                        let text = source_text(oref, source_name)?;
+                        let shared = match barca_model::keyed::read_source(&text) {
+                            Ok(SourceKeys::List(keys)) => (Arc::new(keys), None),
+                            Ok(SourceKeys::Keyed(keys, hashes)) => {
+                                (Arc::new(keys), Some(Arc::new(hashes)))
+                            }
+                            Err(why) => return Err(source_unreadable(source_name, &why)),
+                        };
+                        reads.put(&source_id, &oref.path, &shared);
+                        Ok((oref.path.clone(), shared.0.len(), shared.0, shared.1))
                     });
                 match entry {
                     Err(why) => {
@@ -292,6 +411,9 @@ pub fn expand_pending_partitions_filtered(
                         break;
                     }
                     Ok((path, count, keys, hashes)) => {
+                        if one_dim {
+                            only = Some((dim.clone(), source_id.clone(), path.clone()));
+                        }
                         original_count = original_count.saturating_mul(*count);
                         dim_values.insert(dim.clone(), keys.as_ref().clone());
                         let Some(hashes) = hashes else { continue };
@@ -329,6 +451,14 @@ pub fn expand_pending_partitions_filtered(
 
             key_counts.insert(base.clone(), original_count);
             filter(&base, &mut dim_values);
+            let batched = dag.get_node(&base).is_some_and(|n| n.decl.batch.is_some());
+            // The positions of the keys, when another node has remembered them for the same
+            // keys in the same order.
+            let known_order = only
+                .as_ref()
+                .filter(|_| batched)
+                .and_then(|(dim, id, path)| reads.order(id, path, dim, dim_values.get(dim)?));
+            let remember = only.filter(|_| batched && known_order.is_none());
             let combos = expand_partition_combos(&dim_values);
             let pks: Vec<barca_model::PartitionKey> = combos
                 .into_iter()
@@ -341,8 +471,16 @@ pub fn expand_pending_partitions_filtered(
                 no_keys,
                 order: None,
             };
-            if dag.get_node(&base).is_some_and(|n| n.decl.batch.is_some()) {
+            if let Some(order) = known_order {
+                step_keyed.order = Some(order);
+            } else if batched {
                 step_keyed.remember_order(&pks);
+                // One dimension: the keys are in the order of its values.
+                if let (Some((dim, id, path)), Some(order)) = (remember, &step_keyed.order)
+                    && let Some(keys) = dim_values.get(&dim)
+                {
+                    reads.remember_order(&id, &path, &dim, keys, order);
+                }
             }
             all_expanded_steps.push(StreamStep {
                 step_id: barca_model::StepId::unpartitioned(step.step_id.base.clone()),

@@ -110,9 +110,21 @@ fn ordered_keys(phase: &Phase) -> Vec<String> {
     keys.into_iter().map(|(_, suffix)| suffix).collect()
 }
 
+/// Whether a table that has held `most` keys since it was last made smaller, and has `len`
+/// left, is worth making smaller: a node's tables were kept at the size of its whole domain
+/// until its last key was taken, although most of a long run is spent with few keys left in
+/// them (#655). Each time it holds a quarter of what it held, so the keys are moved a bounded
+/// number of times. Counted here: a hash table's own `capacity()` falls as keys are removed.
+fn drained(len: usize, most: usize) -> bool {
+    most >= 1024 && len < most / 4
+}
+
 struct KeyLocation {
-    stream: usize,
-    step: usize,
+    stream: u32,
+    step: u32,
+    /// How many of its inputs it still waits for: kept here, not in a map of its own with
+    /// another copy of every key (#655). Zero for a key of a settled domain.
+    waiting: u32,
     ordinal: usize,
     key: barca_model::PartitionKey,
 }
@@ -122,10 +134,12 @@ struct Pending<'p> {
     planned: usize,
     phase: Phase,
     keys: HashMap<String, KeyLocation>,
+    /// The most keys `keys` has held since it was last made smaller ([`drained`]).
+    most_keys: usize,
     /// Already-settled ordinary/count domains need only one owned sequence, not readiness
     /// maps or another string per key. Consumed locations leave with their fragment.
-    settled: Option<std::vec::IntoIter<KeyLocation>>,
-    waiting: HashMap<String, usize>,
+    /// Last key first: the keys are taken off its end, and it gives back what they took.
+    settled: Option<Vec<KeyLocation>>,
     ready: BTreeSet<(usize, String)>,
     /// Covered keys ready to prepare after strict ungrouped keys prove cached/blocked.
     held_ready: HashSet<String>,
@@ -143,25 +157,34 @@ struct Pending<'p> {
 
 impl Pending<'_> {
     fn has_ready(&self) -> bool {
-        !self.ready.is_empty() || self.settled.as_ref().is_some_and(|keys| keys.len() > 0)
+        !self.ready.is_empty() || self.settled.as_ref().is_some_and(|keys| !keys.is_empty())
     }
     fn has_keys(&self) -> bool {
-        !self.keys.is_empty() || self.settled.as_ref().is_some_and(|keys| keys.len() > 0)
+        !self.keys.is_empty() || self.settled.as_ref().is_some_and(|keys| !keys.is_empty())
     }
     fn take_ready(&mut self) -> Vec<KeyLocation> {
         let limit = super::window::Limit::of(1)
             .steps
             .min(self.key_limit.saturating_sub(self.active_keys));
         if let Some(keys) = &mut self.settled {
-            return keys.by_ref().take(limit).collect();
+            let mut taken = keys.split_off(keys.len() - limit.min(keys.len()));
+            taken.reverse();
+            if drained(keys.len(), keys.capacity()) {
+                keys.shrink_to_fit();
+            }
+            return taken;
         }
-        self.take_ready_suffixes()
+        self.most_keys = self.most_keys.max(self.keys.len());
+        let taken = self
+            .take_ready_suffixes()
             .into_iter()
-            .map(|suffix| {
-                self.waiting.remove(&suffix);
-                self.keys.remove(&suffix).expect("ready pending key")
-            })
-            .collect()
+            .map(|suffix| self.keys.remove(&suffix).expect("ready pending key"))
+            .collect();
+        if drained(self.keys.len(), self.most_keys) {
+            self.keys.shrink_to_fit();
+            self.most_keys = self.keys.len();
+        }
+        taken
     }
     fn take_ready_suffixes(&mut self) -> HashSet<String> {
         // Fixed and label calls need their complete potential membership together.
@@ -228,6 +251,9 @@ pub(super) struct KeyPrep<'p> {
     values: HashSet<String>,
     nodes: HashMap<&'p str, Pending<'p>>,
     waiters: HashMap<String, InputWaiters<'p>>,
+    /// The most dependencies each input's waiters have held since they were last made
+    /// smaller ([`drained`]).
+    most_waiters: HashMap<String, usize>,
     dirty: HashSet<&'p str>,
 }
 
@@ -295,6 +321,7 @@ impl<'p> KeyPrep<'p> {
             values,
             nodes: HashMap::new(),
             waiters: HashMap::new(),
+            most_waiters: HashMap::new(),
             dirty: HashSet::new(),
         }
     }
@@ -427,8 +454,8 @@ impl<'p> KeyPrep<'p> {
             planned,
             phase,
             keys: HashMap::new(),
+            most_keys: 0,
             settled: None,
-            waiting: HashMap::new(),
             ready: BTreeSet::new(),
             held_ready: HashSet::new(),
             validation,
@@ -477,9 +504,10 @@ impl<'p> KeyPrep<'p> {
                             locations.len()
                         };
                         locations.push(KeyLocation {
-                            stream: stream_at,
-                            step: step_at,
+                            stream: stream_at as u32,
+                            step: step_at as u32,
                             ordinal,
+                            waiting: 0,
                             key,
                         });
                     }
@@ -488,7 +516,8 @@ impl<'p> KeyPrep<'p> {
             if count_order && !locations.is_sorted_by_key(|location| location.ordinal) {
                 locations.sort_by_key(|location| location.ordinal);
             }
-            pending.settled = Some(locations.into_iter());
+            locations.reverse();
+            pending.settled = Some(locations);
             if pending.has_ready() {
                 self.dirty.insert(base);
             }
@@ -496,11 +525,13 @@ impl<'p> KeyPrep<'p> {
             return;
         }
         let mut initially_ready = Vec::new();
+        // How many inputs each key waits for, in the order the keys are located below.
+        let mut waiting: Vec<u32> = Vec::new();
         for step in pending.phase.streams.iter().flat_map(|s| &s.steps) {
             let ups: HashSet<&str> = step.inputs.values().map(String::as_str).collect();
             for key in &step.partition_keys {
                 let suffix = key.suffix();
-                let mut count = 0;
+                let mut count = 0u32;
                 for up in &ups {
                     let aligned = barca_compile::planner::reads_settled_key(dag, up, base);
                     let dependency = Dependency {
@@ -525,14 +556,15 @@ impl<'p> KeyPrep<'p> {
                         .entry((*up).to_owned())
                         .or_default()
                         .entry(dependency)
-                        .or_default()
+                        // One waiter is the rule: not the four a first push makes room for.
+                        .or_insert_with(|| Vec::with_capacity(1))
                         .push((base, suffix.clone()));
                     count += 1;
                 }
                 if count == 0 {
-                    initially_ready.push(suffix.clone());
+                    initially_ready.push(suffix);
                 }
-                pending.waiting.insert(suffix, count);
+                waiting.push(count);
             }
         }
         let mut ordinal = 0;
@@ -542,9 +574,10 @@ impl<'p> KeyPrep<'p> {
                     pending.keys.insert(
                         key.suffix(),
                         KeyLocation {
-                            stream: stream_at,
-                            step: step_at,
+                            stream: stream_at as u32,
+                            step: step_at as u32,
                             ordinal,
+                            waiting: waiting[ordinal],
                             key,
                         },
                     );
@@ -564,9 +597,24 @@ impl<'p> KeyPrep<'p> {
         let Some(input) = self.waiters.get_mut(&dependency.node) else {
             return;
         };
+        let before = input.len();
         let waiting = input.remove(dependency);
         if input.is_empty() {
             self.waiters.remove(&dependency.node);
+            self.most_waiters.remove(&dependency.node);
+        } else {
+            if !self.most_waiters.contains_key(&dependency.node) {
+                self.most_waiters.insert(dependency.node.clone(), 0);
+            }
+            let most = self
+                .most_waiters
+                .get_mut(&dependency.node)
+                .expect("just inserted");
+            *most = (*most).max(before);
+            if drained(input.len(), *most) {
+                input.shrink_to_fit();
+                *most = input.len();
+            }
         }
         if let Some(keys) = waiting {
             self.release_waiters(keys);
@@ -576,7 +624,7 @@ impl<'p> KeyPrep<'p> {
     fn release_waiters(&mut self, keys: Vec<(&'p str, String)>) {
         for (node, key) in keys {
             let pending = self.nodes.get_mut(node).expect("registered waiter");
-            let count = pending.waiting.get_mut(&key).expect("registered key");
+            let count = &mut pending.keys.get_mut(&key).expect("registered key").waiting;
             *count -= 1;
             if *count == 0 && pending.release(key) {
                 self.dirty.insert(node);
@@ -610,6 +658,7 @@ impl<'p> KeyPrep<'p> {
         }
     }
     pub(super) fn finished(&mut self, node: &str) {
+        self.most_waiters.remove(node);
         if let Some(input) = self.waiters.remove(node) {
             for keys in input.into_values() {
                 self.release_waiters(keys);
@@ -660,10 +709,11 @@ impl<'p> KeyPrep<'p> {
                 step,
                 ordinal,
                 key,
+                ..
             } in ready
             {
                 groups
-                    .entry((stream, step))
+                    .entry((stream as usize, step as usize))
                     .or_default()
                     .push((ordinal, key));
             }
@@ -850,7 +900,6 @@ def tail(k: str, value: str) -> str:
             );
             let pending = &keyed.nodes["t.py:reader"];
             assert!(pending.keys.is_empty(), "indexed already-settled keys");
-            assert!(pending.waiting.is_empty());
             assert!(pending.ready.is_empty());
             assert!(pending.prefix.is_empty());
             assert!(keyed.waiters.is_empty());
@@ -1030,6 +1079,151 @@ def tail(k: str, value: str) -> str:
         );
         assert!(!keyed.complete("t.py:reader", 1));
         assert_eq!(keyed.take_ready()[0].keys, ["t.py:reader[k=c]"]);
+    }
+
+    #[test]
+    fn a_waiting_key_is_held_once_with_its_count_and_a_list_of_one_waiter() {
+        // #655: a key that waits for its inputs was in two maps (its place, and how many
+        // inputs it waits for), each with its own copy of the key, and each input it waits
+        // for held a list with room for four waiters where it has one.
+        assert!(
+            std::mem::size_of::<KeyLocation>() <= 40,
+            "a key's place grew to {} bytes",
+            std::mem::size_of::<KeyLocation>()
+        );
+        let (dag, phases) = fixture();
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 1, |_| true);
+        keyed.insert(
+            "t.py:reader",
+            1,
+            phase(&phases, "t.py:reader"),
+            &dag,
+            |_| false,
+        );
+        let pending = &keyed.nodes["t.py:reader"];
+        assert_eq!(pending.keys.len(), 3);
+        // Each key waits for the same key of its two inputs.
+        assert!(pending.keys.values().all(|location| location.waiting == 2));
+        let lists: Vec<&Vec<(&str, String)>> =
+            keyed.waiters.values().flat_map(|w| w.values()).collect();
+        assert_eq!(lists.len(), 6);
+        assert!(
+            lists
+                .iter()
+                .all(|list| list.len() == 1 && list.capacity() == 1)
+        );
+        // One input of a key is not enough; both are.
+        keyed.value("t.py:first", "t.py:first[k=a]");
+        assert_eq!(keyed.nodes["t.py:reader"].keys["k=a"].waiting, 1);
+        assert!(keyed.take_ready().is_empty());
+        keyed.value("t.py:second", "t.py:second[k=a]");
+        assert_eq!(keyed.take_ready()[0].keys, ["t.py:reader[k=a]"]);
+        // A key that is taken leaves the index with its count.
+        assert_eq!(keyed.nodes["t.py:reader"].keys.len(), 2);
+    }
+
+    /// The fixture over `n` keys, `k0` to `k{n-1}`.
+    fn wide_fixture(n: usize) -> (Dag, Vec<Phase>) {
+        let keys: Vec<String> = (0..n).map(|k| format!("\"k{k}\"")).collect();
+        fixture_with(&SOURCE.replace(
+            "partitions(KEYS)",
+            &format!("partitions([{}])", keys.join(", ")),
+        ))
+    }
+
+    #[test]
+    fn a_nodes_tables_shrink_as_its_keys_are_taken() {
+        // #655: the tables of a node were kept at the size of its whole domain until its
+        // last key was taken. 50,000 keys, taken 10,000 at a time (`window::STEPS`).
+        let n = 50_000;
+        let (dag, phases) = wide_fixture(n);
+        // Whole inputs: one sequence of places.
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 2, |_| true);
+        keyed.insert(
+            "t.py:reader",
+            1,
+            phase(&phases, "t.py:reader"),
+            &dag,
+            |_| true,
+        );
+        let room = |keyed: &KeyPrep<'_>| {
+            keyed.nodes["t.py:reader"]
+                .settled
+                .as_ref()
+                .unwrap()
+                .capacity()
+        };
+        assert!(room(&keyed) >= n);
+        let mut taken = Vec::new();
+        for left in [40_000, 30_000, 20_000, 10_000] {
+            let fragment = keyed.take_ready().pop().expect("a fragment");
+            assert_eq!(fragment.keys.len(), 10_000);
+            assert!(!keyed.fragment_loaded("t.py:reader"));
+            assert!(!keyed.complete("t.py:reader", 10_000));
+            taken.extend(fragment.keys);
+            let pending = &keyed.nodes["t.py:reader"];
+            assert_eq!(pending.settled.as_ref().unwrap().len(), left);
+        }
+        assert!(
+            room(&keyed) <= 10_000,
+            "{} places for 10,000 keys",
+            room(&keyed)
+        );
+        taken.extend(keyed.take_ready().pop().expect("the last fragment").keys);
+        // Every key once, in the order of the plan.
+        let expected: Vec<String> = (0..n).map(|k| format!("t.py:reader[k=k{k}]")).collect();
+        assert_eq!(taken, expected);
+
+        // Inputs that settle key by key: an index of places and one of waiters.
+        let mut keyed = KeyPrep::new(&dag, &phases, &Default::default(), 2, |_| true);
+        keyed.insert(
+            "t.py:reader",
+            1,
+            phase(&phases, "t.py:reader"),
+            &dag,
+            |_| false,
+        );
+        let places = keyed.nodes["t.py:reader"].keys.capacity();
+        let waiters = keyed.waiters["t.py:first"].capacity();
+        assert!(places >= n && waiters >= n);
+        let mut taken = Vec::new();
+        for k in 0..40_000 {
+            keyed.value("t.py:first", &format!("t.py:first[k=k{k}]"));
+            keyed.value("t.py:second", &format!("t.py:second[k=k{k}]"));
+            if (k + 1) % 10_000 == 0 {
+                let fragment = keyed.take_ready().pop().expect("a fragment");
+                assert_eq!(fragment.keys.len(), 10_000);
+                keyed.fragment_loaded("t.py:reader");
+                keyed.complete("t.py:reader", 10_000);
+                taken.extend(fragment.keys);
+            }
+        }
+        let pending = &keyed.nodes["t.py:reader"];
+        assert_eq!(pending.keys.len(), 10_000);
+        assert!(
+            pending.keys.capacity() <= places / 2,
+            "{} places for 10,000 keys, of {places}",
+            pending.keys.capacity()
+        );
+        for input in ["t.py:first", "t.py:second"] {
+            assert_eq!(keyed.waiters[input].len(), 10_000);
+            assert!(
+                keyed.waiters[input].capacity() <= waiters / 2,
+                "{} waiter lists for 10,000 keys, of {waiters}",
+                keyed.waiters[input].capacity()
+            );
+        }
+        // The keys left are still found, and released as before.
+        for k in 40_000..n {
+            keyed.value("t.py:first", &format!("t.py:first[k=k{k}]"));
+            keyed.value("t.py:second", &format!("t.py:second[k=k{k}]"));
+        }
+        taken.extend(keyed.take_ready().pop().expect("the last fragment").keys);
+        taken.sort();
+        let mut expected = expected;
+        expected.sort();
+        assert_eq!(taken, expected);
+        assert!(keyed.waiters.is_empty());
     }
 
     #[test]

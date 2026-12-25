@@ -1576,6 +1576,7 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
             &ready,
             ctx.all_outputs,
             ctx.pool_size,
+            &mut dispatch::SourceReads::default(),
             |base, dim, source| {
                 dispatch::selected_source(
                     ctx.all_outputs,

@@ -625,9 +625,12 @@ check of a day kept each row and each file's path in several maps to plan an evi
 does not make under the limit, and a pack pass read every loose row of an asset before it
 packed what its five seconds allow, at every command until the asset was packed. The check
 now decides from the walk's totals whether it is over the limit, and under it counts the
-rows 20,000 at a time, keeping each file's path and each recorded path once; a pack pass
+rows 20,000 at a time; a pack pass
 reads 16,384 rows of an asset's keys at a time, each artifact path with every row that names it. Over the limit the
-check holds every row, as before.
+check holds every row, as before. Under the limit it keeps no path: its
+walk keeps one size for each artifact file and the count keeps one for each recorded
+artifact path, both under the first 16 bytes of the path's SHA-256, and a check that finds
+`.barca/` over its limit walks it a second time, with paths, to plan the eviction.
 
 Measured (2026-12-23, Apple M4 Max, macOS 26.2, `release` build, 4 workers, load 6-17, one
 to three runs; [results](../../benchmarks/RESULTS.md)): the peak of the cold `get` went from

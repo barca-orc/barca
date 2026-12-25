@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **A cold run over many keys holds less in the coordinator, and the size check after it no longer sets the peak (#655).** At 200,000 keys of a three-step chain (400,001 steps) the peak of the cold `barca get` went from 898-929 MiB to 603-647 MiB, and at 50,000 keys (100,001 steps) from 384-393 MiB to 339-355 MiB; an unchanged run straight after went from 158-168 MiB to 124 MiB and from 51 MiB to 40 MiB (`benchmarks/incremental_dag/bench.py`, cases `seed` and `proof`; Apple M4 Max, macOS, `fast` profile build, 4 workers, calls of 1,000 keys, load 5-6, two builds run in turn, two to three runs each). Four holders, found with a heap profile: the first size check of a day kept a path for every file under `.barca/` and for every recorded artifact (410 bytes a step, and the process's peak at 200,000 keys), and now keeps a 16-byte digest of each under the limit, walking `.barca/` a second time with paths only when it is over the limit and has an eviction to plan; each node of a chain read and hashed the same source artifact and kept its own copy of the per-key hashes and of the key order, which the nodes of one run now share; key preparation kept two tables for each waiting key and never returned the room of the keys it had taken, and now keeps one and shrinks as a node's keys leave; and the run hashes pinned against collection are held as 32 bytes each, not as 64-character strings. The run's JSON, the rows of the metadata database, cache decisions and exit codes are unchanged. Memory still grows with the number of keys (0.9-1.0 KiB a step between the two sizes, from 1.7-1.8): the key domain is expanded whole before the first step, and run hashes, the ids of expected steps and an intermediate asset's output references are held for every key.
+
 ## 0.64.1 (2026-12-25)
 
 ### Features

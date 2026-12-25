@@ -835,6 +835,45 @@ keys 0.87 s, then 0.48 s; 20,000 keys 5.84 s / 389 MB, then 2.12 s / 315 MB.
 load 3 to 5): seed 444 s, coordinator peak 4,793 MiB and 481 s of coordinator CPU; unchanged
 `get` 9.9 s, 1,152 MiB; refresh of every key 397 s, 5,093 MiB.
 
+#### What a cold run holds, by structure (2026-12-26)
+
+The `seed` case on 0.64.1 (`c22985dc`) and on the branch that shares a source's read between
+the nodes of a chain, keeps one table for each waiting key in key preparation, holds pinned
+run hashes as bytes and has the size check keep digests in place of paths (#655). Apple M4 Max,
+macOS 26.2, `fast` profile build (not `release`), 4 workers, calls of 1,000 keys, the two
+builds run in turn, load 5 to 6. `proof` is the unchanged run straight after the cold one.
+
+| Keys (steps) | Build | Cold wall | Cold coordinator peak | Unchanged run after, peak |
+|---:|---|---:|---:|---:|
+| 50,000 (100,001) | 0.64.1 | 20.1-21.5 s | 384-393 MiB | 51 MiB |
+| 50,000 (100,001) | branch | 19.2-22.6 s | 339-355 MiB | 40 MiB |
+| 200,000 (400,001) | 0.64.1 | 98-137 s | 898-929 MiB | 158-168 MiB |
+| 200,000 (400,001) | branch | 114-146 s | 603-647 MiB | 124 MiB |
+
+Three runs of each build at 50,000 keys and two at 200,000. Between the sizes the peak grows
+by 1.7-1.8 KiB a step on 0.64.1 and 0.9-1.0 on the branch. The wall times are within the
+noise of a shared machine and are not a result.
+
+Where the memory was on 0.64.1, from `dhat` heap profiles of an instrumented build stopped at
+chosen points (one run each; the instrumentation is not in the tree):
+
+- During key preparation at 200,000 keys (351 MB live at the eighth fragment of 10,000):
+  about 107 MB the preparation's indexes (475 bytes a key for a node that waits for the one
+  before it, 40 for one whose inputs are known), about 106 MB the expanded domain (each
+  node's own copy of the source's per-key hashes and of the key order, and the keys), 33 MB
+  the ids of the steps expected to run, 30 MB the coordinator's two loaded windows.
+- At the end of the steps at 20,000 keys (35.6 MB, 890 bytes a step): run hashes 179 bytes a
+  step, the run hashes pinned against collection 105, the source's hashes about 150 a key,
+  the registered step ids 82, the rest the outputs and the cost model's tables.
+- In the size check after the run at 100,000 keys: 82 MB (410 bytes a step) in a map from
+  each file's path to its size and a map from each recorded path to its largest size, beside
+  the walk's list of files. At 200,000 keys this, not the run, was the process's peak: resident
+  memory rose from about 550 to about 850 MiB after the last step ended.
+
+Still held for every key on the branch: the expanded domain and the preparation's sequence
+of keys before the first step, run hashes, the ids of expected steps, and an intermediate
+asset's output references until the asset that reads it has ended.
+
 ### Inspection (`GET /state`, `GET /nodes`) over a large domain
 
 `benchmarks/partition_audit/compact_inspection.py`, pool 2, load 3:

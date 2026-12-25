@@ -1280,29 +1280,72 @@ async fn a_writer_does_not_wait_for_a_whole_scan() {
     );
 }
 
-/// A row's file found by the walk is not looked at again: the walk's sizes give the same rows.
+/// A row's file found by the walk is not looked at again: the walk's sizes give the same rows,
+/// by path (a survey that plans an eviction) and by the path's digest (a check that only
+/// measures, #655).
 #[tokio::test]
 async fn rows_from_the_walk_are_the_rows_from_the_disk() {
     let (f, _) = project().await;
     let env = &envs(&f.project)[0];
     let walked = walk(&f.project, true);
-    let sizes: HashMap<PathBuf, u64> = walked
-        .files
-        .iter()
-        .map(|(path, bytes, _)| (f.project.key(path), *bytes))
-        .collect();
+    let keyed = || {
+        walked
+            .files
+            .iter()
+            .map(|(path, bytes, _)| (f.project.key(path), *bytes))
+    };
+    let by_path = FileSizes::Paths(keyed().collect());
+    let by_digest = FileSizes::digests(keyed());
+    assert!(by_path.len() > 0);
+    assert_eq!(by_digest.len(), by_path.len(), "one entry a file");
+    // Every file's size is found by its path, and a path no file has is not.
+    for (path, bytes) in keyed() {
+        assert_eq!(by_digest.get(&path), Some(bytes));
+        assert_eq!(by_path.get(&path), Some(bytes));
+    }
+    assert_eq!(by_digest.get(Path::new("/no/such/file")), None);
+    assert!(matches!(by_digest, FileSizes::Digests(_)));
     let (from_disk, recorded) = rows_of(&f.project, env, None).await.unwrap();
-    let (from_walk, recorded_walk) = rows_of(&f.project, env, Some(&sizes)).await.unwrap();
     let view = |rows: &[plan::Row]| -> Vec<(i64, bool, u64)> {
         rows.iter().map(|r| (r.id, r.present, r.bytes)).collect()
     };
-    assert_eq!(view(&from_walk), view(&from_disk));
-    assert_eq!(recorded_walk, recorded);
+    for sizes in [&by_path, &by_digest] {
+        let (from_walk, recorded_walk) = rows_of(&f.project, env, Some(sizes)).await.unwrap();
+        assert_eq!(view(&from_walk), view(&from_disk));
+        assert_eq!(recorded_walk, recorded);
+    }
     // A file the walk did not see (written since) is looked at on disk.
-    let (rows, _) = rows_of(&f.project, env, Some(&HashMap::new()))
-        .await
-        .unwrap();
-    assert_eq!(view(&rows), view(&from_disk));
+    for empty in [
+        FileSizes::Paths(HashMap::new()),
+        FileSizes::digests(Vec::new()),
+    ] {
+        let (rows, _) = rows_of(&f.project, env, Some(&empty)).await.unwrap();
+        assert_eq!(view(&rows), view(&from_disk));
+    }
+    // What the rows record is each path once, at its largest size, whatever it is keyed by.
+    let mut largest: HashMap<String, u64> = HashMap::new();
+    let recorded_rows: Vec<(String, u64)> = scan(
+        &f.db,
+        "artifact_path, COALESCE(artifact_size_bytes, 0)",
+        "status = 'success' AND artifact_path IS NOT NULL AND evicted_at IS NULL",
+        |row| {
+            Ok((
+                row.get::<String>(1).unwrap(),
+                row.get::<i64>(2).unwrap_or(0).max(0) as u64,
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!recorded_rows.is_empty());
+    for (path, bytes) in recorded_rows {
+        let size = largest.entry(path).or_default();
+        *size = (*size).max(bytes);
+    }
+    assert_eq!(
+        recorded_bytes(&f.db).await.unwrap(),
+        largest.values().sum::<u64>()
+    );
 }
 
 /// Under `serve`'s runtime the check runs on a thread of its own: the event loop's other tasks
@@ -1714,3 +1757,77 @@ async fn gc_removes_artifact_directories_left_empty() {
 // The pack pass (`gc/packs.rs`).
 #[cfg(test)]
 mod packs;
+
+#[test]
+fn pinned_run_hashes_are_held_as_digests_and_read_back_as_given() {
+    // #655: a run pins the run hash of every step it decides, 400,000 of them for 200,000
+    // keys of two nodes, to its end. A SHA-256 in lowercase hex is held as its 32 bytes.
+    let sha =
+        |i: u32| barca_model::hash::hex(&[i.to_le_bytes().as_slice(), &[0xabu8; 28]].concat());
+    let mut hashes = RunHashes::default();
+    for i in 0..1000 {
+        hashes.insert(&sha(i));
+        hashes.insert(&sha(i));
+    }
+    assert_eq!(hashes.digests.len(), 1000);
+    assert!(hashes.other.is_empty(), "a run hash was kept as a string");
+    // Anything else is kept as it is: not hex, not lowercase, not 64 digits.
+    let odd = [
+        "hc".to_string(),
+        String::new(),
+        sha(1).to_uppercase(),
+        format!("{}g", &sha(1)[..63]),
+        sha(1)[..62].to_string(),
+        format!("{}00", sha(1)),
+    ];
+    for hash in &odd {
+        hashes.insert(hash);
+        hashes.insert(hash);
+    }
+    assert_eq!(hashes.digests.len(), 1000);
+    assert_eq!(hashes.other.len(), odd.len());
+    let mut back: Vec<String> = hashes.iter().collect();
+    back.sort();
+    let mut given: Vec<String> = (0..1000).map(sha).chain(odd).collect();
+    given.sort();
+    assert_eq!(back, given);
+
+    // Another run in the process is held by them as before.
+    let root = std::path::Path::new("/pinned-run-hashes-test");
+    let pin = pin_at("r1", root);
+    pin.run_hashes([&sha(5), &"plain".to_string()]);
+    let held = pinned_except(root, None);
+    assert!(held.run_hashes.contains(&sha(5)));
+    assert!(held.run_hashes.contains("plain"));
+    assert_eq!(held.run_hashes.len(), 2);
+    // Not by itself.
+    assert!(pinned_except(root, Some(pin.id)).run_hashes.is_empty());
+}
+
+/// The walk of a check that only measures holds no path: each artifact file's size by the
+/// digest of its path, and the same totals as the walk an eviction is planned from (#655).
+#[tokio::test]
+async fn a_measuring_walk_keeps_a_size_for_each_file_and_no_path() {
+    let (f, _) = project().await;
+    let listed = walk(&f.project, true);
+    let measured = walk_sizes(&f.project);
+    assert!(!listed.files.is_empty());
+    assert!(listed.sizes.is_none());
+    assert!(measured.files.is_empty(), "a measuring walk kept paths");
+    let sizes = measured.sizes.as_ref().expect("the sizes it measures by");
+    assert_eq!(sizes.len(), listed.files.len());
+    for (path, bytes, _) in &listed.files {
+        let key = f.project.key(path);
+        assert_eq!(
+            sizes.get(&path_digest(key.as_os_str().as_encoded_bytes())),
+            Some(bytes)
+        );
+    }
+    assert_eq!(measured.artifacts, listed.artifacts);
+    assert_eq!(measured.other, listed.other);
+    assert_eq!(measured.outside, listed.outside);
+    assert_eq!(measured.empty_dirs, listed.empty_dirs);
+    assert_eq!(measured.moved_aside.len(), listed.moved_aside.len());
+    // 16 bytes of digest and 8 of size a file, whatever the length of its path.
+    assert_eq!(std::mem::size_of::<(PathDigest, u64)>(), 24);
+}

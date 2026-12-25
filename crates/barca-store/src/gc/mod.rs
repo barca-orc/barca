@@ -88,7 +88,56 @@ struct PinState {
     /// False until the run's plan is known: until then, nothing but tiers 1 and 2 is evicted.
     resolved: bool,
     nodes: HashSet<String>,
-    run_hashes: HashSet<String>,
+    run_hashes: RunHashes,
+}
+
+/// The run hashes a run in flight decided on. A run hash is a SHA-256 in lowercase hex, and
+/// a run over 400,000 partition keys holds one for each from the moment it is decided to the
+/// end of the run: as its 32 bytes it is a third of the string (#655). Anything else that is
+/// given as a run hash is kept as it is.
+#[derive(Default)]
+struct RunHashes {
+    digests: HashSet<[u8; 32]>,
+    other: HashSet<String>,
+}
+
+impl RunHashes {
+    fn digest(hash: &str) -> Option<[u8; 32]> {
+        let hex = hash.as_bytes();
+        if hex.len() != 64 {
+            return None;
+        }
+        let nibble = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        };
+        let mut out = [0u8; 32];
+        for (byte, [high, low]) in out.iter_mut().zip(hex.as_chunks::<2>().0) {
+            *byte = nibble(*high)? << 4 | nibble(*low)?;
+        }
+        Some(out)
+    }
+
+    fn insert(&mut self, hash: &str) {
+        match Self::digest(hash) {
+            Some(digest) => {
+                self.digests.insert(digest);
+            }
+            None if self.other.contains(hash) => {}
+            None => {
+                self.other.insert(hash.to_string());
+            }
+        }
+    }
+
+    /// Every hash, as it was given.
+    fn iter(&self) -> impl Iterator<Item = String> + '_ {
+        self.digests
+            .iter()
+            .map(|digest| barca_model::hash::hex(digest))
+            .chain(self.other.iter().cloned())
+    }
 }
 
 static PINS: Mutex<BTreeMap<u64, PinState>> = Mutex::new(BTreeMap::new());
@@ -114,7 +163,7 @@ pub fn pin_at(run_id: &str, root: &Path) -> Pin {
             root: root.to_path_buf(),
             resolved: false,
             nodes: HashSet::new(),
-            run_hashes: HashSet::new(),
+            run_hashes: RunHashes::default(),
         },
     );
     Pin { id }
@@ -137,9 +186,7 @@ impl Pin {
     pub fn run_hashes<'a>(&self, hashes: impl IntoIterator<Item = &'a String>) {
         if let Some(state) = pins().get_mut(&self.id) {
             for hash in hashes {
-                if !state.run_hashes.contains(hash) {
-                    state.run_hashes.insert(hash.clone());
-                }
+                state.run_hashes.insert(hash);
             }
         }
     }
@@ -172,7 +219,7 @@ fn pinned_except(root: &Path, own: Option<u64>) -> Pinned {
         out.others = true;
         out.unresolved |= !state.resolved;
         out.nodes.extend(state.nodes.iter().cloned());
-        out.run_hashes.extend(state.run_hashes.iter().cloned());
+        out.run_hashes.extend(state.run_hashes.iter());
     }
     out
 }
@@ -853,6 +900,10 @@ struct Walk {
     /// Every file in the artifact directories (outside moved-aside ones): path, bytes,
     /// modification time.
     files: Vec<(PathBuf, u64, u64)>,
+    /// In place of `files`, for a walk that only measures ([`walk_sizes`]): each of those
+    /// files' size by the digest of its [`Project::key`]. A path is 100 to 200 bytes; this is
+    /// 24 a file (#655).
+    sizes: Option<HashMap<PathDigest, u64>>,
     /// The bytes outside the artifact directories, by what holds them.
     outside: BTreeMap<Held, u64>,
     /// Directories in the artifact trees (never a tree itself) that hold nothing and have not
@@ -956,16 +1007,32 @@ fn du(path: &Path) -> (u64, u64) {
 
 /// Walk `.barca/`; the artifact directories only when `artifacts` is set.
 fn walk(project: &Project, artifacts: bool) -> Walk {
+    walk_into(project, artifacts, Walk::default())
+}
+
+/// [`walk`] of everything, keeping the size of each artifact file by the digest of its path
+/// ([`Walk::sizes`]) and no path: what a check that plans no eviction needs of them.
+fn walk_sizes(project: &Project) -> Walk {
+    walk_into(
+        project,
+        true,
+        Walk {
+            sizes: Some(HashMap::new()),
+            ..Walk::default()
+        },
+    )
+}
+
+fn walk_into(project: &Project, artifacts: bool, mut out: Walk) -> Walk {
     // The log of a database this process has open is not disk use: it is folded into the main
     // file, and gone, once the connection closes. Measured with it, the size moved by
     // megabytes between a measurement and the eviction planned from it.
     barca_db::db::close_connections();
     let trees: HashSet<PathBuf> = project.artifact_trees().into_iter().collect();
-    let mut out = Walk::default();
     let idle_before = now_secs().saturating_sub(EMPTY_DIR_GRACE.as_secs());
     /// Returns how many entries `dir` has.
     fn visit(
-        barca: &Path,
+        project: &Project,
         dir: &Path,
         in_tree: bool,
         artifacts: bool,
@@ -1015,7 +1082,7 @@ fn walk(project: &Project, artifacts: bool) -> Walk {
                     });
                     continue;
                 }
-                let held = visit(barca, &path, tree, artifacts, trees, idle_before, out);
+                let held = visit(project, &path, tree, artifacts, trees, idle_before, out);
                 if held == 0
                     && in_tree
                     && !trees.contains(&path)
@@ -1025,16 +1092,24 @@ fn walk(project: &Project, artifacts: bool) -> Walk {
                 }
             } else if tree {
                 out.artifacts += meta.len();
-                out.files.push((path, meta.len(), modified_secs(&meta)));
+                match &mut out.sizes {
+                    Some(sizes) => {
+                        let key = project.key(&path);
+                        sizes.insert(path_digest(key.as_os_str().as_encoded_bytes()), meta.len());
+                    }
+                    None => out.files.push((path, meta.len(), modified_secs(&meta))),
+                }
             } else {
                 out.other += meta.len();
-                *out.outside.entry(outside_kind(barca, &path)).or_default() += meta.len();
+                *out.outside
+                    .entry(outside_kind(&project.barca, &path))
+                    .or_default() += meta.len();
             }
         }
         seen
     }
     visit(
-        &project.barca,
+        project,
         &project.barca,
         false,
         artifacts,
@@ -1168,11 +1243,61 @@ fn range_cache_leftovers(project: &Project) -> Vec<plan::Leftover> {
     out
 }
 
+/// A path as the first 16 bytes of its SHA-256: what a table that only adds up sizes is keyed
+/// by. A path under `.barca/` is 100 to 200 bytes of text and a check after a first run of
+/// 200,000 keys of two nodes held 400,000 of them twice, about 160 MB, to add up two totals
+/// (#655). Two paths with one digest would count one file's size for the other's: a total a
+/// few bytes off, at odds of one in 10^28 for a million files. Nothing is deleted by one.
+type PathDigest = [u8; 16];
+
+fn path_digest(path: &[u8]) -> PathDigest {
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&<sha2::Sha256 as sha2::Digest>::digest(path)[..16]);
+    out
+}
+
+/// The size of each file a walk found, by [`Project::key`].
+enum FileSizes {
+    /// By path: for a survey an eviction is planned from.
+    Paths(HashMap<PathBuf, u64>),
+    /// By the path's digest: for a check that only measures.
+    Digests(HashMap<PathDigest, u64>),
+}
+
+impl FileSizes {
+    #[cfg(test)]
+    fn digests(files: impl IntoIterator<Item = (PathBuf, u64)>) -> Self {
+        Self::Digests(
+            files
+                .into_iter()
+                .map(|(path, bytes)| (path_digest(path.as_os_str().as_encoded_bytes()), bytes))
+                .collect(),
+        )
+    }
+
+    fn get(&self, key: &Path) -> Option<u64> {
+        match self {
+            Self::Paths(sizes) => sizes.get(key).copied(),
+            Self::Digests(sizes) => sizes
+                .get(&path_digest(key.as_os_str().as_encoded_bytes()))
+                .copied(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Paths(sizes) => sizes.len(),
+            Self::Digests(sizes) => sizes.len(),
+        }
+    }
+}
+
 /// The bytes the recorded results of `db_path` take: each artifact path once, at its largest
 /// recorded size, over the successful rows not evicted ([`scan`]).
 async fn recorded_bytes(db_path: &str) -> Result<u64, BarcaError> {
     let failed = |e| BarcaError::Db(format!("failed to measure the cache: {e}"));
-    let mut largest: HashMap<String, u64> = HashMap::new();
+    let mut largest: HashMap<PathDigest, u64> = HashMap::new();
     scan_chunks(
         db_path,
         "artifact_path, COALESCE(artifact_size_bytes, 0)",
@@ -1185,7 +1310,7 @@ async fn recorded_bytes(db_path: &str) -> Result<u64, BarcaError> {
         },
         |rows| {
             for (path, bytes) in rows {
-                let size = largest.entry(path).or_default();
+                let size = largest.entry(path_digest(path.as_bytes())).or_default();
                 *size = (*size).max(bytes);
             }
         },
@@ -1356,7 +1481,7 @@ struct Survey {
 async fn rows_of(
     project: &Project,
     env: &EnvDb,
-    walked: Option<&HashMap<PathBuf, u64>>,
+    walked: Option<&FileSizes>,
 ) -> Result<(Vec<plan::Row>, u64), BarcaError> {
     let mut rows = Vec::new();
     let recorded = rows_each(project, env, walked, |row| rows.push(row)).await?;
@@ -1368,7 +1493,7 @@ async fn rows_of(
 async fn rows_each(
     project: &Project,
     env: &EnvDb,
-    walked: Option<&HashMap<PathBuf, u64>>,
+    walked: Option<&FileSizes>,
     mut each: impl FnMut(plan::Row),
 ) -> Result<u64, BarcaError> {
     let failed = |e| BarcaError::Db(format!("failed to read {}: {e}", env.db_path));
@@ -1412,7 +1537,7 @@ async fn rows_each(
                 let (file, store_held) = local_file(project, env, &recorded, digest);
                 let seen = file
                     .as_ref()
-                    .and_then(|f| walked.and_then(|w| w.get(&project.key(f))).copied());
+                    .and_then(|f| walked.and_then(|w| w.get(&project.key(f))));
                 // With a store, a local copy that is a file is evicted as that file, also when
                 // a packed copy is there too (a pass was killed before it removed the file, or
                 // the result was fetched again): both go, the packed one with its entry.
@@ -1440,7 +1565,7 @@ async fn rows_each(
                     let pack = project.owned(Path::new(range.pack));
                     let held = pack
                         .as_ref()
-                        .and_then(|pack| walked.and_then(|w| w.get(&project.key(pack))).copied())
+                        .and_then(|pack| walked.and_then(|w| w.get(&project.key(pack))))
                         .or_else(|| {
                             let meta = std::fs::metadata(pack.as_ref()?).ok()?;
                             meta.is_file().then_some(meta.len())
@@ -1632,91 +1757,15 @@ async fn unreferenced(
 /// Walk everything and read every environment's rows; remember the correction for
 /// [`estimate`].
 async fn survey(project: &Project, envs: &[EnvDb]) -> Result<Survey, BarcaError> {
-    match survey_when(project, envs, |_| true).await? {
-        Surveyed::Full(survey) => Ok(survey),
-        Surveyed::Measured(_) => unreachable!("a survey that asked for its rows"),
-    }
-}
-
-/// What [`survey_when`] found.
-enum Surveyed {
-    /// The walk's totals alone: the rows were counted and let go.
-    Measured(Measured),
-    Full(Survey),
-}
-
-/// A survey without its rows.
-struct Measured {
-    total: u64,
-    backup_bytes: u64,
-    /// [`Survey::empty_dirs`].
-    empty_dirs: Vec<PathBuf>,
-}
-
-/// [`survey`], which keeps the rows and looks for the files no row names only when `plan`
-/// says so, given the walk's totals: both are what an eviction is planned from, and a check
-/// that finds `.barca/` under its limit plans none. It then counts each environment's rows a
-/// chunk at a time ([`rows_each`]) for what it records, the same as a full survey records, and
-/// holds one path for each file, not the five or six a full survey does: the survey at the end
-/// of a first run of 50,000 keys took more memory than the run had (#655).
-async fn survey_when(
-    project: &Project,
-    envs: &[EnvDb],
-    plan: impl FnOnce(&Measured) -> bool,
-) -> Result<Surveyed, BarcaError> {
     let mut walked = walk(project, true);
-    let measured = Measured {
-        total: walked.other + walked.artifacts,
-        backup_bytes: walked.outside.get(&Held::Backups).copied().unwrap_or(0),
-        empty_dirs: std::mem::take(&mut walked.empty_dirs),
-    };
-    let record = |recorded: u64, pack| {
-        let previous = read_state(project);
-        write_state(
-            project,
-            &State {
-                measurement: Some(Measurement {
-                    size_bytes: measured.total,
-                    backup_bytes: measured.backup_bytes,
-                }),
-                accounting_version: 1,
-                surveyed_at: now_secs(),
-                recorded: BTreeMap::new(),
-                artifact_adjust: walked.artifacts as i64 - recorded as i64,
-                store_checks: previous
-                    .as_ref()
-                    .map(|s| s.store_checks.clone())
-                    .unwrap_or_default(),
-                pack,
-                // Backoff and the last outcome of a trim outlive a survey: `barca gc` and its
-                // dry run survey too.
-                metadata_trim: previous.map(|s| s.metadata_trim).unwrap_or_default(),
-                ..Default::default()
-            },
-        );
-    };
-    if !plan(&measured) {
-        let sizes: HashMap<PathBuf, u64> = std::mem::take(&mut walked.files)
-            .into_iter()
-            .map(|(path, bytes, _)| (project.key(&path), bytes))
-            .collect();
-        let mut recorded = 0u64;
-        let mut pack = BTreeMap::new();
-        for env in envs {
-            let mut count = packs::SurveyCount::of(env);
-            recorded += rows_each(project, env, Some(&sizes), |row| count.add(&row)).await?;
-            if env.packing != Packing::No {
-                pack.insert(env.db_path.clone(), count.count);
-            }
-        }
-        record(recorded, pack);
-        return Ok(Surveyed::Measured(measured));
-    }
-    let sizes: HashMap<PathBuf, u64> = walked
-        .files
-        .iter()
-        .map(|(path, bytes, _)| (project.key(path), *bytes))
-        .collect();
+    let measured = Measured::of(&mut walked);
+    let sizes = FileSizes::Paths(
+        walked
+            .files
+            .iter()
+            .map(|(path, bytes, _)| (project.key(path), *bytes))
+            .collect(),
+    );
     let mut rows = Vec::new();
     let mut recorded = 0u64;
     for env in envs {
@@ -1734,20 +1783,119 @@ async fn survey_when(
         .artifacts
         .saturating_sub(moved_aside)
         .saturating_sub(unnamed_bytes);
-    record(recorded, packs::count_survey(envs, &rows));
+    measured.record(
+        project,
+        walked.artifacts,
+        recorded,
+        packs::count_survey(envs, &rows),
+    );
     let mut leftovers = staging_leftovers(project);
     leftovers.extend(walked.moved_aside);
     leftovers.extend(unnamed);
     leftovers.extend(sql_cache_leftovers(project));
     leftovers.extend(range_cache_leftovers(project));
     held.retain(|_, bytes| *bytes > 0);
-    Ok(Surveyed::Full(Survey {
+    Ok(Survey {
         total: measured.total,
         rows,
         leftovers,
         held,
         empty_dirs: measured.empty_dirs,
-    }))
+    })
+}
+
+/// What [`survey_when`] found.
+enum Surveyed {
+    /// The walk's totals alone: the rows were counted and let go.
+    Measured(Measured),
+    Full(Survey),
+}
+
+/// A survey without its rows.
+struct Measured {
+    total: u64,
+    backup_bytes: u64,
+    /// [`Survey::empty_dirs`].
+    empty_dirs: Vec<PathBuf>,
+}
+
+impl Measured {
+    /// The totals of `walked`, with its empty directories.
+    fn of(walked: &mut Walk) -> Self {
+        Self {
+            total: walked.other + walked.artifacts,
+            backup_bytes: walked.outside.get(&Held::Backups).copied().unwrap_or(0),
+            empty_dirs: std::mem::take(&mut walked.empty_dirs),
+        }
+    }
+
+    /// Remember what a survey measured, for [`estimate`]: the walk found `artifacts` bytes in
+    /// the artifact directories and the rows record `recorded`.
+    fn record(
+        &self,
+        project: &Project,
+        artifacts: u64,
+        recorded: u64,
+        pack: BTreeMap<String, packs::LooseCount>,
+    ) {
+        let previous = read_state(project);
+        write_state(
+            project,
+            &State {
+                measurement: Some(Measurement {
+                    size_bytes: self.total,
+                    backup_bytes: self.backup_bytes,
+                }),
+                accounting_version: 1,
+                surveyed_at: now_secs(),
+                recorded: BTreeMap::new(),
+                artifact_adjust: artifacts as i64 - recorded as i64,
+                store_checks: previous
+                    .as_ref()
+                    .map(|s| s.store_checks.clone())
+                    .unwrap_or_default(),
+                pack,
+                // Backoff and the last outcome of a trim outlive a survey: `barca gc` and its
+                // dry run survey too.
+                metadata_trim: previous.map(|s| s.metadata_trim).unwrap_or_default(),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+/// [`survey`], which keeps the rows and looks for the files no row names only when `plan`
+/// says so, given the walk's totals: both are what an eviction is planned from, and a check
+/// that finds `.barca/` under its limit plans none. It then counts each environment's rows a
+/// chunk at a time ([`rows_each`]) for what it records, the same as a full survey records, and
+/// holds 24 bytes for each file (its size, by the digest of its path), not its path five or
+/// six times as a full survey does: the survey at the end of a first run of 50,000 keys took
+/// more memory than the run had, and with one path a file it still set the peak of a run of
+/// 200,000 (#655). The walk keeps no path, so a check that does plan walks again for them
+/// ([`survey`]): a second walk, of directories the first has just read, before an eviction.
+async fn survey_when(
+    project: &Project,
+    envs: &[EnvDb],
+    plan: impl FnOnce(&Measured) -> bool,
+) -> Result<Surveyed, BarcaError> {
+    let mut walked = walk_sizes(project);
+    let measured = Measured::of(&mut walked);
+    if plan(&measured) {
+        drop(walked);
+        return Ok(Surveyed::Full(survey(project, envs).await?));
+    }
+    let sizes = FileSizes::Digests(walked.sizes.take().unwrap_or_default());
+    let mut recorded = 0u64;
+    let mut pack = BTreeMap::new();
+    for env in envs {
+        let mut count = packs::SurveyCount::of(env);
+        recorded += rows_each(project, env, Some(&sizes), |row| count.add(&row)).await?;
+        if env.packing != Packing::No {
+            pack.insert(env.db_path.clone(), count.count);
+        }
+    }
+    measured.record(project, walked.artifacts, recorded, pack);
+    Ok(Surveyed::Measured(measured))
 }
 
 // ─── Protections ────────────────────────────────────────────────────────────
