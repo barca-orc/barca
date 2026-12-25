@@ -305,6 +305,9 @@ pub(crate) const ADDED_TABLES: &[(&str, &str)] = &[
     // metadata trim deleted, so a reader never takes an older row for it.
     ("resolution_sets", crate::db::resolutions::CREATE_SETS),
     ("trimmed_results", crate::db::resolutions::CREATE_TRIMMED),
+    // On a server: the step ids a refresh on another machine named and has not posted yet
+    // (#1381, `crate::db::ledger_refreshes`).
+    ("ledger_refreshes", crate::db::ledger_refreshes::CREATE),
 ];
 
 /// Create every table of [`ADDED_TABLES`] that is missing.

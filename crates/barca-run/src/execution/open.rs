@@ -89,7 +89,12 @@ async fn open_state(
             ledger
                 .invalidate_refresh(&barca_store::ledger::RefreshRequest {
                     run_id: run_id.to_string(),
-                    accepted_at: *since,
+                    // Now, not `since` (when the command started): this command has sent
+                    // its waiting posts since, and a server of 0.63.9 or earlier invalidates
+                    // only what it recorded before this time, so their results stayed valid
+                    // there (#1381). A later server does not read it. Every step of the
+                    // scope is computed again here whatever the ledger held.
+                    accepted_at: barca_model::time::now_secs_f64(),
                     nodes: scope.clone(),
                 })
                 .await?;

@@ -58,6 +58,7 @@ mod telemetry;
 mod ui;
 mod views;
 mod watch;
+mod watch_budget;
 
 #[cfg(test)]
 mod layering_tests;
@@ -398,7 +399,7 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
         match watch::spawn(state.clone()) {
             Ok(w) => Some(w),
             Err(e) => {
-                barca_service::errln!("[barca] watch disabled: {e}");
+                barca_service::errln!("{}", watch::disabled_line(&e));
                 None
             }
         }
@@ -777,6 +778,14 @@ async fn metadata_startup(state: &AppState) -> Result<(), ServeError> {
             Ok(_) => db::init_db_as(&path, &path).await.map(Some),
             Err(e) => Err(e),
         };
+        if set_up.is_ok() {
+            // The step ids of refreshes whose runs never posted, once they are 30 days old
+            // (#1381). A refresh request and a recorded post drop them too; this is for a
+            // server that gets neither. Not dropping them costs only their rows.
+            if let Err(e) = barca_service::ledger::prune_refreshes(cfg).await {
+                barca_service::errln!("[barca] warning: {e}");
+            }
+        }
         // A lock or I/O failure names the database too.
         set_up.map_err(|e| match e {
             BarcaError::Db(msg) => {

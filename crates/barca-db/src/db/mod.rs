@@ -40,6 +40,7 @@ pub mod freshness_proofs;
 mod history;
 pub(crate) mod ledger_parts;
 pub mod ledger_posts;
+pub(crate) mod ledger_refreshes;
 mod logs;
 pub mod materializations;
 pub mod mirror_packs;
