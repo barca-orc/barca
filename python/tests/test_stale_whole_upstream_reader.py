@@ -421,15 +421,17 @@ def test_a_refresh_of_one_upstream_key_recomputes_the_key_that_reads_it_whole(tm
 
 @pytest.mark.parametrize("pool", POOLS)
 def test_a_run_of_selected_keys_leaves_the_key_that_reads_the_whole_to_the_next_run(tmp_path, pool):
-    """`--partition k=a` computes `up[k=a]` and `same[k=a]` and records no proof. The run of
-    everything that follows computes `up[k=b]` and the key that reads every key of `up`."""
+    """`--partition k=a` computes `same[k=a]` and records no proof (which keys of `up` it
+    brings up to date is the selection's business, #1403). The run of everything that
+    follows computes the key that reads every key of `up`."""
     project, cold = tmp_path / "p", tmp_path / "c"
     step(project, cold, ISSUE, ["same", "total"], pool, data_json={"a": 1, "b": 2, "c": 3})
     write(project, ISSUE, data_json={"a": 7, "b": 99, "c": 3})
     report = get(project, "same", "--partition", "k=a", pool=pool)
-    assert work(report) == {"src": True, "up": ["k=a"], "same": ["k=a"]}
+    assert work(report)["same"] == ["k=a"], report
+    assert "k=a" in work(report)["up"], report
 
     ran = step(project, cold, ISSUE, ["same", "total"], pool, data_json={"a": 7, "b": 99, "c": 3})
-    assert ran["up"] == ["k=b"] and ran["same"] == ["k=d"], ran
+    assert ran["same"] == ["k=d"], ran
     values = {key: value for key, (_, value) in resolved(project, "same", pool).items()}
     assert values == {"k=a": 70, "k=d": [30, 70, 990]}
