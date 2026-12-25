@@ -153,6 +153,13 @@ page-tree root, independently of any local checksum index. This applies to whole
 and rebuilt changed-page chains. A mismatch or unknown algorithm prefix refuses that copy
 before replacing the current database. Existing unprefixed SHA-256 sidecars remain readable.
 
+The database (or its changed pages) is uploaded before its sidecar, so an upload that is
+killed between the two leaves a backup in the store without one. `barca state backups` lists
+it with no rows, run, digest or host (`null` in JSON). A whole copy in that state still
+restores with `--from`: it gets the check under "Restoring a backup" below (a truncated
+copy fails it), with no digest to compare. Changed pages without their sidecar cannot be
+rebuilt, and restoring them is refused with nothing changed.
+
 The first local copy builds a page checksum index. Within the same process, later copies
 clone the immutable local backup and read only the validated committed WAL frames and
 changed pages. A missing/reset WAL prefix, changed base or unusable index takes a full
