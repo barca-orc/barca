@@ -215,6 +215,9 @@ every database from before 0.29.2 (#629):
   omitted}`, at most 64 reasons), written as each phase is decided and with the outcome; and for
   a run a server cancelled, `{by, principal, started, waiting_behind, same_as}`. `NULL` otherwise
   and on older rows. Older binaries ignore them.
+- `runs.resolved_from` (INTEGER, nullable) and `runs.resolution_set` (TEXT, nullable), with
+  the tables `resolution_sets`, `key_sets` and `trimmed_results` (0.64.0, #1387): see "What a run resolved
+  to" below. Older binaries ignore the columns and the tables.
 - `ledger_posts` (0.27.0, RFC-0007): on a machine that runs against a server's ledger, one row per
   run it posted or has yet to post (`client_run_id` primary key, `server`, the post `body` as
   JSON, `state` `unsynced` or `shared`, `server_run_id`, the last `error`, `attempts`,
@@ -579,3 +582,74 @@ gave no digest to verify that post with, together with that post's own row
 backup/restore. Older snapshots gain the nullable column through additive migration.
 Conformance: `refresh_invalidations_survive_reopen_and_agree_across_lookup_paths` and
 `python/tests/test_refresh_failure_retry.py`.
+
+## What a run resolved to (#1387)
+
+A cache hit writes no row of `materializations`, and a node a freshness proof covers is not
+expanded into keys, so a run cannot afford a row or a lookup per cached key. What a run
+records instead lets a reader join the answer at read time (`barca history RUN_ID --keys`,
+`barca_analysis::resolutions`). The reader's rule: it answers with a row only when that row
+is the one the run used, and otherwise that the result is not known.
+
+- `runs.resolved_from` (INTEGER, nullable): the highest `materializations.id` when the run
+  opened. A step the run did not write a row for resolved to the newest successful result of
+  that step with an id at or below it, unless the set below names another.
+- `runs.resolution_set` (TEXT, nullable): the `digest` of a row of
+  `resolution_sets(digest TEXT PRIMARY KEY, body TEXT NOT NULL)`. `digest` is the SHA-256 of
+  `body`; a body is written once for all the runs that have it. `body` is JSON,
+  `{"v": 1, "nodes": {"<node id>": {"keys": N, "members": "<name>", "listed": [...],
+  "selected": {...}}}}`:
+  - `keys`: the number of keys of a partitioned node the run took whole, and `members` the
+    `name` of the row of `key_sets` that lists them. `members` is absent when the run could
+    not tell which keys the node had; a reader then takes them from the results recorded up
+    to the run, checks their number against `keys` and marks every key it lists when the two
+    differ.
+  - `listed`: the keys (the text between the brackets of a step id) of a partitioned node the
+    run decided without a proof of the whole (a `--partition` selection, a refresh).
+  - `selected`: a key (the empty string for an unpartitioned node) to the result it resolved
+    to, for the keys that resolved to something other than their step's newest successful
+    result at `resolved_from`. The value is `<run hash>`: the newest successful result of
+    the step at that run hash with an id at or below `resolved_from` (never one above it: a
+    later refresh computes the same run hash again); or `<run hash>@<id>`: the row of
+    `materializations` with that id, for a result another run wrote while this one ran. A
+    reader that does not find the row answers that the result is not known.
+  - An unpartitioned node has none of `keys`, `members` and `listed`. A reader refuses a `v`
+    it does not know.
+- `key_sets(name TEXT PRIMARY KEY, body TEXT NOT NULL)`: the keys of a partitioned node,
+  `{"v": 1, "keys": [...]}`, sorted, each the text between the brackets of a step id. A row is
+  written once for every node and run that had the same keys. `name` identifies the keys and
+  is computed without reading them: `keys:<SHA-256>` over the keys in the order the run holds
+  them (the node's declared keys, or the keys it decided), or
+  `source:<membership hash>:<dimension>` for the keys of a partition source's output. A warm
+  run names the key set of each of its nodes and writes nothing: a body in `resolution_sets`
+  that is already stored has its key sets stored.
+- Both columns are written in the transaction that records the run's terminal row, and only
+  for a run that ended `success` or `skipped` and was not decided against a server's ledger.
+  They are `NULL` on every other run and on older rows.
+- A row of `materializations` with the run's `run_id` is a step the run computed (or failed,
+  or skipped): it takes precedence over the two rules above.
+- A result a refresh set aside (`refresh_invalidated_by`) counts as readable by a run when the
+  run named there started after it (`runs.id`), and as not readable when the run named there
+  started before it and had ended (`finished_at`, to the second) before it started. When the
+  run named there started before it and had not ended by then, or is not on record, the rows
+  do not say whether the result was set aside before the run read it: a step whose newest
+  result at or below `resolved_from` is such a row is not known.
+- `trimmed_results(node_id TEXT PRIMARY KEY, through INTEGER NOT NULL)`: before the metadata
+  trim deletes successful results ("Bounded size", step 3), it writes, per step id, the
+  highest id it deletes that is at or below the newest `resolved_from` on record. A reader
+  that would answer "the newest result at `resolved_from`" with a row older than `through`
+  answers that the result is not known instead; that covers a result the run computed itself
+  and the trim deleted. A result named in `selected` is read without the note: results of one
+  step at one run hash are one file, and the trim deletes a result only once its file is
+  gone. At most one row per step id. A row is deleted when no run has a `resolution_set`,
+  and once every such run's `resolved_from` is at or above a newer successful result of the
+  step that no refresh set aside: each of those runs then reads that result or a newer one.
+- The trim clears both columns with `outcome_json` (step 2: every run but the last 100), and
+  there and after it deletes runs (step 4) deletes the `resolution_sets` rows no run names,
+  the `key_sets` rows no remaining body names, and the `trimmed_results` rows as above.
+
+Not covered: a trim by a binary older than 0.64.0 writes no `trimmed_results` row, so a reader
+of a newer run on a database such a binary trimmed afterwards can answer with an older result
+of a step. A result another run wrote while a run ran, and that the run took from the cache,
+is recorded as the newest result at its run hash when the run ended: if a third run computed
+that run hash again in between, the later row is the one named.

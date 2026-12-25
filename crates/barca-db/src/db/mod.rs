@@ -51,6 +51,7 @@ mod page_copy;
 mod partition_keys;
 pub(crate) mod pins;
 mod read_activity;
+pub mod resolutions;
 mod run_filter;
 mod run_liveness;
 pub mod run_queue;

@@ -11,7 +11,13 @@ use std::path::Path;
 /// First row first. A new module gets a row here.
 const ROWS: &[&[&str]] = &[
     // The shared view types, and the modules that name no other read model.
-    &["views", "history_filter", "key_query", "run_explanation"],
+    &[
+        "views",
+        "history_filter",
+        "key_query",
+        "run_explanation",
+        "resolutions",
+    ],
     &["schedule_standing", "partition_grid"],
     &["liveness"],
     &["refresh_path"],
