@@ -18,7 +18,8 @@ pub struct PartitionSelection {
     /// ([`Self::scoped_to`]). Empty until a selection is scoped to a run's targets.
     pub(crate) needed: BTreeSet<String>,
     /// The nodes of `needed` with a selected dimension that one of them reads across keys (a
-    /// `collect()`, or an input partitioned differently): planned over every key, as without
+    /// `collect()`, an input partitioned differently, or one that lacks a selected key of its
+    /// reader): planned over every key, as without
     /// the flag, because a result computed from some of their keys would be a different one.
     pub(crate) whole: BTreeSet<String>,
 }

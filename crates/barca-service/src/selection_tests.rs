@@ -427,9 +427,17 @@ def detail(k, day, b, rates):
 
 /// The plan of `targets` under `raw`, scoped to them as a run scopes it before planning.
 fn scoped(raw: &str, targets: &[&str]) -> Result<(ExecutionPlan, Narrowing), BarcaError> {
+    scoped_in(UPSTREAM_SRC, raw, targets)
+}
+
+/// [`scoped`] for the pipeline `src`.
+fn scoped_in(
+    src: &str,
+    raw: &str,
+    targets: &[&str],
+) -> Result<(ExecutionPlan, Narrowing), BarcaError> {
     let dag =
-        barca_python::link::build(&crate::parse::extract_nodes(UPSTREAM_SRC, "p.py").unwrap())
-            .unwrap();
+        barca_python::link::build(&crate::parse::extract_nodes(src, "p.py").unwrap()).unwrap();
     let sel = PartitionSelection::parse(raw)
         .unwrap()
         .scoped_to(&dag, targets);
@@ -599,4 +607,265 @@ fn a_target_that_reads_key_for_key_has_no_upstream() {
         ]
     );
     assert!(n.upstream.is_empty() && n.skipped.is_empty());
+}
+
+// ─── the same dimension, other keys (#1403) ─────────────────────────────────
+
+/// `second` has two keys `first` lacks; `third` has the keys of `second`.
+const OTHER_KEYS_SRC: &str = r#"
+from barca import asset, partitions, partitions_from
+
+@asset(partitions={"k": partitions(["a", "b", "c"])})
+def first(k):
+    return 1
+
+@asset(inputs={"value": first}, partitions={"k": partitions(["a", "b", "c", "x", "y"])})
+def second(k, value):
+    return 1
+
+@asset(inputs={"s": second}, partitions={"k": partitions(["x", "c", "b", "a", "y"])})
+def third(k, s):
+    return 1
+
+@asset(partitions={"k": partitions_from(first)})
+def copy(k, first):
+    return 1
+
+@asset(inputs={"value": copy}, partitions={"k": partitions_from(third)})
+def fourth(k, third, value):
+    return 1
+"#;
+
+/// The reported case. `second[k=x]` has no key of `first` to read, so it is handed every
+/// key of it: `first` keeps every key, like what a fan-in above the target collects, and is
+/// reported as read whole. Deciding "key for key" from the dimension names narrowed `first`
+/// to `k=a`, and `x` was computed from that key alone.
+#[test]
+fn a_selected_key_the_upstream_lacks_reads_it_whole() {
+    let (plan, n) = scoped_in(OTHER_KEYS_SRC, "k=a,x", &["p.py:third"]).unwrap();
+    assert_eq!(
+        planned(&plan),
+        [
+            "p.py:first[k=a]",
+            "p.py:first[k=b]",
+            "p.py:first[k=c]",
+            "p.py:second[k=a]",
+            "p.py:second[k=x]",
+            "p.py:third[k=a]",
+            "p.py:third[k=x]",
+        ]
+    );
+    assert_eq!(n.upstream, ["p.py:first"]);
+    assert!(n.skipped.is_empty());
+    assert_eq!(
+        n.nodes.keys().collect::<Vec<_>>(),
+        ["p.py:second", "p.py:third"]
+    );
+    // The other keys of `first` are outside the selection; its selected key is not.
+    assert!(n.outside_selection("p.py:first[k=b]"));
+    assert!(!n.outside_selection("p.py:first[k=a]"));
+    assert!(!n.outside_selection("p.py:second[k=x]"));
+}
+
+/// Only keys the upstream lacks: it used to be left with no key at all, and the keys that
+/// read it were never prepared (exit 3).
+#[test]
+fn a_selection_of_only_keys_the_upstream_lacks_plans_every_key_of_it() {
+    let (plan, n) = scoped_in(OTHER_KEYS_SRC, "k=y", &["p.py:third"]).unwrap();
+    assert_eq!(
+        planned(&plan),
+        [
+            "p.py:first[k=a]",
+            "p.py:first[k=b]",
+            "p.py:first[k=c]",
+            "p.py:second[k=y]",
+            "p.py:third[k=y]",
+        ]
+    );
+    assert_eq!(n.upstream, ["p.py:first"]);
+}
+
+/// Every selected key is a key of the upstream: nothing changes. The keys are compared,
+/// not the declarations, so `third`, which lists the keys of `second` in another order, and
+/// `second`, which has more keys than `first`, are both read key for key.
+#[test]
+fn a_selection_of_keys_the_upstream_has_is_narrowed_as_before() {
+    let (plan, n) = scoped_in(OTHER_KEYS_SRC, "k=a,c", &["p.py:third"]).unwrap();
+    assert_eq!(
+        planned(&plan),
+        [
+            "p.py:first[k=a]",
+            "p.py:first[k=c]",
+            "p.py:second[k=a]",
+            "p.py:second[k=c]",
+            "p.py:third[k=a]",
+            "p.py:third[k=c]",
+        ]
+    );
+    assert!(n.upstream.is_empty() && n.skipped.is_empty());
+    assert_eq!(
+        n.nodes.keys().collect::<Vec<_>>(),
+        ["p.py:first", "p.py:second", "p.py:third"]
+    );
+}
+
+/// `partitions_from` a partitioned node has that node's keys: `fourth` (the keys of
+/// `third`) reads `copy` (the keys of `first`) whole for `x` and key for key for `a`, and
+/// what is above a node read whole is whole too.
+#[test]
+fn keys_taken_from_partitioned_nodes_are_compared_where_they_are_declared() {
+    let (plan, n) = scoped_in(OTHER_KEYS_SRC, "k=x", &["p.py:fourth"]).unwrap();
+    assert_eq!(n.upstream, ["p.py:first", "p.py:copy"]);
+    assert_eq!(
+        n.nodes.keys().collect::<Vec<_>>(),
+        ["p.py:fourth", "p.py:second", "p.py:third"]
+    );
+    assert_eq!(
+        planned(&plan)
+            .iter()
+            .filter(|step| step.contains("copy") || step.contains("fourth"))
+            .collect::<Vec<_>>(),
+        [
+            "p.py:copy[k=a]",
+            "p.py:copy[k=b]",
+            "p.py:copy[k=c]",
+            "p.py:fourth[k=x]"
+        ]
+    );
+    let (_, n) = scoped_in(OTHER_KEYS_SRC, "k=a", &["p.py:fourth"]).unwrap();
+    assert!(n.upstream.is_empty(), "{:?}", n.upstream);
+}
+
+/// With no target nothing has selected keys to bring an upstream up to date for: the
+/// reader is skipped like a fan-in, with what is below it, and its detail says which read
+/// makes it one. With keys the upstream has, nothing is skipped.
+#[test]
+fn without_a_target_a_reader_of_a_key_its_upstream_lacks_is_skipped() {
+    let (plan, n) = scoped_in(OTHER_KEYS_SRC, "k=a,x", &[]).unwrap();
+    assert_eq!(planned(&plan), ["p.py:copy[k=a]", "p.py:first[k=a]"]);
+    assert_eq!(
+        n.skipped.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["p.py:second", "p.py:third", "p.py:fourth"]
+    );
+    assert!(n.skipped[0].fan_in && !n.skipped[1].fan_in);
+    assert_eq!(
+        n.skipped[0].detail,
+        "reads every key of 'first' for a selected key that 'first' does not have, and \
+         --partition selects only some; get 'second' as the target, or run without \
+         --partition, to update it"
+    );
+    assert!(n.upstream.is_empty());
+    let (_, n) = scoped_in(OTHER_KEYS_SRC, "k=a,b", &[]).unwrap();
+    assert!(n.skipped.is_empty(), "{:?}", n.skipped);
+}
+
+/// Two dimensions: a key is one the upstream has when each of its values is. `wide` has
+/// `k=x` on every day and `narrow` on none.
+const TWO_DIMS_SRC: &str = r#"
+from barca import asset, partitions
+
+@asset(partitions={"k": partitions(["a", "b"]), "day": partitions(["d1", "d2"])})
+def narrow(k, day):
+    return 1
+
+@asset(
+    inputs={"value": narrow},
+    partitions={"k": partitions(["a", "b", "x"]), "day": partitions(["d1", "d2"])},
+)
+def wide(k, day, value):
+    return 1
+"#;
+
+#[test]
+fn compound_keys_are_compared_value_by_value() {
+    let upstream = |raw: &str| {
+        scoped_in(TWO_DIMS_SRC, raw, &["p.py:wide"])
+            .unwrap()
+            .1
+            .upstream
+    };
+    assert!(upstream("k=a").is_empty());
+    assert!(upstream(r#"{"k": ["a", "b"], "day": "d1"}"#).is_empty());
+    assert_eq!(upstream("k=x"), ["p.py:narrow"]);
+    assert_eq!(
+        upstream(r#"{"k": ["a", "x"], "day": "d2"}"#),
+        ["p.py:narrow"]
+    );
+    // Only a dimension both have alike is named: every `k` of `wide` is selected, `x` too.
+    assert_eq!(upstream("day=d1"), ["p.py:narrow"]);
+    // Exact keys: the pairs, not their cross-product.
+    assert!(upstream(r#"[{"k": "a", "day": "d1"}, {"k": "b", "day": "d2"}]"#).is_empty());
+    assert_eq!(
+        upstream(r#"[{"k": "a", "day": "d1"}, {"k": "x", "day": "d2"}]"#),
+        ["p.py:narrow"]
+    );
+    // The pairs themselves are what is planned of `wide`.
+    let (plan, n) = scoped_in(
+        TWO_DIMS_SRC,
+        r#"[{"k": "a", "day": "d1"}, {"k": "x", "day": "d2"}]"#,
+        &["p.py:wide"],
+    )
+    .unwrap();
+    assert_eq!(n.upstream, ["p.py:narrow"]);
+    assert_eq!(
+        planned(&plan)
+            .iter()
+            .filter(|step| step.contains("wide"))
+            .collect::<Vec<_>>(),
+        ["p.py:wide[day=d1,k=a]", "p.py:wide[day=d2,k=x]"]
+    );
+}
+
+/// Keys known only once a list ran. Those of a reader can only be selected values, so a
+/// declared upstream that has every selected value is read key for key; an upstream whose
+/// own keys are late cannot be compared before the run and is read whole, unless both read
+/// the same list.
+const LATE_KEYS_SRC: &str = r#"
+from barca import asset, partitions, partitions_from
+
+@asset()
+def names():
+    return ["a", "x"]
+
+@asset()
+def others():
+    return ["a", "b"]
+
+@asset(partitions={"k": partitions(["a", "b", "c"])})
+def declared(k):
+    return 1
+
+@asset(inputs={"value": declared}, partitions={"k": partitions_from(names)})
+def late_reader(k, value):
+    return 1
+
+@asset(partitions={"k": partitions_from(others)})
+def late_upstream(k):
+    return 1
+
+@asset(inputs={"value": late_upstream}, partitions={"k": partitions(["a", "b", "x"])})
+def declared_reader(k, value):
+    return 1
+
+@asset(inputs={"value": late_upstream}, partitions={"k": partitions_from(others)})
+def same_list(k, value):
+    return 1
+
+@asset(inputs={"value": late_upstream}, partitions={"k": partitions_from(names)})
+def other_list(k, value):
+    return 1
+"#;
+
+#[test]
+fn keys_known_late_are_read_key_for_key_only_when_that_is_known_before_the_run() {
+    let upstream =
+        |raw: &str, target: &str| scoped_in(LATE_KEYS_SRC, raw, &[target]).unwrap().1.upstream;
+    assert!(upstream("k=a", "p.py:late_reader").is_empty());
+    assert_eq!(upstream("k=a,x", "p.py:late_reader"), ["p.py:declared"]);
+    assert_eq!(
+        upstream("k=a", "p.py:declared_reader"),
+        ["p.py:late_upstream"]
+    );
+    assert!(upstream("k=a,x", "p.py:same_list").is_empty());
+    assert_eq!(upstream("k=a", "p.py:other_list"), ["p.py:late_upstream"]);
 }

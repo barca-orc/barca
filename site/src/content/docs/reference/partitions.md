@@ -138,12 +138,13 @@ def summary(all_sales: list[dict]) -> dict:
     with the list. A lazy table annotation (`duckdb.DuckDBPyRelation`, `polars.LazyFrame`,
     `pyarrow.dataset.Dataset`) has one artifact per key and cannot hold a list: a call with
     such a key fails naming it.
-  - Limit: with `--partition` a key the upstream lacks is not computed as a full run computes
-    it. Selected alone (`--partition k=q`) the run ends with exit 3 (`the keys of
-    pipeline.py:second were never prepared to run`); selected with keys the upstream has
-    (`--partition k=q,a`) it is called with only the selected keys of the upstream (`["a!"]`),
-    under a run hash of its own, also when a full run has cached it. Compute such keys without
-    `--partition` (#1403).
+  - With `--partition` a selected key the upstream lacks reads every key of the upstream, as
+    without the flag, so the upstream is brought up to date whole (`barca get second
+    --partition k=q,a` needs every key of `first`: "Selecting keys" below, "A selected key
+    its input lacks"). Up to 0.63.9 such a key was called with only the selected keys of the
+    upstream (`["a!"]`), under a run hash of its own, or the run ended with exit 3 (`the keys
+    of pipeline.py:second were never prepared to run`) when it was selected alone (#1403). A
+    result computed that way is still on disk under its own run hash and is not served again.
 - A step is never called without one of its `inputs=`. A parameter whose name starts with
   `_` only orders the step: nothing is loaded for it and the function is called with `None`
   (up to 0.63.9 a key of a partitioned step was called without it, `TypeError: ... missing 1
@@ -417,7 +418,7 @@ from cache:
 backfills, reruns and debugging; a JSON object selects on several dimensions, each a value or a
 list of values. It narrows every node the run plans that has a named dimension, upstream of the
 target and downstream, with one exception: what the selected keys of a target read whole keeps
-every key (a fan-in above the target, below):
+every key (a fan-in above the target, or an input that lacks a selected key, below):
 
 ```bash
 barca get margin pipeline.py --partition region=apac                    # sales and margin: apac only
@@ -456,8 +457,9 @@ across server restarts. JSON reports include `exact_keys` alongside the dimensio
   all its keys (from cache when fresh): its consumers read all of it. An unpartitioned input of a
   narrowed node runs as usual.
 - **Skipped.** A node that reads every key of a narrowed node is not run: computed over the
-  selected keys only it would be a different result. That is a `collect()` fan-in, or a
-  partitioned node whose dimensions differ from those of a narrowed input. Everything below a
+  selected keys only it would be a different result. That is a `collect()` fan-in, a
+  partitioned node whose dimensions differ from those of a narrowed input, or one with a
+  selected key that an input with the same dimensions lacks (#1403, below). Everything below a
   skipped node is skipped too. Each is a step with status `skipped` (action `skipped` in a dry
   run), reason `partition_selection` and a detail naming the fix (run without `--partition` to
   update it), and stderr prints one note:
@@ -479,8 +481,7 @@ across server restarts. JSON reports include `exact_keys` alongside the dimensio
   `barca get share --partition region=emea` needs every key of `sales`, `summary`, and
   `share[region=emea]`; no other key of `share` is computed. No fan-in, and no node read by a
   node with other dimensions, is computed from some of the keys it reads: the fan-in has the
-  value and the run hash a full run gives it, and a later full run serves it from cache. (Two
-  nodes with the same dimension but different keys are the exception, "Not covered" below.)
+  value and the run hash a full run gives it, and a later full run serves it from cache.
   - **Cache hits need no flag.** When everything outside the selection is already cached, the
     command runs the selected keys and nothing else. That never holds with a partitioned
     sensor above the fan-in: a sensor is polled on every run, so its other keys always run and
@@ -512,12 +513,34 @@ across server restarts. JSON reports include `exact_keys` alongside the dimensio
   - From Python, `barca.get(..., partition=..., with_upstream=True)` and `barca.run(...,
     partition=..., with_upstream=True)` pass the flag; without it the usage error is a
     `BarcaError` with `kind == "usage"`.
-  - **Not covered: nodes with the same dimension but different keys.** "Read key for key" is
-    decided from the dimension names. When a node has keys its same-named input lacks
-    (`second` on `a, b, c, x` reading `first` on `a, b, c`), `--partition k=a,x` narrows both,
-    and `second[k=x]`, which reads `first` whole, is computed from the selected keys of
-    `first` only; `--partition k=x` alone fails with an internal error (exit 3). This is so
-    with or without a fan-in above the target and predates this rule (#1403).
+  - **A selected key its input lacks reads the input whole** (#1403; up to 0.63.9 it was
+    computed from the selected keys of the input, or the run ended with exit 3). "Read key
+    for key" is decided from the keys, not the dimension names. With `first` on `a, b, c`,
+    `second` on `a, b, c, x` reading it and `third` on the keys of `second` reading
+    `second`, `barca get third --partition k=a` computes `k=a` of the three and nothing else,
+    as before. `--partition k=a,x` selects a key of `second` that `first` does not have:
+    `second[k=x]` is called with every value of `first`, so `first` is an upstream like the
+    fan-in above (every key of it from cache, or run with `--with-upstream`, or the usage
+    error: `the selected keys read 'first' whole, and bringing it up to date would run 2
+    steps outside the selection (first: 2 keys)`), while `second` and `third` compute `a`
+    and `x` only. `second[k=x]` has the value, the run hash and the artifact a full run gives
+    it. The same holds key by key for compound keys (a key is one the input has when each of
+    its values is) and for a JSON array of exact keys.
+    - Which keys a node has is read where they are declared: a `partitions([...])` list, in
+      any order, or the node a `partitions_from(<partitioned node>)` chain starts at. Two
+      nodes that take their keys from the same place are read key for key for any selection.
+    - Keys known only once a list ran (`partitions_from(<a list asset>)`) cannot be compared
+      before the run. A reader with such keys reads an input with declared keys key for key
+      when that input has every selected value, and whole otherwise. An input with such keys
+      is read whole by any reader that does not take its keys from the same list, whatever
+      is selected, so the command needs the input cached or `--with-upstream` (`would run`
+      cannot be counted then: `bringing it up to date may run steps outside the selection:
+      what first would run is not known before the run`).
+    - With no target there are no selected keys to bring an input up to date for: a node
+      with a selected key its input lacks is skipped like a fan-in, with what is below it
+      (detail `reads every key of 'first' for a selected key that 'first' does not have,
+      ...`). Name it as the target (`barca get second pipeline.py --partition k=a,x`) or run
+      without `--partition` to compute it.
   - `--refresh` of an upstream node recomputes every key of it, since every key of it is
     planned.
   - On a server (`--server`, `RunRequest.partition`) the same rule applies with cache hits only:
