@@ -95,6 +95,12 @@ def test_an_eager_reader_downloads_it_once_and_later_runs_reuse_the_copy(machine
 def test_one_eager_reader_in_the_phase_downloads_it_for_both(machine):
     root = machine("mixed")
     proc = cli(root, "get", "lazy_sum,eager_sum", "-o", "value", "--json")
-    assert ok(proc).__repr__().count(str(TOTAL)) == 2, proc.stdout
+    # The two targets' values, not a count of the digits in the whole document: a timing such
+    # as `"steps_seconds":0.34214995000000004` has them too.
+    targets = ok(proc)["targets"]
+    assert {name: t["final_output"] for name, t in targets.items()} == {
+        "lazy_sum": TOTAL,
+        "eager_sum": TOTAL,
+    }, proc.stdout
     assert "fetched 1 cached artifact" in proc.stderr, proc.stderr
     assert len(_local_copies(root)) == 1
