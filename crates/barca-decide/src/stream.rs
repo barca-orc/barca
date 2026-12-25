@@ -784,6 +784,8 @@ impl Streamed {
             if self.bases.contains(up) {
                 let (keys, whole) =
                     self.input_positions(probe.step_id.base_id(), up, runs.clone())?;
+                // A `collect()` reads every key of it, whatever keys the two share (#1411).
+                let whole = whole || probe.collects_from(up);
                 self.needs.wants.push(Want {
                     input: up.to_string(),
                     keys,
@@ -1308,7 +1310,10 @@ impl Streamed {
                 let index = input.token_index()?;
                 self.indexed_inputs.insert(up.clone(), index);
             }
-            let aligned = (!parsed.partition.is_empty()).then(|| parsed.partition.display_id(up));
+            // A `collect()` is explained by every key of its input, never by its own (#1411).
+            let aligned = (!parsed.partition.is_empty()
+                && !definition.resolved_collected.values().any(|c| c == up))
+            .then(|| parsed.partition.display_id(up));
             let label = crate::changes::upstream_label(dag, up);
             current.remove(&label);
             if let Some(component) = self.indexed_inputs[up].component_for(aligned.as_deref())? {
@@ -1358,16 +1363,24 @@ impl Streamed {
         base: &str,
         range: std::ops::Range<usize>,
     ) -> Result<(), BarcaError> {
-        let inputs: Vec<String> = self
+        let template = &self
             .nodes
             .get(base)
             .ok_or_else(|| self.stop("a node decided before its keys were read"))?
-            .template
+            .template;
+        // Each input once, with whether a `collect()` of the node reads it: every key of it
+        // is then part of each key's hash, also when the two have the same keys (#1411).
+        let mut inputs: Vec<(String, bool)> = template
             .inputs
             .values()
-            .map(|up| base_of(up).to_string())
+            .map(|up| (base_of(up).to_string(), template.collects_from(up)))
             .collect();
-        for up in inputs.iter().map(String::as_str) {
+        inputs.sort();
+        inputs.dedup();
+        for (up, collected) in inputs
+            .iter()
+            .map(|(up, collected)| (up.as_str(), *collected))
+        {
             if !self.bases.contains(up) {
                 continue;
             }
@@ -1375,7 +1388,7 @@ impl Streamed {
             let Some(input) = self.nodes.get(up) else {
                 return Err(self.stop("a node reads one whose keys were not read"));
             };
-            if !input.keys.same_as(&self.nodes[base].keys) {
+            if collected || !input.keys.same_as(&self.nodes[base].keys) {
                 self.hold_different_input(state, base, up, range.clone())?;
                 continue;
             }

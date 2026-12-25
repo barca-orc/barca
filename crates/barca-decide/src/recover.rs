@@ -277,6 +277,7 @@ impl CachedSteps {
                     partition_range: None,
                     partition_keys: Vec::new(),
                     ranged_inputs: found.ranged_inputs.clone(),
+                    collected_inputs: found.collected_inputs.clone(),
                     keyed: found.keyed.clone(),
                 }
             });

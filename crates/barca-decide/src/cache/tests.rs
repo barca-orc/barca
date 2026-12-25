@@ -403,7 +403,7 @@ fn disk_fan_in_hashes_match_all_held_hashes_with_mixed_inputs_and_lookup_precede
                 .compute_hash(
                     "definition",
                     partition,
-                    inputs.iter(),
+                    inputs.iter().map(|up| (up, false)),
                     Some("env"),
                     extra.clone(),
                     &dag
@@ -416,7 +416,14 @@ fn disk_fan_in_hashes_match_all_held_hashes_with_mixed_inputs_and_lookup_precede
     all.insert("a".into(), "direct".into());
     assert_eq!(
         state
-            .compute_hash("definition", None, inputs.iter(), None, vec![], &dag)
+            .compute_hash(
+                "definition",
+                None,
+                inputs.iter().map(|up| (up, false)),
+                None,
+                vec![],
+                &dag
+            )
             .unwrap(),
         compute_run_hash_with(
             "definition",

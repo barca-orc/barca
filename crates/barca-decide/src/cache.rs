@@ -48,12 +48,40 @@ pub(crate) fn compute_run_hash_with(
     extra: Vec<String>,
     dag: Option<&Dag>,
 ) -> String {
+    compute_run_hash_reading(
+        def_hash,
+        partition_key,
+        upstream_ids.map(|uid| (uid, false)),
+        cached_run_hashes,
+        outputs,
+        env,
+        extra,
+        dag,
+    )
+}
+
+/// [`compute_run_hash_with`] where each upstream says whether the step reads it whole (a
+/// `collect()`, `StreamStep::reads`): such an upstream contributes every key's token, also
+/// when it has the step's own key, so that a change of any of its keys changes the hash of
+/// every key that collects it (#1411). An upstream not read whole contributes its own key
+/// where it has it, as [`upstream_tokens`] says.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_run_hash_reading(
+    def_hash: &str,
+    partition_key: Option<&str>,
+    upstreams: impl Iterator<Item = (impl AsRef<str>, bool)>,
+    cached_run_hashes: &HashMap<String, String>,
+    outputs: &HashMap<String, String>,
+    env: Option<&str>,
+    extra: Vec<String>,
+    dag: Option<&Dag>,
+) -> String {
     let mut upstream_hashes: Vec<String> = extra;
-    for uid in upstream_ids {
+    for (uid, whole) in upstreams {
         let uid = uid.as_ref();
         upstream_hashes.extend(upstream_tokens(
             uid,
-            partition_key,
+            if whole { None } else { partition_key },
             cached_run_hashes,
             outputs,
             dag.is_some_and(|d| is_cutoff(d, uid)),
@@ -65,7 +93,8 @@ pub(crate) fn compute_run_hash_with(
 
 /// What upstream `uid` contributes to the run hash of a step with `partition_key`: its run hash
 /// (with the output folded in, see [`compute_run_hash`]), the partition-aligned one, or every
-/// partition's for a fan-in. Empty when nothing is known for it.
+/// partition's for a fan-in. Empty when nothing is known for it. A `collect()` is asked for
+/// with no `partition_key`: it reads every key, also of an upstream that has the step's own.
 ///
 /// `cutoff`: `uid` is an `@asset(cutoff=True)` ([`is_cutoff`]). A step of it whose output is
 /// known contributes [`cutoff_token`], its output alone, and not its run hash. One whose output
@@ -539,13 +568,13 @@ impl DecideState {
         &self,
         def: &str,
         partition: Option<&str>,
-        inputs: impl Iterator<Item = impl AsRef<str>>,
+        inputs: impl Iterator<Item = (impl AsRef<str>, bool)>,
         env: Option<&str>,
         mut extra: Vec<String>,
         dag: &Dag,
     ) -> Result<String, barca_model::BarcaError> {
         if self.fan_in.is_empty() {
-            return Ok(compute_run_hash_with(
+            return Ok(compute_run_hash_reading(
                 def,
                 partition,
                 inputs,
@@ -557,14 +586,16 @@ impl DecideState {
             ));
         }
         let mut cursors: Vec<sorted_inputs::Cursor> = Vec::new();
-        for uid in inputs {
+        for (uid, whole) in inputs {
             let uid = uid.as_ref();
-            if let Some(index) = self.whole_input(uid, partition) {
+            // A `collect()` reads every key, also of an input that has this key (#1411).
+            let own_key = if whole { None } else { partition };
+            if let Some(index) = self.whole_input(uid, own_key) {
                 cursors.push(Box::new(index.iter()));
             } else {
                 extra.extend(upstream_tokens(
                     uid,
-                    partition,
+                    own_key,
                     &self.run_hashes,
                     &self.sensor_outputs,
                     is_cutoff(dag, uid),
@@ -712,6 +743,30 @@ impl DecideState {
 }
 
 pub use barca_model::dag::folds_output;
+
+/// Whether `node` is partitioned and collects a node partitioned on the same dimensions: the
+/// one shape where a `collect()` could find the reader's own key in what it collects. Up to
+/// 0.63.9 it did, and each such key was computed from that key alone (#1411).
+pub(crate) fn collects_alike(dag: &Dag, node: &barca_model::model::DagNode) -> bool {
+    !node.decl.partitions.is_empty()
+        && node.resolved_collected.values().any(|up| {
+            dag.get_node(up).is_some_and(|up| {
+                up.decl.partitions.len() == node.decl.partitions.len()
+                    && up
+                        .decl
+                        .partitions
+                        .keys()
+                        .all(|dim| node.decl.partitions.contains_key(dim))
+            })
+        })
+}
+
+/// What every key of a node that [`collects_alike`] adds to its run hash. Without it a key
+/// that 0.63.9 computed from its own key of an upstream with that one key would keep its run
+/// hash (one key's token is the whole list's), and its result, a value where a list of one
+/// is due, would be served from cache. The prefix keeps it apart from any run hash, as
+/// [`cutoff_token`]'s does. No other node has it: their run hashes are what they were.
+pub(crate) const COLLECTS_ALIKE_TOKEN: &str = "collect:every-key";
 
 /// Whether `id` (a base id) is an `@asset(cutoff=True)` (#628): what reads it folds in the
 /// content hash of its output ([`cutoff_token`]) instead of its run hash, so a rerun that
@@ -872,6 +927,9 @@ pub(crate) fn hash_step(
         .map(|n| barca_model::envdeps::hash_input(&barca_model::envdeps::resolve(&n.decl.env)))
         .unwrap_or(None);
 
+    // A key of a node that collects a node with its own dimensions (#1411).
+    let alike = base_node.is_some_and(|n| collects_alike(dag, n));
+
     // Run hashes for EVERY step (sensors, tasks, refreshed and partitioned steps too): they
     // content-address artifacts and key persistence.
     let mut step = step.clone();
@@ -881,12 +939,17 @@ pub(crate) fn hash_step(
         } else {
             Some(step.step_id.partition.suffix())
         };
+        let extra = if alike && partition_key.is_some() {
+            vec![COLLECTS_ALIKE_TOKEN.to_string()]
+        } else {
+            Vec::new()
+        };
         let run_h = state.compute_hash(
             def_hash,
             partition_key.as_deref(),
-            step.inputs.values(),
+            step.reads(),
             env_input.as_deref(),
-            Vec::new(),
+            extra,
             dag,
         )?;
         state.run_hashes.insert(display_id.clone(), run_h.clone());
@@ -910,15 +973,18 @@ pub(crate) fn hash_step(
         let shared: &DecideState = state;
         let hashed = par_map(&step.partition_keys, |pk| {
             let suffix = pk.suffix();
-            let extra = shared
+            let mut extra: Vec<String> = shared
                 .keyed_tokens(base_id, pk)
                 .into_iter()
                 .map(|(_, token)| token)
                 .collect();
+            if alike {
+                extra.push(COLLECTS_ALIKE_TOKEN.to_string());
+            }
             let run_h = shared.compute_hash(
                 def_hash,
                 Some(&suffix),
-                step.inputs.values(),
+                step.reads(),
                 env_input.as_deref(),
                 extra,
                 dag,
@@ -1424,7 +1490,7 @@ fn stale_refresh_root(
             .or_else(|| state.stale_cached.get(id))
             .cloned()
     };
-    step.inputs.values().find_map(|up| {
+    step.reads().find_map(|(up, whole)| {
         let up_base = up.split('[').next().unwrap_or(up);
         if is_cutoff(dag, up_base) {
             return None;
@@ -1432,8 +1498,9 @@ fn stale_refresh_root(
         if state.run_hashes.contains_key(up) {
             return root_for(up);
         }
+        // A `collect()` reads every key, not its own alone (#1411).
         let aligned = key.display_id(up);
-        if state.run_hashes.contains_key(&aligned) {
+        if !whole && state.run_hashes.contains_key(&aligned) {
             return root_for(&aligned);
         }
         if state.streamed.contains(up) {
@@ -1506,7 +1573,7 @@ fn refresh_reason(
             if !cascade {
                 return None;
             }
-            step.inputs.values().find_map(|up| {
+            step.reads().find_map(|(up, whole)| {
                 let up_base = up.split('[').next().unwrap_or(up);
                 if is_cutoff(dag, up_base) {
                     return None;
@@ -1514,8 +1581,9 @@ fn refresh_reason(
                 if let Some(root) = state.cascade_roots.get(up) {
                     return Some(RunReason::RefreshCascade { root: root.clone() });
                 }
+                // A `collect()` is refreshed by any key of what it collects (#1411).
                 let aligned = key.display_id(up);
-                if state.run_hashes.contains_key(&aligned) {
+                if !whole && state.run_hashes.contains_key(&aligned) {
                     return state
                         .cascade_roots
                         .get(&aligned)

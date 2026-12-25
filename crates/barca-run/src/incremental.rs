@@ -281,9 +281,12 @@ impl Incremental {
         for up in dag.upstream(id) {
             // Inherited partitions carry membership, not the whole source value. The
             // aligned data edge already carries the key's version through its chain.
+            // A `collect()` of the node its keys come from reads every value of it (#1411).
+            let collected = n.resolved_collected.values().any(|input| input == up);
             if !n.decl.inherited_partitions.is_empty()
                 && dag.partition_sources(id).contains(&up)
                 && !n.resolved_inputs.values().any(|input| input == up)
+                && !collected
             {
                 continue;
             }
@@ -307,9 +310,13 @@ impl Incremental {
                 changed.extend(keys);
                 continue;
             }
+            // A `collect()` reads every key of `up`: a change of any of them is a change of
+            // every key of this node, also when the two have the same keys (#1411: the keys
+            // that changed were taken for this node's own, so the others stayed proven fresh
+            // with a list that had changed).
             match self.changes.get(up) {
                 Some(Change::Fresh) => {}
-                Some(Change::Keys(up_dim, values)) if Some(up_dim) == dim => {
+                Some(Change::Keys(up_dim, values)) if !collected && Some(up_dim) == dim => {
                     if key_for_key(dag, id, up) {
                         changed.extend(values.iter().cloned());
                         continue;

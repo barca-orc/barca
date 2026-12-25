@@ -100,7 +100,12 @@ are private, rebuildable metadata, scoped to each requested logical node and art
 They contain the node's structural signature (definition, bindings, freshness, sinks,
 partition specs, declared environment and upstream signatures), its validated key count,
 and compact source observations or an unpartitioned output reference. Cutoff and Manual upstreams
-retain their output-based freshness semantics. Tasks and sensors still use normal decisions;
+retain their output-based freshness semantics. A partitioned node that collects a node with
+its own dimensions signs with one more element than any other node (#1411: a proof of it
+published by 0.63.9 or earlier vouches for results computed from one key of what it
+collects, so it is not accepted). A changed key of what a node collects leaves none of that
+node's keys proven fresh; a changed key of an input read key for key leaves the other keys
+proven. Tasks and sensors still use normal decisions;
 Manual assets and compound partition nodes validate through the normal cache engine.
 
 A proof records the materialization generation (maximum row id) current when it was
@@ -159,6 +164,17 @@ incomplete hash map fails as an infrastructure error (exit 3) before any consume
 computed or any cache row is looked up: a result is never reused on a hash computed from a
 partial set of upstream keys. The expected keys come from the selected expanded plan. Worker
 pool size does not change valid hashes or cache decisions.
+
+An input contributes to a key's run hash what the key reads of it: an unpartitioned upstream
+its one hash; an upstream read key for key the hash of the key's own key, or every key's
+where the upstream lacks that key; a `collect()` every key's, also when the upstream has the
+key's own key (#1411). A key of a partitioned node that collects a node with its own
+dimensions adds the constant token `collect:every-key`, so that its run hash is never the
+one 0.63.9 computed from its own key of a one-key upstream (one key's hash is the whole
+list's); no other node has the token. Conformance:
+`cache::upstream_boundary_tests::a_collect_of_an_upstream_with_the_same_keys_hashes_every_key_of_it`,
+`a_key_that_collects_its_own_dimensions_does_not_keep_the_run_hash_of_0_63_9` and
+`python/tests/test_collect_same_keys.py`.
 
 ### Conservative provenance
 
@@ -226,7 +242,9 @@ A refresh selector `asset[dimension=value]` forces matching keys while preservin
 target domain. A comma-separated CLI list (or request array) unions selectors into a set.
 Each selector contains one coordinate. Bare names select all keys. Invalid syntax and
 selectors matching no planned key fail with a usage error. Per-key cascade follows the same
-aligned-or-fan-in upstream lookup as run hashing and stops at cutoff outputs. Unchanged
+aligned-or-fan-in upstream lookup as run hashing (a `collect()` is a fan-in whatever the
+reader's keys: a refreshed key of what it collects refreshes every key that collects it) and
+stops at cutoff outputs. Unchanged
 cutoff bytes preserve downstream cache hits. Complete fan-ins read every domain key; normal
 validation/recovery computes missing or stale siblings or blocks publication on failure.
 Batching operates on the due keys. `--partition` retains its existing narrowing semantics.
