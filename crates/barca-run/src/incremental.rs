@@ -1056,4 +1056,4 @@ async fn latest_many(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

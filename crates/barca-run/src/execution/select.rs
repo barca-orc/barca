@@ -191,6 +191,7 @@ pub(super) async fn seed_fresh_inputs(
     let dag = &session.prepared.dag;
     let mut needed = Vec::new();
     let mut whole_inputs = std::collections::HashSet::new();
+    let mut domains = HashMap::new();
     for step in phase.streams.iter().flat_map(|s| &s.steps) {
         for up in step
             .inputs
@@ -226,6 +227,14 @@ pub(super) async fn seed_fresh_inputs(
                         Some(barca_model::PartitionKey::single(dim.clone(), v.clone())),
                     )
                 }));
+            } else if reads_whole(dag, incremental, step, up, &mut domains) {
+                // A key `up` does not have reads its whole result, like a `collect()`
+                // (#1386): every key of `up` is read, not only those this step also has.
+                if whole_inputs.insert(up)
+                    && let Some(Some((all, _))) = domains.get(up)
+                {
+                    needed.extend(all.iter().cloned().map(|key| (up.to_owned(), Some(key))));
+                }
             } else {
                 needed.extend(
                     step.partition_keys
@@ -249,6 +258,48 @@ pub(super) async fn seed_fresh_inputs(
             &mut session.store,
         )
         .await
+}
+
+/// The keys of a fresh partitioned node, with their display suffixes (`k=a`).
+type Domain = (
+    Vec<barca_model::PartitionKey>,
+    std::collections::HashSet<String>,
+);
+
+/// Whether a key of `step` reads the whole result of the fresh partitioned node `up`: it is a
+/// key `up` does not have, so there is no output of its own key to read (`dispatch::
+/// provided_from` hands it every key's). Nodes declared with the same keys, or `step`'s node
+/// taking its keys from `up`, are aligned key for key and are not enumerated. `domains` keeps
+/// the keys of each upstream looked at, for the steps of one phase.
+fn reads_whole<'d>(
+    dag: &'d barca_model::dag::Dag,
+    incremental: &crate::incremental::Incremental,
+    step: &barca_compile::planner::StreamStep,
+    up: &'d str,
+    domains: &mut HashMap<&'d str, Option<Domain>>,
+) -> bool {
+    let base = step.step_id.base_id();
+    if step.partition_keys.is_empty() || dag.partition_sources(base).contains(&up) {
+        return false;
+    }
+    let declared_alike = dag.get_node(base).is_some_and(|reader| {
+        dag.get_node(up)
+            .is_some_and(|upstream| reader.decl.partitions == upstream.decl.partitions)
+    });
+    if declared_alike {
+        return false;
+    }
+    let domain = domains.entry(up).or_insert_with(|| {
+        incremental.target_keys(dag, up).map(|keys| {
+            let suffixes = keys.iter().map(|key| key.suffix()).collect();
+            (keys, suffixes)
+        })
+    });
+    domain.as_ref().is_some_and(|(_, suffixes)| {
+        step.partition_keys
+            .iter()
+            .any(|key| !suffixes.contains(&key.suffix()))
+    })
 }
 
 pub(super) async fn seed_fresh_targets(
@@ -862,5 +913,81 @@ fn record_plan_reasons(session: &mut RunSession<'_, '_>) {
         && let Some(recorder) = &session.recorder
     {
         recorder.plan_reasons(json);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reads_whole;
+    use barca_compile::planner::{Phase, ResourceConfig, StreamStep, plan_from_dag};
+    use barca_model::dag::Dag;
+    use std::collections::HashMap;
+
+    const BASE: &str = "from barca import asset, partitions\n\n\
+        @asset(partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
+        def base(k):\n    return 1\n\n";
+
+    fn dag_of(reader: &str) -> Dag {
+        let src = format!("{BASE}{reader}\ndef detail(**kw):\n    return 1\n");
+        barca_python::link::build(&barca_python::parse::extract_nodes(&src, "p.py").unwrap())
+            .unwrap()
+    }
+
+    fn phases(dag: &Dag, pool_size: usize) -> Vec<Phase> {
+        let config = ResourceConfig {
+            pool_size,
+            concurrency_groups: HashMap::new(),
+        };
+        plan_from_dag(dag, &config).phases
+    }
+
+    fn steps_of<'p>(phases: &'p [Phase], base: &str) -> Vec<&'p StreamStep> {
+        phases
+            .iter()
+            .flat_map(|p| &p.streams)
+            .flat_map(|s| &s.steps)
+            .filter(|step| step.step_id.base_id() == base)
+            .collect()
+    }
+
+    /// How many keys of `base` a fresh run loads for `detail`, when it reads `base` whole.
+    fn whole_keys(reader: &str, pool_size: usize) -> Option<usize> {
+        let dag = dag_of(reader);
+        let phases = phases(&dag, pool_size);
+        // A proof for every node, as after a first run.
+        let all = Phase {
+            reason: phases[0].reason.clone(),
+            streams: phases.iter().flat_map(|p| p.streams.clone()).collect(),
+        };
+        let incremental = crate::incremental::tests::incremental_for(&all);
+        let mut domains = HashMap::new();
+        let steps = steps_of(&phases, "p.py:detail");
+        assert!(!steps.is_empty());
+        let whole: Vec<bool> = steps
+            .iter()
+            .map(|step| reads_whole(&dag, &incremental, step, "p.py:base", &mut domains))
+            .collect();
+        // Every chunk of the reader's keys agrees.
+        assert!(whole.iter().all(|w| *w == whole[0]), "{whole:?}");
+        whole[0].then(|| domains["p.py:base"].as_ref().unwrap().0.len())
+    }
+
+    /// A reader partitioned otherwise than a fresh upstream has no key of it: each of its keys
+    /// reads the whole upstream, so every key of the upstream is loaded, not the reader's own
+    /// keys, which the upstream does not have (#1405: nothing of it was loaded, and the reader
+    /// could not be decided).
+    #[test]
+    fn a_reader_with_other_dimensions_loads_every_key_of_a_fresh_upstream() {
+        let wider = "@asset(inputs={\"b\": base}, partitions={\"k\": partitions([\"a\", \"b\", \"c\"]), \"day\": partitions([\"d1\", \"d2\"])})";
+        let other =
+            "@asset(inputs={\"b\": base}, partitions={\"day\": partitions([\"d1\", \"d2\"])})";
+        let alike =
+            "@asset(inputs={\"b\": base}, partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})";
+        for pool in [1, 2, 3, 8] {
+            assert_eq!(whole_keys(wider, pool), Some(3), "pool {pool}");
+            assert_eq!(whole_keys(other, pool), Some(3), "pool {pool}");
+            // Declared with the same keys: read key for key, and not enumerated.
+            assert_eq!(whole_keys(alike, pool), None, "pool {pool}");
+        }
     }
 }

@@ -16,7 +16,7 @@ fn phase_of(dag: &Dag) -> Phase {
 
 /// An `Incremental` as `open` would build it for `phase`, with a proof recorded for every
 /// planned node (as if the previous run cached them all).
-fn incremental_for(phase: &Phase) -> Incremental {
+pub(crate) fn incremental_for(phase: &Phase) -> Incremental {
     let mut templates = HashMap::new();
     let mut signatures = HashMap::new();
     let mut previous = Snapshot::default();
