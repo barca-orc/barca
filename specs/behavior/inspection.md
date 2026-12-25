@@ -220,6 +220,17 @@ OpenAPI/CLI owners, snapshots, UI and executable conformance in the implementati
   partitioned sensor is read at its latest successful results. `POST /sql/query` reads no
   result view.
 
+- **INV-INSPECT-06:** `barca.resolutions` in `barca sql` answers which result a run read with
+  the answer of `barca history RUN_ID --keys` (`barca_analysis::resolutions`, the one
+  reader): a row is a `key` line of a run the query names, with that line's values. It is
+  never loaded whole: it holds the runs whose ids the query writes as strings, a query that
+  names the table and no run is a usage error before any row is read, and a query that does
+  not name the table reads nothing of it. A run that did not record what its cached keys
+  resolved to has no row, and the JSON document says so (`resolution_notes`), as it counts
+  the rows that name no result (`unknown`) or may not have been keys of the run (`exact`
+  false). The table is read from the metadata database of the machine the query is typed
+  on; with a server the query is refused, and `POST /sql/query` does not have the table.
+
 - **INV-INSPECT-04:** Row counts and data-health signals come from recorded facts only: a result
   whose worker counted no rows raises no row signal, and deriving a signal reads no artifact.
 
@@ -242,6 +253,7 @@ Conformance: [status](../../crates/barca-analysis/src/status.rs),
 [cache/execution predictions](../../python/tests/test_sensor_freshness.py),
 [current SQL membership](../../python/tests/test_sql_current_partitions.py),
 [SQL views by run hash](../../python/tests/test_sql_run_hash_views.py) (INV-INSPECT-05),
+[the results a run read, as a table](../../python/tests/test_sql_resolutions.py) (INV-INSPECT-06),
 [server ledger status](../../python/tests/test_server_ledger.py),
 [read-route cache](../../crates/barca-server/src/read_cache.rs),
 [inspection evidence](../../python/tests/test_inspection_cache.py), the

@@ -320,6 +320,31 @@ pub struct SqlResult {
     /// (#1388). Not `notes`: that key is the server's (`POST /sql/query`), a list of strings.
     #[serde(skip)]
     pub view_notes: Vec<SqlViewNote>,
+    /// The runs `barca.resolutions` was loaded for (#1387): `resolution_notes` of the JSON
+    /// document. Empty for a query that does not name the table.
+    #[serde(skip)]
+    pub resolution_notes: Vec<SqlResolutionNote>,
+}
+
+/// A run whose resolutions a query read (`barca.resolutions`): whether the run recorded them,
+/// how many rows it has in the table and how many of those do not name a result or may not
+/// have been keys of the run. What `barca history RUN_ID --keys --json` says in its `run`
+/// line and in the `unknown` and `exact` of its `key` lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SqlResolutionNote {
+    pub run_id: String,
+    /// The run's status.
+    pub status: String,
+    /// False: the run did not record what its cached keys resolved to, and has no row.
+    pub recorded: bool,
+    /// Why not, when `recorded` is false: `run_not_successful` or `not_recorded`.
+    pub reason: Option<String>,
+    /// The run's rows in the table.
+    pub rows: u64,
+    /// Rows with status `unknown`: which result the key resolved to is not known any more.
+    pub unknown_keys: u64,
+    /// Rows with `exact` false: the key may not have been one of the run's.
+    pub inexact_keys: u64,
 }
 
 /// A partitioned asset's view some of whose current keys have no result for the run hash their
@@ -358,6 +383,8 @@ pub struct SqlScript {
     pub notes: Vec<String>,
     /// [`SqlResult::view_notes`], of the whole file.
     pub view_notes: Vec<SqlViewNote>,
+    /// [`SqlResult::resolution_notes`], of the whole file.
+    pub resolution_notes: Vec<SqlResolutionNote>,
 }
 
 // ─── the JSON form of a result's output ─────────────────────────────────────────

@@ -188,7 +188,8 @@ is one document:
    {"statement": "create temp table big_regions as ...", "columns": ["Count"], "rows": [{"Count": 2}], "total": 1, "truncated": false},
    {"statement": "select count(*) as regions from big_regions", "columns": ["regions"], "rows": [{"regions": 2}], "total": 1, "truncated": false},
    {"statement": "select * from nowhere", "error": "no view named 'nowhere' ..."}],
- "statements_total": 4, "failed": 2, "error": "no view named 'nowhere' ...", "view_notes": []}
+ "statements_total": 4, "failed": 2, "error": "no view named 'nowhere' ...", "view_notes": [],
+ "resolution_notes": []}
 ```
 
 - `statements` has one entry per statement that ran, in order: the document of that query
@@ -197,6 +198,7 @@ is one document:
 - `statements_total` is how many statements the file holds; the ones past the end of
   `statements` did not run.
 - `view_notes` is the file's, as a single query has it ("Output"): the views any statement names.
+  So is `resolution_notes`: the runs any statement names.
   The statements' own documents have none.
 - `failed` is the index in `statements` of the statement that failed, and `error` its
   message, the one stderr carries in the error envelope. Both are `null` when every statement
@@ -240,6 +242,7 @@ barca's own records are tables in a `barca` schema, so they never clash with a v
 | `barca.schedules` | scheduled node | the `schedule` block of `barca status --json` with what names the node: `id`, `name`, `kind`, `cron`, `interval_seconds`, `targets` (the nodes one tick brings up to date, a list), `next_fire`, `last_fired`, `last_status`, `last_run_id`, `state`, `state_detail`, `late`, `late_since`, `paused`, `paused_until`, `failing`, `failures`, `max_failures`, `skip_reason`, `live`, `typical_queue_wait_seconds`, `typical_run_seconds`, `queue_bound` |
 | `barca.ticks` | recorded tick of a schedule (`barca docs scheduling`, "The tick record") | `schedule_id`, `scheduled_at`, `action` (`fired`, `paused`, `skipped`, `failing`), `skipped_for`, `run_id`, `run_status`, `started_at`, `finished_at`, `queue_wait_seconds`, `rebuilt`, `up_to_date`, `failed`, `not_reached` (how many targets ended each way), `targets` (a list of `{node, outcome}`, null past a schedule's newest 20 fired ticks) |
 | `barca.queue` | run in a server's run queue (`barca queue`) | `run_id`, `position` (1 = next; null once started), `state` (`queued`, `running`, `draining`), `queued_at`, `started_at`, `estimated_start_at`, `wait_seconds`, `command`, `target`, `triggered_by`, `schedule_id`, `scheduled_at` |
+| `barca.resolutions` | step and partition key of each run the query names ("Which result a run read") | `run_id`, then the keys of a `key` line of `barca history RUN_ID --keys --json`: `node_id` (with `[key]` for a partition), `node`, `partition`, `status` (`computed`, `cached`, `failed`, `skipped`, `unknown`), `run_hash`, `artifact`, `format`, `size_bytes`, `content_hash`, `computed_by` (the run that computed the result), `computed_at`, `exact` |
 
 ```bash
 barca sql "select target, status, elapsed_seconds from barca.runs where status = 'failed' order by started_at desc limit 10"
@@ -254,10 +257,10 @@ barca sql "select node_id, created_at, rows from barca.materializations where ro
 
 - `show tables` lists the views and these tables (`barca.runs`).
 - A cache hit is not a row of `barca.materializations`. Which result each step and partition
-  key of a run read is `barca history RUN_ID --keys` (`barca docs cache`, "Which result a run
-  read"); its `--json` lines are a file `read_json_auto` reads, so two runs join in one query.
+  key of a run read is `barca.resolutions`, for the runs the query names ("Which result a run
+  read", below), and `barca history RUN_ID --keys`.
 - A table is read when the query names it (its name as a word, like a remote view), from this
-  machine's metadata DB, every row. Timestamps are text as `barca history --json` prints them
+  machine's metadata DB, every row (`barca.resolutions`: the rows of the runs named). Timestamps are text as `barca history --json` prints them
   (UTC, `YYYY-MM-DD HH:MM:SS`; `scheduled_at` is RFC 3339), so they sort; cast them to compare
   with times (`started_at::timestamp > now()::timestamp - interval 1 day`). `files`, `inputs` and
   `env` are lists.
@@ -291,6 +294,57 @@ barca sql "select node_id, created_at, rows from barca.materializations where ro
 - Every time in these tables is text. Cast one to compute with it:
   `now() - stale_since::timestamptz`, `finished_at::timestamptz - started_at::timestamptz`.
 - The tables are a read-only copy for the query: writing to them changes nothing.
+
+## Which result a run read
+
+`barca.resolutions` has one row per step and partition key of a run, computed or taken from
+the cache, with the result the run resolved to (experimental, #1387). A row is a `key` line of
+`barca history RUN_ID --keys --json` with the run's id in place of `type`, value for value;
+what each value means and when it is exact is in `barca docs cache`, "Which result a run
+read". It is the table for comparing two runs, for example two versions of the code: a run
+that took a key from the cache wrote no row of `barca.materializations` for it, and the
+key's newest result may be another version's.
+
+```bash
+barca history --json --limit 5        # the run ids
+barca sql "select node_id, b.status as before, a.status as after, b.artifact as before_artifact, a.artifact as after_artifact from barca.resolutions b join barca.resolutions a using (node_id) where b.run_id = '5e83c4e99b20' and a.run_id = '5e83f00377f8' and a.run_hash is distinct from b.run_hash"
+barca sql "select run_id, status, count(*) as n from barca.resolutions where run_id in ('5e83c4e99b20', '5e83f00377f8') group by all order by all"
+```
+
+- **Name the runs.** The table holds the runs whose ids the query writes as strings in
+  single quotes (`run_id = '5e83c4e99b20'`, `run_id in ('...', '...')`), anywhere in the
+  query, or in any statement of a file (`-f`). Rows are runs times keys, so no other run is
+  loaded. The strings only decide which runs are in the table; the query's own `where` then
+  reads them as any table's.
+- A query over the table that names no run is a usage error (exit 2), and nothing is
+  loaded: a string that is no run's id names no run, and neither does a subquery (`run_id in
+  (select run_id from barca.runs ...)`) or an id built in the query. `describe
+  barca.resolutions` alone needs no run.
+- The strings are read off the query's text, not parsed as SQL: a run id in a comment
+  counts, a dollar-quoted string (`$$...$$`) does not, and a run id the query uses for
+  something else loads that run too, which only adds rows the `where` leaves out.
+- The table is `barca.resolutions`, with its schema. A bare `resolutions` is a node's view,
+  if the project has one.
+- A run that did not record what its cached keys resolved to (`recorded: false` in `history
+  --keys`: it did not succeed, or ran on barca before 0.64.0, or against a server's ledger)
+  has **no row**, where `history --keys` lists the steps it computed: those alone would read
+  as the whole run in a comparison. stderr says so (`barca: barca.resolutions has no row for
+  run ...`), and so does the JSON ("Output", `resolution_notes`).
+- A row with status `unknown` has no run hash and no artifact, and a row with `exact` false
+  may not have been a key of the run. stderr counts both for each run that has any, and
+  `resolution_notes` has the counts for every run named. A comparison checks them before it
+  trusts a join: an `unknown` row compares as null.
+- An artifact path is where the result was written; the file may have been evicted since.
+- This machine's metadata database only, as `history --keys`: with a server (`--server`, or
+  a configured one) a query that names the table is a usage error that says `--local`, and
+  the server's own query route does not have the table.
+- Cost: the rows of a run are written to a temporary file as they are read and DuckDB reads
+  the file, so neither barca nor its Python helper holds them as a list. Measured at
+  100,000 keys of one node (fast build, an M-series laptop): one run in the table, 1.0 s
+  and a peak of about 175 MiB (the larger of barca and the DuckDB helper); two runs joined
+  on `node_id`, 1.7 s and about 290 MiB. The file is about 50 MB per 100,000 keys and is
+  deleted when the query ends (a barca killed during the query can leave it in the system's
+  temporary directory, as `barca-sql-*.ndjson`). A query that does not name the table reads nothing of it.
 
 ## Health queries
 
@@ -485,6 +539,8 @@ emea    12.0
   For a query that runs here (one that also names a result view) their rows are read through
   the server's query route; a server that does not answer it (below) leaves them empty, and
   stderr says so.
+- `barca.resolutions` is not read with a server: a query that names it is a usage error that
+  says `--local` ("Which result a run read").
 - A result this machine computed whose post to the server is pending (`unsynced`, shown by
   `barca status`) is not mixed in: the view is the server's. With no result on the server, the
   error says this machine has one and names `--local`; with an older one, stderr says so.
@@ -560,7 +616,7 @@ In a terminal the result is a table; piped, or with `--json`, it is one JSON doc
 
 ```
 {"columns": ["region", "amount"], "rows": [{"region": "amer", "amount": 70.5}, ...],
- "total": 3, "truncated": false, "view_notes": []}
+ "total": 3, "truncated": false, "view_notes": [], "resolution_notes": []}
 ```
 
 At most 100 rows are returned by default. `--limit N` and `--all` change that; when rows are cut
@@ -590,6 +646,23 @@ no result:
 - The key is not `notes` because a server's `POST /sql/query` answer has a `notes` of its own,
   a list of strings (`barca docs server-mode`); `barca sql` prints those on stderr.
 
+`resolution_notes` says which runs `barca.resolutions` was loaded for ("Which result a run
+read"). It is always there, and empty for a query that does not name the table. It has one
+object for each run the query names, in the query's order:
+
+```
+"resolution_notes": [{"run_id": "5e83f00377f8", "status": "success", "recorded": true, "reason": null, "rows": 13, "unknown_keys": 0, "inexact_keys": 0}]
+```
+
+- `recorded` is whether the run recorded what its cached keys resolved to. When it is false
+  the run has no row, and `reason` is `run_not_successful` or `not_recorded`, as on the `run`
+  line of `barca history RUN_ID --keys --json`; `reason` is `null` otherwise.
+- `rows` is the run's rows in the table: its steps and partition keys.
+- `unknown_keys` is how many of them have status `unknown` (no run hash, no artifact), and
+  `inexact_keys` how many have `exact` false.
+- A script comparing two runs checks that both are `recorded` and that the two counts are 0
+  before it trusts a join, or handles those rows itself.
+
 `-f` prints one document for the whole file: "Several queries in one call".
 
 ## Errors
@@ -604,6 +677,8 @@ These exit 2, with the fix as the remediation:
 - an unknown view: suggests the nearest name and lists the project's nodes ("What a query
   opens");
 - a SQL error: DuckDB's message, and the same list;
+- a query over `barca.resolutions` that names no run, or that is typed with a server ("Which
+  result a run read");
 - a remote result whose driver is not installed: names the extra (`pip install 'barca[s3]'`).
 
 A remote result that cannot be downloaded (rejected credentials, the network, an object that is
@@ -628,7 +703,8 @@ never delete files under `.barca/` (other than `.barca/sql-cache/`).
 
 Python callers can use `barca.sql("select * from orders", "pipeline.py")`.
 It returns a dictionary with `columns`, `rows` (row dictionaries), `total`,
-`truncated`, `view_notes` (the views that fell back, "Output"; stderr is not returned), and
+`truncated`, `view_notes` (the views that fell back, "Output"; stderr is not returned),
+`resolution_notes` (the runs `barca.resolutions` was loaded for) and
 an optional `hint`. Pass `limit=20` or `all=True` to control
 the row count, `env="dev"` to select an environment, and `server=True` or
 `server="https://..."` to query a server. It queries cached results without

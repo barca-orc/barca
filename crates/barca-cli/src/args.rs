@@ -590,6 +590,7 @@ Examples:
   barca sql \"select root_kind, root_node, count(*) as nodes, sum(gap_seconds) as gap from barca.nodes where root_id is not null group by all order by nodes desc\"   # what holds the nodes that are not fresh
   barca sql \"select id, interval_seconds, typical_queue_wait_seconds from barca.schedules where queue_bound\"   # schedules whose ticks wait for a run slot
   barca sql \"select scheduled_at, action, run_status, failed, not_reached from barca.ticks order by scheduled_at desc limit 20\"   # what the last ticks did
+  barca sql \"select node_id, b.artifact as before, a.artifact as after from barca.resolutions b join barca.resolutions a using (node_id) where b.run_id = '5e83c4e99b20' and a.run_id = '5e83f00377f8' and a.run_hash is distinct from b.run_hash\"   # two runs compared by the result each step and key read, cached ones included; the table holds the runs named as strings
   barca sql \"select * from revenue\" --local                # this machine's results, not a configured server's
   barca sql \"select * from revenue\" --server https://barca.example.com   # views resolved by that server
   barca sql \"select status, count(*) from barca.runs group by all\" --server https://barca.example.com   # barca's tables alone: the server answers

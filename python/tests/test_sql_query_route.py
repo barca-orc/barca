@@ -153,7 +153,8 @@ def test_an_aggregate_over_barca_runs_is_answered_by_the_server(project, server,
         "columns": ["status", "runs", "steps"],
     }
     # The same document `barca sql --json` prints on the server's machine, which also says
-    # that no view fell back (`view_notes`, #1388): the route reads no result view.
+    # that no view fell back (`view_notes`, #1388) and that no run's resolutions were read
+    # (`resolution_notes`, #1387): the route reads no result view and does not have that table.
     local = helpers.barca(
         project,
         "sql",
@@ -162,7 +163,11 @@ def test_an_aggregate_over_barca_runs_is_answered_by_the_server(project, server,
         env=_env(),
         timeout=QUICK,
     )
-    assert json.loads(local.stdout) == {**body, "view_notes": []}, local.stderr
+    assert json.loads(local.stdout) == {
+        **body,
+        "view_notes": [],
+        "resolution_notes": [],
+    }, local.stderr
 
     # Every one of barca's tables, joined; `limit` cuts the rows and `total` counts them.
     status, body = ask(
@@ -317,6 +322,10 @@ def test_only_one_select_over_barcas_tables_is_answered(project, server, tmp_pat
     assert not (project / ".tmp").exists()
     status, body = ask(server, "select * from report")
     assert body["error"] == "no table named 'report' on the server", body
+    # Which result a run read is a table of the machine that ran it, not the server's (#1387).
+    status, body = ask(server, "select * from barca.resolutions where run_id = 'r1'")
+    assert status == 400 and body["kind"] == "usage", body
+    assert "resolutions" in body["error"], body
     # Malformed requests are usage errors too.
     for bad in ({}, {"query": ""}, {"query": "select 1", "rows": 5}, {"query": 7}):
         status, body = server.request("POST", "/sql/query", bad)

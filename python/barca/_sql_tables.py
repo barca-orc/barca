@@ -59,11 +59,13 @@ def create(con: Any, table: dict, not_loaded: str) -> None:
     """Create one of barca's tables, empty, from the `{"schema", "name", "columns", "rows"}`
     Rust sends. Its schema must exist.
 
-    A table sent without rows (`rows` null) becomes a placeholder: a view with the table's
-    columns that fails with `not_loaded` when read. Filling a table is the caller's.
+    A table sent without rows (`rows` null, and no `rows_file`) becomes a placeholder: a view
+    with the table's columns that fails when read, with the table's own words (`unloaded`) or
+    `not_loaded`. Filling a table is the caller's.
     """
     columns = table["columns"]
-    if table.get("rows") is None:
+    if table.get("rows") is None and table.get("rows_file") is None:
+        not_loaded = table.get("unloaded") or not_loaded
         nulls = ", ".join(f"CAST(NULL AS {ty}) AS {quote(c)}" for c, ty in columns)
         con.execute(
             f"CREATE VIEW {qualified(table)} AS SELECT {nulls} "

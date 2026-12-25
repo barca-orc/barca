@@ -1519,9 +1519,11 @@ pub fn render_stats(
 }
 
 /// `barca sql`: the table, or with `--json` the document `{columns, rows, total, truncated,
-/// hint?, view_notes}`. `view_notes` has one object for each view the query names that is a partitioned
+/// hint?, view_notes, resolution_notes}`. `view_notes` has one object for each view the query names that is a partitioned
 /// asset with keys shown at their latest successful result or with no result
 /// ([`crate::results::SqlViewNote`]): what stderr says in a count line. Empty otherwise.
+/// `resolution_notes` has one object for each run `barca.resolutions` was loaded for
+/// ([`crate::results::SqlResolutionNote`]).
 pub fn render_sql(result: crate::results::SqlResult, json: bool) -> RenderedOutput {
     let mut rendered = RenderedOutput::default();
     for note in &result.notes {
@@ -1529,9 +1531,11 @@ pub fn render_sql(result: crate::results::SqlResult, json: bool) -> RenderedOutp
     }
     if json {
         let views = serde_json::json!(result.view_notes);
+        let runs = serde_json::json!(result.resolution_notes);
         let mut out = sql_document(result);
         if let serde_json::Value::Object(obj) = &mut out {
             obj.insert("view_notes".into(), views);
+            obj.insert("resolution_notes".into(), runs);
         }
         line!(rendered, "{}", serde_json::to_string_pretty(&out).unwrap());
         return rendered;
@@ -1542,11 +1546,13 @@ pub fn render_sql(result: crate::results::SqlResult, json: bool) -> RenderedOutp
 
 /// `barca sql -f`: one document (`--json`) or one table per statement, in the file's order.
 ///
-/// The document is `{statements, statements_total, failed, error, view_notes}`: `statements` has one
+/// The document is `{statements, statements_total, failed, error, view_notes,
+/// resolution_notes}`: `statements` has one
 /// entry per statement that ran, each the document of a single query with its SQL as
 /// `statement`, and the failing one last with `error` in place of its rows; `failed` is that
 /// entry's index and `error` its message, both `null` when every statement succeeded.
-/// `view_notes` is the file's, as a single query's document has it ([`render_sql`]).
+/// `view_notes` and `resolution_notes` are the file's, as a single query's document has them
+/// ([`render_sql`]).
 ///
 /// Returned with the error that ended the file, which is the command's own: what ran is
 /// printed first.
@@ -1588,6 +1594,7 @@ pub fn render_sql_script(
             "failed": failed,
             "error": error,
             "view_notes": script.view_notes,
+            "resolution_notes": script.resolution_notes,
         });
         line!(rendered, "{}", serde_json::to_string_pretty(&out).unwrap());
         return (rendered, script.failed.map(|(_, why)| why));
