@@ -1114,7 +1114,7 @@ pub fn key_range(base: &str) -> (String, String) {
     (format!("{base}["), format!("{base}\\"))
 }
 
-/// The latest successful result of one key of a partitioned node.
+/// The result one key of a partitioned node is read at.
 #[derive(Debug, Clone)]
 pub struct PartitionArtifact {
     /// `<base>[key]`.
@@ -1122,24 +1122,33 @@ pub struct PartitionArtifact {
     pub path: String,
     pub format: String,
     pub content_hash: Option<String>,
+    /// The result has the run hash expected of the key. Otherwise it is the key's latest
+    /// successful one.
+    pub matched: bool,
 }
 
+/// One result of each key of `base_id` that has a successful one: the cache hit for the run
+/// hash `expected` gives the key (by `<base>[key]`; as a run finds it, the newest successful
+/// result at that hash that no refresh invalidated), else its latest successful result (#1388).
 pub async fn partition_artifacts_for_config(
     cfg: &barca_model::config::ResolvedConfig,
     base_id: &str,
+    expected: &std::collections::HashMap<String, String>,
 ) -> Result<Vec<PartitionArtifact>, BarcaError> {
-    latest_partition_artifacts_scoped(
+    partition_artifacts_scoped(
         &cfg.db_path,
         base_id,
         cfg.remote_off.then_some(cfg.local_artifact_dir.as_str()),
+        expected,
     )
     .await
 }
 
-async fn latest_partition_artifacts_scoped(
+async fn partition_artifacts_scoped(
     db_path: &str,
     base_id: &str,
     local_dir: Option<&str>,
+    expected: &std::collections::HashMap<String, String>,
 ) -> Result<Vec<PartitionArtifact>, BarcaError> {
     let _g = db_guard_for(db_path).await;
     let (_db, conn) = open_conn(db_path).await?;
@@ -1147,7 +1156,8 @@ async fn latest_partition_artifacts_scoped(
     let mut rows = conn
         .query(
             concat!(
-                "SELECT node_id, artifact_path, artifact_format, output_hash FROM materializations ",
+                "SELECT node_id, artifact_path, artifact_format, output_hash, run_hash, \
+                 refresh_invalidated_by IS NULL FROM materializations ",
                 by_node_run!(),
                 " WHERE node_id >= ?1 AND node_id < ?2 \
                  AND status = 'success' AND artifact_path IS NOT NULL AND artifact_path != '' \
@@ -1157,7 +1167,7 @@ async fn latest_partition_artifacts_scoped(
         )
         .await
         .map_err(|e| BarcaError::Db(format!("failed to query materializations: {e}")))?;
-    let mut seen = std::collections::BTreeMap::new();
+    let mut seen: std::collections::BTreeMap<String, PartitionArtifact> = Default::default();
     while let Some(row) = rows
         .next()
         .await
@@ -1169,12 +1179,23 @@ async fn latest_partition_artifacts_scoped(
             continue;
         }
         let node_id = row.get::<String>(0).unwrap_or_default();
-        seen.entry(node_id).or_insert_with(|| PartitionArtifact {
+        // Newest first: a key's first row is its latest success, and the first one at the
+        // expected hash replaces it.
+        let matched = row.get::<i64>(5).is_ok_and(|valid| valid == 1)
+            && expected
+                .get(&node_id)
+                .is_some_and(|hash| row.get::<String>(4).is_ok_and(|h| h == *hash));
+        if seen.get(&node_id).is_some_and(|a| a.matched || !matched) {
+            continue;
+        }
+        let artifact = PartitionArtifact {
             node_id: String::new(),
             path: row.get::<String>(1).unwrap_or_default(),
             format: row.get::<String>(2).unwrap_or_default(),
             content_hash: row.get::<String>(3).ok().filter(|h| !h.is_empty()),
-        });
+            matched,
+        };
+        seen.insert(node_id, artifact);
     }
     Ok(seen
         .into_iter()

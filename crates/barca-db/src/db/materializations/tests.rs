@@ -439,3 +439,65 @@ async fn output_evidence_keeps_opaque_ids_and_revisions_in_both_read_shapes() {
         expected
     );
 }
+
+/// #1388: a key is read at the cache hit for its expected run hash, as a run finds it (the
+/// newest success at that hash no refresh invalidated), and at its latest success otherwise.
+#[tokio::test]
+async fn a_partition_key_is_read_at_its_expected_run_hash_else_its_latest_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.db").display().to_string();
+    super::init_db(&path).await.unwrap();
+    let db = libsql::Builder::new_local(&path).build().await.unwrap();
+    let fill = db.connect().unwrap();
+    fill.execute(
+        "INSERT INTO materializations(node_id, run_hash, status, artifact_path, artifact_format, refresh_invalidated_by) VALUES \
+         ('p[k=a]', 'A', 'success', 'a-A', 'json', NULL), \
+         ('p[k=a]', 'B', 'success', 'a-B', 'json', NULL), \
+         ('p[k=b]', 'A', 'success', 'b-A-old', 'json', 'refresh'), \
+         ('p[k=b]', 'A', 'success', 'b-A', 'json', NULL), \
+         ('p[k=b]', 'B', 'success', 'b-B', 'json', NULL), \
+         ('p[k=c]', 'A', 'success', 'c-A', 'json', 'refresh'), \
+         ('p[k=c]', 'B', 'success', 'c-B', 'json', NULL), \
+         ('p[k=d]', 'A', 'failed', 'd-A', 'json', NULL), \
+         ('p[k=d]', 'B', 'success', 'd-B', 'json', NULL), \
+         ('p[k=e]', 'B', 'success', 'e-B', 'json', NULL), \
+         ('pq[k=a]', 'A', 'success', 'other', 'json', NULL)",
+        (),
+    )
+    .await
+    .unwrap();
+    drop(fill);
+    drop(db);
+    let expected: std::collections::HashMap<String, String> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|k| (format!("p[k={k}]"), "A".to_string()))
+        .collect();
+    let read = |expected| {
+        let path = path.clone();
+        async move {
+            super::partition_artifacts_scoped(&path, "p", None, &expected)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|a| (a.node_id, a.path, a.matched))
+                .collect::<Vec<_>>()
+        }
+    };
+    let row = |k: &str, path: &str, matched| (format!("p[k={k}]"), path.to_string(), matched);
+    assert_eq!(
+        read(expected).await,
+        [
+            row("a", "a-A", true),
+            row("b", "b-A", true),
+            // Its result at A was invalidated by a refresh, a failed one is no result, and
+            // `e` has no expected hash: the latest success.
+            row("c", "c-B", false),
+            row("d", "d-B", false),
+            row("e", "e-B", false),
+        ]
+    );
+    assert_eq!(
+        read(Default::default()).await,
+        ["a", "b", "c", "d", "e"].map(|k| row(k, &format!("{k}-B"), false))
+    );
+}

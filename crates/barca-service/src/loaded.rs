@@ -9,7 +9,7 @@ use crate::partition_grid::{
     PartitionGrid, PartitionKeyDetail, partition_grid, partition_key_detail, partitioned_target,
 };
 use crate::schedule::{ScheduleInfo, Zone, describe_schedule_from_dag};
-use crate::status::{StatusResult, status_from_dag, status_from_dag_with_membership};
+use crate::status::{StatusResult, status_from_dag, status_from_dag_with_key_hashes};
 use crate::text::trace_since;
 
 /// Gather status for every node in scope (the targets' upstream cones, or the whole DAG when
@@ -50,18 +50,20 @@ pub(crate) async fn graph(
 
 /// The status of `target_ids`' upstream cones (the whole graph without targets) over a graph
 /// already loaded, with the partition membership the prediction expanded: SQL reuses it
-/// instead of interpreting keys again. `health` attaches each node's health, which
-/// `barca.nodes` prints and no view reads.
+/// instead of interpreting keys again, and reads each key of the nodes `hashes` names at the
+/// run hash it is given there. `health` attaches each node's health, which `barca.nodes`
+/// prints and no view reads.
 pub(crate) async fn status_of(
     cfg: &crate::config::ResolvedConfig,
     target_ids: &[String],
     dag: &crate::dag::Dag,
     python: &std::path::Path,
     health: bool,
+    hashes: &mut crate::cache::KeyHashes,
 ) -> Result<(StatusResult, crate::cache::ExpandedMembership), BarcaError> {
     let t0 = std::time::Instant::now();
     let (mut result, membership) =
-        status_from_dag_with_membership(cfg, target_ids, dag, python, 0, false).await?;
+        status_from_dag_with_key_hashes(cfg, target_ids, dag, python, hashes).await?;
     trace_since("status: decided", t0);
     if health {
         crate::health::attach_from_db(

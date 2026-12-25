@@ -433,6 +433,21 @@ impl DecideState {
 
 pub type ExpandedMembership = BTreeMap<String, BTreeSet<String>>;
 
+/// The run hash a prediction gives each step, for a caller that reads results by it.
+#[derive(Default)]
+pub struct KeyHashes {
+    /// The nodes (base ids) whose hashes are wanted; every node when `None`.
+    pub of: Option<std::collections::HashSet<String>>,
+    /// Display id -> run hash, once the prediction is made.
+    pub hashes: HashMap<String, String>,
+}
+
+impl KeyHashes {
+    pub(crate) fn wants(&self, base: &str) -> bool {
+        self.of.as_ref().is_none_or(|of| of.contains(base))
+    }
+}
+
 impl DecideState {
     pub fn seed_fresh(
         &mut self,

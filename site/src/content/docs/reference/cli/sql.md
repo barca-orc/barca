@@ -24,9 +24,10 @@ function when no explicit name is set:
 - an asset or sensor at its cached result. If its code or inputs changed since it ran, the view
   still shows its last result, and stderr says it is stale and how to refresh it;
 - a task at its last successful result;
-- a partitioned asset as one view over its current keys' latest successful results,
-  with a `partition` column
-  (`week=w1`).
+- a partitioned asset as one view over its current keys, with a `partition` column
+  (`week=w1`): each key at the result for its current code and inputs, the one `barca get`
+  reuses ("Which result a view reads" below);
+- a partitioned task as one view over its current keys' latest successful results.
 
 When two nodes share a name, both views are named by their full id instead, which you
 quote in SQL (`select * from "pipelines/a.py:orders"`); stderr lists them. Pass files or
@@ -42,7 +43,51 @@ Partition membership comes from the same full cache-aware prediction as a dry ru
 including cached keys, all worker chunks, and derived keys whose source is cached.
 Removing a key excludes its rows from the current view; its materialization and
 artifact remain in history. Adding a key does not invent rows before it runs.
-Current keys can still show stale successful values until refreshed.
+
+## Which result a view reads
+
+A view reads the result that matches the current code and inputs, when there is one. It is
+the result `barca get` would reuse, which is not always the newest:
+
+- An unpartitioned asset or sensor is read at its cache hit.
+- Each current key of a partitioned asset is read at the result recorded for the run hash the
+  prediction gives that key now.
+
+So after switching the code back to a version whose results are already cached, the views
+show that version's results again, and a query run after each switch compares the two:
+
+```bash
+barca get weekly                         # version A: computes every key
+# edit the pipeline to version B
+barca get weekly                         # computes every key again
+barca sql "select sum(n) from weekly"    # B's total
+# switch back to version A
+barca get weekly                         # every key cached
+barca sql "select sum(n) from weekly"    # A's total
+```
+
+A node or key with no result for the current code and inputs is read at its latest
+successful result instead, and stderr says so, once per view the query names:
+
+```
+barca: 'revenue' is stale (its code or inputs changed since it ran): the view shows its last result. Run `barca get revenue` to refresh it.
+barca: 'weekly': 2 of the 3 keys in the view have no result for the current code and inputs (stale): the view shows the latest successful result of each. Run `barca get weekly` to refresh them.
+barca: 'weekly': 1 of its 4 current keys has no result and is not in the view. Run `barca get weekly` to compute them.
+```
+
+- The second line counts the keys read at their latest successful result; the other keys of
+  the view are the current code's. It does not list the keys: `barca status weekly --keys`
+  does.
+- The third line counts current keys that have no successful result at all. They have no row.
+- A view that mixes results this way is not one version's data. Run `barca get` first when
+  the query must be over one version.
+- A result that `barca get --refresh` replaced is not read, though it has the same run hash:
+  the view reads the refreshed one.
+- A task always runs, so a task's view is its latest successful result, for each key of a
+  partitioned task too.
+- There is no flag to read the results of one past run (`barca.materializations` lists them
+  with their `run_hash` and `artifact`).
+- With a server, the server decides this from its deployed code ("With a server").
 
 If `partitions_from(...)` needs a source to run before its current keys are known,
 SQL leaves that view unavailable and explains which source must materialize.
@@ -409,8 +454,8 @@ emea    12.0
 
 - The server resolves the views from its ledger (`GET /sql/views`): which result is current for
   each node, its store path, format and digest, and for a partitioned asset which keys are
-  current. The names, the stale results and their note, and the partition rules are those of a
-  local `barca sql`; they follow the server's deployed code.
+  current. The names, which result a view reads and its notes, and the partition rules are
+  those of a local `barca sql`; they follow the server's deployed code.
 - The artifacts are read from the store this project shares with the server, as above: a remote
   store's are downloaded into `.barca/sql-cache/` when the query names their view. The project's
   `[remote]` must be the server's store (exit 2 otherwise, as for `barca get`).

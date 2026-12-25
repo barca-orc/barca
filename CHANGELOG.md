@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **`barca sql` reads a partitioned asset at the results for the current code and inputs, not the newest ones (#1388).** A partitioned view showed each current key's latest successful result. After switching the code back to a version whose results were already cached, `barca get` reported every key cached (that version's results) while `barca sql "select sum(x) from p"` still returned the other version's total, so a query run after each switch showed no difference between two versions. Each key is now read at the result recorded for the run hash the cache-aware prediction gives it, which is the one `barca get` reuses (and the refreshed one after `--refresh`). A key with no such result is still read at its latest successful result, and stderr says how many, in one line per view: `barca: 'p': 2 of the 3 keys in the view have no result for the current code and inputs (stale): the view shows the latest successful result of each. Run `barca get p` to refresh them.` A second line counts current keys with no result at all, which have no row (`1 of its 4 current keys has no result and is not in the view`); a partitioned asset that is not up to date printed `'p' is stale ...: the view shows its last result` before, whatever the reason. The same holds for views a server resolves (`GET /sql/views`, by its deployed code; each view now carries `fallback_keys` and `absent_keys`). An unpartitioned asset already read its cache hit, a task's view is still its latest successful results, and `POST /sql/query` reads no result view. The prediction now hands `barca sql` the run hash of each key of the views a query can read; on an asset of 3,000 keys the time to resolve the views did not change measurably. See `barca docs sql`, "Which result a view reads".
+
 ## 0.63.9 (2026-12-24)
 
 ### Bug Fixes
