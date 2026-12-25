@@ -574,6 +574,13 @@ pub(crate) async fn sql(
 ) -> Result<(), CliError> {
     use barca_service::sql::tables;
     let here = |e: BarcaError| CliError::from_barca(e, &Context::default());
+    // Which result a run read is in the metadata database of the machine that ran it, as
+    // `history --keys` is: said before the server is asked for anything.
+    if tables::names_resolutions(query) {
+        return Err(here(BarcaError::Usage(
+            tables::RESOLUTIONS_HERE.to_string(),
+        )));
+    }
     let health = server.health(env).await?;
     let cfg = barca_service::config::resolve(env).map_err(here)?;
     let files = server.deployed_files(files).await?;
@@ -599,6 +606,7 @@ pub(crate) async fn sql(
             notes: serde_json::from_value(answer["notes"].clone()).unwrap_or_default(),
             // The server's route reads no result view.
             view_notes: Vec::new(),
+            resolution_notes: Vec::new(),
         };
         crate::print::emit(barca_service::report::render_sql(result, json));
         return Ok(());
@@ -707,6 +715,10 @@ pub(crate) async fn sql(
         url: server.shown_url.clone(),
         pending,
     };
+    // Listed (`show tables`, `describe`) and never loaded: the query does not name it.
+    let mut resolutions = tables::table(tables::RESOLUTIONS, tables::RESOLUTION_COLUMNS, None);
+    resolutions.unloaded = Some(tables::RESOLUTIONS_HERE.to_string());
+    more.push(resolutions);
     let tables = [runs, steps, nodes].into_iter().chain(more).collect();
     if script {
         let done = barca_service::sql::run_script(

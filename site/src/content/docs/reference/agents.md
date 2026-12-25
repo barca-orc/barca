@@ -547,9 +547,12 @@ HTTPS link to any object in S3, GCS or Azure; `barca get <target> -o url` gives 
 
 To inspect data (which rows failed a check, what an asset holds), query it instead of writing a
 script: `barca sql "select * from revenue where amount < 0" --json`. Every asset with a result is
-a view named after its function; the JSON is `{columns, rows, total, truncated, view_notes}`
-(`view_notes` is empty unless a partitioned view shows results that are not the current
-code's: [barca sql: Output](/reference/cli/sql/#output)). It never runs a
+a view named after its function; the JSON is `{columns, rows, total, truncated, view_notes,
+resolution_notes}` (`view_notes` is empty unless a partitioned view shows results that are not
+the current code's, `resolution_notes` unless the query reads `barca.resolutions`:
+[barca sql: Output](/reference/cli/sql/#output)). To compare two runs by the result each step and partition key
+read, cached ones included, query `barca.resolutions` with both run ids as strings
+([barca sql: Which result a run read](/reference/cli/sql/#which-result-a-run-read)). It never runs a
 step or imports user code. To recompute first, use `--refresh`; never delete files under
 `.barca/`. See [barca sql](/reference/cli/sql/).
 

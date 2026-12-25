@@ -15,15 +15,18 @@ object's size and version (etag, generation, modified time) are unchanged, so a 
 metadata request per remote file it reads, and a download only the first time.
 
 barca's own records (`barca.runs`, `barca.materializations`, `barca.nodes`, `barca.schedules`,
-`barca.ticks`, `barca.queue`) arrive as rows from Rust and become tables in the `barca` schema;
-a table the query does not name arrives without rows and is a typed placeholder that errors
-when read. `show tables` lists the views and those
-tables (as `barca.runs`), not only the views of the default schema.
+`barca.ticks`, `barca.queue`, `barca.resolutions`) arrive as rows from Rust and become tables in
+the `barca` schema; a table the query does not name arrives without rows and is a typed
+placeholder that errors when read. `barca.resolutions` arrives as a file of JSON lines
+(`rows_file`), for the runs the query names, or as a placeholder with its own words
+(`unloaded`). `show tables` lists the views and those tables (as `barca.runs`), not only the
+views of the default schema.
 
 Protocol: one JSON document on stdin,
   {"query": str, "script"?: str, "limit": int | null, "cache_dir": str,
    "views": [{"name", "node", "format", "files": [{"path", "partition": str | null}]}],
-   "tables": [{"schema", "name", "columns": [[name, duckdb type]], "rows": [{...}] | null}]}
+   "tables": [{"schema", "name", "columns": [[name, duckdb type]], "rows": [{...}] | null,
+               "rows_file"?: str, "unloaded"?: str}]}
 and one JSON document on stdout, either
   {"columns": [...], "rows": [{col: value}], "total": int, "truncated": bool,
    "unavailable": {view: reason}, "unreachable": {view: {"kind": "driver" | "fetch", "reason"}},
@@ -111,10 +114,19 @@ def _table(con, table: dict) -> None:
     )
     rows = table.get("rows")
     _sql_tables.create(con, table, not_loaded)
-    if not rows:
-        return
     columns = table["columns"]
     spec = "{" + ", ".join(f"{_quote_str(c)}: {_quote_str(ty)}" for c, ty in columns) + "}"
+    if table.get("rows_file") is not None:
+        # Rows Rust wrote as JSON lines (`barca.resolutions`: runs times keys), read by DuckDB
+        # without passing through this process. Rust deletes the file.
+        con.execute(
+            f"INSERT INTO {_sql_tables.qualified(table)} SELECT * FROM "
+            f"read_json({_quote_str(table['rows_file'])}, format='newline_delimited', "
+            f"columns={spec})"
+        )
+        return
+    if not rows:
+        return
     fd, path = tempfile.mkstemp(prefix="barca-sql-", suffix=".ndjson")
     try:
         with os.fdopen(fd, "w") as f:

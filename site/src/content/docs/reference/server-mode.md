@@ -534,7 +534,9 @@ artifact, so its `local` is `false`.
 `barca sql` asks the server which result each view reads (`GET /sql/views`) and reads barca's
 tables (`barca.runs`, `barca.materializations`, `barca.nodes`, `barca.schedules`, `barca.ticks`,
 `barca.queue`) from its records, then runs the
-query here over the store; the server never runs SQL over results or files ([barca sql](/reference/cli/sql/),
+query here over the store. `barca.resolutions` (which result a run read) is not one of them:
+it is read from the metadata database of the machine the query is typed on, and a query that
+names it with a server is a usage error that says `--local`; the server never runs SQL over results or files ([barca sql](/reference/cli/sql/),
 "With a server"). A query that names only barca's tables is sent to the server instead (`POST
 /sql/query`, below). An unsynced result is not mixed into a view: the error or note says so and
 names `--local`.

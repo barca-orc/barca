@@ -1,6 +1,7 @@
 # barca sql select * from frame order by n pipeline.py --json  (stdout, exit 0)
 columns : array
 columns[] : string
+resolution_notes : array
 rows : <user value>
 total : integer
 truncated : boolean

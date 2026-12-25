@@ -264,11 +264,19 @@ What is recorded, and when the answer is exact:
   Measured at 100,000 keys of one node: a peak of about 60 MiB for a warm run, and about
   100 MiB for a run whose every key resolved to an older result.
 
-To compare two runs in one query, write each to a file and join them:
+To compare two runs in one query, read them from `barca.resolutions` in `barca sql`: the
+same lines as rows, for the runs the query names ([barca sql: Which result a run read](/reference/cli/sql/#which-result-a-run-read)):
+
+```bash
+barca sql "select node_id, b.status, b.artifact, a.status, a.artifact from barca.resolutions b join barca.resolutions a using (node_id) where b.run_id = '5e83c4e99b20' and a.run_id = '5e83f00377f8'"
+```
+
+The table reads one metadata database. For runs in two of them (two environments, two
+machines), write each run's lines to a file and join the files:
 
 ```bash
 barca history 5e83c4e99b20 --keys --json | gzip > a.ndjson.gz
-barca history 5e83f00377f8 --keys --json | gzip > b.ndjson.gz
+barca history 5e83f00377f8 --keys --json --env staging | gzip > b.ndjson.gz
 barca sql "select node_id, a.status, a.artifact, b.status, b.artifact from read_json_auto('a.ndjson.gz') a join read_json_auto('b.ndjson.gz') b using (node_id) where a.type = 'key'"
 ```
 

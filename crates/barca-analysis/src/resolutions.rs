@@ -202,12 +202,26 @@ pub async fn visit(
     db_path: &str,
     run_id: &str,
     node: Option<&str>,
-    mut emit: impl FnMut(Line),
+    emit: impl FnMut(Line),
 ) -> Result<(), BarcaError> {
-    let Some(mut pages) = Pages::open(db_path, run_id).await? else {
+    if !visit_recorded(db_path, run_id, node, emit).await? {
         return Err(BarcaError::Usage(format!(
             "run '{run_id}' was not found; use barca history --json to find a run id"
         )));
+    }
+    Ok(())
+}
+
+/// [`visit`] for a `run_id` that may be no run's: `false`, and nothing handed to `emit`, when
+/// no run has it (`barca.resolutions` asks this of the strings of a query).
+pub async fn visit_recorded(
+    db_path: &str,
+    run_id: &str,
+    node: Option<&str>,
+    mut emit: impl FnMut(Line),
+) -> Result<bool, BarcaError> {
+    let Some(mut pages) = Pages::open(db_path, run_id).await? else {
+        return Ok(false);
     };
     // The body is not kept beside what is decoded from it.
     let set =
@@ -251,7 +265,7 @@ pub async fn visit(
             }
             after = Some(last);
         }
-        return Ok(());
+        return Ok(true);
     };
     if let Some(wanted) = node
         && !set.nodes.keys().any(|base| names(wanted, base))
@@ -362,5 +376,5 @@ pub async fn visit(
         }
     }
     flush(&mut single, &mut emit).await?;
-    Ok(())
+    Ok(true)
 }

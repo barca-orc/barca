@@ -12,7 +12,7 @@
 //! Two steps: [`Catalog`] resolves which result each view reads (on this machine from its
 //! metadata DB, or on a server from its ledger: `GET /sql/views` serves [`catalog_from_dag`]),
 //! and [`run`] queries it here. barca's own records are tables in the `barca` schema
-//! ([`tables`]): `barca.runs`, `barca.materializations` and `barca.nodes`.
+//! ([`tables`]): `barca.runs`, `barca.materializations`, `barca.nodes` and the others.
 
 use crate::BarcaError;
 use crate::cache_state::CacheState;
@@ -642,9 +642,11 @@ fn one(mut script: SqlScript) -> Result<SqlResult, BarcaError> {
         truncated: false,
         notes: Vec::new(),
         view_notes: Vec::new(),
+        resolution_notes: Vec::new(),
     });
     result.notes = script.notes;
     result.view_notes = script.view_notes;
+    result.resolution_notes = script.resolution_notes;
     Ok(result)
 }
 
@@ -851,12 +853,15 @@ async fn answer(
             crate::text::human(out.fetched.bytes)
         ));
     }
+    let mut resolution_notes = Vec::new();
     for t in &tables {
         if let Some(note) = &t.note
             && names(query, t.name)
         {
             notes.push(note.clone());
         }
+        notes.extend(t.runs.iter().filter_map(tables::resolution_note));
+        resolution_notes.extend(t.runs.iter().cloned());
     }
 
     // The views an error lists: the catalog's in a format DuckDB reads, which no file is
@@ -996,11 +1001,22 @@ async fn answer(
             "{}\nInstall it: `uv add 'barca[sql]'`.",
             err.message
         )),
-        _ => BarcaError::Usage(format!(
-            "{}\n{}",
-            err.message.lines().next().unwrap_or("SQL error"),
-            available()
-        )),
+        _ => {
+            // A placeholder with its own words: those are the error, without DuckDB's
+            // prefix and the list of views.
+            let unloaded = |t: &tables::Table| {
+                let why = t.unloaded.as_deref()?;
+                err.message.contains(why).then(|| why.to_string())
+            };
+            match tables.iter().find_map(unloaded) {
+                Some(why) => BarcaError::Usage(why),
+                None => BarcaError::Usage(format!(
+                    "{}\n{}",
+                    err.message.lines().next().unwrap_or("SQL error"),
+                    available()
+                )),
+            }
+        }
     };
 
     let mut done = Vec::new();
@@ -1021,6 +1037,7 @@ async fn answer(
                     truncated: out.truncated,
                     notes: Vec::new(),
                     view_notes: Vec::new(),
+                    resolution_notes: Vec::new(),
                 },
             }),
         },
@@ -1041,6 +1058,7 @@ async fn answer(
                             truncated: s.truncated,
                             notes: Vec::new(),
                             view_notes: Vec::new(),
+                            resolution_notes: Vec::new(),
                         },
                     }),
                 }
@@ -1063,6 +1081,7 @@ async fn answer(
         statements,
         notes,
         view_notes,
+        resolution_notes,
     })
 }
 
