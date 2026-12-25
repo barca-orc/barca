@@ -123,8 +123,8 @@ history) and it is the only process that writes it. The artifact bytes stay in t
 [Share Results With a Team](/team-server/).
 
 Server mode remains experimental after 0.36.0. Runs of one server compute a matching asset step
-once, experimentally since 0.39.4 ([Operating barca serve: Runs share the steps they have in common](/reference/serve-ops/#runs-share-the-steps-they-have-in-common)): cancelling the run that computes it makes the waiting run execute it again. A stable
-designation also requires closing that gap (#654), bounded cold/full-domain planning and
+once, experimentally since 0.39.4 ([Operating barca serve: Runs share the steps they have in common](/reference/serve-ops/#runs-share-the-steps-they-have-in-common)): a cancelled run goes on with a step only for the runs already waiting for it. A stable
+designation also requires closing what is left of that (#654), bounded cold/full-domain planning and
 inspection (#655, #656), and sustained multi-host proxy/store validation at the supported
 scale. Opt-in tokens, bounded event replay and configurable backups address deployment
 capabilities; they do not establish those remaining properties. Tokens grant full project

@@ -236,7 +236,7 @@ The original ID and acceptance time stay unchanged; each new execution has its o
 
 ### Runs share the steps they have in common
 
-Experimental (new in 0.39.4). Known gaps: cancelling the run that computes a step makes the waiting run execute it again from the start (#654), and a run that overlaps more than 262,144 steps other runs finish can execute one of the oldest again.
+Experimental (new in 0.39.4). Known gaps: a cancelled run keeps a step going only for the runs already waiting for it, and not a step stopped in `parallel()` (#654, below), and a run that overlaps more than 262,144 steps other runs finish can execute one of the oldest again.
 
 Two runs of the server that need the same asset step at the same time compute it once: the same
 node, the same partition key and the same run hash (code, inputs and everything else that goes
@@ -272,14 +272,47 @@ barca get report --server   # in another, meanwhile: waits for the first run's s
 
 Not shared: tasks (each `barca run` is its own invocation), sensors, `parallel()` branches, steps
 under different run hashes, and runs outside this server (a CLI run in the same project, or a
-local run against the server's ledger). When the run computing a step fails it, or is cancelled
-(by `barca cancel`, its run timeout or a server's drain), or its worker dies, one waiting run
-computes the step itself and the others wait for that run in turn. A cancelled run's work so far
-is lost and done again from the start: the step is not kept running for the runs that wait on it.
-A step its worker had already reported is not lost: the cancelled run records it as it ends, and
-the waiting runs take it.
-The waiting run starts it only once the cancelled run's workers have stopped, so the two attempts
-never run at the same time.
+local run against the server's ledger). When the run computing a step fails it, or its worker
+dies, one waiting run computes the step itself and the others wait for that run in turn.
+
+A run that is cancelled (by `barca cancel` or its run timeout) while another run waits for a
+step it is computing goes on with that step, and with nothing else: its other workers are
+stopped at once and none of its own steps starts. When the step finishes, the cancelled run
+records it, the waiting runs take it as `cached`, and the run ends `cancelled` (`failed` for a
+run timeout), so the step was computed once. Until then the cancelled run is still `running`
+in `barca queue` and `barca history`, and the server says once on stderr which steps
+go on (`run <id> is cancelled; another run waits for <steps>, which goes on until it ends or
+nobody waits for it`). The step is stopped, and the run ends, when nobody waits for it any more:
+the waiting runs were cancelled or ended (looked for ten times a second), or the server stops.
+If the kept step fails or its worker dies, the cancelled run ends and one waiting run computes
+the step itself.
+
+A step of the cancelled run that nobody waited for is stopped, and another run that wants it
+starts it as soon as the worker that ran it is gone: it does not wait for the kept step to end,
+and the two attempts never run at the same time.
+
+Limits, stated plainly:
+
+- **The cancelled run keeps its place.** While it keeps a step it is `running` and holds one of
+  the `--max-runs` places and the step's capacity, so cancelling it does not let a queued run
+  start at once. That lasts until the kept step ends, at most the step's own timeout
+  (`timeout_seconds`). Cancelling it a second time changes nothing. To end it sooner, cancel
+  the runs that wait for the step.
+- **Only runs already waiting for the step count.** A run that has not reached the step when
+  the owner is cancelled does not keep it going: one that is still planning or computing
+  something upstream of it (a run submitted a moment before the cancel, for one), and one
+  whose step is waiting for the shared `--capacity`. The step is stopped, and that run
+  computes it from the start, so it runs twice. Seen for a run submitted up to a quarter of a
+  second before the cancel: 20 times of 50.
+- **`parallel()`.** A step that called `parallel()` and is waiting for its branches is not
+  kept: the waiting run executes it from the start. Its worker is stopped only when the
+  cancelled run ends, so if the cancelled run also keeps another step, a run that wants the
+  `parallel()` step waits until then to start it.
+- A worker that was handed several steps at once and holds a waited one also runs the steps
+  before it.
+
+A step the cancelled run's worker had already reported is recorded as the run ends, and the
+waiting runs take it.
 
 ## Stopping the server
 

@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// How often a cancelled run that keeps a step going for another run looks whether that run
+/// still waits ([`EngineLoop::run_wanted`]).
+const WANTED_CHECK: Duration = Duration::from_millis(100);
+
 impl EngineLoop {
     /// Library warnings the workers printed once and then suppressed, with how many times
     /// each was suppressed, most repeated first. Drains the tally.
@@ -132,6 +136,72 @@ impl EngineLoop {
     ) -> Result<(), String> {
         self.run(coord, cost, on_step, on_event, cancel, false, Some(beside))
             .await
+    }
+
+    /// The run was cancelled: keep going the steps another run is waiting for (#654), and
+    /// nothing else. The workers that hold no such step are stopped at once; nothing new
+    /// starts, not this run's own steps and not a `parallel()` branch. Returns when no worker
+    /// of this run has a step another run waits for: each such step ended (finished, failed
+    /// or lost its worker), or the runs waiting for it stopped waiting (they were cancelled
+    /// or ended), which is looked for every [`WANTED_CHECK`]. Returns at once for a run whose
+    /// host shares no steps, and when nobody waits.
+    ///
+    /// The run waits for nothing but its own workers here: its waits on other runs' steps
+    /// are dropped first, so two cancelled runs never keep each other going.
+    pub async fn run_wanted(
+        &mut self,
+        coord: &mut Coordinator,
+        cost: &mut CostModel,
+        on_step: Option<StepCallback<'_>>,
+        on_event: Option<EventCallback<'_>>,
+    ) {
+        if self.steps.is_none() {
+            return;
+        }
+        self.stop_waiting();
+        // What the steps report is handled as in a run that goes on; nothing is assigned.
+        let never = CancellationToken::new();
+        let mut run = PhaseRun {
+            coord,
+            cost,
+            on_step,
+            on_event,
+            cancel: &never,
+        };
+        let mut look = tokio::time::interval(WANTED_CHECK);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut said = false;
+        loop {
+            // A step that failed or lost its worker is its waiters' to execute.
+            self.sync_claims(run.coord);
+            let kept = self.keep_wanted(run.coord);
+            self.leave_line(run.coord);
+            self.publish_executing(run.coord);
+            if kept.is_empty() {
+                break;
+            }
+            if !said {
+                said = true;
+                barca_model::errln!(
+                    "[barca] run {} is cancelled; another run waits for {}, which goes on \
+                     until it ends or nobody waits for it",
+                    self.config.run_id,
+                    kept.join(", ")
+                );
+            }
+            let event = tokio::select! {
+                ev = self.runtimes.rx.recv() => match ev {
+                    Some((runtime, event)) => IoEvent::Runtime { runtime, event },
+                    None => break,
+                },
+                ev = self.timers_rx.recv() => match ev {
+                    Some(event) => IoEvent::Loop(event),
+                    None => break,
+                },
+                _ = look.tick() => continue,
+            };
+            self.handle(&mut run, event).await;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
