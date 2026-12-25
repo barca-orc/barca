@@ -780,3 +780,344 @@ async fn a_wait_for_a_leased_step_is_not_an_error() {
     assert_eq!(leased(&pool, &coord), ["p.py:a"]);
     pool.shutdown().await;
 }
+
+/// A host whose runs share steps: every step is the run's own, `wanted` are the display ids
+/// another run waits for, and what the pool tells it about its claims is kept.
+#[derive(Debug, Default)]
+struct WaitedHost {
+    wanted: Mutex<std::collections::HashSet<String>>,
+    /// How many more times a step of `wanted` is said to be waited for: the run waiting for
+    /// it leaves after that many answers.
+    answers: Mutex<usize>,
+    told: Mutex<Vec<String>>,
+}
+
+impl WaitedHost {
+    fn waiting_for(steps: &[&str], answers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            wanted: Mutex::new(steps.iter().map(|s| s.to_string()).collect()),
+            answers: Mutex::new(answers),
+            told: Default::default(),
+        })
+    }
+    fn told(&self) -> Vec<String> {
+        self.told.lock().unwrap().clone()
+    }
+}
+
+impl crate::run_host::RunHost for WaitedHost {
+    fn server_owned(&self) -> bool {
+        true
+    }
+    fn shared_capacity(&self) -> Option<crate::run_host::SharedBudget> {
+        None
+    }
+    fn capacity_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+    fn weight_of(&self, weight: u32) -> u32 {
+        weight
+    }
+    fn capacity_in_use(&self) -> u32 {
+        0
+    }
+    fn try_acquire(
+        &self,
+        _run_id: &str,
+        _release: crate::run_host::Load,
+        _node: &str,
+        _want: crate::run_host::Load,
+    ) -> crate::run_host::Admit {
+        crate::run_host::Admit::Admitted
+    }
+    fn withdraw(&self, _run_id: &str) {}
+    fn release_capacity(&self, _run_id: &str, _load: crate::run_host::Load) {}
+    fn force_capacity(&self, _run_id: &str, _load: crate::run_host::Load) {}
+    fn leave_capacity(&self, _run_id: &str) {}
+    fn shares_steps(&self) -> bool {
+        true
+    }
+    fn claim_step(
+        &self,
+        _run_id: &str,
+        _key: &crate::run_host::StepKey,
+    ) -> crate::run_host::StepClaim {
+        crate::run_host::StepClaim::Mine
+    }
+    fn finish_step(
+        &self,
+        _run_id: &str,
+        key: &crate::run_host::StepKey,
+        _artifact: serde_json::Value,
+    ) {
+        self.told.lock().unwrap().push(format!("finish {}", key.0));
+    }
+    fn release_step(&self, _run_id: &str, key: &crate::run_host::StepKey) {
+        self.told.lock().unwrap().push(format!("release {}", key.0));
+    }
+    fn step_wanted(&self, _run_id: &str, key: &crate::run_host::StepKey) -> bool {
+        if !self.wanted.lock().unwrap().contains(&key.0) {
+            return false;
+        }
+        let mut left = self.answers.lock().unwrap();
+        if *left == 0 {
+            return false;
+        }
+        *left = left.saturating_sub(1);
+        true
+    }
+    fn leave_steps(&self, _run_id: &str) {
+        self.told.lock().unwrap().push("leave".into());
+    }
+}
+
+/// A cancelled run of `host` with two workers, one on `p.py:a` and one on `p.py:b`, both
+/// asset steps with a run hash; the events of its runtime; and what the runtime was asked.
+fn cancelled_with_two_steps(
+    name: &str,
+    host: Arc<WaitedHost>,
+) -> (
+    EngineLoop,
+    Coordinator,
+    CostModel,
+    crate::runtime::Events,
+    Arc<Mutex<Seen>>,
+) {
+    crate::leave_source_tree();
+    let mut config = test_config(name, 2);
+    config.host = host;
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let mut events = None;
+    let mut runtimes = Runtimes::new(config.pool_size);
+    runtimes
+        .add("python", |to| {
+            events = Some(to.clone());
+            Ok(Fake::silent(to, seen.clone()))
+        })
+        .unwrap();
+    let mut pool = EngineLoop::start(config, runtimes).unwrap();
+    pool.runtimes.get(0).start_workers(2);
+    assert!(pool.take_joined(0));
+    let mut coord = Coordinator::new();
+    let mut cost = CostModel::new();
+    for step in ["a", "b"] {
+        let mut spec = test_spec(step);
+        spec.run_hash = Some(format!("hash-{step}"));
+        coord.add_item(
+            barca_model::StepId::unpartitioned(format!("p.py:{step}")),
+            spec,
+            vec![],
+        );
+        // Heavy enough that each step is a batch of its own, on a worker of its own.
+        cost.observe(&format!("p.py:{step}"), 5.0, 5.0, None);
+    }
+    pool.assign_ready(&mut coord, &cost, &CancellationToken::new());
+    assert_eq!(leased(&pool, &coord), ["p.py:a", "p.py:b"]);
+    (pool, coord, cost, events.expect("registered"), seen)
+}
+
+/// The worker that has `node` leased.
+fn worker_of(pool: &EngineLoop, coord: &Coordinator, node: &str) -> WorkerId {
+    pool.workers
+        .iter()
+        .find(|(_, w)| {
+            w.leases
+                .iter()
+                .any(|&id| coord.item(id).step_id.display() == node)
+        })
+        .expect("leased")
+        .0
+        .id
+}
+
+/// #654: a cancelled run stops the workers on steps nobody else waits for at once, keeps the
+/// one on a step another run waits for until it ends, and gives that step's result to its
+/// claim. The stopped step's claim is not released while its worker is not gone (here it
+/// never is, before the pool is shut down), so a run that comes for the step never starts it
+/// beside this run's attempt.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancelled_run_finishes_the_step_another_run_waits_for_and_stops_the_rest() {
+    let host = WaitedHost::waiting_for(&["p.py:a"], usize::MAX);
+    let (mut pool, mut coord, mut cost, events, seen) =
+        cancelled_with_two_steps("wanted-finish", host.clone());
+    let (on_a, on_b) = (
+        worker_of(&pool, &coord, "p.py:a"),
+        worker_of(&pool, &coord, "p.py:b"),
+    );
+    // The step ends on its worker: queued before the run looks, so nothing here is timed.
+    assert!(
+        events
+            .send(Event::Completed {
+                worker: on_a,
+                step: "p.py:a".into(),
+                artifact: crate::coordinator::tests_artifact("/fake/a"),
+            })
+            .await
+    );
+    let finished = Mutex::new(Vec::new());
+    pool.run_wanted(
+        &mut coord,
+        &mut cost,
+        Some(Box::new(|node, _, _| {
+            finished.lock().unwrap().push(node.to_string());
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(*finished.lock().unwrap(), ["p.py:a"]);
+    assert_eq!(
+        seen.lock().unwrap().retired,
+        [on_b, on_a],
+        "b's worker is stopped first, a's once its step is over"
+    );
+    assert_eq!(
+        host.told(),
+        ["finish p.py:a"],
+        "b's claim is still held: its worker is not gone"
+    );
+    assert!(pool.workers.is_empty());
+    pool.shutdown().await;
+    assert_eq!(host.told(), ["finish p.py:a", "leave"]);
+}
+
+/// #654: the claim on a step a cancelled run stopped is released when the step's worker is
+/// gone, while the run still keeps another step going for a run that waits for it: a third
+/// run that wants the stopped step executes it then, and does not wait for the kept step to
+/// end. Not before the worker is gone, or that run's attempt would run beside this one's.
+/// Nothing here is timed: the worker is gone when the test says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stopped_steps_claim_is_released_when_its_worker_is_gone_while_another_is_kept() {
+    let host = WaitedHost::waiting_for(&["p.py:a"], usize::MAX);
+    let (mut pool, mut coord, mut cost, events, seen) =
+        cancelled_with_two_steps("wanted-release", host.clone());
+    let (on_a, on_b) = (
+        worker_of(&pool, &coord, "p.py:a"),
+        worker_of(&pool, &coord, "p.py:b"),
+    );
+    {
+        let run = pool.run_wanted(&mut coord, &mut cost, None, None);
+        tokio::pin!(run);
+        // Whether the cancelled run is still going, after everything else had its turn.
+        macro_rules! still_going {
+            () => {{
+                for _ in 0..64 {
+                    tokio::task::yield_now().await;
+                }
+                futures_poll_once(run.as_mut()).await.is_none()
+            }};
+        }
+        assert!(still_going!(), "a is kept");
+        // b's worker was asked to stop, and is not gone: its claim is held.
+        let (worker, gone) = seen.lock().unwrap().stopping.pop().expect("b is stopped");
+        assert_eq!(worker, on_b);
+        assert!(seen.lock().unwrap().stopping.is_empty(), "a's is not");
+        assert!(still_going!());
+        assert!(host.told().is_empty(), "held while its worker is stopped");
+        // The worker is gone: the claim goes, and the kept step is still running.
+        gone.send(()).unwrap();
+        assert!(still_going!(), "a is still kept");
+        assert_eq!(host.told(), ["release p.py:b"]);
+        // The kept step ends: the cancelled run is over.
+        assert!(
+            events
+                .send(Event::Completed {
+                    worker: on_a,
+                    step: "p.py:a".into(),
+                    artifact: crate::coordinator::tests_artifact("/fake/a"),
+                })
+                .await
+        );
+        run.await;
+    }
+    assert_eq!(host.told(), ["release p.py:b", "finish p.py:a"]);
+    assert_eq!(seen.lock().unwrap().retired, [on_b, on_a]);
+    pool.shutdown().await;
+    assert_eq!(host.told(), ["release p.py:b", "finish p.py:a", "leave"]);
+}
+
+/// Poll `future` once: its output when it is over, `None` when it is not.
+async fn futures_poll_once<F: Future + Unpin>(mut future: F) -> Option<F::Output> {
+    std::future::poll_fn(|cx| match std::pin::Pin::new(&mut future).poll(cx) {
+        std::task::Poll::Ready(out) => std::task::Poll::Ready(Some(out)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await
+}
+
+/// #654: the run that waited for the step stops waiting (it was cancelled too, or ended):
+/// the cancelled owner stops the step and returns. Nothing ends the step here, so the run
+/// returning at all is the owner-death path of the wait.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancelled_run_stops_a_kept_step_once_nobody_waits_for_it() {
+    // Waited for when the run first looks, and twice more.
+    let host = WaitedHost::waiting_for(&["p.py:a"], 3);
+    let (mut pool, mut coord, mut cost, _events, seen) =
+        cancelled_with_two_steps("wanted-leaves", host.clone());
+    let (on_a, on_b) = (
+        worker_of(&pool, &coord, "p.py:a"),
+        worker_of(&pool, &coord, "p.py:b"),
+    );
+    pool.run_wanted(&mut coord, &mut cost, None, None).await;
+    assert_eq!(seen.lock().unwrap().retired, [on_b, on_a]);
+    assert!(host.told().is_empty(), "nothing finished, nothing released");
+    pool.shutdown().await;
+    assert_eq!(host.told(), ["leave"]);
+}
+
+/// #654: a kept step that fails is released to the run waiting for it, and the cancelled
+/// run, which retries nothing, returns.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kept_step_that_fails_is_released_to_the_run_waiting_for_it() {
+    let host = WaitedHost::waiting_for(&["p.py:a"], usize::MAX);
+    let (mut pool, mut coord, mut cost, events, _seen) =
+        cancelled_with_two_steps("wanted-fails", host.clone());
+    let on_a = worker_of(&pool, &coord, "p.py:a");
+    assert!(
+        events
+            .send(Event::Failed {
+                worker: on_a,
+                step: "p.py:a".into(),
+                failure: Box::new(crate::runtime::Failure {
+                    error: "FakeError: no".into(),
+                    log: None,
+                    elapsed: 0.0,
+                    import_seconds: None,
+                    phase: None,
+                    worker: crate::runtime::WorkerAfter::Sound,
+                }),
+            })
+            .await
+    );
+    pool.run_wanted(&mut coord, &mut cost, None, None).await;
+    assert_eq!(host.told(), ["release p.py:a"]);
+    assert!(pool.workers.is_empty(), "nothing is tried again");
+    pool.shutdown().await;
+}
+
+/// A cancelled run with nobody waiting, and a run on its own, return at once: the first
+/// stops its workers, the second is left as it is for the shutdown that follows.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancelled_run_nobody_waits_for_returns_at_once() {
+    let host = WaitedHost::waiting_for(&[], usize::MAX);
+    let (mut pool, mut coord, mut cost, _events, seen) =
+        cancelled_with_two_steps("wanted-nobody", host.clone());
+    pool.run_wanted(&mut coord, &mut cost, None, None).await;
+    assert_eq!(seen.lock().unwrap().retired.len(), 2);
+    assert!(host.told().is_empty());
+    pool.shutdown().await;
+
+    let (mut pool, seen) = loop_of(test_config("wanted-local", 1), 1);
+    let mut coord = Coordinator::new();
+    let mut cost = CostModel::new();
+    add_plain(&mut coord, "a");
+    pool.assign_ready(&mut coord, &cost, &CancellationToken::new());
+    pool.run_wanted(&mut coord, &mut cost, None, None).await;
+    assert_eq!(leased(&pool, &coord), ["p.py:a"]);
+    assert!(seen.lock().unwrap().retired.is_empty());
+    pool.shutdown().await;
+}

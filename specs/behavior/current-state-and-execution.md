@@ -5,8 +5,9 @@
 Specification version: 2. Status: approved product behavior, partly implemented. Sharing
 asset computations is implemented for runs of one `barca serve` (identical requests execute
 once, differing hashes and partial key overlap stay independent, a failed owner releases one
-waiter): see [execution](execution.md#open-questions-and-gaps), which also lists what of it is
-not met (INV-CANCEL-01). The rest is not implemented.
+waiter, a cancelled owner goes on with the steps another run is waiting for): see
+[execution](execution.md#open-questions-and-gaps), which also lists what of INV-CANCEL-01 is
+not met. The rest is not implemented.
 Scope: current selection, validation status, pending reconciliation and shared asset work.
 This records the user decisions made during the 0.33.0 audit. It does not prescribe a new
 public field, database table, persistent worker pool or transport protocol. Terms:
