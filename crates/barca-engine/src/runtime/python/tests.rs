@@ -799,6 +799,46 @@ async fn shutdown_waits_for_workers_already_removed_from_the_pool() {
     assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
 }
 
+/// #654: `stop` answers when the worker is gone, not when it was told to stop. The worker
+/// ignores SIGTERM, so it ends only at the KILL that follows the grace: when the answer
+/// ends there is no such process, and a worker the pool does not have is answered at once.
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_answers_once_the_worker_is_gone() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ready = dir.path().join("ready");
+    let mut pool = test_pool("stop-answers");
+    let mut cmd = sh("trap '' TERM; : > \"$0\"; while :; do sleep 1; done");
+    cmd.arg(&ready).process_group(0);
+    let child = barca_proc::helper_proc::spawn_std(&mut cmd).unwrap();
+    let pid = child.id() as i32;
+    while !ready.exists() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    pool.workers.insert(
+        7,
+        WorkerHandle {
+            child,
+            cmd_tx,
+            _task: tokio::spawn(async {}),
+            artifact_results: Default::default(),
+        },
+    );
+    let gone = pool.stop(WorkerId(7));
+    assert!(!pool.workers.contains_key(&7));
+    gone.await;
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        -1,
+        "the worker outlived the answer"
+    );
+    // Not the pool's any more: nothing to wait for.
+    pool.stop(WorkerId(7)).await;
+    Box::new(pool).shutdown().await;
+}
+
 /// Regression test for the pool_size*200ms shutdown bug: `shutdown()`
 /// used to call `graceful_kill()` (SIGTERM, then an unconditional 200ms
 /// sleep before the first liveness check) once per worker in a plain

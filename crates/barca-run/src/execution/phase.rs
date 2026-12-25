@@ -765,14 +765,21 @@ pub(super) async fn dispatch_phase(
     }
     // Drive what is loaded against the persistent pool, until a node is over. The cost model
     // both sizes the batch pulls and absorbs the timings coming back.
-    let phase_err = pool
-        .run_until_closed(
+    // A cancelled run has one thing left to do with its pool: finish the steps another run
+    // of the server is waiting for (#654).
+    let phase_err = if cancel.is_cancelled() {
+        pool.run_wanted(coord, cost_model, Some(on_step_cb), Some(on_event_cb))
+            .await;
+        Err("run cancelled".to_string())
+    } else {
+        pool.run_until_closed(
             coord,
             cost_model,
             Some(on_step_cb),
             Some(on_event_cb),
             cancel,
         )
-        .await;
+        .await
+    };
     (phase_err, elapsed_so_far, completed_steps, total_steps)
 }

@@ -400,6 +400,15 @@ fn a_run_cancelled_in_the_queue_never_started_and_says_what_it_waited_for() {
         "Cancelled by the server stopping while it ran."
     );
     assert_eq!(stopped.run, None);
+    // A run that kept a step for another run finished it after the cancel (#654): the
+    // detail does not say "before the cancel".
+    assert_eq!(
+        stopped.detail.as_deref(),
+        Some(
+            "The steps it finished are cached, any it went on with after the cancel for \
+             another run that was waiting for them included."
+        )
+    );
 }
 
 #[test]

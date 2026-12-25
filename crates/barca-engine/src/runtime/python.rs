@@ -311,16 +311,26 @@ impl PythonPool {
 
     /// Stop a worker removed from the pool, off the event loop. Keep its connection
     /// open until exit so normal retirement is not reported as a broken coordinator.
-    fn reap(
+    fn reap(&mut self, child: Child, connection: Option<mpsc::UnboundedSender<serde_json::Value>>) {
+        self.reap_then(child, connection, None);
+    }
+
+    /// [`Self::reap`] that tells `gone` once the worker and its process group are stopped and
+    /// the worker is reaped.
+    fn reap_then(
         &mut self,
         mut child: Child,
         connection: Option<mpsc::UnboundedSender<serde_json::Value>>,
+        gone: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
         self.reaping.retain(|task| !task.is_finished());
         let guard = self.guard.clone();
         self.reaping.push(tokio::task::spawn_blocking(move || {
             graceful_kill(&mut child, &guard);
             drop(connection);
+            if let Some(gone) = gone {
+                let _ = gone.send(());
+            }
         }));
     }
 }
@@ -425,6 +435,17 @@ impl Runtime for PythonPool {
         if let Some(handle) = self.workers.remove(&worker.0) {
             self.reap(handle.child, Some(handle.cmd_tx));
         }
+    }
+
+    fn stop(&mut self, worker: WorkerId) -> Waiting<'static, ()> {
+        // Dropped without a word when the pool does not have the worker: the answer ends.
+        let (gone, is_gone) = tokio::sync::oneshot::channel();
+        if let Some(handle) = self.workers.remove(&worker.0) {
+            self.reap_then(handle.child, Some(handle.cmd_tx), Some(gone));
+        }
+        Box::pin(async move {
+            let _ = is_gone.await;
+        })
     }
 
     fn lost(&mut self, worker: WorkerId, running: bool) -> Waiting<'_, Option<String>> {

@@ -240,7 +240,7 @@ own row above.
   a killed worker's `.barca/.batch-*` directory and a killed run's `live-logs/` file count
   toward the budget but are never cleaned up.
 - `barca serve`: stays experimental. Its HTTP API changed in every minor from 0.36.0 to 0.39.0,
-  shared in-flight steps have three open gaps (#654), and bounded cold planning and inspection
+  shared in-flight steps have open gaps (#654), and bounded cold planning and inspection
   are unmet (#655, #656).
 - `barca queue`: stays experimental. It reads `serve`'s run queue, which stays experimental,
   and its JSON has no schema snapshot.
@@ -4758,8 +4758,16 @@ name as barca's: a node decorator, a helper in its arguments, a decorator stacke
 a `group(...)` declaration, `parallel()` in a node's body. So does a name the
 module only may bind (inside a block, by a `global` in a function, as a submodule of the
 package) and a star import inside a block of the file whose module binds the name: the error
-also names the module's line or the submodule's file. This changes discovery and argument
-validation, with no new flags or JSON keys.
+also names the module's line or the submodule's file. A barca name used that way which the
+file never binds is the same error when star imports barca cannot answer for are all that
+can bind it: one of a project module that is not read, one inside a block whose module binds
+the name to barca's, and beside either one of a module that is not the project's (installed
+or missing). Star imports of modules that are not the project's, alone, are not an error: the
+name is that module's (`from invoke import *` with a bare `@task`), as before.
+A walk reads a file with no `from barca` or `import barca` line when it has a decorator line
+or the word `group` and its star imports reach a project module that has such a line, so its
+nodes, or this error, are reported for a whole-project command as for a named file. This
+changes discovery and argument validation, with no new flags or JSON keys.
 
 ### plan (experimental)
 
