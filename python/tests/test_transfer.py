@@ -1338,6 +1338,67 @@ class TestEarlierUploads:
             release.set()
             h.close()
 
+    @pytest.mark.parametrize("small", [False, True])
+    def test_an_earlier_upload_asked_for_first_goes_ahead_of_the_ones_queued_before_it(
+        self, tmp_path, monkeypatch, small
+    ):
+        """#1364: a command waits for the last upload of a backlog. `first` sends it while
+        the ones in front of it still wait for the store, and it is uploaded once."""
+        if not small:
+            monkeypatch.setattr(_transfer, "_SMALL_BYTES", 0)
+        release = threading.Event()
+        lock = threading.Lock()
+        puts: list[str] = []
+        real_put = _storage.put_file
+
+        def put(local, dest):
+            with lock:
+                puts.append(dest)
+            if "/wanted/" not in dest:
+                assert release.wait(timeout=30), "the test never let the backlog go"
+            real_put(local, dest)
+
+        monkeypatch.setattr(_storage, "put_file", put)
+        src = tmp_path / "a.bin"
+        src.write_bytes(b"abc")
+        # More than go at once, so the last ones are queued behind the first.
+        backlog = _transfer._SMALL_CONCURRENCY + 6 if small else 5
+        wanted = backlog
+        h = Helper(concurrency=2)
+        try:
+            for i in range(backlog):
+                h.request(
+                    {
+                        "type": "put",
+                        "id": i,
+                        "local": str(src),
+                        "remote": f"memory://first-{small}/backlog/{i}.bin",
+                        "earlier": True,
+                    }
+                )
+            h.request(
+                {
+                    "type": "put",
+                    "id": wanted,
+                    "local": str(src),
+                    "remote": f"memory://first-{small}/wanted/{wanted}.bin",
+                    "earlier": True,
+                }
+            )
+            wait_until(lambda: puts, "the first upload of the backlog to start", timeout=30)
+            # Put 0 has started and 9999 is not known: both are left as they are.
+            h.request({"type": "first", "ids": [wanted, 0, 9999]})
+            assert _sized(h.reply()) == {"type": "done", "id": wanted, "size_bytes": 3}
+            assert not release.is_set()
+            release.set()
+            assert set(h.replies(backlog)) == set(range(backlog))
+            # Each object was uploaded once: the thread whose turn came later left it.
+            assert len(puts) == backlog + 1, puts
+            assert len(set(puts)) == backlog + 1, puts
+        finally:
+            release.set()
+            h.close()
+
 
 class TestErrors:
     def test_missing_object_get_errors_and_helper_keeps_serving(self, helper, tmp_path):

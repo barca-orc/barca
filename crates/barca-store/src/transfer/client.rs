@@ -53,6 +53,44 @@ pub struct TransferClient {
     /// In-flight fetches keyed by local mirror path, so an artifact consumed
     /// by several steps is downloaded once.
     pub(super) fetches: HashMap<PathBuf, Pending>,
+    /// Store location -> the request id of its upload, for the uploads earlier runs left
+    /// pending ([`Self::upload_earlier`]), until [`Self::earlier_first`] takes them.
+    pub(super) earlier_ids: HashMap<String, u64>,
+}
+
+/// Asks the helper to send some of the uploads earlier runs left pending next
+/// ([`TransferClient::earlier_first`], #1364). It does not keep the helper alive.
+pub struct UploadFirst {
+    req_tx: mpsc::WeakUnboundedSender<Request>,
+    ids: HashMap<String, u64>,
+}
+
+impl UploadFirst {
+    /// Ask for the uploads to the store locations `stores` next: ahead of the earlier
+    /// uploads queued before them, not of an upload that has started. One this run did not
+    /// queue as an earlier upload is skipped. Returns false when the helper is gone.
+    pub fn ask(&self, stores: &[String]) -> bool {
+        let Some(req_tx) = self.req_tx.upgrade() else {
+            return false;
+        };
+        let ids: Vec<u64> = stores
+            .iter()
+            .filter_map(|at| self.ids.get(at).copied())
+            .collect();
+        if ids.is_empty() {
+            return !req_tx.is_closed();
+        }
+        let (reply, _) = oneshot::channel();
+        req_tx
+            .send(Request {
+                frame: TransferRequest::First { ids },
+                reply,
+                uploaded: None,
+                failed: None,
+                tally: None,
+            })
+            .is_ok()
+    }
 }
 
 impl TransferClient {
@@ -98,7 +136,20 @@ impl TransferClient {
             uploads: VecDeque::new(),
             settled: Vec::new(),
             fetches: HashMap::new(),
+            earlier_ids: HashMap::new(),
         }
+    }
+
+    /// The handle that asks the helper to send some of the earlier uploads queued so far
+    /// ([`Self::upload_earlier`]) next; `None` when there is none.
+    pub fn earlier_first(&mut self) -> Option<UploadFirst> {
+        if self.earlier_ids.is_empty() {
+            return None;
+        }
+        Some(UploadFirst {
+            req_tx: self.req_tx.downgrade(),
+            ids: std::mem::take(&mut self.earlier_ids),
+        })
     }
 
     /// Whether the helper process was started (a deferred client's starts on its first request).
@@ -279,6 +330,9 @@ impl TransferClient {
             failed,
             tally,
         );
+        if earlier {
+            self.earlier_ids.insert(store.clone(), self.next_id);
+        }
         self.uploads.push_back(Pending {
             key: key.to_string(),
             store: store.clone(),

@@ -815,6 +815,7 @@ async fn explain_dag_once(
             memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
             partition_selection: narrowing.as_ref().map(|n| n.report()),
             sensors,
+            sinks_mode: cfg.sinks.report(),
         },
         members,
         will_run,

@@ -174,6 +174,14 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
         "new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use",
     ),
     (
+        "get --sinks",
+        "new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use",
+    ),
+    (
+        "run --sinks",
+        "new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use",
+    ),
+    (
         "serve",
         "the HTTP API and scheduler are young: opt-in project tokens, routes may change; the older trigger routes remain deprecated aliases for Python Client compatibility, with no scheduled removal; a removal migrates Client first and lands in a minor release; runs share identical in-flight asset steps (new in 0.39.4, #654), with cancellation survival still open",
     ),

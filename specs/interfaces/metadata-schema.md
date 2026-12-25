@@ -185,6 +185,14 @@ every database from before 0.29.2 (#629):
   `host`, `error`, `attempts`, timestamps). A database without it (opened read-only, or a copy
   being validated) reads as having no pending uploads. Only rows of this host are read, retried
   or shown. Older binaries ignore the table.
+- `pending_uploads.awaited_at` (TEXT, nullable, #1364): when a command on this machine began
+  to wait for the upload, which a live run holds (UTC text in SQLite's `datetime('now')`
+  format); `NULL` when none has. The holding run uploads those rows next
+  ([artifact-upload-receipts.md](artifact-upload-receipts.md), "Awaited rows go next"). A
+  database from an earlier release gains the column in the additive migration, with `NULL`
+  in every row. Older binaries ignore it: they name the columns they read and write, so a
+  row they record again has `NULL` there, and a run of an older binary that holds an awaited
+  row uploads it in its turn, as before.
 - `runs.triggered_by` (`manual`, `api`, `schedule`, `client`), `runs.scheduled_at`,
   `runs.schedule_id` and `runs.outcome_json` (all TEXT, nullable, 0.27.0, #393): what started a
   run, the tick and schedule of a scheduled run, and the full outcome of a run `barca serve`
@@ -375,6 +383,14 @@ every database from before 0.29.2 (#629):
   its step. An entry of `sinks_json` has `status` `ok`, `owed` (with `error`) or, on a row of a
   run that ended before its publisher answered, `prepared`; a row with a `prepared` or `owed`
   entry does not stand in for a missing record.
+  With the run's sinks redirected (0.64.0, #1389, experimental) the `sink` of a row is the
+  redirected path, and an entry of `sinks_json` carries `redirected_from`, the declared path;
+  a row with such an entry does not stand in for a declared path's missing record. A step
+  computed with sinks off or redirected records each declared path as owed.
+- `runs.sinks_mode` (TEXT, nullable, 0.64.0, #1389, experimental): `off` or `local:<absolute
+  directory>` on a run that wrote no `@sink` at its declared destination; NULL on a run that
+  wrote them as declared, on a run recorded without executing and on older rows. Additive
+  column; older binaries ignore it. Read by `barca history` as `sinks_mode` `{mode, dir}`.
 - `asset_pins (node_id, run_hash, pinned_at, pinned_by, reason)` (0.41.0, `barca docs pins`),
   primary key `node_id`: an asset held at the successful materialization with `run_hash`.
   `pinned_at` is RFC 3339 UTC; `pinned_by` (`user@host` or `token:<name>`) and `reason` are

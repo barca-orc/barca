@@ -18,7 +18,7 @@ impl RecordPending {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7 IS NOT ?8) \
                  ON CONFLICT(store_path) DO UPDATE SET node_id = ?2, run_hash = ?3, run_id = ?4, \
                  local_path = ?5, host = ?6, error = ?7, attempts = attempts + (?7 IS NOT ?8), \
-                 updated_at = datetime('now')",
+                 updated_at = datetime('now'), awaited_at = NULL",
         )
         .await
         .map(Self)
@@ -188,4 +188,61 @@ pub(crate) async fn give_back(
         ],
     )
     .await
+}
+
+/// A command waits for the upload of `store_path`, which a run holds (`in_flight`): the row
+/// says since when, unless it already does. A row no run holds is left as it is.
+pub(crate) async fn ask_first(
+    conn: &Connection,
+    store_path: &str,
+    in_flight: &str,
+) -> Result<u64, libsql::Error> {
+    conn.execute(
+        "UPDATE pending_uploads SET awaited_at = datetime('now') \
+         WHERE store_path = ?1 AND error = ?2 AND awaited_at IS NULL",
+        [
+            Value::Text(store_path.to_string()),
+            Value::Text(in_flight.to_string()),
+        ],
+    )
+    .await
+}
+
+/// The uploads `run` holds (`in_flight`) on `host`: how many, and the store locations of
+/// the ones a command waits for ([`ask_first`]).
+pub(crate) async fn asked_first(
+    conn: &Connection,
+    run: &str,
+    in_flight: &str,
+    host: &str,
+) -> Result<(u64, Vec<String>), libsql::Error> {
+    let held = [
+        Value::Text(run.to_string()),
+        Value::Text(in_flight.to_string()),
+        Value::Text(host.to_string()),
+    ];
+    let mut rows = conn
+        .query(
+            "SELECT count(*) FROM pending_uploads WHERE run_id = ?1 AND error = ?2 AND host = ?3",
+            held.clone(),
+        )
+        .await?;
+    let count = match rows.next().await? {
+        Some(row) => row.get::<u64>(0)?,
+        None => 0,
+    };
+    while rows.next().await?.is_some() {}
+    let mut rows = conn
+        .query(
+            "SELECT store_path FROM pending_uploads \
+             WHERE run_id = ?1 AND error = ?2 AND host = ?3 AND awaited_at IS NOT NULL \
+             ORDER BY awaited_at, created_at, node_id",
+            held,
+        )
+        .await?;
+    let mut awaited = Vec::new();
+    while let Some(row) = rows.next().await? {
+        awaited.push(row.get::<String>(0)?);
+    }
+    Ok((count, awaited))
 }

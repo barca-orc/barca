@@ -424,8 +424,9 @@ took them and is uploading them beside its steps), the command waits for that ru
 of those results, prints `[barca] waiting for pending uploads to <store>: 3 pending results
 this run needs, held by run <id> on this machine, which has 4 left to upload`, and its steps
 are then hits; it does not compute them again. That holds for commands started at the same
-moment: one takes the results and the others wait for it. The wait can last as long as that
-run's backlog, since it uploads in the order it took them. The command takes a result over
+moment: one takes the results and the others wait for it. That run uploads the awaited
+results next, ahead of the rest of its backlog, so the wait lasts about as long as their own
+uploads. The command takes a result over
 when that run's upload of it fails or that run dies, and stops waiting when that run has
 settled nothing for `transfer_timeout` ([Remote Storage: When an upload fails after the steps succeeded](/reference/remote-storage/#when-an-upload-fails-after-the-steps-succeeded)).
 

@@ -56,6 +56,9 @@ Options:
       --env <ENV>
           Use a separate cache and history for this environment
 
+      --sinks <off|local:<dir>|declared>
+          Write no @sink (off) or all under a directory (local:<dir>) (experimental)
+
       --allow-paused
           Run a target even though it is paused (experimental)
 
@@ -101,6 +104,8 @@ Examples:
   barca run deploy --server --agent                    # run it on the configured barca server (barca docs server-mode)
   barca run deploy pipeline.py --local                 # run in this process: not on this project's barca serve, nothing posted to a configured server
   barca run deploy pipeline.py --allow-paused          # run it even though it is paused (barca docs incidents)
+  barca run deploy pipeline.py --sinks off             # the task and its cone, with no @sink written (barca docs sinks)
+  barca run deploy pipeline.py --sinks local:out/experiment   # every @sink of the cone under out/experiment/ instead of its declared path
   barca run deploy --server --queue last               # behind the server's waiting runs, scheduled ones included (barca docs serve-ops)
   barca list pipeline.py                               # not sure of the name? list assets and tasks first
 

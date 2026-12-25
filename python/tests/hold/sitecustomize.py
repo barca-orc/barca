@@ -10,6 +10,9 @@ With ``BARCA_TEST_STALL=1`` every arrival waits, not only the first: the store n
 like one that is stalled or unreachable. Every process that arrives at a point is listed, one
 pid per line, in ``<dir>/<point>.pids``, so a test can check that none of them is left behind.
 
+With ``BARCA_TEST_SLOW_PUT=<seconds>`` (no ``BARCA_TEST_HOLD`` needed) every upload of the
+transfer helper takes that much longer: a slow store, in which a backlog of uploads lasts.
+
 Nothing in the package knows about this; it works by wrapping functions of ``barca._storage``
 from outside.
 
@@ -231,5 +234,25 @@ if ":" in _spec:
     try:
         for _point in _points.split(","):
             _install(_point, Path(_dir))
+    except ImportError:
+        pass  # a Python process that is not barca's
+
+
+def _slow_puts(seconds: float) -> None:
+    from barca import _storage
+
+    real_put = _storage.put_file
+
+    def slow_put(*args, **kwargs):
+        if os.path.basename(sys.argv[0]) == "_transfer.py":
+            time.sleep(seconds)
+        return real_put(*args, **kwargs)
+
+    _storage.put_file = slow_put
+
+
+if os.environ.get("BARCA_TEST_SLOW_PUT"):
+    try:
+        _slow_puts(float(os.environ["BARCA_TEST_SLOW_PUT"]))
     except ImportError:
         pass  # a Python process that is not barca's

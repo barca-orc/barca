@@ -509,6 +509,32 @@ def signed_url(uri: str, expires: "int | float | datetime.timedelta" = 3600) -> 
     return url
 
 
+def sink_path(declared: str) -> "str | None":
+    """Where the current run writes the ``@sink`` declared at ``declared``. Experimental.
+
+    For code that reads a sink's file itself (a sensor that watches it, a step that opens
+    it): call this with the path as written in ``@sink(...)`` instead of repeating the
+    literal, and the code follows a run whose sinks are redirected. Returns ``declared``
+    unchanged in a run that writes sinks where they are declared (and outside a run), the
+    path under the directory of ``--sinks local:<dir>`` (``barca docs sinks`` has the
+    mapping), and ``None`` in a run with ``--sinks off``, which writes no sink.
+
+    The path is the one given to ``@sink``: for a partitioned asset's file sink the key is
+    still inserted before the extension, and a dataset sink (a path ending in ``/``) is a
+    directory. It says where the file is written, not that it exists: a sink is published
+    after its step, so declare the asset as an input when the order matters.
+    """
+    from barca import _sinks
+
+    try:
+        return _sinks.redirected(declared)
+    except _sinks.SinkError as exc:
+        error = BarcaError(str(exc))
+        error.kind = "usage"
+        error.code = 2
+        raise error from None
+
+
 def sql(
     query: str,
     *files: str,

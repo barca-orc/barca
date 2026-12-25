@@ -647,6 +647,12 @@ async fn explain_inner(
 ) -> Result<ExplainResult, BarcaError> {
     let dag = build_dag(file_args, python).await?;
     batch.check(&dag).map_err(BarcaError::Usage)?;
+    // The run's sinks mode (#1389): what the run refuses, the dry run refuses, and it says
+    // where the run would write its sinks, as the run does first.
+    cfg.sinks.check(&dag, &cfg.project_root)?;
+    if let Some(line) = cfg.sinks.run_line(cfg.sinks_source, &dag) {
+        crate::errln!("{line}");
+    }
     if command_label == "get"
         && target_names.is_empty()
         && let Some(note) = skipped_tasks_note(&dag, file_args)

@@ -303,6 +303,16 @@ pub(crate) fn note(pb: &Option<indicatif::ProgressBar>, msg: &str) {
     barca_model::lines::Lines::current().note(pb.as_ref(), msg);
 }
 
+/// The sinks `node_id`'s node declares and this run does not write (sinks off or redirected,
+/// #1389): recorded as owed with the step's result. Empty in a run that writes its sinks as
+/// declared, whose graph keeps no second list.
+fn withheld_sinks(dag: &barca_model::dag::Dag, node_id: &str) -> Vec<String> {
+    dag.get_node(barca_model::StepId::parse(node_id).base_id())
+        .and_then(|node| node.decl.declared_sinks.as_deref())
+        .map(|declared| declared.iter().map(|sink| sink.path.clone()).collect())
+        .unwrap_or_default()
+}
+
 // A server starts new worker pools for successive polls. Deduplicate in the host,
 // not in a worker, so a node warns only once during this CLI/server process.
 fn sensor_warning(node_id: &str, artifact: &serde_json::Value) -> Option<String> {
@@ -554,7 +564,8 @@ pub(super) async fn dispatch_phase(
                             dag,
                             decide_state,
                             node_id,
-                        )),
+                        ))
+                        .with_owed_sinks(withheld_sinks(dag, node_id)),
                 );
                 handed.insert(node_id.to_string());
             }
@@ -599,7 +610,8 @@ pub(super) async fn dispatch_phase(
                         dag,
                         decide_state,
                         node_id,
-                    ));
+                    ))
+                    .with_owed_sinks(withheld_sinks(dag, node_id));
                 let snapshot = artifact
                     .get("upload_snapshot")
                     .and_then(|v| v.as_str())

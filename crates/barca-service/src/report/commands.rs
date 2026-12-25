@@ -60,6 +60,15 @@ fn sinks_field(out: &mut Value, sinks: Option<&crate::results::SinksReport>) {
         );
     }
 }
+/// `sinks_mode` on a run's JSON, when its sinks were off or redirected (`--sinks`, #1389).
+fn sinks_mode_field(out: &mut Value, mode: Option<&barca_model::reports::SinksModeReport>) {
+    if let (Value::Object(obj), Some(mode)) = (out, mode) {
+        obj.insert(
+            "sinks_mode".into(),
+            serde_json::to_value(mode).unwrap_or(Value::Null),
+        );
+    }
+}
 /// `timings` on a run's JSON: where its wall time went (#1160).
 fn timings_field(out: &mut Value, timings: Option<&crate::results::RunTimings>) {
     if let (Value::Object(obj), Some(timings)) = (out, timings) {
@@ -103,6 +112,7 @@ pub(crate) fn run_body(result: &GetResult, final_output: Option<Value>) -> Value
     }
     uploads_field(&mut out, result.uploads.as_ref());
     sinks_field(&mut out, result.sinks.as_ref());
+    sinks_mode_field(&mut out, result.sinks_mode.as_ref());
     timings_field(&mut out, result.timings.as_ref());
     metadata_field(&mut out, result.metadata_seconds);
     selection_field(&mut out, result.partition_selection.as_ref());
@@ -652,6 +662,8 @@ struct HistoryItem<'a> {
     run_id: &'a str,
     schedule_id: &'a Option<String>,
     scheduled_at: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sinks_mode: &'a Option<barca_model::reports::SinksModeReport>,
     #[serde(serialize_with = "crate::time::serialize_datetime")]
     started_at: &'a str,
     status: &'a str,
@@ -702,6 +714,7 @@ impl<'a> From<&'a crate::db::RunRecord> for HistoryItem<'a> {
             run_attempt,
             stop_reason,
             previous_attempts,
+            sinks_mode,
         } = run;
         let failure = failure.as_ref().map(|f| HistoryFailure {
             error: &f.error,
@@ -732,6 +745,7 @@ impl<'a> From<&'a crate::db::RunRecord> for HistoryItem<'a> {
             run_id,
             schedule_id,
             scheduled_at,
+            sinks_mode,
             started_at,
             status,
             steps_cached: *steps_cached,
@@ -978,6 +992,13 @@ pub fn render_history(
         if let Some(now) = extras.now.get(&r.run_id) {
             line!(rendered, "  now: {}", now.line);
         }
+        if let Some(mode) = &r.sinks_mode {
+            line!(
+                rendered,
+                "  sinks {}",
+                crate::sinks_mode::SinksMode::of_report(mode).describe()
+            );
+        }
     }
     if let Some(note) = page.note(runs.len(), "runs") {
         note!(rendered, "{note}");
@@ -1202,6 +1223,13 @@ pub fn render_run_detail(
         when.push_str(&format!("  finished {}", crate::report::utc_cell(finished)));
     }
     line!(rendered, "{when}");
+    if let Some(mode) = &r.sinks_mode {
+        line!(
+            rendered,
+            "sinks {}: no @sink was written at its declared destination",
+            crate::sinks_mode::SinksMode::of_report(mode).describe()
+        );
+    }
     if let Some(trigger) = r.triggered_by {
         let mut by = format!("triggered by {}", trigger.as_str());
         if let Some(tick) = &r.scheduled_at {
@@ -2134,6 +2162,7 @@ fn multi_run(result: &MultiResult) -> Value {
     }
     uploads_field(&mut run, result.uploads.as_ref());
     sinks_field(&mut run, result.sinks.as_ref());
+    sinks_mode_field(&mut run, result.sinks_mode.as_ref());
     timings_field(&mut run, result.timings.as_ref());
     metadata_field(&mut run, result.metadata_seconds);
     selection_field(&mut run, result.partition_selection.as_ref());
@@ -2643,6 +2672,10 @@ mod history_json_tests {
     #[test]
     fn history_json_is_the_same_bytes_as_the_record_through_values() {
         let full = RunRecord {
+            sinks_mode: Some(barca_model::reports::SinksModeReport {
+                mode: "local".into(),
+                dir: Some("/x/out".into()),
+            }),
             skip_reason: None,
             parent_run_id: None,
             run_attempt: None,

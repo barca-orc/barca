@@ -74,6 +74,7 @@ pub const HISTORY_FIELDS: &[&str] = &[
     "principal",
     "trigger_reason",
     "cancellation",
+    "sinks_mode",
     "line",
     "now",
 ];
@@ -249,6 +250,8 @@ mod tests {
         // `now` is added to a run in progress listed with `--status running`.
         let mut item = keys(&barca_service::report::history_json(&run));
         item.insert("now".to_string());
+        // `sinks_mode` is on a run whose sinks were off or redirected.
+        item.insert("sinks_mode".to_string());
         assert_eq!(item, set(HISTORY_FIELDS));
     }
 

@@ -80,6 +80,9 @@ pub(crate) struct RunSpec {
     pub(crate) allow_paused: bool,
     /// `--queue`: where the run joins the server's run queue.
     pub(crate) queue: barca_service::outcome::QueuePlace,
+    /// `--sinks`, as typed: where this run writes its `@sink`s. A run on a server is refused
+    /// when the server's mode is another (`client::runs`).
+    pub(crate) sinks: Option<String>,
 }
 
 /// `barca status`.
@@ -609,6 +612,7 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
         env,
         allow_paused,
         queue,
+        sinks,
         ..
     } = cli
     else {
@@ -659,6 +663,7 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
             env,
             allow_paused,
             queue,
+            sinks,
         },
         mode,
     })
@@ -734,6 +739,7 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
         env,
         allow_paused,
         queue,
+        sinks,
         ..
     } = cli
     else {
@@ -784,6 +790,7 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
             env,
             allow_paused,
             queue,
+            sinks,
         },
         mode,
     })
