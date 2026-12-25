@@ -1,6 +1,9 @@
 # Artifact upload receipts
 
-Specification version: 8. Status: implemented. Version 8 (#1364) has the run that holds
+Specification version: 9. Status: implemented. Version 9 (#1364) moves an awaited row of a
+step the holding run computed itself as well, and answers a `get -o url` with a server from
+this host's record of the result it waited for ("Earlier pending uploads"). Version 8
+(#1364) has the run that holds
 rows another command waits for upload those next ("Earlier pending uploads"). Version 7
 (#1371) restarts the limit of a
 wait for another run's rows the first time an awaited row changes holder ("Earlier pending
@@ -149,11 +152,15 @@ run's helper, not across runs.
 ("Before a run that asks a server's ledger" below) writes the time into `awaited_at` of each
 such row (`pending_uploads::ask_first`: only a row whose `error` is the in-flight marker,
 and only once), and again for a row it sees held by another run than when it asked. A run
-that queued earlier uploads reads its awaited rows every 500 ms
-(`pending_uploads::asked_first`) and sends its helper `first` with the request ids of the
-ones it has not asked for yet ([worker-protocol.md](worker-protocol.md)). The helper serves
+with a store, while its helper has an upload without an answer, reads its awaited rows every
+500 ms (`pending_uploads::asked_first`: the rows it claimed from earlier runs and, from
+version 9, the steps it computed and is still uploading) and sends its helper `first` with
+their store locations ([worker-protocol.md](worker-protocol.md)). It names every row
+awaited at that look; the helper moves an upload once. A run whose helper has answered
+every upload reads nothing: the task waits until an upload is queued, and a run without a
+store has no such task. The helper serves
 each such upload that no thread has started on threads of their own, 4 at a time, ahead of
-the large earlier queue and of the small-upload queue and its budget of bytes, and in
+the queues of large uploads and of the small-upload queue and its budget of bytes, and in
 addition to their limits (a process: up to 68 small uploads at once and 160 MiB of them; up
 to 10 large uploads at once); the thread
 whose turn comes later finds the request taken, so the object is uploaded once and gets one
@@ -161,17 +168,25 @@ reply. An upload that has started is not sent again, and one waiting behind anot
 to the same store location has not been sent to the helper and is not moved. The mark stays
 when another run claims the row, so the run that takes a dead holder's rows over finds them
 awaited at its first look; it goes with the row, and `RecordPending` clears it when a run
-records the location again. It is never cleared when the waiting command stops waiting: a
-row stays ahead of the others for no one. Only a run that queued earlier uploads looks, so
-a run's own step uploads are not moved (a `get -o url` that waits for one still waits behind
-the small uploads queued before it). Up to version 7 the holder was not told, and the wait
-lasted as long as its queue in front of the awaited rows.
+records the location again (the waiting command marks a row again only when another run
+holds it, so a row its holder computes again while it is awaited goes in its turn). It is
+never cleared when the waiting command stops waiting: a
+row stays ahead of the others for no one. Up to version 7 the holder was not told, and the
+wait lasted as long as its queue in front of the awaited rows; in version 8 only a run that
+had queued earlier uploads looked, and only those were moved, so a `get -o url` that waited
+for a step the holding run had computed waited behind the uploads that run had queued
+before it. A holding run of an earlier release does not move what it does not know: the
+command waits for that run's queue, as before.
 
 Conformance: `test_the_run_that_holds_a_backlog_uploads_first_what_another_command_waits_for`
 (320 rows of one run ahead of the three a command needs, each upload 2 s: the command had its
 hits after 2.7 s with 257 rows still held, and after 12.3 s with none held in version 7),
-`TestEarlierUploads::test_an_earlier_upload_asked_for_first_goes_ahead_of_the_ones_queued_before_it`,
-`transfer::tests::the_helper_is_asked_to_send_the_awaited_earlier_uploads_next`,
+`test_the_run_uploads_first_a_step_it_computed_that_another_command_waits_for` and
+`test_get_o_url_of_a_step_the_holding_run_computed_does_not_wait_for_its_backlog` (a step
+the run computed behind 320 of its own uploads, each 2 s: `get -o url` printed the link
+after 3.2 to 3.4 s with 191 rows still held, and after 10.1 s with none held in version 8),
+`TestEarlierUploads::test_an_upload_asked_for_first_goes_ahead_of_the_ones_queued_before_it`,
+`transfer::tests::the_helper_is_asked_to_send_the_awaited_uploads_next`,
 `pending_uploads::tests::a_holding_run_reads_which_of_its_uploads_a_command_waits_for`.
 
 **Settled like the run's own, if the row still is the run's.** A confirmation is handed to
@@ -367,6 +382,22 @@ a hit there. A `get -o url` without a server that gives up prints the warning en
 `...; the command goes on without them`, and exits 3 as above; with a server it computes
 the result again, as above.
 
+**A `get -o url` with a server, after the wait (version 9, #1364).** A step is recorded on
+this host when it is computed and reaches the server with its run's post, when that run
+ends. So the ledger has no answer for a step of a run that is still going, and a `get -o
+url` that had waited for that run's upload of the result it returns got no hit, computed
+the step again and uploaded a second copy to the location the run had just filled. For
+each row of a returned node the command waited for whose upload is no longer pending, this
+host's record of that step and run hash at that store location now answers where the ledger
+said `exists: false` (`Ledger::computed_here`): the command signs the object the run
+uploaded and runs no step. A row that is still pending (the wait gave up) and a pair the
+ledger was not asked about are left to the ledger. Only `get -o url` and only what it
+waited for: a result of a run still going whose upload was confirmed before the command
+started is not waited for, and the command computes it again, as any command with a server
+does. Conformance:
+`test_get_o_url_with_a_server_beside_the_run_that_computes_its_target`,
+`workers::runtime_tests::an_awaited_result_a_live_run_uploaded_is_a_hit_before_its_run_is_posted`.
+
 **Held posts and a result computed again.** A held post names the digest of the copy its run
 computed. Two rules keep it from naming a copy the store will not hold:
 
@@ -393,9 +424,10 @@ file, the store holds the earlier bytes at that location. A second machine that 
 result then gets the value in the store, exit 0, with `[barca] warning: <node>: the copy at
 <path> is not the one this result was recorded with (another run overwrote it, or it was
 changed). Using it. Recompute with --refresh <node>.` when the digest the server recorded is
-the later one. A run that waits for a step the holding run computed itself (a `get -o url`)
-still waits behind the uploads that run queued before it: only earlier uploads are moved
-("Awaited rows go next"). The small uploads of a helper with more than one process are
+the later one. An upload of a step the holding run computed itself that fails stays that
+run's until the run ends (a failed earlier upload is given back at once): a command that
+waits for it goes on waiting while that run settles other rows, and gives up when it has
+settled nothing for `transfer_timeout`. The small uploads of a helper with more than one process are
 moved by the process that has them; no test in the suite runs that path (run by hand in
 review: 3 processes, 1,700 small uploads, each uploaded once with one reply). A
 `--refresh` that reaches the server while another run on this host is sending a held post

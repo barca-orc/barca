@@ -320,6 +320,23 @@ impl Ledger {
             .cloned()
     }
 
+    /// Answer a pair the ledger said is not computed with this machine's record of it
+    /// (#1364): the result a `get -o url` returns, computed by a run alive on this machine
+    /// whose upload of it the command has just waited for. That run is posted when it ends,
+    /// so the server cannot have the result yet, and the command would compute it again and
+    /// upload a second copy to the location the run has just filled. Returns whether the
+    /// answer changed: a hit, or a pair that was not asked about, is left as it is.
+    pub fn computed_here(&self, node_id: &str, run_hash: &str, output: OutputRef) -> bool {
+        let mut answers = self.inner.answers.lock().unwrap();
+        match answers.get_mut(&(node_id.to_string(), run_hash.to_string())) {
+            Some(answer @ None) => {
+                *answer = Some(output);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Once per command: print which server this command uses, check that it is one this
     /// machine can share results with, and (unless `retry` is false, as for a dry run, which
     /// writes nothing) post again the runs this machine could not post before.

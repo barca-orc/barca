@@ -638,8 +638,11 @@ fn transfer_request_wire_shapes() {
     );
     // The uploads a command waits for (#1364), by the ids of their `put`s.
     assert_eq!(
-        serde_json::to_value(TransferRequest::First { ids: vec![9, 4] }).unwrap(),
-        serde_json::json!({"type": "first", "ids": [9, 4]})
+        serde_json::to_value(TransferRequest::First {
+            remotes: vec!["s/b/h.json".to_string(), "s/a/h.json".to_string()]
+        })
+        .unwrap(),
+        serde_json::json!({"type": "first", "remotes": ["s/b/h.json", "s/a/h.json"]})
     );
     let get = TransferRequest::Get {
         id: 8,

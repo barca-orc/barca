@@ -197,6 +197,8 @@ struct Request {
 /// ([`TransferClient::upload_progress_reader`]).
 #[derive(Debug, Default)]
 struct UploadTally {
+    /// Uploads queued since the helper started.
+    queued: AtomicU64,
     answered: AtomicU64,
     /// Bytes of the confirmed ones.
     bytes: AtomicU64,

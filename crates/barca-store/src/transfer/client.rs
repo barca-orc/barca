@@ -53,37 +53,66 @@ pub struct TransferClient {
     /// In-flight fetches keyed by local mirror path, so an artifact consumed
     /// by several steps is downloaded once.
     pub(super) fetches: HashMap<PathBuf, Pending>,
-    /// Store location -> the request id of its upload, for the uploads earlier runs left
-    /// pending ([`Self::upload_earlier`]), until [`Self::earlier_first`] takes them.
-    pub(super) earlier_ids: HashMap<String, u64>,
+    /// Wakes the holder of [`Self::upload_first`] when an upload is queued, and when this
+    /// client is dropped. After `req_tx`: fields are dropped in this order, so the holder
+    /// that wakes then finds the client gone.
+    pub(super) wake: WakeOnDrop,
 }
 
-/// Asks the helper to send some of the uploads earlier runs left pending next
-/// ([`TransferClient::earlier_first`], #1364). It does not keep the helper alive.
+/// Wakes the task that waits in [`UploadFirst::unanswered`] when the client is dropped.
+#[derive(Default)]
+pub(super) struct WakeOnDrop(Arc<tokio::sync::Notify>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+/// Asks the helper to send some of the uploads it has queued next
+/// ([`TransferClient::upload_first`], #1364). It does not keep the helper alive.
 pub struct UploadFirst {
     req_tx: mpsc::WeakUnboundedSender<Request>,
-    ids: HashMap<String, u64>,
+    tally: Arc<UploadTally>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl UploadFirst {
-    /// Ask for the uploads to the store locations `stores` next: ahead of the earlier
-    /// uploads queued before them, not of an upload that has started. One this run did not
-    /// queue as an earlier upload is skipped. Returns false when the helper is gone.
+    /// Wait until an upload of this run has no answer from the helper yet: true then, and
+    /// at once while there is one. False when the client is gone. A run with nothing to
+    /// upload waits here and reads nothing.
+    pub async fn unanswered(&self) -> bool {
+        loop {
+            if self.req_tx.upgrade().is_none() {
+                return false;
+            }
+            if self.tally.queued.load(Ordering::Relaxed)
+                > self.tally.answered.load(Ordering::Relaxed)
+            {
+                return true;
+            }
+            // An upload queued, or the client dropped, since the looks above left a permit.
+            self.wake.notified().await;
+        }
+    }
+
+    /// Ask for the uploads to the store locations `stores` next: ahead of the uploads
+    /// queued before them, not of an upload that has started. One the helper does not have
+    /// queued is left as it is, so asking again for the same one changes nothing. Returns
+    /// false when the helper is gone.
     pub fn ask(&self, stores: &[String]) -> bool {
         let Some(req_tx) = self.req_tx.upgrade() else {
             return false;
         };
-        let ids: Vec<u64> = stores
-            .iter()
-            .filter_map(|at| self.ids.get(at).copied())
-            .collect();
-        if ids.is_empty() {
+        if stores.is_empty() {
             return !req_tx.is_closed();
         }
         let (reply, _) = oneshot::channel();
         req_tx
             .send(Request {
-                frame: TransferRequest::First { ids },
+                frame: TransferRequest::First {
+                    remotes: stores.to_vec(),
+                },
                 reply,
                 uploaded: None,
                 failed: None,
@@ -136,20 +165,18 @@ impl TransferClient {
             uploads: VecDeque::new(),
             settled: Vec::new(),
             fetches: HashMap::new(),
-            earlier_ids: HashMap::new(),
+            wake: WakeOnDrop::default(),
         }
     }
 
-    /// The handle that asks the helper to send some of the earlier uploads queued so far
-    /// ([`Self::upload_earlier`]) next; `None` when there is none.
-    pub fn earlier_first(&mut self) -> Option<UploadFirst> {
-        if self.earlier_ids.is_empty() {
-            return None;
-        }
-        Some(UploadFirst {
+    /// The handle that asks the helper to send next some of the uploads it has queued, the
+    /// run's own and the ones earlier runs left pending, and that knows when there are any.
+    pub fn upload_first(&self) -> UploadFirst {
+        UploadFirst {
             req_tx: self.req_tx.downgrade(),
-            ids: std::mem::take(&mut self.earlier_ids),
-        })
+            tally: self.tally.clone(),
+            wake: self.wake.0.clone(),
+        }
     }
 
     /// Whether the helper process was started (a deferred client's starts on its first request).
@@ -330,9 +357,8 @@ impl TransferClient {
             failed,
             tally,
         );
-        if earlier {
-            self.earlier_ids.insert(store.clone(), self.next_id);
-        }
+        self.tally.queued.fetch_add(1, Ordering::Relaxed);
+        self.wake.0.notify_one();
         self.uploads.push_back(Pending {
             key: key.to_string(),
             store: store.clone(),

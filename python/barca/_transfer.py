@@ -15,11 +15,12 @@ reply carries the request id.
        waits in a queue of its own (`_earlier_concurrency`), so it is never in front of a
        fetch or an upload of the run that started this helper; a small one goes with the
        other small uploads, in the order it arrived.
-  → {"type": "first", "ids": [id, ...]}         send these "earlier" puts next (#1364)
+  → {"type": "first", "remotes": [remote, ...]} send the puts to these locations next (#1364)
        A command on this machine waits for them: each one no thread has started is sent
        now, ahead of the puts queued before it, by threads of their own (`_FIRST_CONCURRENCY`
-       at a time). One that has started, has its reply or is not known is left as it is.
-       No reply of its own: each put still gets exactly one.
+       at a time), whether the run computed it or an earlier run left it. One that has
+       started, has its reply or is not known is left as it is. No reply of its own: each
+       put still gets exactly one.
   → {"type": "get", "id", "remote", "local"}    download remote → local (atomic)
        optional "sha256": the hash recorded for the artifact. A local copy with that hash
        is kept as it is; any other is replaced by the store's copy.
@@ -79,7 +80,7 @@ _SMALL_CONCURRENCY = 64
 _SMALL_BYTES = 8 * 1024 * 1024
 _SMALL_BUDGET = 16 * _SMALL_BYTES
 # Uploads sent ahead of their turn (`first`) at once. They wait for neither the small
-# uploads' budget of bytes nor the queue of large earlier uploads.
+# uploads' budget of bytes nor the queues of large uploads.
 _FIRST_CONCURRENCY = 4
 # How many processes may share the small uploads (`_Lanes`), this one included.
 _MAX_PROCESSES = 4
@@ -200,7 +201,7 @@ def _transfer(msg: dict, observer=None) -> dict:
 
 def _handle(msg: dict, requests: _Requests, retries: int, backoff: float, observer=None) -> None:
     req_id = msg["id"]
-    if not requests.take(req_id):
+    if not requests.take(msg):
         return  # served ahead of its turn (`first`), or resolved already
     attempt = 0
     while True:
@@ -325,7 +326,7 @@ def serve(
     small = ThreadPoolExecutor(
         max_workers=_SMALL_CONCURRENCY, thread_name_prefix="barca-xfer-small"
     )
-    # Earlier uploads a command waits for (`first`): ahead of the others, whatever their size.
+    # Uploads a command waits for (`first`): ahead of the others, whatever their size.
     first = ThreadPoolExecutor(
         max_workers=_FIRST_CONCURRENCY, thread_name_prefix="barca-xfer-first"
     )
@@ -348,8 +349,8 @@ def serve(
             if kind == "first":
                 # The thread whose turn it is finds the request taken and leaves it. A put
                 # another process has (`_Lanes`) is that process's to move.
-                for req_id in msg.get("ids", ()):
-                    queued = requests.ahead(req_id)
+                for remote in msg.get("remotes", ()):
+                    queued = requests.ahead(remote)
                     if queued is not None:
                         first.submit(_handle, queued, requests, retries, backoff, observer)
                 lanes.tell(msg)
@@ -357,15 +358,13 @@ def serve(
             if kind in ("put", "get", "probe", "stat"):
                 requests.accept(msg["id"])
                 size = _small_size(msg.get("local")) if kind == "put" else None
-                left_earlier = kind == "put" and msg.get("earlier")
                 if size is None:
-                    if left_earlier:
+                    if kind == "put":
                         requests.movable(msg)
-                    queue = earlier if left_earlier else pool
+                    queue = earlier if kind == "put" and msg.get("earlier") else pool
                     queue.submit(_handle, msg, requests, retries, backoff, observer)
                 elif not lanes.take(msg, size):
-                    if left_earlier:
-                        requests.movable(msg)
+                    requests.movable(msg)
                     small.submit(
                         _served_here, lanes, budget, size, msg, requests, retries, backoff, observer
                     )

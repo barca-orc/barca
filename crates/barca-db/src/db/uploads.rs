@@ -208,41 +208,29 @@ pub(crate) async fn ask_first(
     .await
 }
 
-/// The uploads `run` holds (`in_flight`) on `host`: how many, and the store locations of
-/// the ones a command waits for ([`ask_first`]).
+/// The store locations of the uploads `run` holds (`in_flight`) on `host` that a command
+/// waits for ([`ask_first`]), the longest awaited first.
 pub(crate) async fn asked_first(
     conn: &Connection,
     run: &str,
     in_flight: &str,
     host: &str,
-) -> Result<(u64, Vec<String>), libsql::Error> {
-    let held = [
-        Value::Text(run.to_string()),
-        Value::Text(in_flight.to_string()),
-        Value::Text(host.to_string()),
-    ];
-    let mut rows = conn
-        .query(
-            "SELECT count(*) FROM pending_uploads WHERE run_id = ?1 AND error = ?2 AND host = ?3",
-            held.clone(),
-        )
-        .await?;
-    let count = match rows.next().await? {
-        Some(row) => row.get::<u64>(0)?,
-        None => 0,
-    };
-    while rows.next().await?.is_some() {}
+) -> Result<Vec<String>, libsql::Error> {
     let mut rows = conn
         .query(
             "SELECT store_path FROM pending_uploads \
              WHERE run_id = ?1 AND error = ?2 AND host = ?3 AND awaited_at IS NOT NULL \
              ORDER BY awaited_at, created_at, node_id",
-            held,
+            [
+                Value::Text(run.to_string()),
+                Value::Text(in_flight.to_string()),
+                Value::Text(host.to_string()),
+            ],
         )
         .await?;
     let mut awaited = Vec::new();
     while let Some(row) = rows.next().await? {
         awaited.push(row.get::<String>(0)?);
     }
-    Ok((count, awaited))
+    Ok(awaited)
 }

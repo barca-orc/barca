@@ -421,7 +421,9 @@ this run needs, held by run <id> on this machine, which has 4 left to upload`, a
 are then hits; it does not compute them again. That holds for commands started at the same
 moment: one takes the results and the others wait for it. That run uploads the awaited
 results next, ahead of the rest of its backlog, so the wait lasts about as long as their own
-uploads. The command takes a result over
+uploads. A `get -o url` waits the same way for a result that run computed itself and is
+still uploading, and then signs it from this machine's record: the server has that result
+only when that run ends, and the command does not compute it again. The command takes a result over
 when that run's upload of it fails or that run dies, and stops waiting when that run has
 settled nothing for `transfer_timeout` (`barca docs remote`, "When an upload fails after the
 steps succeeded").

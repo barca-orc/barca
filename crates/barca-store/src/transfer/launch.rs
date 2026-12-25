@@ -106,7 +106,7 @@ impl Launching {
             uploads: VecDeque::new(),
             settled: Vec::new(),
             fetches: HashMap::new(),
-            earlier_ids: HashMap::new(),
+            wake: super::client::WakeOnDrop::default(),
         })
     }
 

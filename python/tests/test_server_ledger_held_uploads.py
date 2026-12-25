@@ -744,3 +744,60 @@ def test_the_run_that_holds_a_backlog_uploads_first_what_another_command_waits_f
     assert left > BACKLOG // 2, f"Y waited {waited:.1f}s, for all but {left} of X's uploads"
     assert pending_count(team.a) == 0
     assert unsynced(team.a) == []
+
+
+OWN_BACKLOG_PIPELINE = (
+    BACKLOG_PIPELINE
+    + """
+
+@asset()
+def late() -> dict:
+    time.sleep(3)
+    return {"n": 7}
+"""
+)
+
+
+def test_the_run_uploads_first_a_step_it_computed_that_another_command_waits_for(team):
+    """Run X computes a backlog of results and `late`, whose upload is queued behind
+    theirs; the store is slow, so the backlog lasts. Command Y refreshes `late`: it must
+    not upload beside X's copy, so it waits for X's upload of it. X moved only the uploads
+    it took from earlier runs (#1364), and Y waited for the whole backlog; X now sends the
+    step Y waits for next, whichever run computed it, and Y goes on while most of the
+    backlog is still to upload."""
+    for root in (team.server_root, team.a, team.b):
+        with (root / "pipeline.py").open("a") as f:
+            f.write(OWN_BACKLOG_PIPELINE)
+    slow = {
+        "PYTHONPATH": HOLD_SHIM + os.pathsep + os.environ.get("PYTHONPATH", ""),
+        "BARCA_TEST_SLOW_PUT": "2",
+    }
+    x = Started(team, "x", "get", "archive", "late", "--json", **slow)
+    y = None
+    try:
+        wait_until(
+            lambda: (team.a / ".barca" / "metadata.db").exists() and "late" in upload_rows(team.a),
+            "run X to compute `late` and queue its upload",
+            proc=x.proc,
+        )
+        y = Started(team, "y", "get", "late", "--refresh", "late", "-o", "value", "--json")
+        wait_until(
+            lambda: "waiting for pending uploads" in y.stderr or y.proc.poll() is not None,
+            "command Y to wait for run X",
+        )
+        wait_until(lambda: "late" not in upload_rows(team.a), "X to upload `late`", proc=x.proc)
+        left = pending_count(team.a)
+        y_code, y_out = y.finish()
+        x_code, _ = x.finish()
+    finally:
+        for started in (x, y):
+            if started is not None and started.proc.poll() is None:
+                started.proc.kill()
+    assert (x_code, y_code) == (0, 0), x.stderr + y.stderr
+    assert "waiting for pending uploads" in y.stderr, y.stderr
+    assert "no longer waiting for" not in y.stderr, y.stderr
+    # 64 small uploads go at once, each 2 s: the backlog alone is 10 s of uploads.
+    assert left > BACKLOG // 2, f"X uploaded `late` with {left} of its uploads left"
+    assert computed(json.loads(y_out)) == {"pipeline.py:late"}, y.stderr
+    assert pending_count(team.a) == 0
+    assert unsynced(team.a) == []
