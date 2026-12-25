@@ -355,11 +355,19 @@ impl Coordinator<ItemSpec> {
                         // key, run in the same phase as its consumer key).
                         let in_phase = node_to_item.contains_key(&aligned_id)
                             || self.by_display.contains_key(&aligned_id);
+                        // An empty list says the upstream has no key at all. It is not taken
+                        // for an upstream this coordinator holds under its own id: that one
+                        // has a result, read at dispatch.
+                        let held = node_to_item.contains_key(upstream_id)
+                            || self.by_display.contains_key(upstream_id);
                         if let Some(pi) = provided.get(&aligned_id).or_else(|| {
                             if in_phase {
                                 None
                             } else {
-                                provided.get(upstream_id)
+                                provided.get(upstream_id).filter(|pi| {
+                                    !held
+                                        || !matches!(pi, barca_compile::dispatch::ProvidedInput::Collected(orefs) if orefs.is_empty())
+                                })
                             }
                         }) {
                             match pi {

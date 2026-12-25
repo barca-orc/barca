@@ -32,6 +32,12 @@ pub(crate) fn work_of<'a>(
             && !artifact.path.is_empty()
         {
             inputs.push((param.as_str(), Input::Artifact(artifact.path.as_str())));
+        } else if param.starts_with('_') {
+            // An ordering-only input is never loaded, and its parameter is `None`: it is
+            // named with no artifact, so that the function is still called with it. A key of
+            // a partitioned step was called without it (`TypeError: ... missing 1 required
+            // positional argument: '_v'`) when its upstream had no artifact under that id.
+            inputs.push((param.as_str(), Input::Artifact("")));
         }
     }
 
@@ -65,15 +71,19 @@ pub(crate) fn work_of<'a>(
     }
 
     // A key of a batched call (RFC-0013): which inputs come from the same key of a partitioned
-    // upstream, so the call passes them as a dict of key to value (or a lazy table).
+    // upstream, so the call passes them as a dict of key to value (or a lazy table). Also the
+    // inputs the node reads key for key, when this key is one the upstream does not have: the
+    // shape of the argument is the node's, not the key's.
     let aligned = coord.takes_keys(item.id).then(|| {
         let mut a: Vec<&str> = spec
             .upstream_inputs
             .iter()
             .filter(|(p, id)| !p.starts_with('_') && id.contains('['))
             .map(|(p, _)| p.as_str())
+            .chain(coord.reads_by_key(item.id).iter().map(String::as_str))
             .collect();
         a.sort();
+        a.dedup();
         a
     });
 
@@ -113,7 +123,8 @@ pub(crate) fn work_of<'a>(
 /// no output of the upstream in this coordinator. Every data input of a step is one of these
 /// by the time the step is ready, so one that is none of them is barca's mistake, and the
 /// step's function would be called without the argument (#170, #189, #331, #1386). An
-/// underscore-prefixed parameter only orders the step and is passed `None`.
+/// underscore-prefixed parameter only orders the step: nothing is loaded for it, and
+/// [`work_of`] names it with no artifact so that the worker passes `None`.
 pub(crate) fn unresolved_input<'a>(
     item: &'a Item,
     coord: &Coordinator,

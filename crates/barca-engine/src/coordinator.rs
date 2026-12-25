@@ -478,6 +478,9 @@ pub struct Coordinator<W = ItemSpec> {
     /// The nodes (base ids) that declare `batch=`: their function takes a list of keys, so
     /// every key of one that is loaded is in a call, whether or not one was assigned to it.
     batched: HashSet<String>,
+    /// For each batched node (base id), the parameters it reads key for key from an upstream
+    /// partitioned on its own dimensions ([`Self::read_by_key`]).
+    by_key: HashMap<String, Vec<String>>,
     /// The calls made at load for keys of a batched node that were assigned none, as (the
     /// call's id, the key's display id): the planner's calls are the rule, these the gap.
     unassigned: Vec<(String, String)>,
@@ -672,6 +675,7 @@ impl<W: Schedulable> Coordinator<W> {
             sort_by: HashMap::new(),
             call_assign: HashMap::new(),
             batched: HashSet::new(),
+            by_key: HashMap::new(),
             unassigned: Vec::new(),
             next_unassigned: 0,
             unsettled_calls: Vec::new(),
@@ -810,6 +814,22 @@ impl<W: Schedulable> Coordinator<W> {
     /// Whether `id`'s node declares `extra_keys="drop"`.
     pub(crate) fn drops_extra_keys(&self, id: ItemId) -> bool {
         self.drop_extra.contains(self.items[&id].step_id.base_id())
+    }
+
+    /// The parameters each batched node of this phase (base id) reads key for key: its inputs
+    /// from an upstream partitioned on the same dimensions. A call passes such an input as a
+    /// dict of key to value whatever its keys read, so that the shape does not depend on
+    /// which keys a call holds: a key the upstream does not have is there with the list of
+    /// every key's value (#1386).
+    pub fn read_by_key(&mut self, nodes: HashMap<String, Vec<String>>) {
+        self.by_key.extend(nodes);
+    }
+
+    /// The parameters `id`'s node reads key for key ([`Self::read_by_key`]).
+    pub(crate) fn reads_by_key(&self, id: ItemId) -> &[String] {
+        self.by_key
+            .get(self.items[&id].step_id.base_id())
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The nodes of this phase that declare the columns a returned table's rows are sorted

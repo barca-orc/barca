@@ -599,18 +599,30 @@ fn build_phases(
                     // partitioned node's partition count to determine chunk size.
                     let total_pks = partitioned[0].partition_count();
                     let chunk_size = total_pks.div_ceil(config.pool_size);
+                    let chunks = total_pks.div_ceil(chunk_size);
 
-                    for chunk_start in (0..total_pks).step_by(chunk_size) {
+                    for (chunk, chunk_start) in (0..total_pks).step_by(chunk_size).enumerate() {
                         let chunk_end = chunk_start.saturating_add(chunk_size).min(total_pks);
                         let mut chain_chunk: Vec<StreamStep> = Vec::new();
                         for step in &steps {
-                            if step.partition_count() == 0 {
+                            let count = step.partition_count();
+                            if count == 0 {
                                 // Unpartitioned steps in a mixed chain run in every chunk.
                                 chain_chunk.push(step.clone());
-                            } else if step.partition_count() == total_pks {
+                            } else if count == total_pks {
                                 chain_chunk.push(partition_chunk(step, chunk_start..chunk_end));
                             } else {
-                                chain_chunk.push(step.clone());
+                                // Another number of keys than the first partitioned node (its
+                                // upstream lacks some of its keys, or it has more dimensions):
+                                // its keys are cut into the same number of chunks, each key in
+                                // one. Copying the whole step into every chunk planned each
+                                // key once per chunk (#1391, #1386).
+                                let size = count.div_ceil(chunks);
+                                let start = chunk.saturating_mul(size).min(count);
+                                let end = start.saturating_add(size).min(count);
+                                if start < end {
+                                    chain_chunk.push(partition_chunk(step, start..end));
+                                }
                             }
                         }
                         work_units.push(chain_chunk);

@@ -117,23 +117,34 @@ def summary(all_sales: list[dict]) -> dict:
   `collect(first)`. Such a key starts once every key of `first` is over, and its run hash
   covers every key of `first`: adding a key to `first` re-runs `q` and leaves `a` cached. The
   list and the run hash are the same whether `first` ran in this run or was cached, and
-  whatever the pool size. (Up to 0.63.9 a key the upstream lacks could be called without the
-  argument, `TypeError: second() missing 1 required positional argument`, depending on the
-  pool size and on which step ended first; and with the upstream already cached it was
-  handed only the keys the reader also has, under another run hash. #1386.) Two limits:
-  - With `--partition` a key the upstream lacks is not computed as a full run computes it.
-    Selected alone (`--partition k=q`) the run ends with exit 3 (`the keys of
+  whatever the pool size. When `first` has no key at all (its `partitions_from` source returned
+  none) the list is empty: every key of `second` is called with `[]`, also when the parameter
+  has a default, and re-runs when `first` gains a key.
+  - **Results from 0.63.9 and earlier are not replaced.** Up to 0.63.9 a key the upstream
+    lacks could be called without the argument (`TypeError: second() missing 1 required
+    positional argument`, depending on the pool size and on which step ended first), and with
+    the upstream already cached it was handed only the keys the reader also has. A result
+    computed from those keys is still served from cache after the upgrade, until the upstream
+    changes: nothing is invalidated. Run `barca get second pipeline.py --refresh second` once
+    for each step that has keys its upstream lacks (#1386).
+  - With `batch=` the input is a dict of the call's keys, as for any input read key for key
+    (`barca docs batched-partitions`): a key the upstream has with its value, a key it lacks
+    with the list. A lazy table annotation (`duckdb.DuckDBPyRelation`, `polars.LazyFrame`,
+    `pyarrow.dataset.Dataset`) has one artifact per key and cannot hold a list: a call with
+    such a key fails naming it.
+  - Limit: with `--partition` a key the upstream lacks is not computed as a full run computes
+    it. Selected alone (`--partition k=q`) the run ends with exit 3 (`the keys of
     pipeline.py:second were never prepared to run`); selected with keys the upstream has
-    (`--partition k=q,a`) it is called with only the selected keys of the upstream, under a
-    run hash of its own, also when a full run has cached it. Compute such keys without
-    `--partition`.
-  - When the upstream has no key at all (its `partitions_from` source returned none), the
-    reader's keys are not called with an empty list: the run ends with exit 3 (`internal
-    error: step ... has no value for its input`).
-- A step is never called without one of its `inputs=`: if barca has no value to pass for one
+    (`--partition k=q,a`) it is called with only the selected keys of the upstream (`["a!"]`),
+    under a run hash of its own, also when a full run has cached it. Compute such keys without
+    `--partition` (#1403).
+- A step is never called without one of its `inputs=`. A parameter whose name starts with
+  `_` only orders the step: nothing is loaded for it and the function is called with `None`
+  (up to 0.63.9 a key of a partitioned step was called without it, `TypeError: ... missing 1
+  required positional argument: '_name'`). For any other input, if barca has no value to pass
   when the step is about to start, the run ends with exit 3 and `internal error: step '<id>'
   has no value for its input '<parameter>' (from '<upstream id>')`, which is a bug in barca
-  to report, not a problem in the step.
+  to report, not a problem in the step. No documented case ends this way.
 - Each key has an artifact file of its own, under the asset's directory:
   `.barca/artifacts/pipeline.py--sales/<hh>/<run_hash>.json`, where the run hash covers the key
   (`barca docs layout`). `barca plan` lists one step

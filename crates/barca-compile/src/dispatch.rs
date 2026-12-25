@@ -568,14 +568,14 @@ pub fn provided_from<R: OutputReader>(
                 if provided.contains_key(upstream_id) {
                     continue;
                 }
+                // A node with no key at all (its `partitions_from` source returned none) is an
+                // empty list: to an unpartitioned reader, and to each key of a partitioned
+                // one, none of which it has (#1386). The upstream is over by now (it is
+                // neither in this phase nor running), so no output means no key.
                 let collected = outputs.collected(upstream_id)?;
-                // An unpartitioned reader of a node with no key at all (its `partitions_from`
-                // source returned none) gets an empty list.
-                if !collected.is_empty() || step.partition_keys.is_empty() && suffix.is_empty() {
-                    provided
-                        .entry(upstream_id.clone())
-                        .or_insert(ProvidedInput::Collected(collected.into()));
-                }
+                provided
+                    .entry(upstream_id.clone())
+                    .or_insert(ProvidedInput::Collected(collected.into()));
             }
         }
     }

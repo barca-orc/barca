@@ -253,6 +253,54 @@ def _keyed_value(path: str, key: str) -> Any:
     return value
 
 
+def _keyed_argument(
+    param: str, frame_type: str | None, steps: list[Step], batch: _batch.Keys, lru: _ArtifactLRU
+) -> Any:
+    """What a batched call passes for `param`, an input its node reads key for key: a dict of
+    the call's keys to each key's value, or one lazy table over the keys' artifacts.
+
+    A key the upstream does not have reads every key's value of it (#1386): in the dict it is
+    there with that list, each key with a list of its own. A lazy table has one artifact per
+    key and no place for a list, so such a key is an error naming it.
+    """
+    values: list[Any] = []
+    for text, st in zip(batch.texts, steps, strict=True):
+        value = (st.get("inputs") or {}).get(param)
+        if not value:
+            raise FileNotFoundError(
+                f"Input artifact for parameter '{param}' of {text} was not produced"
+            )
+        values.append(value)
+    whole = [isinstance(value, dict) and bool(value.get("_collected")) for value in values]
+    from barca import _batch
+
+    if frame_type in _batch.LAZY_TYPES:
+        if any(whole):
+            lacking = [text for text, is_whole in zip(batch.texts, whole, strict=True) if is_whole]
+            raise TypeError(
+                f"parameter '{param}' is one lazy table over the call's keys ({frame_type}), "
+                f"but the upstream has no key {', '.join(lacking)}: such a key reads every "
+                f"key's value, which a table of one artifact per key cannot hold. Annotate "
+                f"'{param}' as dict[str, T], or give the step only keys its upstream has"
+            )
+        return _batch.lazy_table(param, frame_type, batch.dims, batch.keys, values, batch.texts)
+    out: dict[Any, Any] = {}
+    # The list a key the upstream lacks reads is the same for each: loaded once.
+    lists: dict[tuple[str, ...], list[Any]] = {}
+    for key, value, is_whole in zip(batch.keys, values, whole, strict=True):
+        if is_whole:
+            artifacts = value.get("artifacts", [])
+            which = tuple(a["path"] for a in artifacts)
+            if which not in lists:
+                lists[which] = _load_collected_artifacts(
+                    artifacts, lru, param=param, frame_type=frame_type
+                )
+            out[key] = list(lists[which])
+        else:
+            out[key] = lru.read(value, frame_type=frame_type)
+    return out
+
+
 def _resolve_inputs(
     fn: Callable[..., Any], steps: list[Step], lru: _ArtifactLRU, batch: _batch.Keys | None = None
 ) -> dict[str, Any]:
@@ -260,9 +308,9 @@ def _resolve_inputs(
 
     For one step (`batch` is None) each input is that step's value. For the keys of one
     batched call, each partition dimension is the list of the call's keys, an `aligned_inputs`
-    upstream is a dict of key to value (or one lazy table), a keyed source a dict of key to
-    value, and any other input the whole value, once (from the first key, as every key shares
-    it).
+    upstream is a dict of key to value (or one lazy table, `_keyed_argument`), a keyed source
+    a dict of key to value, and any other input the whole value, once (from the first key, as
+    every key shares it).
 
     Inputs come in three shapes: an artifact path; `{"_collected": true, "artifacts": [...]}`,
     a collect() fan-in, loaded concurrently (`_load_collected_artifacts`); and `{"_keyed": true,
@@ -292,11 +340,6 @@ def _resolve_inputs(
         if param.startswith("_"):
             kwargs[param] = None
             continue
-        if isinstance(value, dict) and value.get("_collected"):
-            kwargs[param] = _load_collected_artifacts(
-                value.get("artifacts", []), lru, param=param, frame_type=frame_type
-            )
-            continue
         if isinstance(value, dict) and value.get("_keyed"):
             if _accepts(fn, param):
                 if batch is None:
@@ -307,34 +350,21 @@ def _resolve_inputs(
                         for k, st in zip(batch.keys, steps, strict=True)
                     }
             continue
-        if batch is None or param not in aligned:
-            if value:
-                try:
-                    kwargs[param] = lru.read(value, frame_type=frame_type)
-                except FileNotFoundError:
-                    raise FileNotFoundError(
-                        f"Input artifact for parameter '{param}' not found: {value}"
-                    ) from None
+        if batch is not None and param in aligned:
+            kwargs[param] = _keyed_argument(param, frame_type, steps, batch, lru)
             continue
-        paths: list[str] = []
-        for text, st in zip(batch.texts, steps, strict=True):
-            path = (st.get("inputs") or {}).get(param)
-            if not path:
-                raise FileNotFoundError(
-                    f"Input artifact for parameter '{param}' of {text} was not produced"
-                )
-            paths.append(path)
-        from barca import _batch
-
-        if frame_type in _batch.LAZY_TYPES:
-            kwargs[param] = _batch.lazy_table(
-                param, frame_type, batch.dims, batch.keys, paths, batch.texts
+        if isinstance(value, dict) and value.get("_collected"):
+            kwargs[param] = _load_collected_artifacts(
+                value.get("artifacts", []), lru, param=param, frame_type=frame_type
             )
-        else:
-            kwargs[param] = {
-                k: lru.read(path, frame_type=frame_type)
-                for k, path in zip(batch.keys, paths, strict=True)
-            }
+            continue
+        if value:
+            try:
+                kwargs[param] = lru.read(value, frame_type=frame_type)
+            except FileNotFoundError:
+                raise FileNotFoundError(
+                    f"Input artifact for parameter '{param}' not found: {value}"
+                ) from None
     return kwargs
 
 

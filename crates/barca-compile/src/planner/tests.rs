@@ -1671,3 +1671,67 @@ fn a_selected_static_product_is_planned_without_materializing_either_domain() {
     assert!(steps[0].partition_keys.is_empty());
     assert!(steps[0].keyed.order.is_none());
 }
+
+/// A step with another number of keys than the first partitioned step of its chain has each
+/// key in one chunk. It was copied whole into every chunk of that step's keys, so each key
+/// was planned once per chunk: run again by each worker, counted that often by a dry run,
+/// and, batched, a panic where its keys were prepared (#1391, #1386).
+#[test]
+fn a_step_with_another_key_count_than_its_chain_is_planned_once_per_key() {
+    let cases = [
+        // An upstream that lacks some of the reader's keys.
+        (
+            "\"a\", \"b\", \"c\"",
+            "{\"k\": partitions([\"q\", \"a\", \"b\", \"y\"])}",
+            "k: str",
+            4,
+        ),
+        // A reader on another dimension.
+        (
+            "\"a\", \"b\", \"c\", \"d\", \"e\", \"f\"",
+            "{\"j\": partitions([\"z\", \"a\", \"q\"])}",
+            "j: str",
+            3,
+        ),
+        // A reader with one more dimension.
+        (
+            "\"a\", \"b\", \"c\"",
+            "{\"k\": partitions([\"a\", \"b\", \"c\"]), \"day\": partitions([\"mon\", \"tue\"])}",
+            "k: str, day: str",
+            6,
+        ),
+    ];
+    for (up_keys, partitions, params, expected) in cases {
+        let source = format!(
+            "@asset(partitions={{\"k\": partitions([{up_keys}])}})\n\
+             def up(k: str) -> str:\n    return k\n\n\n\
+             @asset(inputs={{\"value\": up}}, partitions={partitions})\n\
+             def down({params}, value) -> str:\n    return \"\"\n"
+        );
+        let nodes = barca_python::parse::extract_nodes(&source, "t.py").unwrap();
+        let dag = barca_python::link::build(&nodes).unwrap();
+        for pool_size in 1..=9usize {
+            let config = ResourceConfig {
+                pool_size,
+                concurrency_groups: HashMap::new(),
+            };
+            let plan = plan_from_dag(&dag, &config);
+            let mut keys: Vec<String> = plan
+                .phases
+                .iter()
+                .flat_map(|phase| &phase.streams)
+                .flat_map(|stream| &stream.steps)
+                .filter(|step| step.step_id.base_id() == "t.py:down")
+                .flat_map(|step| step.partition_keys.iter().map(|key| key.suffix()))
+                .collect();
+            let planned = keys.len();
+            keys.sort();
+            keys.dedup();
+            assert_eq!(
+                (planned, keys.len()),
+                (expected, expected),
+                "{partitions} at pool size {pool_size}"
+            );
+        }
+    }
+}

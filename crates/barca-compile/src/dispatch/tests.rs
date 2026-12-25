@@ -284,6 +284,17 @@ fn a_key_with_no_aligned_upstream_key_reads_the_whole_result_at_every_pool_size(
     };
     let running = HashSet::from(["f:first".to_string()]);
     assert!(!build_provided_inputs_beside(&beside, &all_outputs, &running).contains_key("f:first"));
+
+    // An upstream that is over with no key at all: every key reads every value, an empty
+    // list, as an unpartitioned reader does. Not nothing, which left the step without its
+    // argument (or, with the check that stops such a call, ended the run).
+    match build_provided_inputs(&beside, &HashMap::new()).get("f:first") {
+        Some(ProvidedInput::Collected(orefs)) => assert!(orefs.is_empty()),
+        other => panic!("expected an empty list, got {other:?}"),
+    }
+    assert!(
+        !build_provided_inputs_beside(&beside, &HashMap::new(), &running).contains_key("f:first")
+    );
 }
 
 #[test]

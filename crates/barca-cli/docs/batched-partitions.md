@@ -107,8 +107,8 @@ Each input reads by where it comes from:
 
 | Input | Annotation | The function receives |
 |---|---|---|
-| partitioned upstream, same dimension | `dict[str, T]` or none | key to that key's value |
-| partitioned upstream, same dimension | `duckdb.DuckDBPyRelation`, `polars.LazyFrame`, `pyarrow.dataset.Dataset` | one lazy table over the call's keys' artifacts, with the dimension as a column; Dataset files are fetched locally before the call, while DuckDB and Polars parquet readers use Barca’s filesystem for remote-only inputs |
+| partitioned upstream, same dimension | `dict[str, T]` or none | key to that key's value; for a key the upstream does not have, the list of every key's value (`barca docs partitions`) |
+| partitioned upstream, same dimension | `duckdb.DuckDBPyRelation`, `polars.LazyFrame`, `pyarrow.dataset.Dataset` | one lazy table over the call's keys' artifacts, with the dimension as a column; a call with a key the upstream does not have fails naming the key; Dataset files are fetched locally before the call, while DuckDB and Polars parquet readers use Barca’s filesystem for remote-only inputs |
 | keyed source (a dict-returning `partitions_from` source) | none, or a dict | key to that key's value |
 | unpartitioned upstream, `collect(...)` | as usual | the whole value, once per call |
 
