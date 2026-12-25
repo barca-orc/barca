@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Documentation
+
+- `barca docs backup` says what a backup in the store without its sidecar is (an upload killed between the database and the sidecar): listed with no digest, a whole copy still restores with `--from` after the usual check, changed pages are refused. The test that kills a backup at each point expected every such backup to be refused and failed when the kill landed there (#1383).
+
 ## 0.63.9 (2026-12-24)
 
 ### Bug Fixes
