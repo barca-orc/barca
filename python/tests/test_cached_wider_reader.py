@@ -8,14 +8,13 @@ run stopped with "upstream 'pipeline.py:base' has no registered expanded steps" 
 every pool size and on every later run of the project."""
 
 import json
-import os
 import subprocess
 from collections import Counter
 from pathlib import Path
 
 import pytest
 
-from .helpers import RUN
+from .helpers import RUN, clean_env
 from .helpers import barca as run_barca
 
 POOLS = [1, 2, 3, 8]
@@ -76,14 +75,7 @@ def make(root: Path, source: str) -> Path:
 
 
 def run(project: Path, pool: int, *args: str) -> subprocess.CompletedProcess:
-    env = {
-        **os.environ,
-        "BARCA_REMOTE": "off",
-        "BARCA_POOL_SIZE": str(pool),
-        "CALLS": str(project / "calls.txt"),
-    }
-    for key in ("BARCA_OUTPUT", "BARCA_SERVER"):
-        env.pop(key, None)
+    env = clean_env(BARCA_REMOTE="off", BARCA_POOL_SIZE=str(pool), CALLS=str(project / "calls.txt"))
     return run_barca(project, *args, "--json", env=env, timeout=RUN)
 
 

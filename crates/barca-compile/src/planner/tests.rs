@@ -1865,7 +1865,8 @@ fn chained_steps_with_the_same_keys_stay_together_beside_one_with_another_count(
 const K: (&str, &[&str]) = ("k", &["a", "b", "c"]);
 
 /// `base(k)`; `total = collect(base)`; `by_other(other)` reads `total`; `outk(k)` reads
-/// `collect(by_other)` and `base`.
+/// `collect(by_other)` and `base`. Beside them `p(k)` then `q(k)`, which read nothing of the
+/// others.
 fn reader_of_a_node_and_a_fan_in_below_it() -> Dag {
     build_collecting_dag(
         &[
@@ -1873,9 +1874,27 @@ fn reader_of_a_node_and_a_fan_in_below_it() -> Dag {
             ("total", &["base"], &[]),
             ("by_other", &["total"], &[("other", &["x", "y"])]),
             ("outk", &["by_other", "base"], &[K]),
+            ("p", &[], &[K]),
+            ("q", &["p"], &[K]),
         ],
         &[("total", "base"), ("outk", "by_other")],
     )
+}
+
+/// The chains as lists of function names, sorted.
+fn chain_names(chains: &[Chain]) -> Vec<Vec<&str>> {
+    let mut names: Vec<Vec<&str>> = chains
+        .iter()
+        .map(|chain| {
+            chain
+                .nodes
+                .iter()
+                .map(|id| id.strip_prefix("test.py:").unwrap())
+                .collect()
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 /// The phase of each base id, and how many times each key (or the step, for a node without
@@ -1903,21 +1922,29 @@ fn a_reader_of_a_node_and_of_a_fan_in_below_it_is_planned() {
     let dag = reader_of_a_node_and_a_fan_in_below_it();
     // `outk` is the only step that reads `base` as an ordinary input and `base` its only such
     // input: fused into one chain, the chain read `by_other`, which read `total`, which read
-    // the chain, and no chain of that cycle was given a phase.
-    let topology = decompose(&dag);
-    assert!(
-        topology
-            .chains
-            .iter()
-            .all(|chain| chain.nodes != ["test.py:base", "test.py:outk"]),
-        "{:?}",
-        topology.chains
+    // the chain, and no chain of that cycle was given a phase. The rule is `detect_chains`'s
+    // own (`topology_of` is not asked), and it leaves the chain beside them alone.
+    let chains = detect_chains(&dag, &dag.topo_order());
+    assert_eq!(
+        chain_names(&chains),
+        [
+            vec!["base"],
+            vec!["by_other"],
+            vec!["outk"],
+            vec!["p", "q"],
+            vec!["total"]
+        ]
+    );
+    assert_eq!(
+        chain_names(&decompose(&dag).chains),
+        chain_names(&chains),
+        "no chain is left for `topology_of` to split"
     );
     for pool in [1, 2, 3, 8, 16] {
         let plan = plan_from_dag(&dag, &cfg(pool));
-        assert_eq!(plan.total_steps, 9, "pool {pool}");
+        assert_eq!(plan.total_steps, 15, "pool {pool}");
         let (phase_of, times) = planned(&plan);
-        assert_eq!(times.len(), 9, "pool {pool}: {times:?}");
+        assert_eq!(times.len(), 15, "pool {pool}: {times:?}");
         assert!(times.values().all(|n| *n == 1), "pool {pool}: {times:?}");
         // A fan-in is in a later phase than what it collects. `by_other` may share the phase
         // of `total` (one stream runs them in order), never an earlier one.
@@ -1931,6 +1958,72 @@ fn a_reader_of_a_node_and_of_a_fan_in_below_it_is_planned() {
             phase("by_other") < phase("outk"),
             "pool {pool}: {phase_of:?}"
         );
+        assert_eq!(phase("p"), phase("q"), "pool {pool}: {phase_of:?}");
+    }
+}
+
+#[test]
+fn a_reader_of_its_own_chain_through_a_fan_in_stays_fused() {
+    // `score` reads `clean` key for key and collects `raw`, the head of the chain it would
+    // join. The chain then reads nothing outside itself, so there is nothing to break: one
+    // phase, each stream a key of `raw`, `clean` and `score` in that order, as before #1404.
+    let dag = build_collecting_dag(
+        &[
+            ("raw", &[], &[K]),
+            ("clean", &["raw"], &[K]),
+            ("score", &["clean", "raw"], &[K]),
+        ],
+        &[("score", "raw")],
+    );
+    assert_eq!(
+        chain_names(&decompose(&dag).chains),
+        [vec!["raw", "clean", "score"]]
+    );
+    for pool in [1, 2, 3, 8] {
+        let plan = plan_from_dag(&dag, &cfg(pool));
+        assert_eq!(plan.total_steps, 9, "pool {pool}");
+        assert_eq!(plan.phases.len(), 1, "pool {pool}");
+        for stream in &plan.phases[0].streams {
+            let bases: Vec<&str> = stream.steps.iter().map(|s| s.step_id.base_id()).collect();
+            assert_eq!(
+                bases,
+                ["test.py:raw", "test.py:clean", "test.py:score"],
+                "pool {pool}"
+            );
+        }
+        let (_, times) = planned(&plan);
+        assert_eq!(times.len(), 9, "pool {pool}: {times:?}");
+        assert!(times.values().all(|n| *n == 1), "pool {pool}: {times:?}");
+    }
+}
+
+#[test]
+fn a_reader_of_its_own_chain_through_a_node_outside_it_is_not_fused() {
+    // `score` collects `clean`, a node of the chain, which is not counted; it also collects
+    // `side`, which is outside the chain and reads `raw`: that one is.
+    let dag = build_collecting_dag(
+        &[
+            ("raw", &[], &[K]),
+            ("clean", &["raw"], &[K]),
+            ("side", &["raw"], &[]),
+            ("mid", &["clean"], &[K]),
+            ("score", &["mid", "clean", "side"], &[K]),
+        ],
+        &[("side", "raw"), ("score", "clean"), ("score", "side")],
+    );
+    let topology = decompose(&dag);
+    assert_eq!(
+        chain_names(&topology.chains),
+        [vec!["raw", "clean", "mid"], vec!["score"], vec!["side"]]
+    );
+    for pool in [1, 2, 3, 8] {
+        let plan = plan_from_dag(&dag, &cfg(pool));
+        assert_eq!(plan.total_steps, 13, "pool {pool}");
+        let (phase_of, times) = planned(&plan);
+        assert_eq!(times.len(), 13, "pool {pool}: {times:?}");
+        let phase = |name: &str| phase_of[&format!("test.py:{name}")];
+        assert!(phase("raw") < phase("side"), "pool {pool}: {phase_of:?}");
+        assert!(phase("side") < phase("score"), "pool {pool}: {phase_of:?}");
     }
 }
 
@@ -1946,38 +2039,83 @@ fn a_reader_of_a_fan_in_that_is_not_below_its_chain_stays_fused() {
         ],
         &[("mid", "other")],
     );
-    let topology = decompose(&dag);
-    assert!(
-        topology
-            .chains
-            .iter()
-            .any(|chain| chain.nodes == ["test.py:base", "test.py:mid"]),
-        "{:?}",
-        topology.chains
+    assert_eq!(
+        chain_names(&decompose(&dag).chains),
+        [vec!["base", "mid"], vec!["other"]]
     );
     assert_eq!(plan_from_dag(&dag, &cfg(2)).total_steps, 8);
 }
 
 #[test]
-fn chains_that_depend_on_each_other_are_planned_node_by_node() {
-    // The chains `detect_chains` made of this DAG before #1404, given back to the planner.
+fn chains_in_a_cycle_are_planned_node_by_node_and_the_others_as_they_are() {
+    // The chains `detect_chains` made of this DAG before #1404, given back to the planner:
+    // the three of the cycle are split (two are single nodes already), `p` then `q` is kept.
     let dag = reader_of_a_node_and_a_fan_in_below_it();
     let chain = |nodes: &[&str]| Chain {
-        nodes: nodes.iter().map(|n| n.to_string()).collect(),
+        nodes: nodes.iter().map(|n| format!("test.py:{n}")).collect(),
     };
-    let order = dag.topo_order();
     let topology = topology_of(
         &dag,
-        &order,
         vec![
-            chain(&["test.py:base", "test.py:outk"]),
-            chain(&["test.py:total"]),
-            chain(&["test.py:by_other"]),
+            chain(&["base", "outk"]),
+            chain(&["total"]),
+            chain(&["by_other"]),
+            chain(&["p", "q"]),
         ],
     );
-    assert_eq!(topology.chains.len(), 4);
+    assert_eq!(
+        chain_names(&topology.chains),
+        [
+            vec!["base"],
+            vec!["by_other"],
+            vec!["outk"],
+            vec!["p", "q"],
+            vec!["total"]
+        ]
+    );
     let plan = plan(&dag, &topology, &cfg(2));
-    assert_eq!(plan.total_steps, 9);
+    assert_eq!(plan.total_steps, 15);
     let (_, times) = planned(&plan);
-    assert_eq!(times.len(), 9, "{times:?}");
+    assert_eq!(times.len(), 15, "{times:?}");
+}
+
+#[test]
+fn two_chains_that_collect_each_other_are_planned() {
+    // `a(k)` then `b(k)`, `x(d)` then `y(d)`; `b` collects `x` and `y` collects `a`. Neither
+    // fan-in is below the chain its reader joins, so `detect_chains` makes both chains, and
+    // each reads the other: before #1404 neither was given a phase, and beside `p` then `q`
+    // the run exited 0 with only those two run. `topology_of` splits the two and keeps the
+    // third.
+    let d: (&str, &[&str]) = ("d", &["d0", "d1"]);
+    let dag = build_collecting_dag(
+        &[
+            ("a", &[], &[K]),
+            ("x", &[], &[d]),
+            ("b", &["a", "x"], &[K]),
+            ("y", &["x", "a"], &[d]),
+            ("p", &[], &[K]),
+            ("q", &["p"], &[K]),
+        ],
+        &[("b", "x"), ("y", "a")],
+    );
+    assert_eq!(
+        chain_names(&detect_chains(&dag, &dag.topo_order())),
+        [vec!["a", "b"], vec!["p", "q"], vec!["x", "y"]]
+    );
+    assert_eq!(
+        chain_names(&decompose(&dag).chains),
+        [vec!["a"], vec!["b"], vec!["p", "q"], vec!["x"], vec!["y"]]
+    );
+    for pool in [1, 2, 3, 8, 16] {
+        let plan = plan_from_dag(&dag, &cfg(pool));
+        assert_eq!(plan.total_steps, 16, "pool {pool}");
+        let (phase_of, times) = planned(&plan);
+        assert_eq!(times.len(), 16, "pool {pool}: {times:?}");
+        assert!(times.values().all(|n| *n == 1), "pool {pool}: {times:?}");
+        let phase = |name: &str| phase_of[&format!("test.py:{name}")];
+        assert!(phase("x") < phase("b"), "pool {pool}: {phase_of:?}");
+        assert!(phase("a") < phase("y"), "pool {pool}: {phase_of:?}");
+        assert!(phase("a") <= phase("b"), "pool {pool}: {phase_of:?}");
+        assert!(phase("x") <= phase("y"), "pool {pool}: {phase_of:?}");
+    }
 }
