@@ -1,6 +1,6 @@
 [package]
 name = "barca-server"
-version = "0.63.9"
+version = "0.64.0"
 edition = "2024"
 
 [dependencies]
