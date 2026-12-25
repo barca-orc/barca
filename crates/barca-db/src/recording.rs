@@ -70,7 +70,7 @@ pub struct RunLedger<'a> {
     pub plan_reasons: Option<String>,
     /// What the run's steps resolved to (`crate::db::resolutions`, #1387): of a successful
     /// run only.
-    pub resolution: Option<db::resolutions::Resolution>,
+    pub resolution: Option<db::resolutions::Resolution<'a>>,
     pub task_skips: &'a [barca_model::step_result::TaskSkip],
     pub worker_failures: &'a [barca_model::run_explain::WorkerFailure],
 }

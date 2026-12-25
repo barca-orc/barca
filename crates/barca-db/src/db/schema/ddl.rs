@@ -301,9 +301,11 @@ pub(crate) const ADDED_TABLES: &[(&str, &str)] = &[
     // `crate::db::ledger_parts`).
     ("ledger_parts", crate::db::ledger_parts::CREATE),
     // What a run resolved its steps to beyond "the newest result when it opened", once per
-    // distinct content (#1387, `crate::db::resolutions`), and the newest result of a step the
-    // metadata trim deleted, so a reader never takes an older row for it.
+    // distinct content (#1387, `crate::db::resolutions`); the keys a node had, once per
+    // distinct list; and the newest result of a step the metadata trim deleted, so a reader
+    // never takes an older row for it.
     ("resolution_sets", crate::db::resolutions::CREATE_SETS),
+    ("key_sets", crate::db::resolutions::CREATE_KEY_SETS),
     ("trimmed_results", crate::db::resolutions::CREATE_TRIMMED),
     // On a server: the step ids a refresh on another machine named and has not posted yet
     // (#1381, `crate::db::ledger_refreshes`).

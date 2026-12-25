@@ -43,9 +43,12 @@ const HELP_WIDTH: usize = 100;
 pub const EXPERIMENTAL: &[(&str, &str)] = &[
     (
         "history --keys",
-        "new in 0.64 (#1387): the lines, their keys and what a run records of its cached keys may change after field use",
+        "new in 0.64.0 (#1387): the lines, their keys and what a run records of its cached keys may change after field use",
     ),
-    ("history --node", "new in 0.64 (#1387): as `history --keys`"),
+    (
+        "history --node",
+        "new in 0.64.0 (#1387): as `history --keys`",
+    ),
     (
         "graph",
         "local graph document syntax and execution capabilities may evolve",

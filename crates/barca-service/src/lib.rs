@@ -164,6 +164,8 @@ mod layering_tests;
 #[cfg(test)]
 mod module_layering_tests;
 #[cfg(test)]
+mod resolutions_tests;
+#[cfg(test)]
 mod selection_tests;
 #[cfg(test)]
 mod step_status_literals_tests;

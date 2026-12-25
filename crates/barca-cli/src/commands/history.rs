@@ -123,38 +123,55 @@ pub(crate) async fn run_keys_cmd(
                 }
             ),
             Line::Run(_) => {}
+            // A `?` after the status: the key is listed from the node's recorded results,
+            // and may not have been one of the run's (the node's line says why).
             Line::Key(key) => barca_service::outln!(
-                "{}  {}  {}  {}",
+                "{}  {}{}  {}  {}",
                 key.node_id,
                 key.status,
+                if key.exact { "" } else { "?" },
                 key.run_hash
                     .as_deref()
                     .map_or("-", |hash| hash.get(..12).unwrap_or(hash)),
                 key.artifact.as_deref().unwrap_or("-")
             ),
-            Line::Node(node) => barca_service::errln!(
-                "[barca] {}: {} computed, {} cached{}{}",
-                node.node,
-                node.computed,
-                node.cached,
-                if node.unknown > 0 {
-                    format!(
-                        ", {} unknown (their result was removed from the history)",
-                        node.unknown
-                    )
-                } else {
-                    String::new()
-                },
-                if node.listed != node.expected {
-                    format!(
-                        "; the run had {} keys and {} are listed: a key that left the node's \
-                         partitions before the run is listed with its last result",
-                        node.expected, node.listed
-                    )
-                } else {
-                    String::new()
-                }
-            ),
+            Line::Node(node) => {
+                let also = |count: u64, what: &str| {
+                    if count > 0 {
+                        format!(", {count} {what}")
+                    } else {
+                        String::new()
+                    }
+                };
+                barca_service::errln!(
+                    "[barca] {}: {} computed, {} cached{}{}{}{}",
+                    node.node,
+                    node.computed,
+                    node.cached,
+                    also(node.skipped, "skipped"),
+                    also(node.failed, "failed"),
+                    also(
+                        node.unknown,
+                        "unknown (which result they resolved to is no longer in the history)"
+                    ),
+                    if node.listed != node.expected {
+                        format!(
+                            "; the run had {} keys and {} are listed{}",
+                            node.expected,
+                            node.listed,
+                            if node.keys == "counted" {
+                                ": the run recorded how many keys the node had and not which, \
+                                 so a key that left the node's partitions before the run is \
+                                 listed with its last result (the lines marked `?`)"
+                            } else {
+                                ""
+                            }
+                        )
+                    } else {
+                        String::new()
+                    }
+                )
+            }
         }
     })
     .await

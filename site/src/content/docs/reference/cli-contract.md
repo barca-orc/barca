@@ -62,8 +62,8 @@ command is experimental with it):
 <!-- BEGIN GENERATED experimental -->
 | Command or argument | Why it is experimental |
 |---|---|
-| `barca history --keys` | new in 0.64 (#1387): the lines, their keys and what a run records of its cached keys may change after field use |
-| `barca history --node` | new in 0.64 (#1387): as `history --keys` |
+| `barca history --keys` | new in 0.64.0 (#1387): the lines, their keys and what a run records of its cached keys may change after field use |
+| `barca history --node` | new in 0.64.0 (#1387): as `history --keys` |
 | `barca graph` | local graph document syntax and execution capabilities may evolve |
 | `barca get --poll-sensors` | new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use |
 | `barca run --poll-sensors` | new in 0.59 (#1160): as `get --poll-sensors` |
@@ -450,8 +450,8 @@ default, and any aliases.
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
 | `<RUN_ID>` | - | - | experimental: new in 0.29.3: the run detail's step keys and human layout may change after field use | One run in detail: its fields, the steps it recorded (the first 1000, failed steps always; --limit and --all change it), and each failed step's error, traceback and how its worker ended |
-| `--keys` | - | default `false` | experimental: new in 0.64 (#1387): the lines, their keys and what a run records of its cached keys may change after field use | With a RUN_ID: every step and partition key of the run with the stored result it resolved to, computed or taken from the cache, one line each (with --json, one JSON object per line); reads this machine's history |
-| `--node` | `NAME` | - | experimental: new in 0.64 (#1387): as `history --keys` | With --keys: only this node (a function name or node id) |
+| `--keys` | - | default `false` | experimental: new in 0.64.0 (#1387): the lines, their keys and what a run records of its cached keys may change after field use | With a RUN_ID: every step and partition key of the run with the stored result it resolved to, computed or taken from the cache, one line each (with --json, one JSON object per line); reads this machine's history |
+| `--node` | `NAME` | - | experimental: new in 0.64.0 (#1387): as `history --keys` | With --keys: only this node (a function name or node id) |
 | `--reconcile` | `RUN_ID\|all` | - | experimental: explicit operator recovery for stopped runs whose owner cannot be verified | After verifying a run stopped, record it as interrupted; refuses a proven live owner. `all`: every run still recorded as running whose owner is not seen alive |
 | `--status` | `STATUS[,...]` | - | experimental: new in 0.29.3: the history filters' values and matching may change after field use | Only runs with one of these statuses (comma-separated): pending, running, success, skipped, failed, cancelled, interrupted; not_successful means failed, cancelled or interrupted |
 | `--target` | `NAME` | - | experimental: new in 0.29.3: the history filters' values and matching may change after field use | Only runs whose target or job is this node (a function name or node id); runs of every node (`all`) are left out |
@@ -4138,34 +4138,54 @@ exit 2; against a server, one only this machine has adds the remediation `this r
 machine: barca history RUN_ID --local`. RUN_ID conflicts with `--reconcile`, the filters and
 `--fields`.
 
-Experimental `barca history RUN_ID --keys` (0.64, #1387) prints every step and partition key
-of the run with the stored result it resolved to, computed or taken from the cache: a line
+Experimental `barca history RUN_ID --keys` (0.64.0, #1387) prints every step and partition
+key of the run with the stored result it resolved to, computed or taken from the cache: a line
 per key (`node_id  status  run_hash  artifact`) on stdout and a line per node on stderr, or
 with `--json` one JSON object per line, written as it is read (never one document, so that
-100,000 keys are not held):
+the lines of 100,000 keys are not held):
 
 ```json
 {"type":"run","run_id":"7f30b3e9","status":"success","recorded":true}
-{"type":"key","node_id":"pipeline.py:scored[key=k0]","node":"pipeline.py:scored","partition":"key=k0","status":"cached","run_hash":"d302...","artifact":".barca/artifacts/pipeline.py--scored/d3/d302....json","format":"json","size_bytes":26,"content_hash":"aec5...","computed_by":"5e83f8dc9fe0","computed_at":"2026-12-25T02:34:26.320Z"}
-{"type":"node","node":"pipeline.py:scored","partitioned":true,"keys":"counted","expected":3,"listed":3,"computed":0,"cached":3,"unknown":0,"exact":true}
+{"type":"key","node_id":"pipeline.py:scored[key=k0]","node":"pipeline.py:scored","partition":"key=k0","status":"cached","run_hash":"d302...","artifact":".barca/artifacts/pipeline.py--scored/d3/d302....json","format":"json","size_bytes":26,"content_hash":"aec5...","computed_by":"5e83f8dc9fe0","computed_at":"2026-12-25T02:34:26.320Z","exact":true}
+{"type":"node","node":"pipeline.py:scored","partitioned":true,"keys":"recorded","expected":3,"listed":3,"computed":0,"cached":3,"skipped":0,"failed":0,"unknown":0,"exact":true}
 ```
 
-| Line | Key | Type | Present |
-|---|---|---|---|
-| `run` | `run_id`, `status` | string | always; the first line |
-| `run` | `recorded` | boolean | always: whether the run recorded what its cached keys resolved to |
-| `run` | `reason` | string | when `recorded` is false: `run_not_successful` or `not_recorded` |
-| `key` | `node_id`, `node`, `status` | string | always; `status` is `computed`, `cached`, `failed`, `skipped` or `unknown` |
-| `key` | `partition`, `run_hash`, `artifact`, `format`, `content_hash`, `computed_by`, `computed_at` | string or null | always |
-| `key` | `size_bytes` | integer or null | always |
-| `node` | `node`, `keys` | string | after the node's keys, for a recorded run; `keys` is `single`, `counted` or `listed` |
-| `node` | `partitioned`, `exact` | boolean | as above |
-| `node` | `expected`, `listed`, `computed`, `cached`, `unknown` | integer | as above |
+The first line is the `run` line. Each `key` line is one step or partition key; a recorded
+run's `node` line follows the node's keys. The keys of each type of line, from the lines of
+runs that between them have every status:
 
-`--node NAME` (a function name or node id) narrows the lines to one node. An unknown run id,
-and a node the run did not have, are exit 2. `--keys` needs a RUN_ID, conflicts with `--limit`
-and `--all`, and reads this machine's metadata database: `--server` is a usage error. What is
-exact and what is not is in [The Cache: Which result a run read](/reference/cache/#which-result-a-run-read).
+`run` line:
+
+<!-- BEGIN GENERATED schema history_keys_run -->
+<!-- END GENERATED schema history_keys_run -->
+
+`key` line:
+
+<!-- BEGIN GENERATED schema history_keys_key -->
+<!-- END GENERATED schema history_keys_key -->
+
+`node` line:
+
+<!-- BEGIN GENERATED schema history_keys_node -->
+<!-- END GENERATED schema history_keys_node -->
+
+| Line | Key | Values |
+|---|---|---|
+| `run` | `recorded` | whether the run recorded what its cached keys resolved to; when `false` only the steps it computed follow, and no `node` line |
+| `run` | `reason` | when `recorded` is `false`: `run_not_successful` or `not_recorded` |
+| `key` | `status` | `computed`, `cached`, `failed`, `skipped` or `unknown` |
+| `key` | `run_hash`, `artifact`, `format`, `size_bytes`, `content_hash`, `computed_by`, `computed_at` | those of the result the run used; all `null` when `status` is `unknown` (`run_hash` also for a failed step that has none, the others where the row has none) |
+| `key` | `exact` | `false` only for a key of a `counted` node whose `listed` differs from `expected`: the key may not have been one of the run's |
+| `node` | `keys` | `single` (not partitioned), `recorded` (the run recorded which keys the node had), `listed` (the keys of a `--partition` selection or a refresh) or `counted` (only how many) |
+| `node` | `expected`, `listed` | the keys the run had, and the `key` lines written: the sum of `computed`, `cached`, `skipped`, `failed` and `unknown` |
+| `node` | `exact` | `listed` equals `expected` and `unknown` is 0 |
+
+`--node NAME` (a function name or node id) narrows the lines to one node. An unknown run id is
+exit 2, and so is a node a recorded run did not have; a run that is not recorded
+(`recorded: false`) did not record its nodes, so there a NAME that matches none of the steps
+it computed prints the `run` line alone, exit 0. `--keys` needs a RUN_ID, conflicts with
+`--limit` and `--all`, and reads this machine's metadata database: `--server` is a usage
+error. What is exact and what is not is in [The Cache: Which result a run read](/reference/cache/#which-result-a-run-read).
 
 
 <!-- BEGIN GENERATED schema history -->

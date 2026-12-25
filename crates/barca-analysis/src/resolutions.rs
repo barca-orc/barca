@@ -1,28 +1,35 @@
 //! Which stored result each step and partition key of a run resolved to, computed or taken
-//! from the cache (#1387): `barca history RUN_ID --keys` and `barca.resolutions`.
+//! from the cache (#1387): `barca history RUN_ID --keys`.
 //!
 //! A run records no row for a cache hit. It records the metadata generation it opened at
-//! and, once for all the runs that resolved alike, its nodes and the keys that resolved to
-//! something other than their step's newest result then (`barca_db::db::resolutions`). This
-//! joins that record to `materializations` a page of step ids at a time and hands each line
-//! to the caller as it is found, so the keys of a run are never all held.
+//! and, once for all the runs that resolved alike, its nodes, which keys each had and the
+//! keys that resolved to something other than their step's newest result then
+//! (`barca_db::db::resolutions`). This joins that record to `materializations` a page of
+//! step ids at a time and hands each line to the caller as it is found, so the lines of a run
+//! are never all held. The run's record is: its set, decoded, and the keys of one node at a
+//! time (some 60 MB for a run of 100,000 keys that all resolved to an older result, a few MB
+//! for a warm run of as many).
 //!
-//! What it says, and when it is exact:
+//! The rule: a run hash, artifact, content hash or computing run on a line is the one the run
+//! used, or the line says it is not known.
 //!
 //! - `computed`, `failed`, `skipped`: the run wrote the row. Always exact.
 //! - `cached`: the row the run read. Exact for a recorded run (one that succeeded, on barca
-//!   0.64 or later, not against a server's ledger).
-//! - `unknown`: the run read a result from the cache, and the metadata trim has since deleted
-//!   a result of that step, so the row left is not known to be the one. No row is given.
+//!   0.64.0 or later, not against a server's ledger).
+//! - `unknown`: the run had the key, and which result it resolved to cannot be told any
+//!   more (`barca_db::db::resolutions::How::Removed`). No row is given.
 //! - a run that recorded nothing lists what it computed only ([`RunLine::recorded`] false).
-//! - which keys a node had is the keys the run decided, when it decided a selection
-//!   ([`NodeLine::keys`] `listed`), and otherwise every key with a result up to the run,
-//!   checked against the number the run counted ([`NodeLine::exact`]): a key that had left
-//!   the node's partitions before the run still has its old result, and is listed with it.
+//! - which keys a node had is the node's keys as the run recorded them ([`NodeLine::keys`]
+//!   `recorded`), or the keys the run decided, when it decided a selection (`listed`). A run
+//!   that could not tell which keys a node had recorded how many (`counted`): the keys are
+//!   then those with a result up to the run, counted before any is written, and when the two
+//!   numbers differ every key line of the node says so ([`KeyLine::exact`] false), because a
+//!   key that had left the node's partitions before the run is among them with its last
+//!   result.
 
 use barca_db::db::resolutions::{How, PAGE, Pages, Resolved};
 use barca_model::BarcaError;
-use barca_model::resolutions::{Node, Set, key_of, step_id};
+use barca_model::resolutions::{Set, key_of, step_id};
 use serde::Serialize;
 
 /// The first line: the run, and whether it recorded what its cached keys resolved to.
@@ -56,6 +63,9 @@ pub struct KeyLine {
     pub computed_by: Option<String>,
     /// When (RFC 3339, UTC).
     pub computed_at: Option<String>,
+    /// False: the key is one of a node whose keys the run only counted, and another number
+    /// of keys is listed, so this one may not have been a key of the run at all.
+    pub exact: bool,
 }
 
 /// After a node's keys: what was listed of it.
@@ -63,14 +73,18 @@ pub struct KeyLine {
 pub struct NodeLine {
     pub node: String,
     pub partitioned: bool,
-    /// How its keys are known: `single` (not partitioned), `listed` (the run recorded each)
-    /// or `counted` (the run recorded how many).
+    /// How its keys are known: `single` (not partitioned), `recorded` (the run recorded
+    /// which keys the node had), `listed` (the run recorded the keys it decided: a
+    /// selection) or `counted` (the run recorded only how many).
     pub keys: &'static str,
-    /// The keys the run had, as it counted or listed them.
+    /// The keys the run had, as it counted them.
     pub expected: u64,
+    /// The key lines written: the sum of the five counts below.
     pub listed: u64,
     pub computed: u64,
     pub cached: u64,
+    pub skipped: u64,
+    pub failed: u64,
     pub unknown: u64,
     /// Every key the run had is listed with the result it resolved to, and nothing else is.
     pub exact: bool,
@@ -84,7 +98,7 @@ pub enum Line {
     Node(NodeLine),
 }
 
-fn key_line(base: &str, partitioned: bool, resolved: Resolved) -> KeyLine {
+fn key_line(base: &str, partitioned: bool, exact: bool, resolved: Resolved) -> KeyLine {
     let status = match (resolved.how, resolved.status.as_deref()) {
         (How::Removed, _) => "unknown",
         (How::Cached, _) => barca_model::step_status::StepStatus::Cached.as_str(),
@@ -107,6 +121,7 @@ fn key_line(base: &str, partitioned: bool, resolved: Resolved) -> KeyLine {
         computed_at: resolved
             .created_at
             .map(|at| barca_model::time::sql_datetime_rfc3339(&at)),
+        exact,
     }
 }
 
@@ -119,20 +134,18 @@ fn names(wanted: &str, base: &str) -> bool {
 struct Tally<'a> {
     base: &'a str,
     partitioned: bool,
+    /// What [`KeyLine::exact`] is for this node's keys.
+    exact: bool,
     line: NodeLine,
 }
 
 impl<'a> Tally<'a> {
-    fn new(base: &'a str, node: &Node) -> Self {
-        let (keys, expected) = match (&node.listed, node.keys) {
-            (Some(listed), _) => ("listed", listed.len() as u64),
-            (None, Some(keys)) => ("counted", keys),
-            (None, None) => ("single", 1),
-        };
+    fn new(base: &'a str, keys: &'static str, expected: u64) -> Self {
         let partitioned = keys != "single";
         Self {
             base,
             partitioned,
+            exact: true,
             line: NodeLine {
                 node: base.to_owned(),
                 partitioned,
@@ -141,23 +154,38 @@ impl<'a> Tally<'a> {
                 listed: 0,
                 computed: 0,
                 cached: 0,
+                skipped: 0,
+                failed: 0,
                 unknown: 0,
                 exact: false,
             },
         }
     }
 
-    fn page(&mut self, page: Vec<Resolved>, emit: &mut impl FnMut(Line)) {
-        for resolved in page {
-            match resolved.how {
-                How::Cached => self.line.cached += 1,
-                How::Removed => self.line.unknown += 1,
-                How::Own => self.line.computed += 1,
-            }
-            let line = key_line(self.base, self.partitioned, resolved);
-            self.line.listed += 1;
-            emit(Line::Key(line));
+    /// The lines of `ids`, which the run had: one of them that resolved to nothing (it has
+    /// no result from before the run and none of the run's) is not known.
+    fn had(&mut self, ids: &[String], page: Vec<Resolved>, emit: &mut impl FnMut(Line)) {
+        let mut found = page.into_iter().peekable();
+        for id in ids {
+            let resolved = match found.next_if(|resolved| resolved.id == *id) {
+                Some(resolved) => resolved,
+                None => Resolved::unknown(id.clone()),
+            };
+            self.key(resolved, emit);
         }
+    }
+
+    fn key(&mut self, resolved: Resolved, emit: &mut impl FnMut(Line)) {
+        let line = key_line(self.base, self.partitioned, self.exact, resolved);
+        *match line.status.as_str() {
+            "computed" => &mut self.line.computed,
+            "cached" => &mut self.line.cached,
+            "skipped" => &mut self.line.skipped,
+            "failed" => &mut self.line.failed,
+            _ => &mut self.line.unknown,
+        } += 1;
+        self.line.listed += 1;
+        emit(Line::Key(line));
     }
 
     fn end(mut self, emit: &mut impl FnMut(Line)) {
@@ -175,14 +203,15 @@ pub async fn visit(
     node: Option<&str>,
     mut emit: impl FnMut(Line),
 ) -> Result<(), BarcaError> {
-    let Some(pages) = Pages::open(db_path, run_id).await? else {
+    let Some(mut pages) = Pages::open(db_path, run_id).await? else {
         return Err(BarcaError::Usage(format!(
             "run '{run_id}' was not found; use barca history --json to find a run id"
         )));
     };
+    // The body is not kept beside what is decoded from it.
     let set =
-        match &pages.run.set {
-            Some(body) => Some(Set::decode(body).map_err(|e| {
+        match pages.run.set.take() {
+            Some(body) => Some(Set::decode(&body).map_err(|e| {
                 BarcaError::Db(format!("the resolutions run {run_id} recorded: {e}"))
             })?),
             None => None,
@@ -200,7 +229,9 @@ pub async fn visit(
                 },
             ),
         }));
-        // What the run wrote, and no more.
+        // What the run wrote, and no more. Which nodes it had is not known, so a `node` that
+        // names none of these steps is not an error: the run may have taken it from the
+        // cache.
         let mut after: Option<String> = None;
         loop {
             let ids = pages.written(after.as_deref()).await?;
@@ -215,7 +246,7 @@ pub async fn visit(
                     continue;
                 }
                 let partitioned = resolved.id.len() > base.len();
-                emit(Line::Key(key_line(&base, partitioned, resolved)));
+                emit(Line::Key(key_line(&base, partitioned, true, resolved)));
             }
             after = Some(last);
         }
@@ -235,37 +266,38 @@ pub async fn visit(
         reason: None,
     }));
     // Unpartitioned nodes are read together, a page of them at a time.
-    let mut single: Vec<(&str, &Node)> = Vec::new();
-    let flush = async |single: &mut Vec<(&str, &Node)>,
-                       emit: &mut dyn FnMut(Line)|
-           -> Result<(), BarcaError> {
-        if single.is_empty() {
-            return Ok(());
-        }
-        let ids: Vec<String> = single.iter().map(|(base, _)| (*base).to_owned()).collect();
-        let mut found = pages
-            .resolve(&ids, |id| {
-                set.nodes.get(id).and_then(|n| n.selected.get("").cloned())
-            })
-            .await?
-            .into_iter()
-            .peekable();
-        for (base, node) in single.drain(..) {
-            let mut tally = Tally::new(base, node);
-            let mut emit = |line| emit(line);
-            if found.peek().is_some_and(|resolved| resolved.id == base) {
-                tally.page(vec![found.next().expect("peeked")], &mut emit);
+    let mut single: Vec<&str> = Vec::new();
+    let flush =
+        async |single: &mut Vec<&str>, emit: &mut dyn FnMut(Line)| -> Result<(), BarcaError> {
+            if single.is_empty() {
+                return Ok(());
             }
-            tally.end(&mut emit);
-        }
-        Ok(())
-    };
+            let ids: Vec<String> = single.iter().map(|base| (*base).to_owned()).collect();
+            let mut found = pages
+                .resolve(&ids, |id| {
+                    set.nodes.get(id).and_then(|n| n.selected.get("").cloned())
+                })
+                .await?
+                .into_iter()
+                .peekable();
+            for (base, id) in single.drain(..).zip(&ids) {
+                let mut tally = Tally::new(base, "single", 1);
+                let mut emit = |line| emit(line);
+                let page: Vec<Resolved> = found
+                    .next_if(|resolved| resolved.id == *id)
+                    .into_iter()
+                    .collect();
+                tally.had(std::slice::from_ref(id), page, &mut emit);
+                tally.end(&mut emit);
+            }
+            Ok(())
+        };
     for (base, entry) in &set.nodes {
         if node.is_some_and(|wanted| !names(wanted, base)) {
             continue;
         }
         if entry.listed.is_none() && entry.keys.is_none() {
-            single.push((base, entry));
+            single.push(base);
             if single.len() == PAGE {
                 flush(&mut single, &mut emit).await?;
             }
@@ -274,28 +306,59 @@ pub async fn visit(
         flush(&mut single, &mut emit).await?;
         let selected =
             |id: &str| -> Option<String> { entry.selected.get(key_of(base, id)).cloned() };
-        let mut tally = Tally::new(base, entry);
-        match &entry.listed {
+        // The keys the run had: those of its selection, or the node's as it recorded them.
+        let stored = match (&entry.listed, &entry.members) {
+            (None, Some(name)) => pages.key_set(name).await?,
+            _ => None,
+        };
+        let had = entry.listed.as_deref().or(stored.as_deref());
+        match had {
             Some(keys) => {
+                let mut tally = Tally::new(
+                    base,
+                    if entry.listed.is_some() {
+                        "listed"
+                    } else {
+                        "recorded"
+                    },
+                    entry.keys.unwrap_or(keys.len() as u64),
+                );
                 for keys in keys.chunks(PAGE) {
                     let ids: Vec<String> =
                         keys.iter().map(|key| step_id(base, key, true)).collect();
-                    tally.page(pages.resolve(&ids, selected).await?, &mut emit);
+                    tally.had(&ids, pages.resolve(&ids, selected).await?, &mut emit);
                 }
+                tally.end(&mut emit);
             }
+            // Only a count: every key with a result up to the run, counted before any is
+            // written, so that each line can say whether the node's keys are known.
             None => {
+                let mut tally = Tally::new(base, "counted", entry.keys.unwrap_or(0));
+                let mut listed = 0u64;
                 let mut after: Option<String> = None;
                 loop {
                     let ids = pages.keys_of(base, after.as_deref()).await?;
                     let Some(last) = ids.last().cloned() else {
                         break;
                     };
-                    tally.page(pages.resolve(&ids, selected).await?, &mut emit);
+                    listed += pages.resolve(&ids, selected).await?.len() as u64;
                     after = Some(last);
                 }
+                tally.exact = listed == tally.line.expected;
+                let mut after: Option<String> = None;
+                loop {
+                    let ids = pages.keys_of(base, after.as_deref()).await?;
+                    let Some(last) = ids.last().cloned() else {
+                        break;
+                    };
+                    for resolved in pages.resolve(&ids, selected).await? {
+                        tally.key(resolved, &mut emit);
+                    }
+                    after = Some(last);
+                }
+                tally.end(&mut emit);
             }
         }
-        tally.end(&mut emit);
     }
     flush(&mut single, &mut emit).await?;
     Ok(())

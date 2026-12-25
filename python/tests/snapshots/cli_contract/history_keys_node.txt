@@ -1,0 +1,13 @@
+# barca history RUN_ID --keys --json  (stdout, exit 0): each `node` line, one JSON object
+cached : integer
+computed : integer
+exact : boolean
+expected : integer
+failed : integer
+keys : string
+listed : integer
+node : string
+partitioned : boolean
+skipped : integer
+type : string
+unknown : integer

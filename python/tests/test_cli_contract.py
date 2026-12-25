@@ -389,6 +389,29 @@ ATTEMPT_CASES = [
 ]
 
 CANCEL_CASE = ("cancel_queued", ["cancel", "RUN_ID", "--server", "SERVER", "--json"], "stdout", 0)
+# `history RUN_ID --keys --json` (#1387) prints one object per line, of three types: a schema
+# for each, over the lines of runs that between them have every status of a key.
+KEYS_ARGV = ["history", "RUN_ID", "--keys", "--json"]
+KEYS_CASES = [(f"history_keys_{kind}", KEYS_ARGV, "stdout", 0) for kind in ("run", "key", "node")]
+KEYS_PIPELINE = """
+from barca import Skip, asset, partitions, task
+
+@asset()
+def upstream() -> str:
+    return "VERSION"
+
+@asset(partitions={"key": partitions(["k0", "k1"])}, inputs={"upstream": upstream})
+def scored(key: str, upstream: str) -> dict:
+    return {"key": key, "from": upstream}
+
+@task()
+def idle() -> None:
+    raise Skip("no work")
+
+@task()
+def broken() -> None:
+    raise ValueError("no")
+"""
 ALL_CASES = (
     CASES
     + SETUP_CASES
@@ -401,6 +424,7 @@ ALL_CASES = (
     + [SINK_OWED_CASE]
     + ATTEMPT_CASES
     + [CANCEL_CASE]
+    + KEYS_CASES
 )
 
 # Values that are user data, not barca's schema: recorded as `<user value>`.
@@ -526,8 +550,8 @@ def command_schema(doc, *, slow_import=False):
     return schema(doc)
 
 
-def render_snapshot(argv: list[str], stream: str, code: int, s: dict) -> str:
-    lines = [f"# barca {' '.join(argv)}  ({stream}, exit {code})"]
+def render_snapshot(argv: list[str], stream: str, code: int, s: dict, what: str = "") -> str:
+    lines = [f"# barca {' '.join(argv)}  ({stream}, exit {code}){what}"]
     for path, (ty, always) in s.items():
         lines.append(f"{path} : {ty}{'' if always else '  (optional)'}")
     return "\n".join(lines) + "\n"
@@ -835,6 +859,7 @@ def runs(tmp_path_factory) -> dict:
     assert doc["sinks"]["owed"] == 1 and doc["status"] == "success", doc
     s = command_schema(doc)
     out[case] = (s, render_snapshot(argv, stream, code, s), proc)
+    out.update(_keys_runs(binary, tmp_path_factory.mktemp("contract_keys"), env))
     from .served import Serve
 
     cancel_root = cwd / "cancel-project"
@@ -857,6 +882,55 @@ def runs(tmp_path_factory) -> dict:
         assert doc == {"run_id": run_id, "status": "cancelled"}
         s = command_schema(doc)
         out[case] = (s, render_snapshot(argv, stream, code, s), proc)
+    return out
+
+
+def _keys_runs(binary: str, cwd: Path, env: dict) -> dict:
+    """The lines of `history RUN_ID --keys --json` for runs that between them have a key of
+    every status (`computed`, `cached`, `unknown`, `skipped`, `failed`), a recorded run and
+    one that is not: a schema for each type of line."""
+
+    def barca(*argv: str, code: int = 0) -> subprocess.CompletedProcess:
+        proc = subprocess.run(
+            [binary, *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=RUN
+        )
+        assert proc.returncode == code, f"barca {' '.join(argv)}\n{proc.stdout}{proc.stderr}"
+        return proc
+
+    def run(version: str, *argv: str, code: int = 0) -> str:
+        (cwd / "pipeline.py").write_text(KEYS_PIPELINE.replace("VERSION", version))
+        barca(*argv, "pipeline.py", "--json", code=code)
+        history = json.loads(barca("history", "--json", "--limit", "1").stdout)
+        return history["runs"][0]["run_id"]
+
+    def lines(run_id: str) -> list[dict]:
+        out = barca("history", run_id, "--keys", "--json").stdout
+        return [json.loads(line) for line in out.splitlines()]
+
+    first = run("A", "get", "scored")
+    run("B", "get", "scored")
+    back = run("A", "get", "scored")
+    skipped = run("A", "run", "idle")
+    failed = run("A", "run", "broken", code=1)
+    # What the metadata trim does to a superseded result whose file is gone: the row the
+    # third run read for one key is deleted, so that key is not known any more.
+    with sqlite3.connect(cwd / ".barca" / "metadata.db") as conn:
+        conn.execute(
+            "DELETE FROM materializations WHERE run_id = ? AND node_id = ?",
+            (first, "pipeline.py:scored[key=k0]"),
+        )
+    seen = [line for run_id in (first, back, skipped, failed) for line in lines(run_id)]
+    statuses = {line["status"] for line in seen if line["type"] == "key"}
+    assert statuses == {"computed", "cached", "unknown", "skipped", "failed"}, statuses
+    recorded = {line["recorded"] for line in seen if line["type"] == "run"}
+    assert recorded == {True, False}, seen
+    out = {}
+    for case, argv, stream, code in KEYS_CASES:
+        kind = case.rsplit("_", 1)[1]
+        of_kind = [line for line in seen if line["type"] == kind]
+        s = schema(*of_kind)
+        what = f": each `{kind}` line, one JSON object"
+        out[case] = (s, render_snapshot(argv, stream, code, s, what), None)
     return out
 
 

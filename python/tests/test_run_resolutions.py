@@ -96,14 +96,17 @@ def test_a_run_back_on_earlier_code_lists_the_results_it_read_not_the_newest(tmp
         "type": "node",
         "node": "pipeline.py:scored",
         "partitioned": True,
-        "keys": "counted",
+        "keys": "recorded",
         "expected": 12,
         "listed": 12,
         "computed": 0,
         "cached": 12,
+        "skipped": 0,
+        "failed": 0,
         "unknown": 0,
         "exact": True,
     }
+    assert all(line["exact"] is True for line in back.values())
     assert a_nodes["pipeline.py:scored"]["computed"] == 12
     assert nodes["pipeline.py:upstream"]["keys"] == "single"
 
@@ -201,15 +204,146 @@ def doubled(key, source):
         tmp_path, f"SELECT count(*) FROM materializations WHERE run_id = '{second['run_id']}'"
     ) == [(2,)]
 
-    # A key that has left the partitions keeps its last result: the run that follows counts
-    # seven keys, eight are listed, and the node's line says the listing is not exact.
+    # A key that has left the partitions keeps its last result in the history. The run that
+    # follows recorded the seven keys it had: they are what is listed, exactly.
     del values["k5"]
     (tmp_path / "values.json").write_text(json.dumps(values))
     third = json.loads(barca(tmp_path, *target).stdout)
     _, lines, nodes = keys(tmp_path, third["run_id"], "--node", "pipeline.py:doubled")
-    assert nodes["pipeline.py:doubled"]["expected"] == 7
-    assert nodes["pipeline.py:doubled"]["listed"] == 8
-    assert nodes["pipeline.py:doubled"]["exact"] is False
+    assert {line["partition"] for line in lines.values()} == {f"key={key}" for key in values}
+    assert {line["status"] for line in lines.values()} == {"cached"}
+    node = nodes["pipeline.py:doubled"]
+    assert (node["keys"], node["expected"], node["listed"], node["exact"]) == (
+        "recorded",
+        7,
+        7,
+        True,
+    )
+    # The run before it is still listed with the key it had.
+    _, lines, nodes = keys(tmp_path, second["run_id"], "--node", "doubled")
+    assert "pipeline.py:doubled[key=k5]" in lines and nodes["pipeline.py:doubled"]["listed"] == 8
+    # The keys are stored once for the runs that had the same ones: two sets for three runs.
+    assert rows(tmp_path, "SELECT count(*) FROM key_sets") == [(2,)]
+
+
+NONDETERMINISTIC = """\
+import time
+
+from barca import asset, partitions
+
+
+@asset()
+def upstream():
+    return "VERSION"
+
+
+@asset(partitions={"key": partitions([KEYS])}, inputs={"upstream": upstream})
+def scored(key, upstream):
+    return {"key": key, "from": upstream, "at": time.time_ns()}
+"""
+
+
+def nondeterministic(project, version, *names):
+    listed = ", ".join(f'"{name}"' for name in names)
+    write(project, version, NONDETERMINISTIC.replace("KEYS", listed))
+
+
+def test_a_later_refresh_does_not_change_what_an_earlier_run_is_listed_with(tmp_path):
+    """A step whose output differs every time it runs. A run back on earlier code reads the
+    first run's results; a refresh then computes the same run hashes again, with other bytes.
+    The earlier run is still listed with what it read (#1402, review)."""
+    names = ("k0", "k1", "k2")
+    nondeterministic(tmp_path, "A", *names)
+    first = get(tmp_path)
+    nondeterministic(tmp_path, "B", *names)
+    get(tmp_path)
+    nondeterministic(tmp_path, "A", *names)
+    back = get(tmp_path)
+    assert back["steps_executed"] == 0
+    before = barca(tmp_path, "history", back["run_id"], "--keys", "--json", timeout=QUICK).stdout
+    _, lines, _ = keys(tmp_path, back["run_id"], "--node", "scored")
+    assert {line["computed_by"] for line in lines.values()} == {first["run_id"]}
+
+    refresh = get(tmp_path, "--refresh", "scored")
+    assert refresh["steps_executed"] == 3
+    after = barca(tmp_path, "history", back["run_id"], "--keys", "--json", timeout=QUICK).stdout
+    assert after == before
+    # The refresh computed the same run hashes, with other bytes, and a run after it reads
+    # those.
+    _, refreshed, _ = keys(tmp_path, refresh["run_id"], "--node", "scored")
+    for step, line in refreshed.items():
+        assert line["status"] == "computed"
+        assert line["run_hash"] == lines[step]["run_hash"]
+        assert line["content_hash"] != lines[step]["content_hash"]
+    warm = get(tmp_path)
+    assert warm["steps_executed"] == 0
+    _, now, _ = keys(tmp_path, warm["run_id"], "--node", "scored")
+    assert {line["computed_by"] for line in now.values()} == {refresh["run_id"]}
+    assert {s: line["content_hash"] for s, line in now.items()} == {
+        s: line["content_hash"] for s, line in refreshed.items()
+    }
+    # And the first of them all is listed with its own results, which the refresh set aside.
+    _, own, _ = keys(tmp_path, first["run_id"], "--node", "scored")
+    assert {s: line["content_hash"] for s, line in own.items()} == {
+        s: line["content_hash"] for s, line in lines.items()
+    }
+
+
+def test_a_key_that_left_the_node_is_not_listed(tmp_path):
+    """Declared keys k0..k3, then k3 replaced by k4: the second run had k0, k1, k2 and k4, and
+    that is what is listed (#1402, review: k3 was listed as `cached` beside them)."""
+    nondeterministic(tmp_path, "A", "k0", "k1", "k2", "k3")
+    first = get(tmp_path)
+    nondeterministic(tmp_path, "A", "k0", "k1", "k2", "k4")
+    second = get(tmp_path)
+    assert second["steps_executed"] == 1
+    _, lines, nodes = keys(tmp_path, second["run_id"], "--node", "scored")
+    assert {line["partition"]: line["status"] for line in lines.values()} == {
+        "key=k0": "cached",
+        "key=k1": "cached",
+        "key=k2": "cached",
+        "key=k4": "computed",
+    }
+    assert nodes["pipeline.py:scored"] == {
+        "type": "node",
+        "node": "pipeline.py:scored",
+        "partitioned": True,
+        "keys": "recorded",
+        "expected": 4,
+        "listed": 4,
+        "computed": 1,
+        "cached": 3,
+        "skipped": 0,
+        "failed": 0,
+        "unknown": 0,
+        "exact": True,
+    }
+    _, lines, _ = keys(tmp_path, first["run_id"], "--node", "scored")
+    assert sorted(line["partition"] for line in lines.values()) == [
+        "key=k0",
+        "key=k1",
+        "key=k2",
+        "key=k3",
+    ]
+    # A warm run after it names the same keys: nothing is written for them again.
+    stored = rows(tmp_path, "SELECT name FROM key_sets ORDER BY name")
+    assert len(stored) == 2
+    get(tmp_path)
+    assert rows(tmp_path, "SELECT name FROM key_sets ORDER BY name") == stored
+
+
+def test_a_skipped_task_is_counted_as_skipped_not_computed(tmp_path):
+    (tmp_path / "barca.toml").write_text("")
+    (tmp_path / "pipeline.py").write_text(
+        "from barca import Skip, task\n\n\n@task()\ndef idle():\n    raise Skip('no work')\n"
+    )
+    done = json.loads(barca(tmp_path, "run", "idle", "pipeline.py", "--json").stdout)
+    assert done["status"] == "skipped"
+    run, lines, nodes = keys(tmp_path, done["run_id"])
+    assert run["recorded"] is True
+    assert lines["pipeline.py:idle"]["status"] == "skipped"
+    node = nodes["pipeline.py:idle"]
+    assert (node["computed"], node["skipped"], node["listed"], node["exact"]) == (0, 1, 1, True)
 
 
 def test_a_selection_lists_the_keys_it_decided(tmp_path):
@@ -241,6 +375,12 @@ def test_a_failed_run_lists_what_it_computed_and_says_the_rest_is_not_recorded(t
     assert lines["pipeline.py:upstream"]["status"] == "computed"
     assert {line["status"] for line in lines.values()} <= {"computed", "failed"}
     assert nodes == {}
+    # A run that is not recorded did not record its nodes: a name that matches none of the
+    # steps it computed is not an error, and lists nothing.
+    none = barca(
+        tmp_path, "history", run_id, "--keys", "--json", "--node", "nope", timeout=QUICK
+    ).stdout
+    assert [json.loads(line)["type"] for line in none.splitlines()] == ["run"]
 
 
 def test_usage_errors(tmp_path):

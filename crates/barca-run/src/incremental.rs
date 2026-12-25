@@ -62,6 +62,10 @@ pub(crate) struct Incremental {
     /// published: the run that follows `barca resume` decides it through the cache, against
     /// its inputs as they are then (#988).
     held: HashSet<String>,
+    /// The cached steps this run decided whose newest result is at another run hash than the
+    /// one the run took, once `crate::resolutions` has looked them up: [`Self::save`] needs
+    /// the same answer for the same steps, and asks once.
+    older: std::sync::OnceLock<HashSet<String>>,
 }
 
 impl Incremental {
@@ -161,10 +165,21 @@ impl Incremental {
             keywise_domains: HashMap::new(),
             seeded: HashSet::new(),
             held,
+            older: std::sync::OnceLock::new(),
         }))
     }
 
     fn source_for<'a>(&'a self, dag: &Dag, base: &str) -> Option<(&'a str, &'a Source)> {
+        self.key_source(dag, base)
+            .map(|(id, source)| (id, source.as_ref()))
+    }
+
+    /// The node whose output `base` takes its keys from, with what this run observed of it.
+    pub(crate) fn key_source<'a>(
+        &'a self,
+        dag: &Dag,
+        base: &str,
+    ) -> Option<(&'a str, &'a Arc<Source>)> {
         let mut current = base.to_owned();
         loop {
             let proof = self.next.nodes.get(&current)?;
@@ -543,6 +558,10 @@ impl Incremental {
                 )
             })
         })
+    }
+    /// See the field: set once, by `crate::resolutions`.
+    pub(crate) fn hold_older(&self, older: HashSet<String>) {
+        let _ = self.older.set(older);
     }
     pub(crate) fn unseeded_fresh(&self, id: &str) -> bool {
         self.cached.contains_key(id) && !self.seeded.contains(id)
@@ -943,19 +962,30 @@ impl Incremental {
                 if window.is_empty() {
                     break;
                 }
-                let candidates: Vec<_> = window
-                    .iter()
-                    .filter(|(id, _)| cached.contains(*id))
-                    .map(|(id, _)| (*id).clone())
-                    .collect();
-                let latest = latest_many(
-                    &cache,
-                    &candidates,
-                    generation,
-                    &HashMap::new(),
-                    &mut HashSet::new(),
-                )
-                .await?;
+                // `crate::resolutions` asked the same of the same steps a moment ago, when
+                // the run recorded what it resolved to.
+                let latest = match self.older.get() {
+                    Some(_) => HashMap::new(),
+                    None => {
+                        let candidates: Vec<_> = window
+                            .iter()
+                            .filter(|(id, _)| cached.contains(*id))
+                            .map(|(id, _)| (*id).clone())
+                            .collect();
+                        latest_many(
+                            &cache,
+                            &candidates,
+                            generation,
+                            &HashMap::new(),
+                            &mut HashSet::new(),
+                        )
+                        .await?
+                    }
+                };
+                let older = |id: &String, hash: &String| match self.older.get() {
+                    Some(older) => older.contains(id),
+                    None => latest.get(id).is_some_and(|(last, _)| last != hash),
+                };
                 for (id, hash) in window {
                     let base = barca_model::model::StepId::parse(id).base_id().to_owned();
                     let Some(proof) = proofs.get_mut(&base) else {
@@ -965,7 +995,7 @@ impl Incremental {
                     if let Some(previous) = proof.selected.remove(id) {
                         *bytes = bytes.saturating_sub(entry_size(id, &previous));
                     }
-                    if cached.contains(id) && latest.get(id).is_some_and(|(last, _)| last != hash) {
+                    if cached.contains(id) && older(id, hash) {
                         *bytes = bytes.saturating_add(entry_size(id, hash));
                         proof.selected.insert(id.clone(), hash.clone());
                     }
@@ -1023,13 +1053,30 @@ pub(crate) async fn opened_at(
 pub(crate) const LOOKUP_WINDOW: usize = 500;
 
 /// Fetch only needed identities, in bounded SQL calls rather than one call per returned key.
-pub(crate) async fn latest_many(
+async fn latest_many(
     cache: &barca_decide::cache::CacheReader,
     ids: &[String],
     through: i64,
     selected: &HashMap<String, String>,
     recently_read: &mut HashSet<String>,
 ) -> Result<HashMap<String, (String, OutputRef)>, BarcaError> {
+    Ok(latest_rows(cache, ids, through, selected, recently_read)
+        .await?
+        .into_iter()
+        .map(|(id, (_, hash, output))| (id, (hash, output)))
+        .collect())
+}
+
+/// [`latest_many`] with each result's row id: the newest successful result of each of `ids`
+/// at or below `through` that no refresh set aside (at the run hash `selected` names for it,
+/// when it names one), with its run hash.
+pub(crate) async fn latest_rows(
+    cache: &barca_decide::cache::CacheReader,
+    ids: &[String],
+    through: i64,
+    selected: &HashMap<String, String>,
+    recently_read: &mut HashSet<String>,
+) -> Result<HashMap<String, (i64, String, OutputRef)>, BarcaError> {
     let mut found = HashMap::new();
     for chunk in ids.chunks(LOOKUP_WINDOW) {
         let wanted = (0..chunk.len())
@@ -1037,7 +1084,7 @@ pub(crate) async fn latest_many(
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "WITH wanted(node_id, run_hash) AS (VALUES {wanted}) SELECT node_id, run_hash, artifact_path, artifact_format, artifact_size_bytes, output_hash, last_read_at >= datetime('now', '{}') FROM materializations WHERE id IN (SELECT MAX(m.id) FROM wanted w JOIN materializations m {BY_NODE_RUN} ON m.node_id = w.node_id WHERE m.id <= ?1 AND m.status = 'success' AND m.refresh_invalidated_by IS NULL AND m.artifact_path IS NOT NULL AND (w.run_hash IS NULL OR m.run_hash = w.run_hash) GROUP BY m.node_id)",
+            "WITH wanted(node_id, run_hash) AS (VALUES {wanted}) SELECT node_id, run_hash, artifact_path, artifact_format, artifact_size_bytes, output_hash, last_read_at >= datetime('now', '{}'), id FROM materializations WHERE id IN (SELECT MAX(m.id) FROM wanted w JOIN materializations m {BY_NODE_RUN} ON m.node_id = w.node_id WHERE m.id <= ?1 AND m.status = 'success' AND m.refresh_invalidated_by IS NULL AND m.artifact_path IS NOT NULL AND (w.run_hash IS NULL OR m.run_hash = w.run_hash) GROUP BY m.node_id)",
             barca_decide::cache::READ_STAMP_REFRESH
         );
         let params = std::iter::once(libsql::Value::Integer(through))
@@ -1063,6 +1110,7 @@ pub(crate) async fn latest_many(
             found.insert(
                 row.get::<String>(0).map_err(db_error)?,
                 (
+                    row.get::<i64>(7).map_err(db_error)?,
                     row.get::<String>(1).map_err(db_error)?,
                     OutputRef {
                         path,
@@ -1079,4 +1127,4 @@ pub(crate) async fn latest_many(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
