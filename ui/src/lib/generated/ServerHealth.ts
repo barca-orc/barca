@@ -7,6 +7,7 @@ import type { LoadError } from "./LoadError";
 import type { SchedulerLiveness } from "./SchedulerLiveness";
 import type { SinksModeReport } from "./SinksModeReport";
 import type { WalCheckpoint } from "./WalCheckpoint";
+import type { WatchHealth } from "./WatchHealth";
 
 /**
  * `GET /health`: liveness (or `draining`), the versions a client checks, the environment and
@@ -69,4 +70,10 @@ started_at: string, status: HealthStatus,
 /**
  * The artifact store this server writes to; `null` when artifacts stay on its machine.
  */
-store_uri: string | null, version: string, };
+store_uri: string | null, version: string,
+/**
+ * What `--watch` watches: absent from a server without a watcher (started without
+ * `--watch`, or one that could not make a watcher) and from a server before 0.64.0.
+ * Experimental.
+ */
+watch?: WatchHealth, };

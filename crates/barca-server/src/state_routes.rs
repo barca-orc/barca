@@ -44,6 +44,8 @@ pub async fn health(State(state): State<AppState>) -> Json<ServerHealth> {
         store_uri: cfg.remote_artifacts().then(|| cfg.artifact_root.clone()),
         read_only: state.config.read_only,
         graph_stale: state.reads.sources.graph_stale(),
+        // How much of what `--watch` needs to watch it watches; absent without a watcher.
+        watch: *state.reads.sources.watching.read().unwrap(),
         load_errors: state.reads.sources.load_errors.read().unwrap().clone(),
         // Whether this server fires `Schedule(...)` nodes: the same rule `serve`
         // uses to start the scheduler (on unless --no-schedule or --read-only).

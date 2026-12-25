@@ -49,6 +49,8 @@ fn health_is_the_body_the_route_built_by_hand() {
         status: HealthStatus::Ok,
         store_uri: None,
         version: "0.45.0".into(),
+        // Absent from the body: this server has no watcher.
+        watch: None,
     };
     let by_hand = json!({
         "status": "ok",
@@ -82,6 +84,18 @@ fn health_is_the_body_the_route_built_by_hand() {
     };
     assert_eq!(json!(draining)["status"], "draining");
     assert_eq!(json!(draining)["cache"], json!(null));
+    // With `--watch`: how many directories are needed and how many of them are not watched.
+    let watching = ServerHealth {
+        watch: Some(super::WatchHealth {
+            directories: 32,
+            unwatched: 25,
+        }),
+        ..draining
+    };
+    assert_eq!(
+        json!(watching)["watch"],
+        json!({"directories": 32, "unwatched": 25})
+    );
 }
 
 #[test]

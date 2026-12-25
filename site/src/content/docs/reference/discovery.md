@@ -143,15 +143,43 @@ server was started with is watched for in the same way when that file is outside
 project root (`barca serve ../ext/base.py --watch`): deleting the directory and making it
 again each reload.
 
+A file event is a hint the system may not give, so the watcher also looks at the files for
+itself. Every five seconds it asks for the state of each file the graph was loaded from
+(one `stat` each; nothing is read) and loads when one of them changed, appeared or was
+deleted. With 200 followed directories on macOS a look takes about 2.5 ms of CPU: an idle
+server used 0.27 s of CPU in five minutes, against 0.12 s without the look. It looks at once when the system says that events were lost (macOS when its
+event queue overflows, Linux at `fs.inotify.max_queued_events`). So a change no event
+reported is loaded within about five seconds, where it used to wait for the next request:
+
+- macOS drops file events while the machine is busy and says nothing. Seen at a load
+  average of 25 to 60 (other builds running): the watcher missed edits in watched
+  directories, and a second listener on the same directories, independent of the server,
+  missed the same ones. At a load of 25 and below neither missed any in 75 runs.
+- A directory that is not watched reports nothing (the limits below).
+- A filesystem that reports no events at all (a network mount, a directory shared into a
+  container) is covered by the same look. That case was not run.
+
+After a load that fails outright (`[barca] source reload failed: ...`) the watcher does not
+look again by itself, since each look would start the same load: the next event, the next
+request or the next load does.
+
+`GET /health` says how much the watcher watches: `"watch": {"directories": 32,
+"unwatched": 25}` is the number of directories it needs to watch for the loaded graph and
+how many of those it does not watch. `unwatched` above 0 is the state the stderr line
+below reports. The field is absent from a server without a watcher: one started without
+`--watch`, or one that printed `[barca] watch disabled: ...`. Experimental.
+
 Limits of `--watch`. In each case the next request that reads the graph sees the files as
 they are; what is late is the watcher's own reload, and with it the schedule and
-`GET /health`:
+`GET /health`, by up to about five seconds (the watcher's look at the files) where no
+event comes:
 
 - A missing directory outside the project root is watched for only when it is the directory
   of a file the server was started with. Other files are not read from outside the root at
   all by a server: an input or a group member that leads there is reported as not loaded.
 - A directory the graph is read from that is a symlink, pointed at another directory later,
-  is not noticed. Edits to the files behind the link are.
+  has no event the watcher takes for a change: its look at the files loads it within five
+  seconds. Edits to the files behind the link are loaded at once.
 - On macOS each watched directory holds one open file descriptor for itself, one for each
   directory above it and two more: 17 for a directory 14 levels below `/` (measured on
   macOS 26). A process started by launchd may open 256 files (soft limit; the hard limit
@@ -170,7 +198,7 @@ they are; what is late is the watcher's own reload, and with it the schedule and
   and `[barca] watch: every directory is watched again` when none is left:
 
   ```
-  [barca] watch: 25 of 32 directories are not watched: h14, h15, h16 and 22 more (open file limit 256: raise it with `ulimit -n` before starting the server). Edits there are seen on the next request.
+  [barca] watch: 25 of 32 directories are not watched: h14, h15, h16 and 22 more (open file limit 256: raise it with `ulimit -n` before starting the server). Edits there are loaded within 5 s, or by the next request.
   ```
 
   That is what a server prints whose hard limit is 256 too (`ulimit -n 256`), with 30

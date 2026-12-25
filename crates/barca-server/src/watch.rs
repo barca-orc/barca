@@ -26,6 +26,15 @@ const DEBOUNCE: Duration = Duration::from_millis(250);
 /// changed in the other files meanwhile was not loaded until a request asked.
 const QUIET_CAP: Duration = Duration::from_secs(1);
 
+/// How often the watcher looks at the files of the loaded graph for itself, with no event
+/// (#1362): one `stat` of each. An event is a hint the system may not give: macOS drops file
+/// events under load without a word (an independent listener beside the server missed the
+/// same edits), a directory over the limit on watches has none ([`Watches::set`]), and some
+/// filesystems (a network mount, a directory shared into a container) report nothing. What
+/// changed there was loaded by the next request and never by the watcher; now it is within
+/// this long.
+const RECHECK: Duration = Duration::from_secs(5);
+
 /// Owns both native notifications and the one coalesced async refresh task.
 pub struct SourceWatcher {
     task: tokio::task::JoinHandle<()>,
@@ -170,6 +179,14 @@ impl Concerns {
             .filter(|dir| seen.insert(dir.clone()))
             .collect()
     }
+}
+
+/// True when the watcher says it lost events and what it watches must be looked at again:
+/// FSEvents' `MustScanSubDirs` (its queue, or the kernel's, was full) and inotify's
+/// `IN_Q_OVERFLOW`. Such a notice names a directory above the watched ones or none at all,
+/// so it concerned nothing ([`Concerns::of`]) and was ignored (#1362).
+fn dropped(event: &Event) -> bool {
+    event.need_rescan()
 }
 
 /// The directory to watch for the files of `dir`: `dir`, or while it is not there the nearest
@@ -425,8 +442,8 @@ impl Unwatched {
         }
         let count = self.said.len();
         Some(format!(
-            "[barca] watch: {count} of {needed} {} not watched: {} ({}). Edits there are seen \
-             on the next request.",
+            "[barca] watch: {count} of {needed} {} not watched: {} ({}). Edits there are loaded \
+             within {} s, or by the next request.",
             if needed == 1 {
                 "directory is"
             } else {
@@ -434,6 +451,7 @@ impl Unwatched {
             },
             names,
             reasons.join("; "),
+            RECHECK.as_secs(),
         ))
     }
 }
@@ -476,22 +494,50 @@ enum Wake {
     Missed,
 }
 
+/// What wakes the watcher besides a load: the changes of the sources the watcher reported,
+/// and its notices that events were lost ([`dropped`]).
+struct Reports {
+    changes: tokio::sync::watch::Receiver<()>,
+    dropped: tokio::sync::watch::Receiver<()>,
+}
+
 /// Follow the graph last loaded and each one loaded after it (a request's, a run's) until
 /// the sources change. `None` when the watcher is gone.
+///
+/// A change is one the watcher reported, or one found by looking at the graph's files
+/// ([`Wake::Missed`]): once after each load ([`follow_loaded`]), when the watcher says it
+/// lost events, and every [`RECHECK`] while `recheck`. The caller passes `recheck` false
+/// after a load that failed: the graph before it stays and its files stay changed, and a
+/// look every few seconds would start that load again each time. A report, a notice or
+/// another load still ends the wait.
 async fn next_change(
     sources: &Sources,
-    changes: &mut tokio::sync::watch::Receiver<()>,
+    reports: &mut Reports,
     loads: &mut tokio::sync::watch::Receiver<u64>,
     checked: &mut u64,
+    recheck: bool,
     follow: &mut impl FnMut(&barca_service::dag::Dag),
 ) -> Option<Wake> {
     loop {
         if follow_loaded(sources, loads, checked, follow).await {
             return Some(Wake::Missed);
         }
-        tokio::select! {
-            changed = changes.changed() => return changed.ok().map(|()| Wake::Event),
-            loaded = loads.changed() => loaded.ok()?,
+        // Until another load: its graph is followed first.
+        loop {
+            tokio::select! {
+                changed = reports.changes.changed() => {
+                    return changed.ok().map(|()| Wake::Event);
+                }
+                loaded = loads.changed() => {
+                    loaded.ok()?;
+                    break;
+                }
+                told = reports.dropped.changed() => told.ok()?,
+                () = tokio::time::sleep(RECHECK), if recheck => {}
+            }
+            if sources.loaded_is_stale().await {
+                return Some(Wake::Missed);
+            }
         }
     }
 }
@@ -540,7 +586,13 @@ pub fn disabled_line(error: &notify::Error) -> String {
 pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
     let generation = state.reads.sources.generation.clone();
     // A watch channel stores one pending refresh, regardless of editor event volume.
-    let (changed, mut changes) = tokio::sync::watch::channel(());
+    let (changed, changes) = tokio::sync::watch::channel(());
+    // And one pending notice that events were lost.
+    let (lost, dropped_events) = tokio::sync::watch::channel(());
+    let mut reports = Reports {
+        changes,
+        dropped: dropped_events,
+    };
     let mut concerns = Concerns::default();
     // Watch each file's parent directory (non-recursively). Editors frequently
     // replace files atomically, which directory-level watching catches reliably.
@@ -564,6 +616,10 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
     }
     let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else { return };
+        if dropped(&event) {
+            // Nothing says which events: the watcher looks at the files ([`next_change`]).
+            lost.send_replace(());
+        }
         if !seen.of(&event) {
             return;
         }
@@ -578,11 +634,17 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
     let sources = state.reads.sources.clone();
     let root = &state.config.resolved.project_root;
     let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let watching = sources.watching.clone();
     // The directories of the configured files, before anything is loaded.
     let mut watch = move |concerns: &Concerns| {
         let needed = concerns.needed(&root);
         let count = needed.len();
         let unwatched = watches.set(needed);
+        // For `GET /health`: until now only stderr said that some are not watched.
+        *watching.write().unwrap() = Some(barca_service::served::WatchHealth {
+            directories: count,
+            unwatched: unwatched.len(),
+        });
         if let Some(line) = report.line(unwatched, count, &root) {
             barca_service::errln!("{line}");
         }
@@ -602,20 +664,21 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
         };
         let mut checked = 0;
         loop {
-            let settled = match sources.loaded_graph().await {
-                Ok(graph) => graph.settled,
+            let (settled, failed) = match sources.loaded_graph().await {
+                Ok(graph) => (graph.settled, false),
                 Err(error) => {
                     barca_service::errln!("[barca] source reload failed: {error}");
-                    true
+                    (true, true)
                 }
             };
             // Until the next change of the sources, follow the graph every other load puts in
             // force (a request's, a run's).
             let next = next_change(
                 &sources,
-                &mut changes,
+                &mut reports,
                 &mut loads,
                 &mut checked,
+                !failed,
                 &mut follow,
             );
             let Some(wake) = next.await else {
@@ -625,7 +688,7 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
                 // As the watcher does for a change it reports.
                 generation.fetch_add(1, Ordering::Relaxed);
             }
-            quiet(&mut changes, settled, wake).await;
+            quiet(&mut reports.changes, settled, wake).await;
         }
     });
     Ok(SourceWatcher { task })
@@ -634,8 +697,8 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Concerns, DEBOUNCE, QUIET_CAP, Unwatched, Wake, Watches, Why, follow_loaded, next_change,
-        quiet, resolved, target,
+        Concerns, DEBOUNCE, QUIET_CAP, RECHECK, Reports, Unwatched, Wake, Watches, Why, dropped,
+        follow_loaded, next_change, quiet, resolved, target,
     };
     use notify::Watcher;
     use notify::event::{
@@ -973,18 +1036,18 @@ mod tests {
         paths.into_iter().map(|watched| watched.path).collect()
     }
 
-    /// The defects (#1362): the watch set only grew, so a directory no file was read from any
-    /// more stayed watched (on macOS with an open descriptor for it and each directory above
-    /// it), and a directory deleted and made again was skipped as watched already, which on
-    /// Linux left the new one unwatched.
+    /// The defect (#1362): the watch set only grew, so a directory no file was read from any
+    /// more stayed watched, on macOS with an open descriptor for it and each directory above
+    /// it (40 directories followed and deleted: 64 to 580 descriptors, none released). No
+    /// file event is waited for here.
     #[test]
-    fn only_the_needed_directories_are_watched_and_one_made_again_is_watched_again() {
+    fn only_the_needed_directories_are_watched() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().canonicalize().unwrap();
         let (a, b) = (real.join("a"), real.join("b"));
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
-        let (events, reported) = std::sync::mpsc::channel();
+        let (events, _reported) = std::sync::mpsc::channel();
         let mut watches = Watches::new(notify::recommended_watcher(events).unwrap());
         let set =
             |dirs: &[&PathBuf]| -> HashSet<PathBuf> { dirs.iter().copied().cloned().collect() };
@@ -1005,8 +1068,68 @@ mod tests {
         std::fs::create_dir_all(&b).unwrap();
         assert_eq!(watches.set(vec![b.clone()]), []);
         assert_eq!(watched(&watches), only_b);
+
+        // One that is not there is not recorded as watched, and is not reported either: the
+        // load that sees it gone asks for what is there. One that was deleted is given up
+        // without an error.
+        std::fs::remove_dir_all(&b).unwrap();
+        assert_eq!(watches.set(vec![a.clone(), real.join("gone")]), []);
+        let only_a = set(&[&a]);
+        assert_eq!(watches.watched, only_a);
+        assert_eq!(watched(&watches), only_a);
+
+        // Many directories, then one: the watcher has given the others up, and where a
+        // watched directory holds open descriptors (macOS) the process has them back.
+        // Other tests of this binary open files meanwhile, a few at a time: the margins are
+        // half of what the directories hold, which is more than ten each.
+        let many: Vec<PathBuf> = (0..30).map(|n| real.join(format!("m{n:02}"))).collect();
+        for dir in &many {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let open = || crate::watch_budget::open().unwrap();
+        let before = open();
+        assert_eq!(watches.set_within(many.clone(), None), []);
+        assert_eq!(watched(&watches).len(), many.len());
+        let held = open().saturating_sub(before);
+        assert_eq!(watches.set_within(vec![a.clone()], None), []);
+        assert_eq!(watched(&watches), only_a);
+        if crate::watch_budget::COSTS_DESCRIPTORS {
+            assert!(held >= many.len() as u64, "{held} descriptors for 30");
+            let left = open().saturating_sub(before);
+            assert!(
+                left <= held / 2,
+                "{left} of the {held} descriptors the directories held are still open"
+            );
+        }
+        // And with nothing to watch, nothing is.
+        assert_eq!(watches.set_within(Vec::new(), None), []);
+        assert_eq!(watched(&watches), HashSet::new());
+    }
+
+    /// The defect (#1362): a directory deleted and made again was skipped as watched
+    /// already, which on Linux left the new one unwatched (inotify watches the directory
+    /// that was at a path, not the path).
+    ///
+    /// This is the one test here that waits for the system to deliver a file event. Linux
+    /// does within milliseconds. macOS drops events while the machine is busy (other builds
+    /// running: an independent listener misses them too), and then this fails there; it is
+    /// kept apart from [`only_the_needed_directories_are_watched`] so that nothing else
+    /// fails with it.
+    #[test]
+    fn a_directory_made_again_is_watched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        let b = real.join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        let (events, reported) = std::sync::mpsc::channel();
+        let mut watches = Watches::new(notify::recommended_watcher(events).unwrap());
+        assert_eq!(watches.set(vec![b.clone()]), []);
+        std::fs::remove_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        // Asked for again, as after a load.
+        assert_eq!(watches.set(vec![b.clone()]), []);
         std::fs::write(b.join("x.py"), "x = 1\n").unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let event = reported
@@ -1017,15 +1140,6 @@ mod tests {
                 break;
             }
         }
-
-        // One that is not there is not recorded as watched, and is not reported either: the
-        // load that sees it gone asks for what is there. One that was deleted is given up
-        // without an error.
-        std::fs::remove_dir_all(&b).unwrap();
-        assert_eq!(watches.set(vec![a.clone(), real.join("gone")]), []);
-        let only_a = set(&[&a]);
-        assert_eq!(watches.watched, only_a);
-        assert_eq!(watched(&watches), only_a);
     }
 
     /// The defect (#1380): at a limit of 256 open descriptors (a process started by launchd)
@@ -1213,7 +1327,7 @@ mod tests {
             line,
             "[barca] watch: 5 of 30 directories are not watched: h04, h05, h06 and 2 more \
              (open file limit 256: raise it with `ulimit -n` before starting the server). \
-             Edits there are seen on the next request."
+             Edits there are loaded within 5 s, or by the next request."
         );
         assert_eq!(line.lines().count(), 1);
         // After the next load, the same ones in another order: nothing more is said.
@@ -1363,6 +1477,17 @@ mod tests {
         dag
     }
 
+    /// What the watcher reports, with the senders a test reports through.
+    fn reports() -> (
+        tokio::sync::watch::Sender<()>,
+        tokio::sync::watch::Sender<()>,
+        Reports,
+    ) {
+        let (changed, changes) = tokio::sync::watch::channel(());
+        let (lost, dropped) = tokio::sync::watch::channel(());
+        (changed, lost, Reports { changes, dropped })
+    }
+
     /// The defect (#1362, review): a load ends, and puts its result in force, before the
     /// watcher watches the directories it first read. An edit there in between has no event,
     /// and with only `--watch` to load it the graph stayed as it was until a request or
@@ -1378,20 +1503,21 @@ mod tests {
         let helper = dir.path().join("lib/helper.py");
         std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
         std::fs::write(&helper, "x = 1\n").unwrap();
-        let (changed, mut changes) = tokio::sync::watch::channel(());
+        let (changed, _lost, mut reports) = reports();
         let mut loads = sources.loads.subscribe();
         let mut checked = 0;
         let hour = Duration::from_secs(3600);
 
-        // No edit: the watcher waits for an event.
+        // No edit: the watcher waits for an event, however often it looks at the files.
         sources.put_loaded(seen(&helper));
         let mut follows = 0;
         let mut follow = |_: &barca_service::dag::Dag| follows += 1;
         let next = next_change(
             &sources,
-            &mut changes,
+            &mut reports,
             &mut loads,
             &mut checked,
+            true,
             &mut follow,
         );
         assert!(tokio::time::timeout(hour, next).await.is_err());
@@ -1400,20 +1526,34 @@ mod tests {
         // The next load ends, and the file is written before its directory is watched.
         sources.put_loaded(seen(&helper));
         let mut edit = |_: &barca_service::dag::Dag| std::fs::write(&helper, "x = 12\n").unwrap();
-        let next = next_change(&sources, &mut changes, &mut loads, &mut checked, &mut edit);
+        let began = tokio::time::Instant::now();
+        let next = next_change(
+            &sources,
+            &mut reports,
+            &mut loads,
+            &mut checked,
+            false,
+            &mut edit,
+        );
         let wake = tokio::time::timeout(hour, next)
             .await
             .expect("an edit made before the directory was watched is never loaded");
         assert_eq!(wake, Some(Wake::Missed));
+        assert_eq!(
+            began.elapsed(),
+            Duration::ZERO,
+            "at once, not at the next look"
+        );
 
         // The same graph is looked at once: a load that fails leaves it there, and the
         // watcher must not start one load after the other for it.
         let mut follow = |_: &barca_service::dag::Dag| {};
         let next = next_change(
             &sources,
-            &mut changes,
+            &mut reports,
             &mut loads,
             &mut checked,
+            false,
             &mut follow,
         );
         assert!(tokio::time::timeout(hour, next).await.is_err());
@@ -1422,20 +1562,152 @@ mod tests {
         changed.send_replace(());
         let next = next_change(
             &sources,
-            &mut changes,
+            &mut reports,
             &mut loads,
             &mut checked,
+            true,
             &mut follow,
         );
         assert_eq!(next.await, Some(Wake::Event));
         drop(changed);
         let next = next_change(
             &sources,
-            &mut changes,
+            &mut reports,
             &mut loads,
             &mut checked,
+            true,
             &mut follow,
         );
         assert_eq!(next.await, None);
+    }
+
+    /// The defect (#1362): the watcher loaded for the events it was given and for nothing
+    /// else. macOS drops file events under load without a word, a directory over the limit
+    /// on watches has none and some filesystems report nothing: an edit there, with only
+    /// `GET /health` asked, was not loaded for as long as no request came. The watcher now
+    /// looks at the graph's files every [`RECHECK`]. No event is sent here and the clock is
+    /// paused: the wait is the timer's alone.
+    #[tokio::test(start_paused = true)]
+    async fn an_edit_no_event_reported_is_loaded_at_the_next_look() {
+        crate::test_support::leave_source_tree();
+        let dir = tempfile::tempdir().unwrap();
+        let sources = sources(dir.path());
+        let helper = dir.path().join("lib/helper.py");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "x = 1\n").unwrap();
+        let (_changed, _lost, mut reports) = reports();
+        let mut loads = sources.loads.subscribe();
+        let mut checked = 0;
+        let hour = Duration::from_secs(3600);
+        let mut follows = 0;
+        let mut follow = |_: &barca_service::dag::Dag| follows += 1;
+
+        // Files that are as they were loaded: an hour of looks wakes no one.
+        sources.put_loaded(seen(&helper));
+        let next = next_change(
+            &sources,
+            &mut reports,
+            &mut loads,
+            &mut checked,
+            true,
+            &mut follow,
+        );
+        assert!(tokio::time::timeout(hour, next).await.is_err());
+
+        // Written with no event for it.
+        std::fs::write(&helper, "x = 12\n").unwrap();
+        let began = tokio::time::Instant::now();
+        let next = next_change(
+            &sources,
+            &mut reports,
+            &mut loads,
+            &mut checked,
+            true,
+            &mut follow,
+        );
+        let wake = tokio::time::timeout(hour, next)
+            .await
+            .expect("an edit no event reported is never loaded by the watcher");
+        assert_eq!(wake, Some(Wake::Missed));
+        assert_eq!(began.elapsed(), RECHECK);
+
+        // After a load that failed the graph before it is still there, changed files and
+        // all: looking at it every few seconds would start that load again each time.
+        let next = next_change(
+            &sources,
+            &mut reports,
+            &mut loads,
+            &mut checked,
+            false,
+            &mut follow,
+        );
+        assert!(tokio::time::timeout(hour, next).await.is_err());
+        // Looking at the files does not watch them again: that is for a load.
+        assert_eq!(follows, 3, "once for each wait");
+    }
+
+    /// The defect (#1362): when its queue of events overflows, the system says that events
+    /// were lost and not which (FSEvents' `MustScanSubDirs`, inotify's `IN_Q_OVERFLOW`). The
+    /// notice names a directory above the watched ones or none, so it concerned no file and
+    /// was dropped: what changed meanwhile waited for the next request. It makes the watcher
+    /// look at the files now, at once and also after a load that failed.
+    #[tokio::test(start_paused = true)]
+    async fn a_notice_that_events_were_lost_makes_the_watcher_look_at_the_files() {
+        crate::test_support::leave_source_tree();
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        let helper = real.join("lib/helper.py");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "x = 1\n").unwrap();
+
+        // As FSEvents gives it (a directory above) and as inotify does (no path).
+        let rescan = || notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        let concerns = Concerns::default();
+        concerns.read(std::slice::from_ref(&helper));
+        for notice in [rescan().add_path(real.clone()), rescan()] {
+            assert!(dropped(&notice), "{notice:?}");
+            assert!(!concerns.of(&notice), "it names no file: {notice:?}");
+        }
+        let write = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        assert!(!dropped(&event(write, &helper)));
+        assert!(!dropped(&notify::Event::new(EventKind::Other)));
+
+        let sources = sources(dir.path());
+        let (_changed, lost, mut reports) = reports();
+        let mut loads = sources.loads.subscribe();
+        let mut checked = 0;
+        let hour = Duration::from_secs(3600);
+        let mut follow = |_: &barca_service::dag::Dag| {};
+        sources.put_loaded(seen(&helper));
+
+        // Events were lost and no file changed: nothing to load.
+        lost.send_replace(());
+        let next = next_change(
+            &sources,
+            &mut reports,
+            &mut loads,
+            &mut checked,
+            false,
+            &mut follow,
+        );
+        assert!(tokio::time::timeout(hour, next).await.is_err());
+
+        // One of the lost events was this write.
+        std::fs::write(&helper, "x = 12\n").unwrap();
+        lost.send_replace(());
+        let began = tokio::time::Instant::now();
+        let next = next_change(
+            &sources,
+            &mut reports,
+            &mut loads,
+            &mut checked,
+            false,
+            &mut follow,
+        );
+        let wake = tokio::time::timeout(hour, next)
+            .await
+            .expect("a notice that events were lost starts no look at the files");
+        assert_eq!(wake, Some(Wake::Missed));
+        assert_eq!(began.elapsed(), Duration::ZERO);
     }
 }
