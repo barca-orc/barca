@@ -205,16 +205,45 @@ invalidation. A subsequent verified post may replace an invalidated result under
 run hash; ordinary conflicting posts retain the existing non-determinism checks.
 
 The server invalidates every success it holds for the named step ids when the request
-arrives, whenever each was recorded: the refreshing machine computes all of them again and
-overwrites their objects in the store, so no row the server holds then describes the object
-the store will hold. It also keeps the ids (the `ledger_refreshes` table) until that run is
-posted. A result of one of them that reaches the ledger in between (a post that was waiting
-on some machine, another machine's run) is recorded as usual, and the refresh run's post then
-replaces it: the post is checked against the store first, so the row the ledger answers with
-afterwards carries the digest of the object the store holds. The poster still gets the step in
-`bytes_changed`. A step the refresh did not name is an ordinary conflicting post. A refresh
-whose run is never posted (it was killed) leaves its ids for 30 days; a refresh request of a
-run that is already recorded changes nothing.
+arrives, whenever each was recorded: the refreshing machine is about to compute those steps
+again and overwrite their objects in the store, so a row the server holds then does not
+describe the object the store will hold. There is no cutoff, and that has three consequences:
+
+- A result another machine posted after the refresh command started, and before the request
+  arrived, is invalidated too.
+- A refresh does not always compute its whole scope. A run that is killed or fails leaves
+  steps uncomputed, and a step is satisfied without computing by a result recorded after the
+  refresh was accepted (`refreshed_by_this_run`, `barca docs refresh`). What the request
+  invalidated for a step the run did not compute stays invalidated: the next machine that
+  needs the step computes it.
+- A refresh request sent again before its run is recorded (the command was retried with the
+  same run) invalidates again, results recorded since the first request included. A request
+  of a run that is already recorded changes nothing.
+
+The server also keeps the ids (the `ledger_refreshes` table) until that run is recorded. A
+result of one of them that reaches the ledger in between (a post that was waiting on some
+machine, another machine's run) is recorded as usual. What the refresh run's post then does
+with it depends on what the store could tell the server about the object:
+
+- **A store that reports a digest** (a local directory). The post is accepted only when the
+  object in the store has the post's SHA-256, and it replaces the result recorded in between:
+  the row the ledger answers with afterwards carries the digest of the object the store holds.
+- **An object store** (S3, GCS, Azure) reports a size and no digest, so the check says that
+  the object is there and as long as the post's result, not that it is the post's bytes. If
+  the other run wrote the object after the refresh run did, the refresh run's post still
+  passes. So it replaces nothing: the result recorded in between and the refresh run's own
+  are both invalidated, the ledger answers with neither, and the next machine that needs the
+  step computes it and overwrites the object. Guaranteed there: such a step is never left with
+  a digest the server did not verify. Not guaranteed: that a row's digest is the stored
+  object's in general, because every post to an object store is accepted on existence and
+  size (two machines that overwrite each other's object with results of the same length are
+  told apart only by the machine that reads the copy, with the warning
+  `the copy at <path> is not the one this result was recorded with`).
+
+The poster gets the step in `bytes_changed` in both cases. A step the refresh did not name is
+an ordinary conflicting post. A refresh whose run is never recorded (it was killed, or its
+post is refused every time) leaves its ids for 30 days: the server drops older ones when it
+starts, with each refresh request and with each run it records.
 
 Up to 0.63.9 the server invalidated only the rows it had recorded before `accepted_at`, the
 time the refresh command started by the client's clock. The command sends this machine's

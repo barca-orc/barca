@@ -264,7 +264,7 @@ class Proxy:
     0.63 or earlier), and `max_body` answers `413` with its own page to a larger body of a
     `POST` to `limited`. `fail_run_post` answers `503` to that `POST /ledger/runs`, and
     `delay_run_post` holds each `POST /ledger/runs` for that many seconds before the server
-    gets it."""
+    gets it, and a cleared `gate` holds it until the test sets the event."""
 
     def __init__(self, upstream: str) -> None:
         self.old = False
@@ -275,6 +275,8 @@ class Proxy:
         self.parts: list[int | None] = []
         self.fail_run_post: int | None = None
         self.delay_run_post = 0.0
+        self.gate = threading.Event()
+        self.gate.set()
         proxy = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -323,6 +325,7 @@ class Proxy:
                 if self.path == "/ledger/runs":
                     proxy.parts.append(json.loads(body).get("part"))
                     time.sleep(proxy.delay_run_post)
+                    proxy.gate.wait(timeout=120)
                     if proxy.fail_run_post == len(proxy.parts):
                         error = {
                             "kind": "infra",

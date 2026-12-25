@@ -304,4 +304,12 @@ results and changed hashes still run. Selective cascade and cutoff rules remain 
 Tasks outside scheduled ticks can repeat after a restart, including completed side effects;
 refresh does not promise exactly-once task execution. See `barca docs serve-ops`.
 
+That acceptance time is this machine's, for the database the run records in. With a
+configured server the refresh is also sent to the server's ledger before anything runs, and
+there it has no cutoff: the server invalidates every result it holds for the refreshed steps
+when the request arrives, one another machine posted after this command started included. A
+refresh that is killed or fails before it computes a step leaves that step invalidated on the
+server, and the next machine that needs it computes it; sending the request again before the
+run is recorded invalidates again. See `barca docs server-mode`.
+
 See also: `barca docs cache`, `barca docs partitions`, `barca docs status`, `barca docs hashing`.

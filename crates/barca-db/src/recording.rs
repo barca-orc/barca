@@ -284,11 +284,11 @@ async fn answer_recorded(
     run_id: String,
     post: &LedgerPost,
 ) -> Result<Result<PostAccepted, PostRefused>, libsql::Error> {
+    let mut steps = db::materializations::PostedSteps::prepare(conn).await?;
     for step in &post.steps {
-        if db::materializations::posted_step(conn, &run_id, &step.node_id)
-            .await?
-            .is_some()
-            || db::materializations::held_hashes(conn, &step.node_id, &step.run_hash)
+        if steps.posted_step(&run_id, &step.node_id).await?.is_some()
+            || steps
+                .held_hashes(&step.node_id, &step.run_hash)
                 .await?
                 .is_some()
         {
@@ -339,7 +339,8 @@ pub async fn recorded_post(
 /// a different digest the ledger keeps its row, unless a refresh invalidated the row or the
 /// refresh of this run named the step ([`accept_refresh`]): the step's row is then recorded
 /// and is the one the ledger answers with. Both cases report the changed digest in
-/// `bytes_changed`.
+/// `bytes_changed`. Every object is taken as checked against the store's own digest
+/// ([`record_checked_post`] says which were not).
 ///
 /// Refused, with nothing of the request recorded ([`PostRefused`], #1357): the last request
 /// of a run in numbered parts when an earlier one is not held; a step the run already
@@ -348,6 +349,27 @@ pub async fn recorded_post(
 pub async fn record_post(
     db_path: &str,
     post: &LedgerPost,
+) -> Result<Result<PostAccepted, PostRefused>, BarcaError> {
+    record_checked_post(db_path, post, &HashSet::new()).await
+}
+
+/// [`record_post`] of a post whose steps `by_size` (step ids) were checked against the store
+/// by size alone: the store gave no digest of their objects, as every object store does
+/// (`python/barca/_state.py` `stat`), so the server does not know that the object is the
+/// bytes the post describes.
+///
+/// That changes one case. A step this run's refresh named, held with another digest (a result
+/// recorded between the refresh and this post), is replaced when the object was checked by
+/// digest: the store holds this post's bytes. Checked by size, it is not known which of the
+/// two runs wrote the object last (the other one may have, after this run did: both pass a
+/// size check when their results are as long), so neither row stays valid: the held row is
+/// invalidated, this run's is recorded invalidated, and the next machine that needs the step
+/// computes it and overwrites the object. Up to 0.63.9 the held row was kept, and it was the
+/// right one when the other run wrote last.
+pub async fn record_checked_post(
+    db_path: &str,
+    post: &LedgerPost,
+    by_size: &HashSet<String>,
 ) -> Result<Result<PostAccepted, PostRefused>, BarcaError> {
     let failed = |e: libsql::Error| BarcaError::Db(format!("failed to record a ledger post: {e}"));
     let run_id = post.server_run_id();
@@ -413,12 +435,16 @@ pub async fn record_post(
         let mut bytes_changed = Vec::new();
         // Rows this request took out of what the ledger answers with.
         let mut superseded = 0;
+        let mut steps = db::materializations::PostedSteps::prepare(&conn)
+            .await
+            .map_err(failed)?;
         for step in &post.steps {
             // A part that is sent again (its answer was lost, or a later part failed) adds
             // nothing: this run already has the step's row. A second row that says something
             // else of the step (another run hash, outcome or digest) is not a repeat, and
             // the first would shadow it: the request is refused.
-            if let Some(row) = db::materializations::posted_step(&conn, &run_id, &step.node_id)
+            if let Some(row) = steps
+                .posted_step(&run_id, &step.node_id)
                 .await
                 .map_err(failed)?
             {
@@ -451,7 +477,8 @@ pub async fn record_post(
                 );
             }
             if StepStatus::Success.is(Some(&step.status)) {
-                let held = db::materializations::held_hashes(&conn, &step.node_id, &step.run_hash)
+                let held = steps
+                    .held_hashes(&step.node_id, &step.run_hash)
                     .await
                     .map_err(failed)?;
                 if let Some(previous) = held.as_ref().filter(|h| h.invalidated) {
@@ -460,9 +487,7 @@ pub async fn record_post(
                     if previous.output.is_some() && previous.output != step.digest {
                         bytes_changed.push(step.node_id.clone());
                     }
-                    db::materializations::insert_posted_step(&conn, &run_id, step)
-                        .await
-                        .map_err(failed)?;
+                    steps.insert(&run_id, step).await.map_err(failed)?;
                     continue;
                 }
                 match held.as_ref().map(|h| h.output.as_deref()) {
@@ -479,22 +504,32 @@ pub async fn record_post(
                     // Held with other bytes, and this run's refresh named the step: the row
                     // reached the ledger after the refresh was accepted (a post that was
                     // waiting on some machine, another machine's run), and the refresh has
-                    // put its copy in the store since, which this post was verified against.
-                    // The ledger answers with the copy the store holds (#1381).
+                    // put its copy in the store since.
                     Some(Some(_))
-                        if db::ledger_refreshes::names(&conn, client_run_id, &step.node_id)
+                        if steps
+                            .refresh_names(client_run_id, &step.node_id)
                             .await
                             .map_err(failed)? =>
                     {
                         bytes_changed.push(step.node_id.clone());
-                        superseded += db::materializations::supersede_held(
-                            &conn,
-                            client_run_id,
-                            &step.node_id,
-                            &step.run_hash,
-                        )
-                        .await
-                        .map_err(failed)?;
+                        if by_size.contains(&step.node_id) {
+                            // The store gave no digest: the object may be the other run's,
+                            // written after this run's. Neither row may answer, so this
+                            // run's is recorded (a repeat of the request finds it) and
+                            // invalidated with the held one.
+                            steps.insert(&run_id, step).await.map_err(failed)?;
+                            superseded += steps
+                                .supersede_held(client_run_id, &step.node_id, &step.run_hash)
+                                .await
+                                .map_err(failed)?;
+                            continue;
+                        }
+                        // This post was verified against the store's digest: the ledger
+                        // answers with the copy the store holds (#1381).
+                        superseded += steps
+                            .supersede_held(client_run_id, &step.node_id, &step.run_hash)
+                            .await
+                            .map_err(failed)?;
                     }
                     // Held with other bytes: the ledger's row stays the truth.
                     Some(Some(_)) => {
@@ -505,10 +540,9 @@ pub async fn record_post(
                     Some(None) | None => {}
                 }
             }
-            db::materializations::insert_posted_step(&conn, &run_id, step)
-                .await
-                .map_err(failed)?;
+            steps.insert(&run_id, step).await.map_err(failed)?;
         }
+        drop(steps);
         if superseded > 0 {
             db::freshness_proofs::invalidate(&conn)
                 .await
@@ -520,6 +554,9 @@ pub async fn record_post(
             db::ledger_refreshes::finish(&conn, client_run_id)
                 .await
                 .map_err(failed)?;
+            // The ids of refreshes whose runs were never recorded, once they are old: a
+            // seek for each such refresh (`ledger_refreshes::prune`).
+            db::ledger_refreshes::prune(&conn).await.map_err(failed)?;
         }
         Ok::<_, BarcaError>((run_id, bytes_changed))
     })
@@ -540,8 +577,11 @@ pub async fn record_post(
 /// run is posted.
 ///
 /// "Holds" means when the request is recorded, whatever time the rows or the request carry:
-/// the refreshing machine computes every one of these steps again and overwrites the store's
-/// object, so no row that is here now describes the object the store will hold. Up to 0.63.9
+/// the refreshing machine is about to compute these steps again and overwrite the store's
+/// objects, so a row that is here now does not describe the object the store will hold. That
+/// includes a result another machine posted after the refresh command started; if the
+/// refreshing run then dies before it computes a step, the next machine that needs the step
+/// computes it. A request sent again before the run is recorded invalidates again. Up to 0.63.9
 /// the rows were compared with the time the refresh command started, by the client's clock,
 /// and a result recorded here after that (the command's own waiting post, sent just before
 /// the refresh) stayed valid with a digest the store no longer had (#1381).
@@ -573,6 +613,11 @@ pub async fn accept_refresh(
             return Ok(());
         }
         db::ledger_refreshes::prune(&conn).await.map_err(failed)?;
+        // In id order: the rows of `materializations` and `ledger_refreshes` are then
+        // reached in the order their indexes hold them. 400,000 ids in another order took
+        // five times as long.
+        let mut nodes: Vec<&String> = nodes.iter().collect();
+        nodes.sort_unstable();
         let mut changed = 0;
         for chunk in nodes.chunks(4096) {
             let ids = serde_json::to_string(chunk).expect("step identities are JSON");
@@ -591,6 +636,17 @@ pub async fn accept_refresh(
         Ok::<_, BarcaError>(())
     })
     .await
+}
+
+/// Drop the step ids of the refreshes whose runs were never recorded here and that are 30
+/// days old (`ledger_refreshes`): a server does this when it starts, so one that gets no
+/// refresh request and no post for a long time does not keep them. How many ids were dropped.
+pub async fn prune_refreshes(db_path: &str) -> Result<u64, BarcaError> {
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    db::ledger_refreshes::prune(&conn)
+        .await
+        .map_err(|e| BarcaError::Db(format!("failed to drop old refresh scopes: {e}")))
 }
 
 /// The first 12 characters of a run hash, for a message.

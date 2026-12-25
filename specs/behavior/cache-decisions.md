@@ -410,7 +410,8 @@ eligible. Retrying the same invalidation does not invalidate these later success
 That boundary is for the database the refreshing run records in. A refresh another machine
 asks a server's ledger for has none: the server invalidates every success it holds for the
 scope when the request arrives, and the refreshing run's post replaces one recorded after
-that (`specs/interfaces/materialization-digests.md`, #1381).
+that, or leaves neither valid when the store gave no digest to verify it with
+(`specs/interfaces/materialization-digests.md`, #1381).
 Incremental proofs are scoped to a refresh-invalidation revision as well as appended history;
 a kill before any new result is recorded cannot preserve a pre-refresh proof. Incremental
 bulk reads exclude invalidated rows just like ordinary cache lookups.

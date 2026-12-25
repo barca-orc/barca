@@ -237,10 +237,13 @@ every database from before 0.29.2 (#629):
 - `ledger_refreshes` (#1381, on a server): `(run_id TEXT, node_id TEXT, created_at TEXT,
   PRIMARY KEY (run_id, node_id)) WITHOUT ROWID`, the step ids a refresh on another machine
   named (`POST /ledger/refresh`; `run_id` is that machine's run id) until its run is posted.
-  A verified post of that run replaces a success the ledger holds with another digest for
-  such a step (one recorded after the refresh), where any other post leaves the held row. The
-  rows are deleted in the transaction that records the run, and the rows of a refresh whose
-  run is never posted by the first refresh request 30 days later. Created by `init_db`. Older
+  A post of that run verified against the store's digest replaces a success the ledger
+  holds with another digest for such a step (one recorded after the refresh), where any other
+  post leaves the held row; one verified by size alone (an object store) invalidates the held
+  row and its own. The rows are deleted in the transaction that records the run. The rows of
+  a refresh whose run is never recorded are deleted once they are 30 days old, when the
+  server starts, by a refresh request and by a recorded post: a seek of the primary key for
+  each refresh held, which is dated by its first row. Created by `init_db`. Older
   binaries ignore it: a server of 0.63.9 or earlier run on the database leaves the rows, and
   they say nothing once their run is recorded.
 - `idx_runs_client (client_run_id) WHERE client_run_id IS NOT NULL` (#1357, a partial index on
@@ -554,8 +557,9 @@ the refresh's original acceptance time, normalizing legacy whole-second timestam
 leave later successes eligible. A refresh another machine asks a server for
 (`POST /ledger/refresh`) marks every success held for the selected identities, whenever it
 was recorded, except the rows of the refreshing run itself, and a row recorded between that
-and the refreshing run's post is marked by the post that replaces it (`ledger_refreshes`,
-#1381). The marker is independent of run retention and survives
+and the refreshing run's post is marked by the post that replaces it, or, when the store
+gave no digest to verify that post with, together with that post's own row
+(`ledger_refreshes`, #1381). The marker is independent of run retention and survives
 backup/restore. Older snapshots gain the nullable column through additive migration.
 Conformance: `refresh_invalidations_survive_reopen_and_agree_across_lookup_paths` and
 `python/tests/test_refresh_failure_retry.py`.

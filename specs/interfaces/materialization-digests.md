@@ -65,13 +65,19 @@ report only when that node is eligible for deterministic-byte checking. Its loca
 An explicit refresh accepted by the server invalidates the rows it holds in the refresh's
 planned scope before computation, whenever they were recorded. A verified post can replace an
 invalidated row under the same run hash, and the refreshing run's post also replaces a row of
-that scope recorded after the refresh was accepted (#1381): the ledger then holds the digest
-of the object the refresh left in the store. The old digest still participates in `bytes_changed` diagnostics, including when uploads
+that scope recorded after the refresh was accepted (#1381), when the store reported the
+object's SHA-256 and it is the post's: the ledger then holds the digest of the object in the
+store. A store that reports only a size (an object store) verifies no bytes, and the row
+recorded in between may be the one whose bytes the store holds: the refreshing run's post
+replaces nothing there, both rows are invalidated, and the ledger answers with neither until
+a later run posts the step. The old digest still participates in `bytes_changed` diagnostics, including when uploads
 delay the post; a Manual or `deterministic=False` asset remains exempt from the client warning.
 This exception does not permit ordinary posts to overwrite eligible ledger results.
-Conformance: `db::ledger_refreshes::tests` and
+Conformance: `db::ledger_refreshes::tests`,
 `after_a_refresh_the_ledger_holds_the_digest_of_the_object_in_the_store`
-(`crates/barca-server/tests/api.rs`).
+(`crates/barca-server/tests/api.rs`),
+`a_refresh_run_checked_by_size_never_leaves_a_digest_the_store_may_not_hold`
+(`crates/barca-store/src/ledger.rs`) and `python/tests/test_server_ledger_refresh.py`.
 Conformance: `test_the_same_run_hash_with_other_bytes_warns_once`,
 `test_a_held_manual_refresh_is_posted_without_the_nondeterminism_warning`, and
 `python/tests/test_refresh_failure_retry.py`.

@@ -438,10 +438,14 @@ reuse, whenever it was recorded (`accepted_at` is required and not compared with
 to 0.63.9 only rows recorded before it were invalidated). Clients must wait for
 acceptance before computing. A body is at most 2 MiB (`413` with the error envelope beyond
 it); a client names more identities in several requests with the same `run_id` (`barca` sends at most 20,000 in one), and waits for every one. Invalid requests return 400, read-only servers 403, and draining
-servers 503. A request of a run that is already recorded changes nothing. Explicit
+servers 503. A request of a run that is already recorded changes nothing; one sent again
+before its run is recorded invalidates again. Explicit
 pins and history remain readable. Verified ledger posts can replace invalidated successes,
 and the refreshing run's post replaces a result of its scope recorded after the refresh was
-accepted; ordinary conflicting posts retain the existing digest checks.
+accepted when the store reported the object's digest. With a store that reports only a size
+(an object store) that post is not verified to be the object's bytes: it replaces nothing,
+and both results are invalidated. Ordinary conflicting posts retain the existing digest
+checks. See [Server mode](/reference/server-mode/) for what a refresh guarantees.
 
 ### Replay a run
 
