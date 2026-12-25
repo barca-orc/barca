@@ -133,7 +133,10 @@ def second(k: str, value) -> int: return len(value)
     args = ("get", "pipeline.py", "--dry-run", "--json", "--partition", selected)
     held = barca(tmp_path, *args, env=clean_env(BARCA_TEST_PREDICT_WINDOW="0"))
     if held.returncode == 0:
-        same(tmp_path, (args,))
+        # `second` with a selected key `first` lacks is skipped (#1403); when `first` has
+        # none of the selected keys either, no key is left to decide by window.
+        nodes = json.loads(held.stdout)["partition_selection"]["nodes"]
+        same(tmp_path, (args,), windowed=any(node["selected"] != 0 for node in nodes))
     else:
         # The ordinary predictor refuses an input whose static domain was removed entirely.
         assert held.returncode == 3, held.stderr
@@ -228,7 +231,7 @@ def value(k: str) -> str: return k * 2
 
 
 @pytest.mark.parametrize("kind", ["literal", "list", "dict"])
-def test_empty_exact_tuple_input_keeps_the_ordinary_error_without_retry(tmp_path, kind):
+def test_a_reader_of_exact_tuples_its_input_lacks_is_skipped_by_every_window(tmp_path, kind):
     (tmp_path / "barca.toml").touch()
     values = [["a"], ["2"], ["a", "z"], ["1", "2"]]
     declarations = [
@@ -247,7 +250,10 @@ def first(a: str, b: str) -> str: return a + b
 def second(a: str, b: str, value) -> int: return len(value)
 """)
     get(tmp_path, "s0", "s1", "s2", "s3", "pipeline.py")
-    errors = []
+    # `first` has neither selected tuple, so `second` would read it whole: with no target
+    # it is skipped, not computed from the selected keys of `first` (#1403; this ended with
+    # exit 3, "no selected keys", before).
+    documents = []
     selected = '[{"a":"a","b":"1"},{"a":"z","b":"2"}]'
     for window in ("0", "1", "7"):
         result = barca(
@@ -260,9 +266,8 @@ def second(a: str, b: str, value) -> int: return len(value)
             selected,
             env=clean_env(BARCA_TEST_PREDICT_WINDOW=window, BARCA_TRACE_TIMING="1"),
         )
-        assert result.returncode == 3, result.stderr
+        assert result.returncode == 0, result.stderr
         assert "windows stopped" not in result.stderr
-        errors.append(
-            next(json.loads(line) for line in result.stderr.splitlines() if line.startswith("{"))
-        )
-    assert all(error == errors[0] for error in errors)
+        documents.append(scrub(json.loads(result.stdout)))
+    assert documents[0]["partition_selection"]["skipped_nodes"] == ["pipeline.py:second"]
+    assert all(document == documents[0] for document in documents)

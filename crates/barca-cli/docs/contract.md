@@ -790,7 +790,10 @@ unless `--with-upstream` (experimental) is given: otherwise the command is a usa
 (exit 2) before anything runs, whose `remediation` names the flag. `--with-upstream` requires
 `--partition` and, on `get`, a target (with none the selection skips fan-ins, so the flag has
 nothing to apply to: a usage error), and `--with-upstream --server` is a usage error: a server
-request does not carry it yet (`barca docs partitions`, "Selecting keys").
+request does not carry it yet (`barca docs partitions`, "Selecting keys"). An input with the
+target's dimensions that lacks a selected key is such a node too (#1403): the key reads every
+key of it, so it is listed in `upstream_nodes` and not in `nodes`. With no target, the node
+that has such a key is in `skipped_nodes`.
 
 Up to 0.24, `final_output` held the value of a json artifact and a terminal printed the value;
 `-o value` (with `--json` for the JSON line) prints it now. A partitioned target returned the
