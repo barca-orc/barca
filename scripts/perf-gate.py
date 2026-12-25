@@ -90,6 +90,10 @@ inspection
             steps one by one (the sensor here) and decided the keys in windows
             (`dry run: decided (N keys held, W windows, H run hashes after a window)` in BARCA_TRACE_TIMING's output);
             holding every key, as before #656, is 40,001;
+          - counted: the connection the keys were read through could keep under
+            INSPECTION_MAX_PAGE_CACHE_KIB of the metadata DB's pages (the same line's
+            `K KiB of page cache`, 2,048 in each read): a writer's 32,768 fill with pages
+            a windowed prediction reads once, which was most of a dry run's memory;
           - the process's peak memory under INSPECTION_MAX_PREDICTED_KIB;
           - timed, the same backstop.
           A third read by a new process, `barca status scored --overview --json`, is the key
@@ -243,6 +247,10 @@ INSPECTION_MAX_KIB = int(os.environ.get("INSPECTION_MAX_KIB", "32768"))
 INSPECTION_MAX_MS = float(os.environ.get("INSPECTION_MAX_MS", "3000"))
 INSPECTION_MAX_HELD = int(os.environ.get("INSPECTION_MAX_HELD", "16"))
 INSPECTION_MAX_PREDICTED_KIB = int(os.environ.get("INSPECTION_MAX_PREDICTED_KIB", "65536"))
+# - inspection after a code edit, counted: the page cache of the connection the windows are
+#   read through, 2,048 KiB in all three reads; the dry run's was 32,768 (a writer's) until
+#   it bounded it, and filled: 41 MiB of pages at 200,000 keys an asset.
+INSPECTION_MAX_PAGE_CACHE_KIB = int(os.environ.get("INSPECTION_MAX_PAGE_CACHE_KIB", "4096"))
 # - the key view after a code edit, counted: 1 step held and 16 windows, as the other two;
 #   0.63.1 held 40,001;
 # - the key view after a code edit, memory: 60,048-64,272 KiB with the change and 99,568 KiB on
@@ -828,6 +836,7 @@ def inspection(binary: str) -> tuple[bool, dict]:
             "wall_ms": INSPECTION_MAX_MS,
             "keys_held": INSPECTION_MAX_HELD,
             "predicted_peak_kib": INSPECTION_MAX_PREDICTED_KIB,
+            "page_cache_kib": INSPECTION_MAX_PAGE_CACHE_KIB,
             "listed_peak_kib": INSPECTION_MAX_LISTED_KIB,
         },
     }
@@ -908,7 +917,9 @@ def inspection(binary: str) -> tuple[bool, dict]:
     row["listed_peak_kib"] = listed[3]
     held = [
         re.search(
-            r"dry run: decided \((\d+) keys held, (\d+) windows, (\d+) run hashes after", r[1]
+            r"dry run: decided \((\d+) keys held, (\d+) windows, (\d+) run hashes after "
+            r"a window, (\d+) KiB of page cache\)",
+            r[1],
         )
         for r in predicted
     ]
@@ -918,6 +929,7 @@ def inspection(binary: str) -> tuple[bool, dict]:
     row["keys_held"] = [int(found[1]) for found in held]
     row["windows"] = [int(found[2]) for found in held]
     row["hashes_after_a_window"] = [int(found[3]) for found in held]
+    row["page_cache_kib"] = [int(found[4]) for found in held]
     by_name = {node["name"]: node.get("partitions") or {} for node in edited[0]["nodes"]}
     steps = {
         step["id"].rsplit(":", 1)[-1]: step.get("partitions") or {} for step in dry_run[0]["steps"]
@@ -940,6 +952,7 @@ def inspection(binary: str) -> tuple[bool, dict]:
         and max(row["keys_held"]) <= INSPECTION_MAX_HELD
         and min(row["windows"]) > 0
         and max(row["hashes_after_a_window"]) <= INSPECTION_MAX_HELD
+        and max(row["page_cache_kib"]) < INSPECTION_MAX_PAGE_CACHE_KIB
         and max(row["predicted_peak_kib"]) < INSPECTION_MAX_PREDICTED_KIB
         and row["listed_peak_kib"] < INSPECTION_MAX_LISTED_KIB
         and max(row["predicted_wall_ms"]) < INSPECTION_MAX_MS

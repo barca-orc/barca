@@ -76,6 +76,33 @@ impl CacheReader {
         Ok(cache)
     }
 
+    /// Let this reader's connection keep no more pages than a [`ReadView`]'s does
+    /// ([`VIEW_CACHE_KIB`]), and say how many KiB it may keep now. For a reader that goes
+    /// through a large table once, in order, and comes back to no page: a prediction that
+    /// decides a partitioned node's keys a window at a time (#656). On the connection a
+    /// process writes through, the 32 MiB a writer keeps ([`WRITER_CACHE_KIB`]) otherwise
+    /// fill with pages nothing reads again: 41 of the 46 MiB a dry run had allocated at
+    /// 200,000 keys an asset, where the prediction's own state was 6. The pages already
+    /// held beyond the bound are let go here, and the next operation on the connection has
+    /// a writer's cache again ([`connection_for`]): this reader holds the database's lock
+    /// and guard for as long as it lives, so no other operation reads through the
+    /// connection meanwhile. A view's connection is at the bound already.
+    pub async fn bound_page_cache(&self) -> Option<u32> {
+        let _ = self
+            .conn
+            .execute(&format!("PRAGMA cache_size = -{VIEW_CACHE_KIB}"), ())
+            .await;
+        self.page_cache_kib().await
+    }
+
+    /// The page cache this reader's connection may keep, in KiB; `None` when SQLite does not
+    /// say, or counts it in pages.
+    pub async fn page_cache_kib(&self) -> Option<u32> {
+        let mut rows = self.conn.query("PRAGMA cache_size", ()).await.ok()?;
+        let size = rows.next().await.ok()??.get::<i64>(0).ok()?;
+        u32::try_from(size.checked_neg()?).ok()
+    }
+
     pub fn allows_artifact(&self, path: &str) -> bool {
         self.local_artifact_dir
             .as_deref()
@@ -547,6 +574,37 @@ impl CacheReader {
             return Ok(None);
         };
         Ok(row.get::<String>(0).ok())
+    }
+}
+
+#[cfg(test)]
+mod page_cache_tests {
+    use crate::db::{CacheReader, ReadView, VIEW_CACHE_KIB, WRITER_CACHE_KIB};
+
+    /// A reader that bounds its page cache has a view's for as long as it lives, on the
+    /// connection the process keeps, and the next operation on that connection has a
+    /// writer's again (#656). A view's reader is at the bound before and after.
+    #[tokio::test]
+    async fn a_bounded_page_cache_is_a_views_until_the_next_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.db").display().to_string();
+        crate::db::init_db(&path).await.unwrap();
+        let cache = CacheReader::open(&path).await.unwrap();
+        assert_eq!(cache.page_cache_kib().await, Some(WRITER_CACHE_KIB));
+        assert_eq!(cache.bound_page_cache().await, Some(VIEW_CACHE_KIB));
+        assert_eq!(cache.page_cache_kib().await, Some(VIEW_CACHE_KIB));
+        drop(cache);
+        let cache = CacheReader::open(&path).await.unwrap();
+        assert_eq!(
+            cache.page_cache_kib().await,
+            Some(WRITER_CACHE_KIB),
+            "the kept connection is a writer's again"
+        );
+        drop(cache);
+        let view = ReadView::open(&path).await.unwrap().unwrap();
+        let cache = CacheReader::open(view.path()).await.unwrap();
+        assert_eq!(cache.page_cache_kib().await, Some(VIEW_CACHE_KIB));
+        assert_eq!(cache.bound_page_cache().await, Some(VIEW_CACHE_KIB));
     }
 }
 

@@ -8,6 +8,30 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **A dry run over a large partition domain no longer fills a 32 MiB page cache (#656).**
+  `barca get|run --dry-run` reads the metadata DB through the connection the process
+  writes through, whose page cache may hold 32 MiB. A heap profile of a dry run at 200,000
+  keys an asset (400,000 partition keys) shows that cache was what the dry run held: 41 of
+  the 46 MiB allocated were SQLite pages, and the prediction's own state was 6 MiB, one
+  window of 4,096 keys wide (2.5 MiB at 20,000 keys an asset, where a window is smaller).
+  Keys decided a window at a time are read once, so their connection now keeps a read
+  view's 2 MiB for as long as the prediction reads, and a writer's again afterwards; a
+  prediction that holds every key reads as before. The JSON, the lock and the files beside
+  the database are unchanged. A sensor and two chained assets, `fast` profile builds on
+  one loaded laptop (macOS, the process's peak memory footprint, three runs each): a dry
+  run at 20,000 keys an asset goes from 47-49 MiB to 16-18, at 200,000 from 60-67 MiB to
+  26-28, at 400,000 from 66-67 MiB to 29-30, in no more CPU time (4.6-4.8 s against
+  5.3-7.8 s at 200,000). With an unpartitioned asset, a `collect()` and a task at 100,000
+  keys an asset: 59-67 MiB to 22-28. After a code edit the same: 63-67 MiB to 23-28 at
+  200,000. `barca status` already read through a view and is unchanged: 28-30 MiB after
+  a code edit at 200,000 keys an asset and 30-32 at 400,000. `BARCA_TRACE_TIMING`'s
+  `dry run: decided` line now ends with the page cache its connection could fill, and the
+  merge gate fails a windowed prediction whose connection could keep 4 MiB or more.
+  Decision time still grows with the keys, 12 to 23 microseconds of CPU a partition key in
+  these builds, and a dry run still holds the metadata lock while it decides.
+
 ## 0.64.1 (2026-12-25)
 
 ### Features
