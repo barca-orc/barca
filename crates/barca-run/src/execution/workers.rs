@@ -92,6 +92,7 @@ pub(super) async fn start_workers(
     // What is settled and may let a held post go, and whether the run waited for another.
     let mut settled: std::collections::HashSet<String> = Default::default();
     let mut waited = false;
+    let mut awaited_returns = Vec::new();
     let mut earlier = Vec::new();
     let store: Option<StoreSync> = if started.store_checked {
         trace_point!(
@@ -155,6 +156,7 @@ pub(super) async fn start_workers(
             Ok(taken) => {
                 settled = taken.settled;
                 waited = taken.waited;
+                awaited_returns = taken.returned;
                 taken.beside
             }
             Err(error) => {
@@ -187,6 +189,7 @@ pub(super) async fn start_workers(
                 ))
                 .await?;
         }
+        answer_awaited_returns(db_path, ledger, &awaited_returns).await?;
     }
     // Where this machine keeps the local copies `barca gc` packed (`[cache] pack_small`): a
     // cache hit recorded in the store is read from its pack when it is there.
@@ -293,7 +296,14 @@ pub(super) async fn start_workers(
     trace_point!(started.trace, "pool_started");
     let mut store = store;
     if let Some(s) = store.as_mut() {
-        queue_earlier_uploads(s, &recorder, db_path, run_id, earlier);
+        queue_earlier_uploads(s, &recorder, run_id, earlier);
+        // The uploads a command on this machine waits for go next, the steps this run
+        // computes among them (#1364).
+        tokio::spawn(upload_awaited_first(
+            db_path.clone(),
+            run_id.clone(),
+            s.client.upload_first(),
+        ));
         trace_point!(
             started.trace,
             "earlier_uploads_queued ({})",
@@ -434,6 +444,8 @@ struct Taken {
     settled: std::collections::HashSet<String>,
     /// The run waited for another run's uploads.
     waited: bool,
+    /// The pending results of the nodes a `get -o url` returns that it waited for.
+    returned: Vec<barca_db::pending_uploads::PendingUpload>,
 }
 
 impl TakePending<'_> {
@@ -484,6 +496,7 @@ impl TakePending<'_> {
         // What is settled and may let a held post go: uploaded or dropped here, or waited for.
         let mut settled: std::collections::HashSet<String> = Default::default();
         let mut waited = false;
+        let mut returned: Vec<PendingUpload> = Vec::new();
         // The wait ended without the results (`wait_for_held`): the run does not wait again.
         let mut gave_up = false;
         // What the waits of this command have seen: one limit for all of them.
@@ -524,6 +537,12 @@ impl TakePending<'_> {
             if !waiting.is_empty() && !gave_up {
                 waited = true;
                 settled.extend(waiting.iter().map(|(p, _)| p.store_path.clone()));
+                for (p, _) in &waiting {
+                    let of_returned = first.returned.contains(recover::base_of(&p.node_id));
+                    if of_returned && !returned.iter().any(|r| r.store_path == p.store_path) {
+                        returned.push(p.clone());
+                    }
+                }
                 #[cfg(test)]
                 self.stop_at("waiting").await;
                 let ledger = first.ledger.is_some();
@@ -562,8 +581,48 @@ impl TakePending<'_> {
             beside,
             settled,
             waited,
+            returned,
         })
     }
+}
+
+/// With a server, make this machine's record the answer for the results `awaited` a
+/// `get -o url` returns and has waited for ([`TakePending::run`]), where the ledger has none
+/// (#1364). A step is recorded here when it is computed and posted to the server when its
+/// run ends, so while the run that computed it goes on the ledger does not have it: the
+/// command waited for that run's upload, got no hit, computed the step again and uploaded a
+/// second copy to the same store location. Only a result whose upload is no longer pending
+/// counts (the store confirmed it); one the wait gave up on is computed again, as before.
+async fn answer_awaited_returns(
+    db_path: &str,
+    ledger: &barca_store::ledger::Ledger,
+    awaited: &[barca_db::pending_uploads::PendingUpload],
+) -> Result<(), BarcaError> {
+    if awaited.is_empty() {
+        return Ok(());
+    }
+    let pending: std::collections::HashSet<String> = barca_db::pending_uploads::list(db_path)
+        .await?
+        .into_iter()
+        .map(|p| p.store_path)
+        .collect();
+    let cache = barca_db::db::CacheReader::open(db_path).await?;
+    for p in awaited {
+        let Some(run_hash) = p.run_hash.as_deref() else {
+            continue;
+        };
+        if pending.contains(&p.store_path) {
+            continue;
+        }
+        let recorded = cache
+            .lookup_output(&p.node_id, run_hash)
+            .await
+            .map_err(|e| BarcaError::Db(e.to_string()))?;
+        if let Some(output) = recorded.filter(|output| output.path == p.store_path) {
+            ledger.computed_here(&p.node_id, run_hash, output);
+        }
+    }
+    Ok(())
 }
 
 /// How often [`wait_for_held`] looks at what the holding run has uploaded.
@@ -900,11 +959,10 @@ fn returned_nodes(prepared: &Prepared) -> Vec<String> {
 /// (`drain_store`), and says how many they are.
 ///
 /// They are sent in the order queued, except the ones a command on this machine waits for,
-/// which go next ([`upload_awaited_first`], #1364).
+/// which go next, as the run's own do ([`upload_awaited_first`], #1364).
 fn queue_earlier_uploads(
     store: &mut StoreSync,
     recorder: &StepRecorder,
-    db_path: &str,
     run_id: &str,
     earlier: Vec<barca_db::pending_uploads::PendingUpload>,
 ) {
@@ -945,13 +1003,6 @@ fn queue_earlier_uploads(
             );
         }
     }
-    if let Some(first) = store.client.earlier_first() {
-        tokio::spawn(upload_awaited_first(
-            db_path.to_string(),
-            run_id.to_string(),
-            first,
-        ));
-    }
     let queued = store.earlier.len();
     if queued > 0 {
         barca_model::run_line!(
@@ -964,39 +1015,41 @@ fn queue_earlier_uploads(
     }
 }
 
-/// How often a run that uploads earlier runs' results looks for the ones a command waits for
-/// ([`upload_awaited_first`]).
+/// How often a run with uploads the store has not answered looks for the ones a command
+/// waits for ([`upload_awaited_first`]).
 const AWAITED_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// While `run` uploads results earlier runs left pending beside its steps
-/// ([`queue_earlier_uploads`]), have the ones a command on this machine waits for
-/// ([`wait_for_held`] marks them, [`barca_db::pending_uploads::ask_first`]) uploaded next.
+/// While `run` has uploads its helper has not answered, the steps it computed and the
+/// results earlier runs left pending ([`queue_earlier_uploads`]), have the ones a command on
+/// this machine waits for ([`wait_for_held`] marks them,
+/// [`barca_db::pending_uploads::ask_first`]) uploaded next.
 ///
-/// The helper sends the earlier uploads in the order they were queued, so a command that
-/// needed the last ones waited for the whole queue: 12 s for three results behind 320 others
-/// against a store that took 2 s an upload, where their own uploads take 2 s (#1364). The
-/// run looks every [`AWAITED_POLL`] and asks its helper once for each ([`UploadFirst::ask`]).
-/// It ends when the run holds no upload any more or its helper is gone. Only a run that took
-/// earlier uploads has this task.
+/// The helper sends uploads in the order they were queued, so a command that needed the
+/// last ones waited for the whole queue: 12 s for three results behind 320 others an earlier
+/// run had left, against a store that took 2 s an upload, and 10 s for a `get -o url` of a
+/// step the run had computed behind 320 of its own, where their own uploads take 2 s
+/// (#1364). The run looks every [`AWAITED_POLL`] and names to its helper the ones awaited
+/// then ([`UploadFirst::ask`]); the helper moves each once and leaves one it has started.
+///
+/// A run with nothing to upload reads nothing: the task waits until an upload is queued
+/// ([`UploadFirst::unanswered`]), and looks only while one has no answer. It ends with the
+/// run's transfer client.
+///
+/// [`UploadFirst::ask`]: barca_store::transfer::UploadFirst::ask
+/// [`UploadFirst::unanswered`]: barca_store::transfer::UploadFirst::unanswered
 async fn upload_awaited_first(
     db_path: String,
     run: String,
     first: barca_store::transfer::UploadFirst,
 ) {
-    let mut asked: std::collections::HashSet<String> = Default::default();
-    loop {
+    while first.unanswered().await {
         // A read that fails (the database is busy) is made again at the next look.
-        let mut fresh = Vec::new();
-        if let Ok((held, awaited)) = barca_db::pending_uploads::asked_first(&db_path, &run).await {
-            if held == 0 {
-                return;
-            }
-            fresh.extend(awaited.into_iter().filter(|at| !asked.contains(at)));
-        }
-        if !first.ask(&fresh) {
+        let awaited = barca_db::pending_uploads::asked_first(&db_path, &run)
+            .await
+            .unwrap_or_default();
+        if !first.ask(&awaited) {
             return;
         }
-        asked.extend(fresh);
         tokio::time::sleep(AWAITED_POLL).await;
     }
 }
@@ -1327,6 +1380,132 @@ mod runtime_tests {
             Result<barca_store::ledger::PostAccepted, barca_store::ledger::LedgerError>,
         > {
             panic!("not used")
+        }
+    }
+
+    /// A server that has computed nothing: every pair asked is a miss.
+    struct Empty;
+
+    impl barca_store::ledger::LedgerTransport for Empty {
+        fn url(&self) -> &str {
+            SERVER
+        }
+        fn health(
+            &self,
+        ) -> BoxFuture<
+            '_,
+            Result<barca_store::ledger::ServerHealth, barca_store::ledger::LedgerError>,
+        > {
+            panic!("not used")
+        }
+        fn lookup<'a>(
+            &'a self,
+            _: &'a barca_store::ledger::LookupRequest,
+        ) -> BoxFuture<
+            'a,
+            Result<barca_store::ledger::LookupResponse, barca_store::ledger::LedgerError>,
+        > {
+            Box::pin(async { Ok(Default::default()) })
+        }
+        fn refresh<'a>(
+            &'a self,
+            _: &'a barca_store::ledger::RefreshRequest,
+        ) -> BoxFuture<
+            'a,
+            Result<barca_store::ledger::RefreshAccepted, barca_store::ledger::LedgerError>,
+        > {
+            panic!("not used")
+        }
+        fn post_run<'a>(
+            &'a self,
+            _: &'a barca_store::ledger::LedgerPost,
+        ) -> BoxFuture<
+            'a,
+            Result<barca_store::ledger::PostAccepted, barca_store::ledger::LedgerError>,
+        > {
+            panic!("not used")
+        }
+    }
+
+    /// #1364: with a server, a `get -o url` that waited for a live run's upload of the
+    /// result it returns has this machine's record of it as its hit. The server has no
+    /// record until that run ends, so the command computed the result again and uploaded a
+    /// second copy. A result whose upload is still pending (the wait gave up), one this
+    /// machine recorded elsewhere, and a pair the ledger was not asked about stay as the
+    /// ledger answered.
+    #[tokio::test]
+    async fn an_awaited_result_a_live_run_uploaded_is_a_hit_before_its_run_is_posted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = project(dir.path()).await;
+        let db_path = &cfg.db_path;
+        let layout = barca_store::transfer::ArtifactLayout::new(
+            std::path::PathBuf::from(&cfg.local_artifact_dir),
+            &cfg.artifact_root,
+        );
+        let in_flight = |node: &str| barca_db::pending_uploads::PendingUpload {
+            error: Some(barca_db::pending_uploads::IN_FLIGHT.to_string()),
+            ..pending(&layout, node, "h")
+        };
+        let (done, left, moved, unasked) = (
+            in_flight("p.py:done"),
+            in_flight("p.py:left"),
+            in_flight("p.py:moved"),
+            in_flight("p.py:unasked"),
+        );
+        {
+            let (_db, conn) = barca_db::db::open_conn(db_path).await.unwrap();
+            for (p, at) in [
+                (&done, done.store_path.as_str()),
+                (&left, left.store_path.as_str()),
+                (&moved, "elsewhere/h.json"),
+                (&unasked, unasked.store_path.as_str()),
+            ] {
+                conn.execute(
+                    "INSERT INTO materializations (node_id, run_hash, run_id, status, \
+                     artifact_path, artifact_format, artifact_size_bytes) \
+                     VALUES (?1, 'h', 'h', 'success', ?2, 'json', 1)",
+                    libsql::params![p.node_id.as_str(), at],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        // Only the upload of `left` is still pending.
+        barca_db::pending_uploads::record(db_path, std::slice::from_ref(&left))
+            .await
+            .unwrap();
+        let ledger = barca_store::ledger::Ledger::new(Empty);
+        let key = |p: &barca_db::pending_uploads::PendingUpload| (p.node_id.clone(), "h".into());
+        ledger
+            .prefetch(vec![key(&done), key(&left), key(&moved)])
+            .await
+            .unwrap();
+        let cache = |ledger: &barca_store::ledger::Ledger| {
+            let mut cfg = cfg.clone();
+            cfg.ledger = Some(ledger.clone().attach());
+            async move {
+                barca_store::ledger::CacheReader::for_config(&cfg)
+                    .await
+                    .unwrap()
+            }
+        };
+        let awaited = [done.clone(), left.clone(), moved.clone(), unasked.clone()];
+        answer_awaited_returns(db_path, &ledger, &awaited)
+            .await
+            .unwrap();
+        let reader = cache(&ledger).await;
+        let hit = barca_store::ledger::lookup_cached(&reader, &done.node_id, "h")
+            .await
+            .expect("the result the live run uploaded");
+        assert_eq!(hit.path, done.store_path);
+        for miss in [&left, &moved, &unasked] {
+            assert!(
+                barca_store::ledger::lookup_cached(&reader, &miss.node_id, "h")
+                    .await
+                    .is_none(),
+                "{}",
+                miss.node_id
+            );
         }
     }
 

@@ -26,9 +26,10 @@ class _Requests:
         self._open: set[int] = set()
         # Replies being sent: resolved, and not idle until the bytes are written.
         self._sending = 0
-        # id -> the request, for the ones that can be sent ahead of their turn (`ahead`),
-        # until a thread takes them (`take`).
-        self._queued: dict[int, dict] = {}
+        # Store location -> the upload queued for it in this process, until a thread takes
+        # it (`take`) or it is asked for ahead of its turn (`ahead`). The coordinator sends
+        # one upload to a location at a time, so there is one for each.
+        self._queued: dict[str, dict] = {}
         # Taken by a thread and not yet resolved.
         self._taken: set[int] = set()
 
@@ -37,28 +38,32 @@ class _Requests:
             self._open.add(req_id)
 
     def movable(self, msg: dict) -> None:
-        """`msg`, accepted and about to be queued in this process, may be served ahead of
-        its turn (`ahead`): it is kept until a thread takes it."""
+        """The upload `msg`, accepted and about to be queued in this process, may be served
+        ahead of its turn (`ahead`): it is kept until a thread takes it."""
         with self._lock:
             if msg["id"] in self._open and msg["id"] not in self._taken:
-                self._queued[msg["id"]] = msg
+                self._queued[msg["remote"]] = msg
 
-    def take(self, req_id: int) -> bool:
+    def take(self, msg: dict) -> bool:
         """Whether the calling thread is the one that serves the request: the first to ask,
         of the thread whose turn it is in its queue and the one that serves it ahead of its
         turn. False when it is resolved already too."""
+        req_id = msg["id"]
         with self._lock:
+            queued = self._queued.get(msg.get("remote"))
+            if queued is not None and queued["id"] == req_id:
+                del self._queued[msg["remote"]]
             if req_id not in self._open or req_id in self._taken:
                 return False
             self._taken.add(req_id)
-            self._queued.pop(req_id, None)
             return True
 
-    def ahead(self, req_id: int) -> "dict | None":
-        """The request to serve ahead of its turn, if no thread has taken it yet (and it was
-        queued as movable in this process)."""
+    def ahead(self, remote: str) -> "dict | None":
+        """The upload to `remote` to serve ahead of its turn, if no thread has taken it yet
+        (and it was queued as movable in this process). Given once: asked for again, it is
+        with the thread that was given it, or taken."""
         with self._lock:
-            return self._queued.get(req_id)
+            return self._queued.pop(remote, None)
 
     def start_attempt(self, req_id: int, attempt: int) -> bool:
         """Mark an attempt as started; False if the request was already resolved."""
@@ -81,7 +86,6 @@ class _Requests:
                 return
             self._open.discard(req_id)
             self._running.pop(req_id, None)
-            self._queued.pop(req_id, None)
             self._taken.discard(req_id)
             self._sending += 1
         try:

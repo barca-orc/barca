@@ -1339,11 +1339,14 @@ class TestEarlierUploads:
             h.close()
 
     @pytest.mark.parametrize("small", [False, True])
-    def test_an_earlier_upload_asked_for_first_goes_ahead_of_the_ones_queued_before_it(
-        self, tmp_path, monkeypatch, small
+    @pytest.mark.parametrize("earlier", [True, False])
+    def test_an_upload_asked_for_first_goes_ahead_of_the_ones_queued_before_it(
+        self, tmp_path, monkeypatch, small, earlier
     ):
-        """#1364: a command waits for the last upload of a backlog. `first` sends it while
-        the ones in front of it still wait for the store, and it is uploaded once."""
+        """#1364: a command waits for the last upload of a backlog, one an earlier run left
+        (`earlier`) or a step the run computed itself. `first` names its store location and
+        the helper sends it while the ones in front of it still wait for the store. It is
+        uploaded once, however often it is asked for."""
         if not small:
             monkeypatch.setattr(_transfer, "_SMALL_BYTES", 0)
         release = threading.Event()
@@ -1364,6 +1367,8 @@ class TestEarlierUploads:
         # More than go at once, so the last ones are queued behind the first.
         backlog = _transfer._SMALL_CONCURRENCY + 6 if small else 5
         wanted = backlog
+        root = f"memory://first-{small}-{earlier}"
+        more = {"earlier": True} if earlier else {}
         h = Helper(concurrency=2)
         try:
             for i in range(backlog):
@@ -1372,8 +1377,8 @@ class TestEarlierUploads:
                         "type": "put",
                         "id": i,
                         "local": str(src),
-                        "remote": f"memory://first-{small}/backlog/{i}.bin",
-                        "earlier": True,
+                        "remote": f"{root}/backlog/{i}.bin",
+                        **more,
                     }
                 )
             h.request(
@@ -1381,14 +1386,26 @@ class TestEarlierUploads:
                     "type": "put",
                     "id": wanted,
                     "local": str(src),
-                    "remote": f"memory://first-{small}/wanted/{wanted}.bin",
-                    "earlier": True,
+                    "remote": f"{root}/wanted/{wanted}.bin",
+                    **more,
                 }
             )
             wait_until(lambda: puts, "the first upload of the backlog to start", timeout=30)
-            # Put 0 has started and 9999 is not known: both are left as they are.
-            h.request({"type": "first", "ids": [wanted, 0, 9999]})
+            # Upload 0 has started and the last location has no upload: both are left as
+            # they are. The run names the awaited ones at every look: the second time the
+            # wanted one is with the thread that has it, or answered.
+            asked = {
+                "type": "first",
+                "remotes": [
+                    f"{root}/wanted/{wanted}.bin",
+                    f"{root}/backlog/0.bin",
+                    f"{root}/none.bin",
+                ],
+            }
+            h.request(asked)
+            h.request(asked)
             assert _sized(h.reply()) == {"type": "done", "id": wanted, "size_bytes": 3}
+            h.request(asked)
             assert not release.is_set()
             release.set()
             assert set(h.replies(backlog)) == set(range(backlog))

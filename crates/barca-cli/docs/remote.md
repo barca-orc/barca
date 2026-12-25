@@ -191,9 +191,9 @@ of it, including what a backup contains, the cadence settings and a server's bac
   of their own, half of `transfer_concurrency` (2) at a time, so they are never in front of a
   fetch a step waits for or of an upload of the run; they share the connection to the store
   with the run's transfers. The small ones go with the run's small uploads, in the order they
-  were queued, so a backlog of them is ahead of the run's own small uploads. The ones another
-  command on the machine waits for go next, up to 4 at a time, ahead of both queues and in
-  addition to their limits: with awaited uploads a process sends up to 68 small ones at once
+  were queued, so a backlog of them is ahead of the run's own small uploads. The uploads another
+  command on the machine waits for, these and the run's own, go next, up to 4 at a time,
+  ahead of every queue and in addition to their limits: with awaited uploads a process sends up to 68 small ones at once
   and up to 160 MiB of them, a store sees up to 272 requests from a run with 4 processes, and
   up to 10 large uploads go at once ("When an
   upload fails after the steps succeeded"). Two uploads to
@@ -364,18 +364,24 @@ that run has uploaded them the command's steps are cache hits. A command also as
 server again, once, when a result was pending at the time it first asked: another run may
 have uploaded it in between.
 
-The holding run uploads the awaited results next, ahead of the rest of what it took: it
-looks for them twice a second, and an upload it has already started is not sent again. So
+The holding run uploads the awaited results next, ahead of the rest of what it has queued,
+the results it took from earlier runs and the steps it computed itself: it looks for them
+twice a second while the store has not answered for all its uploads, and an upload it has
+already started is not sent again. So
 the wait lasts about as long as the uploads of those results, not as long as that run's
 whole backlog. (A run holding 323 pending results, the three a `get report` needed queued
 last, against a store that took 2 s an upload: the `get report` had its hits after 2.7 s,
 with 257 results still to upload. Through 0.63.9 it waited 12.3 s, until the last one.) The
 count at the end of the line is how many results that run still holds (the awaited ones
-included, and its own steps' uploads in flight). Only results taken from earlier runs are
-moved: a `get -o url` that waits for a step the holding run computed itself waits behind the
-uploads that run queued before it. If that run's upload of a result fails, it gives the result back at
+included, and its own steps' uploads in flight). A step that run computed itself is moved
+the same way. (A run that had computed `total` behind 320 results of its own, each upload
+2 s: `get total -o url` printed the link after 3.3 s, with 191 results still to upload.
+Through 0.63.9 it waited 10.1 s, until the last one.) A holding run of an earlier release
+does not read the mark: the command waits for that run's queue, as before, and each result
+it uploads restarts the limit below. If that run's upload of a result it took from an
+earlier run fails, it gives the result back at
 once, with the error, while it goes on with its steps, and the waiting command takes and
-uploads it. (A `get slow` that took three pending results while the store refused uploads,
+uploads it. A step it computed itself whose upload fails stays that run's until it ends. (A `get slow` that took three pending results while the store refused uploads,
 then the store made writable: a `get report` started during the slow step uploaded the three
 and ran no step, and `get slow` ended later with `...; all answered, 3 failed` on its
 `uploading 4 artifacts` line and no line about the three: a run's `<n> pending results still
@@ -426,7 +432,9 @@ step.)
 A pending result that a run alive on this machine holds is that run's until the store has
 answered for it or that run ends. `get -o url` of it waits for that run's upload, with a
 server or without, with the lines above, and then signs the object: it takes nothing from
-that run. (With `total` pending and held by a `get sales` whose uploads the store did not
+that run and uploads nothing, so the object is uploaded once. That run uploads it next,
+whether it took the result from an earlier run or computed it in this run (above). If that
+run is killed, the command takes the result over, uploads it and prints the link. (With `total` pending and held by a `get sales` whose uploads the store did not
 answer, `get total -o url` printed `[barca] waiting for pending uploads to <store>: 1 pending
 result this run needs, held by run <id> on this machine, which has 3 left to upload`, and
 printed the link when the store answered.) When that run has settled nothing for
@@ -441,7 +449,16 @@ and `transfer_timeout` 3: `get total -o url` printed the `no longer waiting` war
 `what the server does not have is computed again`, ran `total` and printed the link; the
 `get sales`, let go afterwards, warned that `total` `was computed again by another run while
 this one uploaded the earlier copy` and kept that upload pending. When the store answered
-instead, `get total -o url` printed the link without running a step.) A result
+instead, `get total -o url` printed the link without running a step.) A result the
+holding run computed itself is not on the server until that run ends. Once its upload is
+confirmed the command signs it from this machine's record of it and runs no step. (A `get
+archive total` still uploading, `get total -o url` beside it with a server: the link came
+while more than half of that run's 321 uploads were left, `total` ran once and was uploaded
+once.
+Through 0.63.9 the command waited for the upload, then ran `total` again and uploaded a
+second copy to the same location.) That holds for the result the command waited for: one
+whose upload that run had finished before the command started is computed again, as by any
+command with a server. A result
 whose upload fails in the `-o url` command's own run is uploaded again before signing,
 outside a run: a run that starts at that moment may take the same pending result and upload
 the same file too.

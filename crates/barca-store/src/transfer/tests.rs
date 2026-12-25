@@ -148,7 +148,7 @@ while True:
         with open(log, "a") as f: f.write(m["type"] + "\n")
     if m["type"] == "shutdown": break
     if m["type"] == "first":
-        with open(log, "a") as f: f.write("first: " + json.dumps(m["ids"]) + "\n")
+        with open(log, "a") as f: f.write("first: " + json.dumps(m["remotes"]) + "\n")
         continue
     t = threading.Thread(target=handle, args=(m,)); t.start(); threads.append(t)
 for t in threads: t.join()
@@ -493,40 +493,64 @@ async fn uploads_to_one_store_location_go_one_at_a_time_in_the_order_queued() {
     within(c.shutdown()).await;
 }
 
-/// #1364: a run asks its helper to send next the earlier uploads a command waits for, by
-/// the ids of their requests. An upload of the run's own, or a location it has no upload
-/// for, is not asked for; the handle does not keep the helper alive.
+/// #1364: a run asks its helper to send next the uploads a command waits for, by their
+/// store locations: its own and the ones earlier runs left, as given (the helper leaves the
+/// ones it does not have queued). The handle waits until an upload has no answer, so a run
+/// with nothing to upload asks nothing, and does not keep the helper alive.
 #[tokio::test]
-async fn the_helper_is_asked_to_send_the_awaited_earlier_uploads_next() {
+async fn the_helper_is_asked_to_send_the_awaited_uploads_next() {
     let fx = Fixture::new();
     let mut c = fx.client().await;
-    assert!(c.earlier_first().is_none());
+    let first = c.upload_first();
+    // Nothing is queued: the wait does not end.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), first.unanswered())
+            .await
+            .is_err()
+    );
     let own = fx.write_local("own/h.json", b"own");
-    let a = fx.write_local("a/h.json", b"a");
     let b = fx.write_local("b/h.json", b"b");
+    // In flight until the test lets it go.
+    let hold = fx.write_store("serial/h.json.hold", b"");
+    let held = fx.write_local("serial/h.json", b"held");
+    let waiting = tokio::spawn({
+        let first = c.upload_first();
+        async move { first.unanswered().await }
+    });
+    c.upload("held", &held).unwrap();
+    // The upload queued wakes the one that waited.
+    assert!(within(waiting).await.unwrap());
     let at_own = c.upload("own", &own).unwrap();
-    let at_a = c
-        .upload_earlier("a", &a, Box::new(|_| {}), Box::new(|_, _| {}))
-        .unwrap();
     let at_b = c
         .upload_earlier("b", &b, Box::new(|_| {}), Box::new(|_, _| {}))
         .unwrap();
-    let first = c.earlier_first().expect("two earlier uploads are queued");
-    assert!(c.earlier_first().is_none());
-    assert!(first.ask(&[at_b, at_own, "elsewhere/h.json".to_string()]));
+    assert!(within(first.unanswered()).await);
+    assert!(first.ask(&[at_b.clone(), at_own.clone()]));
     // Nothing to ask for: no request, and the helper is still there.
     assert!(first.ask(&[]));
+    std::fs::remove_file(hold).unwrap();
     let report = within(c.drain()).await;
     assert!(report.failures.is_empty(), "{:?}", report.failures);
+    // Every upload has its answer: the wait does not end, until the client is gone.
+    let idle = tokio::spawn({
+        let first = c.upload_first();
+        async move { first.unanswered().await }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), first.unanswered())
+            .await
+            .is_err()
+    );
     within(c.shutdown()).await;
-    // The uploads were requests 1 to 3, in the order queued.
+    assert!(!within(idle).await.unwrap());
+    assert!(!within(first.unanswered()).await);
     let asked: Vec<String> = fx
         .requests()
         .into_iter()
-        .filter(|line| line.starts_with("first"))
+        .filter(|line| line.starts_with("first: "))
         .collect();
-    assert_eq!(asked, ["first", "first: [3]"]);
-    assert!(!first.ask(&[at_a]));
+    assert_eq!(asked, [format!("first: [\"{at_b}\", \"{at_own}\"]")]);
+    assert!(!first.ask(&[at_b]));
 }
 
 /// The same when the upload in flight fails: the next one to that location is still sent.

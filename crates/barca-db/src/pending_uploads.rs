@@ -316,16 +316,17 @@ pub async fn ask_first(db_path: &str, store_paths: &[&str]) -> Result<(), BarcaE
     .await
 }
 
-/// The uploads `run` holds on this machine: how many, and the store locations of the ones a
-/// command waits for ([`ask_first`]), the longest awaited first. Read-only.
-pub async fn asked_first(db_path: &str, run: &str) -> Result<(u64, Vec<String>), BarcaError> {
+/// The store locations of the uploads `run` holds on this machine that a command waits for
+/// ([`ask_first`]), the longest awaited first: the ones it took from earlier runs and the
+/// steps it computed and is still uploading. Read-only.
+pub async fn asked_first(db_path: &str, run: &str) -> Result<Vec<String>, BarcaError> {
     if !std::path::Path::new(db_path).exists() {
-        return Ok((0, Vec::new()));
+        return Ok(Vec::new());
     }
     let _g = db::db_guard().await;
     let (_db, conn) = db::open_conn(db_path).await?;
     if !has_table(&conn).await? {
-        return Ok((0, Vec::new()));
+        return Ok(Vec::new());
     }
     db::uploads::asked_first(&conn, run, IN_FLIGHT, &barca_model::process::local_host())
         .await
@@ -621,7 +622,10 @@ mod tests {
     async fn a_holding_run_reads_which_of_its_uploads_a_command_waits_for() {
         let dir = tempfile::tempdir().unwrap();
         let path = fresh(&dir, "m.db").await;
-        assert_eq!(asked_first(&path, "r2").await.unwrap(), (0, vec![]));
+        assert_eq!(
+            asked_first(&path, "r2").await.unwrap(),
+            Vec::<String>::new()
+        );
         let rows = [
             upload("s/a/h.json", "p.py:a"),
             upload("s/b/h.json", "p.py:b"),
@@ -631,26 +635,34 @@ mod tests {
         // No run holds it: the next claim takes it, and nothing is marked.
         ask_first(&path, &["s/a/h.json"]).await.unwrap();
         assert_eq!(claim(&path, "r2", |_| true).await.unwrap().len(), 3);
-        assert_eq!(asked_first(&path, "r2").await.unwrap(), (3, vec![]));
+        assert_eq!(
+            asked_first(&path, "r2").await.unwrap(),
+            Vec::<String>::new()
+        );
         ask_first(&path, &["s/c/h.json", "s/none/h.json"])
             .await
             .unwrap();
         ask_first(&path, &["s/b/h.json", "s/c/h.json"])
             .await
             .unwrap();
-        let (held, awaited) = asked_first(&path, "r2").await.unwrap();
-        assert_eq!(held, 3);
+        let awaited = asked_first(&path, "r2").await.unwrap();
         assert_eq!(
             awaited.iter().collect::<std::collections::BTreeSet<_>>(),
             ["s/b/h.json".to_string(), "s/c/h.json".to_string()]
                 .iter()
                 .collect()
         );
-        assert_eq!(asked_first(&path, "r3").await.unwrap(), (0, vec![]));
+        assert_eq!(
+            asked_first(&path, "r3").await.unwrap(),
+            Vec::<String>::new()
+        );
         // `r2` is not alive: `r3` takes its uploads, and finds the awaited ones.
         assert_eq!(claim(&path, "r3", |_| true).await.unwrap().len(), 3);
-        assert_eq!(asked_first(&path, "r3").await.unwrap().1.len(), 2);
-        assert_eq!(asked_first(&path, "r2").await.unwrap(), (0, vec![]));
+        assert_eq!(asked_first(&path, "r3").await.unwrap().len(), 2);
+        assert_eq!(
+            asked_first(&path, "r2").await.unwrap(),
+            Vec::<String>::new()
+        );
         // Computed again: another result at that location, which nobody has asked for.
         let again = PendingUpload {
             run_id: Some("r3".to_string()),
@@ -660,7 +672,7 @@ mod tests {
         record(&path, &[again]).await.unwrap();
         assert_eq!(
             asked_first(&path, "r3").await.unwrap(),
-            (3, vec!["s/b/h.json".to_string()])
+            vec!["s/b/h.json".to_string()]
         );
         // Uploaded: the mark goes with the row.
         let done = Settled::Retried {
@@ -671,7 +683,10 @@ mod tests {
         settle(&path, &[("s/b/h.json".to_string(), done)])
             .await
             .unwrap();
-        assert_eq!(asked_first(&path, "r3").await.unwrap(), (2, vec![]));
+        assert_eq!(
+            asked_first(&path, "r3").await.unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     /// A database of an earlier release has no `awaited_at`: it gains the column when a
@@ -694,7 +709,7 @@ mod tests {
         ask_first(&path, &["s/a/h.json"]).await.unwrap();
         assert_eq!(
             asked_first(&path, "r2").await.unwrap(),
-            (1, vec!["s/a/h.json".to_string()])
+            vec!["s/a/h.json".to_string()]
         );
     }
 
