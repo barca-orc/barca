@@ -41,6 +41,12 @@ def total(values: list) -> str:
                 '@sensor(partitions={"key": partitions_from(names)})',
             )
             .replace("def feed(key: str)", "def feed(key: str, names: int)")
+            # `aligned` takes its keys from the same dict: keys known only once it ran
+            # cannot be compared with a declared list before the run (#1403).
+            .replace(
+                '@asset(partitions={"key": partitions(["a", "b", "c", "d", "e"])}, inputs',
+                '@asset(partitions={"key": partitions_from(names)}, inputs',
+            )
             .replace(
                 'return key + Path("revision").read_text()',
                 'return key + str(names) + Path("revision").read_text()',

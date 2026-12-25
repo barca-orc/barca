@@ -165,8 +165,16 @@ aligned key is there with the producer's list, and under a lazy table annotation
 call. An ordering-only (`_`) input is passed as `None` to every key. A step whose declared
 input has no value when it is dispatched is not called: the run ends as an internal failure
 (exit 3) naming the step, the parameter and the upstream id; no specified case reaches it.
-Not covered: under `--partition` an absent aligned key reads only the selected producer keys
-or is never prepared (#1403). Conformance:
+Under `--partition` a selected key with no aligned producer key reads the same whole result:
+the producer keeps every key, as what a fan-in above a target collects does, and its keys
+outside the selection are cache hits or run under `--with-upstream`. Alignment is decided
+before the run from the declared keys (a `partitions([...])` list, or the node a
+`partitions_from` chain of partitioned nodes starts at), for the selected keys; a producer
+whose keys are known only once a list ran is read whole unless the reader takes its keys
+from the same list, and with no target the reader is skipped as a fan-in is (#1403).
+Conformance:
+[`test_partition_unaligned_keys.py`](../../python/tests/test_partition_unaligned_keys.py),
+`a_selected_key_the_upstream_lacks_reads_it_whole`,
 [`test_unaligned_partition_inputs.py`](../../python/tests/test_unaligned_partition_inputs.py),
 [`test_stale_whole_upstream_reader.py`](../../python/tests/test_stale_whole_upstream_reader.py),
 `a_key_that_reads_its_upstream_whole_is_decided_again_when_any_key_of_it_changes`,

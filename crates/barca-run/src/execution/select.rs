@@ -908,3 +908,79 @@ fn record_plan_reasons(session: &mut RunSession<'_, '_>) {
         recorder.plan_reasons(json);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::reads_whole;
+    use barca_compile::planner::{Phase, ResourceConfig, StreamStep, plan_from_dag};
+    use barca_model::dag::Dag;
+    use std::collections::HashMap;
+
+    const BASE: &str = "from barca import asset, partitions\n\n\
+        @asset(partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
+        def base(k):\n    return 1\n\n";
+
+    fn dag_of(reader: &str) -> Dag {
+        let src = format!("{BASE}{reader}\ndef detail(**kw):\n    return 1\n");
+        barca_python::link::build(&barca_python::parse::extract_nodes(&src, "p.py").unwrap())
+            .unwrap()
+    }
+
+    fn phases(dag: &Dag, pool_size: usize) -> Vec<Phase> {
+        let config = ResourceConfig {
+            pool_size,
+            concurrency_groups: HashMap::new(),
+        };
+        plan_from_dag(dag, &config).phases
+    }
+
+    fn steps_of<'p>(phases: &'p [Phase], base: &str) -> Vec<&'p StreamStep> {
+        phases
+            .iter()
+            .flat_map(|p| &p.streams)
+            .flat_map(|s| &s.steps)
+            .filter(|step| step.step_id.base_id() == base)
+            .collect()
+    }
+
+    /// How many keys of `base` a fresh run loads for `detail`, when it reads `base` whole.
+    fn whole_keys(reader: &str, pool_size: usize) -> Option<usize> {
+        let dag = dag_of(reader);
+        let phases = phases(&dag, pool_size);
+        // A proof for every node, as after a first run.
+        let all = Phase {
+            reason: phases[0].reason.clone(),
+            streams: phases.iter().flat_map(|p| p.streams.clone()).collect(),
+        };
+        let incremental = crate::incremental::tests::incremental_for(&all);
+        let mut domains = HashMap::new();
+        let steps = steps_of(&phases, "p.py:detail");
+        assert!(!steps.is_empty());
+        let whole: Vec<bool> = steps
+            .iter()
+            .map(|step| reads_whole(&dag, &incremental, step, "p.py:base", &mut domains))
+            .collect();
+        // Every chunk of the reader's keys agrees.
+        assert!(whole.iter().all(|w| *w == whole[0]), "{whole:?}");
+        whole[0].then(|| domains["p.py:base"].as_ref().unwrap().0.len())
+    }
+
+    /// A reader partitioned otherwise than a fresh upstream has no key of it: each of its keys
+    /// reads the whole upstream, so every key of the upstream is loaded, not the reader's own
+    /// keys, which the upstream does not have (#1405: nothing of it was loaded, and the reader
+    /// could not be decided).
+    #[test]
+    fn a_reader_with_other_dimensions_loads_every_key_of_a_fresh_upstream() {
+        let wider = "@asset(inputs={\"b\": base}, partitions={\"k\": partitions([\"a\", \"b\", \"c\"]), \"day\": partitions([\"d1\", \"d2\"])})";
+        let other =
+            "@asset(inputs={\"b\": base}, partitions={\"day\": partitions([\"d1\", \"d2\"])})";
+        let alike =
+            "@asset(inputs={\"b\": base}, partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})";
+        for pool in [1, 2, 3, 8] {
+            assert_eq!(whole_keys(wider, pool), Some(3), "pool {pool}");
+            assert_eq!(whole_keys(other, pool), Some(3), "pool {pool}");
+            // Declared with the same keys: read key for key, and not enumerated.
+            assert_eq!(whole_keys(alike, pool), None, "pool {pool}");
+        }
+    }
+}

@@ -20,6 +20,9 @@
 //! [`Narrowing::upstream`]), the reader runs on all of them, and the nodes partitioned like
 //! the target that it reads key for key are narrowed as before. Nothing is ever computed from
 //! some of the keys it reads: the upstream is the full run's, with the full run's run hashes.
+//! "Key for key" is decided from the keys, not the dimension names: an input that lacks a
+//! selected key of its reader is read whole by that key
+//! ([`PartitionSelection::reads_key_for_key`], #1403).
 //!
 //! A narrowed key is computed exactly as a full run computes it, so it has the same run hash
 //! and a later full run serves it from cache.
@@ -28,6 +31,8 @@ pub use crate::partition_selection::PartitionSelection;
 use crate::planner::{ExecutionPlan, Phase};
 use barca_model::BarcaError;
 use barca_model::dag::Dag;
+use barca_model::ir::DagNode;
+use barca_model::model::PartitionSpec;
 use barca_model::names::short_name;
 use barca_model::step_result::OutputRef;
 use barca_model::step_status::StepStatus;
@@ -40,9 +45,10 @@ impl PartitionSelection {
     /// (no target, or targets the selection does not narrow) the scope is empty and
     /// [`Self::apply`] narrows and skips as it always did.
     ///
-    /// A needed node reads a node partitioned exactly like it key for key, so its selected
-    /// keys need the same keys of that node. It reads anything else whole: what it
-    /// `collect()`s, an input with other dimensions, and, once it is itself read whole,
+    /// A needed node reads a node partitioned like it key for key, so its selected keys need
+    /// the same keys of that node. It reads anything else whole: what it `collect()`s, an
+    /// input with other dimensions, an input with the same dimensions that lacks one of its
+    /// selected keys ([`Self::reads_key_for_key`], #1403) and, once it is itself read whole,
     /// everything above it.
     pub fn scoped_to(&self, dag: &Dag, targets: &[&str]) -> Self {
         let mut scoped = self.clone();
@@ -65,13 +71,12 @@ impl PartitionSelection {
             let (Some(&whole), Some(node)) = (every_key.get(id), dag.get_node(id)) else {
                 continue;
             };
-            let mine: BTreeSet<&String> = node.decl.partitions.keys().collect();
             for up in dag.upstream(id) {
                 let key_for_key = !whole
                     && !node.resolved_collected.values().any(|c| c == up)
-                    && dag.get_node(up).is_some_and(|u| {
-                        !mine.is_empty() && mine == u.decl.partitions.keys().collect()
-                    });
+                    && dag
+                        .get_node(up)
+                        .is_some_and(|u| self.reads_key_for_key(dag, node, u));
                 *every_key.entry(up).or_insert(false) |= !key_for_key;
             }
         }
@@ -184,12 +189,10 @@ impl PartitionSelection {
                 if skipped_ids.contains(up) {
                     below.get_or_insert(up);
                 } else if narrowed.contains(up) || self.whole(up) {
-                    let aligned = !collected && {
-                        let mine: BTreeSet<&String> = node.decl.partitions.keys().collect();
-                        let theirs: BTreeSet<&String> =
-                            dims_of(up).map(|d| d.keys().collect()).unwrap_or_default();
-                        !mine.is_empty() && mine == theirs
-                    };
+                    let aligned = !collected
+                        && dag
+                            .get_node(up)
+                            .is_some_and(|u| self.reads_key_for_key(dag, node, u));
                     if !aligned {
                         fan_in = Some(match fan_in {
                             Some(prev) if prev < up => prev,
@@ -203,11 +206,21 @@ impl PartitionSelection {
                 (Some(up), _) => SkippedNode {
                     id: id.to_string(),
                     fan_in: true,
-                    detail: format!(
-                        "{FAN_IN_DETAIL} '{}', and --partition selects only some; run without \
-                         --partition to update it",
-                        short_name(up)
-                    ),
+                    detail: if same_dimensions(dag, node, up) {
+                        // Not a fan-in as declared: one for the keys selected here (#1403).
+                        format!(
+                            "{FAN_IN_DETAIL} '{0}' for a selected key that '{0}' does not have, \
+                             and --partition selects only some; get '{short}' as the target, or \
+                             run without --partition, to update it",
+                            short_name(up)
+                        )
+                    } else {
+                        format!(
+                            "{FAN_IN_DETAIL} '{}', and --partition selects only some; run \
+                             without --partition to update it",
+                            short_name(up)
+                        )
+                    },
                 },
                 (None, Some(up)) => SkippedNode {
                     id: id.to_string(),
@@ -348,6 +361,120 @@ impl PartitionSelection {
         })
     }
 
+    /// Whether every selected key of `reader` reads its own key of its input `up`, so that
+    /// the selected keys of `reader` need the same keys of `up` and no other.
+    ///
+    /// The two must have the same dimension names, and `up` must have each selected key of
+    /// `reader`: a key `up` lacks is handed every key of `up` (`dispatch::provided_from`), so
+    /// it reads `up` whole, as a `collect()` does (#1403). `up` has them all when both take
+    /// their keys from one place (declared alike, or one `partitions_from` chain); otherwise
+    /// the declared keys of `up` say, for the keys selected here. Keys known only once a
+    /// `partitions_from` list ran cannot be compared before the run: when they are those of
+    /// `up` it is not read key for key, and when they are those of `reader` it is only if
+    /// `up` declares every selected value.
+    pub(crate) fn reads_key_for_key(&self, dag: &Dag, reader: &DagNode, up: &DagNode) -> bool {
+        let (mine, theirs) = (&reader.decl.partitions, &up.decl.partitions);
+        if mine.is_empty()
+            || mine.len() != theirs.len()
+            || !mine.keys().all(|dim| theirs.contains_key(dim))
+        {
+            return false;
+        }
+        // Declared alike: the same lists, or the same `partitions_from` sources by dimension.
+        if mine == theirs {
+            return true;
+        }
+        let (mine, theirs) = (key_origin(dag, &reader.id), key_origin(dag, &up.id));
+        match (&mine, &theirs) {
+            (KeyOrigin::Declared(mine), KeyOrigin::Declared(theirs)) if mine == theirs => {
+                return true;
+            }
+            // One list: one dimension, so the same keys. Several lists are the same keys
+            // only dimension by dimension, which the declarations above did not show.
+            (KeyOrigin::Late(mine), KeyOrigin::Late(theirs))
+                if mine == theirs && mine.len() == 1 =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let KeyOrigin::Declared(theirs) = theirs else {
+            return false;
+        };
+        let Some(theirs) = dag.get_node(theirs).map(|node| &node.decl.partitions) else {
+            return false;
+        };
+        // The reader's declared keys, or its `partitions_from` dimension when they are late.
+        let mine = match mine {
+            KeyOrigin::Declared(mine) => dag.get_node(mine).map(|node| &node.decl.partitions),
+            KeyOrigin::Late(_) => Some(&reader.decl.partitions),
+        };
+        mine.is_some_and(|mine| mine == theirs || self.selected_keys_within(mine, theirs))
+    }
+
+    /// Whether each key this selection keeps of a node declared with `mine` is a key of a node
+    /// declared with `theirs` (the same dimension names, other values). Both are products of
+    /// their dimensions, so a key is one of `theirs` when each of its values is. A node the
+    /// selection leaves no key of reads nothing. A dimension of `mine` whose values are not
+    /// declared may hold any selected value, and any value at all when it is not named.
+    ///
+    /// Each declared list is walked once and only selected values are kept, so a selection
+    /// of a few keys of two long lists costs no set of either.
+    fn selected_keys_within(&self, mine: &Dimensions, theirs: &Dimensions) -> bool {
+        // A named dimension: the selected values the reader has, and those the upstream has.
+        let mut named: Vec<(&str, HashSet<&str>, HashSet<&str>)> = Vec::new();
+        let mut within = true;
+        for (dim, spec) in mine {
+            let Some(PartitionSpec::Static { values: have }) = theirs.get(dim) else {
+                return false; // not declared keys: not known before the run
+            };
+            let own = match spec {
+                PartitionSpec::Static { values } => Some(values),
+                _ => None,
+            };
+            match (self.dimensions.get(dim), own) {
+                (Some(selected), own) => {
+                    let among = |values: &[barca_model::model::PartitionValue]| {
+                        values
+                            .iter()
+                            .filter_map(|v| selected.get(value_text(v).as_ref()))
+                            .map(String::as_str)
+                            .collect::<HashSet<&str>>()
+                    };
+                    let own = match own {
+                        Some(own) => among(own),
+                        None => selected.iter().map(String::as_str).collect(),
+                    };
+                    named.push((dim, own, among(have)));
+                }
+                // A dimension the selection does not name keeps every value.
+                (None, Some(own)) => {
+                    let have: HashSet<_> = have.iter().map(value_text).collect();
+                    within &= own.iter().all(|v| have.contains(&value_text(v)));
+                }
+                (None, None) => return false,
+            }
+        }
+        match &self.exact_keys {
+            Some(tuples) if !named.is_empty() => {
+                let mut any = false;
+                for tuple in tuples {
+                    let value = |dim: &str| tuple[dim].as_str();
+                    if named.iter().all(|(dim, own, _)| own.contains(value(dim))) {
+                        any = true;
+                        within &= named.iter().all(|(dim, _, have)| have.contains(value(dim)));
+                    }
+                }
+                !any || within
+            }
+            // No key of the reader is selected, or each selected value is the upstream's.
+            _ => {
+                named.iter().any(|(_, own, _)| own.is_empty())
+                    || within && named.iter().all(|(_, own, have)| own.is_subset(have))
+            }
+        }
+    }
+
     /// Every selected value must be a key of some narrowed node with its dimension. Checked
     /// only when all those nodes' keys are known now: a `partitions_from` list's keys are
     /// filtered once its source ran ([`Narrowing::narrow_expanded`]).
@@ -444,6 +571,60 @@ impl PartitionSelection {
     }
 }
 
+/// The dimensions a node declares, by name.
+type Dimensions = HashMap<String, PartitionSpec>;
+
+/// Where the keys of a partitioned node come from: the node that declares them
+/// (`partitions([...])`, followed up a `partitions_from` chain of partitioned nodes), or the
+/// unpartitioned nodes whose lists its `partitions_from` dimensions read, known only once
+/// they ran.
+#[derive(PartialEq, Eq)]
+enum KeyOrigin<'d> {
+    Declared(&'d str),
+    Late(Vec<&'d str>),
+}
+
+fn key_origin<'d>(dag: &'d Dag, id: &'d str) -> KeyOrigin<'d> {
+    let mut id = id;
+    loop {
+        let derived = dag.get_node(id).is_some_and(|node| {
+            node.decl
+                .partitions
+                .values()
+                .any(|spec| matches!(spec, PartitionSpec::DerivedFrom { .. }))
+        });
+        if !derived {
+            return KeyOrigin::Declared(id);
+        }
+        let mut sources = dag.partition_sources(id);
+        match sources.as_slice() {
+            [source]
+                if dag
+                    .get_node(source)
+                    .is_some_and(|node| !node.decl.partitions.is_empty()) =>
+            {
+                id = source;
+            }
+            // A list for each dimension: the same keys as a node that reads the same lists
+            // for the same dimensions (the declarations are compared before this).
+            _ => {
+                sources.sort_unstable();
+                return KeyOrigin::Late(sources);
+            }
+        }
+    }
+}
+
+/// Whether `node` and its input `up` have the same dimension names, and at least one.
+fn same_dimensions(dag: &Dag, node: &DagNode, up: &str) -> bool {
+    dag.get_node(up).is_some_and(|up| {
+        let (mine, theirs) = (&node.decl.partitions, &up.decl.partitions);
+        !mine.is_empty()
+            && mine.len() == theirs.len()
+            && mine.keys().all(|d| theirs.contains_key(d))
+    })
+}
+
 /// The note [`Narrowing::note`] prints, from the skipped fan-ins (node ids) and how many nodes
 /// are skipped in all.
 fn note_of(fan_ins: &[&str], skipped: usize) -> Option<String> {
@@ -525,6 +706,14 @@ pub fn explain_note(result: &barca_model::reports::ExplainResult) -> Option<Stri
 
 /// How a skipped fan-in's step detail begins.
 const FAN_IN_DETAIL: &str = "reads every key of";
+
+/// A declared partition value as it appears in a key, copied only when it is a number.
+fn value_text(v: &barca_model::model::PartitionValue) -> std::borrow::Cow<'_, str> {
+    match v {
+        barca_model::model::PartitionValue::Str(s) => std::borrow::Cow::Borrowed(s),
+        barca_model::model::PartitionValue::Int(i) => std::borrow::Cow::Owned(i.to_string()),
+    }
+}
 
 /// A declared partition value as it appears in a key.
 fn value_string(v: &barca_model::model::PartitionValue) -> String {
