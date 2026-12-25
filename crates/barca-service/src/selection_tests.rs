@@ -869,3 +869,42 @@ fn keys_known_late_are_read_key_for_key_only_when_that_is_known_before_the_run()
     assert!(upstream("k=a,x", "p.py:same_list").is_empty());
     assert_eq!(upstream("k=a", "p.py:other_list"), ["p.py:late_upstream"]);
 }
+
+/// Each dimension from a list of its own: two nodes declared with the same lists have the
+/// same keys, whatever they are, and are read key for key.
+#[test]
+fn nodes_reading_the_same_lists_by_dimension_are_read_key_for_key() {
+    let src = r#"
+from barca import asset, partitions_from
+
+@asset()
+def days():
+    return ["d1", "d2"]
+
+@asset()
+def regions():
+    return ["east", "west"]
+
+@asset(partitions={"day": partitions_from(days), "region": partitions_from(regions)})
+def raw(day, region):
+    return 1
+
+@asset(inputs={"raw": raw}, partitions={"day": partitions_from(days), "region": partitions_from(regions)})
+def result(raw, day, region):
+    return 1
+
+@asset(inputs={"raw": raw}, partitions={"day": partitions_from(regions), "region": partitions_from(days)})
+def crossed(raw, day, region):
+    return 1
+"#;
+    let exact = r#"[{"day": "d1", "region": "east"}, {"day": "d2", "region": "west"}]"#;
+    let (_, n) = scoped_in(src, exact, &["p.py:result"]).unwrap();
+    assert!(n.upstream.is_empty(), "{:?}", n.upstream);
+    assert_eq!(
+        n.nodes.keys().collect::<Vec<_>>(),
+        ["p.py:raw", "p.py:result"]
+    );
+    // The same lists for other dimensions are other keys.
+    let (_, n) = scoped_in(src, exact, &["p.py:crossed"]).unwrap();
+    assert_eq!(n.upstream, ["p.py:raw"]);
+}

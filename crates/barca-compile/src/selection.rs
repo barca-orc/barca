@@ -380,9 +380,23 @@ impl PartitionSelection {
         {
             return false;
         }
-        let (mine, theirs) = (key_origin(dag, &reader.id), key_origin(dag, &up.id));
+        // Declared alike: the same lists, or the same `partitions_from` sources by dimension.
         if mine == theirs {
             return true;
+        }
+        let (mine, theirs) = (key_origin(dag, &reader.id), key_origin(dag, &up.id));
+        match (&mine, &theirs) {
+            (KeyOrigin::Declared(mine), KeyOrigin::Declared(theirs)) if mine == theirs => {
+                return true;
+            }
+            // One list: one dimension, so the same keys. Several lists are the same keys
+            // only dimension by dimension, which the declarations above did not show.
+            (KeyOrigin::Late(mine), KeyOrigin::Late(theirs))
+                if mine == theirs && mine.len() == 1 =>
+            {
+                return true;
+            }
+            _ => {}
         }
         let KeyOrigin::Declared(theirs) = theirs else {
             return false;
@@ -562,11 +576,12 @@ type Dimensions = HashMap<String, PartitionSpec>;
 
 /// Where the keys of a partitioned node come from: the node that declares them
 /// (`partitions([...])`, followed up a `partitions_from` chain of partitioned nodes), or the
-/// unpartitioned node whose list a `partitions_from` reads, known only once it ran.
+/// unpartitioned nodes whose lists its `partitions_from` dimensions read, known only once
+/// they ran.
 #[derive(PartialEq, Eq)]
 enum KeyOrigin<'d> {
     Declared(&'d str),
-    Late(&'d str),
+    Late(Vec<&'d str>),
 }
 
 fn key_origin<'d>(dag: &'d Dag, id: &'d str) -> KeyOrigin<'d> {
@@ -581,7 +596,8 @@ fn key_origin<'d>(dag: &'d Dag, id: &'d str) -> KeyOrigin<'d> {
         if !derived {
             return KeyOrigin::Declared(id);
         }
-        match dag.partition_sources(id).as_slice() {
+        let mut sources = dag.partition_sources(id);
+        match sources.as_slice() {
             [source]
                 if dag
                     .get_node(source)
@@ -589,9 +605,12 @@ fn key_origin<'d>(dag: &'d Dag, id: &'d str) -> KeyOrigin<'d> {
             {
                 id = source;
             }
-            [source] => return KeyOrigin::Late(source),
-            // Not one source: nothing to compare with, so like no other node.
-            _ => return KeyOrigin::Late(id),
+            // A list for each dimension: the same keys as a node that reads the same lists
+            // for the same dimensions (the declarations are compared before this).
+            _ => {
+                sources.sort_unstable();
+                return KeyOrigin::Late(sources);
+            }
         }
     }
 }
