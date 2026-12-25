@@ -373,7 +373,9 @@ from cache:
 
 `--partition DIMENSION=VALUE[,VALUE...]` selects partition keys for the whole run, for
 backfills, reruns and debugging; a JSON object selects on several dimensions, each a value or a
-list of values. It applies to every node the run plans, upstream of the target and downstream:
+list of values. It narrows every node the run plans that has a named dimension, upstream of the
+target and downstream, with one exception: what the selected keys of a target read whole keeps
+every key (a fan-in above the target, below):
 
 ```bash
 barca get margin pipeline.py --partition region=apac                    # sales and margin: apac only
@@ -433,11 +435,16 @@ across server restarts. JSON reports include `exact_keys` alongside the dimensio
   partitioned exactly like its reader, read key for key, computes the selected keys only.
   With `share(region)` reading `sales(region)` and `summary = collect(sales)`,
   `barca get share --partition region=emea` needs every key of `sales`, `summary`, and
-  `share[region=emea]`; no other key of `share` is computed. Nothing is computed from some of
-  the keys it reads: the fan-in has the value and the run hash a full run gives it, and a later
-  full run serves it from cache.
+  `share[region=emea]`; no other key of `share` is computed. No fan-in, and no node read by a
+  node with other dimensions, is computed from some of the keys it reads: the fan-in has the
+  value and the run hash a full run gives it, and a later full run serves it from cache. (Two
+  nodes with the same dimension but different keys are the exception, "Not covered" below.)
   - **Cache hits need no flag.** When everything outside the selection is already cached, the
-    command runs the selected keys and nothing else.
+    command runs the selected keys and nothing else. That never holds with a partitioned
+    sensor above the fan-in: a sensor is polled on every run, so its other keys always run and
+    the command needs `--with-upstream` every time (`feed(region)` a sensor, `summary =
+    collect(feed)`: `would run 2 steps outside the selection (feed: 2 keys)`, also right after
+    a full run).
   - **Running steps outside the selection needs `--with-upstream`** (experimental). Without it
     the command is a usage error (exit 2) before anything runs, naming the flag and counting the
     steps: `--partition: the selected keys read 'sales', 'summary' whole, and bringing them up
@@ -453,8 +460,22 @@ across server restarts. JSON reports include `exact_keys` alongside the dimensio
     ```
 
   - Only a target with a named dimension has selected keys. With no target, fan-ins are skipped
-    as above; a fan-in named as the target, or an unpartitioned target below one, is still a
-    usage error, with or without `--with-upstream`.
+    as above, and `--with-upstream` without a target is a usage error (exit 2: `--with-upstream
+    needs a target`), since there is nothing it could apply to. A fan-in named as the only
+    target, or an unpartitioned target below one, is still a usage error, with or without
+    `--with-upstream`. Beside a target that has selected keys, such a target is refused with
+    what is true of it: `'report' has no selected keys and depends on 'summary', which this run
+    computes only for the selected keys of another target, so it cannot be computed for a
+    selection of keys.`
+  - From Python, `barca.get(..., partition=..., with_upstream=True)` and `barca.run(...,
+    partition=..., with_upstream=True)` pass the flag; without it the usage error is a
+    `BarcaError` with `kind == "usage"`.
+  - **Not covered: nodes with the same dimension but different keys.** "Read key for key" is
+    decided from the dimension names. When a node has keys its same-named input lacks
+    (`second` on `a, b, c, x` reading `first` on `a, b, c`), `--partition k=a,x` narrows both,
+    and `second[k=x]`, which reads `first` whole, is computed from the selected keys of
+    `first` only; `--partition k=x` alone fails with an internal error (exit 3). This is so
+    with or without a fan-in above the target and predates this rule (#1403).
   - `--refresh` of an upstream node recomputes every key of it, since every key of it is
     planned.
   - On a server (`--server`, `RunRequest.partition`) the same rule applies with cache hits only:
@@ -475,7 +496,8 @@ across server restarts. JSON reports include `exact_keys` alongside the dimensio
   `skipped` key counts, `null` while its keys are not known), `skipped_nodes` and, when a target
   below a fan-in made the run compute nodes whole, `upstream_nodes`. `--server`
   (`RunRequest.partition`) and `barca.get(..., partition=...)`, `barca.run` and `barca.plan` take
-  the same selection with the same meaning.
+  the same selection with the same meaning; `barca.get` and `barca.run` also take
+  `with_upstream=True` (`--with-upstream`).
 - **Planning cost.** Only the selected keys of a narrowed node are built: on a three-asset chain
   with 200,000 keys, planning 10 keys takes about 70 ms, against about 380 ms (and over 850 MB) for
   every key.

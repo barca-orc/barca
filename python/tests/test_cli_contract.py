@@ -375,6 +375,32 @@ SENSOR_CASES: list[tuple[str, list[str], str, int]] = [
         1,
     ),
 ]
+# A target below a fan-in (#1390): `share` reads `total = collect(base)`, so its selected key
+# needs every key of `base` and `total`, which `partition_selection.upstream_nodes` names. The
+# dry run first, on the fresh project, then the run, both with `--with-upstream`.
+UPSTREAM_PIPELINE = """
+from barca import asset, collect, partitions
+
+
+@asset(partitions={"k": partitions(["a", "b", "c"])})
+def base(k: str) -> int:
+    return len(k)
+
+
+@asset(inputs={"values": collect(base)})
+def total(values: list) -> int:
+    return sum(values)
+
+
+@asset(inputs={"b": base, "t": total}, partitions={"k": partitions(["a", "b", "c"])})
+def share(k: str, b: int, t: int) -> str:
+    return f"{k}: {b} of {t}"
+"""
+_UPSTREAM_ARGV = ["get", "share", "pipeline.py", "--partition", "k=a", "--with-upstream"]
+UPSTREAM_CASES: list[tuple[str, list[str], str, int]] = [
+    ("get_partition_upstream_dry_run", [*_UPSTREAM_ARGV, "--dry-run", "--json"], "stdout", 0),
+    ("get_partition_upstream", [*_UPSTREAM_ARGV, "--json"], "stdout", 0),
+]
 PARTITION_RUN_CASE = ("run_partitioned", ["run", "per_key", "pipeline.py", "--json"], "stdout", 0)
 # An asset with a `@sink` (#1004): its step reports `sink_seconds` in the run and in history.
 SINK_CASES: list[tuple[str, list[str], str, int]] = [
@@ -396,6 +422,7 @@ ALL_CASES = (
     + [TIMING_CASE, CACHE_CASE]
     + CHANGED_CASES
     + SENSOR_CASES
+    + UPSTREAM_CASES
     + [PARTITION_RUN_CASE]
     + SINK_CASES
     + [SINK_OWED_CASE]
@@ -748,6 +775,26 @@ def runs(tmp_path_factory) -> dict:
         argv, stream, code = next(c[1:] for c in SENSOR_CASES if c[0] == case)
         s = command_schema(json.loads(polled.stdout))
         out[case] = (s, render_snapshot(argv, stream, code, s), polled)
+
+    upstream_case = tmp_path_factory.mktemp("contract_upstream")
+    (upstream_case / "pipeline.py").write_text(UPSTREAM_PIPELINE)
+    for case, argv, stream, code in UPSTREAM_CASES:
+        below = subprocess.run(
+            [binary, *argv],
+            cwd=upstream_case,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=RUN,
+        )
+        assert below.returncode == code, below.stderr
+        doc = json.loads(below.stdout)
+        assert doc["partition_selection"]["upstream_nodes"] == [
+            "pipeline.py:base",
+            "pipeline.py:total",
+        ]
+        s = command_schema(doc)
+        out[case] = (s, render_snapshot(argv, stream, code, s), below)
 
     agent: set[str] = set()
     for line in proc.stderr.splitlines():

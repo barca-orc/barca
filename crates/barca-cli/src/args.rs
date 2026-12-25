@@ -712,9 +712,10 @@ pub(crate) enum Cli {
         partition: Option<String>,
         /// With --partition and a target: let the run execute steps outside the selection that
         /// the selected keys read whole (a `collect()` fan-in above the target, every key of
-        /// what it collects). Without it those steps must all be cache hits. Experimental
+        /// what it collects). Without it those steps must all be cache hits. A usage error
+        /// without a target. Experimental
         #[arg(long, requires = "partition")]
-        #[arg(help = "With --partition: also run what the selected keys read whole (a fan-in above the target). Experimental", long_help = None)]
+        #[arg(help = "With --partition and a target: also run what the selected keys read whole (a fan-in above the target). Experimental", long_help = None)]
         with_upstream: bool,
         /// Override `batch=` for this run: `none` (one key per call), `all` or a whole number,
         /// for every node that declares `batch=`; `NODE=V` (repeatable) for one node only.

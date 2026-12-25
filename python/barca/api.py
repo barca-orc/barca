@@ -318,7 +318,8 @@ def get(
     them is skipped. It works without a target too (``get("pipeline.py", partition=...)``).
     A target below a fan-in reads it whole: the fan-in and every key of what it collects
     must be cached, or ``with_upstream=True`` (``--with-upstream``, experimental, not sent to
-    a server) lets the run compute them before the selected keys.
+    a server) lets the run compute them before the selected keys. ``with_upstream`` needs a
+    target: with a file only it raises :class:`BarcaError` (``kind == "usage"``).
     Without ``partition``, a target of more than 1000 keys raises :class:`BarcaError`: a
     run lists only the keys it computed then, so select the keys to read.
     With ``server=``, the values are read on the server and come back as JSON (a table as a

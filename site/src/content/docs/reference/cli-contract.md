@@ -358,7 +358,7 @@ default, and any aliases.
 | `--json` | - | default `false` | stable | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | stable | Emit human-readable output (the default when stdout is a terminal) |
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | stable | Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped |
-| `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet | With --partition: also run what the selected keys read whole (a fan-in above the target). Experimental |
+| `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet | With --partition and a target: also run what the selected keys read whole (a fan-in above the target). Experimental |
 | `--batch` | `[NODE=]none\|all\|N` | - | experimental: new in 0.32.0 (RFC-0013): batched partitions; the override's forms and the dry run's batch object may change after field use | Override declared batching: none, all, N or NODE=N (experimental) |
 | `--refresh` | comma-separated names | - | stable | Recompute assets or selected keys and their dependents: --refresh a,b |
 | `--no-cascade` | - | default `false` | stable | Refresh only named assets; cached downstream results may be outdated |
@@ -785,8 +785,9 @@ then computes the selected keys, and `partition_selection.upstream_nodes` lists 
 computed whole (absent when there are none). Steps outside the selection may only be cache hits
 unless `--with-upstream` (experimental) is given: otherwise the command is a usage error
 (exit 2) before anything runs, whose `remediation` names the flag. `--with-upstream` requires
-`--partition`, and `--with-upstream --server` is a usage error: a server request does not carry
-it yet ([Partitions: Selecting keys](/reference/partitions/#selecting-keys)).
+`--partition` and, on `get`, a target (with none the selection skips fan-ins, so the flag has
+nothing to apply to: a usage error), and `--with-upstream --server` is a usage error: a server
+request does not carry it yet ([Partitions: Selecting keys](/reference/partitions/#selecting-keys)).
 
 Up to 0.24, `final_output` held the value of a json artifact and a terminal printed the value;
 `-o value` (with `--json` for the JSON line) prints it now. A partitioned target returned the
@@ -1674,6 +1675,18 @@ and the skipped fan-in in `steps` and `skipped_nodes` (the dry run has the same 
 | `up_to_date` | boolean | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_partition_selection_dry_run -->
+
+With a target below a fan-in and `--with-upstream` (experimental), `partition_selection` has
+`upstream_nodes`: the nodes the selected keys read whole, which keep every key (here the
+fan-in and the node it collects). The key is absent when there are none. The run:
+
+<!-- BEGIN GENERATED schema get_partition_upstream -->
+<!-- END GENERATED schema get_partition_upstream -->
+
+and its dry run:
+
+<!-- BEGIN GENERATED schema get_partition_upstream_dry_run -->
+<!-- END GENERATED schema get_partition_upstream_dry_run -->
 
 `run` prints the same shape:
 

@@ -627,6 +627,18 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
     });
     with_upstream_here(with_upstream, side)?;
     let (target, files) = split_targets_files(args);
+    if with_upstream && target.is_none() {
+        // With no target the selection skips fan-ins instead of computing them: there is no
+        // target whose keys read anything whole, and the flag would be silently ignored.
+        return Err(CliError::from_prose(
+            ErrorKind::Usage,
+            "error: --with-upstream needs a target: with no target, --partition skips a fan-in \
+             and the nodes below it instead of computing them\nName the node whose selected \
+             keys to compute (barca get <target> <file> --partition ... --with-upstream), or \
+             leave --with-upstream out."
+                .to_string(),
+        ));
+    }
     get_files(side, &files, refresh.as_deref(), target.is_some())?;
     let targets = targets_arg(target.as_deref())?;
     let batch = parse_batch(&batch)?;

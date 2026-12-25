@@ -283,6 +283,97 @@ def test_without_a_narrowed_target_a_fan_in_is_skipped_or_refused_as_before(proj
     assert "--partition" in err.stderr
 
 
+def test_the_flag_without_a_target_is_a_usage_error_not_ignored(project, monkeypatch):
+    # With no target fan-ins are skipped, so there is nothing the flag could apply to.
+    for files in (("pipeline.py",), ()):
+        e = error(
+            cli(project, "get", *files, "--partition", "k=a", "--with-upstream", "--json", code=2)
+        )
+        assert e["kind"] == "usage" and e["code"] == 2
+        assert e["error"].startswith("--with-upstream needs a target")
+        assert "barca get <target>" in e["remediation"]
+    assert not (project / ".barca" / "artifacts").exists()
+    monkeypatch.chdir(project)
+    for key, value in _env().items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(barca.BarcaError, match="needs a target") as raised:
+        barca.get("pipeline.py", partition="k=a", with_upstream=True)
+    assert raised.value.kind == "usage"
+
+
+def test_a_target_without_selected_keys_beside_one_with_them_is_refused_for_what_is_true(
+    project,
+):
+    # `total` runs here (the selected key of `share` reads it), so the refusal of a second
+    # target below it must not say the selection skips `total`.
+    source = (project / "pipeline.py").read_text()
+    (project / "pipeline.py").write_text(
+        source
+        + """
+
+@asset(inputs={"t": total})
+def doubled(t: int) -> int:
+    return t * 2
+"""
+    )
+    e = error(
+        cli(
+            project,
+            "get",
+            "share,doubled",
+            "pipeline.py",
+            "--partition",
+            "k=a",
+            "--with-upstream",
+            "--json",
+            code=2,
+        )
+    )
+    assert e["error"] == (
+        "--partition: 'doubled' has no selected keys and depends on 'total', which this run "
+        "computes only for the selected keys of another target, so it cannot be computed for a "
+        "selection of keys."
+    )
+    assert e["remediation"] == "Get 'doubled' without --partition."
+
+
+def test_a_partitioned_sensor_above_the_fan_in_needs_the_flag_on_every_run(tmp_path):
+    # A sensor is polled on every run, so its other keys are never cache hits.
+    project = tmp_path / "sensors"
+    project.mkdir()
+    (project / "barca.toml").write_text("")
+    (project / "pipeline.py").write_text(
+        """
+from barca import asset, collect, partitions, sensor
+
+
+@sensor(partitions={"k": partitions(["a", "b", "c"])})
+def feed(k: str) -> int:
+    return {"a": 1, "b": 2, "c": 3}[k]
+
+
+@asset(inputs={"values": collect(feed)})
+def total(values: list) -> int:
+    return sum(values)
+
+
+@asset(inputs={"f": feed, "t": total}, partitions={"k": partitions(["a", "b", "c"])})
+def share(k: str, f: int, t: int) -> str:
+    return f"{k}: {f} of {t}"
+"""
+    )
+    cli(project, "get", "share", "pipeline.py", "--json")
+    select = ("get", "share", "pipeline.py", "--partition", "k=a")
+    for _ in range(2):
+        e = error(cli(project, *select, "--json", code=2))
+        assert e["error"] == (
+            "--partition: the selected keys read 'feed', 'total' whole, and bringing them up "
+            "to date would run 2 steps outside the selection (feed: 2 keys)."
+        )
+        d = doc(cli(project, *select, "--with-upstream", "--json", "-o", "value"))
+        assert d["final_output"] == {"k=a": "a: 1 of 6"}
+
+
 def test_a_server_request_computes_a_cached_upstream_and_refuses_the_flag(project):
     server = Serve(project, "--no-schedule", env=clean_env(BARCA_POOL_SIZE="2"))
     url = f"http://127.0.0.1:{server.port}"

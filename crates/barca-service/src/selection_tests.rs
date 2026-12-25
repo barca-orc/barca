@@ -565,6 +565,25 @@ fn a_selection_without_a_narrowed_target_skips_as_before() {
     );
 }
 
+/// A target with no selected keys beside one that has them: the node it is below runs, for
+/// the other target, so the error does not say the selection skips it.
+#[test]
+fn a_target_without_selected_keys_below_a_node_kept_for_another_target_says_so() {
+    let err = scoped("k=a", &["p.py:share", "p.py:summary"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(
+            "'summary' has no selected keys and depends on 'total', which this run computes \
+             only for the selected keys of another target, so it cannot be computed for a \
+             selection of keys."
+        ),
+        "{err}"
+    );
+    assert!(err.contains("Get 'summary' without --partition."), "{err}");
+    assert!(!err.contains("skips"), "{err}");
+}
+
 /// A target that reads nothing across keys has nothing upstream: the plan is the one an
 /// unscoped selection makes.
 #[test]

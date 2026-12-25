@@ -532,6 +532,7 @@ df = barca.get("orders", "pipeline.py")        # parquet artifact -> pandas Data
 total = barca.get("total", "pipeline.py")      # json artifact -> dict
 by_region = barca.get("sales", "pipeline.py")  # partitioned -> {"region=amer": ..., "region=emea": ...}
 emea = barca.get("sales", "pipeline.py", partition="region=emea")
+one = barca.get("share", "pipeline.py", partition="region=emea", with_upstream=True)  # also run a fan-in above it
 barca.run("send_email", "pipeline.py", refresh=["report"])
 ```
 

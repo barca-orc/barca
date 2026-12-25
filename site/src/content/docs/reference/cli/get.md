@@ -100,7 +100,10 @@ selection would skip (a fan-in, or an unpartitioned node below one) is a usage e
 A partitioned target below a fan-in is computed for its selected keys: the fan-in is brought up
 to date first, over every key of what it collects, from cache where fresh. When that would run
 steps outside the selection the command is a usage error naming `--with-upstream`, which runs
-them; `partition_selection.upstream_nodes` lists the nodes computed whole. See [Parametrized Assets and Partitions](/examples/partitions/#selecting-keys-with---partition). When some keys fail the run
+them; `partition_selection.upstream_nodes` lists the nodes computed whole. `--with-upstream`
+needs a target: without one it is a usage error. In Python:
+`barca.get("share", "pipeline.py", partition="region=emea", with_upstream=True)` (`barca.run`
+takes it too). See [Parametrized Assets and Partitions](/examples/partitions/#selecting-keys-with---partition). When some keys fail the run
 fails (exit 1, `failed_node` names the key) and `final_output` in the result line holds the
 keys that succeeded; how a partial failure is reported may still change
 ([Partitions](/reference/partitions/)).

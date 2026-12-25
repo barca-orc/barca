@@ -352,7 +352,7 @@ default, and any aliases.
 | `--json` | - | default `false` | stable | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | stable | Emit human-readable output (the default when stdout is a terminal) |
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | stable | Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped |
-| `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet | With --partition: also run what the selected keys read whole (a fan-in above the target). Experimental |
+| `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet | With --partition and a target: also run what the selected keys read whole (a fan-in above the target). Experimental |
 | `--batch` | `[NODE=]none\|all\|N` | - | experimental: new in 0.32.0 (RFC-0013): batched partitions; the override's forms and the dry run's batch object may change after field use | Override declared batching: none, all, N or NODE=N (experimental) |
 | `--refresh` | comma-separated names | - | stable | Recompute assets or selected keys and their dependents: --refresh a,b |
 | `--no-cascade` | - | default `false` | stable | Refresh only named assets; cached downstream results may be outdated |
@@ -779,8 +779,9 @@ then computes the selected keys, and `partition_selection.upstream_nodes` lists 
 computed whole (absent when there are none). Steps outside the selection may only be cache hits
 unless `--with-upstream` (experimental) is given: otherwise the command is a usage error
 (exit 2) before anything runs, whose `remediation` names the flag. `--with-upstream` requires
-`--partition`, and `--with-upstream --server` is a usage error: a server request does not carry
-it yet (`barca docs partitions`, "Selecting keys").
+`--partition` and, on `get`, a target (with none the selection skips fan-ins, so the flag has
+nothing to apply to: a usage error), and `--with-upstream --server` is a usage error: a server
+request does not carry it yet (`barca docs partitions`, "Selecting keys").
 
 Up to 0.24, `final_output` held the value of a json artifact and a terminal printed the value;
 `-o value` (with `--json` for the JSON line) prints it now. A partitioned target returned the
@@ -1669,6 +1670,107 @@ and the skipped fan-in in `steps` and `skipped_nodes` (the dry run has the same 
 | `up_to_date` | boolean | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_partition_selection_dry_run -->
+
+With a target below a fan-in and `--with-upstream` (experimental), `partition_selection` has
+`upstream_nodes`: the nodes the selected keys read whole, which keep every key (here the
+fan-in and the node it collects). The key is absent when there are none. The run:
+
+<!-- BEGIN GENERATED schema get_partition_upstream -->
+| Key | Type | Present |
+|---|---|---|
+| `elapsed_seconds` | number | always |
+| `final_output` | object | always |
+| `final_output.<key>` | object | always |
+| `final_output.<key>._barca_artifact` | object | always |
+| `final_output.<key>._barca_artifact.format` | string | always |
+| `final_output.<key>._barca_artifact.path` | string | always |
+| `final_output.<key>._barca_artifact.size_bytes` | integer | always |
+| `partition_selection` | object | always |
+| `partition_selection.nodes` | array | always |
+| `partition_selection.nodes[]` | object | always |
+| `partition_selection.nodes[].id` | string | always |
+| `partition_selection.nodes[].selected` | integer | always |
+| `partition_selection.nodes[].skipped` | integer | always |
+| `partition_selection.selection` | object | always |
+| `partition_selection.selection.k` | array | always |
+| `partition_selection.selection.k[]` | string | always |
+| `partition_selection.skipped_nodes` | array | always |
+| `partition_selection.upstream_nodes` | array | always |
+| `partition_selection.upstream_nodes[]` | string | always |
+| `phases` | integer | always |
+| `run_id` | string | always |
+| `status` | string | always |
+| `steps` | array | always |
+| `steps[]` | object | always |
+| `steps[].attempts` | integer | always |
+| `steps[].detail` | string | always |
+| `steps[].elapsed_seconds` | number | always |
+| `steps[].id` | string | always |
+| `steps[].kind` | string | always |
+| `steps[].partitions` | object | sometimes |
+| `steps[].partitions.cached` | integer | always |
+| `steps[].partitions.total` | integer | always |
+| `steps[].partitions.will_run` | integer | always |
+| `steps[].partitions.will_run_keys` | array | always |
+| `steps[].partitions.will_run_keys[]` | string | always |
+| `steps[].reason` | string | always |
+| `steps[].run_hash` | string | sometimes |
+| `steps[].status` | string | always |
+| `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
+| `warnings` | array | always |
+<!-- END GENERATED schema get_partition_upstream -->
+
+and its dry run:
+
+<!-- BEGIN GENERATED schema get_partition_upstream_dry_run -->
+| Key | Type | Present |
+|---|---|---|
+| `capacity` | integer | always |
+| `command` | string | always |
+| `dry_run` | boolean | always |
+| `partition_selection` | object | always |
+| `partition_selection.nodes` | array | always |
+| `partition_selection.nodes[]` | object | always |
+| `partition_selection.nodes[].id` | string | always |
+| `partition_selection.nodes[].selected` | integer | always |
+| `partition_selection.nodes[].skipped` | integer | always |
+| `partition_selection.selection` | object | always |
+| `partition_selection.selection.k` | array | always |
+| `partition_selection.selection.k[]` | string | always |
+| `partition_selection.skipped_nodes` | array | always |
+| `partition_selection.upstream_nodes` | array | always |
+| `partition_selection.upstream_nodes[]` | string | always |
+| `steps` | array | always |
+| `steps[]` | object | always |
+| `steps[].action` | string | always |
+| `steps[].detail` | string | always |
+| `steps[].id` | string | always |
+| `steps[].kind` | string | always |
+| `steps[].partitions` | object | sometimes |
+| `steps[].partitions.cached` | integer | always |
+| `steps[].partitions.total` | integer | always |
+| `steps[].partitions.will_run` | integer | always |
+| `steps[].partitions.will_run_keys` | array | always |
+| `steps[].partitions.will_run_keys[]` | string | always |
+| `steps[].reason` | string | always |
+| `steps[].run_hash` | string | sometimes |
+| `summary` | object | always |
+| `summary.cached` | integer | always |
+| `summary.unknown` | integer | always |
+| `summary.will_run` | integer | always |
+| `target` | string | always |
+| `up_to_date` | boolean | always |
+| `warnings` | array | always |
+<!-- END GENERATED schema get_partition_upstream_dry_run -->
 
 `run` prints the same shape:
 

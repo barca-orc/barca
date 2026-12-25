@@ -166,6 +166,8 @@ impl PartitionSelection {
         // are not narrowed either, and the nodes kept whole.
         let mut skipped: Vec<SkippedNode> = Vec::new();
         let mut skipped_ids: HashSet<&str> = HashSet::new();
+        // The needed nodes among `skipped_ids`: they run, for the selected keys of a target.
+        let mut kept: HashSet<&str> = HashSet::new();
         let mut upstream: Vec<String> = Vec::new();
         for id in &planned {
             let Some(node) = dag.get_node(id) else {
@@ -210,11 +212,19 @@ impl PartitionSelection {
                 (None, Some(up)) => SkippedNode {
                     id: id.to_string(),
                     fan_in: false,
-                    detail: format!(
-                        "depends on '{}', which --partition skips; run without --partition to \
-                         update it",
-                        short_name(up)
-                    ),
+                    detail: if kept.contains(up) {
+                        format!(
+                            "depends on '{}', which this run computes only for the selected \
+                             keys of a target; run without --partition to update it",
+                            short_name(up)
+                        )
+                    } else {
+                        format!(
+                            "depends on '{}', which --partition skips; run without --partition \
+                             to update it",
+                            short_name(up)
+                        )
+                    },
                 },
                 (None, None) => {
                     if self.whole(id) {
@@ -226,6 +236,7 @@ impl PartitionSelection {
             if self.needed.contains(*id) {
                 // Counted as skipped for what is below it, which is needed too.
                 skipped_ids.insert(id);
+                kept.insert(id);
                 if !narrowed.contains(id) {
                     upstream.push(id.to_string());
                 }
@@ -234,6 +245,13 @@ impl PartitionSelection {
             if targets.contains(id) {
                 let why = match (fan_in, below) {
                     (Some(up), _) => format!("reads every key of '{}'", short_name(up)),
+                    // `up` runs: a target with selected keys reads it. This target has
+                    // no selected keys of its own, so the selection says nothing about it.
+                    (None, Some(up)) if kept.contains(up) => format!(
+                        "has no selected keys and depends on '{}', which this run computes \
+                         only for the selected keys of another target",
+                        short_name(up)
+                    ),
                     (None, Some(up)) => {
                         format!("depends on '{}', which --partition skips", short_name(up))
                     }
