@@ -153,7 +153,12 @@ decided for each key: a key with no aligned producer key is handed every key of 
 (the order of a `collect()`), whatever the other keys of its chunk read, the pool size, and
 whether the producer ran in this run or was cached; its run hash covers the same keys. A
 producer with no key at all gives each such key an empty list, under one run hash whether it
-was found empty in this run or an earlier one. A step with another number of keys than the
+was found empty in this run or an earlier one. A key that reads the producer whole is decided
+again whenever any key of the producer changed, was added or was removed, also when a recorded
+freshness proof stands for the reader's other keys; a key that reads its own producer key is
+decided again only for that key. A producer whose changed keys were all removed keeps its
+remaining keys: what reads it whole (such a key, a `collect()`) is hashed from them, never as
+the reader of a producer with no key (#1410). A step with another number of keys than the
 partitioned step before it in its chain is planned with each key in one chunk. In a batched
 call an input read key for key is a dict of the call's keys whatever they read: an absent
 aligned key is there with the producer's list, and under a lazy table annotation it fails the
@@ -163,6 +168,9 @@ input has no value when it is dispatched is not called: the run ends as an inter
 Not covered: under `--partition` an absent aligned key reads only the selected producer keys
 or is never prepared (#1403). Conformance:
 [`test_unaligned_partition_inputs.py`](../../python/tests/test_unaligned_partition_inputs.py),
+[`test_stale_whole_upstream_reader.py`](../../python/tests/test_stale_whole_upstream_reader.py),
+`a_key_that_reads_its_upstream_whole_is_decided_again_when_any_key_of_it_changes`,
+`a_key_added_to_or_removed_from_the_upstream_decides_the_keys_that_read_it_whole`,
 `a_key_with_no_aligned_upstream_key_reads_the_whole_result_at_every_pool_size`,
 `a_step_with_an_input_nothing_supplies_is_an_internal_error_not_a_call`,
 [`test_what_each_reader_of_a_whole_result_waits_for`](../../python/tests/test_phase_barriers.py),

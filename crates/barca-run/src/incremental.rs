@@ -68,6 +68,43 @@ pub(crate) struct Incremental {
     older: std::sync::OnceLock<HashSet<String>>,
 }
 
+/// Whether the partitioned nodes `reader` and `up` have the same keys by declaration, so that
+/// each key of `reader` reads its own key of `up` and no other: `reader` takes its keys from
+/// `up`, both take them from one source, or both declare the same list. Decided on the
+/// resolved graph: `partitions_from(src)` in two files can name two nodes. Any other pair is
+/// compared key by key, since a key `up` does not have reads the whole of it (#1386).
+pub(crate) fn key_for_key(dag: &Dag, reader: &str, up: &str) -> bool {
+    if dag.partition_sources(reader).contains(&up) {
+        return true;
+    }
+    // The node a chain of `partitions_from` ends at: the source whose output holds the keys,
+    // or a node that declares them.
+    fn origin<'d>(dag: &'d Dag, id: &'d str) -> &'d str {
+        let mut current = id;
+        while let [source] = dag.partition_sources(current).as_slice() {
+            current = source;
+        }
+        current
+    }
+    let (ours, theirs) = (origin(dag, reader), origin(dag, up));
+    if ours == theirs {
+        return true;
+    }
+    // Two declared lists (`origin` is then a node with keys of its own) with the same keys.
+    match (dag.get_node(ours), dag.get_node(theirs)) {
+        (Some(ours), Some(theirs)) => {
+            !ours.decl.partitions.is_empty()
+                && ours.decl.partitions == theirs.decl.partitions
+                && ours
+                    .decl
+                    .partitions
+                    .values()
+                    .all(|spec| matches!(spec, PartitionSpec::Static { .. }))
+        }
+        _ => false,
+    }
+}
+
 impl Incremental {
     pub(crate) async fn open(
         dag: &Dag,
@@ -273,7 +310,30 @@ impl Incremental {
             match self.changes.get(up) {
                 Some(Change::Fresh) => {}
                 Some(Change::Keys(up_dim, values)) if Some(up_dim) == dim => {
-                    changed.extend(values.iter().cloned())
+                    if key_for_key(dag, id, up) {
+                        changed.extend(values.iter().cloned());
+                        continue;
+                    }
+                    // The two nodes do not have the same keys. A key of this node that `up`
+                    // does not have reads every key of `up` (`dispatch::provided_from`), so
+                    // it is decided again whichever key of `up` changed, was added or was
+                    // removed: `values` names keys this node may not have at all (#1410).
+                    // A key `up` has reads that key alone. Keys that cannot be listed are
+                    // all decided.
+                    let (Some(dim), Some(theirs)) = (dim, self.target_keys(dag, up)) else {
+                        return Change::All;
+                    };
+                    let Some(ours) = self.declared_keys(dag, id) else {
+                        return Change::All;
+                    };
+                    let theirs: HashSet<&str> = theirs
+                        .iter()
+                        .filter_map(|key| key.get(dim).map(String::as_str))
+                        .collect();
+                    changed.extend(
+                        ours.into_iter()
+                            .filter(|key| values.contains(key) || !theirs.contains(key.as_str())),
+                    );
                 }
                 _ => return Change::All,
             }
@@ -281,6 +341,26 @@ impl Incremental {
         match dim {
             Some(dim) if !changed.is_empty() => Change::Keys(dim.clone(), Arc::new(changed)),
             _ => Change::Fresh,
+        }
+    }
+
+    /// The keys of the partitioned node `id`, as text, before a proof of this run stands for
+    /// it: the declared list, or the keys of the source its `partitions_from` leads to, as
+    /// this run observed it. `None` when they cannot be listed here.
+    fn declared_keys(&self, dag: &Dag, id: &str) -> Option<Vec<String>> {
+        let n = dag.get_node(id)?;
+        match n.decl.partitions.values().next()? {
+            PartitionSpec::Static { values } => {
+                Some(values.iter().map(|value| value.text()).collect())
+            }
+            PartitionSpec::DerivedFrom { .. } => {
+                let sources = dag.partition_sources(id);
+                let [source] = sources.as_slice() else {
+                    return None;
+                };
+                self.source_for(dag, source)?.1.keys().ok()
+            }
+            PartitionSpec::Dynamic { .. } => None,
         }
     }
 
@@ -423,6 +503,15 @@ impl Incremental {
                     return false;
                 }
                 if let Some((dim, values)) = self.filters.get(id) {
+                    // Every changed key was removed from the node's source: it has keys, and
+                    // none to decide. Left in the phase, its keys would expand to none and it
+                    // would be decided as a node with no key at all, whose one run hash then
+                    // stands for the whole node in what reads it whole: a `collect()` or a
+                    // key the node lacks would be hashed, and later served from cache, as if
+                    // the node were empty (#1410).
+                    if values.is_empty() && self.next.nodes.get(id).is_some_and(|p| p.count > 0) {
+                        return false;
+                    }
                     let had_keys = !step.partition_keys.is_empty();
                     step.partition_keys
                         .retain(|k| k.get(dim).is_some_and(|v| values.contains(v)));
