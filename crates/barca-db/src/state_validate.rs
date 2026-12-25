@@ -67,6 +67,7 @@ pub(crate) const RUN_COLUMNS: &[&str] = &[
     "plan_reasons",
     "worker_failures",
     "cancellation",
+    "sinks_mode",
 ];
 
 /// Every column of `materializations` except its row id.

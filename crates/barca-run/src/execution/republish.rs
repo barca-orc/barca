@@ -67,6 +67,9 @@ pub(super) async fn republish_sinks<'p>(
         for sink in &node.decl.sinks {
             match published.verdict(&host, id, &sink.path, run_hash) {
                 Verdict::Current => {}
+                // A redirected sink (`--sinks local:<dir>`) has no history: the step's
+                // earlier runs wrote the declared path, or another directory.
+                Verdict::Adopt if sink.declared.is_some() => sinks.push(sink.clone()),
                 Verdict::Adopt => session.state.results.publications.push(Publication {
                     node_id: id.clone(),
                     sink: sink.path.clone(),
@@ -143,6 +146,11 @@ pub(super) async fn republish_sinks<'p>(
         "barca._sinks",
         session.request.cfg.storage_options_json.as_deref(),
     );
+    // The run's sinks mode (`barca_model::sinks_mode`): the helper refuses a path outside it.
+    match session.request.cfg.sinks.as_setting() {
+        Some(setting) => cmd.env(barca_model::sinks_mode::ENV_VAR, setting),
+        None => cmd.env_remove(barca_model::sinks_mode::ENV_VAR),
+    };
     cmd.arg("republish").kill_on_drop(true);
     let answer = barca_proc::helper_proc::run_json::<Answer>(
         cmd,

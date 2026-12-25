@@ -274,6 +274,10 @@ pub struct SinkOutcome {
     /// How long this sink took to write (#1004).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds: Option<f64>,
+    /// A sink the run redirected (`--sinks local:<dir>`, #1389): the path the code declares,
+    /// while `path` is where it was written. Absent for a sink written where it is declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirected_from: Option<String>,
 }
 
 // ─── Coordinator → Worker ────────────────────────────────────────────────────

@@ -111,6 +111,20 @@ pub(super) async fn prepare_run(
             .await?,
         ),
     };
+    // The run's sinks mode (`--sinks`, #1389) takes effect here and nowhere else: from this
+    // point every reader of a node's sinks sees the paths this run writes.
+    let dag = match request.cfg.sinks.applied(&dag) {
+        Some(applied) => {
+            barca_model::run_line!(
+                Always,
+                "[barca] sinks: {} for this run ({}); no @sink writes its declared destination",
+                request.cfg.sinks.describe(),
+                request.cfg.sinks_source.describe()
+            );
+            std::sync::Arc::new(applied)
+        }
+        None => dag,
+    };
     trace("dag_built");
 
     // A tick's targets are its scheduled node and the `Always` nodes below it, of any kind.

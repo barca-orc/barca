@@ -432,6 +432,16 @@ pub(crate) fn render_status_table(result: &crate::status::StatusResult) -> Strin
     if result.data_coverage.assets > 0 {
         writeln!(&mut rendered, "Data: {}", result.data_coverage.line()).unwrap();
     }
+    if let Some(mode) = &result.sinks_mode {
+        let mode = crate::sinks_mode::SinksMode::of_report(mode);
+        writeln!(
+            &mut rendered,
+            "Sinks: {} in this environment (barca docs sinks); no @sink writes its declared \
+             destination",
+            mode.describe()
+        )
+        .unwrap();
+    }
     let usage = &result.disk_usage;
     let bytes = |n: Option<u64>| {
         n.map(crate::text::human)

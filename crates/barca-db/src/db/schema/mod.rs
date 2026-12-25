@@ -399,7 +399,7 @@ pub(super) async fn has_index(conn: &libsql::Connection, name: &str) -> Result<b
         .is_some())
 }
 
-pub(super) async fn has_column(
+pub(crate) async fn has_column(
     conn: &libsql::Connection,
     table: &str,
     column: &str,

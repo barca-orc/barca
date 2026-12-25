@@ -176,6 +176,19 @@ pub struct SinksReport {
     pub nodes: Vec<String>,
 }
 
+/// Where a run wrote its `@sink`s when not at the declared paths (`--sinks`, #1389): the run
+/// JSON's `sinks_mode` object, absent for a run that wrote them as declared. Experimental.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct SinksModeReport {
+    /// The directory of a `local` run, absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub dir: Option<String>,
+    /// `off` (no sink was written) or `local` (every sink was written under `dir`).
+    pub mode: String,
+}
+
 /// A plan-time warning about one step, found by static analysis (no user code is imported).
 ///
 /// `get`, `run`, their `--dry-run` and `plan` report the same list for the same plan: one line

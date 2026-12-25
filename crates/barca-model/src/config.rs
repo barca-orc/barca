@@ -55,6 +55,17 @@ pub struct BarcaToml {
     pub server: Option<ServerToml>,
     pub execution: Option<ExecutionToml>,
     pub telemetry: Option<TelemetryToml>,
+    /// `[env.<name>]`: settings of one environment.
+    pub env: Option<BTreeMap<String, EnvToml>>,
+}
+
+/// `[env.<name>]`: what holds for every run in the environment `<name>`.
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct EnvToml {
+    /// Where the environment's runs write their `@sink`s (#1389): `off`, `local:<dir>` or
+    /// `declared`. `--sinks` and `BARCA_SINKS` come first.
+    pub sinks: Option<String>,
 }
 
 /// `[telemetry]`: what the telemetry integrations need beyond their environment variables.
@@ -588,6 +599,11 @@ pub struct ResolvedConfig {
     /// How many bytes of prepared sinks may wait to be published before a step publishes its
     /// own: `BARCA_SINK_STAGING_MAX_SIZE` > `[execution] sink_staging_max_size` > 8 GiB.
     pub sink_staging_max_size: crate::cache_size::MaxSize,
+    /// Where this environment's runs write their `@sink`s (#1389): `--sinks` (which the CLI
+    /// sets here) > `BARCA_SINKS` > `sinks` under `[env.<name>]` > as declared.
+    pub sinks: crate::sinks_mode::SinksMode,
+    /// Which setting chose [`Self::sinks`].
+    pub sinks_source: crate::sinks_mode::SinksSource,
     /// `[server] drain_timeout`: seconds `barca serve` waits for in-flight runs once told to
     /// stop, before it cancels them. Only `serve` reads it.
     pub drain_timeout_secs: u64,
@@ -643,6 +659,16 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// `--sinks`: where this command's run writes its `@sink`s, before `BARCA_SINKS` and
+    /// barca.toml (#1389). `None` leaves what those said.
+    pub fn sinks_flag(&mut self, flag: Option<&str>) -> Result<(), BarcaError> {
+        if let Some(raw) = flag {
+            self.sinks = crate::sinks_mode::SinksMode::parse(raw, "--sinks", &self.project_root)?;
+            self.sinks_source = crate::sinks_mode::SinksSource::Flag;
+        }
+        Ok(())
+    }
+
     /// Disposable evidence must outlive a server reader's temporary metadata view.
     pub fn inspection_cache_path(&self) -> PathBuf {
         self.project_root
@@ -1112,6 +1138,7 @@ pub fn resolve_with(
     let cache_metadata_max_size = cache_metadata_max_size(vars, file.cache.as_ref())?;
     let cache_pack_small = cache_pack_small(vars, file.cache.as_ref())?;
     let sink_staging_max_size = sink_staging_max_size(vars, file.execution.as_ref())?;
+    let (sinks, sinks_source) = sinks_mode(vars, file.env.as_ref(), &env, cwd)?;
     let capacity = capacity_setting_with(vars, file.execution.as_ref())?;
     let pool_size = pool_setting_with(vars, file.execution.as_ref())?;
     let file_budget = file
@@ -1180,6 +1207,8 @@ pub fn resolve_with(
                 cache_metadata_max_size,
                 cache_pack_small,
                 sink_staging_max_size,
+                sinks,
+                sinks_source,
                 drain_timeout_secs,
                 server_max_runs,
                 server_auth,
@@ -1304,6 +1333,8 @@ pub fn resolve_with(
         cache_metadata_max_size,
         cache_pack_small,
         sink_staging_max_size,
+        sinks,
+        sinks_source,
         drain_timeout_secs,
         server_max_runs,
         server_auth,
@@ -1417,6 +1448,29 @@ fn sink_staging_max_size(
             "{KEY}: expected a string such as \"20GB\", \"10%\" or \"off\", or a number of \
              bytes, got {other}"
         ))),
+    }
+}
+
+/// Where the runs of `env` write their sinks: `BARCA_SINKS` > `sinks` under `[env.<env>]`.
+fn sinks_mode(
+    vars: Vars<'_>,
+    file: Option<&BTreeMap<String, EnvToml>>,
+    env: &str,
+    root: &Path,
+) -> Result<(crate::sinks_mode::SinksMode, crate::sinks_mode::SinksSource), BarcaError> {
+    use crate::sinks_mode::{ENV_VAR, SinksMode, SinksSource};
+    if let Some(raw) = vars.get(ENV_VAR) {
+        return Ok((SinksMode::parse(&raw, ENV_VAR, root)?, SinksSource::EnvVar));
+    }
+    match file
+        .and_then(|envs| envs.get(env))
+        .and_then(|e| e.sinks.as_ref())
+    {
+        Some(raw) => Ok((
+            SinksMode::parse(raw, &format!("[env.{env}] sinks"), root)?,
+            SinksSource::Toml,
+        )),
+        None => Ok((SinksMode::Declared, SinksSource::BuiltIn)),
     }
 }
 

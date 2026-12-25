@@ -512,6 +512,11 @@ pub struct SinkDecl {
     /// Filled from the `@asset` decorator, not written in `@sink`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dims: Vec<String>,
+    /// Set on a sink a run redirected (`--sinks local:<dir>`, #1389): the path the code
+    /// declares, while `path` is where this run writes it. Absent on a sink as declared, so
+    /// a declared sink serializes as it always did (it is part of the run hash).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared: Option<String>,
 }
 
 impl SinkDecl {

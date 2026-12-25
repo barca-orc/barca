@@ -73,7 +73,14 @@ impl Incremental {
         selected: bool,
         held: HashSet<String>,
     ) -> Result<Option<Self>, BarcaError> {
-        if selected || !matches!(policy, CachePolicy::CacheAware) || cfg.ledger.is_some() {
+        // A proof says a node's sinks are where a run that writes them as declared puts them.
+        // A run with sinks off or redirected (#1389) neither trusts one (its own directory
+        // may lack the file) nor publishes one (the declared path lacks what it computes).
+        if selected
+            || !matches!(policy, CachePolicy::CacheAware)
+            || cfg.ledger.is_some()
+            || !cfg.sinks.is_declared()
+        {
             return Ok(None);
         }
         let mut templates = HashMap::new();

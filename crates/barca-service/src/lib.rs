@@ -75,6 +75,7 @@ pub use barca_model::packs;
 pub use barca_model::process;
 pub use barca_model::run_explain;
 pub use barca_model::run_scope;
+pub use barca_model::sinks_mode;
 #[cfg(test)]
 use barca_model::source_scan;
 pub use barca_model::step_status;

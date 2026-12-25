@@ -58,6 +58,9 @@ pub struct PythonConfig {
     /// How many bytes of prepared sinks may wait there (`BARCA_SINK_STAGING_BUDGET` for the
     /// workers); `None` is no limit.
     pub sink_staging_budget: Option<u64>,
+    /// The run's sinks mode as `BARCA_SINKS` takes it (`off`, `local:<dir>`), for the workers
+    /// to refuse a sink write outside it (#1389); `None` when sinks are written as declared.
+    pub sinks: Option<String>,
     pub process_memory_budget: Option<u64>,
 }
 
@@ -788,6 +791,10 @@ pub(crate) fn worker_command(
     match config.sink_staging_budget {
         Some(bytes) => cmd.env("BARCA_SINK_STAGING_BUDGET", bytes.to_string()),
         None => cmd.env_remove("BARCA_SINK_STAGING_BUDGET"),
+    };
+    match &config.sinks {
+        Some(setting) => cmd.env(barca_model::sinks_mode::ENV_VAR, setting),
+        None => cmd.env_remove(barca_model::sinks_mode::ENV_VAR),
     };
 
     // Keep each worker and its inherited descendants in a private group for shutdown.

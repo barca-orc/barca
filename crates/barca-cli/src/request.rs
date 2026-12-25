@@ -80,6 +80,8 @@ pub(crate) struct RunSpec {
     pub(crate) allow_paused: bool,
     /// `--queue`: where the run joins the server's run queue.
     pub(crate) queue: barca_service::outcome::QueuePlace,
+    /// `--sinks`, as typed: where this run writes its `@sink`s (this machine only).
+    pub(crate) sinks: Option<String>,
 }
 
 /// `barca status`.
@@ -608,6 +610,7 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
         env,
         allow_paused,
         queue,
+        sinks,
         ..
     } = cli
     else {
@@ -617,6 +620,7 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
     check_refresh_words("get", &args)?;
     let queue = queue_place("get", queue, side)?;
     poll_sensors_here("get", poll_sensors, side)?;
+    sinks_here("get", sinks.as_deref(), side)?;
     let mut mode = get_mode(output, expires.as_deref(), format, fields.as_deref())?;
     mode.cached_only = cached_tier(cached_only.as_deref());
     check_signing(&mode, side)?;
@@ -642,6 +646,7 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
             env,
             allow_paused,
             queue,
+            sinks,
         },
         mode,
     })
@@ -716,6 +721,7 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
         env,
         allow_paused,
         queue,
+        sinks,
         ..
     } = cli
     else {
@@ -725,6 +731,7 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
     check_refresh_words("run", &args)?;
     let queue = queue_place("run", queue, side)?;
     poll_sensors_here("run", poll_sensors, side)?;
+    sinks_here("run", sinks.as_deref(), side)?;
     let mode = get_run_mode(output, format, fields.as_deref())?;
     let selection = parse_partition(partition.as_deref())?;
     let (target, files) = split_targets_files(args);
@@ -762,6 +769,7 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
             env,
             allow_paused,
             queue,
+            sinks,
         },
         mode,
     })
@@ -989,6 +997,36 @@ fn poll_sensors_here(sub: &str, poll_sensors: bool, side: Side) -> Result<(), Cl
         ));
     }
     Ok(())
+}
+
+/// `--sinks` and `BARCA_SINKS`: a run on this machine writes its sinks where they say. A
+/// request to a server does not carry the setting (the server's runs follow its own
+/// `BARCA_SINKS` and barca.toml), so asking for it there is a usage error: a run that
+/// silently wrote the declared destinations is what the switch exists to prevent (#1389).
+fn sinks_here(sub: &str, flag: Option<&str>, side: Side) -> Result<(), CliError> {
+    if side != Side::Server {
+        return Ok(());
+    }
+    let var = barca_service::sinks_mode::ENV_VAR;
+    let asked = match flag {
+        Some(flag) => Some(format!("--sinks {flag}")),
+        None => std::env::var(var)
+            .ok()
+            .filter(|raw| !matches!(raw.trim(), "" | "declared"))
+            .map(|raw| format!("{var}={raw}")),
+    };
+    let Some(asked) = asked else {
+        return Ok(());
+    };
+    Err(CliError::from_prose(
+        ErrorKind::Usage,
+        format!(
+            "error: {asked} applies to a run on this machine, and this `barca {sub}` runs on a \
+             barca server, which would write the sinks as its own settings say\nRun it here \
+             with --local, or set `sinks` under [env.<name>] in the server's barca.toml (or \
+             {var} in its environment) for every run of that server (barca docs sinks)."
+        ),
+    ))
 }
 
 /// `--batch`, parsed (RFC-0013); a usage error naming the accepted forms when it does not parse.

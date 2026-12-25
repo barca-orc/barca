@@ -183,6 +183,7 @@ pub(super) async fn return_outputs(
             cache: None,
             uploads: session.state.uploads.take(),
             sinks: session.state.sinks.take(),
+            sinks_mode: session.request.cfg.sinks.report(),
             timings: Some(timings),
             metadata_seconds: session.state.metadata_seconds,
             partition_selection: session.state.narrowing.as_ref().map(|n| n.report()),
