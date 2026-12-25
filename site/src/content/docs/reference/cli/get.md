@@ -28,6 +28,7 @@ barca get [target[,target...]] [file.py|dir/ ...]
 | `-o value` | Print only the value. With `--json`, the JSON result with the value in `final_output`. |
 | `-o json\|pretty` | Older spellings of `--json` / `--pretty`. |
 | `--partition KEY=V[,V]` | Select partition keys across the cone (a JSON object for compound keys): every partitioned node with that dimension computes only them, and fan-ins over them are skipped. Works without a target. |
+| `--with-upstream` | With `--partition` and a target below a fan-in: also run what the selected keys read whole (the fan-in, every key of what it collects). Without it those steps must be cache hits. Experimental; not sent to a server. |
 | `--agent` | Plain progress lines on stderr in place of the progress bar. |
 | `--fields a,b` | Keep only these keys on each entry of `steps`: `id`, `kind`, `action`, `status`, `reason`, `detail`, `changed`, `run_hash`, `artifact`, `warning`, `artifact_mismatch`, `bytes_changed`, `elapsed_seconds`, `attempts`, `import_seconds`, `partitions`, `env`, `undeclared_env`, `weight`, `batch`, `batch_execution`. |
 | `--env <name>` | Use a named environment's cache and history. |
@@ -96,7 +97,14 @@ stderr, and the exit code is unchanged. With no target the selection applies to 
 sensor; `barca run` and `barca plan` take it too. JSON gains `partition_selection` (the
 selection, each narrowed node's `selected` and `skipped` key counts, `skipped_nodes`). A
 dimension no node in the cone has, a value no node with that dimension has, or a target the
-selection would skip is a usage error (exit 2). See [Parametrized Assets and Partitions](/examples/partitions/#selecting-keys-with---partition). When some keys fail the run
+selection would skip (a fan-in, or an unpartitioned node below one) is a usage error (exit 2).
+A partitioned target below a fan-in is computed for its selected keys: the fan-in is brought up
+to date first, over every key of what it collects, from cache where fresh. When that would run
+steps outside the selection the command is a usage error naming `--with-upstream`, which runs
+them; `partition_selection.upstream_nodes` lists the nodes computed whole. `--with-upstream`
+needs a target: without one it is a usage error. In Python:
+`barca.get("share", "pipeline.py", partition="region=emea", with_upstream=True)` (`barca.run`
+takes it too). See [Parametrized Assets and Partitions](/examples/partitions/#selecting-keys-with---partition). When some keys fail the run
 fails (exit 1, `failed_node` names the key) and `final_output` in the result line holds the
 keys that succeeded; how a partial failure is reported may still change
 ([Partitions](/reference/partitions/)).

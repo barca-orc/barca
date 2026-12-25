@@ -140,7 +140,9 @@ narrowed by the named dimensions it has. A selected key has the run hash of a fu
 run later serves it from cache. A `collect()` fan-in over a narrowed node, and what is below it,
 is not run: a step with status `skipped`, reason `partition_selection`, one stderr note, exit
 code unchanged. No target means every asset and sensor for those keys. The JSON result carries
-`partition_selection` (`selection`, `nodes` with `selected`/`skipped` counts, `skipped_nodes`).
+`partition_selection` (`selection`, `nodes` with `selected`/`skipped` counts, `skipped_nodes`,
+and `upstream_nodes` when a target below a fan-in made the run compute nodes whole; running
+those needs `--with-upstream` unless they are cached, [Partitions](/reference/partitions/)).
 A dimension no node in the cone has, a value no node with that dimension has, or a target the
 selection skips is a usage error (exit 2). The keys of a `partitions_from(<list>)` node are known
 only once its source has run; a selection that matches none of them returns `{}` with a warning
@@ -530,6 +532,7 @@ df = barca.get("orders", "pipeline.py")        # parquet artifact -> pandas Data
 total = barca.get("total", "pipeline.py")      # json artifact -> dict
 by_region = barca.get("sales", "pipeline.py")  # partitioned -> {"region=amer": ..., "region=emea": ...}
 emea = barca.get("sales", "pipeline.py", partition="region=emea")
+one = barca.get("share", "pipeline.py", partition="region=emea", with_upstream=True)  # also run a fan-in above it
 barca.run("send_email", "pipeline.py", refresh=["report"])
 ```
 

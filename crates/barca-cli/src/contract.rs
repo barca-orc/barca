@@ -54,6 +54,14 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
         "new in 0.59 (#1160): as `get --poll-sensors`",
     ),
     (
+        "get --with-upstream",
+        "new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet",
+    ),
+    (
+        "run --with-upstream",
+        "new after 0.63.9 (#1390): as `get --with-upstream`",
+    ),
+    (
         "get --cached-only",
         "new in 0.47: completed-result reads and per-key outcome shapes may evolve",
     ),

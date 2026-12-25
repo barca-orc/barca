@@ -34,6 +34,9 @@ Options:
       --partition <KEY=VALUE[,VALUE]|JSON>
           Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped
 
+      --with-upstream
+          With --partition and a target: also run what the selected keys read whole (a fan-in above the target). Experimental
+
       --batch <[NODE=]none|all|N>
           Override declared batching: none, all, N or NODE=N (experimental)
 
@@ -125,6 +128,8 @@ Examples:
   barca get sales pipeline.py --partition region=emea --refresh sales   # recompute only that key
   barca get pipeline.py --partition region=emea   # no target: every asset and sensor, for emea only
   barca get pipeline.py --partition region=emea --dry-run   # what runs for emea, which fan-ins are skipped
+  barca get share pipeline.py --partition region=emea --with-upstream   # a target below a fan-in: also run the fan-in, over every key it collects
+  barca get share pipeline.py --partition region=emea --with-upstream --dry-run   # what that would run, before running it
   barca get scored pipeline.py --batch all       # a backfill: every key that needs to run in one call (batch= nodes only)
   barca get scored pipeline.py --batch 20        # at most 20 keys per call, in key order
   barca get scored pipeline.py --batch none      # one key per call, to find the key that fails

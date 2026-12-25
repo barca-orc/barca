@@ -185,6 +185,10 @@ pub(super) async fn prepare_run(
         pool_size,
         concurrency_groups: HashMap::new(),
     };
+    // What the selected keys of the targets read whole keeps every key (#1390).
+    let scoped = partition.map(|selection| selection.scoped_to(&dag, &target_ids));
+    let requested = partition;
+    let partition = scoped.as_ref();
     let mut exec_plan = match &cone {
         Some(cone) => {
             let cone: Vec<&str> = cone.iter().map(String::as_str).collect();
@@ -216,6 +220,29 @@ pub(super) async fn prepare_run(
     }
     if let Some(note) = narrowing.as_ref().and_then(|n| n.note()) {
         barca_model::run_line!(Always, "{note}");
+    }
+    // Steps outside the selection run only under --with-upstream: without it they must all
+    // be cache hits, which the dry run's prediction of this request decides (a usage error
+    // naming the flag otherwise), before anything of the run starts.
+    if let (Some(n), Some(requested)) = (&narrowing, requested)
+        && !n.upstream.is_empty()
+    {
+        if !requested.with_upstream {
+            barca_decide::predict::check_upstream_cached(
+                &dag,
+                request.cfg,
+                target_names,
+                policy.clone(),
+                command_label,
+                requested,
+                &request.rules,
+                file_args,
+            )
+            .await?;
+        }
+        if let Some(note) = n.upstream_note() {
+            barca_model::run_line!(Always, "{note}");
+        }
     }
     // A planned step whose file imports a helper that does not parse cannot run (#550).
     dag.check_imports(exec_plan.step_ids())?;

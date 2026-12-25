@@ -6462,6 +6462,14 @@ components:
           type: array
           items:
             type: string
+        upstream_nodes:
+          type: array
+          description: The nodes computed over their whole domain because the selected keys of a
+            target read them (a fan-in above the target, what it collects). Absent when there
+            are none. A request cannot ask for them to be run (--with-upstream is not part of
+            RunRequest), so on a server they are cache hits or the request is a usage error.
+          items:
+            type: string
     CacheReport:
       type: object
       additionalProperties: false

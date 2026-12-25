@@ -280,6 +280,7 @@ def get(
     partition: "str | dict[str, Any] | list[dict[str, Any]] | None" = None,
     server: bool | str = False,
     batch: "str | int | dict[str, str | int] | None" = None,
+    with_upstream: bool = False,
 ) -> Any:
     """Get asset value(s).
 
@@ -315,6 +316,10 @@ def get(
     (``--partition``). The selection applies to the whole cone: every partitioned asset
     with a selected dimension computes only those keys, and a ``collect()`` fan-in over
     them is skipped. It works without a target too (``get("pipeline.py", partition=...)``).
+    A target below a fan-in reads it whole: the fan-in and every key of what it collects
+    must be cached, or ``with_upstream=True`` (``--with-upstream``, experimental, not sent to
+    a server) lets the run compute them before the selected keys. ``with_upstream`` needs a
+    target: with a file only it raises :class:`BarcaError` (``kind == "usage"``).
     Without ``partition``, a target of more than 1000 keys raises :class:`BarcaError`: a
     run lists only the keys it computed then, so select the keys to read.
     With ``server=``, the values are read on the server and come back as JSON (a table as a
@@ -339,6 +344,8 @@ def get(
             args += ["-o", "value"]
     args += _refresh_args(refresh, refresh_all, cascade)
     args += _batch_args(batch)
+    if with_upstream:
+        args += ["--with-upstream"]
     if partition is not None:
         args += ["--partition", partition if isinstance(partition, str) else json.dumps(partition)]
         if server and not cached_only:
@@ -385,6 +392,7 @@ def run(
     partition: "str | dict[str, Any] | list[dict[str, Any]] | None" = None,
     server: bool | str = False,
     batch: "str | int | dict[str, str | int] | None" = None,
+    with_upstream: bool = False,
 ) -> Any:
     """Run a task (and its cone). The task always re-runs.
 
@@ -396,7 +404,8 @@ def run(
     asset downstream of them in the task's cone; add ``cascade=False``
     (``--no-cascade``) to re-materialize only the named assets. Pass
     ``refresh_all=True`` to refresh every upstream asset. ``partition=`` selects partition
-    keys across the task's cone, as for :func:`get` (``--partition``). ``server=`` runs it
+    keys across the task's cone, as for :func:`get` (``--partition``), and
+    ``with_upstream=True`` lets it compute a fan-in the selected keys read. ``server=`` runs it
     on a barca server, and ``batch=`` overrides ``batch=``, as for :func:`get`.
 
     A partitioned task returns a dict of partition key to value (tables as JSON rows),
@@ -406,6 +415,8 @@ def run(
     args: list[str] = ["run", target, *files, "--json"]
     args += _refresh_args(refresh, refresh_all, cascade)
     args += _batch_args(batch)
+    if with_upstream:
+        args += ["--with-upstream"]
     if partition is not None:
         args += ["--partition", partition if isinstance(partition, str) else json.dumps(partition)]
     args += _server_args(server)

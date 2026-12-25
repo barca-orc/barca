@@ -97,6 +97,12 @@ pub struct PartitionSelectionReport {
     /// The nodes not run: each reads a narrowed node across keys, or is below one. Each is also
     /// a `steps` entry with status `skipped` and reason `partition_selection`.
     pub skipped_nodes: Vec<String>,
+    /// The nodes computed over their whole domain because the selected keys of a target read
+    /// them (#1390): a fan-in, what it collects, a node between it and the target that is not
+    /// narrowed. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub upstream_nodes: Option<Vec<String>>,
 }
 
 /// One narrowed node of a [`PartitionSelectionReport`].
