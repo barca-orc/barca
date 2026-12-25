@@ -4,6 +4,7 @@ import type { OutputRef } from "./OutputRef";
 import type { PartitionSelectionReport } from "./PartitionSelectionReport";
 import type { PlanWarning } from "./PlanWarning";
 import type { RunTimings } from "./RunTimings";
+import type { SinksModeReport } from "./SinksModeReport";
 import type { SinksReport } from "./SinksReport";
 import type { StepReport } from "./StepReport";
 import type { UploadsReport } from "./UploadsReport";
@@ -31,6 +32,11 @@ uploads?: UploadsReport,
  * Sinks of this run's steps that were not published (#1006). Absent when none is owed.
  */
 sinks?: SinksReport,
+/**
+ * Where the run wrote its `@sink`s when not at the declared paths (`--sinks`, #1389).
+ * Absent for a run that wrote them as declared. Experimental.
+ */
+sinks_mode?: SinksModeReport,
 /**
  * Where the run's wall time went (#1160). Absent for a dry run. Experimental.
  */

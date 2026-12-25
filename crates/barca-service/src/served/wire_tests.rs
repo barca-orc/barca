@@ -43,6 +43,8 @@ fn health_is_the_body_the_route_built_by_hand() {
         read_only: false,
         scheduler: true,
         scheduler_enabled: true,
+        // Absent from the body: this server writes its sinks as declared.
+        sinks_mode: None,
         started_at: "2026-11-19T10:00:00.000Z".into(),
         status: HealthStatus::Ok,
         store_uri: None,

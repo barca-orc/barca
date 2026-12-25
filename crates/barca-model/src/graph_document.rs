@@ -931,8 +931,10 @@ impl Node {
                         partition_by: sink.partition_by.clone(),
                         rows_per_file: sink.rows_per_file,
                         dims: self.partitions.keys().cloned().collect(),
+                        declared: None,
                     })
                     .collect(),
+                declared_sinks: None,
                 artifact_serializer: self.output_format,
                 env: self.env.clone(),
                 timeout_seconds: self.execution.timeout_seconds,

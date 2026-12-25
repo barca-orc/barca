@@ -69,6 +69,7 @@ pub(crate) async fn perform(
                 env: run.env,
                 allow_paused: run.allow_paused,
                 queue: run.queue,
+                sinks: run.sinks,
             };
             super::run(server, args, ctx).await
         }
@@ -90,6 +91,7 @@ pub(crate) async fn perform(
                 env: run.env,
                 allow_paused: run.allow_paused,
                 queue: run.queue,
+                sinks: run.sinks,
             };
             super::run(server, args, ctx).await
         }

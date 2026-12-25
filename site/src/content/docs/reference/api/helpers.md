@@ -324,6 +324,7 @@ installed through a runtime assignment is not seen. The signatures here are thos
 | `Client`, `Run` | HTTP client for `barca serve`. See [Server API](/reference/server-api/#python-client). |
 | `sql()` | Query cached results with DuckDB from Python, as `barca sql` does. See [SQL](/reference/cli/sql/). |
 | `signed_url()` | A time-limited HTTPS link to an object in S3, GCS or Azure. See [Remote Storage](/reference/remote-storage/#sharing-a-result-signed-urls). |
+| `sink_path()` | Experimental. Where this run writes a sink declared at a path: the path itself, its place under the directory of `--sinks local:<dir>`, or `None` with sinks off. For code that reads a sink's target back. See [Sinks](/reference/sinks/#redirecting-or-disabling-sinks-for-a-run). |
 | `batches()`, `batches_by()`, `Failed` | Grouping for `batch=`, and the value that fails one key of a batched call alone. See [Batched Partitions](/reference/batched-partitions/). |
 | `group()`, `Group` | Organize nodes in the UI and CLI without changing execution or caching. See [Groups](/reference/groups/). |
 

@@ -229,6 +229,60 @@ facts.
 - **Without a staging directory** (a worker driven outside a run) a step writes its own sinks,
   as in version 6.
 
+## Sinks off or redirected
+
+Experimental (0.64.0, #1389). A run on this machine takes one sinks setting: `--sinks` of `get`
+and `run`, else `BARCA_SINKS`, else `sinks` under `[env.<name>]` of `barca.toml`, else
+`declared`. An empty `BARCA_SINKS` is unset. A `barca serve` takes the last three, read when
+it starts, and reports the result as `sinks_mode` of `GET /health`; a request cannot carry
+one. A `get` or `run` that goes to a server from a machine that sets a mode (the flag, the
+variable, or `sinks` for the server's environment in the `barca.toml` there) is a usage error
+(exit 2) unless it is the server's mode (a relative `local:` directory is under each side's
+project root). A server whose settings give another mode than the one it started with starts
+no run.
+
+- **What `local:<dir>` may be.** Not a file, nor below one; not at or inside a sink the graph
+  declares on this machine (inside a declared dataset it would be an entry a later prune of
+  that dataset removes). Both are usage errors before any step runs.
+- **Symlinks under `<dir>`.** With sinks redirected, a dataset's key directory or staging
+  directory that is a symlink, or is reached through one below the dataset prefix, is refused
+  before anything is created, replaced or removed through it; a prune that would descend into
+  one removes nothing. With sinks as declared a link is followed, as before.
+- **Owed with the result.** The mark that a declared sink is owed is written in the
+  transaction that records the step's result (and again with the run's ledger), so a run
+  killed after the step finished leaves it.
+
+- **One decision.** The coordinator applies the setting to the run's graph before planning:
+  with `off` no step has a sink; with `local:<dir>` every sink's path is its place under
+  `<dir>`. Steps, the publisher, republishing, dataset pruning and `sink_publications` see only
+  those paths. Python does not decide; it refuses a destination outside the setting
+  ([worker-protocol.md](worker-protocol.md), "The run's sinks setting").
+- **The mapping.** A URI `<scheme>://<authority>/<path>` is written at
+  `<dir>/<scheme>/<authority>/<path>` (the scheme as written; `file://` paths under `file/`),
+  an absolute local path at `<dir>/_abs/<path>` and a relative one at `<dir>/_rel/<path>`. A
+  trailing `/` (a dataset sink) is kept. A segment `..` is written `%2E%2E`, `.` is `%2E`, an
+  empty segment of a URI is `%2F` (a local path drops it), and `%` is `%25`, so distinct
+  declared paths map to distinct paths and none leaves `<dir>`. A filesystem that folds case
+  can still merge two paths that differ only in case.
+  [The table](../../crates/barca-model/src/sinks_mode_cases.json) is checked in Rust and Python.
+- **Run hashes do not change.** A step's signature takes the sinks as declared, so a result
+  computed under any setting is a cache hit under every other.
+- **Publications are per path.** A redirected sink is recorded under its redirected path, so a
+  cached result is still written under `<dir>` on the first run that redirects there, and
+  redirected runs never count as having published a declared path. A step computed with sinks
+  off or redirected records its declared sinks as owed: the next run that writes sinks as
+  declared publishes them from the cached artifact without running the step, and until then
+  `barca status` under the declared setting reports the node `unsynced` with reason
+  `sink_owed`. A cache hit with sinks off or redirected leaves the declared paths' records as
+  they are.
+- **No incremental proof.** A run with sinks off or redirected neither uses nor saves an
+  incremental proof, and a server whose setting is not `declared` does not answer a request
+  from its fresh-read shortcut: each such run validates its steps.
+- **Recorded.** `runs.sinks_mode` ([metadata-schema.md](metadata-schema.md)); `sinks_mode`
+  `{mode, dir}` in the run's JSON, `barca history` and `barca status`.
+
+Conformance: [the sinks setting](../../python/tests/test_sinks_mode.py).
+
 ## Dataset sinks
 
 A `@sink` path ending in `/` is a dataset prefix, written as a Hive-partitioned dataset:

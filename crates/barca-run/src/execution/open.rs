@@ -49,6 +49,7 @@ async fn open_state(
             // The run's steps are traced with the integration `execution::workers` starts for
             // the same `BARCA_TELEMETRY`.
             traced: crate::telemetry::is_on("datadog"),
+            sinks: request.cfg.sinks.as_setting(),
             scope: Some(&request.scope()),
         },
         &node_ids,
@@ -89,7 +90,12 @@ async fn open_state(
             ledger
                 .invalidate_refresh(&barca_store::ledger::RefreshRequest {
                     run_id: run_id.to_string(),
-                    accepted_at: *since,
+                    // Now, not `since` (when the command started): this command has sent
+                    // its waiting posts since, and a server of 0.63.9 or earlier invalidates
+                    // only what it recorded before this time, so their results stayed valid
+                    // there (#1381). A later server does not read it. Every step of the
+                    // scope is computed again here whatever the ledger held.
+                    accepted_at: barca_model::time::now_secs_f64(),
                     nodes: scope.clone(),
                 })
                 .await?;
@@ -291,6 +297,13 @@ pub(super) async fn open_run<'a, 'r>(
         &started.run_id,
     ));
     state.results.keep_evidence = !started.telemetry.is_empty();
+    state.results.withholds_sinks = prepared
+        .dag
+        .graph
+        .node_weights()
+        .filter(|node| node.decl.declared_sinks.is_some())
+        .map(|node| node.id.clone())
+        .collect();
     state.incremental = crate::incremental::Incremental::open(
         &prepared.dag,
         &prepared.exec_plan,
@@ -327,6 +340,7 @@ pub(super) async fn open_run<'a, 'r>(
         publisher: publisher::SinkPublisher::new(
             request.python,
             request.cfg.storage_options_json.as_deref(),
+            request.cfg.sinks.as_setting(),
             started.sink_staging.clone(),
         ),
         request,

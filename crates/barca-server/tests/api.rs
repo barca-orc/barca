@@ -2475,6 +2475,94 @@ async fn two_runs_posted_in_parts_at_once_record_each_shared_result_once() {
     }
 }
 
+/// #1381: after a refresh, the ledger answers with the digest of the object the store holds,
+/// whatever was recorded when. A machine's waiting post is recorded after its refresh command
+/// started (the command sends it first), and another machine's run can be recorded between
+/// the refresh and the refresh run's post; the refresh overwrites the store's object after
+/// both. `accepted_at` is the time the command started, as a client of 0.63.9 sends it: the
+/// rows recorded after it used to stay valid.
+#[tokio::test]
+async fn after_a_refresh_the_ledger_holds_the_digest_of_the_object_in_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ledger_config(dir.path());
+    let app = app(config.clone());
+    let (node, hash) = ("pipeline.py:first", "a1b2c3d4e5f60718");
+    let digest_of = |bytes: &[u8]| sha256_hex(bytes);
+    let refresh =
+        |run: &'static str| serde_json::json!({"run_id": run, "accepted_at": 1.0, "nodes": [node]});
+
+    // The waiting post, then the refresh, then the refresh run's post.
+    let waiting = br#"{"n": 1}"#;
+    let path = store_object(&config, node, hash, waiting);
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/ledger/runs",
+        ledger_post("c-1", node, hash, &path, waiting),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = send_json(&app, "POST", "/ledger/refresh", refresh("c-2")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(lookup_one(&app, node, hash).await["exists"], false);
+    let refreshed = br#"{"n": 2}"#;
+    store_object(&config, node, hash, refreshed);
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/ledger/runs",
+        ledger_post("c-2", node, hash, &path, refreshed),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["bytes_changed"], serde_json::json!([node]));
+    assert_eq!(
+        lookup_one(&app, node, hash).await["digest"],
+        digest_of(refreshed).as_str()
+    );
+
+    // Another machine's run is recorded between a refresh and the refresh run's post.
+    let (status, body) = send_json(&app, "POST", "/ledger/refresh", refresh("c-3")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let between = br#"{"n": 3}"#;
+    store_object(&config, node, hash, between);
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/ledger/runs",
+        ledger_post("c-4", node, hash, &path, between),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        lookup_one(&app, node, hash).await["digest"],
+        digest_of(between).as_str()
+    );
+    let last = br#"{"n": 4}"#;
+    store_object(&config, node, hash, last);
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/ledger/runs",
+        ledger_post("c-3", node, hash, &path, last),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["bytes_changed"], serde_json::json!([node]));
+    assert_eq!(
+        lookup_one(&app, node, hash).await["digest"],
+        digest_of(last).as_str()
+    );
+
+    // A refresh request of a recorded run, delivered again, invalidates nothing.
+    let (status, body) = send_json(&app, "POST", "/ledger/refresh", refresh("c-3")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        lookup_one(&app, node, hash).await["digest"],
+        digest_of(last).as_str()
+    );
+}
+
 /// A body over the limit `GET /health` reports is `413` on every ledger route (#1357:
 /// `POST /ledger/refresh` had the default limit and answered in plain text), and one at the
 /// limit is read.

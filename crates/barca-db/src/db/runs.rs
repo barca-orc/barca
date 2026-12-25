@@ -255,6 +255,11 @@ pub struct RunRecord {
     /// and for a run that executed nothing. Experimental.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_reasons: Option<barca_model::run_explain::PlanReasons>,
+    /// Where the run wrote its `@sink`s when not at the declared paths (`--sinks`, #1389):
+    /// `{"mode": "off"}` or `{"mode": "local", "dir": ...}`. Absent for a run that wrote them
+    /// as declared and on older rows. Experimental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sinks_mode: Option<barca_model::reports::SinksModeReport>,
 }
 
 /// A stopped execution of the same accepted request. Its id reads its own logs and steps.
@@ -432,6 +437,7 @@ pub async fn create_run(
             job: None,
             trigger: &barca_model::trigger::Trigger::default(),
             traced: false,
+            sinks: None,
             scope: None,
         },
     )
@@ -454,6 +460,9 @@ pub struct NewRun<'a> {
     /// Whether the run's steps send a Datadog trace each (`runs.trace`): the caller asks
     /// `barca_service::telemetry::is_on("datadog")`. An unstarted run sends none.
     pub traced: bool,
+    /// The run's sinks mode when its `@sink`s are not written as declared (`runs.sinks_mode`,
+    /// #1389): `off` or `local:<dir>`.
+    pub sinks: Option<String>,
     pub scope: Option<&'a barca_model::run_scope::RunScope>,
 }
 
@@ -488,7 +497,7 @@ async fn insert_run(conn: &libsql::Connection, db_path: &str, run: &NewRun<'_>) 
     // ([`finish_run`], or the end of this process).
     let owner = crate::run_owner::claim(db_path, run.run_id);
     conn.execute(
-        "INSERT INTO runs (run_id, command, files, target, status, steps_total, pid, host, owner, triggered_by, scheduled_at, schedule_id, job, trace, principal, trigger_reason, scope_json) VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, ?7, NULLIF(?8, ''), ?9, NULLIF(?10, ''), NULLIF(?11, ''), NULLIF(?12, ''), NULLIF(?13, ''), NULLIF(?14, ''), NULLIF(?15, ''), NULLIF(?16, '')) ON CONFLICT(run_id) DO UPDATE SET status = 'running', started_at = datetime('now'), command = excluded.command, files = excluded.files, target = excluded.target, steps_total = excluded.steps_total, pid = excluded.pid, host = excluded.host, owner = excluded.owner, job = excluded.job, trace = excluded.trace, scope_json = excluded.scope_json WHERE runs.status = 'pending'",
+        "INSERT INTO runs (run_id, command, files, target, status, steps_total, pid, host, owner, triggered_by, scheduled_at, schedule_id, job, trace, principal, trigger_reason, scope_json, sinks_mode) VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, ?7, NULLIF(?8, ''), ?9, NULLIF(?10, ''), NULLIF(?11, ''), NULLIF(?12, ''), NULLIF(?13, ''), NULLIF(?14, ''), NULLIF(?15, ''), NULLIF(?16, ''), NULLIF(?17, '')) ON CONFLICT(run_id) DO UPDATE SET status = 'running', started_at = datetime('now'), command = excluded.command, files = excluded.files, target = excluded.target, steps_total = excluded.steps_total, pid = excluded.pid, host = excluded.host, owner = excluded.owner, job = excluded.job, trace = excluded.trace, scope_json = excluded.scope_json, sinks_mode = excluded.sinks_mode WHERE runs.status = 'pending'",
         [
             run.run_id.to_string(),
             run.command.to_string(),
@@ -512,6 +521,7 @@ async fn insert_run(conn: &libsql::Connection, db_path: &str, run: &NewRun<'_>) 
             run.trigger.principal.clone().unwrap_or_default(),
             run.trigger.reason.clone().unwrap_or_default(),
             run.scope.map(|scope| serde_json::to_string(scope).expect("run scope is JSON")).unwrap_or_default(),
+            run.sinks.clone().unwrap_or_default(),
         ],
     )
     .await
@@ -946,6 +956,11 @@ async fn read_runs(
     } else {
         "NULL, NULL, NULL"
     };
+    let sinks_mode = if has_column(&conn, "runs", "sinks_mode").await? {
+        "sinks_mode"
+    } else {
+        "NULL"
+    };
     let retries = if run_id.is_none() || !(names.contains("run_id") && names.contains("attempts")) {
         "NULL"
     } else if has_index(&conn, "idx_mat_attempts").await? {
@@ -993,7 +1008,7 @@ async fn read_runs(
     };
     let mut rows = conn
         .query(
-            &format!("SELECT run_id, command, files, target, status, steps_total, steps_executed, steps_cached, started_at, finished_at, elapsed_seconds, {attempts}, {trigger}, {client}, {job}, {failure}, {failed}, {explain}, {retries}, {skipped}, {skip_reason}, {attempt_metadata} FROM runs WHERE (?1 = '' OR run_id = ?1){only} ORDER BY id DESC LIMIT ?2"),
+            &format!("SELECT run_id, command, files, target, status, steps_total, steps_executed, steps_cached, started_at, finished_at, elapsed_seconds, {attempts}, {trigger}, {client}, {job}, {failure}, {failed}, {explain}, {retries}, {skipped}, {skip_reason}, {attempt_metadata}, {sinks_mode} FROM runs WHERE (?1 = '' OR run_id = ?1){only} ORDER BY id DESC LIMIT ?2"),
             [run_id.unwrap_or_default().to_string(), limit.to_string()],
         )
         .await
@@ -1060,6 +1075,10 @@ async fn read_runs(
             parent_run_id: row.get::<String>(26).ok(),
             run_attempt: row.get::<i64>(27).ok(),
             stop_reason: row.get::<String>(28).ok(),
+            sinks_mode: barca_model::sinks_mode::SinksMode::of_setting(
+                row.get::<String>(29).ok().as_deref(),
+            )
+            .report(),
             previous_attempts: Vec::new(),
         });
     }

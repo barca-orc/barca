@@ -37,6 +37,11 @@ pub struct StatusResult {
     /// `--state` / `--problems`: which nodes `nodes` keeps. Absent without a filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<StatusFilter>,
+    /// Where this environment's runs write their `@sink`s when not at the declared paths
+    /// (`BARCA_SINKS`, `sinks` under `[env.<name>]`; #1389): the nodes are classified against
+    /// those. Absent when sinks are written as declared. Experimental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sinks_mode: Option<barca_model::reports::SinksModeReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

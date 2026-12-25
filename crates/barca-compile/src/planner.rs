@@ -595,37 +595,41 @@ fn build_phases(
                     }
                 } else {
                     // Multiple partitioned nodes in the same chain — split by partition
-                    // chunk but keep the chain together per chunk. Use the first
-                    // partitioned node's partition count to determine chunk size.
-                    let total_pks = partitioned[0].partition_count();
-                    let chunk_size = total_pks.div_ceil(config.pool_size);
-                    let chunks = total_pks.div_ceil(chunk_size);
+                    // chunk but keep the chain together per chunk. Every node's keys are
+                    // cut into the same number of chunks, each node by its own count, so
+                    // nodes with the same keys stay together chunk for chunk and a key is
+                    // in exactly one chunk whatever the counts are. A node whose count
+                    // differs (more dimensions than the node it reads, or the one node of
+                    // the chain `--partition` narrowed) used to be copied whole into every
+                    // chunk, and each of its keys ran once per chunk (#1391).
+                    let most = partitioned
+                        .iter()
+                        .map(|s| s.partition_count())
+                        .max()
+                        .unwrap_or(0);
+                    let chunks = most.div_ceil(most.div_ceil(config.pool_size).max(1));
 
-                    for (chunk, chunk_start) in (0..total_pks).step_by(chunk_size).enumerate() {
-                        let chunk_end = chunk_start.saturating_add(chunk_size).min(total_pks);
+                    for chunk in 0..chunks {
                         let mut chain_chunk: Vec<StreamStep> = Vec::new();
                         for step in &steps {
                             let count = step.partition_count();
                             if count == 0 {
-                                // Unpartitioned steps in a mixed chain run in every chunk.
-                                chain_chunk.push(step.clone());
-                            } else if count == total_pks {
-                                chain_chunk.push(partition_chunk(step, chunk_start..chunk_end));
-                            } else {
-                                // Another number of keys than the first partitioned node (its
-                                // upstream lacks some of its keys, or it has more dimensions):
-                                // its keys are cut into the same number of chunks, each key in
-                                // one. Copying the whole step into every chunk planned each
-                                // key once per chunk (#1391, #1386).
-                                let size = count.div_ceil(chunks);
-                                let start = chunk.saturating_mul(size).min(count);
-                                let end = start.saturating_add(size).min(count);
-                                if start < end {
-                                    chain_chunk.push(partition_chunk(step, start..end));
+                                // A step without keys is one item: in one chunk only.
+                                if chunk == 0 {
+                                    chain_chunk.push(step.clone());
                                 }
+                                continue;
+                            }
+                            let size = count.div_ceil(chunks);
+                            let start = chunk.saturating_mul(size).min(count);
+                            let end = start.saturating_add(size).min(count);
+                            if start < end {
+                                chain_chunk.push(partition_chunk(step, start..end));
                             }
                         }
-                        work_units.push(chain_chunk);
+                        if !chain_chunk.is_empty() {
+                            work_units.push(chain_chunk);
+                        }
                     }
                 }
 
@@ -673,6 +677,8 @@ fn chain_to_steps(
                 _ => None,
             })
             .collect();
+        // A node the selected keys read whole keeps every key.
+        let selection = selection.and_then(|s| s.for_node(node_id));
         if ranges && let Some(selection) = selection {
             static_sizes = selection
                 .static_axis_sizes(&node.decl.partitions)

@@ -52,6 +52,10 @@ pub(crate) const RUN_COLUMNS: &[&str] = &[
     // Why a cancelled run was cancelled (`barca_model::run_explain::Cancellation`, JSON; #925).
     // NULL otherwise and on older rows.
     "cancellation TEXT",
+    // Where the run wrote its `@sink`s when not at the declared paths (`--sinks`, #1389):
+    // `off` or `local:<absolute dir>`. NULL for a run that wrote them as declared and on
+    // older rows.
+    "sinks_mode TEXT",
 ];
 
 /// A schedule held back by `POST /schedule/{id}/pause` (#435): since when and until when
@@ -130,6 +134,7 @@ pub(crate) const ADDED_COLUMNS: &[(&str, &[&str])] = &[
     ("logs", LOG_COLUMNS),
     ("schedule_ticks", &["skipped INTEGER"]),
     ("cost_estimates", COST_ESTIMATE_COLUMNS),
+    ("pending_uploads", crate::pending_uploads::COLUMNS),
 ];
 
 /// The memory estimate of a node (#1152): a recent peak in bytes and how many known peaks it
@@ -293,6 +298,9 @@ pub(crate) const ADDED_TABLES: &[(&str, &str)] = &[
     // On a server: the recorded requests of a run a client is still posting in parts (#1357,
     // `crate::db::ledger_parts`).
     ("ledger_parts", crate::db::ledger_parts::CREATE),
+    // On a server: the step ids a refresh on another machine named and has not posted yet
+    // (#1381, `crate::db::ledger_refreshes`).
+    ("ledger_refreshes", crate::db::ledger_refreshes::CREATE),
 ];
 
 /// Create every table of [`ADDED_TABLES`] that is missing.

@@ -206,6 +206,20 @@ OpenAPI/CLI owners, snapshots, UI and executable conformance in the implementati
 
 - **INV-INSPECT-03:** Historical success must not be relabeled as newly executed work.
 
+- **INV-INSPECT-05:** A `barca sql` view reads the result for the current computation identity
+  (INV-SELECT-01 of [freshness](freshness.md)): an unpartitioned asset or sensor at its cache
+  hit, and each current key of a partitioned asset at the cache hit for the run hash the
+  cache-aware prediction gives that key, on this machine and in a server's `GET /sql/views`.
+  Only a key (or node) with no such result is read at its latest successful one, and stderr
+  then says so once per view, with the number of keys (`fallback_keys` in the catalog). A
+  current key with no successful result has no row (`absent_keys`). The JSON document has
+  both counts for each such view the query names (`view_notes`). A result at the current
+  run hash that a run would not take (evicted, or its file gone where the prediction looks
+  for it: the nodes the query names) is no such result. Without an artifact store an evicted
+  result is never read: a key whose results were all evicted has no row. A task or a
+  partitioned sensor is read at its latest successful results. `POST /sql/query` reads no
+  result view.
+
 - **INV-INSPECT-04:** Row counts and data-health signals come from recorded facts only: a result
   whose worker counted no rows raises no row signal, and deriving a signal reads no artifact.
 
@@ -227,6 +241,7 @@ preserve the failed 200,000-key budget before and after skipping dynamic-target 
 Conformance: [status](../../crates/barca-analysis/src/status.rs),
 [cache/execution predictions](../../python/tests/test_sensor_freshness.py),
 [current SQL membership](../../python/tests/test_sql_current_partitions.py),
+[SQL views by run hash](../../python/tests/test_sql_run_hash_views.py) (INV-INSPECT-05),
 [server ledger status](../../python/tests/test_server_ledger.py),
 [read-route cache](../../crates/barca-server/src/read_cache.rs),
 [inspection evidence](../../python/tests/test_inspection_cache.py), the

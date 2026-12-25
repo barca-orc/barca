@@ -3373,7 +3373,7 @@ paths:
               $ref: '#/components/schemas/LedgerRefresh'
       responses:
         '200':
-          description: Invalidation committed; repeated acceptance preserves later successes
+          description: Invalidation committed; a request of a run that is already recorded changes nothing
           content:
             application/json:
               schema:
@@ -3418,16 +3418,34 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
       description: 'The client supplies the planned refresh identities after applying selection,
-        cutoff and pin rules. Matching successes older than accepted_at (Unix seconds) cease to be
-        ordinary cache hits. History and explicit pins remain readable. The server commits before
+        cutoff and pin rules. Every success the server holds for those identities when the
+        request arrives ceases to be an ordinary cache hit, whenever it was recorded: the
+        client is about to compute them again and overwrite their objects in the store. A
+        result another machine posted after the refresh command started is included, a step
+        the refreshing run never computes (it was killed) stays invalidated, and a request
+        sent again before the run is recorded invalidates again.
+        accepted_at (Unix seconds) is required and is not compared with anything (up to 0.63.9
+        only the rows recorded before it were invalidated, and a result recorded after the
+        refresh command started, such as that command''s own waiting post, stayed valid with a
+        digest the store no longer held). The server keeps the identities until the run
+        run_id is posted: a result of one of them recorded in between is replaced by that
+        run''s post (POST /ledger/runs) when the store reported the object''s digest and it is
+        the post''s, so the ledger then answers with the digest of the object in the store.
+        When the store reported only a size (an object store), the post was not verified to
+        be the object''s bytes: it replaces nothing, both rows are invalidated and the ledger
+        answers with neither. A request of a run that is already recorded changes nothing.
+        Identities whose run is never recorded are dropped after 30 days.
+        History and explicit pins remain readable. The server commits before
         acknowledging run_id; clients must not compute when acceptance fails or is unsupported.
         A body is at most capabilities.ledger_post_bytes of GET /health (413 with the error
         envelope beyond it). A client names more identities in several requests with the same
-        run_id and accepted_at; each request invalidates the identities it names and is
+        run_id; each request invalidates the identities it names and is
         acknowledged on its own, and the client computes only after every one is acknowledged.
         barca sends at most 20,000 identities and 1,000,000 bytes of them a request.
         Conformance: crates/barca-server/tests/api.rs
-        (a_ledger_request_over_the_reported_limit_is_413) and crates/barca-store/src/ledger.rs
+        (a_ledger_request_over_the_reported_limit_is_413,
+        after_a_refresh_the_ledger_holds_the_digest_of_the_object_in_the_store),
+        crates/barca-db/src/db/ledger_refreshes.rs and crates/barca-store/src/ledger.rs
         (a_large_refresh_is_sent_in_several_requests_under_the_limit).'
   /ledger/runs:
     post:
@@ -5024,6 +5042,13 @@ components:
         started_at:
           type: string
           description: When this server process started, RFC 3339 UTC with milliseconds.
+        sinks_mode:
+          $ref: '#/components/schemas/SinksMode'
+          description: The mode every run of this server writes its sinks in, when it is not as
+            declared; absent otherwise and from a server before 0.64.0. A client that sets a
+            mode of its own (--sinks, BARCA_SINKS, its barca.toml) refuses to send a run when
+            this is another. The server reads the setting when it starts, and starts no run
+            (the run fails) once its settings say another mode. Experimental.
         queue:
           $ref: '#/components/schemas/QueueHealth'
         status:
@@ -6379,6 +6404,8 @@ components:
           $ref: '#/components/schemas/Uploads'
         sinks:
           $ref: '#/components/schemas/Sinks'
+        sinks_mode:
+          $ref: '#/components/schemas/SinksMode'
         timings:
           $ref: '#/components/schemas/Timings'
         partition_selection:
@@ -6433,6 +6460,14 @@ components:
                 minimum: 0
         skipped_nodes:
           type: array
+          items:
+            type: string
+        upstream_nodes:
+          type: array
+          description: The nodes computed over their whole domain because the selected keys of a
+            target read them (a fan-in above the target, what it collects). Absent when there
+            are none. A request cannot ask for them to be run (--with-upstream is not part of
+            RunRequest), so on a server they are cache hits or the request is a usage error.
           items:
             type: string
     CacheReport:
@@ -6555,6 +6590,22 @@ components:
           type: array
           items:
             type: string
+    SinksMode:
+      type: object
+      additionalProperties: false
+      description: Where runs write their @sink destinations when not at the declared paths
+        (BARCA_SINKS, or sinks under [env.<name>] in the server's barca.toml, read when the
+        server starts; #1389). Absent wherever sinks are written as declared. Experimental.
+      required:
+      - mode
+      properties:
+        mode:
+          enum: [off, local]
+          description: off writes no sink; local writes every sink under dir and never at its
+            declared destination.
+        dir:
+          type: string
+          description: The absolute directory of mode local, on the server's machine.
     Cache:
       type: object
       additionalProperties: false
@@ -9187,6 +9238,9 @@ components:
       properties:
         partition_selection:
           $ref: '#/components/schemas/PartitionSelection'
+        sinks_mode:
+          $ref: '#/components/schemas/SinksMode'
+          description: Where the run would write its sinks; absent when as declared.
         capacity:
           type: integer
           minimum: 0
@@ -9268,6 +9322,8 @@ components:
               where outputs holds only the keys the run computed (at most 1000).'
           partition_selection:
             $ref: '#/components/schemas/PartitionSelection'
+          sinks_mode:
+            $ref: '#/components/schemas/SinksMode'
           targets:
             type: object
             description: 'Several targets: each target by name, in the order given.'
@@ -9814,6 +9870,9 @@ components:
       - rollup
       description: barca status --json --all for the server ledger.
       properties:
+        sinks_mode:
+          $ref: '#/components/schemas/SinksMode'
+          description: Present when the server's environment does not write sinks as declared.
         as_of:
           type: string
           format: date-time
@@ -10012,7 +10071,11 @@ components:
       required: [run_id, accepted_at, nodes]
       properties:
         run_id: {type: string, minLength: 1}
-        accepted_at: {type: number, minimum: 0}
+        accepted_at:
+          type: number
+          minimum: 0
+          description: Unix seconds of the request. Required; a server after 0.63.9 does not compare
+            it with anything.
         nodes:
           type: array
           items: {type: string}
@@ -10257,6 +10320,9 @@ components:
         principal: *id_principal
         trigger_reason: *id_trigger_reason
         cancellation: *id_cancellation
+        sinks_mode:
+          $ref: '#/components/schemas/SinksMode'
+          description: On a run whose sinks were off or redirected; absent otherwise.
         line:
           $ref: '#/components/schemas/RunLine'
           description: In a list, the run in the words of a list row. Experimental.
@@ -10410,6 +10476,19 @@ components:
         run_hash:
           type: string
           description: The run hash the node's code and inputs give now, when known.
+        fallback_keys:
+          type: integer
+          description: >-
+            Of a partitioned asset: how many of files are a key's latest successful result,
+            because the key has no result for the run hash its code and inputs give now, or
+            has one a run would not take (evicted). The other files are the results for
+            those run hashes. Absent for any other view.
+        absent_keys:
+          type: integer
+          description: >-
+            Of a partitioned asset: how many current keys have no successful result (without
+            an artifact store, none that was not evicted), and so no file. Absent for any
+            other view.
     SqlMissing:
       type: object
       additionalProperties: false

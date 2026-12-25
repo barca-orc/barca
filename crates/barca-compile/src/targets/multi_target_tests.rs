@@ -338,6 +338,7 @@ fn dry_run_json_names_one_target_or_lists_several() {
         memory_budget: None,
         partition_selection: None,
         sensors: None,
+        sinks_mode: None,
     };
     let one = serde_json::to_value(&r).unwrap();
     assert_eq!(one["target"], "a");

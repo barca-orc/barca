@@ -185,6 +185,14 @@ every database from before 0.29.2 (#629):
   `host`, `error`, `attempts`, timestamps). A database without it (opened read-only, or a copy
   being validated) reads as having no pending uploads. Only rows of this host are read, retried
   or shown. Older binaries ignore the table.
+- `pending_uploads.awaited_at` (TEXT, nullable, #1364): when a command on this machine began
+  to wait for the upload, which a live run holds (UTC text in SQLite's `datetime('now')`
+  format); `NULL` when none has. The holding run uploads those rows next
+  ([artifact-upload-receipts.md](artifact-upload-receipts.md), "Awaited rows go next"). A
+  database from an earlier release gains the column in the additive migration, with `NULL`
+  in every row. Older binaries ignore it: they name the columns they read and write, so a
+  row they record again has `NULL` there, and a run of an older binary that holds an awaited
+  row uploads it in its turn, as before.
 - `runs.triggered_by` (`manual`, `api`, `schedule`, `client`), `runs.scheduled_at`,
   `runs.schedule_id` and `runs.outcome_json` (all TEXT, nullable, 0.27.0, #393): what started a
   run, the tick and schedule of a scheduled run, and the full outcome of a run `barca serve`
@@ -234,6 +242,18 @@ every database from before 0.29.2 (#629):
   and does not know the table): readers ignore it, and the next request that records a run
   deletes it. Created by `init_db`; a reader of a database without the table (written by
   an earlier release, read as it is) leaves nothing out. Older binaries ignore it.
+- `ledger_refreshes` (#1381, on a server): `(run_id TEXT, node_id TEXT, created_at TEXT,
+  PRIMARY KEY (run_id, node_id)) WITHOUT ROWID`, the step ids a refresh on another machine
+  named (`POST /ledger/refresh`; `run_id` is that machine's run id) until its run is posted.
+  A post of that run verified against the store's digest replaces a success the ledger
+  holds with another digest for such a step (one recorded after the refresh), where any other
+  post leaves the held row; one verified by size alone (an object store) invalidates the held
+  row and its own. The rows are deleted in the transaction that records the run. The rows of
+  a refresh whose run is never recorded are deleted once they are 30 days old, when the
+  server starts, by a refresh request and by a recorded post: a seek of the primary key for
+  each refresh held, which is dated by its first row. Created by `init_db`. Older
+  binaries ignore it: a server of 0.63.9 or earlier run on the database leaves the rows, and
+  they say nothing once their run is recorded.
 - `idx_runs_client (client_run_id) WHERE client_run_id IS NOT NULL` (#1357, a partial index on
   `runs`): the run a client's post was recorded as, looked up by every `POST /ledger/runs`,
   which scanned `runs` before. Only posted runs are in it. Opening an older database builds it;
@@ -363,6 +383,14 @@ every database from before 0.29.2 (#629):
   its step. An entry of `sinks_json` has `status` `ok`, `owed` (with `error`) or, on a row of a
   run that ended before its publisher answered, `prepared`; a row with a `prepared` or `owed`
   entry does not stand in for a missing record.
+  With the run's sinks redirected (0.64.0, #1389, experimental) the `sink` of a row is the
+  redirected path, and an entry of `sinks_json` carries `redirected_from`, the declared path;
+  a row with such an entry does not stand in for a declared path's missing record. A step
+  computed with sinks off or redirected records each declared path as owed.
+- `runs.sinks_mode` (TEXT, nullable, 0.64.0, #1389, experimental): `off` or `local:<absolute
+  directory>` on a run that wrote no `@sink` at its declared destination; NULL on a run that
+  wrote them as declared, on a run recorded without executing and on older rows. Additive
+  column; older binaries ignore it. Read by `barca history` as `sinks_mode` `{mode, dir}`.
 - `asset_pins (node_id, run_hash, pinned_at, pinned_by, reason)` (0.41.0, `barca docs pins`),
   primary key `node_id`: an asset held at the successful materialization with `run_hash`.
   `pinned_at` is RFC 3339 UTC; `pinned_by` (`user@host` or `token:<name>`) and `reason` are
@@ -539,9 +567,15 @@ not exhaustive at its limit; ordinary step outcomes still report independent fai
 Format 1 adds nullable `materializations.refresh_invalidated_by` (TEXT), the run that first
 superseded a pre-acceptance successful row. Ordinary cache lookups exclude non-null rows. Ledger posts may replace them, while
 retaining the previous digest for non-determinism diagnostics. Historical inspection and explicit pins retain
-access to the rows. A transaction marks only the selected identities with `created_at` before
+access to the rows. A refresh of this machine's own database (a local run, a run a server
+queued) marks, in one transaction, only the selected identities with `created_at` before
 the refresh's original acceptance time, normalizing legacy whole-second timestamps; retries
-leave later successes eligible. The marker is independent of run retention and survives
+leave later successes eligible. A refresh another machine asks a server for
+(`POST /ledger/refresh`) marks every success held for the selected identities, whenever it
+was recorded, except the rows of the refreshing run itself, and a row recorded between that
+and the refreshing run's post is marked by the post that replaces it, or, when the store
+gave no digest to verify that post with, together with that post's own row
+(`ledger_refreshes`, #1381). The marker is independent of run retention and survives
 backup/restore. Older snapshots gain the nullable column through additive migration.
 Conformance: `refresh_invalidations_survive_reopen_and_agree_across_lookup_paths` and
 `python/tests/test_refresh_failure_retry.py`.

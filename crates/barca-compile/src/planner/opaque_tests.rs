@@ -37,6 +37,7 @@ fn node(id: &str, inputs: &[&str], keys: &[&str], content: Value) -> DagNode {
             inherited_partitions: Vec::new(),
             batch: None,
             sinks: Default::default(),
+            declared_sinks: None,
             artifact_serializer: None,
             env: Vec::new(),
             timeout_seconds: 60,

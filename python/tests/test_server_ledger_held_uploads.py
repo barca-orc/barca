@@ -682,3 +682,65 @@ def test_a_run_that_takes_the_results_over_late_has_the_whole_limit_for_its_uplo
         assert result["final_output"] == first["final_output"]
     assert "noisy" not in upload_rows(team.a)
     assert unsynced(team.a) == []
+
+
+BACKLOG = 320
+BACKLOG_PIPELINE = f"""
+from barca import partitions
+
+
+@asset(partitions={{"k": partitions({[str(n) for n in range(BACKLOG)]})}}, batch=80)
+def archive(k: list[str]) -> dict:
+    return {{key: {{"n": int(key)}} for key in k}}
+"""
+
+
+def pending_count(root: Path) -> int:
+    with snapshot(root) as db:
+        (count,) = db.execute("select count(*) from pending_uploads").fetchone()
+    return count
+
+
+def test_the_run_that_holds_a_backlog_uploads_first_what_another_command_waits_for(team):
+    """Run X holds a backlog of pending results and, behind them in its queue, the three of
+    a post command Y needs. The store is slow, so the backlog lasts. Y waited for the whole
+    backlog (#1364); X now uploads the results Y waits for next, and Y has its hits while
+    most of the backlog is still to upload."""
+    for root in (team.server_root, team.a, team.b):
+        with (root / "pipeline.py").open("a") as f:
+            f.write(BACKLOG_PIPELINE)
+    left_pending(team, "archive")
+    first = left_pending(team, "report")
+    assert pending_count(team.a) == BACKLOG + 3
+    slow = {
+        "PYTHONPATH": HOLD_SHIM + os.pathsep + os.environ.get("PYTHONPATH", ""),
+        "BARCA_TEST_SLOW_PUT": "2",
+    }
+    x = Started(team, "x", "get", "noisy", "--json", **slow)
+    y = None
+    try:
+        wait_until(
+            lambda: "beside this run's steps" in x.stderr,
+            "run X to take the pending results",
+            proc=x.proc,
+        )
+        began = time.monotonic()
+        y = Started(team, "y", "get", "report", "-o", "value", "--json")
+        y_code, y_out = y.finish()
+        waited = time.monotonic() - began
+        left = pending_count(team.a)
+        print(f"Y took {waited:.1f}s; X had {left} of {BACKLOG + 3} left to upload")
+        x_code, _ = x.finish()
+    finally:
+        for started in (x, y):
+            if started is not None and started.proc.poll() is None:
+                started.proc.kill()
+    assert (x_code, y_code) == (0, 0), x.stderr + y.stderr
+    assert "waiting for pending uploads" in y.stderr, y.stderr
+    result = json.loads(y_out)
+    assert computed(result) == set(), y.stderr
+    assert result["final_output"] == first["final_output"]
+    # 64 small uploads go at once, each 2 s: the backlog alone is 10 s of uploads.
+    assert left > BACKLOG // 2, f"Y waited {waited:.1f}s, for all but {left} of X's uploads"
+    assert pending_count(team.a) == 0
+    assert unsynced(team.a) == []

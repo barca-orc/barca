@@ -147,6 +147,9 @@ while True:
     if log:
         with open(log, "a") as f: f.write(m["type"] + "\n")
     if m["type"] == "shutdown": break
+    if m["type"] == "first":
+        with open(log, "a") as f: f.write("first: " + json.dumps(m["ids"]) + "\n")
+        continue
     t = threading.Thread(target=handle, args=(m,)); t.start(); threads.append(t)
 for t in threads: t.join()
 "#;
@@ -488,6 +491,42 @@ async fn uploads_to_one_store_location_go_one_at_a_time_in_the_order_queued() {
     assert_eq!(report.transferred, 4);
     assert_eq!(std::fs::read(&at).unwrap(), b"newest!");
     within(c.shutdown()).await;
+}
+
+/// #1364: a run asks its helper to send next the earlier uploads a command waits for, by
+/// the ids of their requests. An upload of the run's own, or a location it has no upload
+/// for, is not asked for; the handle does not keep the helper alive.
+#[tokio::test]
+async fn the_helper_is_asked_to_send_the_awaited_earlier_uploads_next() {
+    let fx = Fixture::new();
+    let mut c = fx.client().await;
+    assert!(c.earlier_first().is_none());
+    let own = fx.write_local("own/h.json", b"own");
+    let a = fx.write_local("a/h.json", b"a");
+    let b = fx.write_local("b/h.json", b"b");
+    let at_own = c.upload("own", &own).unwrap();
+    let at_a = c
+        .upload_earlier("a", &a, Box::new(|_| {}), Box::new(|_, _| {}))
+        .unwrap();
+    let at_b = c
+        .upload_earlier("b", &b, Box::new(|_| {}), Box::new(|_, _| {}))
+        .unwrap();
+    let first = c.earlier_first().expect("two earlier uploads are queued");
+    assert!(c.earlier_first().is_none());
+    assert!(first.ask(&[at_b, at_own, "elsewhere/h.json".to_string()]));
+    // Nothing to ask for: no request, and the helper is still there.
+    assert!(first.ask(&[]));
+    let report = within(c.drain()).await;
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    within(c.shutdown()).await;
+    // The uploads were requests 1 to 3, in the order queued.
+    let asked: Vec<String> = fx
+        .requests()
+        .into_iter()
+        .filter(|line| line.starts_with("first"))
+        .collect();
+    assert_eq!(asked, ["first", "first: [3]"]);
+    assert!(!first.ask(&[at_a]));
 }
 
 /// The same when the upload in flight fails: the next one to that location is still sent.

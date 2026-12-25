@@ -597,6 +597,8 @@ pub(crate) async fn sql(
             total: serde_json::from_value(answer["total"].clone()).map_err(bad)?,
             truncated: answer["truncated"].as_bool().unwrap_or_default(),
             notes: serde_json::from_value(answer["notes"].clone()).unwrap_or_default(),
+            // The server's route reads no result view.
+            view_notes: Vec::new(),
         };
         crate::print::emit(barca_service::report::render_sql(result, json));
         return Ok(());

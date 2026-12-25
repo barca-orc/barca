@@ -472,7 +472,11 @@ pub(super) async fn expand_and_decide<'p>(
                 .or_else(|| {
                     dispatch::selected_source(
                         &session.state.results.outputs,
-                        session.request.partition.as_ref(),
+                        session
+                            .state
+                            .narrowing
+                            .as_ref()
+                            .and_then(|n| n.selection.for_node(base)),
                         dim,
                         source,
                     )
@@ -482,7 +486,12 @@ pub(super) async fn expand_and_decide<'p>(
             if let Some(incremental) = &session.state.incremental {
                 incremental.filter(base, dims);
             }
-            if let Some(selection) = &session.request.partition {
+            if let Some(selection) = session
+                .state
+                .narrowing
+                .as_ref()
+                .and_then(|n| n.selection.for_node(base))
+            {
                 selection.prefilter(dims);
             }
             blocked::filter_dims(&session.state.blocked_keys, base, dims);

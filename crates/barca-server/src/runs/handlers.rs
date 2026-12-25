@@ -347,6 +347,11 @@ async fn dry_run(
     request: &RunRequest,
     files: &[String],
 ) -> Result<Response, ApiError> {
+    state
+        .config
+        .resolved
+        .sinks_unchanged()
+        .map_err(|e| ApiError::run(e, context(request.command, files)))?;
     let snapshot = state.reads.snapshot_db().await?;
     let mut cfg = state.config.resolved.clone();
     cfg.db_path = snapshot.path.clone();

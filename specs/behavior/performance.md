@@ -485,7 +485,10 @@ A caller that is handed the keys is decided by window too: a node's key views
 `GET /assets/{name}/partitions/grid`, `/keys`, `/overview` and `/key`) and the views of
 `barca sql` and `POST /sql/query`. Once every window is decided, the prediction lists the
 display ids of each windowed node's keys and of the keys that would run, read back from the
-source index and the run-membership bitmap. The lists are what these callers are handed:
+source index and the run-membership bitmap. `barca sql` and `GET /sql/views` are also handed
+the run hash of each key of the partitioned nodes whose rows the query can read (every node
+for the server's catalog) that a run would take from the cache, read back from the same
+scratch file (#1388): one more id and a 64-character hash a key. The lists are what these callers are handed:
 about 0.1 KB a key, against the 1.9 to 3.4 KB a key the step, run hashes and cached output
 were while every key was held. What such a caller builds from the lists still grows with
 the keys: a key view keeps a state and the latest attempt of every key of the node's chain.

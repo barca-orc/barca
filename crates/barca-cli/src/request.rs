@@ -80,6 +80,9 @@ pub(crate) struct RunSpec {
     pub(crate) allow_paused: bool,
     /// `--queue`: where the run joins the server's run queue.
     pub(crate) queue: barca_service::outcome::QueuePlace,
+    /// `--sinks`, as typed: where this run writes its `@sink`s. A run on a server is refused
+    /// when the server's mode is another (`client::runs`).
+    pub(crate) sinks: Option<String>,
 }
 
 /// `barca status`.
@@ -597,6 +600,7 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
         expires,
         format,
         partition,
+        with_upstream,
         batch,
         refresh,
         no_cascade,
@@ -608,6 +612,7 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
         env,
         allow_paused,
         queue,
+        sinks,
         ..
     } = cli
     else {
@@ -620,8 +625,24 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
     let mut mode = get_mode(output, expires.as_deref(), format, fields.as_deref())?;
     mode.cached_only = cached_tier(cached_only.as_deref());
     check_signing(&mode, side)?;
-    let selection = parse_partition(partition.as_deref())?;
+    let selection = parse_partition(partition.as_deref())?.map(|mut selection| {
+        selection.with_upstream = with_upstream;
+        selection
+    });
+    with_upstream_here(with_upstream, side)?;
     let (target, files) = split_targets_files(args);
+    if with_upstream && target.is_none() {
+        // With no target the selection skips fan-ins instead of computing them: there is no
+        // target whose keys read anything whole, and the flag would be silently ignored.
+        return Err(CliError::from_prose(
+            ErrorKind::Usage,
+            "error: --with-upstream needs a target: with no target, --partition skips a fan-in \
+             and the nodes below it instead of computing them\nName the node whose selected \
+             keys to compute (barca get <target> <file> --partition ... --with-upstream), or \
+             leave --with-upstream out."
+                .to_string(),
+        ));
+    }
     get_files(side, &files, refresh.as_deref(), target.is_some())?;
     let targets = targets_arg(target.as_deref())?;
     let batch = parse_batch(&batch)?;
@@ -642,6 +663,7 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
             env,
             allow_paused,
             queue,
+            sinks,
         },
         mode,
     })
@@ -706,6 +728,7 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
         no_cascade,
         refresh_all,
         partition,
+        with_upstream,
         batch,
         dry_run,
         poll_sensors,
@@ -716,6 +739,7 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
         env,
         allow_paused,
         queue,
+        sinks,
         ..
     } = cli
     else {
@@ -726,7 +750,11 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
     let queue = queue_place("run", queue, side)?;
     poll_sensors_here("run", poll_sensors, side)?;
     let mode = get_run_mode(output, format, fields.as_deref())?;
-    let selection = parse_partition(partition.as_deref())?;
+    let selection = parse_partition(partition.as_deref())?.map(|mut selection| {
+        selection.with_upstream = with_upstream;
+        selection
+    });
+    with_upstream_here(with_upstream, side)?;
     let (target, files) = split_targets_files(args);
     match side {
         Side::Server => server_files("run", &files, refresh.as_deref())?,
@@ -762,6 +790,7 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
             env,
             allow_paused,
             queue,
+            sinks,
         },
         mode,
     })
@@ -995,6 +1024,21 @@ fn poll_sensors_here(sub: &str, poll_sensors: bool, side: Side) -> Result<(), Cl
 fn parse_batch(values: &[String]) -> Result<barca_service::batch::BatchOverride, CliError> {
     barca_service::batch::BatchOverride::parse(values)
         .map_err(|msg| CliError::from_prose(ErrorKind::Usage, format!("error: {msg}")))
+}
+
+/// `--with-upstream` is decided on the machine that runs the steps, and a server request does
+/// not carry it yet: a usage error under `--server`.
+fn with_upstream_here(with_upstream: bool, side: Side) -> Result<(), CliError> {
+    if with_upstream && side == Side::Server {
+        return Err(CliError::from_prose(
+            ErrorKind::Usage,
+            "error: --with-upstream is not sent to a server yet: a server request computes what \
+             the selected keys read whole only from cache\nRun it on this machine with --local, \
+             or bring the upstream up to date on the server without --partition."
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// `--partition`, parsed; a usage error naming the accepted forms when it does not parse.
