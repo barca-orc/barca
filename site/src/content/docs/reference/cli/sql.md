@@ -325,6 +325,9 @@ barca sql "select run_id, status, count(*) as n from barca.resolutions where run
   loaded: a string that is no run's id names no run, and neither does a subquery (`run_id in
   (select run_id from barca.runs ...)`) or an id built in the query. `describe
   barca.resolutions` alone needs no run.
+- The strings are read off the query's text, not parsed as SQL: a run id in a comment
+  counts, a dollar-quoted string (`$$...$$`) does not, and a run id the query uses for
+  something else loads that run too, which only adds rows the `where` leaves out.
 - The table is `barca.resolutions`, with its schema. A bare `resolutions` is a node's view,
   if the project has one.
 - A run that did not record what its cached keys resolved to (`recorded: false` in `history
@@ -345,7 +348,8 @@ barca sql "select run_id, status, count(*) as n from barca.resolutions where run
   100,000 keys of one node (fast build, an M-series laptop): one run in the table, 1.0 s
   and a peak of about 175 MiB (the larger of barca and the DuckDB helper); two runs joined
   on `node_id`, 1.7 s and about 290 MiB. The file is about 50 MB per 100,000 keys and is
-  deleted when the query ends. A query that does not name the table reads nothing of it.
+  deleted when the query ends (a barca killed during the query can leave it in the system's
+  temporary directory, as `barca-sql-*.ndjson`). A query that does not name the table reads nothing of it.
 
 ## Health queries
 
