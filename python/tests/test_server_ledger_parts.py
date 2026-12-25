@@ -18,6 +18,7 @@ import shutil
 import sqlite3
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 from contextlib import closing
@@ -261,7 +262,9 @@ class Proxy:
     """A reverse proxy in front of a server, for what a client meets that this build's server
     does not do: `old` drops `capabilities.ledger_post_bytes` from `GET /health` (a server of
     0.63 or earlier), and `max_body` answers `413` with its own page to a larger body of a
-    `POST` to `limited`. `fail_run_post` answers `503` to that `POST /ledger/runs`."""
+    `POST` to `limited`. `fail_run_post` answers `503` to that `POST /ledger/runs`, and
+    `delay_run_post` holds each `POST /ledger/runs` for that many seconds before the server
+    gets it."""
 
     def __init__(self, upstream: str) -> None:
         self.old = False
@@ -271,6 +274,7 @@ class Proxy:
         # `part` of each `POST /ledger/runs` body, and the 1-based one of them to answer 503.
         self.parts: list[int | None] = []
         self.fail_run_post: int | None = None
+        self.delay_run_post = 0.0
         proxy = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -293,6 +297,10 @@ class Proxy:
                         status, answer = r.status, r.read()
                 except urllib.error.HTTPError as e:
                     status, answer = e.code, e.read()
+                except urllib.error.URLError as e:
+                    # The server is not running.
+                    self.answer(502, str(e.reason).encode(), "text/plain")
+                    return
                 if self.path == "/health" and proxy.old:
                     health = json.loads(answer)
                     health["capabilities"].pop("ledger_post_bytes")
@@ -314,6 +322,7 @@ class Proxy:
                 proxy.bodies.append((self.path, len(body)))
                 if self.path == "/ledger/runs":
                     proxy.parts.append(json.loads(body).get("part"))
+                    time.sleep(proxy.delay_run_post)
                     if proxy.fail_run_post == len(proxy.parts):
                         error = {
                             "kind": "infra",

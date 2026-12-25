@@ -908,6 +908,40 @@ pub(crate) async fn held_hashes(
     Ok(held)
 }
 
+/// Invalidate every success the ledger holds for the step ids of `nodes_json` (a JSON array),
+/// whenever it was recorded, except the rows of `own` (the run id the refreshing run is
+/// recorded under): a remote refresh computes all of them again. How many rows changed.
+pub(crate) async fn invalidate_held(
+    conn: &Connection,
+    by: &str,
+    nodes_json: &str,
+    own: &str,
+) -> Result<u64, libsql::Error> {
+    conn.execute(
+        "UPDATE materializations SET refresh_invalidated_by = ?1 \
+         WHERE node_id IN (SELECT value FROM json_each(?2)) AND status = 'success' \
+         AND refresh_invalidated_by IS NULL AND COALESCE(run_id, '') != ?3",
+        [by, nodes_json, own],
+    )
+    .await
+}
+
+/// Invalidate the successes held for `node_id` under `run_hash`: the post of the refresh `by`
+/// records the copy that is in the store now. How many rows changed.
+pub(crate) async fn supersede_held(
+    conn: &Connection,
+    by: &str,
+    node_id: &str,
+    run_hash: &str,
+) -> Result<u64, libsql::Error> {
+    conn.execute(
+        "UPDATE materializations SET refresh_invalidated_by = ?1 WHERE node_id = ?2 \
+         AND run_hash = ?3 AND status = 'success' AND refresh_invalidated_by IS NULL",
+        [by, node_id, run_hash],
+    )
+    .await
+}
+
 /// What the posted run `run_id` recorded for `node_id`: the run hash, status and digest of
 /// its newest row for the step, `None` when it has none (`idx_mat_run_node`).
 pub(crate) async fn posted_step(

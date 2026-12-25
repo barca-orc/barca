@@ -95,6 +95,9 @@ pub struct LookupResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RefreshRequest {
     pub run_id: String,
+    /// Unix seconds of the request. A server of 0.63.9 or earlier invalidates only what it
+    /// recorded before this; a later one invalidates what it holds and does not read it
+    /// (#1381).
     pub accepted_at: f64,
     pub nodes: Vec<String>,
 }
@@ -1770,13 +1773,9 @@ pub async fn invalidate_refresh(
         ));
     }
     db::init_db(&cfg.db_path).await?;
-    db::materializations::invalidate_refresh_scope(
-        &cfg.db_path,
-        &request.run_id,
-        request.accepted_at,
-        &request.nodes,
-    )
-    .await?;
+    // `accepted_at` is not what decides which rows are invalidated: every success held when
+    // the request is recorded is (#1381).
+    barca_db::recording::accept_refresh(&cfg.db_path, &request.run_id, &request.nodes).await?;
     Ok(RefreshAccepted {
         run_id: request.run_id.clone(),
     })

@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **After `--refresh`, a server's ledger no longer keeps the digests from before the refresh (#1381).** With a server, `barca get X --refresh X` sends this machine's waiting posts (runs it could not post before), then tells the server of the refresh, computes, and posts its run. The server invalidated only the results it had recorded before the time the refresh command started, by the client's clock, so the results of a waiting post, recorded after that, stayed valid; the refresh run's rows for the same run hashes were then left out as held with other bytes. The ledger answered with digests the store no longer had (4,500 of 4,500 keys after a 4,500-key waiting post; none with 30 keys, which were posted within the second the command started in), and another machine got hits and `the copy at <path> is not the one this result was recorded with` for each. The server now invalidates every success it holds for the refreshed step ids when `POST /ledger/refresh` arrives, whenever each was recorded, and keeps the ids until the refresh run is posted (a new `ledger_refreshes` table in the server's metadata database): a result that reaches the ledger in between, from a post that was killed between its requests and is finished later or from another machine's run, is replaced by the refresh run's verified post, so the ledger's row is the one for the object in the store. A step the refresh did not name is handled as before (the ledger keeps its row and reports `bytes_changed`). `accepted_at` in the request is still required and no longer compared with anything; a refresh request of a run that is already recorded changes nothing. A client of 0.63.9 or earlier gets the fix from an upgraded server. A client from this release sends the time of the request as `accepted_at`, so against a server of 0.63.9 or earlier the results of its own waiting posts are invalidated too; such a server still keeps a result another machine posts between the refresh and the refresh run's post (`barca docs server-mode`).
+
 ## 0.63.9 (2026-12-24)
 
 ### Bug Fixes

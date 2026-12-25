@@ -336,8 +336,10 @@ pub async fn recorded_post(
 /// ([`LedgerPost::server_run_id`]), a step this run already has the same row for is left
 /// alone, and a post of a run that is already recorded adds nothing, so any request can be
 /// sent again. A step whose run hash the ledger holds with the same digest adds nothing; with
-/// a different digest the ledger keeps its row unless refresh invalidated it. Both cases
-/// report the changed digest in `bytes_changed`.
+/// a different digest the ledger keeps its row, unless a refresh invalidated the row or the
+/// refresh of this run named the step ([`accept_refresh`]): the step's row is then recorded
+/// and is the one the ledger answers with. Both cases report the changed digest in
+/// `bytes_changed`.
 ///
 /// Refused, with nothing of the request recorded ([`PostRefused`], #1357): the last request
 /// of a run in numbered parts when an earlier one is not held; a step the run already
@@ -409,6 +411,8 @@ pub async fn record_post(
                 .map_err(failed)?;
         }
         let mut bytes_changed = Vec::new();
+        // Rows this request took out of what the ledger answers with.
+        let mut superseded = 0;
         for step in &post.steps {
             // A part that is sent again (its answer was lost, or a later part failed) adds
             // nothing: this run already has the step's row. A second row that says something
@@ -472,6 +476,26 @@ pub async fn record_post(
                             continue;
                         }
                     }
+                    // Held with other bytes, and this run's refresh named the step: the row
+                    // reached the ledger after the refresh was accepted (a post that was
+                    // waiting on some machine, another machine's run), and the refresh has
+                    // put its copy in the store since, which this post was verified against.
+                    // The ledger answers with the copy the store holds (#1381).
+                    Some(Some(_))
+                        if db::ledger_refreshes::names(&conn, client_run_id, &step.node_id)
+                            .await
+                            .map_err(failed)? =>
+                    {
+                        bytes_changed.push(step.node_id.clone());
+                        superseded += db::materializations::supersede_held(
+                            &conn,
+                            client_run_id,
+                            &step.node_id,
+                            &step.run_hash,
+                        )
+                        .await
+                        .map_err(failed)?;
+                    }
                     // Held with other bytes: the ledger's row stays the truth.
                     Some(Some(_)) => {
                         bytes_changed.push(step.node_id.clone());
@@ -482,6 +506,18 @@ pub async fn record_post(
                 }
             }
             db::materializations::insert_posted_step(&conn, &run_id, step)
+                .await
+                .map_err(failed)?;
+        }
+        if superseded > 0 {
+            db::freshness_proofs::invalidate(&conn)
+                .await
+                .map_err(failed)?;
+        }
+        if !post.partial {
+            // The run is recorded: a request of it sent again adds nothing, so its refresh
+            // has nothing left to replace.
+            db::ledger_refreshes::finish(&conn, client_run_id)
                 .await
                 .map_err(failed)?;
         }
@@ -496,6 +532,65 @@ pub async fn record_post(
         run_id,
         bytes_changed,
     }))
+}
+
+/// Accept the refresh of the client run `client_run_id` on a server, before that machine
+/// computes anything (`POST /ledger/refresh`): in one transaction, every success the ledger
+/// holds for `nodes` is invalidated, and the ids are kept ([`db::ledger_refreshes`]) until the
+/// run is posted.
+///
+/// "Holds" means when the request is recorded, whatever time the rows or the request carry:
+/// the refreshing machine computes every one of these steps again and overwrites the store's
+/// object, so no row that is here now describes the object the store will hold. Up to 0.63.9
+/// the rows were compared with the time the refresh command started, by the client's clock,
+/// and a result recorded here after that (the command's own waiting post, sent just before
+/// the refresh) stayed valid with a digest the store no longer had (#1381).
+///
+/// A result that reaches the ledger after this and before the run's post is replaced by that
+/// post ([`record_post`]). A request of a run that is already recorded changes nothing: it is
+/// a copy of one sent before the run, delivered late, and the rows held now are the run's
+/// own or later ones.
+pub async fn accept_refresh(
+    db_path: &str,
+    client_run_id: &str,
+    nodes: &[String],
+) -> Result<(), BarcaError> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let failed =
+        |e: libsql::Error| BarcaError::Db(format!("failed to invalidate refresh scope: {e}"));
+    let client_run_id = client_run_id.trim();
+    let own = barca_model::ledger_post::server_run_id(client_run_id);
+    let _g = db::db_guard().await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    db::with_tx(&conn, "BEGIN IMMEDIATE", "ledger refresh", async {
+        if db::runs::posted_run_id(&conn, client_run_id)
+            .await
+            .map_err(failed)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        db::ledger_refreshes::prune(&conn).await.map_err(failed)?;
+        let mut changed = 0;
+        for chunk in nodes.chunks(4096) {
+            let ids = serde_json::to_string(chunk).expect("step identities are JSON");
+            changed += db::materializations::invalidate_held(&conn, client_run_id, &ids, &own)
+                .await
+                .map_err(failed)?;
+            db::ledger_refreshes::record(&conn, client_run_id, &ids)
+                .await
+                .map_err(failed)?;
+        }
+        if changed > 0 {
+            db::freshness_proofs::invalidate(&conn)
+                .await
+                .map_err(failed)?;
+        }
+        Ok::<_, BarcaError>(())
+    })
+    .await
 }
 
 /// The first 12 characters of a run hash, for a message.

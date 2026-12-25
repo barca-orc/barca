@@ -407,6 +407,10 @@ including blocked downstream phases. Ordinary single, batched and grouped cache 
 exclude those rows. A cache-aware retry cannot resurrect them after failure or restart;
 new successful results and results at or after the original acceptance boundary remain
 eligible. Retrying the same invalidation does not invalidate these later successes.
+That boundary is for the database the refreshing run records in. A refresh another machine
+asks a server's ledger for has none: the server invalidates every success it holds for the
+scope when the request arrives, and the refreshing run's post replaces one recorded after
+that (`specs/interfaces/materialization-digests.md`, #1381).
 Incremental proofs are scoped to a refresh-invalidation revision as well as appended history;
 a kill before any new result is recorded cannot preserve a pre-refresh proof. Incremental
 bulk reads exclude invalidated rows just like ordinary cache lookups.

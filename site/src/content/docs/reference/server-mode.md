@@ -202,18 +202,42 @@ The server is an ordinary `barca serve` of the project with the same `[remote]` 
   `doctor` runs its checks here and, with a server (configured, or `--server`), checks the
   server too; `--local` leaves it out ([barca doctor: Checking a server](/reference/cli/doctor/#checking-a-server)).
 
-A local refresh first invalidates pre-acceptance results in its planned scope on the server
+A local refresh first invalidates the results in its planned scope on the server
 (`POST /ledger/refresh`). The client obtains historical partition identities through
 `POST /ledger/lookup` when needed, and waits for the server's acknowledgement before running
 workers. An unavailable, read-only or older server cannot silently fall back to local
 invalidation. A subsequent verified post may replace an invalidated result under the same
 run hash; ordinary conflicting posts retain the existing non-determinism checks.
 
+The server invalidates every success it holds for the named step ids when the request
+arrives, whenever each was recorded: the refreshing machine computes all of them again and
+overwrites their objects in the store, so no row the server holds then describes the object
+the store will hold. It also keeps the ids (the `ledger_refreshes` table) until that run is
+posted. A result of one of them that reaches the ledger in between (a post that was waiting
+on some machine, another machine's run) is recorded as usual, and the refresh run's post then
+replaces it: the post is checked against the store first, so the row the ledger answers with
+afterwards carries the digest of the object the store holds. The poster still gets the step in
+`bytes_changed`. A step the refresh did not name is an ordinary conflicting post. A refresh
+whose run is never posted (it was killed) leaves its ids for 30 days; a refresh request of a
+run that is already recorded changes nothing.
+
+Up to 0.63.9 the server invalidated only the rows it had recorded before `accepted_at`, the
+time the refresh command started by the client's clock. The command sends this machine's
+waiting posts before the refresh, so their rows were recorded after that time and stayed
+valid; the refresh run's rows for the same run hashes were then left out as held with other
+bytes, and the ledger answered with digests the store no longer had (another machine got a
+hit and the warning `the copy at <path> is not the one this result was recorded with`). A
+few keys were posted within the same second and did not show it; a 4,500-key post did, for
+every key. A client from this release on sends the time of the request as `accepted_at`, so
+a refresh against a server of 0.63.9 or earlier invalidates its own waiting posts' results
+too; such a server still keeps a result another machine posts between the refresh and the
+refresh run's post.
+
 `POST /ledger/refresh` reads a body of at most 2 MiB, like the other ledger routes, and answers
 `413` with the error envelope to a larger one (up to 0.63.7 the limit was the same and the
 answer plain text, so `--refresh-all` over about 70,000 keys failed). The client sends the step
 ids of a larger refresh in several requests, each of at most 20,000 ids and 1,000,000 bytes of
-them, with the same `run_id` and `accepted_at`; each request invalidates the ids it names, and
+them, with the same `run_id`; each request invalidates the ids it names, and
 the run starts only after every one is acknowledged. A request that is not acknowledged ends
 the command before it runs anything; the ids of the requests acknowledged before it stay
 invalidated, so the next run that needs those results computes them.
@@ -756,7 +780,7 @@ streams are idle. Auth-off mode rejects token administration.
 | `GET /sql/views?files=a.py` | - | `{"views": [{"name", "node", "kind", "partitioned", "format", "files": [{"path", "partition", "content_hash"}], "stale", "run_hash"}], "missing": [{"name", "node", "command", ...}], "duplicates": [{"name", "ids"}]}`: which result each `barca sql` view reads |
 | `GET /materializations?limit=N&offset=M` | - | `{"materializations": [...], "total", "limit", "offset"}`: step results, newest first (`barca.materializations`); `limit` defaults to 1000, at most 10000 |
 | `POST /sql/query` | `{"query": "select ...", "limit": 1000}` | `{"columns", "rows", "total", "truncated", "hint"?, "notes"?}`: the document `barca sql --json` prints, for one `SELECT` over barca's tables (`barca.runs`, `barca.materializations`, `barca.nodes`, `barca.schedules`, `barca.ticks`, `barca.queue`); `400` for anything else or rows past 4MB, `408` past 5 seconds, `429` beyond four queries at once, `503` without DuckDB |
-| `POST /ledger/refresh` | `{"run_id", "accepted_at", "nodes": [...]}`: the step ids a refresh is about to compute, at most 2 MiB; a larger refresh in several requests with the same `run_id` and `accepted_at` | `200 {"run_id"}` once the earlier successes of those ids are invalidated; `413` with the error envelope for a larger body; `403` on a `--read-only` server, `503` while it shuts down |
+| `POST /ledger/refresh` | `{"run_id", "accepted_at", "nodes": [...]}`: the step ids a refresh is about to compute, at most 2 MiB; a larger refresh in several requests with the same `run_id`. `accepted_at` (Unix seconds) is required and not read: every success held for those ids is invalidated | `200 {"run_id"}` once the successes held for those ids are invalidated; `413` with the error envelope for a larger body; `403` on a `--read-only` server, `503` while it shuts down |
 | `POST /ledger/runs` | `{"run": {...}, "steps": [...]}`: the run row and its step rows, at most 2 MiB; with `"partial": true`, the run row and some of its step rows, more to follow; `"part"`: the request's number among those of its run, from 1 | `201 {"run_id", "bytes_changed"}`, or `409` with the error envelope naming the node and nothing of the request recorded; `413` for a larger body; `400` on a server with no store, `403` on a `--read-only` one, `503` while it shuts down |
 
 A repeated post of a run the server already recorded (same `run.run_id`) answers `201` with the
