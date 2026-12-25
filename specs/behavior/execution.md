@@ -688,7 +688,11 @@ Runs of one `barca serve` share the asset steps they have in flight
 ([#654](https://github.com/barca-orc/barca/issues/654), [`claims.rs`](../../crates/barca-service/src/serve/claims.rs)):
 a step is claimed under its display id (partition key included) and run hash when one of the
 run's workers leases it, and another run that reaches the same step while the claim is held
-waits instead of executing it, then reports it `cached` and records no row of its own. The
+waits instead of executing it, then reports it `cached` and records no row of its own. A run
+reaches a step when the step is at the head of its ready queue: it looks for another run's
+claim then, before the step is admitted by the run's capacity, its memory budget or the
+server's shared capacity and before a worker is free for it, and the wait takes none of them
+(the step leaves the queue, and the next one is the head). The
 waiting run is given the result when the owner's row for the step is written to the metadata
 database (by the owner's recorder, within about half a second of the worker's report, or by the
 owner's last write as its run ends), not when the worker reports it; until then the claim stays
@@ -755,8 +759,14 @@ a cancelled run keeps a step only for the runs waiting for it when it is cancell
 goes on. A run that has not reached the step then does not count, and computes the step
 itself, so the step runs twice: a run still planning or computing something upstream of it (a
 run submitted a moment before the cancellation; seen 20 times of 50 for one submitted up to
-0.25 s before it), and a run whose step waits in the line for the shared capacity, which
-claims a step only when it is leased. A step stopped in `parallel()` when its run is
+0.25 s before it). A run whose step waited in the line for the shared capacity was such a run
+up to 0.64.1, when a step was looked up only as it was leased; it now waits for the owner
+(above; [shared steps](../../python/tests/test_serve_shared_steps.py), a run that had no
+capacity for the step). What is left of that: a run whose step was at the head of its queue
+before the owner claimed it, and has waited for capacity since, looks again only when it is
+woken (capacity released or the line moving, or an event of its own), and is not a waiter
+until then; and a run whose shared step is behind a head step of its own that cannot start is
+not a waiter until that step starts. Neither was reproduced. A step stopped in `parallel()` when its run is
 cancelled is not kept, since its branches would have to start: the waiting run executes it
 from the start, and when the cancelled run keeps another step, only once that one has ended
 (its claim ends with the pool, above). A worker that was handed several steps in one batch and holds a waited one

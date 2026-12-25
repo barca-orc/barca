@@ -88,6 +88,11 @@ impl EngineLoop {
                 self.leave_line(coord);
                 return;
             }
+            // A step another run of the server is executing waits for that run from here
+            // (#654): the wait takes no capacity and no worker, and the next step is the head.
+            if self.await_head(coord) {
+                continue;
+            }
             // The capacity is full for the step next in line: nothing starts until enough of
             // what is running finishes, and nothing queued behind it goes first (#436).
             if !coord.head_fits(self.running_weight(coord), self.capacity()) {

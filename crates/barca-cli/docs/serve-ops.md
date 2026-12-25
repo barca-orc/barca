@@ -245,6 +245,12 @@ the detail `computed by another run of the server at the same time`; only the ru
 it records a row, and its `steps_executed` counts it. Steps the runs do not have in common run
 concurrently: `barca get part --partition k=1` and `barca get part` share key 1 only.
 
+A run waits for another run's step from the moment the step is next in its own queue, whether
+or not it could have started it: the wait takes none of the run's capacity, none of the
+server's `--capacity` and no worker. So a run whose next step another run is computing is not
+in the line for the shared capacity (`capacity.waiting` of `barca queue --server --json`), and
+the next step in its queue takes its turn.
+
 The waiting run is given the step when the computing run's row for it is in the metadata
 database, not when the worker reports it: up to about half a second later (the computing run
 writes its finished steps at most twice a second), longer when that write is slow or fails and is
@@ -300,10 +306,17 @@ Limits, stated plainly:
   the runs that wait for the step.
 - **Only runs already waiting for the step count.** A run that has not reached the step when
   the owner is cancelled does not keep it going: one that is still planning or computing
-  something upstream of it (a run submitted a moment before the cancel, for one), and one
-  whose step is waiting for the shared `--capacity`. The step is stopped, and that run
-  computes it from the start, so it runs twice. Seen for a run submitted up to a quarter of a
-  second before the cancel: 20 times of 50.
+  something upstream of it (a run submitted a moment before the cancel, for one). The step
+  is stopped, and that run computes it from the start, so it runs twice. Seen for a run
+  submitted up to a quarter of a second before the cancel: 20 times of 50 (measured in
+  0.64.0). A run that has the step next in its queue does count, with or without capacity or
+  a free worker for it (up to 0.64.1 a run whose step waited for the shared `--capacity`,
+  or for its own capacity or a worker, did not). Two cases of it are left, neither
+  reproduced. A run whose shared step stands behind a step of its own that cannot start yet
+  (no capacity or worker for it) does not count until that step starts: only the step next
+  in the queue is looked up. And a run that had the step next in its queue before the other
+  run started it, and has waited for capacity since, looks again only when capacity is
+  released or the line moves, and does not count until then.
 - **`parallel()`.** A step that called `parallel()` and is waiting for its branches is not
   kept: the waiting run executes it from the start. Its worker is stopped only when the
   cancelled run ends, so if the cancelled run also keeps another step, a run that wants the

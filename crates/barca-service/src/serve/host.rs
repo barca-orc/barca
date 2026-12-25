@@ -141,6 +141,16 @@ impl RunHost for ServeHost {
             },
         }
     }
+    fn step_elsewhere(
+        &self,
+        run_id: &str,
+        key: &StepKey,
+    ) -> Option<(String, crate::run_host::Settled)> {
+        match self.steps.elsewhere(run_id, key, self.started)? {
+            Claim::Theirs { owner, result } => Some((owner, Box::pin(claims::settled(result)))),
+            Claim::Mine => None,
+        }
+    }
     fn finish_step(&self, run_id: &str, key: &StepKey, artifact: serde_json::Value) {
         let mut reported_as = self
             .reported_as
