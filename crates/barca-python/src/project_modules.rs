@@ -21,7 +21,8 @@
 //!
 //! Nothing is walked. A name is resolved the first time the cone asks for it, by probing the
 //! few paths it could be; a file is read at most once per plan ([`SourceFiles`]), and a module
-//! nobody imports is never opened. The directories searched are the path entries above and the
+//! nobody imports is never opened. The one directory listed is a pipeline file's own, where it
+//! is searched before the root: once, in place of a probe for each name ([`ImportPath::passes`]). The directories searched are the path entries above and the
 //! packages under them, so the standard library, installed packages (wherever the virtualenv
 //! sits) and anything outside those entries are never read.
 
@@ -43,9 +44,39 @@ struct SourceFiles {
     /// Modules by file and import name, so a helper that several import paths reach under the
     /// same name is parsed once per plan.
     modules: RefCell<HashMap<(PathBuf, String), Rc<Module>>>,
+    /// Paths looked for through a listing of their directory and not there
+    /// ([`SourceFiles::missing`]). Kept apart from `seen`, and so not keyed: a chain with a
+    /// pipeline file per directory has one per pair of directories (#1376).
+    absent: RefCell<Vec<PathBuf>>,
+    /// Each module file with its symlinks resolved ([`SourceFiles::canonical`]).
+    canonical: RefCell<HashMap<PathBuf, PathBuf>>,
+    /// The entries of each directory listed ([`SourceFiles::listing`]).
+    listings: RefCell<HashMap<PathBuf, Option<Rc<Listing>>>>,
     /// Files actually read from disk, in order.
     #[cfg(test)]
     read: RefCell<Vec<PathBuf>>,
+    /// How many paths the file system was asked about: a file's state, a read, a
+    /// directory, a `realpath`, a listing.
+    #[cfg(test)]
+    asked: std::cell::Cell<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Take no directory listing on this thread: every path is asked for, as before #1376.
+    static ASK_EACH_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The names in one directory, lower-cased, when every one of them is ASCII.
+type Listing = std::collections::HashSet<String>;
+
+/// Whether the directory listed is known to have no entry `name`. `false` is "ask the file
+/// system", never "it is there": the listing answers for an ASCII name only, and compares
+/// without case.
+fn lacks(listing: &Listing, name: &str) -> bool {
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        && !listing.contains(&name.to_ascii_lowercase())
 }
 
 impl SourceFiles {
@@ -60,6 +91,7 @@ impl SourceFiles {
         if let Some(known) = self.sources.borrow().get(path) {
             return known.clone();
         }
+        self.ask();
         // Before the read: a write between the two shows as another state afterwards.
         self.seen
             .borrow_mut()
@@ -85,6 +117,63 @@ impl SourceFiles {
             .or_insert_with(|| Rc::new(Module::new(name, source, is_package)))
             .clone();
         Some(module)
+    }
+
+    /// Count one question to the file system.
+    fn ask(&self) {
+        #[cfg(test)]
+        self.asked.set(self.asked.get() + 1);
+    }
+
+    /// `file` with its symlinks resolved, asked once per file: the import check comes to a
+    /// module once per import path that reaches it.
+    fn canonical(&self, file: PathBuf) -> PathBuf {
+        if let Some(known) = self.canonical.borrow().get(&file) {
+            return known.clone();
+        }
+        self.ask();
+        let canonical = file.canonicalize().unwrap_or_else(|_| file.clone());
+        self.canonical.borrow_mut().insert(file, canonical.clone());
+        canonical
+    }
+
+    /// The entries of `dir`, read once, for [`lacks`]: one listing instead of a question
+    /// per name. With a pipeline file per directory, every directory is asked for every
+    /// module the chain before it imports (#1376).
+    ///
+    /// `None` is "ask the file system". A file system may match a name to an entry spelled
+    /// otherwise (letter case, Unicode normalization), so a listing answers only for a
+    /// directory whose every entry is ASCII; any other, or one that cannot be listed, is
+    /// asked path by path as before.
+    fn listing(&self, dir: &Path) -> Option<Rc<Listing>> {
+        #[cfg(test)]
+        if ASK_EACH_PATH.with(std::cell::Cell::get) {
+            return None;
+        }
+        if let Some(known) = self.listings.borrow().get(dir) {
+            return known.clone();
+        }
+        self.ask();
+        let listing = std::fs::read_dir(dir).ok().and_then(|entries| {
+            entries
+                .map(|entry| {
+                    let name = entry.ok()?.file_name().into_string().ok()?;
+                    name.is_ascii().then(|| name.to_ascii_lowercase())
+                })
+                .collect::<Option<Listing>>()
+                .map(Rc::new)
+        });
+        self.listings
+            .borrow_mut()
+            .insert(dir.to_path_buf(), listing.clone());
+        listing
+    }
+
+    /// Record that `path` was looked at and no file was there, as [`SourceFiles::get`]
+    /// records one it asked for and did not find, for a path a listing of its directory
+    /// answers for ([`lacks`]).
+    fn missing(&self, path: PathBuf) {
+        self.absent.borrow_mut().push(path);
     }
 }
 
@@ -181,11 +270,18 @@ enum Found {
     Missing,
 }
 
-/// The modules importable from the pipeline files that share one import path.
+/// The modules importable from the pipeline files that share one import path: the files of
+/// one directory outside a package, and every file inside a package, whose path is the root
+/// alone whichever directory it is in.
 struct ImportPath {
-    /// The directory of the pipeline files importing through this path.
-    dir: PathBuf,
     path: Vec<PathBuf>,
+    /// The same path without its first directory, when it has more than one: what a name
+    /// the first directory has nothing for is on this path ([`ImportPath::passes`]).
+    rest: Option<Rc<ImportPath>>,
+    /// Whether the first directory has nothing for each top-level name asked for.
+    passed: RefCell<HashMap<String, bool>>,
+    /// The entries of the first directory ([`SourceFiles::listing`]), asked for once.
+    first: std::cell::OnceCell<Option<Rc<Listing>>>,
     /// The project root, for labels that do not depend on where the project lives.
     root: PathBuf,
     /// The plan's pipeline files by stem, each list ordered by directory.
@@ -212,6 +308,11 @@ impl ImportPath {
     /// its stem (see [`ImportPath::module`]). Used for `name` itself and as the parent of
     /// `name.sub`.
     fn find(&self, name: &str) -> Found {
+        if let Some(rest) = &self.rest
+            && self.passes(name.split('.').next().unwrap_or(name))
+        {
+            return rest.find(name);
+        }
         if let Some(found) = self.found.borrow().get(name) {
             return found.clone();
         }
@@ -229,6 +330,30 @@ impl ImportPath {
         found
     }
 
+    /// Whether the first directory of the path is known to have no package, module or
+    /// namespace portion for the top-level name `top`, so that the name, and every name
+    /// under it, is what the rest of the path makes it: one answer for the directories that
+    /// share the rest (#1376). The two paths a search of the directory would have looked at
+    /// are recorded as it would have recorded them.
+    fn passes(&self, top: &str) -> bool {
+        if let Some(known) = self.passed.borrow().get(top) {
+            return *known;
+        }
+        let dir = &self.path[0];
+        let module = format!("{top}.py");
+        let listing = self.first.get_or_init(|| self.files.listing(dir));
+        let passes = !top.is_empty()
+            && listing
+                .as_ref()
+                .is_some_and(|listing| lacks(listing, top) && lacks(listing, &module));
+        if passes {
+            self.files.missing(dir.join(top).join("__init__.py"));
+            self.files.missing(dir.join(module));
+        }
+        self.passed.borrow_mut().insert(top.to_string(), passes);
+        passes
+    }
+
     /// Python's path search for `leaf` (the last segment of `name`) in `dirs`.
     fn search(&self, name: &str, leaf: &str, dirs: &[PathBuf]) -> Found {
         if leaf.is_empty() {
@@ -237,22 +362,15 @@ impl ImportPath {
         let mut portions = Vec::new();
         for dir in dirs {
             let package_dir = dir.join(leaf);
-            if let Some(module) = self
-                .files
-                .module(package_dir.join("__init__.py"), name, true)
-            {
-                return Found::Module(
-                    module,
-                    Some(package_dir.clone()),
-                    package_dir.join("__init__.py"),
-                );
+            let init = package_dir.join("__init__.py");
+            if let Some(module) = self.files.module(init.clone(), name, true) {
+                return Found::Module(module, Some(package_dir), init);
             }
-            if let Some(module) = self
-                .files
-                .module(dir.join(format!("{leaf}.py")), name, false)
-            {
-                return Found::Module(module, None, dir.join(format!("{leaf}.py")));
+            let file = dir.join(format!("{leaf}.py"));
+            if let Some(module) = self.files.module(file.clone(), name, false) {
+                return Found::Module(module, None, file);
             }
+            self.files.ask();
             if package_dir.is_dir() {
                 portions.push(package_dir);
             }
@@ -430,10 +548,15 @@ impl ImportPath {
         answer
     }
 
-    /// Pipeline files in other directories whose stem is the top-level name `name`.
-    fn pipelines_named(&self, name: &str) -> impl Iterator<Item = &Rc<PipelineFile>> {
+    /// Pipeline files in directories other than `dir` whose stem is the top-level name
+    /// `name`.
+    fn pipelines_named<'a>(
+        &'a self,
+        name: &str,
+        dir: &'a Path,
+    ) -> impl Iterator<Item = &'a Rc<PipelineFile>> {
         let named = self.by_stem.get(name).map_or(&[][..], Vec::as_slice);
-        named.iter().filter(|p| p.dir != self.dir)
+        named.iter().filter(move |p| p.dir != dir)
     }
 }
 
@@ -469,9 +592,10 @@ pub(crate) struct ProjectCones {
     by_stem: Rc<HashMap<String, Vec<Rc<PipelineFile>>>>,
     /// [`package_of`] each pipeline directory, asked once.
     packages: HashMap<PathBuf, Option<String>>,
-    /// Pipeline files that share a directory and a layout share an import path, and with it
-    /// every helper module already resolved. Two `helpers.py` in different directories never do.
-    import_paths: HashMap<(PathBuf, Vec<PathBuf>), ImportPath>,
+    /// Pipeline files whose imports are searched in the same directories share an import
+    /// path, and with it every helper module already resolved. Two `helpers.py` beside
+    /// pipeline files in different plain directories never do.
+    import_paths: HashMap<Vec<PathBuf>, Rc<ImportPath>>,
     /// For each pipeline file (canonical path), the first project module it imports, directly
     /// or through other project modules, that does not parse ([`ProjectCones::validate_imports`]).
     broken: std::collections::BTreeMap<PathBuf, BrokenImport>,
@@ -550,27 +674,39 @@ impl ProjectCones {
             .entry(file.dir.clone())
             .or_insert_with(|| package_of(&file.dir, &self.root));
         let layout = PipelineLayout::in_dir(&file.path, &self.root, package.as_deref());
-        let modules = self
-            .import_paths
-            .entry((file.dir.clone(), layout.path.clone()))
-            .or_insert_with(|| ImportPath {
-                dir: file.dir.clone(),
-                path: layout.path,
-                root: self.root.clone(),
-                by_stem: self.by_stem.clone(),
-                files: self.files.clone(),
-                found: RefCell::new(HashMap::new()),
-                star_exports: RefCell::new(HashMap::new()),
-                #[cfg(test)]
-                star_exports_read: std::cell::Cell::new(0),
-                star_reach: RefCell::new(HashMap::new()),
-                #[cfg(test)]
-                star_reach_scanned: std::cell::Cell::new(0),
-            });
+        self.import_path(&layout.path);
+        let modules = &*self.import_paths[&layout.path];
         PipelineCones {
             module: Module::new(layout.module, file.source.clone(), layout.is_package),
+            dir: file.dir.clone(),
             modules,
         }
+    }
+
+    /// The modules importable through `path`, made once per path.
+    fn import_path(&mut self, path: &[PathBuf]) -> Rc<ImportPath> {
+        if let Some(known) = self.import_paths.get(path) {
+            return known.clone();
+        }
+        let rest = (path.len() > 1).then(|| self.import_path(&path[1..]));
+        let modules = Rc::new(ImportPath {
+            path: path.to_vec(),
+            rest,
+            passed: RefCell::new(HashMap::new()),
+            first: std::cell::OnceCell::new(),
+            root: self.root.clone(),
+            by_stem: self.by_stem.clone(),
+            files: self.files.clone(),
+            found: RefCell::new(HashMap::new()),
+            star_exports: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            star_exports_read: std::cell::Cell::new(0),
+            star_reach: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            star_reach_scanned: std::cell::Cell::new(0),
+        });
+        self.import_paths.insert(path.to_vec(), modules.clone());
+        modules
     }
 
     /// Refuse source selections that a shared Python process cannot make
@@ -631,16 +767,20 @@ impl ProjectCones {
             .iter()
             .map(|file| (file.path.clone(), qualified_path(&file.path, &self.root)))
             .collect();
-        // Per import path: the pipeline files on it by the name each is walked under.
-        type PathKey = (PathBuf, Vec<PathBuf>);
+        // Per import path: the pipeline files on it by the name each is walked under. Two of
+        // them under one name (`a.py` and `a/__init__.py`): which one a module importing that
+        // name means depends on the file the walk starts from.
+        type PathKey = Vec<PathBuf>;
         let mut own_names: HashMap<PathKey, HashMap<String, PathBuf>> = HashMap::new();
         for index in 0..self.pipelines.len() {
             let file = self.pipelines[index].path.clone();
             let pipeline = self.pipeline(index);
-            own_names
-                .entry((pipeline.modules.dir.clone(), pipeline.modules.path.clone()))
-                .or_default()
-                .insert(pipeline.module.name.clone(), file);
+            let named = own_names.entry(pipeline.modules.path.clone()).or_default();
+            if let Some(other) = named.insert(pipeline.module.name.clone(), file.clone())
+                && other != file
+            {
+                return None;
+            }
         }
         // Per import path: for each module walked, the first module below it that does not
         // parse; the modules being walked.
@@ -660,6 +800,7 @@ impl ProjectCones {
         }
         let mut walked: HashMap<PathKey, Walked> = HashMap::new();
         let (mut any_broken, mut any_cycle) = (false, false);
+        let files = self.files.clone();
         let mut errors = std::collections::BTreeMap::new();
         let mut broken = std::collections::BTreeMap::new();
         #[cfg(test)]
@@ -667,7 +808,7 @@ impl ProjectCones {
         for (index, source_nodes) in nodes.iter().enumerate() {
             let source = self.pipelines[index].path.clone();
             let pipeline = self.pipeline(index);
-            let key = (pipeline.modules.dir.clone(), pipeline.modules.path.clone());
+            let key = pipeline.modules.path.clone();
             let own_names = &own_names[&key];
             let walked = walked.entry(key).or_default();
             // A module's imports, each resolved and checked against every import seen so far.
@@ -678,14 +819,14 @@ impl ProjectCones {
                 }
                 let mut imports = Vec::new();
                 for name in module.import_modules() {
-                    let selected = match pipeline.modules.find(&name) {
+                    let selected = match pipeline.modules.find(name) {
                         Found::Module(module, _, file) => {
-                            let file = file.canonicalize().unwrap_or(file);
-                            if *identities
+                            let file = files.canonical(file);
+                            if identities
                                 .entry(file.clone())
                                 .or_insert_with(|| name.clone())
                                 != name
-                                || own_names.get(&name).is_some_and(|own| *own != file)
+                                || own_names.get(name).is_some_and(|own| *own != file)
                             {
                                 return None;
                             }
@@ -694,8 +835,12 @@ impl ProjectCones {
                         }
                         _ => None,
                     };
-                    if *bindings.entry(name).or_insert_with(|| selected.clone()) != selected {
-                        return None;
+                    match bindings.get(name) {
+                        Some(bound) if *bound != selected => return None,
+                        Some(_) => {}
+                        None => {
+                            bindings.insert(name.clone(), selected);
+                        }
                     }
                 }
                 // The walk by file takes the last import first.
@@ -767,7 +912,9 @@ impl ProjectCones {
             if let Some(first) = first {
                 broken.insert(source.clone(), (*first).clone());
             }
-            if let Some(error) = off_path_input(pipeline.modules, &source, source_nodes) {
+            if let Some(error) =
+                off_path_input(pipeline.modules, &pipeline.dir, &source, source_nodes)
+            {
                 errors.insert(source, error);
             }
         }
@@ -822,7 +969,7 @@ impl ProjectCones {
                 if !visited.insert(module.name.clone()) {
                     continue;
                 }
-                let imports = module.import_modules();
+                let imports = module.import_modules().clone();
                 if let Some(importer) = importer
                     && let Some(problem) = module.syntax_error()
                     && !broken.contains_key(&source)
@@ -839,7 +986,7 @@ impl ProjectCones {
                 for name in imports {
                     let (selected, imported) = match pipeline.modules.find(&name) {
                         Found::Module(module, _, file) => {
-                            let file = file.canonicalize().unwrap_or(file);
+                            let file = pipeline.modules.files.canonical(file);
                             for (prior, prior_sources) in
                                 identities.get(&file).into_iter().flatten()
                             {
@@ -915,7 +1062,9 @@ impl ProjectCones {
                     }
                 }
             }
-            if let Some(error) = off_path_input(pipeline.modules, &source, source_nodes) {
+            if let Some(error) =
+                off_path_input(pipeline.modules, &pipeline.dir, &source, source_nodes)
+            {
                 errors.entry(source.clone()).or_insert(error);
             }
         }
@@ -935,18 +1084,19 @@ impl ProjectCones {
         self.files.read.borrow().clone()
     }
 
-    /// Every path read from disk or looked for while loading, sorted, each with its state
-    /// just before: `None` where there was no regular file. The pipeline files are given, not
-    /// read, and are not here.
+    /// Every path read from disk or looked for while loading, each with its state just
+    /// before: `None` where there was no regular file. In no order, and a path can be here
+    /// twice: asked for and looked for in a listing, which agree unless the directory
+    /// changed in between. The pipeline files are given, not read, and are not here.
     pub(crate) fn paths_probed(&self) -> Vec<(PathBuf, Option<FileState>)> {
-        let mut paths: Vec<(PathBuf, Option<FileState>)> = self
-            .files
-            .seen
-            .borrow()
-            .iter()
-            .map(|(path, state)| (path.clone(), state.clone()))
-            .collect();
-        paths.sort_by(|a, b| a.0.cmp(&b.0));
+        let seen = self.files.seen.borrow();
+        let absent = self.files.absent.borrow();
+        let mut paths = Vec::with_capacity(seen.len() + absent.len());
+        paths.extend(
+            seen.iter()
+                .map(|(path, state)| (path.clone(), state.clone())),
+        );
+        paths.extend(absent.iter().map(|path| (path.clone(), None)));
         paths
     }
 }
@@ -956,6 +1106,7 @@ impl ProjectCones {
 /// stem. Every such reference is looked up, the first or not.
 fn off_path_input(
     modules: &ImportPath,
+    dir: &Path,
     source: &Path,
     nodes: &[crate::extracted::ExtractedNode],
 ) -> Option<String> {
@@ -969,7 +1120,7 @@ fn off_path_input(
         ) {
             if let barca_model::model::NodeRef::Imported { module, name } = reference
                 && matches!(modules.find(module), Found::Missing | Found::Namespace(_))
-                && let Some(file) = modules.pipelines_named(module).next()
+                && let Some(file) = modules.pipelines_named(module, dir).next()
                 && error.is_none()
             {
                 error = Some(format!(
@@ -1050,6 +1201,8 @@ pub(crate) fn star_imports_reach(
 /// One pipeline file and the modules it can import.
 pub(crate) struct PipelineCones<'a> {
     module: Module,
+    /// The file's directory.
+    dir: PathBuf,
     modules: &'a ImportPath,
 }
 

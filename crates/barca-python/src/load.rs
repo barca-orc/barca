@@ -451,12 +451,13 @@ fn load_files(
     let mut nodes_by_file: Vec<Vec<crate::extracted::ExtractedNode>> = Vec::new();
     // Every project file this load looks at, with its state just before the first look. An
     // earlier pass looked first.
-    let mut looked: std::collections::BTreeMap<PathBuf, Option<FileState>> = Default::default();
-    let look = |looked: &mut std::collections::BTreeMap<PathBuf, Option<FileState>>,
+    // In the order looked at while it is filled; sorted, and each path left with its first
+    // look, once at the end ([`sorted_by_path`]): a project with a pipeline file per
+    // directory looks at a path per pair of directories (#1376).
+    let mut looked: Vec<(PathBuf, Option<FileState>)> = Vec::new();
+    let look = |looked: &mut Vec<(PathBuf, Option<FileState>)>,
                 paths: &[(PathBuf, Option<FileState>)]| {
-        for (path, state) in paths {
-            looked.entry(path.clone()).or_insert_with(|| state.clone());
-        }
+        looked.extend_from_slice(paths);
     };
     look(&mut looked, looked_at);
     for arg in file_args {
@@ -548,7 +549,7 @@ fn load_files(
         }
     }
     // Every step's cone has been hashed: these are all the project files it looked at.
-    look(&mut looked, &cones.paths_probed());
+    looked.extend(cones.paths_probed());
 
     if imported.is_empty() {
         let loaded_nodes: Vec<(String, Vec<crate::extracted::ExtractedNode>)> = sources
@@ -582,7 +583,7 @@ fn load_files(
             // Dependencies first, so the given files' nodes stay last.
             more.files.reverse();
             look(&mut looked, &more.looked_at);
-            more.looked_at = looked.into_iter().collect();
+            more.looked_at = sorted_by_path(looked);
             return load_files(file_args, &more, python, partial, evaluate, supplied, until);
         }
         // Nothing to read, but where a missing node's file was looked for is still part of
@@ -590,7 +591,8 @@ fn load_files(
         look(&mut looked, &more.looked_at);
         refused = more.refused;
     }
-    let files_read: Vec<PathBuf> = looked.keys().cloned().collect();
+    let looked = sorted_by_path(looked);
+    let files_read: Vec<PathBuf> = looked.iter().map(|(path, _)| path.clone()).collect();
     let files_seen: std::collections::HashMap<PathBuf, FileState> = looked
         .into_iter()
         .filter_map(|(path, state)| Some((path, state?)))
@@ -764,6 +766,67 @@ fn load_files(
         nodes: retained,
         external,
     })
+}
+
+/// The paths looked at, in the order of `Path` (component by component, as the sorted map
+/// this replaces kept them), each once with the state of its first look.
+///
+/// `Path`'s own comparison walks the components of both paths each time, which at the half
+/// million paths of a long chain of directories was a third of the load. Paths written
+/// plainly ([`plain_path`]: every one a load makes from a canonical directory) are in that
+/// same order by their bytes when the separator sorts before every other byte, so they are
+/// compared so; a list with any other path in it is compared by `Path`.
+fn sorted_by_path(
+    mut looked: Vec<(PathBuf, Option<FileState>)>,
+) -> Vec<(PathBuf, Option<FileState>)> {
+    #[cfg(unix)]
+    let plain = looked.iter().all(|(path, _)| plain_path(path));
+    #[cfg(not(unix))]
+    let plain = false;
+    // Stable: the first look of a path stays first of its equals, and is the one kept.
+    if plain {
+        #[cfg(unix)]
+        looked.sort_by(|a, b| plain_path_order(&a.0, &b.0));
+    } else {
+        looked.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    looked.dedup_by(|later, first| later.0 == first.0);
+    looked
+}
+
+/// Whether the bytes of `path` are its components joined by one separator each: no empty
+/// component (`a//b`, `a/`), no `.` or `..`, no NUL. `/` alone and the empty path are not.
+#[cfg(unix)]
+fn plain_path(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let relative = bytes.strip_prefix(b"/").unwrap_or(bytes);
+    !bytes.contains(&0)
+        && relative
+            .split(|byte| *byte == b'/')
+            .all(|component| !matches!(component, b"" | b"." | b".."))
+}
+
+/// `a.cmp(b)` for two [`plain_path`]s: the first byte that differs decides, a separator
+/// before any other byte, and a path before the paths under it.
+#[cfg(unix)]
+fn plain_path_order(a: &std::path::Path, b: &std::path::Path) -> std::cmp::Ordering {
+    use std::os::unix::ffi::OsStrExt;
+    let (a, b) = (a.as_os_str().as_bytes(), b.as_os_str().as_bytes());
+    // The paths of one project share a long prefix: skip it a block at a time.
+    const BLOCK: usize = 32;
+    let shorter = a.len().min(b.len());
+    let mut at = 0;
+    while at + BLOCK <= shorter && a[at..at + BLOCK] == b[at..at + BLOCK] {
+        at += BLOCK;
+    }
+    while at < shorter && a[at] == b[at] {
+        at += 1;
+    }
+    if at == shorter {
+        return a.len().cmp(&b.len());
+    }
+    (a[at] != b'/', a[at]).cmp(&(b[at] != b'/', b[at]))
 }
 
 /// The nodes of `dag` that cannot run because their file imports a project module that does
@@ -1555,5 +1618,103 @@ mod following_tests {
         // behind a symlink on macOS, where the path as written is never in the list.
         let real = Path::new(&x).canonicalize().unwrap();
         assert!(dag.files_read.contains(&real), "{:?}", dag.files_read);
+    }
+}
+
+#[cfg(test)]
+mod looked_order_tests {
+    use super::sorted_by_path;
+    use barca_model::file_state::FileState;
+    use std::path::{Path, PathBuf};
+
+    /// Paths of a few short components over an alphabet that sorts on both sides of the
+    /// separator, so that every pair of neighbours in byte order is tried.
+    fn generated(absolute: bool) -> Vec<PathBuf> {
+        const PARTS: [&str; 9] = [
+            "a",
+            "a.b",
+            "a-b",
+            "a b",
+            "ab",
+            "A",
+            "a.",
+            "__init__.py",
+            "é",
+        ];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = |below: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % below
+        };
+        (0..400)
+            .map(|_| {
+                let parts: Vec<&str> = (0..1 + next(4)).map(|_| PARTS[next(9)]).collect();
+                let joined = parts.join("/");
+                PathBuf::from(if absolute {
+                    format!("/{joined}")
+                } else {
+                    joined
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_paths_sort_as_path_orders_them() {
+        use super::{plain_path, plain_path_order};
+        let mut paths = generated(true);
+        paths.extend(generated(false));
+        // Long enough to be compared a block at a time, differing at and after a block's end.
+        let long = "d".repeat(70);
+        for tail in ["x", "x/y", "x.y", "xy", ""] {
+            paths.push(PathBuf::from(
+                format!("/{long}/{tail}").trim_end_matches('/'),
+            ));
+            paths.push(PathBuf::from(format!("/{long}{tail}")));
+        }
+        for a in &paths {
+            assert!(plain_path(a), "{a:?}");
+            for b in &paths {
+                assert_eq!(plain_path_order(a, b), a.cmp(b), "{a:?} {b:?}");
+            }
+        }
+        for other in [
+            "/", "", "a//b", "a/", "/a/./b", "./a", "a/..", "../a", "a/\0b",
+        ] {
+            assert!(!plain_path(Path::new(other)), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn looked_paths_are_sorted_as_a_map_of_them_and_keep_the_first_look() {
+        let here = FileState::of(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("Cargo.toml")
+                .as_path(),
+        );
+        assert!(here.is_some());
+        // Every path twice, the first look with a state: with plain paths only, then with
+        // paths `Path` reads otherwise than they are written.
+        for odd in [&[][..], &["a//b", "./a", "a/../a.b", "/"]] {
+            let mut paths = generated(true);
+            paths.extend(generated(false));
+            paths.extend(odd.iter().map(PathBuf::from));
+            let mut looked: Vec<(PathBuf, Option<FileState>)> = paths
+                .iter()
+                .map(|path| (path.clone(), here.clone()))
+                .collect();
+            looked.extend(paths.iter().map(|path| (path.clone(), None)));
+            let expected: std::collections::BTreeMap<PathBuf, Option<FileState>> = paths
+                .iter()
+                .map(|path| (path.clone(), here.clone()))
+                .collect();
+            let sorted = sorted_by_path(looked);
+            let expected: Vec<(PathBuf, Option<FileState>)> = expected.into_iter().collect();
+            assert_eq!(sorted.len(), expected.len());
+            assert!(sorted == expected, "odd {odd:?}");
+        }
     }
 }

@@ -820,7 +820,9 @@ fn validated(project: &Project, pipelines: &[&str], by_file: bool) -> (Validated
     let broken = (0..sources.len())
         .map(|index| cones.broken_import(index).cloned())
         .collect();
-    let probed = cones.paths_probed().into_iter().map(|(p, _)| p).collect();
+    let mut probed: Vec<PathBuf> = cones.paths_probed().into_iter().map(|(p, _)| p).collect();
+    probed.sort();
+    probed.dedup();
     let walked = (!by_file && !cones.walked_by_file.get()).then(|| cones.modules_walked.get());
     ((errors.into_iter().collect(), broken, probed), walked)
 }
@@ -1052,6 +1054,219 @@ fn a_package_shadowing_a_pipeline_files_own_name_is_walked_by_file() {
     assert_eq!(assert_same_as_by_file(&project, &["a.py"]), None);
     assert_eq!(assert_same_as_by_file(&project, &["c.py", "a.py"]), None);
     assert!(assert_same_as_by_file(&project, &["c.py"]).is_some());
+}
+
+// ─── One pipeline file per directory (#1376) ─────────────────────────────────
+
+/// `files` pipeline files, one per directory `job_<i>/pipeline.py`, each importing a name
+/// from the one in the directory before it; every directory a package, or none.
+fn chain_of_directories(files: usize, packages: bool) -> (Project, Vec<String>) {
+    let project = Project::new(&[("job_0/pipeline.py", "def step_0():\n    return 0\n")]);
+    for i in 1..files {
+        let p = i - 1;
+        project.write(
+            &format!("job_{i}/pipeline.py"),
+            &format!(
+                "from job_{p}.pipeline import step_{p}\n\n\ndef step_{i}():\n    return step_{p}\n"
+            ),
+        );
+    }
+    if packages {
+        for i in 0..files {
+            project.write(&format!("job_{i}/__init__.py"), "");
+        }
+    }
+    let names = (0..files).map(|i| format!("job_{i}/pipeline.py")).collect();
+    (project, names)
+}
+
+/// [`validated`] by the walk [`ProjectCones::validate_imports`] picks, asking the file
+/// system for every path as a load did before it listed a directory.
+fn validated_asking_each_path(project: &Project, pipelines: &[&str]) -> Validated {
+    ASK_EACH_PATH.with(|each| each.set(true));
+    let (validated, _) = validated(project, pipelines, false);
+    ASK_EACH_PATH.with(|each| each.set(false));
+    validated
+}
+
+/// What a load of `pipelines` costs: the modules whose imports the shared walk read, the
+/// modules parsed for their imports, and the questions to the file system.
+fn work(project: &Project, pipelines: &[&str]) -> (usize, usize, usize) {
+    let sources: Vec<(PathBuf, Rc<str>)> = pipelines
+        .iter()
+        .map(|rel| {
+            let path = project.root.join(rel);
+            (path.clone(), fs::read_to_string(&path).unwrap().into())
+        })
+        .collect();
+    let mut cones = ProjectCones::new(
+        &project.root,
+        sources.iter().map(|(p, s)| (p.as_path(), s.clone())),
+    );
+    let parsed = crate::cone::IMPORTS_READ.with(std::cell::Cell::get);
+    let errors = cones.validate_imports(&vec![Vec::new(); sources.len()]);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!cones.walked_by_file.get());
+    (
+        cones.modules_walked.get(),
+        crate::cone::IMPORTS_READ.with(std::cell::Cell::get) - parsed,
+        cones.files.asked.get(),
+    )
+}
+
+#[test]
+fn a_chain_of_package_directories_is_walked_once_per_module() {
+    // Every file inside a package searches the root alone, whichever directory it is in:
+    // one walk for all of them, as for the files of one directory.
+    for files in [10, 40, 160] {
+        let (project, names) = chain_of_directories(files, true);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(
+            assert_same_as_by_file(&project, &names),
+            Some(2 * files - 1),
+            "{files} files"
+        );
+        let (_, parsed, asked) = work(&project, &names);
+        assert_eq!(parsed, 2 * files - 1, "{files} files");
+        assert!(asked <= 8 * files, "{files} files: asked {asked} times");
+    }
+}
+
+#[test]
+fn a_chain_of_plain_directories_reads_and_asks_once_per_module() {
+    // Each directory is its own import path, searched before the root, so the walk from a
+    // file comes to every module before it: the square of the files. What it does there
+    // does not grow so: a module is parsed once, its file resolved once, and a directory
+    // is listed once instead of being asked for each module of the chain.
+    for files in [10, 40, 160] {
+        let (project, names) = chain_of_directories(files, false);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_same_as_by_file(&project, &names);
+        let (walked, parsed, asked) = work(&project, &names);
+        assert_eq!(walked, files * (files + 1) / 2, "{files} files");
+        assert_eq!(parsed, 2 * files - 1, "{files} files");
+        assert!(asked <= 8 * files, "{files} files: asked {asked} times");
+    }
+}
+
+#[test]
+fn a_listing_answers_as_asking_for_each_path_does() {
+    let chain = |packages| {
+        let (project, names) = chain_of_directories(12, packages);
+        (project, names)
+    };
+    let check = |project: &Project, pipelines: &[&str]| {
+        let (listed, _) = validated(project, pipelines, false);
+        assert_eq!(
+            listed,
+            validated_asking_each_path(project, pipelines),
+            "pipelines {pipelines:?}"
+        );
+        listed
+    };
+    for packages in [false, true] {
+        let (project, names) = chain(packages);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (errors, _, probed) = check(&project, &names);
+        assert!(errors.is_empty(), "{errors:?}");
+        // Where a module of the chain was looked for in the directory of a file after it.
+        let looked_for = project.root.join("job_7/job_2/__init__.py");
+        assert_eq!(probed.contains(&looked_for), !packages);
+    }
+    // What a pipeline directory holds decides what a name is there: a module, a package, a
+    // directory without `__init__.py`, an entry spelled in another case, a name that is not
+    // ASCII (the listing does not answer for that directory).
+    let project = Project::new(&[
+        ("helpers.py", HELPER),
+        ("shared/__init__.py", ""),
+        ("shared/tools.py", HELPER),
+        (
+            "plain/p.py",
+            "import helpers\nimport shared.tools\nimport other\n",
+        ),
+        ("shadow/p.py", "import helpers\nimport shared.tools\n"),
+        ("shadow/helpers.py", HELPER),
+        ("portion/p.py", "import shared.tools\nimport helpers\n"),
+        ("portion/shared/extra.py", "X = 1\n"),
+        ("cased/p.py", "import helpers\nimport shared.tools\n"),
+        ("cased/Helpers.py", HELPER),
+        ("cased/SHARED/__init__.py", ""),
+        (
+            "accent/p.py",
+            "import helpers\nimport shared.tools\nimport kit\n",
+        ),
+        ("accent/donn\u{e9}es.txt", ""),
+        // KELVIN SIGN: `kit.py` to a file system that folds case fully.
+        ("accent/\u{212a}it.py", HELPER),
+        ("kit.py", HELPER),
+        ("other.py", "import helpers\n"),
+    ]);
+    for pipelines in [
+        &["plain/p.py"][..],
+        &["shadow/p.py"],
+        &["portion/p.py"],
+        &["cased/p.py"],
+        &["accent/p.py"],
+        &[
+            "plain/p.py",
+            "portion/p.py",
+            "cased/p.py",
+            "accent/p.py",
+            "other.py",
+        ],
+        &["shadow/p.py", "plain/p.py"],
+    ] {
+        check(&project, pipelines);
+    }
+}
+
+#[test]
+fn files_in_packages_share_a_walk_and_answer_as_the_walk_by_file_does() {
+    const BAD: &str = "def compute()\n    return 1\n";
+    let project = Project::new(&[
+        ("east/__init__.py", ""),
+        ("east/p.py", "from west.q import f\nimport helpers\n"),
+        ("west/__init__.py", ""),
+        (
+            "west/q.py",
+            "from west import deep\nimport bad\n\n\ndef f():\n    return 1\n",
+        ),
+        ("west/deep/__init__.py", "from . import leaf\n"),
+        ("west/deep/leaf.py", "import helpers\n"),
+        (
+            "west/deep/r.py",
+            "from east.p import f\nfrom .leaf import X\n",
+        ),
+        ("top.py", "import east.p\nimport west.deep.r\n"),
+        ("helpers.py", HELPER),
+        ("bad.py", BAD),
+    ]);
+    let all = ["east/p.py", "west/q.py", "west/deep/r.py", "top.py"];
+    // `west/q.py` as a pipeline file and as the module the others import, and so on: fewer
+    // walks than a walk per directory makes.
+    let walked = assert_same_as_by_file(&project, &all).expect("one walk");
+    let per_directory: usize = all
+        .iter()
+        .map(|file| assert_same_as_by_file(&project, &[file]).expect("one walk"))
+        .sum();
+    assert!(walked < per_directory, "{walked} of {per_directory}");
+    let mut reversed = all;
+    reversed.reverse();
+    assert!(assert_same_as_by_file(&project, &reversed).is_some());
+    let found = broken(&project, &all);
+    assert!(found.iter().all(Option::is_some), "{found:?}");
+    // A module and a package of one name, both pipeline files: two files walked under one
+    // name on one import path, so each is walked by file.
+    let project = Project::new(&[
+        ("a.py", "import b\n"),
+        ("a/__init__.py", "import b\n"),
+        ("b.py", "X = 1\n"),
+    ]);
+    assert_eq!(
+        assert_same_as_by_file(&project, &["a.py", "a/__init__.py"]),
+        None
+    );
+    assert!(assert_same_as_by_file(&project, &["a/__init__.py"]).is_some());
 }
 
 /// Whether a file's star imports reach a module that mentions barca: through the modules

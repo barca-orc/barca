@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Performance
+
+- **Loading a chain with one pipeline file per directory no longer redoes each module's work for every directory (#1376).** Each `job_NNNN/pipeline.py` imports the asset of the directory before it. The check of each file's project imports shared its work only between the files of one directory, so with a file per directory it resolved, parsed and ran `realpath` on every module again from every directory after it. Files inside packages (an `__init__.py` in every directory down to the file) search the project root alone, and now share one walk across directories: `barca list --json --all` at 200 / 400 / 800 files takes 0.04 / 0.09 / 0.18 s of CPU where it took 0.64 / 2.5 / 9.9 s, and 0.40 s at 1,600, in step with the file count. Files in plain directories search their own directory before the root, so each directory still records where it looked for every module the chain before it imports (the files a server watches for the graph: about 640,000 paths at 800 files), and the load still grows with the square of the file count, with less work per path: a module is parsed and resolved once, a directory is listed once instead of being asked for each name, and the paths are sorted once. 0.16 / 0.58 / 2.2 s where it took 1.3 / 5.5 / 23 s, and 8.6 s at 1,600. What is loaded is the same: `barca list`, `barca plan` and `barca status --json` output and the files recorded for the graph were compared with 0.64.0 on 23 projects. Measured on an Apple M4 Max with the `fast` build profile, median of five runs, load average about 3; `benchmarks/file_chain` generates both layouts (`LAYOUT=packages` and `LAYOUT=dirs`).
+
 ## 0.64.0 (2026-12-25)
 
 ### Features
