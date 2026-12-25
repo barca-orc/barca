@@ -557,7 +557,9 @@ pub async fn partition_key_detail(
         inputs.sort();
         inputs.dedup();
         for input in inputs {
-            let same = chain.chain.iter().any(|c| c == input);
+            // A `collect()` reads every key of the input, not this key of it (#1411).
+            let same = chain.chain.iter().any(|c| c == input)
+                && node.resolved_inputs.values().any(|read| read == input);
             wanted.push((
                 input.clone(),
                 if same {

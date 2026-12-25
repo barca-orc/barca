@@ -37,6 +37,7 @@ fn step(id: &str, inputs: &[(&str, &str)], keys: &[&str]) -> StreamStep {
         partition_range: None,
         partition_keys,
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     }
 }

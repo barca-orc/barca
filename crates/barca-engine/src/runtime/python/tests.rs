@@ -1172,6 +1172,7 @@ fn a_step_of_another_runtime_is_an_item_and_its_content_is_not_read() {
         partition_range: None,
         partition_keys: Vec::new(),
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
     let node = NodeSpec::from_step(&step);

@@ -299,9 +299,16 @@ impl Coordinator<ItemSpec> {
                         if param_name.starts_with('_') {
                             continue;
                         }
-                        // Try partition-aligned first: upstream_id[pk]
-                        let aligned_id = pk.display_id(upstream_id);
-                        if let Some(&upstream_item) = node_to_item.get(&aligned_id) {
+                        // Try partition-aligned first: upstream_id[pk]. Not for a
+                        // `collect()`: it reads every key of the upstream, never its own
+                        // alone (#1411), and the id below names no item of this coordinator.
+                        let collected = step.collects(param_name);
+                        let aligned_id = if collected {
+                            upstream_id.clone()
+                        } else {
+                            pk.display_id(upstream_id)
+                        };
+                        if !collected && let Some(&upstream_item) = node_to_item.get(&aligned_id) {
                             deps.push(Dep {
                                 upstream: upstream_item,
                                 kind: DepKind::Data,
@@ -346,7 +353,13 @@ impl Coordinator<ItemSpec> {
                         if param_name.starts_with('_') {
                             continue;
                         }
-                        let aligned_id = pk.display_id(upstream_id);
+                        // A `collect()` has no aligned id: it reads the upstream by its own
+                        // id, the list of every key (#1411).
+                        let aligned_id = if step.collects(param_name) {
+                            upstream_id.clone()
+                        } else {
+                            pk.display_id(upstream_id)
+                        };
                         // The upstream's own id is the fallback for an unpartitioned upstream
                         // only. When this phase produces the aligned key, `provided` may still
                         // hold the upstream's base id as a list of its *cached* keys (the

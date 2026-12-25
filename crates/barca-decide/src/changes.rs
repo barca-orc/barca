@@ -72,7 +72,11 @@ pub(crate) fn own_components(
     upstreams.sort();
     upstreams.dedup();
     for up in upstreams {
-        if let Some(index) = state.whole_input(up, partition.as_deref()) {
+        // A `collect()` reads every key, also of an input that has this key (#1411).
+        let partition = partition
+            .as_deref()
+            .filter(|_| !node.resolved_collected.values().any(|c| c == up));
+        if let Some(index) = state.whole_input(up, partition) {
             if let Some(component) = index.component() {
                 out.insert(upstream_label(dag, up), component.to_string());
             }
@@ -80,7 +84,7 @@ pub(crate) fn own_components(
         }
         let tokens = crate::cache::upstream_tokens(
             up,
-            partition.as_deref(),
+            partition,
             state.run_hashes(),
             &state.sensor_outputs,
             crate::cache::is_cutoff(dag, up),

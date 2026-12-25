@@ -274,6 +274,7 @@ mod tests {
                 })
                 .collect(),
             ranged_inputs: Default::default(),
+            collected_inputs: Default::default(),
             keyed: Default::default(),
         };
         Phase {

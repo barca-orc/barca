@@ -329,7 +329,7 @@ Star-import dependency hashing remains conservative.
 
 | Option | Meaning |
 |---|---|
-| `inputs={"param": upstream}` | Wire upstream nodes to parameters. The param name must match a function parameter; barca checks this when it reads the file ("Inputs and parameters" below). |
+| `inputs={"param": upstream}` | Wire upstream nodes to parameters. The param name must match a function parameter; barca checks this when it reads the file ("Inputs and parameters" below). `collect(upstream)` as the value is the list of every partition of `upstream`, whatever the asset's own partitions (`barca docs partitions`). |
 | `name="..."` | Explicit node name (the default is the function name). |
 | `freshness=` | `Always` (default), `Manual`, or `Schedule("<cron>", max_failures=5, timeout_seconds=3600)`. See `barca docs scheduling`. |
 | `serializer=` | Force `"json"`, `"pickle"`, `"parquet"` or `"csv"`. See `barca docs types`. |

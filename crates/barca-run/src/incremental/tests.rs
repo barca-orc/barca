@@ -185,3 +185,55 @@ def reader(k, value):
     assert_eq!(inc.cached["p.py:reader"], 2);
     assert_eq!(inc.next.nodes["p.py:reader"].count, 3);
 }
+
+/// #1411: one key of `part` changed. A node that reads `part` key for key has that key to
+/// decide and the others proven fresh; a node that `collect()`s `part` reads every key of
+/// it, so none of its keys is proven fresh, also when it has the keys of `part`. The changed
+/// keys were taken for the collecting node's own, and its other keys stayed cached with a
+/// list that had changed, where `--dry-run` said they would run.
+#[test]
+fn a_changed_key_of_what_a_node_collects_leaves_none_of_its_keys_proven_fresh() {
+    let dag = dag_of(
+        "from barca import asset, collect, partitions\n\n\
+         @asset(partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
+         def part(k):\n    return k\n\n\
+         @asset(inputs={\"own\": part}, partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
+         def each(k, own):\n    return own\n\n\
+         @asset(inputs={\"every\": collect(part)}, partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
+         def whole(k, every):\n    return every\n\n\
+         @asset(inputs={\"own\": part, \"every\": collect(part)}, partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
+         def both(k, own, every):\n    return every\n",
+    );
+    let mut inc = incremental_for(&phase_of(&dag));
+    for id in ["p.py:each", "p.py:whole", "p.py:both"] {
+        inc.signatures.insert(id.to_string(), "sig".to_string());
+        inc.previous.nodes.insert(
+            id.to_string(),
+            Proof {
+                signature: "sig".to_string(),
+                count: 3,
+                run_hash: Some("h".to_string()),
+                ..Default::default()
+            },
+        );
+    }
+    inc.changes.insert(
+        "p.py:part".to_string(),
+        Change::Keys("k".into(), Arc::new(HashSet::from(["b".into()]))),
+    );
+    match inc.change(&dag, "p.py:each") {
+        Change::Keys(dim, keys) => {
+            assert_eq!(dim, "k");
+            assert_eq!(*keys, HashSet::from(["b".to_string()]));
+        }
+        _ => panic!("a key-for-key reader has the changed key to decide"),
+    }
+    assert!(matches!(inc.change(&dag, "p.py:whole"), Change::All));
+    assert!(matches!(inc.change(&dag, "p.py:both"), Change::All));
+
+    // Nothing of `part` changed: every key of each reader is proven fresh.
+    inc.changes.insert("p.py:part".to_string(), Change::Fresh);
+    for id in ["p.py:each", "p.py:whole", "p.py:both"] {
+        assert!(matches!(inc.change(&dag, id), Change::Fresh), "{id}");
+    }
+}

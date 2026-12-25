@@ -125,10 +125,20 @@ What a reader of a whole result waits for is that result and nothing else:
 |---|---|---|
 | `partitions_from(<unpartitioned source>)` | the source's one step | its keys are the source's output |
 | `partitions_from(<partitioned step>)` | key for key: its own key of the step | it has the step's keys, known when the step is loaded; it is the key-for-key reader below |
-| `collect(<step>)` | every key of the step | it is handed all of them; a partial list would be read as the whole |
+| `collect(<step>)`, whatever the reader's own partitions | every key of the step | it is handed all of them; a partial list would be read as the whole |
 | an aligned reader with a resolved domain of a partitioned sensor, `Manual` asset or `cutoff=True` asset | each key's settled observation/output before that reader key is decided; complete selected groups where grouping requires them | a full domain is registered; count cuts consume the settled prefix, and fixed/label calls retain the membership and validation rules below; ordinary aligned descendants prepare key for key |
 | a static-key reader with matching dimension names and every requested key present in the loaded upstream domain | its own key of the loaded upstream | loading fixes the domain; the coordinator resolves exact keys independently of their declarations |
 | a reader with different dimension names, or a partitioned reader of an unpartitioned input | the whole upstream | it does not read the same dimension key |
+
+A `collect()` is a whole-result read whatever the reader's partitions are: an unpartitioned
+reader, a reader on other dimensions and a reader with the dimensions and keys of what it
+collects are each handed the list of every key's value, in the order of a `collect()` (keys
+as text), and each of their keys has a run hash that covers every key of what is collected.
+No key of a `collect()` is resolved as an aligned key, in the provided inputs, the run hash,
+a refresh cascade, a prediction or a freshness proof; an input of the same upstream named
+without `collect()` beside it is still read key for key. In a batched call a `collect()` is
+that list, once per call, not a dict of the call's keys (#1411;
+`python/tests/test_collect_same_keys.py`).
 
 Aligned readers of folded outputs register their complete expanded domain before any
 subset is decided. A key waits for every folded input it reads. Ordinary descendants need
