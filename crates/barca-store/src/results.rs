@@ -55,6 +55,11 @@ pub struct GetResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub sinks: Option<SinksReport>,
+    /// Where the run wrote its `@sink`s when not at the declared paths (`--sinks`, #1389).
+    /// Absent for a run that wrote them as declared. Experimental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub sinks_mode: Option<barca_model::reports::SinksModeReport>,
     /// Where the run's wall time went (#1160). Absent for a dry run. Experimental.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -116,6 +121,9 @@ pub struct MultiResult {
     /// See [`GetResult::sinks`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sinks: Option<SinksReport>,
+    /// See [`GetResult::sinks_mode`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sinks_mode: Option<barca_model::reports::SinksModeReport>,
     /// See [`GetResult::timings`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<RunTimings>,
@@ -714,6 +722,7 @@ mod multi_result_tests {
             cache: None,
             uploads: None,
             sinks: None,
+            sinks_mode: None,
             timings: None,
             metadata_seconds: None,
             partition_selection: None,

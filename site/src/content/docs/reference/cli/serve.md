@@ -51,6 +51,14 @@ instead (recorded as `cancelled`, reason `server shutdown`): exit code `1`. See
 [Server API](/reference/server-api-endpoints/#stopping-the-drain) and
 [Restarting without losing work](/reference/serve-ops/#restarting-without-losing-work).
 
+A server's runs write their `@sink`s as `BARCA_SINKS` and `sinks` under `[env.<name>]` in
+barca.toml say when it starts (experimental; `serve` has no `--sinks` flag). When that is not
+`declared` the server prints `[barca] sinks: off for every run of this server (BARCA_SINKS);
+...` at startup and reports `sinks_mode` in `GET /health`. A `get` or `run` sent to it from a
+machine that sets another mode is refused there (exit 2), and once the server's settings say
+another mode than the one it started with it starts no run until it is restarted, with or
+without `--watch`. See [Sinks](/reference/sinks/#redirecting-or-disabling-sinks-for-a-run).
+
 With a remote store, `barca serve` backs its metadata DB up every minute it changed (not with
 `--read-only`), and `barca state restore` refuses to run while it is up. See
 [Remote storage](/reference/remote-storage/).

@@ -179,12 +179,18 @@ pub async fn prune(
     datasets: HashMap<String, DatasetKeys>,
     python: &std::path::Path,
     storage_options: Option<&str>,
+    sinks: Option<&str>,
 ) -> Vec<String> {
     let request = request(datasets);
     if request.is_empty() {
         return Vec::new();
     }
     let mut cmd = barca_proc::helper_proc::python_module(python, "barca._sinks", storage_options);
+    // The run's sinks mode (`barca_model::sinks_mode`): the helper refuses a path outside it.
+    match sinks {
+        Some(setting) => cmd.env(barca_model::sinks_mode::ENV_VAR, setting),
+        None => cmd.env_remove(barca_model::sinks_mode::ENV_VAR),
+    };
     cmd.arg("prune").kill_on_drop(true);
     let answer = barca_proc::helper_proc::run_json::<PruneAnswer>(
         cmd,

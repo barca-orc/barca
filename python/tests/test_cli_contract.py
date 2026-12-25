@@ -383,6 +383,20 @@ SINK_CASES: list[tuple[str, list[str], str, int]] = [
 ]
 # An asset whose `@sink` cannot be published (#1006): the run succeeds and reports it owed.
 SINK_OWED_CASE = ("get_sinks_owed", ["get", "exported", "pipeline.py", "--json"], "stdout", 0)
+# A run whose sinks are redirected (#1389): the run reports `sinks_mode`.
+SINKS_MODE_CASE = (
+    "get_sinks_mode",
+    ["get", "exported", "pipeline.py", "--sinks", "local:redirected", "--json"],
+    "stdout",
+    0,
+)
+# Its dry run reports the same `sinks_mode` and writes nothing.
+SINKS_MODE_DRY_RUN_CASE = (
+    "get_dry_run_sinks_mode",
+    ["get", "exported", "pipeline.py", "--sinks", "off", "--dry-run", "--json"],
+    "stdout",
+    0,
+)
 ATTEMPT_CASES = [
     ("history_requeued", ["history", "RUN_ID", "--json"], "stdout", 0),
     ("history_attempt", ["history", "ATTEMPT_ID", "--json"], "stdout", 0),
@@ -398,7 +412,7 @@ ALL_CASES = (
     + SENSOR_CASES
     + [PARTITION_RUN_CASE]
     + SINK_CASES
-    + [SINK_OWED_CASE]
+    + [SINK_OWED_CASE, SINKS_MODE_CASE, SINKS_MODE_DRY_RUN_CASE]
     + ATTEMPT_CASES
     + [CANCEL_CASE]
 )
@@ -833,6 +847,32 @@ def runs(tmp_path_factory) -> dict:
     assert proc.returncode == code, proc.stderr
     doc = json.loads(proc.stdout)
     assert doc["sinks"]["owed"] == 1 and doc["status"] == "success", doc
+    s = command_schema(doc)
+    out[case] = (s, render_snapshot(argv, stream, code, s), proc)
+    mode_case = tmp_path_factory.mktemp("contract_sinks_mode")
+    (mode_case / "pipeline.py").write_text(
+        "from barca import asset, sink\n"
+        "@asset()\n@sink('out.json')\ndef exported() -> dict:\n    return {'x': 1}\n"
+    )
+    case, argv, stream, code = SINKS_MODE_CASE
+    proc = subprocess.run(
+        [binary, *argv], cwd=mode_case, env=env, capture_output=True, text=True, timeout=RUN
+    )
+    assert proc.returncode == code, proc.stderr
+    doc = json.loads(proc.stdout)
+    assert doc["sinks_mode"]["mode"] == "local" and not (mode_case / "out.json").exists(), doc
+    assert (mode_case / "redirected" / "_rel" / "out.json").exists()
+    s = command_schema(doc)
+    out[case] = (s, render_snapshot(argv, stream, code, s), proc)
+    case, argv, stream, code = SINKS_MODE_DRY_RUN_CASE
+    proc = subprocess.run(
+        [binary, *argv], cwd=mode_case, env=env, capture_output=True, text=True, timeout=RUN
+    )
+    assert proc.returncode == code, proc.stderr
+    doc = json.loads(proc.stdout)
+    assert doc["dry_run"] and doc["sinks_mode"] == {"mode": "off"}, doc
+    assert "[barca] sinks: off for this run (--sinks)" in proc.stderr, proc.stderr
+    assert not (mode_case / "out.json").exists()
     s = command_schema(doc)
     out[case] = (s, render_snapshot(argv, stream, code, s), proc)
     from .served import Serve

@@ -111,6 +111,17 @@ pub(super) async fn prepare_run(
             .await?,
         ),
     };
+    // The run's sinks mode (`--sinks`, #1389) takes effect here and nowhere else: from this
+    // point every reader of a node's sinks sees the paths this run writes.
+    // A directory the run cannot redirect under is a usage error here, before any step.
+    request.cfg.sinks.check(&dag, &request.cfg.project_root)?;
+    if let Some(line) = request.cfg.sinks.run_line(request.cfg.sinks_source, &dag) {
+        barca_model::run_line!(Always, "{line}");
+    }
+    let dag = match request.cfg.sinks.applied(&dag) {
+        Some(applied) => std::sync::Arc::new(applied),
+        None => dag,
+    };
     trace("dag_built");
 
     // A tick's targets are its scheduled node and the `Always` nodes below it, of any kind.

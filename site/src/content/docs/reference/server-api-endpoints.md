@@ -132,6 +132,15 @@ fields do not bump it. `env` is the environment the server runs in. `store_uri` 
 store the server writes to (`null` when artifacts stay on its machine), so a client can refuse
 a mismatched `[remote]`.
 
+`sinks_mode` (from 0.64.0, experimental) is the mode every run of this server writes its
+`@sink`s in when that is not as declared: `{"mode": "off"}` or `{"mode": "local", "dir":
+"/srv/app/out"}`, from `BARCA_SINKS` or `sinks` under `[env.<name>]` in the server's
+barca.toml, read when it starts. It is absent when sinks are written as declared. The CLI
+compares it with the mode set on the client's machine and sends no `get` or `run` when they
+differ; a request carries no mode. Once the server's settings say another mode than the one
+it started with, it starts no run until it is restarted
+([Sinks](/reference/sinks/#redirecting-or-disabling-sinks-for-a-run)).
+
 `cache` (from 0.25, experimental) is `.barca/` against its size limit as the server last
 measured it, after a run or on its once-a-minute check (see
 [Cache size](/reference/config/#cache-size)); `null` before the first measurement, with

@@ -242,6 +242,7 @@ pub(super) async fn start_workers(
             .as_ref()
             .map(|s| s.prefix.to_string_lossy().into_owned()),
         sink_staging: Some(started.sink_staging.to_string_lossy().into_owned()),
+        sinks: cfg.sinks.as_setting(),
         process_memory_budget: cfg.process_memory_budget,
         sink_staging_budget: cfg
             .sink_staging_max_size
@@ -292,7 +293,7 @@ pub(super) async fn start_workers(
     trace_point!(started.trace, "pool_started");
     let mut store = store;
     if let Some(s) = store.as_mut() {
-        queue_earlier_uploads(s, &recorder, run_id, earlier);
+        queue_earlier_uploads(s, &recorder, db_path, run_id, earlier);
         trace_point!(
             started.trace,
             "earlier_uploads_queued ({})",
@@ -669,9 +670,11 @@ impl HeldWait {
 /// other than this one: uploaded (the row is gone), or given back (the upload failed, or the
 /// run was cancelled, failed or died), which the caller's next claim takes.
 ///
-/// The holding run uploads in the order it queued them, and these may be behind the rest of
-/// what it holds: the wait can last as long as that run's whole backlog, and the lines say
-/// how many results that run still holds. It gives up, with a warning, when nothing restarted
+/// The holding run is told which ones are awaited
+/// ([`barca_db::pending_uploads::ask_first`]), again when another run takes one over, and
+/// uploads those next ([`upload_awaited_first`], #1364): the wait lasts as long as their own
+/// uploads and the ones that run had started, not its whole backlog. The lines say how many
+/// results that run still holds. It gives up, with a warning, when nothing restarted
 /// the limit ([`HeldWait::restarts`]: progress towards them, or the first time another run
 /// takes one over) for `transfer_timeout`, the limit of one upload attempt: the run then goes
 /// on, and with a server (`ledger`) computes again what the ledger does not have. Returns
@@ -736,6 +739,9 @@ async fn wait_for_held(
     });
     let limit = std::time::Duration::from_secs(cfg.transfer_timeout_secs);
     let mut progressed = std::time::Instant::now();
+    // The run each awaited result was held by when this wait asked for it first.
+    let mut asked: std::collections::HashMap<String, String> = Default::default();
+    ask_first(db_path, &all, &wanted, &mut asked).await;
     if !seen.restarts(HeldLook::of(&all, &wanted)) {
         // A later wait of the command that nothing restarts: the limit goes on.
         progressed = progressed.checked_sub(seen.idle).unwrap_or(progressed);
@@ -760,6 +766,7 @@ async fn wait_for_held(
         // The line names the run that holds them now (another run took them over when the
         // first holder died) and what it has left.
         *left.lock().unwrap() = describe(&still, &all);
+        ask_first(db_path, &all, &wanted, &mut asked).await;
         if seen.restarts(HeldLook::of(&all, &wanted)) {
             progressed = std::time::Instant::now();
         }
@@ -777,6 +784,40 @@ async fn wait_for_held(
             );
             return Ok(false);
         }
+    }
+}
+
+/// Tell the runs that hold the awaited results `wanted` (among `all`, what live runs hold) to
+/// upload them next ([`barca_db::pending_uploads::ask_first`]): each once for the run that
+/// holds it, kept in `asked`, so again when another run has it (it took the result over, or
+/// computed it again). A mark that cannot be written is tried at the next look: the wait
+/// goes on without it, for as long as the holder's queue.
+async fn ask_first(
+    db_path: &str,
+    all: &[(barca_db::pending_uploads::PendingUpload, String)],
+    wanted: &std::collections::HashSet<&str>,
+    asked: &mut std::collections::HashMap<String, String>,
+) {
+    let fresh: Vec<(&str, &str)> = all
+        .iter()
+        .filter(|(p, run)| {
+            wanted.contains(p.store_path.as_str()) && asked.get(&p.store_path) != Some(run)
+        })
+        .map(|(p, run)| (p.store_path.as_str(), run.as_str()))
+        .collect();
+    if fresh.is_empty() {
+        return;
+    }
+    let at: Vec<&str> = fresh.iter().map(|(at, _)| *at).collect();
+    if barca_db::pending_uploads::ask_first(db_path, &at)
+        .await
+        .is_ok()
+    {
+        asked.extend(
+            fresh
+                .into_iter()
+                .map(|(at, run)| (at.to_string(), run.to_string())),
+        );
     }
 }
 
@@ -857,9 +898,13 @@ fn returned_nodes(prepared: &Prepared) -> Vec<String> {
 /// (`earlier` of `TransferRequest::Put`). Each confirmation is recorded as it arrives, like
 /// one of the run's own; the end of the run waits for the rest with its own uploads
 /// (`drain_store`), and says how many they are.
+///
+/// They are sent in the order queued, except the ones a command on this machine waits for,
+/// which go next ([`upload_awaited_first`], #1364).
 fn queue_earlier_uploads(
     store: &mut StoreSync,
     recorder: &StepRecorder,
+    db_path: &str,
     run_id: &str,
     earlier: Vec<barca_db::pending_uploads::PendingUpload>,
 ) {
@@ -900,6 +945,13 @@ fn queue_earlier_uploads(
             );
         }
     }
+    if let Some(first) = store.client.earlier_first() {
+        tokio::spawn(upload_awaited_first(
+            db_path.to_string(),
+            run_id.to_string(),
+            first,
+        ));
+    }
     let queued = store.earlier.len();
     if queued > 0 {
         barca_model::run_line!(
@@ -909,6 +961,43 @@ fn queue_earlier_uploads(
             barca_store::transfer::diagnostic_uri(store.layout.store_root()),
             barca_store::text::human(bytes)
         );
+    }
+}
+
+/// How often a run that uploads earlier runs' results looks for the ones a command waits for
+/// ([`upload_awaited_first`]).
+const AWAITED_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// While `run` uploads results earlier runs left pending beside its steps
+/// ([`queue_earlier_uploads`]), have the ones a command on this machine waits for
+/// ([`wait_for_held`] marks them, [`barca_db::pending_uploads::ask_first`]) uploaded next.
+///
+/// The helper sends the earlier uploads in the order they were queued, so a command that
+/// needed the last ones waited for the whole queue: 12 s for three results behind 320 others
+/// against a store that took 2 s an upload, where their own uploads take 2 s (#1364). The
+/// run looks every [`AWAITED_POLL`] and asks its helper once for each ([`UploadFirst::ask`]).
+/// It ends when the run holds no upload any more or its helper is gone. Only a run that took
+/// earlier uploads has this task.
+async fn upload_awaited_first(
+    db_path: String,
+    run: String,
+    first: barca_store::transfer::UploadFirst,
+) {
+    let mut asked: std::collections::HashSet<String> = Default::default();
+    loop {
+        // A read that fails (the database is busy) is made again at the next look.
+        let mut fresh = Vec::new();
+        if let Ok((held, awaited)) = barca_db::pending_uploads::asked_first(&db_path, &run).await {
+            if held == 0 {
+                return;
+            }
+            fresh.extend(awaited.into_iter().filter(|at| !asked.contains(at)));
+        }
+        if !first.ask(&fresh) {
+            return;
+        }
+        asked.extend(fresh);
+        tokio::time::sleep(AWAITED_POLL).await;
     }
 }
 

@@ -97,6 +97,7 @@ pub(super) async fn prune_dataset_sinks(session: &mut RunSession<'_, '_>) {
         datasets,
         session.request.python,
         session.request.cfg.storage_options_json.as_deref(),
+        session.request.cfg.sinks.as_setting().as_deref(),
     )
     .await;
     for line in lines {

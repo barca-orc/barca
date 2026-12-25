@@ -104,6 +104,7 @@ impl Run {
             sink_staging: None,
             process_memory_budget: None,
             sink_staging_budget: None,
+            sinks: None,
         };
         let config = IoConfig {
             pool_size: 1,

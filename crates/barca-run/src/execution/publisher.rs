@@ -51,6 +51,9 @@ struct Running {
 pub(crate) struct SinkPublisher {
     python: PathBuf,
     storage_options: Option<String>,
+    /// The run's sinks mode as `BARCA_SINKS` takes it: the publisher refuses a path outside
+    /// it (#1389). `None` when sinks are written as declared.
+    sinks: Option<String>,
     /// `.barca/staging/<pid>/sinks-<run id>`: named for this process, so the cleanup of dead
     /// processes' staging never takes a sink that waits to be published.
     staging: PathBuf,
@@ -71,8 +74,14 @@ pub(crate) fn staging_dir(run_id: &str) -> std::io::Result<PathBuf> {
 }
 
 impl SinkPublisher {
-    pub(crate) fn new(python: &Path, storage_options: Option<&str>, staging: PathBuf) -> Self {
+    pub(crate) fn new(
+        python: &Path,
+        storage_options: Option<&str>,
+        sinks: Option<String>,
+        staging: PathBuf,
+    ) -> Self {
         Self {
+            sinks,
             python: python.to_path_buf(),
             storage_options: storage_options.map(str::to_string),
             staging,
@@ -89,6 +98,10 @@ impl SinkPublisher {
             "barca._sinks",
             self.storage_options.as_deref(),
         );
+        match &self.sinks {
+            Some(setting) => cmd.env(barca_model::sinks_mode::ENV_VAR, setting),
+            None => cmd.env_remove(barca_model::sinks_mode::ENV_VAR),
+        };
         cmd.arg("publish")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -265,7 +278,7 @@ mod tests {
     use super::*;
 
     fn publisher(dir: &Path) -> SinkPublisher {
-        SinkPublisher::new(Path::new("python3"), None, dir.join("sinks-r1"))
+        SinkPublisher::new(Path::new("python3"), None, None, dir.join("sinks-r1"))
     }
 
     #[tokio::test]

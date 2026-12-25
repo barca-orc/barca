@@ -424,6 +424,9 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
     if let Some(socket) = &project_socket {
         barca_service::errln!("{}", socket_line(socket));
     }
+    if let Some(line) = sinks_line(&state.config.resolved) {
+        barca_service::errln!("{line}");
+    }
     if telemetry.is_some() {
         stop.telemetry = Some(telemetry::FINISH_LIMIT);
     }
@@ -541,6 +544,20 @@ const READ_ONLY_HOLDER: &str = " (read-only)";
 /// How often a writing server looks at the other servers of its project ([`Neighbours`]): one
 /// non-blocking `flock` on `serve.lock` while it waits for it, one on each other server's file.
 const TAKE_OVER_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The startup line of a server whose runs do not write their `@sink`s as declared (#1389):
+/// `None` when they do.
+fn sinks_line(cfg: &barca_service::config::ResolvedConfig) -> Option<String> {
+    (!cfg.sinks.is_declared()).then(|| {
+        format!(
+            "[barca] sinks: {} for every run of this server ({}); no @sink writes its declared \
+             destination. The setting is read now: after a change the server starts no run \
+             until it is restarted",
+            cfg.sinks.describe(),
+            cfg.sinks_source.describe()
+        )
+    })
+}
 
 /// The line that names the project socket this server answers on.
 fn socket_line(socket: &project_socket::ProjectSocket) -> String {
@@ -778,6 +795,14 @@ async fn metadata_startup(state: &AppState) -> Result<(), ServeError> {
             Ok(_) => db::init_db_as(&path, &path).await.map(Some),
             Err(e) => Err(e),
         };
+        if set_up.is_ok() {
+            // The step ids of refreshes whose runs never posted, once they are 30 days old
+            // (#1381). A refresh request and a recorded post drop them too; this is for a
+            // server that gets neither. Not dropping them costs only their rows.
+            if let Err(e) = barca_service::ledger::prune_refreshes(cfg).await {
+                barca_service::errln!("[barca] warning: {e}");
+            }
+        }
         // A lock or I/O failure names the database too.
         set_up.map_err(|e| match e {
             BarcaError::Db(msg) => {

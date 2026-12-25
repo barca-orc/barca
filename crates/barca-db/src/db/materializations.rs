@@ -703,6 +703,11 @@ pub struct NewMaterialization {
     pub(crate) components: Option<String>,
     /// The batched call that computed it (RFC-0013).
     pub(crate) batch: Option<String>,
+    /// The declared sinks the step's run did not write (sinks off or redirected, #1389):
+    /// each is recorded as owed in the transaction that writes this row ([`StepInsert`]), so
+    /// a run killed after the row is written still leaves the destination owed. Empty in a
+    /// run that writes its sinks as declared.
+    pub(crate) owed_sinks: Box<[String]>,
 }
 
 impl NewMaterialization {
@@ -744,7 +749,14 @@ impl NewMaterialization {
             observation_hash: None,
             components: None,
             batch: str_of("batch").map(str::to_string),
+            owed_sinks: Box::default(),
         }
+    }
+
+    /// With the declared sinks the step's run does not write ([`Self::owed_sinks`]).
+    pub fn with_owed_sinks(mut self, declared: Vec<String>) -> Self {
+        self.owed_sinks = declared.into_boxed_slice();
+        self
     }
 
     pub fn with_observation(mut self, revision: Option<String>) -> Self {
@@ -763,7 +775,17 @@ impl NewMaterialization {
 /// run hash. A run requeued and resumed on new code keeps its run id, so a step it re-executes
 /// under a new run hash gets a new row rather than leaving the earlier attempt's (#794).
 /// Prepared once per transaction and rebound for each row (#460).
-pub struct StepInsert(Prepared);
+///
+/// A row that names sinks its run did not write ([`NewMaterialization::owed_sinks`]) marks
+/// them owed here, in the caller's transaction, so the result and the mark are recorded
+/// together or not at all (#1389): a later run that writes sinks as declared publishes them
+/// from the cached result whether or not this run reached its end.
+pub struct StepInsert {
+    insert: Prepared,
+    conn: Connection,
+    /// Prepared on the first row that owes a sink, with this host's name.
+    owed: Option<(super::sink_publications::UpsertPublication, String)>,
+}
 
 impl StepInsert {
     // Turso otherwise intersects the node and run indexes, scanning this run
@@ -777,7 +799,11 @@ impl StepInsert {
     );
 
     pub async fn prepare(conn: &Connection) -> Result<Self, libsql::Error> {
-        prepare(conn, Self::SQL).await.map(Self)
+        Ok(Self {
+            insert: prepare(conn, Self::SQL).await?,
+            conn: conn.clone(),
+            owed: None,
+        })
     }
 
     /// Rows written: 1, or 0 when the run already recorded the node under this run hash.
@@ -786,8 +812,42 @@ impl StepInsert {
         row: &NewMaterialization,
         run_id: &str,
     ) -> Result<u64, libsql::Error> {
+        let written = self.insert_row(row, run_id).await?;
+        if written > 0 && !row.owed_sinks.is_empty() {
+            let (upsert, host) = match &mut self.owed {
+                Some(owed) => owed,
+                None => {
+                    self.conn
+                        .execute(crate::sink_publications::CREATE, ())
+                        .await?;
+                    self.owed.insert((
+                        super::sink_publications::UpsertPublication::prepare(&self.conn).await?,
+                        barca_model::process::local_host(),
+                    ))
+                }
+            };
+            for sink in &row.owed_sinks {
+                upsert
+                    .run(
+                        &row.node_id,
+                        sink,
+                        crate::sink_publications::OWED,
+                        host,
+                        run_id,
+                    )
+                    .await?;
+            }
+        }
+        Ok(written)
+    }
+
+    async fn insert_row(
+        &mut self,
+        row: &NewMaterialization,
+        run_id: &str,
+    ) -> Result<u64, libsql::Error> {
         let opt = |v: Option<String>| v.unwrap_or_default();
-        self.0
+        self.insert
             .execute([
                 row.node_id.clone(),
                 row.run_hash.clone(),
@@ -886,49 +946,23 @@ pub(crate) struct HeldHashes {
     pub(crate) invalidated: bool,
 }
 
-/// The latest successful row of `node_id` under `run_hash`, if any.
-pub(crate) async fn held_hashes(
+/// Invalidate every success the ledger holds for the step ids of `nodes_json` (a JSON array),
+/// whenever it was recorded, except the rows of `own` (the run id the refreshing run is
+/// recorded under): a remote refresh is about to compute them again
+/// and overwrite their objects in the store. How many rows changed.
+pub(crate) async fn invalidate_held(
     conn: &Connection,
-    node_id: &str,
-    run_hash: &str,
-) -> Result<Option<HeldHashes>, libsql::Error> {
-    let mut rows = conn
-        .query(
-            "SELECT output_hash, observation_hash, refresh_invalidated_by IS NOT NULL FROM materializations WHERE node_id = ?1 AND \
-             run_hash = ?2 AND status = 'success' ORDER BY id DESC LIMIT 1",
-            [node_id.to_string(), run_hash.to_string()],
-        )
-        .await?;
-    let held = rows.next().await?.map(|row| HeldHashes {
-        output: row.get::<String>(0).ok().filter(|h| !h.is_empty()),
-        observation: row.get::<String>(1).ok(),
-        invalidated: row.get::<i64>(2).is_ok_and(|v| v != 0),
-    });
-    while rows.next().await?.is_some() {}
-    Ok(held)
-}
-
-/// What the posted run `run_id` recorded for `node_id`: the run hash, status and digest of
-/// its newest row for the step, `None` when it has none (`idx_mat_run_node`).
-pub(crate) async fn posted_step(
-    conn: &Connection,
-    run_id: &str,
-    node_id: &str,
-) -> Result<Option<PostedStep>, libsql::Error> {
-    let mut rows = conn
-        .query(
-            "SELECT run_hash, status, output_hash FROM materializations \
-             WHERE run_id = ?1 AND node_id = ?2 ORDER BY id DESC LIMIT 1",
-            [run_id, node_id],
-        )
-        .await?;
-    let found = rows.next().await?.map(|row| PostedStep {
-        run_hash: row.get::<String>(0).unwrap_or_default(),
-        status: row.get::<String>(1).unwrap_or_default(),
-        digest: row.get::<String>(2).ok().filter(|d| !d.is_empty()),
-    });
-    while rows.next().await?.is_some() {}
-    Ok(found)
+    by: &str,
+    nodes_json: &str,
+    own: &str,
+) -> Result<u64, libsql::Error> {
+    conn.execute(
+        "UPDATE materializations SET refresh_invalidated_by = ?1 \
+         WHERE node_id IN (SELECT value FROM json_each(?2)) AND status = 'success' \
+         AND refresh_invalidated_by IS NULL AND COALESCE(run_id, '') != ?3",
+        [by, nodes_json, own],
+    )
+    .await
 }
 
 /// A step row of a posted run, as far as a second row for the same step is compared with it.
@@ -938,36 +972,133 @@ pub(crate) struct PostedStep {
     pub(crate) digest: Option<String>,
 }
 
-/// Record one step of a verified ledger post under `run_id`.
-pub(crate) async fn insert_posted_step(
-    conn: &Connection,
-    run_id: &str,
-    step: &barca_model::ledger_post::LedgerStep,
-) -> Result<u64, libsql::Error> {
-    conn.execute(
-        "INSERT INTO materializations (node_id, run_hash, artifact_path, \
-         artifact_format, artifact_size_bytes, elapsed_seconds, status, error_message, \
-         attempts, output_hash, run_id, observation_hash) \
-         VALUES (?1, ?2, NULLIF(?3, ''), NULLIF(?4, ''), NULLIF(?5, ''), NULLIF(?6, ''), \
-         ?7, NULLIF(?8, ''), ?9, NULLIF(?10, ''), ?11, NULLIF(?12, ''))",
-        [
-            step.node_id.clone(),
-            step.run_hash.clone(),
-            step.path.clone().unwrap_or_default(),
-            step.format.clone().unwrap_or_default(),
-            step.size_bytes.map(|n| n.to_string()).unwrap_or_default(),
-            step.elapsed_seconds
-                .map(|n| n.to_string())
-                .unwrap_or_default(),
-            step.status.clone(),
-            step.error.clone().unwrap_or_default(),
-            step.attempts.unwrap_or(1).to_string(),
-            step.digest.clone().unwrap_or_default(),
-            run_id.to_string(),
-            step.observation_hash.clone().unwrap_or_default(),
-        ],
-    )
-    .await
+/// The statements `recording::record_post` runs for each step of a ledger post, prepared once
+/// for the request: a post of 20,000 steps ran each of them 20,000 times, and the driver
+/// parses and plans an unprepared statement every time (#460, #1381).
+pub(crate) struct PostedSteps {
+    posted: Prepared,
+    held: Prepared,
+    insert: Prepared,
+    supersede: Prepared,
+    refreshed: Prepared,
+}
+
+impl PostedSteps {
+    pub(crate) async fn prepare(conn: &Connection) -> Result<Self, libsql::Error> {
+        Ok(Self {
+            posted: prepare(
+                conn,
+                "SELECT run_hash, status, output_hash FROM materializations \
+                 WHERE run_id = ?1 AND node_id = ?2 ORDER BY id DESC LIMIT 1",
+            )
+            .await?,
+            held: prepare(
+                conn,
+                "SELECT output_hash, observation_hash, refresh_invalidated_by IS NOT NULL \
+                 FROM materializations WHERE node_id = ?1 AND run_hash = ?2 \
+                 AND status = 'success' ORDER BY id DESC LIMIT 1",
+            )
+            .await?,
+            insert: prepare(
+                conn,
+                "INSERT INTO materializations (node_id, run_hash, artifact_path, \
+                 artifact_format, artifact_size_bytes, elapsed_seconds, status, error_message, \
+                 attempts, output_hash, run_id, observation_hash) \
+                 VALUES (?1, ?2, NULLIF(?3, ''), NULLIF(?4, ''), NULLIF(?5, ''), NULLIF(?6, ''), \
+                 ?7, NULLIF(?8, ''), ?9, NULLIF(?10, ''), ?11, NULLIF(?12, ''))",
+            )
+            .await?,
+            supersede: prepare(
+                conn,
+                "UPDATE materializations SET refresh_invalidated_by = ?1 WHERE node_id = ?2 \
+                 AND run_hash = ?3 AND status = 'success' AND refresh_invalidated_by IS NULL",
+            )
+            .await?,
+            refreshed: prepare(
+                conn,
+                "SELECT 1 FROM ledger_refreshes WHERE run_id = ?1 AND node_id = ?2",
+            )
+            .await?,
+        })
+    }
+
+    /// What the posted run `run_id` recorded for `node_id`: the run hash, status and digest
+    /// of its newest row for the step, `None` when it has none (`idx_mat_run_node`).
+    pub(crate) async fn posted_step(
+        &mut self,
+        run_id: &str,
+        node_id: &str,
+    ) -> Result<Option<PostedStep>, libsql::Error> {
+        let mut rows = self.posted.query([run_id, node_id]).await?;
+        Ok(rows.next().await?.map(|row| PostedStep {
+            run_hash: row.get::<String>(0).unwrap_or_default(),
+            status: row.get::<String>(1).unwrap_or_default(),
+            digest: row.get::<String>(2).ok().filter(|d| !d.is_empty()),
+        }))
+    }
+
+    /// The latest successful row of `node_id` under `run_hash`, if any.
+    pub(crate) async fn held_hashes(
+        &mut self,
+        node_id: &str,
+        run_hash: &str,
+    ) -> Result<Option<HeldHashes>, libsql::Error> {
+        let mut rows = self.held.query([node_id, run_hash]).await?;
+        Ok(rows.next().await?.map(|row| HeldHashes {
+            output: row.get::<String>(0).ok().filter(|h| !h.is_empty()),
+            observation: row.get::<String>(1).ok(),
+            invalidated: row.get::<i64>(2).is_ok_and(|v| v != 0),
+        }))
+    }
+
+    /// Record one step of a verified ledger post under `run_id`.
+    pub(crate) async fn insert(
+        &mut self,
+        run_id: &str,
+        step: &barca_model::ledger_post::LedgerStep,
+    ) -> Result<u64, libsql::Error> {
+        self.insert
+            .execute([
+                step.node_id.clone(),
+                step.run_hash.clone(),
+                step.path.clone().unwrap_or_default(),
+                step.format.clone().unwrap_or_default(),
+                step.size_bytes.map(|n| n.to_string()).unwrap_or_default(),
+                step.elapsed_seconds
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+                step.status.clone(),
+                step.error.clone().unwrap_or_default(),
+                step.attempts.unwrap_or(1).to_string(),
+                step.digest.clone().unwrap_or_default(),
+                run_id.to_string(),
+                step.observation_hash.clone().unwrap_or_default(),
+            ])
+            .await
+    }
+
+    /// Invalidate the successes held for `node_id` under `run_hash` (the refresh `by` marks
+    /// them): its post records, or could not prove, the copy that is in the store now. How
+    /// many rows changed.
+    pub(crate) async fn supersede_held(
+        &mut self,
+        by: &str,
+        node_id: &str,
+        run_hash: &str,
+    ) -> Result<u64, libsql::Error> {
+        self.supersede.execute([by, node_id, run_hash]).await
+    }
+
+    /// Whether the refresh of client run `run_id` named `node_id` and its run is not
+    /// recorded yet (`ledger_refreshes`, its primary key).
+    pub(crate) async fn refresh_names(
+        &mut self,
+        run_id: &str,
+        node_id: &str,
+    ) -> Result<bool, libsql::Error> {
+        let mut rows = self.refreshed.query([run_id, node_id]).await?;
+        Ok(rows.next().await?.is_some())
+    }
 }
 
 // ─── Cache size limit (RFC-0012) ─────────────────────────────────────────────

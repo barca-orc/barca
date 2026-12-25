@@ -66,7 +66,7 @@ pub(super) async fn io_task(
                     TransferRequest::Get { id, remote, .. } => Some((*id, format!("get {}", diagnostic_uri(remote)))),
                     TransferRequest::Probe { id, root } => Some((*id, format!("probe {}", diagnostic_uri(root)))),
                     TransferRequest::Stat { id, remote } => Some((*id, format!("stat {}", diagnostic_uri(remote)))),
-                    TransferRequest::Shutdown => None,
+                    TransferRequest::First { .. } | TransferRequest::Shutdown => None,
                 };
                 let frame = match encode_message(&req) {
                     Ok(frame) => frame,

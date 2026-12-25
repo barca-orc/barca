@@ -216,6 +216,25 @@ publisher is gone is owed.
 Conformance: [sink publication](../../python/tests/test_sink_publication.py) and
 [the publisher client](../../crates/barca-run/src/execution/publisher.rs).
 
+## The run's sinks setting
+
+Experimental (0.64.0, #1389). A run whose sinks are off or redirected
+([artifact formats](artifact-formats.md), "Sinks off or redirected") changes its steps before
+they reach a worker: a step's `sinks` are the ones the run writes (none with sinks off, the
+redirected paths otherwise), and a redirected sink carries `declared`, the path the code
+declares. A sink entry of a result for such a sink carries `redirected_from`, that declared
+path, and `sink` and `path` are the redirected one. Both fields are additive optional metadata
+within protocol version 6.
+
+The coordinator sets `BARCA_SINKS` for its workers, its sink publisher, its republishing and
+its dataset pruning to the resolved setting (`off` or `local:<absolute dir>`) and removes it
+when sinks are written as declared. A Python process that writes a sink checks every
+destination against it and raises before opening one outside it: any destination with `off`,
+one not under the directory with `local:` (after symbolic links are resolved), any destination
+with a value it cannot read. `barca.sink_path(declared)` answers from the same variable.
+Conformance: [the sinks setting](../../python/tests/test_sinks_mode.py) and
+[the mapping](../../crates/barca-model/src/sinks_mode.rs).
+
 ## A worker after a failed step
 
 Error details optionally include `worker_continues: true`: the step raised an exception that
@@ -247,7 +266,7 @@ step; it does not invalidate a real database.
 
 Coordinator → worker: `execute`, `execute_batch`, `parallel_response`, `cancel`, `done`.
 Worker → coordinator: `results`, `result_checkpoint`, `log`, `submit`,
-`repeated_warnings`. Coordinator → transfer: `put`, `get`, `probe`, `stat`, `shutdown`.
+`repeated_warnings`. Coordinator → transfer: `put`, `get`, `probe`, `stat`, `first`, `shutdown`.
 Transfer → coordinator: `done`, `error`, correlated by request id. `stat` (`{type, id,
 remote}`, added for RFC-0009's `barca get` repair) asks whether an object is in the store and
 moves no bytes: `done` carries its `size_bytes` and, for a store that is a plain directory, its
@@ -257,6 +276,11 @@ version is unchanged, and a coordinator sends it only to a helper from the same 
 pending. The helper keeps large ones in a queue of their own, so they are never ahead of the
 run's transfers ([artifact-upload-receipts.md](artifact-upload-receipts.md), "Earlier pending
 uploads"); the reply is the same. Additive in the same way; absent, the upload is the run's own.
+`first` (`{type, ids}`, #1364) names `earlier` puts by their request ids: the helper serves
+each one that no thread has started next, ahead of the puts queued before it, and passes the
+request on to its other processes for the puts they have. One that has started, has its
+reply or is not known is left as it is. It has no reply of its own; each put still gets
+exactly one. Additive in the same way.
 
 `log` is `{type, node_id, line, stream?, t?}`, one frame per entry, sent when complete
 (or flushed at the end of the step). Stdout entries are physical lines; stderr entries

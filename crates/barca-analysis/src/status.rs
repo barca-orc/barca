@@ -403,6 +403,10 @@ async fn status_impl(
     hashes: Option<&mut barca_decide::cache::KeyHashes>,
 ) -> Result<(StatusResult, barca_decide::cache::ExpandedMembership), BarcaError> {
     let t0 = std::time::Instant::now();
+    // The sinks this environment's runs write (`BARCA_SINKS`, `[env.<name>] sinks`; #1389):
+    // a sink they do not write is not owed by them.
+    let applied = cfg.sinks.applied(dag);
+    let dag = applied.as_ref().unwrap_or(dag);
     let target_names = group_targets(dag, target_names)?;
     // The rules a run follows (#985): each node is decided on its own, and what reads a
     // `Manual` or pinned node is decided against the result a run reads, not against a
@@ -682,6 +686,7 @@ async fn status_impl(
             as_of: None,
             rollup: None,
             filter: None,
+            sinks_mode: cfg.sinks.report(),
         },
         membership,
     ))
@@ -754,30 +759,41 @@ fn sink_owed(
     cache: &mut CacheStatus,
     id: &str,
     declared: &[barca_model::model::SinkDecl],
-    owed: &[(String, String)],
+    owed: &[barca_db::sink_publications::Owed],
 ) {
     if cache.state != CacheState::Cached {
         return;
     }
     // A sink the node no longer declares is not owed by it.
-    let mine: Vec<&(String, String)> = owed
+    let mine: Vec<&barca_db::sink_publications::Owed> = owed
         .iter()
-        .filter(|(step, sink)| {
+        .filter(|(step, sink, _)| {
             step.split('[').next().unwrap_or(step) == id && declared.iter().any(|d| &d.path == sink)
         })
         .collect();
-    let Some((_, sink)) = mine.first() else {
+    let Some((_, sink, mode)) = mine.first() else {
         return;
     };
     cache.state = CacheState::Unsynced;
     cache.reason = "sink_owed".to_string();
-    cache.detail = format!(
-        "computed here, and its sink {sink} is not published{}; the next get or run publishes it",
-        match mine.len() {
-            1 => String::new(),
-            n => format!(" ({n} sinks or keys are owed)"),
-        }
-    );
+    let count = match mine.len() {
+        1 => String::new(),
+        n => format!(" ({n} sinks or keys are owed)"),
+    };
+    // A run with `--sinks off` or `--sinks local:<dir>` computed it (#1389): the declared
+    // destination does not hold this result, and only a run that writes sinks as declared
+    // puts it there.
+    cache.detail = match barca_model::sinks_mode::SinksMode::of_setting(mode.as_deref()) {
+        barca_model::sinks_mode::SinksMode::Declared => format!(
+            "computed here, and its sink {sink} is not published{count}; the next get or run \
+             publishes it"
+        ),
+        mode => format!(
+            "computed by a run whose sinks were {}, so its sink {sink} is not published{count}; \
+             the next get or run that writes sinks as declared publishes it",
+            mode.describe()
+        ),
+    };
 }
 
 fn cache(state: CacheState, reason: &str, detail: impl Into<String>) -> CacheStatus {

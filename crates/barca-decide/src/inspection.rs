@@ -450,6 +450,7 @@ pub async fn explain(
         memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
         partition_selection: None,
         sensors: None,
+        sinks_mode: None,
     }))
 }
 

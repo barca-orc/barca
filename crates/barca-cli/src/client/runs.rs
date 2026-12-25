@@ -38,13 +38,16 @@ pub(crate) struct RunArgs {
     pub(crate) allow_paused: bool,
     /// `--queue`.
     pub(crate) queue: barca_service::outcome::QueuePlace,
+    /// `--sinks`, as typed: checked against the server's mode ([`sinks_agree`]), never sent.
+    pub(crate) sinks: Option<String>,
 }
 
 /// `barca get|run ... --server`: start the run on the server, print its lines as they come,
 /// then its outcome, and end as a local run of the same command ends.
 pub(crate) async fn run(server: &Server, args: RunArgs, ctx: &Context) -> Result<(), CliError> {
     let window = reconnect_window()?;
-    server.health(args.env.as_deref()).await?;
+    let health = server.health(args.env.as_deref()).await?;
+    sinks_agree(server, &health, &args)?;
     let files = server.deployed_files(&args.files).await?;
     let request = RunRequest {
         command: args.command,
@@ -94,6 +97,76 @@ pub(crate) async fn run(server: &Server, args: RunArgs, ctx: &Context) -> Result
         Some(envelope) => Err(with_typed_files(envelope, ctx)),
         None => Ok(()),
     }
+}
+
+/// The sinks mode this machine asks for against the one the server runs with (#1389). A
+/// request does not carry the setting: the server's runs follow the `BARCA_SINKS` and
+/// barca.toml it read when it started. So a client that sets one (`--sinks`, `BARCA_SINKS`,
+/// or `sinks` under `[env.<name>]` of the barca.toml here, for the environment the server
+/// runs) refuses, before anything is sent, a run the server would write differently: a
+/// usage error naming both. A client that sets nothing takes the server's mode, which the
+/// run says on stderr and in `sinks_mode`.
+///
+/// A server that reports no `sinks_mode` writes sinks as declared (so does one before
+/// 0.64.0, which does not know the setting). A relative `local:<dir>` is under each side's
+/// own project root: it agrees with another machine's server whose directory ends with it.
+fn sinks_agree(server: &Server, health: &Value, args: &RunArgs) -> Result<(), CliError> {
+    use barca_service::sinks_mode::SinksMode;
+    let usage = |e: BarcaError| CliError::from_barca(e, &Context::default());
+    let cwd = std::env::current_dir()
+        .map_err(|e| usage(BarcaError::Other(format!("cannot determine cwd: {e}"))))?;
+    let Some(mine) = barca_service::config::client_sinks(
+        &cwd,
+        args.sinks.as_deref(),
+        args.env.as_deref(),
+        health["env"].as_str(),
+    )
+    .map_err(usage)?
+    else {
+        return Ok(());
+    };
+    let theirs = health
+        .get("sinks_mode")
+        .and_then(|mode| serde_json::from_value(mode.clone()).ok())
+        .map(|report| SinksMode::of_report(&report))
+        .unwrap_or_default();
+    let same_place = match (&mine.relative_dir, &theirs) {
+        (Some(relative), SinksMode::Local(dir)) if !server.project => {
+            std::path::Path::new(dir).ends_with(relative)
+        }
+        _ => false,
+    };
+    if mine.mode == theirs || same_place {
+        return Ok(());
+    }
+    let setting = match mine.source {
+        barca_service::sinks_mode::SinksSource::Flag => format!("--sinks {}", mine.raw),
+        barca_service::sinks_mode::SinksSource::EnvVar => {
+            format!("{}={}", barca_service::sinks_mode::ENV_VAR, mine.raw)
+        }
+        _ => format!(
+            "sinks = \"{}\" under [env.{}] in barca.toml",
+            mine.raw, mine.env
+        ),
+    };
+    let version = health["version"].as_str().unwrap_or("unknown");
+    Err(CliError::from_prose(
+        ErrorKind::Usage,
+        format!(
+            "error: sinks are {} on this machine ({setting}) and {} on the barca server at {} \
+             (barca {version}), which runs this `barca {}` and writes its sinks as its own \
+             settings said when it started\nGive the server the same setting (`sinks` under \
+             [env.{}] in its barca.toml, or {} in its environment) and restart it, or leave the \
+             setting out here to run with the server's. {} (barca docs sinks)",
+            mine.mode.describe(),
+            theirs.describe(),
+            server.shown_url,
+            args.command.as_str(),
+            mine.env,
+            barca_service::sinks_mode::ENV_VAR,
+            server.instead(),
+        ),
+    ))
 }
 
 /// The line a run accepted by a draining server prints (every mode): it waits for the next
@@ -158,6 +231,14 @@ async fn print_dry_run(
         if let Some(note) = barca_service::targets::skipped_tasks_note_among(&kinds, &file_args) {
             barca_service::errln!("{note}");
         }
+    }
+    // Where the server's run would write its sinks, as a local dry run says first (#1389).
+    if let Some(mode) = &result.sinks_mode {
+        barca_service::errln!(
+            "[barca] sinks: {} for this run (the server's setting); no @sink writes its declared \
+             destination",
+            barca_service::sinks_mode::SinksMode::of_report(mode).describe()
+        );
     }
     if let Some(note) = barca_service::selection::explain_note(&result) {
         barca_service::errln!("{note}");

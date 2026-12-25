@@ -187,6 +187,8 @@ async fn execute(
     let run_reason = barca_service::interrupt::CancelReason::new();
     let result: Result<RunResult, BarcaError> = {
         let fut = run_reason.clone().scope(async {
+            // The sinks mode this server started with is still what its settings say (#1389).
+            state.config.resolved.sinks_unchanged()?;
             // A request that names files reads only those, as `barca get x a.py` does.
             let files = run_files(&state, &spec.files);
             let dag = if !spec.graphs.is_empty() || !state.reads.sources.active()?.is_empty() {

@@ -470,6 +470,7 @@ async fn only_runs_whose_owner_is_alive_hold_a_schedule_back() {
             job: Some("p.py:a"),
             trigger: &barca_model::trigger::Trigger::default(),
             traced: false,
+            sinks: None,
             scope: None,
         },
     )
