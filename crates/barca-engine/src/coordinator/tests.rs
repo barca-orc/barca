@@ -544,6 +544,7 @@ fn partition_stream(
             partition_range: None,
             partition_keys: pks.clone(),
             ranged_inputs: Default::default(),
+            collected_inputs: Default::default(),
             keyed: Default::default(),
         })
         .collect();
@@ -1062,6 +1063,7 @@ fn load_phase_assigns_run_hashes_per_item_and_partition() {
         partition_range: None,
         partition_keys: pks,
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
 
@@ -1130,6 +1132,7 @@ fn a_partition_key_is_dispatched_with_its_values_and_its_keyed_input() {
         partition_range: None,
         partition_keys: vec![pk("r1"), pk("r2")],
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: StepKeyed {
             // A source without a parameter gives the step its keys and no value.
             sources: Some(std::sync::Arc::new(vec![
@@ -1208,6 +1211,7 @@ fn load_phase_wires_partition_aligned_deps_regardless_of_stream_order() {
         partition_range: None,
         partition_keys: pks,
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
 
@@ -1303,6 +1307,7 @@ fn load_phase_resolves_unpartitioned_upstream_of_partitioned_step() {
         partition_range: None,
         partition_keys: pks,
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
 
@@ -1384,6 +1389,7 @@ fn load_phase_delivers_full_collected_list_cross_phase() {
         partition_range: None,
         partition_keys: vec![],
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
     let phase = Phase {
@@ -1549,6 +1555,7 @@ fn every_partition_key_takes_its_nodes_weight() {
         partition_range: None,
         partition_keys: vec![pk("a"), pk("b"), pk("c")],
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
     let phase = Phase {
@@ -1628,6 +1635,7 @@ fn a_sensor_without_a_weight_is_not_counted_against_the_capacity() {
         partition_range: None,
         partition_keys: vec![],
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
     let phase = Phase {
@@ -1685,6 +1693,7 @@ fn a_node_closes_when_its_keys_are_terminal_and_a_load_is_released_alone() {
         partition_range: None,
         partition_keys: pks,
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
     let phase_of = |steps: Vec<StreamStep>| Phase {
