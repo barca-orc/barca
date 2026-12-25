@@ -1382,3 +1382,25 @@ fn star_imports_reach_scans_a_module_once() {
         [true, true, true, true, true, false, false]
     );
 }
+
+/// A file a directory listing lacked and a later question found (it appeared in between):
+/// of the two states the first is the one a load keeps, and it says the file was not there,
+/// so the next comparison sees a change and the project is loaded again.
+#[test]
+fn a_path_a_listing_lacked_and_a_question_found_is_recorded_as_not_there() {
+    const ONE: &str = "from barca import asset\n\n@asset\ndef step():\n    return 1\n";
+    let p = Project::new(&[("a.py", ONE), ("d/helpers.py", "X = 1\n")]);
+    let cones = ProjectCones::new(&p.root, [(p.root.join("a.py").as_path(), Rc::from(ONE))]);
+    let path = p.root.join("d/helpers.py");
+    let there = barca_model::file_state::FileState::of(&path);
+    assert!(there.is_some());
+    cones.files.absent.borrow_mut().push(path.clone());
+    cones.files.seen.borrow_mut().insert(path.clone(), there);
+    let states: Vec<bool> = cones
+        .paths_probed()
+        .into_iter()
+        .filter(|(probed, _)| *probed == path)
+        .map(|(_, state)| state.is_some())
+        .collect();
+    assert_eq!(states, [false, true]);
+}

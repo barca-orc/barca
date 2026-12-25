@@ -1087,16 +1087,19 @@ impl ProjectCones {
     /// Every path read from disk or looked for while loading, each with its state just
     /// before: `None` where there was no regular file. In no order, and a path can be here
     /// twice: asked for and looked for in a listing, which agree unless the directory
-    /// changed in between. The pipeline files are given, not read, and are not here.
+    /// changed in between. The paths a listing lacked come first, so of the two the one kept
+    /// (the first) says the file was not there: a module resolved elsewhere because it was
+    /// missing here is then seen to have changed, and the project is loaded again. The
+    /// pipeline files are given, not read, and are not here.
     pub(crate) fn paths_probed(&self) -> Vec<(PathBuf, Option<FileState>)> {
         let seen = self.files.seen.borrow();
         let absent = self.files.absent.borrow();
         let mut paths = Vec::with_capacity(seen.len() + absent.len());
+        paths.extend(absent.iter().map(|path| (path.clone(), None)));
         paths.extend(
             seen.iter()
                 .map(|(path, state)| (path.clone(), state.clone())),
         );
-        paths.extend(absent.iter().map(|path| (path.clone(), None)));
         paths
     }
 }
