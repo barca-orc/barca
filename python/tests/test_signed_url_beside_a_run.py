@@ -176,7 +176,9 @@ def test_get_o_url_of_a_step_the_holding_run_computed_does_not_wait_for_its_back
     out, said, _, left, started = _url_behind_a_backlog(project, store, tmp_path)
     _assert_one_link_to_the_stored_object(out, store)
     # 64 small uploads go at once, each 2 s: the backlog alone is 10 s of uploads.
-    assert left > BACKLOG // 2, f"the link came with {left} of the run's uploads left\n{said}"
+    # Without the fix none is left. One wave of 64 is the margin: a loaded machine printed
+    # the link with 128 left (the release PR's merge group), where a quiet one has 191.
+    assert left >= 64, f"the link came with {left} of the run's uploads left\n{said}"
     assert started == BACKLOG + 1
     assert _pending(project) == {}
 
@@ -187,7 +189,9 @@ def test_get_o_url_with_a_server_beside_the_run_that_computes_its_target(project
     and the run is recorded on the server once, by the run itself."""
     out, said, holder, left, started = _url_behind_a_backlog(project, served, tmp_path)
     _assert_one_link_to_the_stored_object(out, served)
-    assert left > BACKLOG // 2, f"the link came with {left} of the run's uploads left\n{said}"
+    # Without the fix none is left. One wave of 64 is the margin: a loaded machine printed
+    # the link with 128 left (the release PR's merge group), where a quiet one has 191.
+    assert left >= 64, f"the link came with {left} of the run's uploads left\n{said}"
     assert started == BACKLOG + 1
     assert _pending(project) == {}
     assert "no longer waiting for" not in said, said
