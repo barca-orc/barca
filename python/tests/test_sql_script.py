@@ -76,7 +76,7 @@ def test_the_statements_run_in_order_in_one_database(proj):
     )
     assert proc.returncode == 0, proc.stderr
     doc = json.loads(proc.stdout)
-    assert list(doc) == ["error", "failed", "statements", "statements_total"]
+    assert list(doc) == ["error", "failed", "statements", "statements_total", "view_notes"]
     assert doc["statements_total"] == 4 and doc["failed"] is None and doc["error"] is None
     made, counted, keys, setting = doc["statements"]
     assert made["statement"].endswith(
@@ -150,6 +150,7 @@ def test_an_empty_file_is_no_statement(proj):
         "failed": None,
         "statements": [],
         "statements_total": 0,
+        "view_notes": [],
     }
 
 

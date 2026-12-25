@@ -309,7 +309,7 @@ def test_the_json_document_says_which_views_fell_back(proj):
     assert script["view_notes"] == [note("part", 2, 1, 4)]
     assert all("view_notes" not in statement for statement in script["statements"])
     # The Python API returns the document, `view_notes` included.
-    code = f"import barca, json; print(json.dumps(barca.sql({SUM!r})['notes']))"
+    code = f"import barca, json; print(json.dumps(barca.sql({SUM!r})['view_notes']))"
     out = subprocess.run(
         [sys.executable, "-c", code], cwd=proj, env=ENV(), capture_output=True, text=True
     )
