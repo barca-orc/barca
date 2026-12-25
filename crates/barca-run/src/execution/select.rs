@@ -191,6 +191,7 @@ pub(super) async fn seed_fresh_inputs(
     let dag = &session.prepared.dag;
     let mut needed = Vec::new();
     let mut whole_inputs = std::collections::HashSet::new();
+    let mut domains = HashMap::new();
     for step in phase.streams.iter().flat_map(|s| &s.steps) {
         for up in step
             .inputs
@@ -226,6 +227,14 @@ pub(super) async fn seed_fresh_inputs(
                         Some(barca_model::PartitionKey::single(dim.clone(), v.clone())),
                     )
                 }));
+            } else if reads_whole(dag, incremental, step, up, &mut domains) {
+                // A key `up` does not have reads its whole result, like a `collect()`
+                // (#1386): every key of `up` is read, not only those this step also has.
+                if whole_inputs.insert(up)
+                    && let Some(Some((all, _))) = domains.get(up)
+                {
+                    needed.extend(all.iter().cloned().map(|key| (up.to_owned(), Some(key))));
+                }
             } else {
                 needed.extend(
                     step.partition_keys
@@ -249,6 +258,48 @@ pub(super) async fn seed_fresh_inputs(
             &mut session.store,
         )
         .await
+}
+
+/// The keys of a fresh partitioned node, with their display suffixes (`k=a`).
+type Domain = (
+    Vec<barca_model::PartitionKey>,
+    std::collections::HashSet<String>,
+);
+
+/// Whether a key of `step` reads the whole result of the fresh partitioned node `up`: it is a
+/// key `up` does not have, so there is no output of its own key to read (`dispatch::
+/// provided_from` hands it every key's). Nodes declared with the same keys, or `step`'s node
+/// taking its keys from `up`, are aligned key for key and are not enumerated. `domains` keeps
+/// the keys of each upstream looked at, for the steps of one phase.
+fn reads_whole<'d>(
+    dag: &'d barca_model::dag::Dag,
+    incremental: &crate::incremental::Incremental,
+    step: &barca_compile::planner::StreamStep,
+    up: &'d str,
+    domains: &mut HashMap<&'d str, Option<Domain>>,
+) -> bool {
+    let base = step.step_id.base_id();
+    if step.partition_keys.is_empty() || dag.partition_sources(base).contains(&up) {
+        return false;
+    }
+    let declared_alike = dag.get_node(base).is_some_and(|reader| {
+        dag.get_node(up)
+            .is_some_and(|upstream| reader.decl.partitions == upstream.decl.partitions)
+    });
+    if declared_alike {
+        return false;
+    }
+    let domain = domains.entry(up).or_insert_with(|| {
+        incremental.target_keys(dag, up).map(|keys| {
+            let suffixes = keys.iter().map(|key| key.suffix()).collect();
+            (keys, suffixes)
+        })
+    });
+    domain.as_ref().is_some_and(|(_, suffixes)| {
+        step.partition_keys
+            .iter()
+            .any(|key| !suffixes.contains(&key.suffix()))
+    })
 }
 
 pub(super) async fn seed_fresh_targets(

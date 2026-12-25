@@ -677,6 +677,7 @@ async fn explain_dag_once(
         &mut summary,
         &state.pinned,
         &user_pins,
+        state.run_hashes(),
     )
     .await?;
     // The memory estimates a run would admit its steps by (#1152), per node: the persisted
@@ -810,6 +811,9 @@ async fn predict_lost(
     summary: &mut ExplainSummary,
     pins: &HashMap<String, crate::freshness::Pin>,
     user_pins: &barca_store::pins::Snapshot,
+    // The run hash of every step decided so far, cached or predicted to run: the steps that
+    // exist, where `all_outputs` holds the cached ones only.
+    decided: &HashMap<String, String>,
 ) -> Result<(), BarcaError> {
     match streamed {
         Some(streamed) => {
@@ -824,6 +828,7 @@ async fn predict_lost(
                 summary,
                 pins,
                 user_pins,
+                decided,
             )
             .await
         }
@@ -837,6 +842,7 @@ async fn predict_lost(
                 steps,
                 summary,
                 pins,
+                decided,
             )
             .await
         }
@@ -907,6 +913,7 @@ async fn expand_prediction(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<Ph
         ctx.summary,
         &ctx.state.pinned,
         ctx.user_pins,
+        ctx.state.run_hashes(),
     )
     .await?;
 
@@ -1428,12 +1435,11 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
         Some(streamed) => streamed.take_needs(ctx.all_outputs),
         None => Needs::default(),
     };
-    needs
-        .paths
-        .extend(recover::input_paths(&dispatch::build_provided_inputs(
-            &running,
-            ctx.all_outputs,
-        )));
+    needs.paths.extend(recover::input_paths(
+        &dispatch::build_provided_inputs_known(&running, ctx.all_outputs, &|id| {
+            ctx.state.run_hashes().contains_key(id)
+        }),
+    ));
     if let Some(streamed) = ctx.stream.as_deref() {
         let steps = || running.streams.iter().flat_map(|s| &s.steps);
         needs
@@ -1458,6 +1464,7 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
         ctx.summary,
         &ctx.state.pinned,
         ctx.user_pins,
+        ctx.state.run_hashes(),
     )
     .await?;
     Ok(())

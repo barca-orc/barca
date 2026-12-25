@@ -464,7 +464,22 @@ pub fn build_provided_inputs_beside(
     all_outputs: &HashMap<String, OutputRef>,
     running: &HashSet<String>,
 ) -> HashMap<String, ProvidedInput> {
-    match provided_from(phase, all_outputs, running) {
+    match provided_from(phase, all_outputs, running, &|_| false) {
+        Ok(inputs) => inputs,
+        Err(never) => match never {},
+    }
+}
+
+/// [`build_provided_inputs`] where `all_outputs` does not hold every step there is: `known`
+/// says whether a step (`f:up[k=a]`) exists with no output here. A prediction holds the
+/// cached outputs only, so a key that reads its own key of a step predicted to run finds no
+/// output of it; that is not a key the upstream lacks, and it reads no other key (#1386).
+pub fn build_provided_inputs_known(
+    phase: &Phase,
+    all_outputs: &HashMap<String, OutputRef>,
+    known: &dyn Fn(&str) -> bool,
+) -> HashMap<String, ProvidedInput> {
+    match provided_from(phase, all_outputs, &HashSet::new(), known) {
         Ok(inputs) => inputs,
         Err(never) => match never {},
     }
@@ -490,11 +505,13 @@ fn provide_single<R: OutputReader>(
 }
 
 /// Resolve a phase against its completed outputs. A running producer can supply exact
-/// keys, but its current prefix cannot satisfy a whole-input read.
+/// keys, but its current prefix cannot satisfy a whole-input read. `known` says whether a
+/// step with no output in `outputs` exists all the same ([`build_provided_inputs_known`]).
 pub fn provided_from<R: OutputReader>(
     phase: &Phase,
     outputs: &R,
     running: &HashSet<String>,
+    known: &dyn Fn(&str) -> bool,
 ) -> Result<HashMap<String, ProvidedInput>, R::Error> {
     let mut provided: HashMap<String, ProvidedInput> = HashMap::new();
     // Nodes this phase produces: a reader in the same phase gets their keys at dispatch time,
@@ -526,22 +543,25 @@ pub fn provided_from<R: OutputReader>(
                     continue;
                 }
                 // Late expansion: step has partition_keys — provide all aligned upstream
-                // outputs so the worker can resolve per-partition inputs.
+                // outputs so the worker can resolve per-partition inputs. Each key is decided
+                // on its own: a key with no aligned upstream output reads the upstream's
+                // whole result below, also when another key of its chunk is aligned. The keys
+                // are cut into chunks by pool size, so deciding by chunk left such a key
+                // with no input at all whenever its chunk held an aligned key (#1386).
                 if !step.partition_keys.is_empty() {
-                    let mut found_any = false;
+                    let mut every_key_aligned = true;
                     for pk in &step.partition_keys {
-                        found_any |= provide_single(
-                            &mut provided,
-                            outputs,
-                            &format!("{upstream_id}[{}]", pk.suffix()),
-                        )?;
+                        let aligned = format!("{upstream_id}[{}]", pk.suffix());
+                        every_key_aligned &=
+                            provide_single(&mut provided, outputs, &aligned)? || known(&aligned);
                     }
-                    if found_any {
+                    if every_key_aligned {
                         continue;
                     }
                 }
-                // Fan-in collect(): upstream is partitioned but consumer is unpartitioned.
-                // Gather all partition-suffixed outputs for this base id.
+                // The upstream's whole result: a `collect()` fan-in (upstream partitioned,
+                // consumer not), or a key the upstream does not have. Gather all
+                // partition-suffixed outputs for this base id.
                 if in_phase.contains(upstream_id.as_str()) || running.contains(upstream_id) {
                     continue;
                 }

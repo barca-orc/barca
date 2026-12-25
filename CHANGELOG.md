@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **A key of a partitioned step that its upstream does not have always gets its input, and the same one (#1386).** A step partitioned on the same dimension as a partitioned input, with other keys (`second` on `q, a, x, z, y` reading `first` on `z, a, m, b, x`), reads its own key of the input where the input has it and the list of every key's value where it does not. That list was decided per chunk of the step's keys, and the keys are cut into chunks by pool size: when every chunk held a key the input has, the keys it lacks were handed nothing, and the function was called without the argument (`TypeError: second() missing 1 required positional argument: 'value'`). With the input already cached this failed every time at some pool sizes (five keys at `BARCA_POOL_SIZE` 1 and 2, six at 3); on a run from nothing it failed when the step's key source ended after the input, so rarely and by timing. It is in every release back to 0.20.0. The list is now decided for each key. Also fixed: with the input cached and no failure, such a key was handed only the input's keys the step also has (three of five above) and recorded under another run hash than a run from nothing gives it; it now reads every key, with the same run hash, at every pool size. And a step whose declared input has no value when it is about to start is no longer called: the run ends with exit 3 and `internal error: step '<id>' has no value for its input '<parameter>' (from '<upstream id>')`. A dry run and `barca status` predict the same: when results of the input are missing on disk, a key the input lacks counts every one of them as computed again, as the run does, whether the keys are decided in windows or held. Not fixed, and stated in `barca docs partitions`: under `--partition`, a key the input lacks is called with only the selected keys of the input (or, selected alone, ends with `the keys of ... were never prepared to run`), and an input with no key at all gives such a key the internal error instead of an empty list.
+
 ## 0.63.9 (2026-12-24)
 
 ### Bug Fixes

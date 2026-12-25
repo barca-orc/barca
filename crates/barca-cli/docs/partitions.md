@@ -109,6 +109,31 @@ def summary(all_sales: list[dict]) -> dict:
   function with `k` and `m`. It runs once, before any key, and its run hash is part of every
   key's run hash: changing it, or `--refresh multiplier`, re-runs every key (and, with the
   default cascade, everything downstream of them).
+- A partitioned asset in `inputs=` of a step partitioned on the same dimension with other
+  keys (`first` on `z, a, m` and `second` on `q, a`, each a list or `partitions_from` another
+  source) is read key for key where it has the reader's key and whole where it does not:
+  `second[k=a]` is called with `first[k=a]`'s value, and `second[k=q]`, a key `first` does not
+  have, with the list of every key's value of `first`, sorted by key as text like
+  `collect(first)`. Such a key starts once every key of `first` is over, and its run hash
+  covers every key of `first`: adding a key to `first` re-runs `q` and leaves `a` cached. The
+  list and the run hash are the same whether `first` ran in this run or was cached, and
+  whatever the pool size. (Up to 0.63.9 a key the upstream lacks could be called without the
+  argument, `TypeError: second() missing 1 required positional argument`, depending on the
+  pool size and on which step ended first; and with the upstream already cached it was
+  handed only the keys the reader also has, under another run hash. #1386.) Two limits:
+  - With `--partition` a key the upstream lacks is not computed as a full run computes it.
+    Selected alone (`--partition k=q`) the run ends with exit 3 (`the keys of
+    pipeline.py:second were never prepared to run`); selected with keys the upstream has
+    (`--partition k=q,a`) it is called with only the selected keys of the upstream, under a
+    run hash of its own, also when a full run has cached it. Compute such keys without
+    `--partition`.
+  - When the upstream has no key at all (its `partitions_from` source returned none), the
+    reader's keys are not called with an empty list: the run ends with exit 3 (`internal
+    error: step ... has no value for its input`).
+- A step is never called without one of its `inputs=`: if barca has no value to pass for one
+  when the step is about to start, the run ends with exit 3 and `internal error: step '<id>'
+  has no value for its input '<parameter>' (from '<upstream id>')`, which is a bug in barca
+  to report, not a problem in the step.
 - Each key has an artifact file of its own, under the asset's directory:
   `.barca/artifacts/pipeline.py--sales/<hh>/<run_hash>.json`, where the run hash covers the key
   (`barca docs layout`). `barca plan` lists one step

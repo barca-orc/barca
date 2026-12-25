@@ -205,6 +205,87 @@ fn build_provided_inputs_partition_aligned() {
     }
 }
 
+/// #1386: a key with no aligned upstream output reads the upstream's whole result, whatever
+/// the other keys of its chunk are. A step's keys are cut into chunks by pool size, and the
+/// fallback used to be decided per chunk: when every chunk held an aligned key, the keys
+/// without one were given nothing and their function was called without the argument.
+#[test]
+fn a_key_with_no_aligned_upstream_key_reads_the_whole_result_at_every_pool_size() {
+    let upstream = ["z", "a", "m", "b", "x]", "x"];
+    let pk = |key: &str| PartitionKey::from(HashMap::from([("k".to_string(), key.to_string())]));
+    let mut all_outputs = HashMap::new();
+    for key in upstream {
+        all_outputs.insert(
+            format!("f:first[k={key}]"),
+            test_output_ref(&format!("first-{key}.json"), "json"),
+        );
+    }
+    for keys in [
+        vec!["q", "a", "x", "z", "y"],
+        vec!["q", "a", "x", "z", "y", "b"],
+        vec!["q", "r", "s"],
+    ] {
+        for pool_size in 1..=keys.len() + 2 {
+            let mut left = keys.iter().copied().map(pk);
+            let steps: Vec<StreamStep> = chunk_sizes(keys.len(), pool_size)
+                .into_iter()
+                .map(|size| {
+                    let mut step = reader_step("f:second", "value", "f:first", false);
+                    step.partition_keys = left.by_ref().take(size).collect();
+                    step
+                })
+                .collect();
+            let phase = Phase {
+                reason: PhaseReason::Initial,
+                streams: vec![WorkerStream {
+                    stream_id: "w0".to_string(),
+                    steps,
+                }],
+            };
+            let provided = build_provided_inputs(&phase, &all_outputs);
+            let case = format!("keys {keys:?}, pool size {pool_size}");
+            match provided.get("f:first") {
+                Some(ProvidedInput::Collected(orefs)) => {
+                    assert_eq!(orefs.len(), upstream.len(), "every upstream key: {case}")
+                }
+                other => panic!("expected the whole result, got {other:?}: {case}"),
+            }
+            for key in &keys {
+                assert_eq!(
+                    provided.contains_key(&format!("f:first[k={key}]")),
+                    upstream.contains(key),
+                    "the aligned output of {key}: {case}"
+                );
+            }
+        }
+    }
+
+    // Every key aligned: no list of every key is made for a step that reads key for key.
+    let mut step = reader_step("f:second", "value", "f:first", false);
+    step.partition_keys = vec![pk("a"), pk("x")];
+    let aligned = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![step],
+        }],
+    };
+    assert!(!build_provided_inputs(&aligned, &all_outputs).contains_key("f:first"));
+
+    // An upstream still running is read when it is over, never as what is recorded so far.
+    let mut step = reader_step("f:second", "value", "f:first", false);
+    step.partition_keys = vec![pk("q"), pk("a")];
+    let beside = Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![step],
+        }],
+    };
+    let running = HashSet::from(["f:first".to_string()]);
+    assert!(!build_provided_inputs_beside(&beside, &all_outputs, &running).contains_key("f:first"));
+}
+
 #[test]
 fn expand_pending_partitions_no_pending_returns_none() {
     let phase = Phase {

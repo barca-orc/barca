@@ -219,6 +219,9 @@ pub struct EngineLoop {
     /// worker and re-send the rest of its batch, so with many failures this grew with keys
     /// × batch size (#523).
     steps_dispatched: usize,
+    /// Why nothing more is dispatched: a ready step had a declared input that nothing
+    /// supplies (`work::unresolved_input`). The loop ends with it as its error.
+    unresolved_input: Option<String>,
     /// Under a capacity the server's runs share: this run's part of it.
     share: Option<Share>,
     /// Under `barca serve`: this run's claims on the asset steps its runs share.

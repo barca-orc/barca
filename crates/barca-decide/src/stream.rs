@@ -441,6 +441,9 @@ pub(crate) struct Want {
     pub(crate) input: String,
     /// The positions read.
     pub(crate) keys: Arc<Bits>,
+    /// Whether a key of the step is no key of the node: that key reads every key of it
+    /// (`dispatch::provided_from` decides the whole-result fallback for each key, #1386).
+    pub(crate) whole: bool,
 }
 
 /// What a set of steps about to run (or to be computed again) reads.
@@ -779,10 +782,12 @@ impl Streamed {
         let runs = Arc::new(runs);
         for up in inputs {
             if self.bases.contains(up) {
-                let keys = self.input_positions(probe.step_id.base_id(), up, runs.clone())?;
+                let (keys, whole) =
+                    self.input_positions(probe.step_id.base_id(), up, runs.clone())?;
                 self.needs.wants.push(Want {
                     input: up.to_string(),
                     keys,
+                    whole,
                 });
             } else {
                 self.reads.insert(up.to_string());
@@ -792,28 +797,33 @@ impl Streamed {
     }
 
     /// Keep the ordinal shortcut for shared domains; other domains use exact display ids.
+    /// Also whether one of `keys` is no key of `up`, and so reads the whole of it.
     fn input_positions(
         &mut self,
         base: &str,
         up: &str,
         keys: Arc<Bits>,
-    ) -> Result<Arc<Bits>, BarcaError> {
+    ) -> Result<(Arc<Bits>, bool), BarcaError> {
         let (Some(node), Some(input)) = (self.nodes.get(base), self.nodes.get(up)) else {
-            return Ok(keys);
+            return Ok((keys, false));
         };
         if node.keys.same_as(&input.keys) {
-            return Ok(keys);
+            return Ok((keys, false));
         }
         let total = input.len();
         let index = self.input_index(up)?;
         let mut mapped = self.positions.allocate(total)?;
+        let mut whole = false;
         for position in keys.iter() {
             let id = self.nodes[base].keys.key(position?)?.display_id(up);
-            if let Some(at) = index.position(&id)? {
-                mapped.set(at)?;
+            match index.position(&id)? {
+                Some(at) => {
+                    mapped.set(at)?;
+                }
+                None => whole = true,
             }
         }
-        Ok(Arc::new(mapped))
+        Ok((Arc::new(mapped), whole))
     }
 
     fn input_index(
@@ -1626,6 +1636,7 @@ pub(crate) async fn recompute(
     summary: &mut ExplainSummary,
     pins: &HashMap<String, crate::freshness::Pin>,
     user_pins: &barca_store::pins::Snapshot,
+    decided: &HashMap<String, String>,
 ) -> Result<(), BarcaError> {
     let gone = |oref: &&OutputRef| recover::predicted_gone(oref, layout);
     // The lost outputs of nodes held whole, in the order found, and of streamed nodes.
@@ -1651,9 +1662,10 @@ pub(crate) async fn recompute(
             recover::outputs_at(&gone_paths, all_outputs, |_| true)
         };
 
-        // Streamed nodes: the keys each step reads, and the nodes read whole. A step that
-        // finds none of the keys it reads cached is handed every cached key of the node
-        // (the fan-in of `build_provided_inputs`), unless the node has steps in the same set.
+        // Streamed nodes: the keys each step reads, and the nodes read whole. A step with a
+        // key the node does not have, or that finds none of the keys it reads cached, is
+        // handed every cached key of the node (the fan-in of `build_provided_inputs`),
+        // unless the node has steps in the same set.
         let mut found_gone: BTreeMap<String, Bits> = BTreeMap::new();
         let window = streamed.window.max(WINDOW);
         let mut whole: Vec<String> = std::mem::take(&mut needs.all_of);
@@ -1685,7 +1697,7 @@ pub(crate) async fn recompute(
                     layer_no,
                 )?;
             }
-            if !any && !needs.in_phase.contains(&want.input) {
+            if (!any || want.whole) && !needs.in_phase.contains(&want.input) {
                 whole.push(want.input);
             }
         }
@@ -1752,7 +1764,11 @@ pub(crate) async fn recompute(
             ..Needs::default()
         };
         if let Some(phase) = &again {
-            next.paths = recover::input_paths(&dispatch::build_provided_inputs(phase, all_outputs));
+            next.paths = recover::input_paths(&dispatch::build_provided_inputs_known(
+                phase,
+                all_outputs,
+                &|id| decided.contains_key(id),
+            ));
             for step in phase.streams.iter().flat_map(|s| &s.steps) {
                 for up in step.inputs.values().map(|up| base_of(up)) {
                     if streamed.is_streamed(up) && !next.in_phase.contains(up) {
@@ -1776,8 +1792,12 @@ pub(crate) async fn recompute(
             inputs.dedup();
             for up in inputs {
                 if streamed.is_streamed(&up) {
-                    let keys = streamed.input_positions(&base, &up, bits.clone())?;
-                    next.wants.push(Want { input: up, keys });
+                    let (keys, whole) = streamed.input_positions(&base, &up, bits.clone())?;
+                    next.wants.push(Want {
+                        input: up,
+                        keys,
+                        whole,
+                    });
                 } else if let Some(oref) = all_outputs.get(&up) {
                     next.paths.push(oref.path.clone());
                 }

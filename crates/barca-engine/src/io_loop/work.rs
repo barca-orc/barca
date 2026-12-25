@@ -107,3 +107,28 @@ pub(crate) fn work_of<'a>(
         trace,
     }
 }
+
+/// A declared input of `item` that nothing supplies, as (parameter, upstream id): no artifact
+/// provided when it was loaded, no list of the upstream's keys, no value of a keyed source and
+/// no output of the upstream in this coordinator. Every data input of a step is one of these
+/// by the time the step is ready, so one that is none of them is barca's mistake, and the
+/// step's function would be called without the argument (#170, #189, #331, #1386). An
+/// underscore-prefixed parameter only orders the step and is passed `None`.
+pub(crate) fn unresolved_input<'a>(
+    item: &'a Item,
+    coord: &Coordinator,
+) -> Option<(&'a str, &'a str)> {
+    let spec = &item.spec;
+    spec.upstream_inputs
+        .iter()
+        .filter(|(param, upstream)| {
+            !param.starts_with('_')
+                && !spec.dag_inputs.contains_key(*param)
+                && !spec.collected_inputs.contains_key(*param)
+                && !spec.keyed_inputs.contains_key(*param)
+                && !spec.keyed_sources.iter().any(|(p, _, _)| p == *param)
+                && coord.output_for_display(upstream).is_none()
+        })
+        .map(|(param, upstream)| (param.as_str(), upstream.as_str()))
+        .min()
+}

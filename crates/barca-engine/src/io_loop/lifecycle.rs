@@ -54,6 +54,7 @@ impl EngineLoop {
             branch_dirs: HashMap::new(),
             failures_survived: 0,
             steps_dispatched: 0,
+            unresolved_input: None,
             share,
             steps,
             reserved: HashMap::new(),

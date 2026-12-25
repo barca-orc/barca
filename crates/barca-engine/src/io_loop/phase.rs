@@ -190,6 +190,11 @@ impl EngineLoop {
         start_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            // Checked before anything is waited for: the step it names is not running, so no
+            // event would end this call.
+            if let Some(why) = self.unresolved_input.take() {
+                return Err(why);
+            }
             self.publish_executing(run.coord);
             if run.coord.is_finished() {
                 // Nothing is left to keep going: only `beside` is waited for.
