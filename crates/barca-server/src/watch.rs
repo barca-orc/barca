@@ -556,7 +556,7 @@ pub fn spawn(state: AppState) -> notify::Result<SourceWatcher> {
     let seen = concerns.clone();
     let reported = generation.clone();
     // Watching costs open descriptors on macOS, and a process started by launchd may open
-    // 256 (#1380).
+    // 256, which macOS raises to 2560 at the first file-event stream (#1380).
     if crate::watch_budget::COSTS_DESCRIPTORS
         && let Some((before, after)) = crate::watch_budget::raise_limit()
     {

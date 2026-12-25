@@ -3,7 +3,9 @@
 //! On macOS a watched directory costs descriptors: FSEvents opens one for the directory and
 //! one for each directory above it, for every watched directory on its own (measured, macOS
 //! 26: 13 for a directory 10 levels below the root, 17 at 14 levels). A process started by launchd has a
-//! limit of 256, and a few dozen followed directories of a deep project need more than that.
+//! soft limit of 256 (macOS adds 2304 to a process's soft limit, up to the hard limit, when it
+//! starts its first file-event stream), and a few hundred followed directories of a deep
+//! project need more than that; with the hard limit at 256 too, a few dozen do.
 //!
 //! What happened then (0.63.9): the watching library (notify 9.0.0) counts watched
 //! directories, not descriptors, and allows `limit / 12` of them. Past the limit
@@ -26,7 +28,8 @@ pub const COSTS_DESCRIPTORS: bool = cfg!(target_os = "macos");
 /// The soft limit the server raises its own to, when the hard limit allows. A bound, because
 /// the hard limit is usually "unlimited" on macOS, where the kernel refuses a soft limit above
 /// `kern.maxfilesperproc`, and because the limit is inherited by every worker the server
-/// starts. 8192 is 240 watched directories 14 levels deep within [`SHARE`].
+/// starts. macOS adds 2304 to it at the first file-event stream, so the process ends at 10496:
+/// about 308 watched directories 14 levels deep within [`SHARE`].
 const RAISE_TO: u64 = 8192;
 
 /// The part of the limit that watching may use: one half. The rest is for requests, the

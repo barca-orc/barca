@@ -106,11 +106,14 @@ they are; what is late is the watcher's own reload, and with it the schedule and
   is not noticed. Edits to the files behind the link are.
 - On macOS each watched directory holds one open file descriptor for itself, one for each
   directory above it and two more: 17 for a directory 14 levels below `/` (measured on
-  macOS 26). A process started by launchd may open 256 files. When `--watch` starts on
-  macOS the server raises its own soft limit to the hard limit, and to 8192 at most (the
-  hard limit is usually unlimited there), and says so:
-  `[barca] watch: open file limit raised from 256 to 8192`. The workers it starts inherit
-  that limit. A limit that is higher already is left as it is.
+  macOS 26). A process started by launchd may open 256 files (soft limit; the hard limit
+  is usually unlimited there). When `--watch` starts on macOS the server raises its own
+  soft limit to the hard limit, and to 8192 at most, and says so:
+  `[barca] watch: open file limit raised from 256 to 8192`. macOS itself then adds 2304 to
+  the soft limit of a process when it starts its first file-event stream, up to the hard
+  limit, whatever the limit was: such a server ends at 10496, and one started at 20000 at
+  22304. The workers the server starts inherit that limit (through 0.63.9 they inherited
+  2560 under `--watch`, and 256 without it).
   Watching uses at most half the limit, and no more than leaves 32 descriptors free beside
   what else is open. The directories that do not fit are not watched: the directories of
   the files the server was started with come first, then the others in the order of their
