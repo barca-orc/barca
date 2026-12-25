@@ -155,6 +155,18 @@ with `common.py` holding `from barca import asset, partitions` (with or without 
 `__all__` listing them) and a file that has `from common import *` and `@asset` functions,
 those functions are nodes; with `import barca` in `common.py`, so are functions decorated
 `@barca.asset`. Up to 0.63.6 such a file listed no nodes, so its nodes appear on upgrade.
+A walk (`barca list`, `barca plan` or `barca serve` with no file) reads such a file too
+([Discovery](/reference/discovery/)).
+
+A Barca name that the file never binds and that only star imports Barca cannot answer for
+can bind is an error (exit 2) where a node uses it, a decorator or a helper such as
+`partitions(...)`: a star import of a project module that is not read, of a module that is
+not the project's (installed or missing), or inside a block of the file whose module binds
+the name to Barca's. The error names the file, the line of the use and each such star
+import; import the name from barca in the file, below the star imports, or by name from
+the module that defines it. Up to 0.63.9 a helper taken that way was read as the module's
+own function (an asset planned without its partitions), and a file with a star import of
+an installed module beside it listed no nodes, both without a message.
 
 What the star import does to a name imported from barca depends on how `shared` binds it:
 
@@ -220,9 +232,9 @@ it on import); a directory of the package named like a barca name and holding no
 package whose `__init__.py` imports its own submodule of that name (`from .sink import
 write` with `shared/sink.py`), where the name is the submodule in Python.
 In a file with no import from barca of its own, two layouts list no nodes and print
-nothing, as up to 0.63.6: the star-imported module has `import barca.api` rather than
-`import barca` and the file decorates with `@barca.asset`; and the star import is inside a
-block of the file (`try: from common import *` / `except ImportError: pass`).
+nothing: the star-imported module has `import barca.api` rather than `import barca` and
+the file decorates with `@barca.asset`; and the star-imported module, which Barca reads,
+only may bind the name to Barca's (`if FLAG: from barca import asset`).
 A function defined
 in the pipeline file wins over a later star import of the same name when it is named as an
 input or a group member, as it does over a later import by name: the file's function is

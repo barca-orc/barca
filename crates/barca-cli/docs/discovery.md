@@ -23,9 +23,20 @@ project to anchor it.
 ## What a walk finds
 
 With no file arguments, barca walks the whole root. A directory argument walks that directory.
-A walk keeps a `.py` file only if a line starts with `from barca` or `import barca`; helper
-modules, notebooks exported to `.py` and scratch scripts are never parsed as pipelines (they
-are still read when a step imports them, for cache hashing).
+A walk keeps a `.py` file only if a line starts with `from barca` or `import barca`, or if the
+file star-imports a project module with such a line (`from common import *`, where `common.py`
+has `from barca import asset`), directly or through that module's own star imports. Such a
+file gets barca's names through the star import, so the walk reads it as it is read when
+named: its nodes are listed, or an error says why barca cannot tell what the star import
+binds (`barca docs assets`). The modules are found without importing anything, on the import
+path a step of the file would have. Helper modules, notebooks exported to `.py` and scratch
+scripts are never parsed as pipelines (they are still read when a step imports them, for
+cache hashing).
+
+A walk does not read a file with neither: one whose star imports reach only modules that are
+not the project's (installed, missing) or project modules without such a line. Its decorated
+functions are not listed and nothing is reported. Name the file on the command line, or give
+it an import line of its own.
 
 A walk skips:
 

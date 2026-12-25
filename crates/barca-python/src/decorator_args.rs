@@ -546,9 +546,12 @@ pub(crate) enum StarDoubt {
     /// The module (`file`) binds the name, and the star import is inside a block of the
     /// importing file (`if`, `try`), which may not run.
     MayNotRun { file: String },
-    /// The importing file never binds the name, and a star import that was not read is all
-    /// that can: why it was not read ([`Self::Refused`] or [`Self::SyntaxError`]).
-    OnlyFrom(Box<StarDoubt>),
+    /// The importing file never binds the name, and star imports are all that can: each one
+    /// barca cannot answer for, by the offset of its statement, in source order, with why
+    /// ([`Self::Refused`], [`Self::SyntaxError`], [`Self::Unreadable`] for a module that is
+    /// not the project's, [`Self::MayNotRun`] for one in a block whose module binds the name
+    /// to barca's).
+    OnlyFrom(Vec<(usize, StarDoubt)>),
 }
 
 /// A barca name that a later star import may have bound again
@@ -898,6 +901,7 @@ fn refusal(source: &str, body: &[ast::Stmt]) -> Option<StarRefusal> {
     let own = || {
         let bindings = top_level_bindings(body);
         let mut own: Vec<String> = exported_names()
+            .chain(["barca"])
             .filter(|name| match bindings.get(*name) {
                 Some(TopLevel::Other) => true,
                 Some(TopLevel::Maybe(_)) => own_in_blocks(body, name),
@@ -2350,45 +2354,68 @@ impl BarcaNames {
             })
             .map(|(name, (canonical, _))| (name.clone(), *canonical))
             .collect();
-        // A node decorator's name the file never binds, when star imports of project modules
-        // that were not read are all that can bind it: the function is not left out in
-        // silence (#1363). A star import of a module outside the project (`Unreadable`) may
-        // bind anything, and a file with one is read as before. So is a helper
-        // (`partitions`): the file has loaded with it read as the module's own.
-        if remember_shadowed {
+        // A barca name the file never binds, when star imports are all that can bind it and
+        // barca cannot tell what they bind: a node that uses it is not read without it in
+        // silence. A decorator (#1363): the function was left out. A helper (#1373): it was
+        // read as the module's own, and the asset planned without its partitions. The star
+        // imports that leave the doubt, in source order: one of a project module that was
+        // not read, one of a module that is not the project's (#1374: an installed or a
+        // missing one may bind anything), and one inside a block, which may not run, of a
+        // module that binds the name to barca's.
+        if remember_shadowed && !bindings.foreign_stars.is_empty() {
             let unread = unread.borrow();
             let own = own.borrow();
-            let mut not_read = bindings
+            // What the star imports that were read bind to something of their module's own,
+            // or only may bind: the name is taken for that module's, as before.
+            let read: HashSet<&str> = bindings
                 .foreign_stars
                 .iter()
-                .filter(|(_, read)| read.is_none())
-                .map(|(star, _)| Some((*star, unread.get(star)?.clone())))
-                .collect::<Option<Vec<_>>>()
-                .unwrap_or_default();
-            not_read.sort_unstable_by_key(|(star, _)| *star);
-            if let Some((star, doubt)) = not_read.into_iter().next() {
-                let read: HashSet<&str> = bindings
-                    .foreign_stars
+                .filter_map(|(_, read)| read.as_ref())
+                .flat_map(|read| {
+                    let names = read.names.iter().map(String::as_str);
+                    let maybe = read.maybe.iter().map(|(name, _)| name.as_str());
+                    names.chain(maybe)
+                })
+                .collect();
+            let mut stars: Vec<&(usize, Option<StarExports>)> =
+                bindings.foreign_stars.iter().collect();
+            stars.sort_unstable_by_key(|(star, _)| *star);
+            for (name, export) in exported_names()
+                .map(|name| (name, name))
+                .chain([("barca", "module")])
+            {
+                if imported.contains_key(name)
+                    || bindings.rebound.contains(name)
+                    || bindings.mutated_exports.contains(export)
+                    || read.contains(name)
+                    || own.contains(name)
+                {
+                    continue;
+                }
+                let doubts: Vec<(usize, StarDoubt)> = stars
                     .iter()
-                    .filter_map(|(_, read)| read.as_ref())
-                    .flat_map(|read| {
-                        let names = read.names.iter().map(String::as_str);
-                        let barca = read.barca.iter().map(|(name, _)| name.as_str());
-                        let maybe = read.maybe.iter().map(|(name, _)| name.as_str());
-                        names.chain(barca).chain(maybe)
+                    .filter_map(|(star, exports)| {
+                        let doubt = match exports {
+                            None => unread.get(star).cloned().unwrap_or(StarDoubt::Unreadable),
+                            Some(read) => {
+                                let binds =
+                                    read.barca.iter().any(|(n, e)| n == name && *e == export);
+                                (binds && !star_bindings.contains(star)).then(|| {
+                                    StarDoubt::MayNotRun {
+                                        file: read.file.clone(),
+                                    }
+                                })?
+                            }
+                        };
+                        Some((*star, doubt))
                     })
                     .collect();
-                for name in ["asset", "sensor", "task"] {
-                    if imported.contains_key(name)
-                        || bindings.rebound.contains(name)
-                        || bindings.mutated_exports.contains(name)
-                        || read.contains(name)
-                        || own.contains(name)
-                    {
-                        continue;
-                    }
-                    let doubt = StarDoubt::OnlyFrom(Box::new(doubt.clone()));
-                    shadowed.insert(name.to_string(), (name, star, doubt));
+                if let Some((star, _)) = doubts.first() {
+                    let star = *star;
+                    shadowed.insert(
+                        name.to_string(),
+                        (export, star, StarDoubt::OnlyFrom(doubts)),
+                    );
                 }
             }
         }

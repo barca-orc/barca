@@ -941,6 +941,70 @@ fn canonical_file(path: &Path, canonical_dirs: &mut HashMap<PathBuf, PathBuf>) -
         .join(name)
 }
 
+/// For each of `files` (a project file with its text), whether a star import in it reaches a
+/// project module whose source `wanted` accepts: the module it star-imports, or one that
+/// module star-imports in turn, however far. Modules are found on the import path the worker
+/// would use for the file, as a load finds them, and nothing is imported or run. A module that
+/// is not a project file (installed, missing) ends the chain.
+///
+/// A walk asks this for a file that does not mention barca ([`crate::discover`]): `from
+/// common import *` gives it barca's names when `common` has them (#1374). A project can have
+/// hundreds of such files that reach nothing of barca's (settings modules), so a file is
+/// parsed only when the lines of it that read as a star import reach such a module, and a
+/// module is answered for once for the files that share an import path.
+pub(crate) fn star_imports_reach(
+    root: &Path,
+    files: &[(PathBuf, Rc<str>)],
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<bool> {
+    let mut cones = ProjectCones::new(
+        root,
+        files
+            .iter()
+            .map(|(path, source)| (path.as_path(), source.clone())),
+    );
+    // Whether a module reaches one that is wanted, by import path and name.
+    let mut known: HashMap<(*const ImportPath, String), bool> = HashMap::new();
+    (0..files.len())
+        .map(|index| {
+            let pipeline = cones.pipeline(index);
+            let path: *const ImportPath = pipeline.modules;
+            let mut reaches = |targets: &[String]| {
+                targets.iter().any(|target| {
+                    if let Some(reaches) = known.get(&(path, target.clone())) {
+                        return *reaches;
+                    }
+                    let mut seen: std::collections::HashSet<String> = Default::default();
+                    let mut todo = vec![target.clone()];
+                    let mut found = false;
+                    while let Some(name) = todo.pop() {
+                        if !seen.insert(name.clone()) {
+                            continue;
+                        }
+                        let Some(module) = pipeline.modules.module(&name) else {
+                            continue;
+                        };
+                        if wanted(&module.source) {
+                            found = true;
+                            break;
+                        }
+                        todo.extend(module.imported_stars().iter().cloned());
+                    }
+                    if found {
+                        known.insert((path, target.clone()), true);
+                    } else {
+                        // Nothing reached from any of them is wanted.
+                        known.extend(seen.into_iter().map(|name| ((path, name), false)));
+                    }
+                    found
+                })
+            };
+            reaches(&pipeline.module.star_import_lines())
+                && reaches(pipeline.module.imported_stars())
+        })
+        .collect()
+}
+
 /// One pipeline file and the modules it can import.
 pub(crate) struct PipelineCones<'a> {
     module: Module,

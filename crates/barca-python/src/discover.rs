@@ -3,8 +3,10 @@
 //! With no scope, barca walks the project root (the cwd by the time this runs, see
 //! `config::find_root`). A scope is a list of files and directories: files are taken as given,
 //! directories are walked. A walked file is a candidate only if it mentions barca (`from barca`
-//! or `import barca`), so helper modules, notebooks and scratch scripts are never parsed as
-//! pipelines; they are still read for cache hashing (`load::build_dag_blocking`).
+//! or `import barca`), or star-imports a project module that does (`from common import *`,
+//! through that module's own star imports too), so helper modules, notebooks and scratch
+//! scripts are never parsed as pipelines; they are still read for cache hashing
+//! (`load::build_dag_blocking`).
 //!
 //! What a walk skips is controlled by `[discovery]` in barca.toml: `exclude` adds glob patterns
 //! to the built-in excludes; `include` replaces the walk with the files its patterns match
@@ -47,6 +49,17 @@ pub(crate) fn mentions_barca(source: &str) -> bool {
     })
 }
 
+/// Whether a line of the source may be a star import (`from m import *`). A line in a string
+/// counts too: the file is then parsed to see.
+fn has_star_import(source: &str) -> bool {
+    source.lines().any(|line| {
+        let l = line.trim_start();
+        l.starts_with("from ")
+            && l.rsplit_once("import")
+                .is_some_and(|(_, names)| names.trim_start().starts_with('*'))
+    })
+}
+
 /// The project's files, root-relative with `/` separators, sorted and without repeats.
 /// `scope` entries are root-relative paths (`.py` files or directories); empty means the root.
 /// Explicit `.py` files are always kept (they need not mention barca and are not filtered by
@@ -85,11 +98,35 @@ pub fn discover(
         }
     }
     walked.retain(|f| !exclude.iter().any(|pat| glob_match(pat, f)));
+    // A file that mentions barca is a candidate. So is one that does not and star-imports a
+    // project module that does, directly or through that module's own star imports: `from
+    // common import *` gives it barca's names as surely as an import of its own (#1374).
+    // Only such a file is parsed here, and only its star-imported modules are opened.
+    let mut through_star: Vec<(String, std::rc::Rc<str>)> = Vec::new();
     walked.retain(|f| {
-        std::fs::read_to_string(root.join(f))
-            .map(|src| mentions_barca(&src))
-            .unwrap_or(false)
+        let Ok(source) = std::fs::read_to_string(root.join(f)) else {
+            return false;
+        };
+        if mentions_barca(&source) {
+            return true;
+        }
+        if has_star_import(&source) {
+            through_star.push((f.clone(), source.into()));
+        }
+        false
     });
+    if !through_star.is_empty() {
+        let files: Vec<(PathBuf, std::rc::Rc<str>)> = through_star
+            .iter()
+            .map(|(f, source)| (root.join(f), source.clone()))
+            .collect();
+        let reach = crate::project_modules::star_imports_reach(root, &files, mentions_barca);
+        for ((f, _), reaches) in through_star.into_iter().zip(reach) {
+            if reaches {
+                walked.push(f);
+            }
+        }
+    }
     if walked.is_empty() && out.is_empty() {
         let where_ = if walk_all {
             "the project root".to_string()
@@ -389,5 +426,85 @@ mod tests {
                 vec!["linked.py", "p/stage.py"]
             );
         });
+    }
+    /// A file that does not mention barca is walked when a star import of a project module
+    /// reaches one that does, however far, and not otherwise (#1374).
+    #[test]
+    fn a_file_that_reaches_barca_through_a_star_import_is_walked() {
+        let star = "from common import *\n\n\n@asset\ndef own():\n    return 1\n";
+        let got = in_tree(
+            &[
+                ("common.py", B),
+                ("direct.py", star),
+                ("middle.py", "from common import *\n"),
+                ("second.py", "from middle import *\n"),
+                (
+                    "in_a_try.py",
+                    "try:\n    from common import *\nexcept ImportError:\n    pass\n",
+                ),
+                ("pkg/__init__.py", ""),
+                ("pkg/shared.py", "import barca\n"),
+                ("pkg/relative.py", "from .shared import *\n"),
+                ("pkg/absolute.py", "from pkg.shared import *\n"),
+                // Not walked: nothing reached mentions barca, or it is not a star import.
+                ("plain.py", "VALUE = 1\n"),
+                ("no_barca.py", "from plain import *\n"),
+                ("installed.py", "from os.path import *\n"),
+                ("missing.py", "from nowhere import *\n"),
+                ("by_name.py", "from common import asset\n"),
+                (
+                    "in_a_string.py",
+                    "TEXT = \"\"\"\nfrom common import *\n\"\"\"\n",
+                ),
+                ("loop_a.py", "from loop_b import *\n"),
+                ("loop_b.py", "from loop_a import *\n"),
+                ("broken.py", "from plain import *\ndef f(:\n"),
+            ],
+            |r| discover(r, &[], &DiscoveryToml::default()).unwrap(),
+        );
+        assert_eq!(
+            got,
+            vec![
+                "common.py",
+                "direct.py",
+                "in_a_try.py",
+                "middle.py",
+                "pkg/absolute.py",
+                "pkg/relative.py",
+                "pkg/shared.py",
+                "second.py",
+            ]
+        );
+    }
+
+    /// `include` and `exclude` apply to such a file as to any other, and a directory scope
+    /// walks it.
+    #[test]
+    fn a_file_walked_through_a_star_import_follows_the_patterns() {
+        let files = [
+            ("common.py", B),
+            ("jobs/__init__.py", ""),
+            ("jobs/a.py", "from common import *\n"),
+            ("scratch/__init__.py", ""),
+            ("scratch/b.py", "from common import *\n"),
+        ];
+        let cfg = DiscoveryToml {
+            include: None,
+            exclude: Some(vec!["scratch/**".into()]),
+        };
+        let got = in_tree(&files, |r| discover(r, &[], &cfg).unwrap());
+        assert_eq!(got, vec!["common.py", "jobs/a.py"]);
+        let got = in_tree(&files, |r| {
+            discover(r, &["scratch".into()], &DiscoveryToml::default()).unwrap()
+        });
+        assert_eq!(got, vec!["scratch/b.py"]);
+    }
+
+    #[test]
+    fn star_import_lines() {
+        assert!(has_star_import("import os\nfrom m import *\n"));
+        assert!(has_star_import("    from .m import*  # noqa\n"));
+        assert!(!has_star_import("from m import a, b\nx = a * b\n"));
+        assert!(!has_star_import("import m\n"));
     }
 }

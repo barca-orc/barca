@@ -181,8 +181,48 @@ impl Module {
         )
     }
 
+    /// The targets of the lines of the source that read as a star import (`from m import
+    /// *`), resolved as [`Module::imported_stars`] resolves them, without parsing: a superset
+    /// of those, since such a line may sit in a string. For a walk, which asks this of every
+    /// file with such a line and parses only the ones it may matter for
+    /// ([`crate::project_modules::star_imports_reach`]).
+    pub(crate) fn star_import_lines(&self) -> Vec<String> {
+        let mut modules = BTreeSet::new();
+        for line in self.source.lines() {
+            let Some(rest) = line.trim_start().strip_prefix("from ") else {
+                continue;
+            };
+            let Some((written, names)) = rest.rsplit_once("import") else {
+                continue;
+            };
+            if !names.trim_start().starts_with('*') {
+                continue;
+            }
+            let written = written.trim();
+            let name = written.trim_start_matches('.');
+            let level = written.len() - name.len();
+            let name = name.trim_start();
+            let module = match level {
+                0 => name.to_string(),
+                _ => match self
+                    .package
+                    .as_deref()
+                    .and_then(|package| package_ancestor(package, level - 1))
+                {
+                    Some(base) if name.is_empty() => base,
+                    Some(base) => format!("{base}.{name}"),
+                    None => name.to_string(),
+                },
+            };
+            if module != "barca" {
+                modules.insert(module);
+            }
+        }
+        modules.into_iter().collect()
+    }
+
     /// Every literal star-import target, including module-level control-flow blocks.
-    fn imported_stars(&self) -> &[String] {
+    pub(crate) fn imported_stars(&self) -> &[String] {
         self.imported_stars.get_or_init(|| {
             struct Stars<'p> {
                 package: Option<&'p str>,

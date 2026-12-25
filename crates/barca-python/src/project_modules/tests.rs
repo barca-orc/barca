@@ -1053,3 +1053,42 @@ fn a_package_shadowing_a_pipeline_files_own_name_is_walked_by_file() {
     assert_eq!(assert_same_as_by_file(&project, &["c.py", "a.py"]), None);
     assert!(assert_same_as_by_file(&project, &["c.py"]).is_some());
 }
+
+/// Whether a file's star imports reach a module that mentions barca: through the modules
+/// the file's own import path finds, any number of star imports deep, and never through a
+/// module that is not a project file (#1374).
+#[test]
+fn star_imports_reach_a_module_through_other_star_imports() {
+    let project = Project::new(&[
+        ("common.py", "from barca import asset\n"),
+        ("middle.py", "from common import *\n"),
+        ("plain.py", "VALUE = 1\n"),
+        ("jobs/common.py", "VALUE = 2\n"),
+        ("pkg/__init__.py", ""),
+        ("pkg/shared.py", "import barca\n"),
+        ("loop_a.py", "from loop_b import *\n"),
+        ("loop_b.py", "from loop_a import *\n"),
+    ]);
+    let reach = |rel: &str, source: &str| {
+        let files = [(project.root.join(rel), Rc::from(source))];
+        star_imports_reach(&project.root, &files, |source| source.contains("barca"))[0]
+    };
+    assert!(reach("a.py", "from common import *\n"));
+    assert!(reach("a.py", "from middle import *\n"));
+    assert!(reach("a.py", "if X:\n    from middle import *\n"));
+    assert!(reach("pkg/a.py", "from .shared import *\n"));
+    assert!(reach("pkg/a.py", "from pkg.shared import *\n"));
+    assert!(!reach("a.py", "from plain import *\n"));
+    assert!(!reach(
+        "a.py",
+        "from os.path import *\nfrom nowhere import *\n"
+    ));
+    assert!(!reach("a.py", "from common import asset\nimport middle\n"));
+    assert!(!reach("loop_a.py", "from loop_b import *\n"));
+    assert!(!reach("a.py", "from plain import *\ndef f(:\n"));
+    // A sibling shadows the root's module of that name, as in the worker, for the modules
+    // the file reaches too.
+    assert!(!reach("jobs/a.py", "from common import *\n"));
+    assert!(!reach("jobs/a.py", "from middle import *\n"));
+    assert!(reach("jobs/a.py", "from pkg.shared import *\n"));
+}

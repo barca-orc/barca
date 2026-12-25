@@ -4695,8 +4695,14 @@ name as barca's: a node decorator, a helper in its arguments, a decorator stacke
 a `group(...)` declaration, `parallel()` in a node's body. So does a name the
 module only may bind (inside a block, by a `global` in a function, as a submodule of the
 package) and a star import inside a block of the file whose module binds the name: the error
-also names the module's line or the submodule's file. This changes discovery and argument
-validation, with no new flags or JSON keys.
+also names the module's line or the submodule's file. A barca name used that way which the
+file never binds is the same error when star imports barca cannot answer for are all that
+can bind it: one of a project module that is not read, one of a module that is not the
+project's (installed or missing), one inside a block whose module binds the name to barca's.
+A walk reads a file with no `from barca` or `import barca` line when its star imports reach a
+project module that has one, so its nodes, or this error, are reported for a whole-project
+command as for a named file. This changes discovery and argument validation, with no new
+flags or JSON keys.
 
 ### plan (experimental)
 
