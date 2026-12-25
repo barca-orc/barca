@@ -242,6 +242,66 @@ def test_a_small_change_uploads_only_its_changed_pages_and_restore_rebuilds_them
     assert (root / ".barca" / "metadata.db").read_bytes() == before
 
 
+def test_a_store_backup_without_its_sidecar_restores_only_as_a_whole_copy(project):
+    """#1383: the database is uploaded before its sidecar, so an upload killed between the two
+    leaves a backup the store lists with no digest. A whole copy is a whole database and
+    restores after the usual check; changed pages cannot be rebuilt without the sidecar that
+    names their base, and a whole copy that is not a whole database fails the check."""
+    import shutil
+    import sqlite3
+
+    root, store = project
+    ok(cli(root, store, "get", "numbers", "--json"))
+    db = sqlite3.connect(root / ".barca" / "metadata.db")
+    db.execute("CREATE TABLE IF NOT EXISTS ballast (b BLOB)")
+    db.executemany("INSERT INTO ballast VALUES (?)", [(os.urandom(64 * 1024),)] * 64)
+    db.commit()
+    db.close()
+    (root / "pipeline.py").write_text(PIPELINE.replace("[3, 4]", "[3, 5]"))
+    ok(cli(root, store, "get", "numbers", "--json"))
+    (root / "pipeline.py").write_text(PIPELINE.replace("[3, 4]", "[3, 6]"))
+    ok(cli(root, store, "get", "numbers", "--json"))
+    backups_dir = store / "default" / "state" / "backups"
+    # Only the store's copies are left: three runs, the newest kept as changed pages.
+    shutil.rmtree(root / ".barca" / "backups")
+    pages, whole = ok(cli(root, store, "state", "backups", "--json"))["backups"][:2]
+    assert pages["base"] == whole["name"] and whole["base"] is None, (pages, whole)
+    assert (backups_dir / whole["name"]).is_file()
+    database = root / ".barca" / "metadata.db"
+
+    def listed(name: str) -> dict:
+        backups = ok(cli(root, store, "state", "backups", "--json"))["backups"]
+        return next(b for b in backups if b["name"] == name)
+
+    def refused(name: str, why: str) -> None:
+        before = database.read_bytes()
+        answer = error(cli(root, store, "state", "restore", "--from", name, "--json"), 2)
+        assert why in answer["error"] and "Nothing was changed" in answer["error"], answer
+        assert database.read_bytes() == before
+
+    # Changed pages whose sidecar never arrived.
+    (backups_dir / (pages["name"][: -len(".db")] + ".json")).unlink()
+    entry = listed(pages["name"])
+    assert (entry["digest"], entry["rows"], entry["base"]) == (None, None, None), entry
+    refused(pages["name"], "changed pages without a sidecar naming their base")
+
+    # A whole copy whose sidecar never arrived: the database of its run, the second.
+    (backups_dir / (whole["name"][: -len(".db")] + ".json")).unlink()
+    entry = listed(whole["name"])
+    assert (entry["where"], entry["digest"], entry["rows"]) == ("store", None, None), entry
+    proc = cli(root, store, "state", "restore", "--from", whole["name"], "--json")
+    restored = ok(proc)
+    assert (restored["restored"], restored["from"]) == (whole["name"], "store")
+    assert (restored["rows"], restored["run_id"]) == (None, None), restored
+    assert ok(cli(root, store, "history", "--json"))["total"] == 2
+
+    # The same object cut short is not a whole SQLite file.
+    copy = backups_dir / whole["name"]
+    with copy.open("r+b") as f:
+        f.truncate(copy.stat().st_size // 2)
+    refused(whole["name"], "is not a database barca can use")
+
+
 def test_with_no_backup_restore_is_a_usage_error(project):
     root, store = project
     assert error(cli(root, store, "state", "restore", "--json"), 2)["kind"] == "usage"
