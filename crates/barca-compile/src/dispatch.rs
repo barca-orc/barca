@@ -360,6 +360,7 @@ pub fn expand_pending_partitions_filtered(
                 partition_range: None,
                 partition_keys: pks,
                 ranged_inputs: step.ranged_inputs.clone(),
+                collected_inputs: step.collected_inputs.clone(),
                 keyed: step_keyed,
             });
         }
@@ -397,6 +398,7 @@ pub fn expand_pending_partitions_filtered(
                     partition_range: None,
                     partition_keys: chunk,
                     ranged_inputs: step.ranged_inputs.clone(),
+                    collected_inputs: step.collected_inputs.clone(),
                     keyed: step.keyed.clone(),
                 }]);
             }
@@ -531,13 +533,17 @@ pub fn provided_from<R: OutputReader>(
                 format!("[{}]", step.step_id.partition.suffix())
             };
 
-            for upstream_id in step.inputs.values() {
+            for (upstream_id, collected) in step.reads() {
                 // Direct base match.
                 if provide_single(&mut provided, outputs, upstream_id)? {
                     continue;
                 }
+                // A `collect()` reads every key of its upstream, also when the step has the
+                // same keys: no key of its own is looked for, which handed each key its own
+                // key's value in place of the list (#1411).
                 // Partition-aligned match (old-style: step_id has partition suffix).
-                if !suffix.is_empty()
+                if !collected
+                    && !suffix.is_empty()
                     && provide_single(&mut provided, outputs, &format!("{upstream_id}{suffix}"))?
                 {
                     continue;
@@ -548,7 +554,7 @@ pub fn provided_from<R: OutputReader>(
                 // whole result below, also when another key of its chunk is aligned. The keys
                 // are cut into chunks by pool size, so deciding by chunk left such a key
                 // with no input at all whenever its chunk held an aligned key (#1386).
-                if !step.partition_keys.is_empty() {
+                if !collected && !step.partition_keys.is_empty() {
                     let mut every_key_aligned = true;
                     for pk in &step.partition_keys {
                         let aligned = format!("{upstream_id}[{}]", pk.suffix());
@@ -559,9 +565,9 @@ pub fn provided_from<R: OutputReader>(
                         continue;
                     }
                 }
-                // The upstream's whole result: a `collect()` fan-in (upstream partitioned,
-                // consumer not), or a key the upstream does not have. Gather all
-                // partition-suffixed outputs for this base id.
+                // The upstream's whole result: a `collect()` fan-in, whatever the consumer's
+                // keys, or a key the upstream does not have. Gather all partition-suffixed
+                // outputs for this base id.
                 if in_phase.contains(upstream_id.as_str()) || running.contains(upstream_id) {
                     continue;
                 }

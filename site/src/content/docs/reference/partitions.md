@@ -106,6 +106,39 @@ def summary(all_sales: list[dict]) -> dict:
 - `collect(upstream)` inside `inputs=` aggregates all partitions of `upstream` into one list,
   sorted by key as text (`a`, `b`, `c`; `10` before `9`), whatever order the keys were declared
   or computed in.
+- The reader's own partitions do not change what `collect(upstream)` is. An unpartitioned
+  reader, a reader on another dimension, a reader with other keys and a reader with the very
+  keys of `upstream` are each called with the same list:
+  `@asset(inputs={"all_sales": collect(sales)}, partitions={"region": partitions(["emea", "amer", "apac"])})`
+  calls every region with every region's sales. To read a key's own value name the upstream
+  without `collect`, `inputs={"mine": sales}`; both may be given for one upstream
+  (`inputs={"mine": sales, "all_sales": collect(sales)}`), and a reader that takes its keys
+  with `partitions_from(sales)` still receives its own key's value as `sales` beside the
+  list. With `batch=` a `collect` is that list, once per call, and not a dict of the call's
+  keys.
+  - Every key of `upstream` is part of the run hash of every key that collects it: a change
+    of one key of `upstream`, `--refresh 'sales[region=emea]'`, or a key added or removed
+    re-runs every key of the reader. `--dry-run` and `barca status` say so before the run.
+  - **Up to 0.63.9 a reader partitioned on the dimensions of `upstream` was called with its
+    own key's value instead** (`a:97` where the list is `[97, 98, 99]`), for every key that
+    `upstream` has; with `batch=` the argument was a dict of the call's keys; and its run
+    hash covered that one key, so a change of another key left it cached (#1411). Every
+    key of a partitioned step that collects a step with its own dimensions is computed
+    again, once, by the first run after the upgrade (also a key the upstream lacks, which
+    already received the list): its results from earlier releases are not served. A step
+    that meant the key's own value reads it with a plain input, `inputs={"mine": sales}`.
+  - Cost: each key of the reader loads every value of `upstream` and hashes every key of it,
+    so a reader of N keys that collects N keys reads N x N values. With values of a few
+    bytes on 8 workers, a cold run of 1,000 keys took 28 s where the same pipeline reading
+    key for key took 1.3 s, 3,000 keys took 217 s, and 10,000 keys had computed 1,507 of
+    them after 8 minutes, where key for key takes 10 s (a machine under load; `--dry-run`
+    took 1.5 s at 1,000 keys and 15 s at 3,000). Past a few thousand keys, compute what the
+    keys share once, in an unpartitioned asset that collects (`summary = collect(sales)`),
+    and give it to the partitioned reader as an ordinary input
+    (`inputs={"summary": summary}`), which every key receives whole.
+  - `--partition` on such a reader needs every key of `upstream`, as for any target that
+    reads a fan-in ("Selecting keys" below): cached, or computed with `--with-upstream`, or
+    the command is a usage error that counts the steps it would run.
 - A partitioned asset in an *unpartitioned* asset's `inputs=` without `collect()`, for example
   `@asset(inputs={"all_sales": sales})`, is a usage error (exit 2) naming both fixes:
   `collect(sales)` for one list of every partition, or `partitions_from(sales)` to run once per

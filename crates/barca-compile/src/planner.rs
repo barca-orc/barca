@@ -103,12 +103,37 @@ pub struct StreamStep {
     /// The inputs (by parameter) the step's reader reads from a remote store by range, so
     /// their artifacts need not be fetched whole first (`barca_model::ir::LazyInput::ranged`).
     pub ranged_inputs: Arc<[String]>,
+    /// The inputs (by parameter) written `collect(upstream)`: read whole, as the list of
+    /// every key's value of the upstream, whatever the step's own keys are. An input not
+    /// named here reads its own key of an upstream that has it (#1411: `inputs` alone does
+    /// not say which, and a step partitioned like what it collects was handed its own key).
+    pub collected_inputs: Arc<[String]>,
     /// Keyed `partitions_from` sources (`barca_model::keyed`): the dict sources the keys were
     /// expanded from, and whether this step is itself a source a `partitions_from` reads.
     pub keyed: barca_model::keyed::StepKeyed,
 }
 
 impl StreamStep {
+    /// Whether the input `param` is a `collect()` ([`Self::collected_inputs`]).
+    pub fn collects(&self, param: &str) -> bool {
+        self.collected_inputs.iter().any(|p| p == param)
+    }
+
+    /// Each input's upstream id, with whether the step reads it whole ([`Self::collects`]).
+    /// An upstream read both ways (`inputs={"own": up, "all": collect(up)}`) is there twice.
+    pub fn reads(&self) -> impl Iterator<Item = (&String, bool)> {
+        self.inputs
+            .iter()
+            .map(|(param, up)| (up, self.collects(param)))
+    }
+
+    /// Whether a `collect()` of the step reads `upstream` (a base id).
+    pub fn collects_from(&self, upstream: &str) -> bool {
+        self.inputs
+            .iter()
+            .any(|(param, up)| up == upstream && self.collects(param))
+    }
+
     /// Known key count without expanding an ordinal static chunk. Unpartitioned and
     /// unresolved source steps have no keys yet; their work-unit weight is at least one.
     pub fn partition_count(&self) -> usize {
@@ -136,6 +161,7 @@ impl StreamStep {
             partition_range: None,
             partition_keys: keys,
             ranged_inputs: self.ranged_inputs.clone(),
+            collected_inputs: self.collected_inputs.clone(),
             keyed: self.keyed.clone(),
         }
     }
@@ -786,6 +812,9 @@ fn chain_to_steps(
         let weight = node.decl.weight;
         let retry_backoff_seconds = node.decl.retry_backoff_seconds;
         let invoke = Arc::new(node.invoke.clone());
+        let mut collected: Vec<String> = node.resolved_collected.keys().cloned().collect();
+        collected.sort();
+        let collected_inputs: Arc<[String]> = collected.into();
         let ranged_inputs: Arc<[String]> = node
             .lazy_inputs
             .iter()
@@ -842,6 +871,7 @@ fn chain_to_steps(
                 partition_range: ranges.then_some(0..count),
                 partition_keys: pks,
                 ranged_inputs,
+                collected_inputs: collected_inputs.clone(),
                 keyed: keyed.clone(),
             });
         } else if !derived_partitions.is_empty() {
@@ -861,6 +891,7 @@ fn chain_to_steps(
                 partition_range: None,
                 partition_keys: Vec::new(),
                 ranged_inputs,
+                collected_inputs: collected_inputs.clone(),
                 keyed: keyed.clone(),
             });
         } else {
@@ -880,6 +911,7 @@ fn chain_to_steps(
                 partition_range: None,
                 partition_keys: Vec::new(),
                 ranged_inputs,
+                collected_inputs: collected_inputs.clone(),
                 keyed: keyed.clone(),
             });
         }

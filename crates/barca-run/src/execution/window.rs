@@ -392,6 +392,7 @@ mod tests {
             partition_range: None,
             partition_keys: keys,
             ranged_inputs: Default::default(),
+            collected_inputs: Default::default(),
             keyed: Default::default(),
         }
     }
