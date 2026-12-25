@@ -8,6 +8,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+## 0.64.1 (2026-12-25)
+
 ### Features
 
 - **`barca.resolutions` in `barca sql`: two runs compared by the result every step and partition key read, cached or computed (#1387, experimental).** `barca history RUN_ID --keys` (0.64.0) lists what each step and key of one run resolved to; comparing two runs, for example two versions of the code, took writing each to a file and joining the files. The table has those lines as rows: the run's `run_id`, then `node_id`, `node`, `partition`, `status` (`computed`, `cached`, `failed`, `skipped`, `unknown`), `run_hash`, `artifact`, `format`, `size_bytes`, `content_hash`, `computed_by`, `computed_at` and `exact`, with the values `history --keys --json` prints. `barca sql "select node_id, b.artifact, a.artifact from barca.resolutions b join barca.resolutions a using (node_id) where b.run_id = '<run id>' and a.run_id = '<run id>' and a.run_hash is distinct from b.run_hash"` lists the steps and keys where two runs read different results, which a join of `barca.materializations` by run id cannot do (a run that took a key from the cache wrote no row for it).
