@@ -17,6 +17,7 @@ import os
 import signal
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -626,3 +627,58 @@ def test_the_wait_names_the_run_that_took_the_results_over(team, tmp_path):
     result = json.loads(y_out)
     assert computed(result) == set(), result
     assert result["final_output"] == first["final_output"]
+
+
+def test_a_run_that_takes_the_results_over_late_has_the_whole_limit_for_its_upload(team, tmp_path):
+    """#1371. W holds `noisy` and uploads nothing; Y1 and Y2 wait for it with a
+    `transfer_timeout` of 10 s. 7 s into the wait W is killed and Y1 takes `noisy` over
+    before Y2 looks again (Y2 is stopped meanwhile); Y1's upload then takes 6 s. Y2 had 3 s
+    of its limit left, gave up at 10 s and computed `noisy`, and Y1, its upload superseded,
+    computed it too. The takeover restarts Y2's limit: neither computes anything."""
+    first = left_pending(team, "noisy")
+    hold, hold_y1 = tmp_path / "hold", tmp_path / "hold-y1"
+    hold.mkdir()
+    hold_y1.mkdir()
+    w, w_run = holder(team, hold, "base", {"noisy"})
+    command = ("get", "noisy", "-o", "value", "--json")
+    y1 = y2 = None
+    try:
+        y1 = Started(team, "y1", *command, hold=hold_y1, BARCA_TRANSFER_TIMEOUT="10")
+        y2 = Started(team, "y2", *command, BARCA_TRANSFER_TIMEOUT="10")
+        for y in (y1, y2):
+            wait_until(
+                lambda y=y: f"held by run {w_run}" in y.stderr, "Y to wait for W", proc=y.proc
+            )
+        began = time.monotonic()
+        time.sleep(7)
+        y1.proc.send_signal(signal.SIGSTOP)
+        y2.proc.send_signal(signal.SIGSTOP)
+        w.proc.send_signal(signal.SIGKILL)
+        w.proc.wait(timeout=30)
+        # Y1 takes the result over; Y2 does not see the moment nobody held it.
+        y1.proc.send_signal(signal.SIGCONT)
+        wait_until((hold_y1 / "put.started").exists, "Y1 to start the upload", proc=y1.proc)
+        assert upload_rows(team.a)["noisy"] != w_run
+        y2.proc.send_signal(signal.SIGCONT)
+        # Past the 10 s the first holder's limit ran to, and inside the 10 s after the takeover.
+        time.sleep(max(0.0, began + 13 - time.monotonic()))
+        waited = y2.stderr
+        (hold_y1 / "release").write_text("")
+        results = [y1.finish(), y2.finish()]
+    finally:
+        (hold / "release").write_text("")
+        (hold_y1 / "release").write_text("")
+        for started in (w, y1, y2):
+            if started is not None and started.proc.poll() is None:
+                started.proc.send_signal(signal.SIGCONT)
+                started.proc.kill()
+    assert "no longer waiting for" not in waited, waited
+    for y, (code, out) in zip((y1, y2), results, strict=True):
+        assert code == 0, y.stderr
+        assert "no longer waiting for" not in y.stderr, y.stderr
+        assert "was computed again by another run" not in y.stderr, y.stderr
+        result = json.loads(out)
+        assert computed(result) == set(), result
+        assert result["final_output"] == first["final_output"]
+    assert "noisy" not in upload_rows(team.a)
+    assert unsynced(team.a) == []

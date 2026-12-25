@@ -7,8 +7,11 @@ milliseconds) does not start it again: checkpoints reach the store during the ru
 backup at the end sends the pages that changed since. Up to 0.57 every such commit restarted
 the copy at page one.
 
-Whatever is killed and whenever, a backup the store lists with a sidecar restores to the
-database as it was at one moment: every row of one commit or none of it.
+Whatever is killed and whenever, a backup the store lists either restores to the database as
+it was at one moment (every row of one commit or none of it) or is refused with nothing
+changed. A whole copy restores with or without its sidecar: the copy is renamed into the store
+before the sidecar is, so a kill between the two (#1383) leaves a whole database that has no
+digest to compare. Changed pages without their sidecar are refused.
 """
 
 import json
@@ -132,31 +135,44 @@ def store_backups(store: Path) -> list[Path]:
     return sorted(p for p in backups.glob("*") if p.suffix in (".db", ".pages"))
 
 
+def backup_helpers(store: Path) -> list[str]:
+    """The `barca._state backup` helpers still writing to `store`."""
+    listed = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, check=True)
+    return [
+        line for line in listed.stdout.splitlines() if "barca._state" in line and str(store) in line
+    ]
+
+
 def restore_each(root: Path, store: Path, tmp_path: Path) -> list[dict]:
     """Restore every backup the store lists, from the store alone, on another machine (a
-    directory with the project's files and none of its `.barca/`). Each one with a sidecar
-    must be of one moment; one without (its upload was killed before the sidecar) must be
-    refused. Returns the counts of the restored ones, newest first."""
+    directory with the project's files and none of its `.barca/`). Each must either restore to
+    a database of one moment or be refused with the database there untouched. Which, for one
+    listed without a sidecar (its upload was killed before the sidecar): a whole copy restores,
+    changed pages are refused. Returns the counts of the restored ones, newest first."""
     other = tmp_path / f"other-{time.monotonic_ns()}"
     other.mkdir()
     for name in ("pipeline.py", "barca.toml"):
         shutil.copy(root / name, other / name)
     env = environment(store)
+    database = other / ".barca" / "metadata.db"
     listed = barca(other, "state", "backups", "--json", env=env, timeout=QUICK)
     assert listed.returncode == 0, listed.stderr
     restored = []
     for entry in json.loads(listed.stdout)["backups"]:
         assert entry["where"] == "store", entry
+        whole = (store / "default" / "state" / "backups" / entry["name"]).is_file()
+        before = database.read_bytes() if database.exists() else None
         done = barca(
             other, "state", "restore", "--from", entry["name"], "--json", env=env, timeout=RUN
         )
-        if entry["digest"] is None:
+        if entry["digest"] is None and not whole:
             assert done.returncode == 2, (entry, done.stderr)
             assert "Nothing was changed" in done.stderr, done.stderr
+            assert (database.read_bytes() if database.exists() else None) == before, entry
             continue
         assert done.returncode == 0, (entry, done.stderr)
         assert json.loads(done.stdout)["from"] == "store"
-        restored.append(of_one_moment(other / ".barca" / "metadata.db"))
+        restored.append(of_one_moment(database))
     shutil.rmtree(other)
     return restored
 
@@ -251,13 +267,17 @@ def test_a_backup_killed_at_any_point_leaves_only_backups_that_restore(machine, 
         try:
             wait_until(reached, f"the backup to be {point}", interval=0.0005, proc=proc)
         finally:
-            # The run, its workers and the backup helper, all at once: nothing cleans up.
+            # The run and what shares its process group, all at once: nothing cleans up.
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             proc.wait(timeout=QUICK)
     assert proc.returncode == -signal.SIGKILL
+    # The backup helper has a process group of its own and ends itself when the coordinator
+    # is gone (`barca._lifeline`), wherever it was: between the database and its sidecar, say.
+    # Nothing writes to the store after that, so what is listed is what is restored.
+    wait_until(lambda: not backup_helpers(store), "the backup helper to exit", timeout=QUICK)
     restore_each(root, store, tmp_path)
 
     # Exercise both possible interruptions before ownership is fully published, even if
