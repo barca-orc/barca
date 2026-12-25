@@ -485,6 +485,8 @@ impl TakePending<'_> {
         let mut waited = false;
         // The wait ended without the results (`wait_for_held`): the run does not wait again.
         let mut gave_up = false;
+        // What the waits of this command have seen: one limit for all of them.
+        let mut seen = HeldWait::default();
         loop {
             // Only what the run uploads before its steps. The answer still says, from the
             // same transaction, which results another live run holds, whatever they are.
@@ -523,7 +525,8 @@ impl TakePending<'_> {
                 settled.extend(waiting.iter().map(|(p, _)| p.store_path.clone()));
                 #[cfg(test)]
                 self.stop_at("waiting").await;
-                if wait_for_held(cfg, self.cancel, &waiting, first.ledger.is_some()).await? {
+                let ledger = first.ledger.is_some();
+                if wait_for_held(cfg, self.cancel, &waiting, ledger, &mut seen).await? {
                     continue;
                 }
                 gave_up = true;
@@ -569,7 +572,8 @@ const HELD_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 /// everything each of the runs that hold them holds.
 #[derive(Default)]
 struct HeldLook {
-    awaited: std::collections::HashSet<String>,
+    /// The awaited results still held, each with the run that holds it.
+    awaited: std::collections::HashMap<String, String>,
     /// By holding run, the store locations it holds: its queue, the awaited ones included.
     theirs: std::collections::HashMap<String, std::collections::HashSet<String>>,
 }
@@ -582,7 +586,7 @@ impl HeldLook {
         let mut look = Self::default();
         for (p, run) in all {
             if wanted.contains(p.store_path.as_str()) {
-                look.awaited.insert(p.store_path.clone());
+                look.awaited.insert(p.store_path.clone(), run.clone());
                 look.theirs.entry(run.clone()).or_default();
             }
         }
@@ -601,15 +605,62 @@ impl HeldLook {
     /// Nothing else is: a result a run that holds none of them settled or took, a result a
     /// holding run added (a step it computed), or another run now holding the awaited ones
     /// (#1364). Each of those restarted the limit, so a machine on which other runs came and
-    /// went kept a command waiting for a run that uploaded nothing.
+    /// went kept a command waiting for a run that uploaded nothing. A new holder is not
+    /// progress, but restarts the limit once for each result ([`HeldWait::restarts`]).
     fn is_progress_since(&self, before: &Self) -> bool {
-        before.awaited.iter().any(|at| !self.awaited.contains(at))
+        before
+            .awaited
+            .keys()
+            .any(|at| !self.awaited.contains_key(at))
             || self.theirs.iter().any(|(run, held)| {
                 before
                     .theirs
                     .get(run)
                     .is_some_and(|had| had.iter().any(|at| !held.contains(at)))
             })
+    }
+}
+
+/// What the waits of one command ([`wait_for_held`]) have seen, so that they share one limit:
+/// a wait that ends because nothing awaited is held is followed by another when a third run
+/// claimed a result before this one did.
+#[derive(Default)]
+struct HeldWait {
+    /// The look before this one, of this wait or of the one before it.
+    before: Option<HeldLook>,
+    /// The run each awaited result was last seen held by.
+    holder: std::collections::HashMap<String, String>,
+    /// The awaited results whose change of holder has restarted the limit.
+    taken_over: std::collections::HashSet<String>,
+    /// How long there had been nothing that restarts the limit when the last wait ended.
+    idle: std::time::Duration,
+}
+
+impl HeldWait {
+    /// Whether the look `now` restarts the limit of the wait: it shows progress
+    /// ([`HeldLook::is_progress_since`]), an awaited result is seen held for the first time,
+    /// or one is held by another run than at the last look and that has not restarted the
+    /// limit before (#1371).
+    ///
+    /// The run that takes a result over starts its upload from nothing, and the upload has
+    /// `transfer_timeout` to itself: with what was left of the first holder's limit the
+    /// command gave up and computed the result while that upload was in flight. Once for
+    /// each result, so that runs taking results over from each other cannot keep a command
+    /// waiting without end (#1364): from the second change on, only progress restarts it.
+    fn restarts(&mut self, now: HeldLook) -> bool {
+        let mut restarts = self
+            .before
+            .as_ref()
+            .is_some_and(|before| now.is_progress_since(before));
+        for (at, run) in &now.awaited {
+            match self.holder.insert(at.clone(), run.clone()) {
+                None => restarts = true,
+                Some(had) if had != *run => restarts |= self.taken_over.insert(at.clone()),
+                Some(_) => {}
+            }
+        }
+        self.before = Some(now);
+        restarts
     }
 }
 
@@ -620,15 +671,18 @@ impl HeldLook {
 ///
 /// The holding run uploads in the order it queued them, and these may be behind the rest of
 /// what it holds: the wait can last as long as that run's whole backlog, and the lines say
-/// how many results that run still holds. It gives up, with a warning, when there was no
-/// progress towards them ([`HeldLook::is_progress_since`]) for `transfer_timeout`, the limit
-/// of one upload attempt: the run then goes on, and with a server (`ledger`) computes again
-/// what the ledger does not have. Returns false then.
+/// how many results that run still holds. It gives up, with a warning, when nothing restarted
+/// the limit ([`HeldWait::restarts`]: progress towards them, or the first time another run
+/// takes one over) for `transfer_timeout`, the limit of one upload attempt: the run then goes
+/// on, and with a server (`ledger`) computes again what the ledger does not have. Returns
+/// false then. `seen` is the command's, for all its waits: the limit goes on from one wait to
+/// the next, less the time between them.
 async fn wait_for_held(
     cfg: &barca_model::config::ResolvedConfig,
     cancel: &CancellationToken,
     waiting: &[(barca_db::pending_uploads::PendingUpload, String)],
     ledger: bool,
+    seen: &mut HeldWait,
 ) -> Result<bool, BarcaError> {
     use barca_db::pending_uploads::{PendingUpload, held};
     let db_path = &cfg.db_path;
@@ -682,7 +736,10 @@ async fn wait_for_held(
     });
     let limit = std::time::Duration::from_secs(cfg.transfer_timeout_secs);
     let mut progressed = std::time::Instant::now();
-    let mut before = HeldLook::of(&all, &wanted);
+    if !seen.restarts(HeldLook::of(&all, &wanted)) {
+        // A later wait of the command that nothing restarts: the limit goes on.
+        progressed = progressed.checked_sub(seen.idle).unwrap_or(progressed);
+    }
     loop {
         tokio::select! {
             biased;
@@ -695,16 +752,17 @@ async fn wait_for_held(
             .filter(|(p, _)| wanted.contains(p.store_path.as_str()))
             .collect();
         if still.is_empty() {
+            // Uploaded, or given back: the next claim says which, and a wait that follows
+            // (another run claimed them first) goes on with what is left of the limit.
+            seen.idle = progressed.elapsed();
             return Ok(true);
         }
         // The line names the run that holds them now (another run took them over when the
-        // first holder died) and what it has left; only progress restarts the limit.
+        // first holder died) and what it has left.
         *left.lock().unwrap() = describe(&still, &all);
-        let now = HeldLook::of(&all, &wanted);
-        if now.is_progress_since(&before) {
+        if seen.restarts(HeldLook::of(&all, &wanted)) {
             progressed = std::time::Instant::now();
         }
-        before = now;
         if progressed.elapsed() >= limit {
             barca_model::run_line!(
                 Always,
@@ -1496,7 +1554,8 @@ mod runtime_tests {
             ("x1", "u"),
             ("x2", "u")
         ]));
-        // or another run holds them now (`h` died and `t` took all it held; `u` took them).
+        // or another run holds them now (`h` died and `t` took all it held; `u` took them):
+        // that restarts the limit once, by another rule (`HeldWait::restarts`, below).
         assert!(!progress(&[
             ("q1", "t"),
             ("q2", "t"),
@@ -1511,6 +1570,98 @@ mod runtime_tests {
             ("x1", "u"),
             ("x2", "u")
         ]));
+    }
+
+    /// #1371: a run that takes an awaited result over restarts the limit of the wait, once
+    /// for each result. Nothing here reads a clock: the limit restarts exactly when
+    /// `HeldWait::restarts` says so.
+    #[test]
+    fn a_change_of_holder_restarts_the_limit_of_the_wait_once_for_each_result() {
+        let wanted: std::collections::HashSet<&str> = ["w1", "w2"].into();
+        let look = |held: &[(&str, &str)]| {
+            let all: Vec<_> = held
+                .iter()
+                .map(|(at, run)| (in_flight(at, run), run.to_string()))
+                .collect();
+            HeldLook::of(&all, &wanted)
+        };
+        let mut seen = HeldWait::default();
+        // The first look starts the limit; the same again does not restart it.
+        let by_h = [("w1", "h"), ("w2", "h"), ("x1", "u")];
+        assert!(seen.restarts(look(&by_h)));
+        assert!(!seen.restarts(look(&by_h)));
+        // `h` died and `t` took both: once, however many results changed hands.
+        let by_t = [("w1", "t"), ("w2", "t"), ("x1", "u")];
+        assert!(seen.restarts(look(&by_t)));
+        assert!(!seen.restarts(look(&by_t)));
+        // Runs that take them over from each other after that do not restart it: `t` died
+        // and `v` took both, then `h2`, then `t` again.
+        for run in ["v", "h2", "t", "v"] {
+            assert!(
+                !seen.restarts(look(&[("w1", run), ("w2", run), ("x1", "u")])),
+                "the holder changed to {run}"
+            );
+        }
+        // Nor does a run that holds none of them, whatever it settles or takes.
+        assert!(!seen.restarts(look(&[("w1", "v"), ("w2", "v")])));
+        assert!(!seen.restarts(look(&[("w1", "v"), ("w2", "v"), ("x7", "z")])));
+        // Progress still does: the holder settles one of them.
+        assert!(seen.restarts(look(&[("w2", "v")])));
+        assert!(!seen.restarts(look(&[("w2", "v")])));
+
+        // Each result has its own one restart: `w1` changes hands, then `w2`, then both again.
+        let mut seen = HeldWait::default();
+        assert!(seen.restarts(look(&[("w1", "h"), ("w2", "h")])));
+        assert!(seen.restarts(look(&[("w1", "t"), ("w2", "h")])));
+        assert!(seen.restarts(look(&[("w1", "t"), ("w2", "t")])));
+        assert!(!seen.restarts(look(&[("w1", "v"), ("w2", "v")])));
+
+        // Between two waits of one command (the first ended when `h` died and nothing was
+        // held, and `t` claimed the result before this command did): the same rule, so the
+        // second such run finds the limit where the first left it.
+        let wanted: std::collections::HashSet<&str> = ["w1"].into();
+        let look = |run: &str| HeldLook::of(&[(in_flight("w1", run), run.to_string())], &wanted);
+        let mut seen = HeldWait::default();
+        assert!(seen.restarts(look("h")));
+        assert!(seen.restarts(look("t")));
+        assert!(!seen.restarts(look("v")));
+    }
+
+    /// #1371: the limit is the command's, not one wait's. Run `h` holds the awaited result
+    /// and settles nothing; a wait that follows another, with the result held by a run that
+    /// already had its restart, has only what the first left of `transfer_timeout`.
+    #[tokio::test]
+    async fn a_later_wait_of_the_command_goes_on_with_what_is_left_of_the_limit() {
+        use barca_db::pending_uploads as uploads;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = project(dir.path()).await;
+        cfg.transfer_timeout_secs = 3600;
+        let db_path = cfg.db_path.clone();
+        alive(&db_path, "h").await;
+        let awaited = in_flight("w", "h");
+        uploads::record(&db_path, std::slice::from_ref(&awaited))
+            .await
+            .unwrap();
+        let waiting = [(awaited, "h".to_string())];
+        let cancel = CancellationToken::new();
+        // The earlier waits saw `h` hold it after another run, and nothing for the whole
+        // limit when the last of them ended.
+        let wanted: std::collections::HashSet<&str> = ["w"].into();
+        let mut seen = HeldWait::default();
+        for run in ["t", "h"] {
+            seen.restarts(HeldLook::of(
+                &[(in_flight("w", run), run.to_string())],
+                &wanted,
+            ));
+        }
+        seen.idle = std::time::Duration::from_secs(3600);
+        // An hour's limit, and the wait gives up at its first look.
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            wait_for_held(&cfg, &cancel, &waiting, true, &mut seen),
+        )
+        .await;
+        assert!(!waited.expect("the limit started again").unwrap());
     }
 
     /// #1364: run `h` holds the awaited result and uploads nothing, while run `u` records
@@ -1547,7 +1698,7 @@ mod runtime_tests {
         let cancel = CancellationToken::new();
         let waited = tokio::time::timeout(
             std::time::Duration::from_secs(6),
-            wait_for_held(&cfg, &cancel, &waiting, true),
+            wait_for_held(&cfg, &cancel, &waiting, true, &mut HeldWait::default()),
         )
         .await;
         other_run.abort();
