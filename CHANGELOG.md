@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **A cancelled run of `barca serve` keeps a step for a run that had no capacity to start it (#654).** Runs of one server compute a matching asset step once, and a cancelled run goes on with the steps another run is waiting for (0.64.0). A run counted as waiting only once it could have started the step itself: it looked for another run's claim as it leased the step to a worker. So with `barca serve --capacity 1`, a first run computing `shared` and a second run that needs `shared` too, the second run stood in the line for the capacity; cancelling the first run stopped `shared`, and the second run executed it again from the start. The same held for a run whose own capacity was full or whose workers were all busy. A run now waits for another run's step from the moment the step is next in its queue, before it asks for capacity or a worker: the cancelled run finishes the step, the waiting run takes it as `cached`, and the function runs once. A run waiting this way is no longer listed in `capacity.waiting` of `barca queue --server --json`, starts no worker for the wait, and the next step in its queue takes its turn. Not covered, as before: a run that has not reached the step when the owner is cancelled (still planning, or computing something upstream of it) computes it again, and so does the run waiting for a step stopped in `parallel()`. One case of the fixed one is left and was not reproduced: a run that had the step next in its queue before the other run started it, and has waited for capacity since, looks again only when the capacity changes. `barca docs serve-ops`, "Runs share the steps they have in common".
+
 ## 0.64.1 (2026-12-25)
 
 ### Features

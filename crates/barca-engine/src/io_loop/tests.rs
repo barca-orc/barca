@@ -1122,3 +1122,129 @@ async fn a_cancelled_run_nobody_waits_for_returns_at_once() {
     assert!(seen.lock().unwrap().retired.is_empty());
     pool.shutdown().await;
 }
+
+/// A host whose runs share steps and a capacity that admits nothing: another run holds the
+/// steps of `elsewhere` (display ids), and the host keeps what the pool asks of it.
+#[derive(Debug)]
+struct BusyHost {
+    elsewhere: std::collections::HashSet<String>,
+    changed: tokio::sync::watch::Sender<u64>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl crate::run_host::RunHost for BusyHost {
+    fn server_owned(&self) -> bool {
+        true
+    }
+    fn shared_capacity(&self) -> Option<crate::run_host::SharedBudget> {
+        Some(crate::run_host::SharedBudget {
+            total: 1,
+            source: "test",
+            memory: None,
+        })
+    }
+    fn capacity_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.changed.subscribe())
+    }
+    fn weight_of(&self, weight: u32) -> u32 {
+        weight
+    }
+    fn capacity_in_use(&self) -> u32 {
+        1
+    }
+    fn try_acquire(
+        &self,
+        _run_id: &str,
+        _release: crate::run_host::Load,
+        node: &str,
+        _want: crate::run_host::Load,
+    ) -> crate::run_host::Admit {
+        self.asked.lock().unwrap().push(format!("capacity {node}"));
+        crate::run_host::Admit::Refused { ask_again: None }
+    }
+    fn withdraw(&self, _run_id: &str) {}
+    fn release_capacity(&self, _run_id: &str, _load: crate::run_host::Load) {}
+    fn force_capacity(&self, _run_id: &str, _load: crate::run_host::Load) {}
+    fn leave_capacity(&self, _run_id: &str) {}
+    fn shares_steps(&self) -> bool {
+        true
+    }
+    fn claim_step(
+        &self,
+        _run_id: &str,
+        key: &crate::run_host::StepKey,
+    ) -> crate::run_host::StepClaim {
+        self.asked.lock().unwrap().push(format!("claim {}", key.0));
+        crate::run_host::StepClaim::Mine
+    }
+    fn step_elsewhere(
+        &self,
+        _run_id: &str,
+        key: &crate::run_host::StepKey,
+    ) -> Option<(String, crate::run_host::Settled)> {
+        self.elsewhere
+            .contains(&key.0)
+            .then(|| ("other".to_string(), Box::pin(std::future::pending()) as _))
+    }
+    fn finish_step(
+        &self,
+        _run_id: &str,
+        _key: &crate::run_host::StepKey,
+        _artifact: serde_json::Value,
+    ) {
+    }
+    fn release_step(&self, _run_id: &str, _key: &crate::run_host::StepKey) {}
+    fn leave_steps(&self, _run_id: &str) {}
+}
+
+/// #654: a step another run of the server is executing waits for that run as soon as it is at
+/// the head of this run's queue. It does not first wait for the shared capacity, which here
+/// admits nothing, nor for a worker, of which this run has none: a run that could not start
+/// the step would otherwise not be among its waiters, and the run executing it, cancelled,
+/// would stop it. The step behind it is the head then, and asks for the capacity.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_step_another_run_executes_is_waited_for_before_it_has_capacity_or_a_worker() {
+    let host = Arc::new(BusyHost {
+        elsewhere: ["p.py:a".to_string()].into(),
+        changed: tokio::sync::watch::channel(0).0,
+        asked: Default::default(),
+    });
+    let mut config = test_config("await-head", 1);
+    config.host = host.clone();
+    let (mut pool, seen) = loop_of(config, 0);
+    let mut coord = Coordinator::new();
+    let cost = CostModel::new();
+    let mut ids = Vec::new();
+    for step in ["a", "b"] {
+        let mut spec = test_spec(step);
+        spec.run_hash = Some(format!("hash-{step}"));
+        ids.push(coord.add_item(
+            barca_model::StepId::unpartitioned(format!("p.py:{step}")),
+            spec,
+            vec![],
+        ));
+    }
+
+    pool.assign_ready(&mut coord, &cost, &CancellationToken::new());
+    let steps = pool.steps.as_ref().expect("the host shares steps");
+    assert_eq!(
+        steps.awaiting.keys().copied().collect::<Vec<_>>(),
+        [ids[0]],
+        "a waits for the run executing it"
+    );
+    assert_eq!(
+        *host.asked.lock().unwrap(),
+        ["capacity p.py:b"],
+        "a asked for no capacity and was not claimed; b, this run's own, is in the line"
+    );
+    assert_eq!(coord.ready_count(), 1, "b is still ready");
+    assert_eq!(seen.lock().unwrap().started, 0, "no worker started for a");
+
+    // The other run finished it: a cache hit here, which took no capacity either.
+    let artifact = serde_json::to_value(crate::coordinator::tests_artifact("")).unwrap();
+    assert!(pool.settle(&mut coord, ids[0], Some(artifact), &mut None));
+    assert_eq!(pool.take_from_other_runs(), ["p.py:a"]);
+    assert_eq!(*host.asked.lock().unwrap(), ["capacity p.py:b"]);
+    pool.shutdown().await;
+}

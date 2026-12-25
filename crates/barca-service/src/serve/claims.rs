@@ -4,7 +4,10 @@
 //! included, and the same run hash) compute it once. A run claims an asset step when it leases
 //! it to a worker; another run that reaches the same step while the claim is held waits for the
 //! claim instead of executing it, and takes the owner's result as a cache hit when the owner
-//! finishes it. Tasks, sensors and `parallel()` branches are never shared: each invocation of a
+//! finishes it. It reaches the step when the step is at the head of its ready queue
+//! ([`SharedSteps::elsewhere`]), not when it has the capacity and a worker to lease it: a
+//! wait needs neither, and a run that waited for them first was not among the step's waiters
+//! when its owner was cancelled. Tasks, sensors and `parallel()` branches are never shared: each invocation of a
 //! task is its own work, and a branch belongs to the step that called `parallel()`.
 //!
 //! A run that was already going when the owner finished the step, and reaches it afterwards,
@@ -150,6 +153,28 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// Another run's claim on `key`, for `run_id` which started at `since`: the claim that
+    /// run holds now, or the result it finished the step with after `since`.
+    fn of_another(&self, run_id: &str, key: &StepKey, since: u64) -> Option<Claim> {
+        match self.held.get(key) {
+            Some(held) if held.owner != run_id => {
+                return Some(Claim::Theirs {
+                    owner: held.owner.clone(),
+                    result: held.result.subscribe(),
+                });
+            }
+            Some(_) => return None,
+            None => {}
+        }
+        let done = self.finished.get(key)?;
+        (done.owner != run_id && done.at > since).then(|| Claim::Theirs {
+            owner: done.owner.clone(),
+            result: watch::channel(Some(done.artifact.clone())).1,
+        })
+    }
+}
+
 #[derive(Debug)]
 struct Finished {
     owner: String,
@@ -227,24 +252,11 @@ impl SharedSteps {
     /// that run's, already settled with its result.
     pub(crate) fn claim(&self, run_id: &str, key: &StepKey, since: u64) -> Claim {
         let mut inner = self.inner.lock().unwrap();
-        match inner.held.get(key) {
-            Some(held) if held.owner != run_id => {
-                return Claim::Theirs {
-                    owner: held.owner.clone(),
-                    result: held.result.subscribe(),
-                };
-            }
-            Some(_) => return Claim::Mine,
-            None => {}
+        if let Some(theirs) = inner.of_another(run_id, key, since) {
+            return theirs;
         }
-        if let Some(done) = inner.finished.get(key)
-            && done.owner != run_id
-            && done.at > since
-        {
-            return Claim::Theirs {
-                owner: done.owner.clone(),
-                result: watch::channel(Some(done.artifact.clone())).1,
-            };
+        if inner.held.contains_key(key) {
+            return Claim::Mine;
         }
         inner.held.insert(
             key.clone(),
@@ -255,6 +267,15 @@ impl SharedSteps {
             },
         );
         Claim::Mine
+    }
+
+    /// What [`Self::claim`] would answer when `key` is another run's (held by it now, or
+    /// finished by it after `since`), and `None` when the step would be `run_id`'s own.
+    /// Nothing is claimed: for a step `run_id` has ready and cannot lease yet (it waits for
+    /// capacity or for a worker), which waits for the other run from here, so that run, if it
+    /// is cancelled, keeps the step going for it ([`Self::wanted`]).
+    pub(crate) fn elsewhere(&self, run_id: &str, key: &StepKey, since: u64) -> Option<Claim> {
+        self.inner.lock().unwrap().of_another(run_id, key, since)
     }
 
     /// A worker of `run_id` reported `key` finished with `artifact`. The claim stays held, with
@@ -725,5 +746,37 @@ mod tests {
         assert_eq!(settled(w).await, None);
         assert!(steps.is_empty());
         assert!(matches!(steps.claim("b", &key("p.py:w"), 0), Claim::Mine));
+    }
+
+    /// A run that has a step ready and cannot lease it asks without claiming: another run's
+    /// claim is waited for, and counts as a wait for the owner; a step nobody holds stays
+    /// unclaimed, and a step of its own is not another run's.
+    #[tokio::test]
+    async fn a_step_is_waited_for_without_being_claimed() {
+        let steps = SharedSteps::new();
+        assert!(steps.elsewhere("b", &key("p.py:x"), 0).is_none());
+        assert!(steps.is_empty(), "asking claims nothing");
+        steps.claim("a", &key("p.py:x"), 0);
+        assert!(steps.elsewhere("a", &key("p.py:x"), 0).is_none());
+        assert!(!steps.wanted("a", &key("p.py:x")));
+        let Some(Claim::Theirs { owner, result }) = steps.elsewhere("b", &key("p.py:x"), 0) else {
+            panic!("b should wait on a");
+        };
+        assert_eq!(owner, "a");
+        assert!(
+            steps.wanted("a", &key("p.py:x")),
+            "a cancelled a keeps it for b"
+        );
+        steps.finish("a", &key("p.py:x"), serde_json::json!(1));
+        steps.recorded("a", &key("p.py:x"));
+        assert_eq!(settled(result).await, Some(serde_json::json!(1)));
+        // Finished since b started: b takes it; a run that started after looks in the cache.
+        let since = steps.now();
+        assert!(matches!(
+            steps.elsewhere("b", &key("p.py:x"), 0),
+            Some(Claim::Theirs { .. })
+        ));
+        assert!(steps.elsewhere("c", &key("p.py:x"), since).is_none());
+        assert!(steps.is_empty());
     }
 }

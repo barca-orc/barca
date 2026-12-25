@@ -167,7 +167,7 @@ def steps(server: Serve, run_id: str) -> dict[str, dict]:
     return {s["id"]: s for s in outcome["steps"]}
 
 
-def waits_for(server: Serve, step: str, owner: str, runs: int = 1) -> None:
+def waits_for(server: Serve, step: str, owner: str, runs: int = 1, timeout: float = 120) -> None:
     """Wait until `runs` runs wait for `step`, which run `owner` is computing.
 
     The server's trace (`BARCA_TRACE_TIMING`) says it once for each run, after the wait is
@@ -177,7 +177,7 @@ def waits_for(server: Serve, step: str, owner: str, runs: int = 1) -> None:
     wait_until(
         lambda: server.stderr.count(line) >= runs,
         f"{runs} run(s) to wait for {step} of run {owner}",
-        timeout=120,
+        timeout=timeout,
     )
 
 
@@ -275,6 +275,38 @@ def test_a_step_another_run_waits_for_survives_its_owners_cancellation(project, 
     keeps(server, first)
     status, live = server.request("GET", f"/runs/{first}")
     assert status == 200 and live["run"]["status"] == "running", live
+    release(project, "shared")
+
+    owner = server.finished(first)
+    assert owner["run"]["status"] == "cancelled", owner
+    assert rows(owner) == {"pipeline.py:shared": "success"}, owner
+    reported = steps(server, second)
+    assert reported["pipeline.py:shared"]["status"] == "cached", reported
+    assert reported["pipeline.py:below"]["status"] == "ran", reported
+    assert calls(project) == ["shared"], "computed once, by the cancelled run"
+
+
+def test_a_step_survives_its_owners_cancellation_for_a_run_that_had_no_capacity_for_it(
+    project, serve
+):
+    """A run that reached the step but could not start it counts among its waiters.
+
+    The server's runs share a capacity of 1, which the first run's step holds. The second run
+    has the same step ready and nothing to start it with. It used to stand in the line for the
+    capacity and look for another run's claim only once admitted, so it was not waiting for the
+    step when the first run was cancelled: the step was stopped, and the second run executed
+    it again from the start. It now waits for the first run's step as soon as it reaches it,
+    and is not in the line for the capacity, of which the wait takes none.
+    """
+    server = serve("--no-schedule", "--max-runs", "4", "--capacity", "1", env=TRACED)
+    first = submit(server, "get", "shared")
+    wait_until(lambda: calls(project) == ["shared"], "the first run to start shared")
+    second = submit(server, "get", "below")
+    waits_for(server, "shared", first, timeout=30)
+    capacity = server.get("/queue")["capacity"]
+    assert (capacity["in_use"], capacity["waiting"]) == (1, []), capacity
+    cancel(server, first)
+    keeps(server, first)
     release(project, "shared")
 
     owner = server.finished(first)
