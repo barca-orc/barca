@@ -144,6 +144,9 @@ pool_size = 4
 # The most the memory estimates of a run's steps running at once may add up to
 # (experimental). Default: off. BARCA_MEMORY_BUDGET wins over it.
 memory_budget = "12GB"
+# What a step with no memory estimate reserves of a memory budget (experimental).
+# Default: off, it reserves nothing. BARCA_MEMORY_DEFAULT wins over it.
+memory_default = "2GB"
 
 [telemetry]
 # The Datadog site traces go to: where the web UI's "View trace" links open. DD_SITE wins over
@@ -180,6 +183,7 @@ endpoint_url = "https://<account-id>.r2.cloudflarestorage.com"
 | `[server].drain_timeout` | 30 | Seconds `barca serve` waits for runs in flight once stopped with SIGTERM or SIGINT, before it puts them back at the head of its run queue (they start again after the restart) and exits 0. `0` requeues at once; a second signal cancels them instead. `--drain-timeout` overrides it. |
 | `[execution].process_memory_budget` | 2 GB | Soft process RSS threshold for releasing worker caches and spilling completed coordinator outputs. Accepts a byte count, a size such as `512MiB`, or `off`. |
 | `[execution].memory_budget` | off | Experimental. The most the memory estimates of a run's steps running at once may add up to: `"12GB"`, `"500MB"`, `"12GiB"` (KB/MB/GB/TB decimal, KiB/MiB/GiB/TiB binary), a number of bytes, or `"off"`; a percentage or anything else exits 2. An estimate is a recent peak from the node's earlier runs; a step with none reserves nothing, one above the budget runs alone. `BARCA_MEMORY_BUDGET` overrides it. See [Memory: estimates and a budget](/reference/assets/#memory-estimates-and-a-budget). |
+| `[execution].memory_default` | off | Experimental. What a step with no memory estimate (a new step) reserves of a memory budget, the run's or its server's, in the grammar of `memory_budget`. Off: such a step reserves nothing. A step with an estimate is counted at the estimate; a default above the budget runs such steps one at a time. Does nothing without a memory budget. `BARCA_MEMORY_DEFAULT` overrides it. See [A step that has never been measured](/reference/assets/#a-step-that-has-never-been-measured-memory_default). |
 | `[execution].pool_size` | the cores, or the capacity when smaller | How many worker processes a run starts at most; a whole number of at least 1. Without it a run starts no more workers than its capacity (every step weighs at least 1). `BARCA_POOL_SIZE` overrides it. `barca plan` (`pool_source`) and `barca doctor` say which applied. |
 | `[cache].pack_small` | `true` | Experimental, new in 0.57 and on by default from 0.59 (`false` in 0.57 and 0.58). `true`: `barca gc`, and the check after a command once an asset has 1,000 of them, packs the small (at most 16 KiB) JSON and pickle results of a partitioned asset's keys into pack files under `artifacts/<asset>/packs/`. `false` keeps one file per result; results already packed stay readable either way. With an artifact store (`[remote].uri`; from 0.60), it packs this machine's confirmed local copies while the store keeps one object per result. Never applies to an environment with a server (`[server].url`) and no artifact store configured. 0.57 and 0.58 read a packed result; a barca older than 0.57 computes packed results again, so set `false` before the first `barca gc` in a project that may go back to one. `BARCA_CACHE_PACK_SMALL` overrides it. See [Disk Use](/reference/disk/#small-results-are-packed). |
 | `[cache].metadata_max_size` | 10% of `max_size`, at most 1 GiB | Experimental. The metadata database's share of `[cache].max_size`, trimmed back to 80% of it when past it; the values of `max_size`. `"off"`: no share, never trimmed for its size, all of it counted in `max_size`. `BARCA_CACHE_METADATA_MAX_SIZE` overrides it. See [Disk Use](/reference/disk/#the-metadata-database). |
@@ -285,6 +289,7 @@ Variables that override `barca.toml`:
 | `BARCA_CAPACITY` | `[execution].capacity` | Experimental. A whole number of at least 1; anything else exits 2. |
 | `BARCA_PROCESS_MEMORY_BUDGET` | `[execution].process_memory_budget` | Same values. An invalid value exits 2. |
 | `BARCA_MEMORY_BUDGET` | `[execution].memory_budget` | Experimental. Same values; an invalid one exits 2. |
+| `BARCA_MEMORY_DEFAULT` | `[execution].memory_default` | Experimental. Same values; an invalid one exits 2. |
 | `BARCA_SERVER_MEMORY_BUDGET` | `[server].memory_budget` | Experimental. Same values; an invalid one exits 2. |
 | `BARCA_SERVER_AUTH` | `[server].auth` | Experimental. `off` (default) or `token`; overridden by `serve --auth`; anything else exits 2. See [Server Mode](/reference/server-mode/). |
 | `BARCA_SERVER_RECONNECT` | none | Experimental. Seconds a `--server` client following a run (and `logs -f --server`) waits for a restarting server to come back (default 60; `0` gives up at once). Not a number of seconds exits 2. |

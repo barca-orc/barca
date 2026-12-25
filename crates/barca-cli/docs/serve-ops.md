@@ -671,7 +671,9 @@ memory_budget = "24GB"   # the container's limit, less headroom for what is not 
 ```
 
 The same line, order and wake-ups as the weights: a run whose step waits for memory asks again
-when another run's step ends. A step with no estimate reserves nothing; one estimated above the
+when another run's step ends. A step with no estimate reserves nothing, or `[execution]
+memory_default` when that is set (`barca docs assets`, "A step that has never been measured");
+one estimated above the
 budget counts as all of it and runs once no step holding memory runs. Each run's own
 `[execution] memory_budget`, when set, still applies to the run. The budget is a sum of
 estimates from earlier peaks: steps that are larger this time, or memory that is not a step's
@@ -685,7 +687,7 @@ the weight each run holds, and the steps waiting in admission order with their r
 `waiting_seconds` and `origin` (`requested`, or `scheduled` for a tick's run and for a run queued last); `null` without a server capacity.
 With a memory budget it also has `memory_budget`, `memory_budget_source` and `memory_in_use`
 (the sum of the estimates admitted, not a measurement), each run's `memory_bytes`, and each
-waiting step's `memory_bytes` (its estimate, `null` when it has none) and `waiting_for`:
+waiting step's `memory_bytes` (its estimate, or the `memory_default` it reserves; `null` when it has neither) and `waiting_for`:
 `weight`, `memory`, or `turn` (it fits and waits for a step ahead of it). `waiting_for` is set
 without a memory budget too. `GET
 /health` has `queue.capacity: {total, in_use, waiting}`. The web UI's Runs page shows `weight 3

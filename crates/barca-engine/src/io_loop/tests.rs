@@ -558,6 +558,116 @@ async fn a_step_larger_than_the_budget_runs_alone() {
     pool.shutdown().await;
 }
 
+// What a step with no estimate reserves (`[execution] memory_default`, #1152).
+
+/// [`pool_with_memory`], where a step with no estimate reserves `default`.
+fn pool_with_default(name: &str, n: usize, budget: u64, default: u64) -> EngineLoop {
+    let mut config = test_config(name, n);
+    config.memory_budget = Some(budget);
+    config.memory_default = default;
+    loop_of(config, n).0
+}
+
+/// Budget 10, a default of 4, three workers: beside a step measured at 6, one step with no
+/// estimate fits (6 + 4) and the next waits, where without the default both run beside it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_step_with_no_estimate_reserves_the_default() {
+    let cost = memory_costs(&[("a", Some(6)), ("n1", None), ("n2", None)]);
+    let cancel = CancellationToken::new();
+
+    let mut pool = pool_with_memory("default-off", 3, 10);
+    let mut coord = Coordinator::new();
+    for name in ["a", "n1", "n2"] {
+        add_plain(&mut coord, name);
+    }
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(
+        leased(&pool, &coord),
+        ["p.py:a", "p.py:n1", "p.py:n2"],
+        "without a default a step with no estimate reserves nothing"
+    );
+    assert_eq!(pool.memory_against(10), (6, 0));
+    pool.shutdown().await;
+
+    let mut pool = pool_with_default("default-on", 3, 10, 4);
+    let mut coord = Coordinator::new();
+    for name in ["a", "n1", "n2"] {
+        add_plain(&mut coord, name);
+    }
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(leased(&pool, &coord), ["p.py:a", "p.py:n1"], "n2 waits");
+    assert_eq!(pool.memory_against(10), (10, 0));
+    finish(&mut pool, &mut coord, "p.py:a");
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(leased(&pool, &coord), ["p.py:n1", "p.py:n2"]);
+    assert_eq!(pool.memory_against(10), (8, 0));
+    pool.shutdown().await;
+}
+
+/// A recorded peak replaces the default, whichever is larger: a step measured at 1 beside
+/// two with no estimate (default 4, budget 9) all fit, 1 + 4 + 4.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_measured_step_is_counted_at_its_estimate_not_the_default() {
+    let mut pool = pool_with_default("default-measured", 3, 9, 4);
+    let mut coord = Coordinator::new();
+    let cost = memory_costs(&[("small", Some(1)), ("n1", None), ("n2", None)]);
+    for name in ["small", "n1", "n2"] {
+        add_plain(&mut coord, name);
+    }
+    let cancel = CancellationToken::new();
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(leased(&pool, &coord), ["p.py:n1", "p.py:n2", "p.py:small"]);
+    assert_eq!(pool.memory_against(9), (9, 0));
+    pool.shutdown().await;
+}
+
+/// A default above the whole budget counts as the budget: steps with no estimate run one at
+/// a time, rather than never.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_default_larger_than_the_budget_runs_unmeasured_steps_alone() {
+    let mut pool = pool_with_default("default-alone", 2, 10, 25);
+    let mut coord = Coordinator::new();
+    let cost = memory_costs(&[("n1", None), ("n2", None)]);
+    for name in ["n1", "n2"] {
+        add_plain(&mut coord, name);
+    }
+    let cancel = CancellationToken::new();
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(leased(&pool, &coord), ["p.py:n1"]);
+    finish(&mut pool, &mut coord, "p.py:n1");
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(leased(&pool, &coord), ["p.py:n2"]);
+    pool.shutdown().await;
+}
+
+/// A sensor that is not counted against the capacity reserves nothing, default or not: it is
+/// a poll, not a load.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_uncounted_sensor_reserves_no_default() {
+    let mut pool = pool_with_default("default-sensor", 2, 10, 25);
+    let mut coord = Coordinator::new();
+    let mut cost = CostModel::new();
+    for name in ["s1", "s2"] {
+        cost.observe(&format!("p.py:{name}"), 5.0, 5.0, None);
+        let mut spec = test_spec(name);
+        spec.set_weight(0);
+        coord.add_item(
+            barca_model::StepId::unpartitioned(format!("p.py:{name}")),
+            spec,
+            vec![],
+        );
+    }
+    let cancel = CancellationToken::new();
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(leased(&pool, &coord), ["p.py:s1", "p.py:s2"]);
+    assert_eq!(pool.memory_against(10), (0, 0));
+    pool.shutdown().await;
+}
+
 /// The last ready steps of a large phase go one to a worker (#1253). Sized on what is left
 /// alone, 19 steps of 50 ms were a trivial workload packed into two pulls: one worker ran ten
 /// of them in turn, half a second, while the rest of the pool had nothing to do.

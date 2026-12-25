@@ -184,7 +184,8 @@ impl EngineLoop {
                 *left = left.saturating_sub(w);
             }
             if let Some((budget, (active, parked))) = memory.as_mut() {
-                let need = super::leases::item_memory(coord, cost, head);
+                let need =
+                    super::leases::item_memory(coord, cost, head, self.config.memory_default);
                 // The head was admitted, so its worker always starts.
                 if batches > 0 && !crate::coordinator::memory_fits(*active, *parked, need, *budget)
                 {

@@ -75,6 +75,20 @@ impl Run {
         memory: Option<u64>,
         python: &Path,
     ) -> Run {
+        Self::start_with(capacity, name, origin, weight, memory, 0, python)
+    }
+
+    /// [`Self::start_with_memory`], in a run where a step with no estimate reserves
+    /// `memory_default` bytes (`[execution] memory_default`, #1152).
+    fn start_with(
+        capacity: &Arc<SharedCapacity>,
+        name: &str,
+        origin: Origin,
+        weight: u32,
+        memory: Option<u64>,
+        memory_default: u64,
+        python: &Path,
+    ) -> Run {
         let source = format!(
             "from barca import asset\n\n@asset(weight={weight})\ndef step():\n    return 1\n"
         );
@@ -111,6 +125,7 @@ impl Run {
             sensor_pool: 1,
             capacity: capacity.total() as usize,
             memory_budget: None,
+            memory_default,
             host: Arc::new(ServeHost::new(
                 Some(capacity.clone()),
                 Arc::new(SharedSteps::new()),
@@ -495,6 +510,49 @@ async fn a_step_waiting_for_memory_takes_it_when_it_comes_back() {
     );
     assert_eq!(held_memory(&capacity, &s.id), 6);
     assert!(waiting(&capacity).is_empty());
+    s.stop().await;
+}
+
+/// The same budget, A holding 8, and two runs whose step has no recorded peak. Without
+/// `[execution] memory_default` the step reserves nothing and starts beside A. With a default
+/// of 6 it waits for memory as a step estimated at 6 does, and takes it when A's comes back.
+#[tokio::test(start_paused = true)]
+async fn a_step_with_no_estimate_waits_for_the_default_it_reserves() {
+    let dir = tempfile::tempdir().unwrap();
+    let python = idle_python(dir.path());
+    let capacity = with_memory_budget(4, 10);
+    assert!(
+        capacity
+            .release_and_try_acquire("A", Default::default(), "a", load(1, 8), Origin::Requested)
+            .admitted()
+    );
+    let free = Run::start(&capacity, "F", Requested, 1, &python);
+    assert!(
+        holds_within(&capacity, &free.id, 1, Duration::from_secs(1)).await,
+        "a step with no estimate and no default is held back: {:?}",
+        capacity.snapshot()
+    );
+    assert_eq!(held_memory(&capacity, &free.id), 0);
+
+    let s = Run::start_with(&capacity, "S", Requested, 1, None, 6, &python);
+    settle().await;
+    let line = capacity.snapshot().waiting;
+    assert_eq!(line.len(), 1, "{:?}", capacity.snapshot());
+    assert_eq!(line[0].run_id, s.id);
+    assert_eq!(line[0].memory_bytes, Some(6));
+    assert_eq!(line[0].waiting_for, super::capacity::CapacityWait::Memory);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    settle().await;
+    assert_eq!(held_memory(&capacity, &s.id), 0);
+
+    capacity.release_load("A", load(1, 8));
+    assert!(
+        holds_within(&capacity, &s.id, 1, Duration::from_secs(1)).await,
+        "memory came back and S's default fits, but S still waits: {:?}",
+        capacity.snapshot()
+    );
+    assert_eq!(held_memory(&capacity, &s.id), 6);
+    free.stop().await;
     s.stop().await;
 }
 

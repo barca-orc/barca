@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Features
+
+- **`[execution] memory_default`: what a step that has never been measured reserves of a memory budget (#1152, experimental).** Under a memory budget (0.52.0) a step with no recorded peak reserves nothing, so new steps start beside steps that already fill the budget. `[execution] memory_default = "2GB"` (or `BARCA_MEMORY_DEFAULT`, which wins) makes such a step reserve that size instead, against the run's `[execution] memory_budget` and a server's `[server] memory_budget` alike. Off unless set, and nothing changes without it or without a budget. A step with an estimate is counted at the estimate, below the default or above it; a default above the budget runs steps with no estimate one at a time; a sensor that is not counted against the capacity still reserves nothing. A waiting step says `[barca] mem_a waits for memory: no estimate, the default 6 GB, 6 GB of the 10 GB memory budget in use`. `barca get --dry-run --json` has `memory_default` beside `memory_budget`, and `steps[].memory` of a step that would reserve it is `{"bytes": ..., "observations": 0, "source": "default"}` (a new `source` value; `observations` was at least 1 before). `barca docs assets`, "A step that has never been measured".
+
 ## 0.64.1 (2026-12-25)
 
 ### Features
