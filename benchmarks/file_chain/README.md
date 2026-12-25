@@ -22,7 +22,30 @@ than it changes wall time. 0.63.7: 5 runs each; after #1346: 10 runs each.
 | 1000 | 32 s (one run) | | 406 ± 37 ms | 387 ms |
 | 2000 | | | 1.6 ± 0.4 s | 860 ms |
 
-Not covered by this layout: the walk is shared only by files in one directory, so a chain with
-one pipeline file per directory still takes time that grows with the square of the number of
-files (400 files, one per package directory: about 6 s of CPU on 0.63.7 and about 4 s after
-#1346, measured in review under the same load).
+## One file per directory (#1376)
+
+`LAYOUT=packages` and `LAYOUT=dirs` put each pipeline file in its own directory
+(`job_NNNN/pipeline.py`), with and without an `__init__.py`. The walk above was shared only by
+the files of one directory, so these layouts kept the growth with the square of the file count.
+
+```bash
+LAYOUT=packages SIZES="200 400 800" benchmarks/file_chain/bench.sh 5
+LAYOUT=dirs SIZES="200 400 800" benchmarks/file_chain/bench.sh 5
+```
+
+Measured 2026-12-25 on an Apple M4 Max (macOS, `fast` profile builds, load average about 3):
+CPU seconds (user plus system) of `barca list --json --all`, the median of five runs.
+
+| Files | `packages`, 0.64.0 | `packages`, after #1376 | `dirs`, 0.64.0 | `dirs`, after #1376 |
+|---:|---:|---:|---:|---:|
+| 200 | 0.64 | 0.04 | 1.3 | 0.16 |
+| 400 | 2.5 | 0.09 | 5.5 | 0.58 |
+| 800 | 9.9 | 0.18 | 23 | 2.2 |
+| 1600 | | 0.40 | | 8.6 |
+
+Files inside packages search the project root alone and share one walk, so `packages` grows
+with the file count. `dirs` still grows with its square: each directory is searched before the
+root, so a load records, for every directory, where it looked for each module the chain before
+it imports (about 640,000 paths at 800 files, in the list of files a server watches for the graph).
+What #1376 removed there is the work per path: a parse and a `realpath` for each module from each
+directory, and five questions to the file system where there is now a record of two paths.

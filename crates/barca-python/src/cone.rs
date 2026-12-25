@@ -62,6 +62,9 @@ pub(crate) struct Module {
     definitions: OnceCell<HashMap<String, ModuleDef>>,
     star_exports: OnceCell<Option<crate::decorator_args::StarExports>>,
     imported_stars: OnceCell<Vec<String>>,
+    /// [`Module::import_modules`], read once: the import check comes to a module once per
+    /// import path that reaches it (#1376).
+    import_modules: OnceCell<BTreeSet<String>>,
     /// Where the source stops parsing, if it does; known once it has been parsed.
     syntax_error: OnceCell<Option<crate::syntax_problem::SyntaxProblem>>,
 }
@@ -81,13 +84,23 @@ impl Module {
             definitions: OnceCell::new(),
             star_exports: OnceCell::new(),
             imported_stars: OnceCell::new(),
+            import_modules: OnceCell::new(),
             syntax_error: OnceCell::new(),
         }
     }
 
     /// Literal import targets for project-resolution validation. Reuse the same
-    /// relative import binding rules as cone hashing, including nested imports.
-    pub(crate) fn import_modules(&self) -> BTreeSet<String> {
+    /// relative import binding rules as cone hashing, including nested imports. The source
+    /// is parsed for them once, however often they are asked for.
+    pub(crate) fn import_modules(&self) -> &BTreeSet<String> {
+        self.import_modules.get_or_init(|| {
+            #[cfg(test)]
+            IMPORTS_READ.with(|read| read.set(read.get() + 1));
+            self.read_import_modules()
+        })
+    }
+
+    fn read_import_modules(&self) -> BTreeSet<String> {
         struct Imports<'p> {
             package: Option<&'p str>,
             names: BTreeSet<String>,
@@ -364,6 +377,12 @@ pub struct Code {
     /// An `@asset(cutoff=True)` (rule 8): reached by name, it adds [`CUTOFF_MARKER`] and
     /// nothing it uses.
     cutoff: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many modules [`Module::import_modules`] parsed on this thread.
+    pub(crate) static IMPORTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What an `@asset(cutoff=True)` contributes where it is reached by name (rule 8).
