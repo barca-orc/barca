@@ -38,6 +38,7 @@ fn reader_step(id: &str, param: &str, upstream: &str, ranged: bool) -> StreamSte
         } else {
             Default::default()
         },
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     }
 }
@@ -119,6 +120,7 @@ fn build_provided_inputs_direct_match() {
                 partition_range: None,
                 partition_keys: vec![],
                 ranged_inputs: Default::default(),
+                collected_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -188,6 +190,7 @@ fn build_provided_inputs_partition_aligned() {
                 partition_range: None,
                 partition_keys: vec![],
                 ranged_inputs: Default::default(),
+                collected_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -319,6 +322,7 @@ fn expand_pending_partitions_no_pending_returns_none() {
                 partition_range: None,
                 partition_keys: vec![],
                 ranged_inputs: Default::default(),
+                collected_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -363,6 +367,7 @@ fn expand_pending_partitions_expands_derived() {
                 partition_range: None,
                 partition_keys: vec![],
                 ranged_inputs: Default::default(),
+                collected_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -435,6 +440,7 @@ fn expand_pending_partitions_carries_sinks() {
                 partition_range: None,
                 partition_keys: vec![],
                 ranged_inputs: Default::default(),
+                collected_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -484,6 +490,7 @@ fn pending_phase(source: &str) -> Phase {
                 partition_range: None,
                 partition_keys: vec![],
                 ranged_inputs: Default::default(),
+                collected_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -537,6 +544,7 @@ fn expand_pending_partitions_unreadable_source_does_not_expand() {
                 partition_range: None,
                 partition_keys: vec![],
                 ranged_inputs: Default::default(),
+                collected_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -594,6 +602,7 @@ fn expand_pending_partitions_reads_json_artifact() {
                 partition_range: None,
                 partition_keys: vec![],
                 ranged_inputs: Default::default(),
+                collected_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -653,6 +662,7 @@ fn build_provided_inputs_with_output_ref_direct() {
                 partition_range: None,
                 partition_keys: vec![],
                 ranged_inputs: Default::default(),
+                collected_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -699,6 +709,7 @@ fn build_provided_inputs_with_output_ref_partition_aligned() {
                 partition_range: None,
                 partition_keys: vec![],
                 ranged_inputs: Default::default(),
+                collected_inputs: Default::default(),
                 keyed: Default::default(),
             }],
         }],
@@ -719,5 +730,54 @@ fn build_provided_inputs_with_output_ref_partition_aligned() {
     match &provided["f:a[t=X]"] {
         ProvidedInput::Single(oref) => assert_eq!(oref.format, "parquet"),
         _ => panic!("expected Single"),
+    }
+}
+
+/// #1411: a `collect(upstream)` input of a step partitioned with the same keys as `upstream`
+/// reads the upstream's whole result, not the output of its own key's partition, which the
+/// same-keyed aligned lookup would otherwise hand the step in place of the list.
+#[test]
+fn collect_of_a_same_keyed_upstream_reads_the_whole_result() {
+    let pk = |key: &str| PartitionKey::from(HashMap::from([("k".to_string(), key.to_string())]));
+    let mut all_outputs = HashMap::new();
+    for key in ["a", "b", "c"] {
+        all_outputs.insert(
+            format!("f:raw[k={key}]"),
+            test_output_ref(&format!("raw-{key}.json"), "json"),
+        );
+    }
+    let phase_with = |collected: bool| {
+        let mut step = reader_step("f:score", "allraw", "f:raw", false);
+        step.partition_keys = vec![pk("a"), pk("b"), pk("c")];
+        if collected {
+            step.collected_inputs = ["allraw".to_string()].into();
+        }
+        Phase {
+            reason: PhaseReason::Initial,
+            streams: vec![WorkerStream {
+                stream_id: "w0".to_string(),
+                steps: vec![step],
+            }],
+        }
+    };
+
+    // The collected input: the list of every partition, and no key's own partition.
+    let provided = build_provided_inputs(&phase_with(true), &all_outputs);
+    match provided.get("f:raw") {
+        Some(ProvidedInput::Collected(orefs)) => assert_eq!(orefs.len(), 3),
+        other => panic!("expected the whole result, got {other:?}"),
+    }
+    for key in ["a", "b", "c"] {
+        assert!(
+            !provided.contains_key(&format!("f:raw[k={key}]")),
+            "a collected input hands no key its own partition: {key}"
+        );
+    }
+
+    // A direct input of the same upstream still reads key for key.
+    let provided = build_provided_inputs(&phase_with(false), &all_outputs);
+    assert!(!provided.contains_key("f:raw"));
+    for key in ["a", "b", "c"] {
+        assert!(provided.contains_key(&format!("f:raw[k={key}]")), "key {key}");
     }
 }

@@ -360,6 +360,7 @@ pub fn expand_pending_partitions_filtered(
                 partition_range: None,
                 partition_keys: pks,
                 ranged_inputs: step.ranged_inputs.clone(),
+                collected_inputs: step.collected_inputs.clone(),
                 keyed: step_keyed,
             });
         }
@@ -397,6 +398,7 @@ pub fn expand_pending_partitions_filtered(
                     partition_range: None,
                     partition_keys: chunk,
                     ranged_inputs: step.ranged_inputs.clone(),
+                    collected_inputs: step.collected_inputs.clone(),
                     keyed: step.keyed.clone(),
                 }]);
             }
@@ -531,13 +533,18 @@ pub fn provided_from<R: OutputReader>(
                 format!("[{}]", step.step_id.partition.suffix())
             };
 
-            for upstream_id in step.inputs.values() {
+            for (param, upstream_id) in &step.inputs {
                 // Direct base match.
                 if provide_single(&mut provided, outputs, upstream_id)? {
                     continue;
                 }
+                // A `collect(...)` input reads the upstream's whole result, never the output
+                // of the partition aligned with this step's key, even when the upstream has
+                // the same keys (#1411): it skips both aligned matches below.
+                let collected = step.collected_inputs.contains(param);
                 // Partition-aligned match (old-style: step_id has partition suffix).
-                if !suffix.is_empty()
+                if !collected
+                    && !suffix.is_empty()
                     && provide_single(&mut provided, outputs, &format!("{upstream_id}{suffix}"))?
                 {
                     continue;
@@ -548,7 +555,7 @@ pub fn provided_from<R: OutputReader>(
                 // whole result below, also when another key of its chunk is aligned. The keys
                 // are cut into chunks by pool size, so deciding by chunk left such a key
                 // with no input at all whenever its chunk held an aligned key (#1386).
-                if !step.partition_keys.is_empty() {
+                if !collected && !step.partition_keys.is_empty() {
                     let mut every_key_aligned = true;
                     for pk in &step.partition_keys {
                         let aligned = format!("{upstream_id}[{}]", pk.suffix());

@@ -103,6 +103,9 @@ pub struct StreamStep {
     /// The inputs (by parameter) the step's reader reads from a remote store by range, so
     /// their artifacts need not be fetched whole first (`barca_model::ir::LazyInput::ranged`).
     pub ranged_inputs: Arc<[String]>,
+    /// The inputs (by parameter) a `collect(...)` reads: the whole result of the upstream, every
+    /// partition of it, never the one partition of the step's own key (#1411).
+    pub collected_inputs: Arc<[String]>,
     /// Keyed `partitions_from` sources (`barca_model::keyed`): the dict sources the keys were
     /// expanded from, and whether this step is itself a source a `partitions_from` reads.
     pub keyed: barca_model::keyed::StepKeyed,
@@ -136,6 +139,7 @@ impl StreamStep {
             partition_range: None,
             partition_keys: keys,
             ranged_inputs: self.ranged_inputs.clone(),
+            collected_inputs: self.collected_inputs.clone(),
             keyed: self.keyed.clone(),
         }
     }
@@ -711,6 +715,9 @@ fn chain_to_steps(
             .filter(|(_, lazy)| lazy.ranged)
             .map(|(param, _)| param.clone())
             .collect();
+        // A `collect(...)` input reads the upstream's whole result, never its own key's
+        // partition, even when the upstream is partitioned with the same keys (#1411).
+        let collected_inputs: Arc<[String]> = node.resolved_collected.keys().cloned().collect();
         // An unpartitioned node a `partitions_from(...)` reads: the worker checks what it
         // returns can be read for keys (a list, or a dict with JSON values).
         let mut keyed = barca_model::keyed::StepKeyed {
@@ -761,6 +768,7 @@ fn chain_to_steps(
                 partition_range: ranges.then_some(0..count),
                 partition_keys: pks,
                 ranged_inputs,
+                collected_inputs,
                 keyed: keyed.clone(),
             });
         } else if !derived_partitions.is_empty() {
@@ -780,6 +788,7 @@ fn chain_to_steps(
                 partition_range: None,
                 partition_keys: Vec::new(),
                 ranged_inputs,
+                collected_inputs,
                 keyed: keyed.clone(),
             });
         } else {
@@ -799,6 +808,7 @@ fn chain_to_steps(
                 partition_range: None,
                 partition_keys: Vec::new(),
                 ranged_inputs,
+                collected_inputs,
                 keyed: keyed.clone(),
             });
         }
