@@ -2,7 +2,8 @@
 //! node's cache state (`status`), its health, cause and root (`health`, `causes`), when it is
 //! fresh again (`estimates`, `refresh_path`, `liveness`, `schedule_standing`), the sums of
 //! `barca status --rollup` (`rollup`), runs in words (`run_list`, `run_explanation`), a
-//! partitioned node's keys (`partition_grid`, `key_query`), and the types they share (`views`).
+//! partitioned node's keys (`partition_grid`, `key_query`), what a run's steps resolved to
+//! (`resolutions`), and the types they share (`views`).
 //!
 //! A read model reads and starts nothing: this crate sits above `barca-decide`, beside
 //! `barca-run`, and names neither `barca-run` nor `barca-engine`. It takes a graph
@@ -22,6 +23,7 @@ mod layering_tests;
 pub mod liveness;
 pub mod partition_grid;
 pub mod refresh_path;
+pub mod resolutions;
 pub mod rollup;
 pub mod run_explanation;
 pub mod run_list;

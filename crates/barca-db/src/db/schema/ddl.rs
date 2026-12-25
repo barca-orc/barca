@@ -52,6 +52,13 @@ pub(crate) const RUN_COLUMNS: &[&str] = &[
     // Why a cancelled run was cancelled (`barca_model::run_explain::Cancellation`, JSON; #925).
     // NULL otherwise and on older rows.
     "cancellation TEXT",
+    // Which stored result each step and partition key of a successful run resolved to (#1387):
+    // the highest `materializations.id` when the run opened, and the digest of its row in
+    // `resolution_sets` (`crate::db::resolutions`). NULL on a run that did not succeed, a run
+    // decided against a server's ledger, rows from older versions and runs whose record the
+    // metadata trim cleared.
+    "resolved_from INTEGER",
+    "resolution_set TEXT",
     // Where the run wrote its `@sink`s when not at the declared paths (`--sinks`, #1389):
     // `off` or `local:<absolute dir>`. NULL for a run that wrote them as declared and on
     // older rows.
@@ -298,6 +305,13 @@ pub(crate) const ADDED_TABLES: &[(&str, &str)] = &[
     // On a server: the recorded requests of a run a client is still posting in parts (#1357,
     // `crate::db::ledger_parts`).
     ("ledger_parts", crate::db::ledger_parts::CREATE),
+    // What a run resolved its steps to beyond "the newest result when it opened", once per
+    // distinct content (#1387, `crate::db::resolutions`); the keys a node had, once per
+    // distinct list; and the newest result of a step the metadata trim deleted, so a reader
+    // never takes an older row for it.
+    ("resolution_sets", crate::db::resolutions::CREATE_SETS),
+    ("key_sets", crate::db::resolutions::CREATE_KEY_SETS),
+    ("trimmed_results", crate::db::resolutions::CREATE_TRIMMED),
     // On a server: the step ids a refresh on another machine named and has not posted yet
     // (#1381, `crate::db::ledger_refreshes`).
     ("ledger_refreshes", crate::db::ledger_refreshes::CREATE),

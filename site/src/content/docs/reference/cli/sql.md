@@ -259,6 +259,8 @@ barca sql "select node_id, created_at, rows from barca.materializations where ro
 ```
 
 - `show tables` lists the views and these tables (`barca.runs`).
+- A cache hit is not a row of `barca.materializations`. Which result each step and partition
+  key of a run read is `barca history RUN_ID --keys` ([The Cache: Which result a run read](/reference/cache/#which-result-a-run-read)); its `--json` lines are a file `read_json_auto` reads, so two runs join in one query.
 - A table is read when the query names it (its name as a word, like a remote view), from this
   machine's metadata DB, every row. Timestamps are text as `barca history --json` prints them
   (UTC, `YYYY-MM-DD HH:MM:SS`; `scheduled_at` is RFC 3339), so they sort; cast them to compare

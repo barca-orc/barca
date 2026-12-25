@@ -220,6 +220,8 @@ pub(super) struct FinalizeRun<'a> {
     pub(super) results: &'a mut RunResults,
     pub(super) spilled_outputs: &'a mut super::spilled_outputs::SpilledOutputs,
     pub(super) incremental: Option<&'a crate::incremental::Incremental>,
+    /// The generation the run opened at, when it records its resolutions.
+    pub(super) resolved_from: Option<i64>,
     pub(super) proven_cached: usize,
     /// What the run read ([`crate::persist::RunLedger::touched`]): the artifacts handed to
     /// its steps as inputs, and every output of the nodes it returns (`returned`, their base
@@ -279,6 +281,7 @@ pub(super) async fn finalize_run(
         spilled_outputs,
         results,
         incremental,
+        resolved_from,
         proven_cached,
         read_paths,
         returned,
@@ -519,6 +522,28 @@ pub(super) async fn finalize_run(
         },
         &evidence,
     );
+    // Which stored result each of its steps resolved to (#1387): two values on the run's row
+    // and, when no earlier run resolved alike, one row beside it. A run that cannot say is
+    // recorded without them, and says so when asked.
+    if matches!(ledger.status, "success" | "skipped")
+        && let Some(from) = resolved_from
+    {
+        ledger.resolution = crate::resolutions::record(
+            cfg,
+            dag,
+            from,
+            incremental,
+            decide_state.run_hashes(),
+            cached_node_ids,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            logs_buffer.push_note(format!(
+                "[barca] warning: what this run's cached keys resolved to was not recorded: {error}"
+            ));
+            None
+        });
+    }
     // Why the run was cancelled, when whoever cancelled it said (`barca serve` stopping
     // before its drain finished): a line in the run's logs and `barca.reason` on its span.
     let cancel_reason = was_cancelled

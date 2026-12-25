@@ -129,6 +129,7 @@ fn rows_are_coherent() {
 /// The least a command line needs to parse, per row.
 fn sample(route: &Route) -> Vec<String> {
     let rest = match (route.name, route.when) {
+        ("history", Some("--keys")) => "r1 --keys",
         ("history", Some(_)) => "--reconcile r1",
         ("stats" | "unpin" | "run" | "resume", _) => "node",
         ("cancel", _) => "r1",
@@ -276,6 +277,9 @@ fn print_the_table() {
             Named::Runs => "runs there",
             Named::Views => "views from it, query here",
             Named::Checks => "checked too",
+            Named::Refused if route.when == Some("--keys") => {
+                "usage error (reads this machine's database)"
+            }
             Named::Refused => "usage error (records a run here)",
         };
         let configured = match route.configured {

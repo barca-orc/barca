@@ -18,6 +18,7 @@ The change is local to the selected environment's metadata database.
 ```txt wrap
 barca history [RUN_ID] [--status S] [--target NAME] [--triggered-by T] [--not-triggered-by T] [--search TEXT] [--since WHEN] [--until WHEN] [--activity] [-l N | --all] [--json|--pretty]
 barca history --reconcile RUN_ID
+barca history RUN_ID --keys [--node NAME] [--json|--pretty]
 ```
 
 

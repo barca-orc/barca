@@ -128,6 +128,9 @@ pub(super) struct RunState {
     pub(super) spilled_outputs: super::spilled_outputs::SpilledOutputs,
     pub(super) results: RunResults,
     pub(super) incremental: Option<crate::incremental::Incremental>,
+    /// The metadata generation the run opened at, when it records what its steps resolved
+    /// to (`crate::resolutions`): not against a server's ledger, whose rows are not here.
+    pub(super) resolved_from: Option<i64>,
     pub(super) cached_node_ids: std::collections::HashSet<String>,
     pub(super) decide_state: DecideState,
     pub(super) phase_error: Option<String>,

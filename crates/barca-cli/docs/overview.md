@@ -51,7 +51,7 @@ barca get total pipeline.py      # second time: everything is a cache hit
 | `barca list [files...]` | List nodes with kind, freshness and dependencies (`--json`, `--limit`/`--all`, `--fields`; `barca docs agents`). |
 | `barca status [target] [files...]` | Per node: cache state and why, last run, artifact rows/columns (`barca docs status`). |
 | `barca logs [RUN_ID]` | A run's recorded step stdout and stderr, without progress messages; the most recent run without an id, `-f` to follow one (`barca docs logs`). |
-| `barca history` / `barca stats` | Past runs; timing and cache statistics (`--json`, `--fields`; history takes `--limit`/`--all`). |
+| `barca history` / `barca stats` | Past runs; timing and cache statistics (`--json`, `--fields`; history takes `--limit`/`--all`, and `RUN_ID --keys` lists the result each step and key of a run resolved to). |
 | `barca sql "<query>" [files...]` | Query cached results with DuckDB; each asset is a view (`barca docs sql`). Experimental. |
 | `barca pin [target] [--previous \| --run-hash H \| --versions]` / `barca unpin target` | Hold an asset at an earlier materialization: every run reads it and none recomputes it until unpinned (`barca docs pins`). |
 | `barca doctor [files...]` | Check project, Python, cache, metadata and stores without running steps (`barca docs doctor`). |

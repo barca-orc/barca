@@ -67,6 +67,8 @@ pub(crate) const RUN_COLUMNS: &[&str] = &[
     "plan_reasons",
     "worker_failures",
     "cancellation",
+    "resolved_from",
+    "resolution_set",
     "sinks_mode",
 ];
 

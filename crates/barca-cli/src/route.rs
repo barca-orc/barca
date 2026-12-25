@@ -26,7 +26,8 @@ pub(crate) enum Named {
     Views,
     /// `doctor`: the checks run here, and the server is checked too.
     Checks,
-    /// `history --reconcile`: a usage error (it records a run on this machine).
+    /// `history --reconcile` and `history --keys`: a usage error (one records a run on this
+    /// machine, the other reads this machine's metadata database).
     Refused,
 }
 
@@ -115,6 +116,15 @@ pub(crate) static ROUTES: &[Route] = &[
         configured: Configured::No,
         here: true,
     },
+    // It reads this machine's metadata database a page at a time.
+    Route {
+        name: "history",
+        when: Some("--keys"),
+        named: Named::Refused,
+        project: false,
+        configured: Configured::No,
+        here: true,
+    },
     local("plan"),
     local("graph"),
     local("state"),
@@ -142,6 +152,7 @@ impl Route {
             Cli::History {
                 reconcile: Some(_), ..
             } => Some("--reconcile"),
+            Cli::History { keys: true, .. } => Some("--keys"),
             _ => None,
         };
         ROUTES
