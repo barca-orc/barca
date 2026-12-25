@@ -1130,6 +1130,9 @@ pub struct PartitionArtifact {
 /// One result of each key of `base_id` that has a successful one: the cache hit for the run
 /// hash `expected` gives the key (by `<base>[key]`; as a run finds it, the newest successful
 /// result at that hash that no refresh invalidated), else its latest successful result (#1388).
+/// `expected` has no hash for a key a run would compute. Without an artifact store a result
+/// `barca gc` evicted is not one of them: its file is gone and nothing can bring it back, so a
+/// key whose results were all evicted has none. With a store an evicted result is fetched.
 pub async fn partition_artifacts_for_config(
     cfg: &barca_model::config::ResolvedConfig,
     base_id: &str,
@@ -1140,6 +1143,7 @@ pub async fn partition_artifacts_for_config(
         base_id,
         cfg.remote_off.then_some(cfg.local_artifact_dir.as_str()),
         expected,
+        cfg.remote_artifacts() && !cfg.remote_off,
     )
     .await
 }
@@ -1149,6 +1153,7 @@ async fn partition_artifacts_scoped(
     base_id: &str,
     local_dir: Option<&str>,
     expected: &std::collections::HashMap<String, String>,
+    evicted: bool,
 ) -> Result<Vec<PartitionArtifact>, BarcaError> {
     let _g = db_guard_for(db_path).await;
     let (_db, conn) = open_conn(db_path).await?;
@@ -1161,9 +1166,9 @@ async fn partition_artifacts_scoped(
                 by_node_run!(),
                 " WHERE node_id >= ?1 AND node_id < ?2 \
                  AND status = 'success' AND artifact_path IS NOT NULL AND artifact_path != '' \
-                 ORDER BY id DESC"
+                 AND (?3 OR evicted_at IS NULL) ORDER BY id DESC"
             ),
-            [lo, hi],
+            libsql::params![lo, hi, evicted],
         )
         .await
         .map_err(|e| BarcaError::Db(format!("failed to query materializations: {e}")))?;

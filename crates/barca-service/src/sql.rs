@@ -641,8 +641,10 @@ fn one(mut script: SqlScript) -> Result<SqlResult, BarcaError> {
         total: 0,
         truncated: false,
         notes: Vec::new(),
+        view_notes: Vec::new(),
     });
     result.notes = script.notes;
+    result.view_notes = script.view_notes;
     Ok(result)
 }
 
@@ -752,6 +754,7 @@ async fn answer(
             ids.join(", ")
         ));
     }
+    let mut view_notes = Vec::new();
     for v in &views {
         if !names(query, &v.name) {
             continue;
@@ -784,6 +787,14 @@ async fn answer(
                          {is} not in the view. Run `barca get {name}` to compute them.",
                         if current == 1 { "" } else { "s" }
                     ));
+                }
+                if fallback > 0 || absent > 0 {
+                    view_notes.push(crate::results::SqlViewNote {
+                        view: name.clone(),
+                        fallback_keys: fallback,
+                        absent_keys: absent,
+                        current_keys: v.files.len() as u64 + absent,
+                    });
                 }
                 fallback > 0 || absent > 0
             }
@@ -1009,6 +1020,7 @@ async fn answer(
                     total: out.total,
                     truncated: out.truncated,
                     notes: Vec::new(),
+                    view_notes: Vec::new(),
                 },
             }),
         },
@@ -1028,6 +1040,7 @@ async fn answer(
                             total: s.total,
                             truncated: s.truncated,
                             notes: Vec::new(),
+                            view_notes: Vec::new(),
                         },
                     }),
                 }
@@ -1049,6 +1062,7 @@ async fn answer(
         failed,
         statements,
         notes,
+        view_notes,
     })
 }
 

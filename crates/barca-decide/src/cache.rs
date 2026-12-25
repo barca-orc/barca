@@ -438,6 +438,13 @@ pub type ExpandedMembership = BTreeMap<String, BTreeSet<String>>;
 pub struct KeyHashes {
     /// The nodes (base ids) whose hashes are wanted; every node when `None`.
     pub of: Option<std::collections::HashSet<String>>,
+    /// Hand back the hash of a step only when a run would take its result from the cache.
+    /// The caller reads results by these hashes: a step predicted to run has no hash, whether
+    /// nothing is recorded at its hash or what is recorded is gone (evicted, its file
+    /// deleted), and the results of the nodes `of` names are looked for as those a command
+    /// returns are ([`crate::recover`]). With every node (`of` is `None`) a result is looked
+    /// for only where the prediction already does.
+    pub cached: bool,
     /// Display id -> run hash, once the prediction is made.
     pub hashes: HashMap<String, String>,
 }

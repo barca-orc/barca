@@ -957,8 +957,8 @@ Implemented ([route and helper owner](../../crates/barca-server/src/sql_query.rs
 [helper](../../python/barca/_sql_server.py), [wire shape](../interfaces/server-api.openapi.yaml)).
 
 `POST /sql/query`, body `{"query": "...", "limit": 1000}`, answers the document `barca sql
---json` prints (`columns`, `rows`, `total`, `truncated`, `hint`), with `notes` when a table was
-cut at the row limit below.
+--json` prints (`columns`, `rows`, `total`, `truncated`, `hint`; not its `view_notes`, since
+the route reads no result view), with `notes` when a table was cut at the row limit below.
 
 - Only `barca.*` tables exist in the helper's database. A query naming a result view, any
   other relation, or more than one statement, or one that is not a `SELECT` (or `WITH ...

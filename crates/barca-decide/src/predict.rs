@@ -190,9 +190,10 @@ pub async fn explain_dag_with_keys(
     .await
 }
 
-/// [`explain_dag_with_keys`], and the run hash it gives each key of the nodes `hashes` names:
-/// what `barca sql` reads a partitioned view at (#1388). A windowed node's hashes are listed
-/// from its scratch file once it is decided, as its keys are, so the prediction holds no more
+/// [`explain_dag_with_keys`], and the run hash it gives each key of the nodes `hashes` names
+/// that a run would take from the cache ([`crate::cache::KeyHashes::cached`]): what
+/// `barca sql` reads a partitioned view at (#1388). A windowed node's hashes are listed from
+/// its scratch file once it is decided, as its keys are, so the prediction holds no more
 /// meanwhile than [`Keys::Listed`] does.
 #[allow(clippy::too_many_arguments)]
 pub async fn explain_dag_with_key_hashes(
@@ -214,6 +215,7 @@ pub async fn explain_dag_with_key_hashes(
     ),
     BarcaError,
 > {
+    hashes.cached = true;
     explain_dag_inner(
         dag,
         cfg,
@@ -623,7 +625,16 @@ async fn explain_dag_once(
         .remote_artifacts()
         .then(|| ArtifactLayout::new(&cfg.local_artifact_dir, &cfg.artifact_root));
     let mut cached_steps = recover::CachedSteps::default();
-    let requested = recover::requested(&exec_plan, &target_ids);
+    let mut requested = recover::requested(&exec_plan, &target_ids);
+    // A caller that reads results by run hash reads those of the nodes it names.
+    if let Some(crate::cache::KeyHashes {
+        of: Some(of),
+        cached: true,
+        ..
+    }) = hashes.as_deref()
+    {
+        requested.extend(of.iter().cloned());
+    }
     // Steps reported as unknown, by base id, with the reason code their dependents inherit.
     let mut unknown_ids: HashMap<String, &'static str> = HashMap::new();
     // Steps whose run hash cannot be predicted because a sensor upstream of them has no
@@ -811,8 +822,11 @@ async fn explain_dag_once(
         Vec::new()
     };
     if let Some(wanted) = hashes.as_deref_mut() {
-        let held = state.run_hashes().iter();
-        let held = held.filter(|(id, _)| wanted.wants(recover::base_of(id)));
+        // What is left in `all_outputs` is cached: a step decided to run was never there,
+        // and one whose result is gone was taken out.
+        let held = state.run_hashes().iter().filter(|(id, _)| {
+            wanted.wants(recover::base_of(id)) && (!wanted.cached || all_outputs.contains_key(*id))
+        });
         wanted.hashes = held.map(|(id, hash)| (id.clone(), hash.clone())).collect();
     }
     let (mut members, mut will_run) = state.into_key_sets();

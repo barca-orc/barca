@@ -921,7 +921,9 @@ impl Streamed {
     }
 
     /// The run hash of each decided key of the windowed nodes `wanted` names, by display id,
-    /// as a prediction holding every key keeps them ([`DecideState::run_hashes`]).
+    /// as a prediction holding every key keeps them ([`DecideState::run_hashes`]): without
+    /// the keys predicted to run, or to run again because their result is gone, when it wants
+    /// the cached ones only.
     pub(crate) fn list_hashes(
         &self,
         wanted: &mut crate::cache::KeyHashes,
@@ -931,7 +933,8 @@ impl Streamed {
                 continue;
             }
             for at in 0..node.len() {
-                if node.written_positions.get(at)? {
+                let runs = wanted.cached && (node.will_run.get(at)? || node.lost.get(at)?);
+                if node.written_positions.get(at)? && !runs {
                     wanted.hashes.insert(node.id(at)?, node.hash(at)?);
                 }
             }

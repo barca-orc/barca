@@ -8,6 +8,8 @@ unpartitioned asset is read the same way, and so is a view resolved by a server
 """
 
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -46,8 +48,12 @@ def write(root, by, keys=KEYS, file="pipeline.py"):
     (root / file).write_text(source(by, keys))
 
 
+def ENV():
+    return clean_env(scrub=("BARCA_", "AWS_", "AZURE_", "GOOGLE_", "FSSPEC_"))
+
+
 def cli(root, *args, window=None):
-    env = clean_env(scrub=("BARCA_", "AWS_", "AZURE_", "GOOGLE_", "FSSPEC_"))
+    env = ENV()
     if window is not None:
         env["BARCA_TEST_PREDICT_WINDOW"] = window
     return barca(root, *args, "--json", env=env)
@@ -268,6 +274,7 @@ def test_views_resolved_by_a_server_follow_its_deployed_code(tmp_path):
         deploy(100)
         none = cli(team.b, "sql", SUM)
         assert ok(none)["rows"] == [{"s": 30, "n": 3}]
+        assert ok(none)["view_notes"] == [note("part", 3, 0, 3)]
         assert [n for n in notes(none) if "'part'" in n] == [
             "barca: 'part': 3 of the 3 keys in the view have no result for the current code "
             "and inputs (stale): the view shows the latest successful result of each. Run "
@@ -275,3 +282,158 @@ def test_views_resolved_by_a_server_follow_its_deployed_code(tmp_path):
         ]
     finally:
         team.stop()
+
+
+def note(view, fallback, absent, current):
+    return {"view": view, "fallback_keys": fallback, "absent_keys": absent, "current_keys": current}
+
+
+def test_the_json_document_says_which_views_fell_back(proj):
+    """stderr is not what a script reads (`barca.sql()` drops it): `view_notes` has the counts."""
+    write(proj, 1)
+    ok(cli(proj, "get", "part", "total"))
+    assert ok(cli(proj, "sql", SUM))["view_notes"] == []
+    write(proj, 10, keys=[*KEYS, "k4"])
+    ok(cli(proj, "get", "part", "--partition", "k=k2"))
+    mixed = ok(cli(proj, "sql", SUM))
+    assert mixed["rows"] == [{"s": 12, "n": 3}]
+    assert mixed["view_notes"] == [note("part", 2, 1, 4)]
+    # A query that names no partitioned asset says nothing, and a stale unpartitioned asset
+    # is on stderr only.
+    assert ok(cli(proj, "sql", "select 1 as one"))["view_notes"] == []
+    stale = cli(proj, "sql", "select x from total")
+    assert ok(stale)["view_notes"] == [] and "barca: 'total' is stale" in stale.stderr
+    # A file of statements has them once, for the whole file.
+    (proj / "q.sql").write_text(f"{SUM};\nselect 1 as one;\n")
+    script = ok(cli(proj, "sql", "-f", "q.sql"))
+    assert script["view_notes"] == [note("part", 2, 1, 4)]
+    assert all("view_notes" not in statement for statement in script["statements"])
+    # The Python API returns the document, `view_notes` included.
+    code = f"import barca, json; print(json.dumps(barca.sql({SUM!r})['notes']))"
+    out = subprocess.run(
+        [sys.executable, "-c", code], cwd=proj, env=ENV(), capture_output=True, text=True
+    )
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == [note("part", 2, 1, 4)]
+
+
+def dry_run(root, target="part"):
+    plan = ok(cli(root, "get", target, "--dry-run"))
+    return {step["id"].split(":")[-1]: step for step in plan["steps"]}
+
+
+def test_a_result_gc_evicted_is_not_what_a_key_is_read_at(proj):
+    """A, B, `barca gc`, back to A: A's results are recorded at the current run hashes and
+    their files are gone. The keys fall back to B's, as they did when a view read the newest
+    result (0.63.9); the view read A's and the query failed on the missing pack."""
+    write(proj, 1)
+    ok(cli(proj, "get", "part"))
+    write(proj, 10)
+    ok(cli(proj, "get", "part"))
+    ok(cli(proj, "gc", "--max-size", "off"))
+    # B's results are packed and not evicted: read at their run hashes, with no note.
+    kept = cli(proj, "sql", SUM)
+    assert ok(kept)["rows"] == [{"s": 30, "n": 3}]
+    assert ok(kept)["view_notes"] == [] and notes(kept) == []
+    write(proj, 1)
+    step = dry_run(proj)["part"]
+    assert (step["reason"], step["partitions"]["will_run"]) == ("evicted", 3)
+    back = cli(proj, "sql", "select k, x from part order by k")
+    assert [row["x"] for row in ok(back)["rows"]] == [10, 10, 10]
+    assert ok(back)["view_notes"] == [note("part", 3, 0, 3)]
+    assert notes(back) == [
+        "barca: 'part': 3 of the 3 keys in the view have no result for the current code and "
+        "inputs (stale): the view shows the latest successful result of each. Run `barca get "
+        "part` to refresh them."
+    ]
+    # A query that lists the views reads the same.
+    listing = "select (select sum(x) from part) as s, count(*) as views from (show tables)"
+    assert ok(cli(proj, "sql", listing))["rows"][0]["s"] == 30
+    # Recomputed, the keys are A's again.
+    ok(cli(proj, "get", "part"))
+    fresh = cli(proj, "sql", SUM)
+    assert ok(fresh)["rows"] == [{"s": 3, "n": 3}] and ok(fresh)["view_notes"] == []
+
+
+def test_a_key_whose_results_were_all_evicted_has_no_row(proj):
+    """Without an artifact store nothing brings an evicted result back: the key is counted
+    with those that have no result, and a node with no key left has no view."""
+    write(proj, 1)
+    ok(cli(proj, "get", "part"))
+    ok(cli(proj, "gc", "--max-size", "1B"))
+    gone = cli(proj, "sql", SUM)
+    assert gone.returncode == 2 and "'part' has no result yet" in gone.stderr
+    ok(cli(proj, "get", "part", "--partition", "k=k2"))
+    one = cli(proj, "sql", SUM)
+    assert ok(one)["rows"] == [{"s": 1, "n": 1}]
+    assert ok(one)["view_notes"] == [note("part", 0, 2, 3)]
+    assert notes(one) == [
+        "barca: 'part': 2 of its 3 current keys have no result and are not in the view. Run "
+        "`barca get part` to compute them."
+    ]
+
+
+@pytest.mark.parametrize("listing", [False, True])
+def test_a_result_whose_file_is_gone_is_not_what_a_key_is_read_at(proj, listing):
+    """A, B, back to A, and the file of one of A's results deleted: the dry run says that key
+    runs (`artifact_missing`), and the view reads its latest result, B's. A query that lists
+    the views looks for the files of the views it names too."""
+    write(proj, 1)
+    ok(cli(proj, "get", "part"))
+    write(proj, 10)
+    ok(cli(proj, "get", "part"))
+    write(proj, 1)
+    path = barca(proj, "get", "part", "--partition", "k=k1", "-o", "path", env=ENV())
+    assert path.returncode == 0, path.stderr
+    (proj / path.stdout.strip()).unlink()
+    step = dry_run(proj)["part"]
+    assert (step["reason"], step["partitions"]["will_run"]) == ("artifact_missing", 1)
+    query = "select k, x from part order by k"
+    if listing:
+        query = "select k, x from part where (select count(*) from (show tables)) > 0 order by k"
+    back = cli(proj, "sql", query)
+    assert [row["x"] for row in ok(back)["rows"]] == [10, 1, 1]
+    assert ok(back)["view_notes"] == [note("part", 1, 0, 3)]
+    assert len(notes(back)) == 1
+    assert "'part': 1 of the 3 keys in the view has no result" in back.stderr
+
+
+@pytest.mark.parametrize("window", ["0", "2", None])
+def test_keys_read_from_a_source_fall_back_when_their_file_is_gone(proj, window):
+    """The same for `partitions_from` keys, every key held or decided by window."""
+    for by in (1, 10, 1):
+        (proj / "pipeline.py").write_text(DERIVED.replace("BY", str(by)))
+        if by != 1 or not (proj / ".barca").exists():
+            ok(cli(proj, "get", "twice"))
+    for key in ("k2", "k4"):
+        path = barca(proj, "get", "twice", "--partition", f"k={key}", "-o", "path", env=ENV())
+        assert path.returncode == 0, path.stderr
+        (proj / path.stdout.strip()).unlink()
+    back = cli(proj, "sql", "select k, x from twice order by k", window=window)
+    assert [row["x"] for row in ok(back)["rows"]] == [2, 20, 2, 20, 2]
+    assert ok(back)["view_notes"] == [note("twice", 2, 0, 5)]
+
+
+SENSED = """from barca import partitions, sensor
+
+
+@sensor(partitions={"k": partitions(["k1", "k2"])})
+def feed(k: str) -> list[dict]:
+    return [{"k": k, "x": BY}]
+"""
+
+
+def test_a_partitioned_sensor_is_read_at_its_latest_results(proj):
+    """A sensor's keys are not read by run hash: the view is their latest results. A sensor
+    always runs, so the view always has the stale line, and never a count."""
+    stale = ["barca: 'feed' is stale (its code or inputs changed since it ran): the view shows "
+             "its last result. Run `barca get feed` to refresh it."]  # fmt: skip
+    for by in (1, 10):
+        (proj / "pipeline.py").write_text(SENSED.replace("BY", str(by)))
+        ok(cli(proj, "get", "feed"))
+    same = cli(proj, "sql", "select sum(x) as s from feed")
+    assert ok(same)["rows"] == [{"s": 20}] and notes(same) == stale
+    (proj / "pipeline.py").write_text(SENSED.replace("BY", "1"))
+    back = cli(proj, "sql", "select sum(x) as s from feed")
+    assert ok(back)["rows"] == [{"s": 20}] and ok(back)["view_notes"] == []
+    assert notes(back) == stale

@@ -4,3 +4,4 @@ columns[] : string
 rows : <user value>
 total : integer
 truncated : boolean
+view_notes : array

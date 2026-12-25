@@ -212,8 +212,13 @@ OpenAPI/CLI owners, snapshots, UI and executable conformance in the implementati
   cache-aware prediction gives that key, on this machine and in a server's `GET /sql/views`.
   Only a key (or node) with no such result is read at its latest successful one, and stderr
   then says so once per view, with the number of keys (`fallback_keys` in the catalog). A
-  current key with no successful result has no row (`absent_keys`). A task is read at its
-  latest successful results. `POST /sql/query` reads no result view.
+  current key with no successful result has no row (`absent_keys`). The JSON document has
+  both counts for each such view the query names (`view_notes`). A result at the current
+  run hash that a run would not take (evicted, or its file gone where the prediction looks
+  for it: the nodes the query names) is no such result. Without an artifact store an evicted
+  result is never read: a key whose results were all evicted has no row. A task or a
+  partitioned sensor is read at its latest successful results. `POST /sql/query` reads no
+  result view.
 
 - **INV-INSPECT-04:** Row counts and data-health signals come from recorded facts only: a result
   whose worker counted no rows raises no row signal, and deriving a signal reads no artifact.
