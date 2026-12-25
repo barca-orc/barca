@@ -60,6 +60,7 @@ const LAYERS: &[(Layer, &[&str])] = &[
             "snapshot",
             "ui",
             "views",
+            "watch_budget",
         ],
     ),
     (

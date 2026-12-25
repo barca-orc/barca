@@ -502,3 +502,220 @@ fn a_literal_key_list_declares_a_repeated_key_once() {
         }
     );
 }
+
+/// What `from b import *` binds, as the project resolver answers: `b` and `common` are
+/// modules of the project with these sources, anything else is not the project's.
+fn star_of(
+    b: &'static str,
+    common: &'static str,
+) -> impl Fn(&ast::StmtImportFrom) -> Option<crate::decorator_args::StarExports> {
+    move |import| {
+        let (file, source) = match import.module.as_ref()?.as_str() {
+            "b" => ("b.py", b),
+            "common" => ("common.py", common),
+            _ => return None,
+        };
+        let mut read = crate::decorator_args::star_exports(source).unwrap_or_else(|| {
+            crate::decorator_args::StarExports {
+                refused: crate::decorator_args::star_refusal(source),
+                ..Default::default()
+            }
+        });
+        read.file = file.to_string();
+        Some(read)
+    }
+}
+
+fn star_error(a: &str, b: &'static str) -> String {
+    match extract_pipeline(a, "a.py", star_of(b, "from barca import asset\n")) {
+        Ok((nodes, _)) => panic!("{a} loads with {} nodes", nodes.len()),
+        // The first line: the remediation follows on the next.
+        Err(error) => error.to_string().lines().next().unwrap_or("").to_string(),
+    }
+}
+
+/// A helper the file takes through a star import barca does not read is not read as the
+/// module's own function: the asset was planned without its partitions (#1373).
+#[test]
+fn a_helper_only_an_unread_star_import_can_bind_is_an_error() {
+    const UNREAD: &str =
+        "from barca import partitions, collect, Schedule, parallel\n\nN = globals()\n";
+    let head = "from b import *\nfrom barca import asset, task, sensor\n\n\n";
+    for (body, name, function, line) in [
+        (
+            "@asset(partitions={\"k\": partitions([\"x\", \"y\"])})\ndef per(k):\n    return k\n",
+            "partitions",
+            "per",
+            5,
+        ),
+        (
+            "@asset\ndef up():\n    return 1\n\n\n@asset(inputs={\"xs\": collect(up)})\ndef down(xs):\n    return xs\n",
+            "collect",
+            "down",
+            10,
+        ),
+        (
+            "@sensor(freshness=Schedule(\"0 5 * * *\"))\ndef tick():\n    return 1\n",
+            "Schedule",
+            "tick",
+            5,
+        ),
+        (
+            "@task\ndef fan():\n    return parallel(lambda: 1)\n",
+            "parallel",
+            "fan",
+            7,
+        ),
+    ] {
+        let error = star_error(&format!("{head}{body}"), UNREAD);
+        assert_eq!(
+            error,
+            format!(
+                "Parse error: a.py:{function} (line {line}): cannot tell whether `{name}` here \
+                 is barca's: this file does not import `{name}`, only `from b import *` (line \
+                 1) can bind it, and barca cannot read what it binds: b.py (line 3) uses \
+                 `globals`"
+            ),
+            "{body}"
+        );
+        // Imported from barca in the file, it is barca's; read from the module, it is too.
+        let imported = format!("{head}from barca import {name}\n{body}");
+        let (nodes, _) = extract_pipeline(&imported, "a.py", star_of(UNREAD, ""))
+            .ok()
+            .unwrap();
+        let read = "from barca import partitions, collect, Schedule, parallel\n";
+        let through = extract_pipeline(&format!("{head}{body}"), "a.py", star_of(read, ""));
+        assert_eq!(nodes.len(), through.ok().unwrap().0.len(), "{body}");
+    }
+    // The module's own function of that name, or a name no node uses, is left alone.
+    let own = "def partitions(keys):\n    return keys\n\n\nN = globals()\n";
+    let a = format!(
+        "{head}KEYS = partitions([1])\n\n\n@asset(tags={{\"n\": \"1\"}})\ndef own():\n    return KEYS\n"
+    );
+    assert_eq!(
+        extract_pipeline(&a, "a.py", star_of(own, ""))
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+    assert_eq!(
+        extract_pipeline(&a, "a.py", star_of(UNREAD, ""))
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+}
+
+/// A decorator's name the file never binds, with a star import of a module that is not the
+/// project's beside the one barca does not read: the file listed no nodes (#1374). Star
+/// imports of modules that are not the project's, alone, leave the file read as before.
+#[test]
+fn a_star_import_of_a_module_outside_the_project_is_named_among_those_that_can_bind() {
+    const UNREAD: &str = "from barca import asset, task\n\nNAMES = globals()\n";
+    let own = "\n\n@asset\ndef own():\n    return 1\n";
+    let error = star_error(
+        &format!("from os.path import *\nfrom b import *\n{own}"),
+        UNREAD,
+    );
+    assert_eq!(
+        error,
+        "Parse error: a.py:own (line 5): cannot tell whether this decorator is barca's @asset: \
+         this file does not import `asset`, only its star imports can bind it, and barca cannot \
+         tell what they bind: `from os.path import *` (line 1): it is not a module of this \
+         project (an installed or a missing one); `from b import *` (line 2): b.py (line 3) \
+         uses `globals`"
+    );
+    // Alone, a star import of such a module is not a reason to stop: the name is taken for
+    // that module's, as before, whatever uses it (a decorator, `parallel()` in a body, a
+    // `group(...)` declaration). An invoke, fabric or celery file is read this way.
+    for a in [
+        format!("from nowhere import *\n{own}"),
+        format!("from os.path import *\nfrom nowhere import *\n{own}"),
+        "import barca\nfrom invoke import *\n\n\n@task\ndef deploy(c):\n    pass\n".to_string(),
+        "from celery import *\n\njob = group(1, 2)\n".to_string(),
+        "from joblib import *\nfrom barca import asset\n\n\n@asset\ndef own():\n    \
+         return parallel(lambda: 1)\n"
+            .to_string(),
+        // Beside a module barca reads that does not bind the name.
+        "from common import *\nfrom invoke import *\n\n\n@task\ndef deploy(c):\n    pass\n"
+            .to_string(),
+    ] {
+        let read = extract_pipeline(&a, "a.py", star_of(UNREAD, "from barca import asset\n"));
+        let (nodes, _) = read.ok().unwrap_or_else(|| panic!("{a}"));
+        assert_eq!(
+            nodes.len(),
+            usize::from(a.contains("from barca import asset")),
+            "{a}"
+        );
+    }
+    // Beside a star import in a block of a module that binds barca's name, it is named.
+    let error = star_error(
+        &format!(
+            "from nowhere import *\ntry:\n    from common import *\nexcept ImportError:\n    pass\n{own}"
+        ),
+        UNREAD,
+    );
+    assert!(
+        error.contains(
+            "`from nowhere import *` (line 1): it is not a module of this project (an installed \
+             or a missing one); `from common import *` (line 3): it is inside a block that may \
+             not run"
+        ),
+        "{error}"
+    );
+    // In a block, of a module that binds barca's: whether it runs is not in the source.
+    let error = star_error(
+        &format!("try:\n    from common import *\nexcept ImportError:\n    pass\n{own}"),
+        UNREAD,
+    );
+    assert_eq!(
+        error,
+        "Parse error: a.py:own (line 7): cannot tell whether this decorator is barca's @asset: \
+         this file does not import `asset`, only `from common import *` (line 2) can bind it, \
+         and it is inside a block that may not run (common.py binds the name to barca's)"
+    );
+    // `@barca.asset` with the module's name only a star import can bind.
+    let error = star_error(
+        "from b import *\n\n\n@barca.asset\ndef own():\n    return 1\n",
+        "import barca\n\nNAMES = globals()\n",
+    );
+    assert!(
+        error.contains("this file does not import barca, only `from b import *` (line 1)"),
+        "{error}"
+    );
+    // Nothing in doubt: the name is somebody else's by name, the file's own, the module's
+    // own, or imported from barca below the star imports.
+    for (a, nodes) in [
+        (
+            format!("from os.path import *\nfrom invoke import asset\n{own}"),
+            0,
+        ),
+        (
+            format!("from os.path import *\ndef asset(f):\n    return f\n{own}"),
+            0,
+        ),
+        (
+            "from functools import *\n\n\n@lru_cache\ndef own():\n    return 1\n".to_string(),
+            0,
+        ),
+        (
+            format!("from os.path import *\nfrom b import *\nfrom barca import asset\n{own}"),
+            1,
+        ),
+        (format!("from common import *\n{own}"), 1),
+    ] {
+        let read = extract_pipeline(&a, "a.py", star_of(UNREAD, "from barca import asset\n"));
+        assert_eq!(read.ok().unwrap().0.len(), nodes, "{a}");
+    }
+    let theirs = "def asset(f):\n    return f\n\n\nNAMES = globals()\n";
+    let a = format!("from b import *\n{own}");
+    assert_eq!(
+        extract_pipeline(&a, "a.py", star_of(theirs, ""))
+            .unwrap()
+            .0
+            .len(),
+        0
+    );
+}

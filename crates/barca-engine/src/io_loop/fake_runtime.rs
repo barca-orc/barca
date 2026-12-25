@@ -35,6 +35,9 @@ pub(super) struct Seen {
     /// Each resume: the worker and how each child ended (its artifact's path, or its error).
     pub(super) resumed: Vec<(WorkerId, Vec<Result<String, String>>)>,
     pub(super) retired: Vec<WorkerId>,
+    /// Each worker asked to stop ([`Runtime::stop`]; it is in `retired` too) and what says
+    /// it is gone: a test sends on it, and the worker is not gone until it does.
+    pub(super) stopping: Vec<(WorkerId, tokio::sync::oneshot::Sender<()>)>,
     pub(super) shut_down: bool,
 }
 
@@ -252,6 +255,19 @@ impl Runtime for Fake {
 
     fn retire(&mut self, worker: WorkerId) {
         self.seen.lock().unwrap().retired.push(worker);
+    }
+
+    fn stop(&mut self, worker: WorkerId) -> Waiting<'static, ()> {
+        let (gone, is_gone) = tokio::sync::oneshot::channel();
+        let mut seen = self.seen.lock().unwrap();
+        seen.retired.push(worker);
+        seen.stopping.push((worker, gone));
+        Box::pin(async move {
+            // Never gone when the test dropped its end without sending.
+            if is_gone.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
     }
 
     fn lost(&mut self, _worker: WorkerId, _running: bool) -> Waiting<'_, Option<String>> {

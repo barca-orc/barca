@@ -233,34 +233,103 @@ fn star_doubt(
                  `class`, an assignment or an import). {again} See `barca docs assets`."
             ),
         ),
-        StarDoubt::OnlyFrom(why) => {
-            let (cannot_read, fix_module) = match why.as_ref() {
+        StarDoubt::OnlyFrom(stars) => {
+            let (does_not_import, import) = if name == "barca" {
+                (
+                    "does not import barca".to_string(),
+                    "import barca".to_string(),
+                )
+            } else {
+                (
+                    format!("does not import `{name}`"),
+                    format!("from barca import {export}"),
+                )
+            };
+            // Why one star import leaves the name in doubt, and what to do about its module.
+            let why = |doubt: &StarDoubt| match doubt {
                 StarDoubt::SyntaxError { file, problem } => (
                     format!("{file} has a syntax error ({problem})"),
-                    format!("Fix the syntax error in {file}, or import"),
+                    Some(format!("Fix the syntax error in {file}, or import")),
                 ),
                 StarDoubt::Refused { file, what, line } => (
                     format!("{file} (line {line}) uses {what}"),
-                    format!(
+                    Some(format!(
                         "barca reads a star import without running it only from a module \
                          that {STAR_READABLE}. Import"
+                    )),
+                ),
+                StarDoubt::MayNotRun { file } => (
+                    format!(
+                        "it is inside a block that may not run ({file} binds the name to \
+                         barca's)"
+                    ),
+                    Some(
+                        "barca does not decide whether an `if` or a `try` runs. Move the star \
+                         import out of the block, or import"
+                            .to_string(),
                     ),
                 ),
-                // Not built ([`crate::decorator_args::BarcaNames`]).
                 _ => (
-                    "it is not a module barca reads".to_string(),
-                    "Import".to_string(),
+                    "it is not a module of this project (an installed or a missing one)"
+                        .to_string(),
+                    None,
                 ),
+            };
+            let written_at = |star: usize| {
+                let text = source[star.min(source.len())..]
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                format!("`{text}` (line {})", line_of(star))
+            };
+            let outside = "barca reads a star import without running it only from a module of \
+                           the project. Import";
+            let (cannot_read, fix_module, below) = match stars.as_slice() {
+                [(star, doubt)] => {
+                    let (reason, fix) = why(doubt);
+                    let cannot = match doubt {
+                        StarDoubt::MayNotRun { .. } => {
+                            format!("only {} can bind it, and {reason}", written_at(*star))
+                        }
+                        _ => format!(
+                            "only {} can bind it, and barca cannot read what it binds: {reason}",
+                            written_at(*star)
+                        ),
+                    };
+                    (
+                        cannot,
+                        fix.unwrap_or_else(|| outside.to_string()),
+                        "the star import",
+                    )
+                }
+                several => {
+                    let each: Vec<String> = several
+                        .iter()
+                        .map(|(star, doubt)| format!("{}: {}", written_at(*star), why(doubt).0))
+                        .collect();
+                    // The first module of the project among them is the one to fix; with
+                    // none, the rule.
+                    let fix = several.iter().find_map(|(_, doubt)| why(doubt).1);
+                    (
+                        format!(
+                            "only its star imports can bind it, and barca cannot tell what \
+                             they bind: {}",
+                            each.join("; ")
+                        ),
+                        fix.unwrap_or_else(|| outside.to_string()),
+                        "the star imports",
+                    )
+                }
             };
             (
                 format!(
-                    "cannot tell whether {what_is}: this file does not import `{name}`, only \
-                     `{written}` (line {star_line}) can bind it, and barca cannot read what \
-                     it binds: {cannot_read}"
+                    "cannot tell whether {what_is}: this file {does_not_import}, {cannot_read}"
                 ),
                 format!(
-                    "{fix_module} the name from barca in this file, below the star import \
-                     (`from barca import {export}`). See `barca docs assets`."
+                    "{fix_module} the name from barca in this file, below {below} \
+                     (`{import}`), or by name from the module that defines it when it is not \
+                     barca's. See `barca docs assets`."
                 ),
             )
         }

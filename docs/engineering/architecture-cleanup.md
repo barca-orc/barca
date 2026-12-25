@@ -242,9 +242,10 @@ Note, 2026-11-04: [#796](https://github.com/barca-orc/barca/pull/796) (0.39.4) s
 incremental part of this step ahead of steps 2b and 3: a server-wide claim per asset step
 ([`claims.rs`](../../crates/barca-service/src/serve/claims.rs)) lets a run wait on another run's in-flight
 step and take its artifact as a cache hit. Execution lifetime still belongs to the originating
-run's pool. It is kept on under `serve` as experimental (#800, item 8). What remains of this
-step, in #654: shared work surviving the cancellation of the run that started it
-(INV-CANCEL-01). The handoff now waits for the owner's row (the claim is held until the
+run's pool. It is kept on under `serve` as experimental (#800, item 8). A cancelled run now goes on
+with the steps another run is waiting for (#654), still in its own pool: what INV-CANCEL-01
+asks beyond that (a run that reaches the step later, a step stopped in `parallel()`) is listed
+in the execution specification's gaps. The handoff now waits for the owner's row (the claim is held until the
 owner's recorder has written it), and a run takes a step another run finished while it was
 going (0.51.0); neither is step 2b's guarded publication or an atomic decide-and-claim for
 a complete resolved identity. Step 2b's

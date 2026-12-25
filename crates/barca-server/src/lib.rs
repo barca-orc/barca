@@ -58,6 +58,7 @@ mod telemetry;
 mod ui;
 mod views;
 mod watch;
+mod watch_budget;
 
 #[cfg(test)]
 mod layering_tests;
@@ -398,7 +399,7 @@ pub async fn serve(config: ServeConfig) -> Result<Stopped, ServeError> {
         match watch::spawn(state.clone()) {
             Ok(w) => Some(w),
             Err(e) => {
-                barca_service::errln!("[barca] watch disabled: {e}");
+                barca_service::errln!("{}", watch::disabled_line(&e));
                 None
             }
         }
