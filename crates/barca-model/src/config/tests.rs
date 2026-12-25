@@ -512,6 +512,26 @@ fn memory_budgets_are_off_by_default_take_sizes_and_the_env_vars_win() {
 }
 
 #[test]
+fn the_memory_default_is_off_unless_set_and_the_env_var_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(resolve_none(None, dir.path()).unwrap().memory_default, None);
+    write_toml(dir.path(), "[execution]\nmemory_default = \"2GB\"\n");
+    assert_eq!(
+        resolve_none(None, dir.path()).unwrap().memory_default,
+        Some((2_000_000_000, "[execution] memory_default"))
+    );
+    let cfg = resolve_vars(None, dir.path(), &[("BARCA_MEMORY_DEFAULT", "1GiB")]).unwrap();
+    assert_eq!(cfg.memory_default, Some((1 << 30, "BARCA_MEMORY_DEFAULT")));
+    let cfg = resolve_vars(None, dir.path(), &[("BARCA_MEMORY_DEFAULT", "off")]).unwrap();
+    assert_eq!(cfg.memory_default, None);
+    for bad in ["50%", "lots", "0"] {
+        let err = resolve_vars(None, dir.path(), &[("BARCA_MEMORY_DEFAULT", bad)]).unwrap_err();
+        assert!(matches!(err, BarcaError::Usage(_)), "{bad}: {err}");
+        assert!(err.to_string().contains("BARCA_MEMORY_DEFAULT"), "{err}");
+    }
+}
+
+#[test]
 fn the_drain_timeout_defaults_to_30_seconds_and_server_drain_timeout_sets_it() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(

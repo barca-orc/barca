@@ -105,6 +105,30 @@ fn share_key<W: Schedulable>(
     Some((item.step_id.display(), identity.to_string()))
 }
 
+/// Start the wait of `item_id` (the step `node`) for the claim run `owner` holds on it: the
+/// loop is told when the claim ends ([`LoopEvent::Settled`]). With `trace`, when the loop's
+/// trace began, the wait is said there.
+fn wait_for(
+    tx: &tokio::sync::mpsc::Sender<LoopEvent>,
+    trace: Option<std::time::Instant>,
+    item_id: ItemId,
+    node: &str,
+    owner: &str,
+    settled: crate::run_host::Settled,
+) -> JoinHandle<()> {
+    if let Some(start) = trace {
+        barca_model::errln!(
+            "[trace]  {:>8.1}ms  {node} waits for run {owner}, which is computing it",
+            start.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let artifact = settled.await;
+        let _ = tx.send(LoopEvent::Settled { item_id, artifact }).await;
+    })
+}
+
 /// Wait until the shared capacity changes, when the run waits in its line; never otherwise.
 pub(super) async fn share_changed(share: &mut Option<Share>) {
     match share {
@@ -214,23 +238,58 @@ impl EngineLoop {
                     lease.push(item_id);
                 }
                 crate::run_host::StepClaim::Theirs { owner, settled } => {
-                    if self.trace_on {
-                        barca_model::errln!(
-                            "[trace]  {:>8.1}ms  {} waits for run {owner}, which is computing it",
-                            self.trace_start.elapsed().as_secs_f64() * 1000.0,
-                            key.0
-                        );
-                    }
-                    let tx = self.timers_tx.clone();
-                    let task = tokio::spawn(async move {
-                        let artifact = settled.await;
-                        let _ = tx.send(LoopEvent::Settled { item_id, artifact }).await;
-                    });
+                    let task = wait_for(
+                        &self.timers_tx,
+                        self.trace_on.then_some(self.trace_start),
+                        item_id,
+                        &key.0,
+                        &owner,
+                        settled,
+                    );
                     steps.awaiting.insert(item_id, task);
                 }
             }
         }
         lease
+    }
+
+    /// The step at the head of the ready queue waits for another run of the server that is
+    /// executing it, or takes what one finished since this run started: true when it did, and
+    /// the head is another step now. Asked before the head needs this run's capacity, the
+    /// shared one or a worker, none of which a wait takes: a run is among a step's waiters as
+    /// soon as it reaches the step, not when it could have started it, so a cancelled owner
+    /// keeps the step going for it (`barca_service::serve::claims`). Nothing is claimed for a
+    /// head that is this run's own to execute: that happens when it is leased
+    /// ([`Self::claim_batch`]).
+    pub(super) fn await_head(&mut self, coord: &mut Coordinator) -> bool {
+        let Some(steps) = self.steps.as_mut() else {
+            return false;
+        };
+        let Some(head) = coord.ready_items().next() else {
+            return false;
+        };
+        let Some(key) = share_key(coord.item(head)) else {
+            return false;
+        };
+        let Some((owner, settled)) = steps.host.step_elsewhere(&steps.run_id, &key) else {
+            return false;
+        };
+        let item_id = coord.next_ready().expect("the head is ready");
+        let task = wait_for(
+            &self.timers_tx,
+            self.trace_on.then_some(self.trace_start),
+            item_id,
+            &key.0,
+            &owner,
+            settled,
+        );
+        steps.awaiting.insert(item_id, task);
+        // What the shared capacity admitted for this head goes back, as for a lease that
+        // claimed nothing.
+        if let Some(share) = self.share.as_mut() {
+            share.grant = None;
+        }
+        true
     }
 
     /// `item_id` finished on one of this run's workers: its claim keeps `artifact` for the

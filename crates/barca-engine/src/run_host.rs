@@ -17,7 +17,7 @@ pub type StepKey = (String, String);
 
 /// A wait for a step another run is computing: its artifact when that run finished it, `None`
 /// when its claim ended without one.
-pub(crate) type Settled = Pin<Box<dyn Future<Output = Option<serde_json::Value>> + Send>>;
+pub type Settled = Pin<Box<dyn Future<Output = Option<serde_json::Value>> + Send>>;
 
 /// The outcome of [`RunHost::claim_step`].
 pub enum StepClaim {
@@ -159,6 +159,14 @@ pub trait RunHost: Send + Sync + std::fmt::Debug {
     fn shares_steps(&self) -> bool;
     /// Claim `key` for `run_id` as it is leased to one of its workers.
     fn claim_step(&self, run_id: &str, key: &StepKey) -> StepClaim;
+    /// Another run's claim on `key`, which `run_id` has ready and has not leased: its owner
+    /// and the wait for it, when [`Self::claim_step`] would answer [`StepClaim::Theirs`], and
+    /// `None` otherwise. Nothing is claimed. The loop asks it for the step at the head of its
+    /// ready queue before that step needs capacity or a worker, so a run counts among a
+    /// step's waiters ([`Self::step_wanted`]) from the moment it reaches the step.
+    fn step_elsewhere(&self, _run_id: &str, _key: &StepKey) -> Option<(String, Settled)> {
+        None
+    }
     /// A worker of `run_id` reported `key` finished with `artifact`. The runs waiting on it
     /// take it as a cache hit once whoever records the run says its row is written
     /// ([`Self::step_recorded`], [`Self::steps_recorded`]), not before: the loop has no

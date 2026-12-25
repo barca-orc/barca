@@ -3,15 +3,16 @@
 
 use super::*;
 
-/// The memory estimate `id` is admitted and held at, in bytes (#1152): its node's estimate, 0
-/// when it has none, and 0 for a sensor that is not counted against the capacity (#1160), a
-/// poll and not a load.
-pub(super) fn item_memory(coord: &Coordinator, cost: &CostModel, id: ItemId) -> u64 {
+/// The memory `id` is admitted and held at, in bytes (#1152): its node's estimate, `default`
+/// when it has none (`[execution] memory_default`, 0 unless set), and 0 for a sensor that is
+/// not counted against the capacity (#1160), a poll and not a load.
+pub(super) fn item_memory(coord: &Coordinator, cost: &CostModel, id: ItemId, default: u64) -> u64 {
     let item = coord.item(id);
     if item.spec.weight() == 0 {
         return 0;
     }
-    cost.memory_bytes(&item.step_id.display())
+    cost.memory_estimate(&item.step_id.display())
+        .map_or(default, |m| m.bytes)
 }
 
 /// The most sensors that are not counted against the capacity a worker leases at once: a
@@ -86,6 +87,11 @@ impl EngineLoop {
             if !self.config.host.starts_steps() {
                 self.leave_line(coord);
                 return;
+            }
+            // A step another run of the server is executing waits for that run from here
+            // (#654): the wait takes no capacity and no worker, and the next step is the head.
+            if self.await_head(coord) {
+                continue;
             }
             // The capacity is full for the step next in line: nothing starts until enough of
             // what is running finishes, and nothing queued behind it goes first (#436).
@@ -218,7 +224,7 @@ impl EngineLoop {
                 || self.share.as_ref().is_some_and(|s| s.memory.is_some())
             {
                 for &id in &batch {
-                    let bytes = item_memory(coord, cost, id);
+                    let bytes = item_memory(coord, cost, id, self.config.memory_default);
                     if bytes > 0 {
                         self.reserved.insert(id, bytes);
                     }
@@ -324,7 +330,7 @@ impl EngineLoop {
         coord
             .head_call()
             .into_iter()
-            .map(|id| item_memory(coord, cost, id))
+            .map(|id| item_memory(coord, cost, id, self.config.memory_default))
             .max()
             .unwrap_or(0)
     }
@@ -371,10 +377,20 @@ impl EngineLoop {
         };
         let node = coord.item(head).step_id.base_id().to_string();
         if self.trace_on || self.memory_waits.insert(node.clone()) {
+            // A step with no estimate waits only under `memory_default`, and says which.
+            let estimated = coord.head_call().into_iter().any(|id| {
+                cost.memory_estimate(&coord.item(id).step_id.display())
+                    .is_some()
+            });
             barca_model::run_line!(
                 Always,
-                "[barca] {} waits for memory: estimated {}, {} of the {} memory budget in use",
+                "[barca] {} waits for memory: {} {}, {} of the {} memory budget in use",
                 barca_model::names::short_name(&node),
+                if estimated {
+                    "estimated"
+                } else {
+                    "no estimate, the default"
+                },
                 barca_model::cache_size::human(need),
                 barca_model::cache_size::human(active + parked),
                 barca_model::cache_size::human(budget),
@@ -444,7 +460,7 @@ impl EngineLoop {
             k
         };
         let head_est = cost.estimate(&head_node);
-        let head_memory = item_memory(coord, cost, first);
+        let head_memory = item_memory(coord, cost, first, self.config.memory_default);
         let budget = head_est * k as f64 * 1.5;
         let mut acc = head_est;
         let mut len = 1;
@@ -470,7 +486,9 @@ impl EngineLoop {
             // Under a memory budget, nothing estimated above the head is leased behind it:
             // the worker holds the largest estimate of its lease, and only the head's was
             // admitted (#1152).
-            if self.memory_counted() && item_memory(coord, cost, id) > head_memory {
+            if self.memory_counted()
+                && item_memory(coord, cost, id, self.config.memory_default) > head_memory
+            {
                 break;
             }
             let est = cost.estimate(&coord.item(id).step_id.display());

@@ -75,6 +75,10 @@ pub struct IoConfig {
     /// The most the memory estimates of the steps running at once may add up to, in bytes
     /// (`[execution] memory_budget`, `BARCA_MEMORY_BUDGET`, #1152). `None`: no budget.
     pub memory_budget: Option<u64>,
+    /// What a step with no memory estimate is admitted and held at under a memory budget, the
+    /// run's or its server's, in bytes (`[execution] memory_default`, `BARCA_MEMORY_DEFAULT`,
+    /// #1152). 0: nothing, so such a step is never held back by memory.
+    pub memory_default: u64,
     /// What hosts the run ([`crate::run_host`]). Under `barca serve`: a step is leased only once
     /// the capacity the server's runs share admits it too (`[server] capacity`, #628), and a
     /// step another run is executing is waited for instead of executed again (#654).

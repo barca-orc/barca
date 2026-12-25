@@ -796,7 +796,17 @@ async fn explain_dag_once(
     let weights = planned_weights(&exec_plan);
     for r in &mut steps {
         r.weight = weights.get(recover::base_of(&r.id)).copied();
-        r.memory = memory.get(recover::base_of(&r.id)).copied();
+        r.memory = memory.get(recover::base_of(&r.id)).copied().or_else(|| {
+            // No recorded peak: what `[execution] memory_default` reserves for it, when set.
+            // A sensor that is not counted against the capacity reserves nothing.
+            let counted = r.kind != "sensor" || r.weight.is_some();
+            let (bytes, _) = cfg.memory_default.filter(|_| counted)?;
+            Some(barca_model::node_estimate::MemoryEstimate {
+                bytes,
+                observations: 0,
+                source: barca_model::node_estimate::MemorySource::Default,
+            })
+        });
     }
     let capacity = sizing_for(cfg, None).capacity;
     if !quiet {
@@ -880,6 +890,7 @@ async fn explain_dag_once(
             uploads_before_steps: cfg.returned_uploads_only,
             capacity,
             memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
+            memory_default: cfg.memory_default.map(|(bytes, _)| bytes),
             partition_selection: narrowing.as_ref().map(|n| n.report()),
             sensors,
             sinks_mode: cfg.sinks.report(),
