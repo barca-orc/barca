@@ -547,6 +547,9 @@ pub struct ExplainResult {
     /// The run's memory budget in bytes (`[execution] memory_budget`, `BARCA_MEMORY_BUDGET`,
     /// #1152). Absent when there is none.
     pub memory_budget: Option<u64>,
+    /// What a step with no memory estimate reserves of a memory budget, in bytes
+    /// (`[execution] memory_default`, `BARCA_MEMORY_DEFAULT`, #1152). Absent when not set.
+    pub memory_default: Option<u64>,
     /// See `barca_service::results::GetResult::partition_selection`.
     pub partition_selection: Option<PartitionSelectionReport>,
     /// The sensors of the plan and where the value the prediction used for each came from
@@ -677,6 +680,9 @@ impl Serialize for ExplainResult {
         if let Some(budget) = &self.memory_budget {
             s.serialize_field("memory_budget", budget)?;
         }
+        if let Some(default) = &self.memory_default {
+            s.serialize_field("memory_default", default)?;
+        }
         s.serialize_field("steps", &self.steps)?;
         s.serialize_field("summary", &self.summary)?;
         s.serialize_field("up_to_date", &up_to_date(&self.steps))?;
@@ -718,6 +724,8 @@ impl<'de> Deserialize<'de> for ExplainResult {
             #[serde(default)]
             memory_budget: Option<u64>,
             #[serde(default)]
+            memory_default: Option<u64>,
+            #[serde(default)]
             partition_selection: Option<PartitionSelectionReport>,
             #[serde(default)]
             sensors: Option<SensorsReport>,
@@ -742,6 +750,7 @@ impl<'de> Deserialize<'de> for ExplainResult {
             uploads_before_steps: false,
             capacity: wire.capacity,
             memory_budget: wire.memory_budget,
+            memory_default: wire.memory_default,
             partition_selection: wire.partition_selection,
             sensors: wire.sensors,
             sinks_mode: wire.sinks_mode,

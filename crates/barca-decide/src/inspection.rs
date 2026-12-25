@@ -448,6 +448,7 @@ pub async fn explain(
         uploads_before_steps: false,
         capacity: crate::sizing::sizing_for(cfg, None).capacity,
         memory_budget: cfg.memory_budget.map(|(bytes, _)| bytes),
+        memory_default: cfg.memory_default.map(|(bytes, _)| bytes),
         partition_selection: None,
         sensors: None,
         sinks_mode: None,

@@ -6363,20 +6363,22 @@ components:
           additionalProperties: false
           required: [bytes, observations, source]
           description: Dry run only, the memory a step of the node is expected to take, from the
-            peaks its earlier runs recorded; absent when none is recorded (#1152). Experimental.
+            peaks its earlier runs recorded; absent when none is recorded and
+            [execution] memory_default is not set (#1152). Experimental.
           properties:
             bytes:
               type: integer
               minimum: 1
             observations:
               type: integer
-              minimum: 1
-              description: How many recorded peaks it rests on.
+              minimum: 0
+              description: How many recorded peaks it rests on; 0 when source is default.
             source:
               type: string
-              enum: [node, siblings]
+              enum: [node, siblings, default]
               description: node, the node's (or the key's) own peaks; siblings, the peaks of the
-                node's other partition keys.
+                node's other partition keys; default, no peak is recorded and the step reserves
+                [execution] memory_default.
     ArtifactReference:
       type: object
       additionalProperties: false
@@ -9283,6 +9285,12 @@ components:
           minimum: 1
           description: The run's memory budget in bytes ([execution] memory_budget,
             BARCA_MEMORY_BUDGET); absent when there is none (#1152). Experimental.
+        memory_default:
+          type: integer
+          minimum: 1
+          description: What a step with no memory estimate reserves of a memory budget, in bytes
+            ([execution] memory_default, BARCA_MEMORY_DEFAULT); absent when not set (#1152).
+            Experimental.
         steps:
           type: array
           items:
