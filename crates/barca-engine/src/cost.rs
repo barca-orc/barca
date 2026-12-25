@@ -178,6 +178,7 @@ impl CostModel {
     }
 
     /// [`Self::memory_estimate`] in bytes, 0 when there is none.
+    #[cfg(test)]
     pub(crate) fn memory_bytes(&self, node_id: &str) -> u64 {
         self.memory_estimate(node_id).map_or(0, |m| m.bytes)
     }

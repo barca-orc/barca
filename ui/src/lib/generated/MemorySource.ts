@@ -3,4 +3,4 @@
 /**
  * What a step's memory estimate rests on.
  */
-export type MemorySource = "node" | "siblings";
+export type MemorySource = "node" | "siblings" | "default";

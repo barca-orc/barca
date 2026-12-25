@@ -787,7 +787,8 @@ peak of its own takes the largest estimate of its node's other keys.
 `barca get pipeline.py --dry-run --json` shows it on each step that has one:
 `"memory": {"bytes": 2147483648, "observations": 5, "source": "node"}`, the estimate, how many
 recorded peaks it rests on, and `node` (the node's or the key's own peaks; `siblings` is the
-other keys' peaks). A node with no recorded peak has no `memory`.
+other keys' peaks). A node with no recorded peak has no `memory`, unless `memory_default`
+(below) is set: then it has `"source": "default"`, that size and 0 observations.
 
 Where the peak is known: on **Linux** every step's own peak (the worker resets its high-water
 mark when a step starts). On **macOS and elsewhere** only a step that raised its worker's
@@ -807,7 +808,8 @@ what the running steps' estimates leave of the budget, as well as its weight fit
 capacity. The rules:
 
 - **No estimate:** a step with no recorded peak reserves nothing and is never held back by
-  memory. Its first run records one.
+  memory. Its first run records one. `memory_default` (below) makes it reserve a size you
+  choose instead.
 - **Larger than the budget:** it counts as the whole budget, so it starts once no running step
   holds any memory and runs alone among the steps that have an estimate, rather than never.
   Nothing is guaranteed to fit: the budget is a sum of estimates, not a limit on memory.
@@ -829,6 +831,45 @@ capacity. The rules:
 Under `barca serve`, `[server] memory_budget` (or `BARCA_SERVER_MEMORY_BUDGET`) is one budget
 every run of the server shares, beside `[server] capacity` (it needs one): `barca docs
 serve-ops`, "A capacity shared by every run".
+
+### A step that has never been measured: `memory_default`
+
+Experimental (#1152). A new step, and on macOS a light step whose peak is not known, has no
+estimate, so a budget does not count it: several of them can start beside steps that fill the
+budget. `memory_default` is what such a step reserves instead of nothing:
+
+```toml
+# barca.toml
+[execution]
+memory_budget = "10GB"
+memory_default = "6GB"   # or "6GiB", a number of bytes, or "off" (the default)
+```
+
+`BARCA_MEMORY_DEFAULT` wins over it. It is off unless set, and does nothing without a memory
+budget (the run's, or its server's `[server] memory_budget`, which counts each step at what
+its run reserves for it).
+
+- A step with an estimate is counted at the estimate, whether that is below the default or
+  above it. Once a step's first run has recorded a peak, the default no longer applies to it.
+- A default above the budget counts as the whole budget, like an estimate above it: steps with
+  no estimate then run one at a time, rather than never.
+- A sensor that is not counted against the capacity reserves nothing, as without the default.
+- Every key of a batched call and every `parallel()` branch with no estimate reserves the
+  default, once per call and once per branch.
+- When such a step waits, the run says:
+  `[barca] mem_a waits for memory: no estimate, the default 6 GB, 6 GB of the 10 GB memory budget in use`.
+- `barca get pipeline.py --dry-run --json` has `memory_default` (bytes; absent when not set)
+  beside `memory_budget`, and the steps that would reserve it have
+  `"memory": {"bytes": 6000000000, "observations": 0, "source": "default"}`.
+- Like the budget, it changes when steps run, never what they compute.
+
+In a project nothing has run in, with two independent steps that each take 0.8 s, the first
+run with `BARCA_MEMORY_BUDGET=10GB` runs them together; with `BARCA_MEMORY_DEFAULT=6GB` as
+well, one after the other; with `BARCA_MEMORY_DEFAULT=4GB`, together again.
+
+```bash
+BARCA_MEMORY_BUDGET=10GB BARCA_MEMORY_DEFAULT=6GB barca get pipeline.py
+```
 
 ## How a node is identified
 

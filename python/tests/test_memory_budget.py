@@ -225,3 +225,101 @@ def test_a_step_stopped_in_parallel_keeps_its_memory_and_its_branches_do_not_wai
     # `mem_x` ran while `fan` was stopped in `parallel()`, not after it.
     assert got["mem_x"][1] < got["fan_end"][0], got
     assert peak(got, {"mem_x", "mem_y"}) == 1, got
+
+
+def fresh(root, name):
+    """A project nothing has run in: no step has a recorded peak."""
+    project = root / name
+    project.mkdir()
+    write(project)
+    return project
+
+
+def test_a_step_with_no_recorded_peak_reserves_the_memory_default(tmp_path):
+    """Real workers, first runs: nothing is seeded, since no step has run before.
+
+    `mem_a` and `mem_b` are ready together. Each reserves `memory_default` of the budget, so
+    two defaults that do not fit it together run one after the other, and two that fit overlap.
+    """
+
+    def first_run(name, **env):
+        project = fresh(tmp_path, name)
+        proc = cli(project, "get", "total", "p.py", "-o", "value", "--json", **env)
+        return json.loads(proc.stdout), proc.stderr, peak(spans(project), {"mem_a", "mem_b"})
+
+    # Off by default: under a budget alone, a step with no estimate reserves nothing.
+    _, stderr, together = first_run("budget_only", BARCA_MEMORY_BUDGET="10GB")
+    assert together == 2
+    assert "waits for memory" not in stderr
+
+    # The default alone does nothing: there is no budget to reserve it of.
+    _, _, together = first_run("default_only", BARCA_MEMORY_DEFAULT="6GB")
+    assert together == 2
+
+    # 6 GB + 6 GB does not fit 10 GB: one after the other, and the run says why.
+    tight, stderr, together = first_run(
+        "tight", BARCA_MEMORY_BUDGET="10GB", BARCA_MEMORY_DEFAULT="6GB"
+    )
+    assert together == 1
+    assert (
+        "waits for memory: no estimate, the default 6 GB, 6 GB of the 10 GB memory budget in use"
+        in stderr
+    ), stderr
+
+    # 4 GB + 4 GB fits: they overlap.
+    roomy, _, together = first_run("roomy", BARCA_MEMORY_BUDGET="10GB", BARCA_MEMORY_DEFAULT="4GB")
+    assert together == 2
+
+    # The default decides when steps run, never what they compute.
+    assert tight["final_output"] == roomy["final_output"] == 3
+    hashes = lambda doc: {s["id"]: s.get("run_hash") for s in doc["steps"]}  # noqa: E731
+    assert hashes(tight) == hashes(roomy)
+
+
+def test_a_recorded_peak_replaces_the_memory_default(tmp_path):
+    """A step that has an estimate is counted at it, below the default or above it.
+
+    Seeded, as in the tests above: 1 GB each, under a default of 6 GB and a budget of 10 GB,
+    the two overlap where two steps with no estimate do not.
+    """
+    write(tmp_path)
+    cli(tmp_path, "get", "total", "p.py")
+    (tmp_path / "spans.txt").unlink(missing_ok=True)
+    seed(tmp_path, {"p.py:mem_a": (1 * GB, 3), "p.py:mem_b": (1 * GB, 3)})
+    cli(
+        tmp_path,
+        "get",
+        "total",
+        "p.py",
+        "--refresh",
+        "mem_a,mem_b",
+        BARCA_MEMORY_BUDGET="10GB",
+        BARCA_MEMORY_DEFAULT="6GB",
+    )
+    assert peak(spans(tmp_path), {"mem_a", "mem_b"}) == 2
+
+
+def test_the_dry_run_shows_the_memory_default_and_which_steps_take_it(tmp_path):
+    write(tmp_path)
+    (tmp_path / "barca.toml").write_text(
+        '[execution]\nmemory_budget = "10GB"\nmemory_default = "6GB"\n'
+    )
+    dry = json.loads(cli(tmp_path, "get", "total", "p.py", "--dry-run", "--json").stdout)
+    assert dry["memory_budget"] == 10 * GB
+    assert dry["memory_default"] == 6 * GB
+    by_default = {"bytes": 6 * GB, "observations": 0, "source": "default"}
+    assert {s["id"]: s.get("memory") for s in dry["steps"]} == {
+        "p.py:mem_a": by_default,
+        "p.py:mem_b": by_default,
+        "p.py:total": by_default,
+    }
+
+    # Without the setting the key is absent and such a step has no `memory`.
+    (tmp_path / "barca.toml").write_text('[execution]\nmemory_budget = "10GB"\n')
+    dry = json.loads(cli(tmp_path, "get", "total", "p.py", "--dry-run", "--json").stdout)
+    assert "memory_default" not in dry
+    assert all("memory" not in s for s in dry["steps"])
+
+    (tmp_path / "barca.toml").write_text('[execution]\nmemory_default = "50%"\n')
+    bad = cli(tmp_path, "get", "total", "p.py", "--dry-run", code=2)
+    assert "[execution] memory_default" in bad.stderr

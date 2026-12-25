@@ -68,6 +68,7 @@ impl SensorPoller {
             sensor_pool: sizing.sensor_pool,
             capacity: sizing.capacity,
             memory_budget: self.cfg.memory_budget.map(|(bytes, _)| bytes),
+            memory_default: self.cfg.memory_default.map_or(0, |(bytes, _)| bytes),
             host: barca_engine::run_host::LocalHost::shared(),
             run_id: self.poll_id.clone(),
             datadog: None,

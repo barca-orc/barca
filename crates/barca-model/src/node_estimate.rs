@@ -44,6 +44,9 @@ pub enum MemorySource {
     Node,
     /// No peak is recorded for this partition key: the peaks of the node's other keys.
     Siblings,
+    /// No peak is recorded for the node: `[execution] memory_default`, what such a step
+    /// reserves of a memory budget. `observations` is 0.
+    Default,
 }
 
 /// The memory a step is expected to take while it runs: a recent peak resident memory of its

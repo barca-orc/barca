@@ -309,6 +309,7 @@ pub(super) fn test_config(run_id: &str, pool_size: usize) -> IoConfig {
         sensor_pool: pool_size,
         capacity: pool_size,
         memory_budget: None,
+        memory_default: 0,
         host: crate::run_host::LocalHost::shared(),
         run_id: format!("{run_id}-{}", std::process::id()),
         datadog: None,
