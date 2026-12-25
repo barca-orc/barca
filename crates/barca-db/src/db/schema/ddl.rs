@@ -294,6 +294,9 @@ pub(crate) const ADDED_TABLES: &[(&str, &str)] = &[
     // On a server: the recorded requests of a run a client is still posting in parts (#1357,
     // `crate::db::ledger_parts`).
     ("ledger_parts", crate::db::ledger_parts::CREATE),
+    // On a server: the step ids a refresh on another machine named and has not posted yet
+    // (#1381, `crate::db::ledger_refreshes`).
+    ("ledger_refreshes", crate::db::ledger_refreshes::CREATE),
 ];
 
 /// Create every table of [`ADDED_TABLES`] that is missing.

@@ -105,8 +105,8 @@ def toml(store: Path, url: str | None) -> str:
 class Server(Serve):
     """A `barca serve --no-schedule` of its own copy of the project, on `port`."""
 
-    def __init__(self, root: Path, port: int) -> None:
-        super().__init__(root, "--no-schedule", env=_pool_env(), port=port)
+    def __init__(self, root: Path, port: int, env: dict[str, str] | None = None) -> None:
+        super().__init__(root, "--no-schedule", env=env or _pool_env(), port=port)
 
     def get(self, path: str) -> tuple[int, object]:
         """The HTTP status and the decoded body, error responses included."""
@@ -123,9 +123,11 @@ class Server(Serve):
 
 
 class Team:
-    """One server and two project copies, `a` and `b`, sharing its store."""
+    """One server and two project copies, `a` and `b`, sharing its store. `server_env` is the
+    server's environment when it is not this module's."""
 
-    def __init__(self, tmp: Path) -> None:
+    def __init__(self, tmp: Path, server_env: dict[str, str] | None = None) -> None:
+        self.server_env = server_env
         self.store = tmp / "store"
         self.store.mkdir()
         self.port = free_port()
@@ -145,7 +147,7 @@ class Team:
         return self.servers[-1]
 
     def start(self) -> Server:
-        self.servers.append(Server(self.server_root, self.port))
+        self.servers.append(Server(self.server_root, self.port, self.server_env))
         return self.server
 
     def stop(self) -> None:

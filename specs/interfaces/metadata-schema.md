@@ -242,6 +242,18 @@ every database from before 0.29.2 (#629):
   and does not know the table): readers ignore it, and the next request that records a run
   deletes it. Created by `init_db`; a reader of a database without the table (written by
   an earlier release, read as it is) leaves nothing out. Older binaries ignore it.
+- `ledger_refreshes` (#1381, on a server): `(run_id TEXT, node_id TEXT, created_at TEXT,
+  PRIMARY KEY (run_id, node_id)) WITHOUT ROWID`, the step ids a refresh on another machine
+  named (`POST /ledger/refresh`; `run_id` is that machine's run id) until its run is posted.
+  A post of that run verified against the store's digest replaces a success the ledger
+  holds with another digest for such a step (one recorded after the refresh), where any other
+  post leaves the held row; one verified by size alone (an object store) invalidates the held
+  row and its own. The rows are deleted in the transaction that records the run. The rows of
+  a refresh whose run is never recorded are deleted once they are 30 days old, when the
+  server starts, by a refresh request and by a recorded post: a seek of the primary key for
+  each refresh held, which is dated by its first row. Created by `init_db`. Older
+  binaries ignore it: a server of 0.63.9 or earlier run on the database leaves the rows, and
+  they say nothing once their run is recorded.
 - `idx_runs_client (client_run_id) WHERE client_run_id IS NOT NULL` (#1357, a partial index on
   `runs`): the run a client's post was recorded as, looked up by every `POST /ledger/runs`,
   which scanned `runs` before. Only posted runs are in it. Opening an older database builds it;
@@ -547,9 +559,15 @@ not exhaustive at its limit; ordinary step outcomes still report independent fai
 Format 1 adds nullable `materializations.refresh_invalidated_by` (TEXT), the run that first
 superseded a pre-acceptance successful row. Ordinary cache lookups exclude non-null rows. Ledger posts may replace them, while
 retaining the previous digest for non-determinism diagnostics. Historical inspection and explicit pins retain
-access to the rows. A transaction marks only the selected identities with `created_at` before
+access to the rows. A refresh of this machine's own database (a local run, a run a server
+queued) marks, in one transaction, only the selected identities with `created_at` before
 the refresh's original acceptance time, normalizing legacy whole-second timestamps; retries
-leave later successes eligible. The marker is independent of run retention and survives
+leave later successes eligible. A refresh another machine asks a server for
+(`POST /ledger/refresh`) marks every success held for the selected identities, whenever it
+was recorded, except the rows of the refreshing run itself, and a row recorded between that
+and the refreshing run's post is marked by the post that replaces it, or, when the store
+gave no digest to verify that post with, together with that post's own row
+(`ledger_refreshes`, #1381). The marker is independent of run retention and survives
 backup/restore. Older snapshots gain the nullable column through additive migration.
 Conformance: `refresh_invalidations_survive_reopen_and_agree_across_lookup_paths` and
 `python/tests/test_refresh_failure_retry.py`.

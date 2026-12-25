@@ -3373,7 +3373,7 @@ paths:
               $ref: '#/components/schemas/LedgerRefresh'
       responses:
         '200':
-          description: Invalidation committed; repeated acceptance preserves later successes
+          description: Invalidation committed; a request of a run that is already recorded changes nothing
           content:
             application/json:
               schema:
@@ -3418,16 +3418,34 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
       description: 'The client supplies the planned refresh identities after applying selection,
-        cutoff and pin rules. Matching successes older than accepted_at (Unix seconds) cease to be
-        ordinary cache hits. History and explicit pins remain readable. The server commits before
+        cutoff and pin rules. Every success the server holds for those identities when the
+        request arrives ceases to be an ordinary cache hit, whenever it was recorded: the
+        client is about to compute them again and overwrite their objects in the store. A
+        result another machine posted after the refresh command started is included, a step
+        the refreshing run never computes (it was killed) stays invalidated, and a request
+        sent again before the run is recorded invalidates again.
+        accepted_at (Unix seconds) is required and is not compared with anything (up to 0.63.9
+        only the rows recorded before it were invalidated, and a result recorded after the
+        refresh command started, such as that command''s own waiting post, stayed valid with a
+        digest the store no longer held). The server keeps the identities until the run
+        run_id is posted: a result of one of them recorded in between is replaced by that
+        run''s post (POST /ledger/runs) when the store reported the object''s digest and it is
+        the post''s, so the ledger then answers with the digest of the object in the store.
+        When the store reported only a size (an object store), the post was not verified to
+        be the object''s bytes: it replaces nothing, both rows are invalidated and the ledger
+        answers with neither. A request of a run that is already recorded changes nothing.
+        Identities whose run is never recorded are dropped after 30 days.
+        History and explicit pins remain readable. The server commits before
         acknowledging run_id; clients must not compute when acceptance fails or is unsupported.
         A body is at most capabilities.ledger_post_bytes of GET /health (413 with the error
         envelope beyond it). A client names more identities in several requests with the same
-        run_id and accepted_at; each request invalidates the identities it names and is
+        run_id; each request invalidates the identities it names and is
         acknowledged on its own, and the client computes only after every one is acknowledged.
         barca sends at most 20,000 identities and 1,000,000 bytes of them a request.
         Conformance: crates/barca-server/tests/api.rs
-        (a_ledger_request_over_the_reported_limit_is_413) and crates/barca-store/src/ledger.rs
+        (a_ledger_request_over_the_reported_limit_is_413,
+        after_a_refresh_the_ledger_holds_the_digest_of_the_object_in_the_store),
+        crates/barca-db/src/db/ledger_refreshes.rs and crates/barca-store/src/ledger.rs
         (a_large_refresh_is_sent_in_several_requests_under_the_limit).'
   /ledger/runs:
     post:
@@ -10012,7 +10030,11 @@ components:
       required: [run_id, accepted_at, nodes]
       properties:
         run_id: {type: string, minLength: 1}
-        accepted_at: {type: number, minimum: 0}
+        accepted_at:
+          type: number
+          minimum: 0
+          description: Unix seconds of the request. Required; a server after 0.63.9 does not compare
+            it with anything.
         nodes:
           type: array
           items: {type: string}

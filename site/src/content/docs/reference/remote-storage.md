@@ -197,7 +197,10 @@ of it, including what a backup contains, the cadence settings and a server's bac
   fetch a step waits for or of an upload of the run; they share the connection to the store
   with the run's transfers. The small ones go with the run's small uploads, in the order they
   were queued, so a backlog of them is ahead of the run's own small uploads. The ones another
-  command on the machine waits for go next, up to 4 at a time, ahead of both queues ("When an
+  command on the machine waits for go next, up to 4 at a time, ahead of both queues and in
+  addition to their limits: with awaited uploads a process sends up to 68 small ones at once
+  and up to 160 MiB of them, a store sees up to 272 requests from a run with 4 processes, and
+  up to 10 large uploads go at once ("When an
   upload fails after the steps succeeded"). Two uploads to
   the same store location by one run are sent one after the other, in the order queued.
 - How a file is uploaded: to S3, a file of 10 MiB or more goes as a multipart upload of 5 to

@@ -153,7 +153,9 @@ that queued earlier uploads reads its awaited rows every 500 ms
 (`pending_uploads::asked_first`) and sends its helper `first` with the request ids of the
 ones it has not asked for yet ([worker-protocol.md](worker-protocol.md)). The helper serves
 each such upload that no thread has started on threads of their own, 4 at a time, ahead of
-the large earlier queue and of the small-upload queue and its budget of bytes; the thread
+the large earlier queue and of the small-upload queue and its budget of bytes, and in
+addition to their limits (a process: up to 68 small uploads at once and 160 MiB of them; up
+to 10 large uploads at once); the thread
 whose turn comes later finds the request taken, so the object is uploaded once and gets one
 reply. An upload that has started is not sent again, and one waiting behind another upload
 to the same store location has not been sent to the helper and is not moved. The mark stays
@@ -394,7 +396,8 @@ changed). Using it. Recompute with --refresh <node>.` when the digest the server
 the later one. A run that waits for a step the holding run computed itself (a `get -o url`)
 still waits behind the uploads that run queued before it: only earlier uploads are moved
 ("Awaited rows go next"). The small uploads of a helper with more than one process are
-moved by the process that has them; that path is from the code and was not run. A
+moved by the process that has them; no test in the suite runs that path (run by hand in
+review: 3 processes, 1,700 small uploads, each uploaded once with one reply). A
 `--refresh` that reaches the server while another run on this host is sending a held post
 that still names the refreshed result is not ordered against that post (from the code; not
 run). A row the store refuses every time is

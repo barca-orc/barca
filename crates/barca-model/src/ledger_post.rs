@@ -92,6 +92,14 @@ pub const REFRESH_MAX_NODES: usize = 20_000;
 /// because the server does not hold every request before it.
 pub const REASON_PARTS_MISSING: &str = "ledger_parts_missing";
 
+/// The run id a server records the run a client names `client_run_id` under: 12 hex digits, as
+/// every run id, of a digest of the client's run id.
+pub fn server_run_id(client_run_id: &str) -> String {
+    let digest =
+        crate::hash::sha256_hex(format!("barca ledger post\0{}", client_run_id.trim()).as_bytes());
+    digest[..12].to_string()
+}
+
 /// The body of `POST /ledger/runs`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LedgerPost {
@@ -121,14 +129,11 @@ pub struct LedgerPost {
 }
 
 impl LedgerPost {
-    /// The run id a server records this post's run under: 12 hex digits, as every run id, of
-    /// a digest of the poster's run id. Every part of a run sent in several requests names
-    /// the same run before the run row exists, and a part that is sent again finds its rows.
+    /// The run id a server records this post's run under ([`server_run_id`]). Every part of a
+    /// run sent in several requests names the same run before the run row exists, and a part
+    /// that is sent again finds its rows.
     pub fn server_run_id(&self) -> String {
-        let digest = crate::hash::sha256_hex(
-            format!("barca ledger post\0{}", self.run.run_id.trim()).as_bytes(),
-        );
-        digest[..12].to_string()
+        server_run_id(&self.run.run_id)
     }
 
     /// Why the server does not take this request's `part`: a number outside 1 to
@@ -164,9 +169,10 @@ impl LedgerPost {
 pub struct PostAccepted {
     /// The run id the server recorded the run under.
     pub run_id: String,
-    /// Steps whose run hash the ledger already held with a different digest. An explicit
-    /// refresh permits replacement; otherwise the ledger keeps its row. The posting machine
-    /// prints the non-determinism warning for ordinary assets in either case.
+    /// Steps whose run hash the ledger already held with a different digest. A step the run's
+    /// refresh named (`POST /ledger/refresh`) replaces that row, whenever it was recorded;
+    /// otherwise the ledger keeps its row. The posting machine prints the non-determinism
+    /// warning for ordinary assets in either case.
     #[serde(default)]
     pub bytes_changed: Vec<String>,
 }

@@ -16,7 +16,8 @@ from barca._transfer_requests import _Requests
 # `_LANE_BACKLOG` are waiting in every process, the helper starts another process of itself (a
 # lane, `--lane`) and shares them out, up to `BARCA_TRANSFER_PROCESSES` processes in all
 # (`_default_processes`). A lane holds at most `_SMALL_CONCURRENCY * _LANE_BYTES` bytes in
-# flight (16 MiB), so the bound on memory grows by that much per lane.
+# flight (16 MiB), so the bound on memory grows by that much per lane; uploads another
+# command waits for (`first`) go on up to 4 threads beside these, 1 MiB more.
 _LANE_BYTES = 256 * 1024
 _LANE_BACKLOG = 512
 
