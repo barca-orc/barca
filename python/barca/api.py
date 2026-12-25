@@ -545,8 +545,11 @@ def sql(
 ) -> dict:
     """Query cached results with DuckDB SQL without executing assets.
 
-    Returns the CLI envelope: columns, rows (row dictionaries), total and truncated,
-    plus hint when truncated. Files default to project discovery. Requires duckdb.
+    Returns the CLI envelope: columns, rows (row dictionaries), total, truncated and
+    view_notes, plus hint when truncated. view_notes lists the partitioned views that are
+    not wholly the results for the current code and inputs (view, fallback_keys,
+    absent_keys, current_keys); it is empty when every key is. The notes barca prints on
+    stderr are not returned. Files default to project discovery. Requires duckdb.
     ``all=True`` returns every row; otherwise ``limit`` defaults to 100.
     ``env`` selects an environment; ``server`` queries a configured or explicit server.
     Raises BarcaError when the query or command fails.

@@ -424,6 +424,7 @@ impl QueryHelper {
                 total: answer["total"].as_u64().unwrap_or_default(),
                 truncated: answer["truncated"].as_bool().unwrap_or_default(),
                 notes,
+                view_notes: Vec::new(),
             });
         };
         let message = process.scrub(error["message"].as_str().unwrap_or("SQL error"));

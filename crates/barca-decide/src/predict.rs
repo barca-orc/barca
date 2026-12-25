@@ -193,6 +193,49 @@ pub async fn explain_dag_with_keys(
     .await
 }
 
+/// [`explain_dag_with_keys`], and the run hash it gives each key of the nodes `hashes` names
+/// that a run would take from the cache ([`crate::cache::KeyHashes::cached`]): what
+/// `barca sql` reads a partitioned view at (#1388). A windowed node's hashes are listed from
+/// its scratch file once it is decided, as its keys are, so the prediction holds no more
+/// meanwhile than [`Keys::Listed`] does.
+#[allow(clippy::too_many_arguments)]
+pub async fn explain_dag_with_key_hashes(
+    dag: &Dag,
+    cfg: &barca_model::config::ResolvedConfig,
+    target_names: &[String],
+    policy: CachePolicy,
+    command_label: &str,
+    partition: Option<&barca_compile::selection::PartitionSelection>,
+    rules: &crate::freshness::RunRules,
+    file_args: &[String],
+    hashes: &mut crate::cache::KeyHashes,
+) -> Result<
+    (
+        ExplainResult,
+        crate::cache::ExpandedMembership,
+        crate::cache::ExpandedMembership,
+        HeldNodes,
+    ),
+    BarcaError,
+> {
+    hashes.cached = true;
+    explain_dag_inner(
+        dag,
+        cfg,
+        target_names,
+        policy,
+        command_label,
+        partition,
+        rules,
+        file_args,
+        Some(hashes),
+        None,
+        None,
+        Keys::Listed(stream::WINDOW),
+    )
+    .await
+}
+
 /// [`explain_dag_with_keys`] of a dry run that evaluates the plan's sensors first
 /// (`--poll-sensors`): `poll` runs them and the prediction decides with what they returned.
 #[allow(clippy::too_many_arguments)]
@@ -250,7 +293,8 @@ pub async fn explain_dag_with_hashes(
     ),
     BarcaError,
 > {
-    explain_dag_inner(
+    let mut wanted = hashes.is_some().then(crate::cache::KeyHashes::default);
+    let result = explain_dag_inner(
         dag,
         cfg,
         target_names,
@@ -259,12 +303,16 @@ pub async fn explain_dag_with_hashes(
         partition,
         rules,
         file_args,
-        hashes,
+        wanted.as_mut(),
         phases,
         None,
         Keys::Held,
     )
-    .await
+    .await;
+    if let (Some(hashes), Some(wanted)) = (hashes, wanted) {
+        *hashes = wanted.hashes;
+    }
+    result
 }
 
 /// The prediction, a window of keys at a time where `keys` asks for it and the request allows
@@ -281,7 +329,7 @@ async fn explain_dag_inner(
     partition: Option<&barca_compile::selection::PartitionSelection>,
     rules: &crate::freshness::RunRules,
     file_args: &[String],
-    hashes: Option<&mut HashMap<String, String>>,
+    mut hashes: Option<&mut crate::cache::KeyHashes>,
     mut phases: Option<&mut usize>,
     poll: Option<&dyn PollSensors>,
     keys: Keys,
@@ -312,8 +360,9 @@ async fn explain_dag_inner(
     let user_pins = crate::freshness::capture_pins(cfg).await?;
     let replay = poll.map(poll_once::Once::new);
     let poll = replay.as_ref().map(|replay| replay as &dyn PollSensors);
+    // A caller handed run hashes is handed a windowed node's only where its keys are listed.
     if let Some((window, listed)) = keys.windows()
-        && hashes.is_none()
+        && (hashes.is_none() || listed)
     {
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let result = explain_dag_once(
@@ -325,7 +374,7 @@ async fn explain_dag_inner(
             partition,
             rules,
             file_args,
-            None,
+            hashes.as_deref_mut(),
             phases.as_deref_mut(),
             poll,
             Some((window, stopped.clone())),
@@ -391,7 +440,7 @@ async fn explain_dag_once(
     partition: Option<&barca_compile::selection::PartitionSelection>,
     rules: &crate::freshness::RunRules,
     file_args: &[String],
-    hashes: Option<&mut HashMap<String, String>>,
+    mut hashes: Option<&mut crate::cache::KeyHashes>,
     phases: Option<&mut usize>,
     poll: Option<&dyn PollSensors>,
     by_window: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
@@ -595,7 +644,16 @@ async fn explain_dag_once(
         .remote_artifacts()
         .then(|| ArtifactLayout::new(&cfg.local_artifact_dir, &cfg.artifact_root));
     let mut cached_steps = recover::CachedSteps::default();
-    let requested = recover::requested(&exec_plan, &target_ids);
+    let mut requested = recover::requested(&exec_plan, &target_ids);
+    // A caller that reads results by run hash reads those of the nodes it names.
+    if let Some(crate::cache::KeyHashes {
+        of: Some(of),
+        cached: true,
+        ..
+    }) = hashes.as_deref()
+    {
+        requested.extend(of.iter().cloned());
+    }
     // Steps reported as unknown, by base id, with the reason code their dependents inherit.
     let mut unknown_ids: HashMap<String, &'static str> = HashMap::new();
     // Steps whose run hash cannot be predicted because a sensor upstream of them has no
@@ -784,8 +842,13 @@ async fn explain_dag_once(
     } else {
         Vec::new()
     };
-    if let Some(hashes) = hashes {
-        *hashes = state.run_hashes().clone();
+    if let Some(wanted) = hashes.as_deref_mut() {
+        // What is left in `all_outputs` is cached: a step decided to run was never there,
+        // and one whose result is gone was taken out.
+        let held = state.run_hashes().iter().filter(|(id, _)| {
+            wanted.wants(recover::base_of(id)) && (!wanted.cached || all_outputs.contains_key(*id))
+        });
+        wanted.hashes = held.map(|(id, hash)| (id.clone(), hash.clone())).collect();
     }
     let (mut members, mut will_run) = state.into_key_sets();
     if let Some(n) = &narrowing
@@ -795,6 +858,9 @@ async fn explain_dag_once(
     }
     if listed && let Some(streamed) = &streamed {
         streamed.list_keys(&mut members, &mut will_run)?;
+        if let Some(wanted) = hashes {
+            streamed.list_hashes(wanted)?;
+        }
         barca_store::text::trace_since("dry run: keys listed", t0);
     }
     Ok((

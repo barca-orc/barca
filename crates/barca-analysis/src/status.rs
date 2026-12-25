@@ -321,7 +321,7 @@ pub async fn status_from_dag(
     shape: bool,
 ) -> Result<StatusResult, BarcaError> {
     Ok(
-        status_impl(cfg, target_names, dag, python, sample, shape, false)
+        status_impl(cfg, target_names, dag, python, sample, shape, false, None)
             .await?
             .0,
     )
@@ -378,16 +378,17 @@ pub fn group_targets(
     Ok(out)
 }
 
-/// Preserve the given graph and move the prediction's private membership to SQL.
-pub async fn status_from_dag_with_membership(
+/// The status over the given graph, with the prediction's private membership and the run hash
+/// it gives each key of the nodes `hashes` names: SQL reads a partitioned view's current keys
+/// at them (#1388).
+pub async fn status_from_dag_with_key_hashes(
     cfg: &barca_model::config::ResolvedConfig,
     target_names: &[String],
     dag: &barca_model::dag::Dag,
     python: &std::path::Path,
-    sample: usize,
-    shape: bool,
+    hashes: &mut barca_decide::cache::KeyHashes,
 ) -> Result<(StatusResult, barca_decide::cache::ExpandedMembership), BarcaError> {
-    status_impl(cfg, target_names, dag, python, sample, shape, true).await
+    status_impl(cfg, target_names, dag, python, 0, false, true, Some(hashes)).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -399,6 +400,7 @@ async fn status_impl(
     sample: usize,
     shape: bool,
     membership_required: bool,
+    hashes: Option<&mut barca_decide::cache::KeyHashes>,
 ) -> Result<(StatusResult, barca_decide::cache::ExpandedMembership), BarcaError> {
     let t0 = std::time::Instant::now();
     // The sinks this environment's runs write (`BARCA_SINKS`, `[env.<name>] sinks`; #1389):
@@ -421,6 +423,19 @@ async fn status_impl(
             Default::default(),
             Default::default(),
         )
+    } else if let Some(hashes) = hashes {
+        barca_decide::predict::explain_dag_with_key_hashes(
+            dag,
+            cfg,
+            &target_names,
+            CachePolicy::CacheAware,
+            "status",
+            None,
+            &barca_decide::freshness::RunRules::status(),
+            &[],
+            hashes,
+        )
+        .await?
     } else if membership_required {
         barca_decide::predict::explain_dag_with_keys(
             dag,

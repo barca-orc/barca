@@ -2916,6 +2916,15 @@ current key may show its stale last successful result; an unknown derived key se
 requires its source to materialize first, and zero current keys have no result
 view. Excluded historical remote artifacts are not fetched for that view.
 
+`view_notes` (new with #1388, experimental: its keys may change after field use) is always
+present: an array with one object for each partitioned asset the query names that has a
+current key shown at its latest successful result instead of the result for its current code
+and inputs (`fallback_keys`), or a current key with no result and no row (`absent_keys`), out
+of `current_keys`; `view` is the view's name. It is empty when there is nothing to say, and
+for a query the server answers (`POST /sql/query`, which reads no result view). stderr has
+the same counts in words ([barca sql: Which result a view reads](/reference/cli/sql/#which-result-a-view-reads)). For a file of
+statements (`-f`) the key is at the top of the document, once for the file.
+
 <!-- BEGIN GENERATED schema sql -->
 | Key | Type | Present |
 |---|---|---|
@@ -2924,16 +2933,17 @@ view. Excluded historical remote artifacts are not fetched for that view.
 | `rows` | `<user value>` | always |
 | `total` | integer | always |
 | `truncated` | boolean | always |
+| `view_notes` | array | always |
 <!-- END GENERATED schema sql -->
 
 Experimental: `barca sql -f FILE` prints one document for the statements of a SQL file, which
 run in order in one DuckDB ([barca sql: Several queries in one call](/reference/cli/sql/#several-queries-in-one-call)). `statements` has
-one entry per statement that ran: the document above with the statement's SQL as `statement`
-(and `hint` when its rows were cut off), or, for the statement that failed, `statement` and
+one entry per statement that ran: the document above without `view_notes`, with the
+statement's SQL as `statement` (and `hint` when its rows were cut off), or, for the statement that failed, `statement` and
 `error`. `statements_total` counts the statements of the file; the ones past the end of
 `statements` did not run. `failed` is the index in `statements` of the failing statement and
 `error` its message, both `null` when every statement succeeded; a file DuckDB cannot split
-into statements runs none and has `error` alone. The exit code is the failing statement's (2,
+into statements runs none and has `error` alone. `view_notes` is the file's, as above. The exit code is the failing statement's (2,
 or 3 for a remote result that cannot be fetched), with the standard error envelope on stderr
 after the document on stdout.
 
@@ -2953,6 +2963,7 @@ after the document on stdout.
 | `statements[].total` | integer | sometimes |
 | `statements[].truncated` | boolean | sometimes |
 | `statements_total` | integer | always |
+| `view_notes` | array | always |
 <!-- END GENERATED schema sql_script -->
 
 ### status

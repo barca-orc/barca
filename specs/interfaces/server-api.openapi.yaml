@@ -10476,6 +10476,19 @@ components:
         run_hash:
           type: string
           description: The run hash the node's code and inputs give now, when known.
+        fallback_keys:
+          type: integer
+          description: >-
+            Of a partitioned asset: how many of files are a key's latest successful result,
+            because the key has no result for the run hash its code and inputs give now, or
+            has one a run would not take (evicted). The other files are the results for
+            those run hashes. Absent for any other view.
+        absent_keys:
+          type: integer
+          description: >-
+            Of a partitioned asset: how many current keys have no successful result (without
+            an artifact store, none that was not evicted), and so no file. Absent for any
+            other view.
     SqlMissing:
       type: object
       additionalProperties: false

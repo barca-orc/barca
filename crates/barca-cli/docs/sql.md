@@ -18,9 +18,10 @@ function when no explicit name is set:
 - an asset or sensor at its cached result. If its code or inputs changed since it ran, the view
   still shows its last result, and stderr says it is stale and how to refresh it;
 - a task at its last successful result;
-- a partitioned asset as one view over its current keys' latest successful results,
-  with a `partition` column
-  (`week=w1`).
+- a partitioned asset as one view over its current keys, with a `partition` column
+  (`week=w1`): each key at the result for its current code and inputs, the one `barca get`
+  reuses ("Which result a view reads" below);
+- a partitioned task or sensor as one view over its current keys' latest successful results.
 
 When two nodes share a name, both views are named by their full id instead, which you
 quote in SQL (`select * from "pipelines/a.py:orders"`); stderr lists them. Pass files or
@@ -36,7 +37,69 @@ Partition membership comes from the same full cache-aware prediction as a dry ru
 including cached keys, all worker chunks, and derived keys whose source is cached.
 Removing a key excludes its rows from the current view; its materialization and
 artifact remain in history. Adding a key does not invent rows before it runs.
-Current keys can still show stale successful values until refreshed.
+
+## Which result a view reads
+
+A view reads the result that matches the current code and inputs, when there is one. It is
+the result `barca get` would reuse, which is not always the newest:
+
+- An unpartitioned asset or sensor is read at its cache hit.
+- Each current key of a partitioned asset is read at the result recorded for the run hash the
+  prediction gives that key now, when a run would take that result from the cache.
+
+So after switching the code back to a version whose results are already cached, the views
+show that version's results again, and a query run after each switch compares the two:
+
+```bash
+barca get weekly                         # version A: computes every key
+# edit the pipeline to version B
+barca get weekly                         # computes every key again
+barca sql "select sum(n) from weekly"    # B's total
+# switch back to version A
+barca get weekly                         # every key cached
+barca sql "select sum(n) from weekly"    # A's total
+```
+
+A node or key with no result for the current code and inputs is read at its latest
+successful result instead, and stderr says so, once per view the query names:
+
+```
+barca: 'revenue' is stale (its code or inputs changed since it ran): the view shows its last result. Run `barca get revenue` to refresh it.
+barca: 'weekly': 2 of the 3 keys in the view have no result for the current code and inputs (stale): the view shows the latest successful result of each. Run `barca get weekly` to refresh them.
+barca: 'weekly': 1 of its 4 current keys has no result and is not in the view. Run `barca get weekly` to compute them.
+```
+
+- The second line counts the keys read at their latest successful result; the other keys of
+  the view are the current code's. It does not list the keys: `barca status weekly --keys`
+  does.
+- The third line counts current keys that have no successful result at all. They have no row.
+- With `--json` the two counts are also in the document, under `view_notes` ("Output"):
+  stderr is not needed to tell that a view fell back.
+- A result recorded for the current code and inputs that a run would not take counts as no
+  result, and its key falls back like any other: one that `barca gc` evicted (the dry run's
+  reason `evicted`), or one whose file was deleted (`artifact_missing`).
+- On a machine without an artifact store an evicted result has no file, so no view reads
+  one: a key falls back to its latest result that was not evicted, and a key whose results
+  were all evicted has no row and is counted in the third line. When every key is in that
+  state the node has no view and the query fails with `'weekly' has no result yet`. With a
+  store an evicted result is fetched like any other remote result.
+- A file deleted by hand is noticed only for the views the query names. A query that can
+  read a view it does not name (`query(...)`, `pragma`, `call`, `export`, `attach`: "What a
+  query opens"), and a server listing its views, do not look for the files: such a view is
+  still read at the recorded result and the query fails when its file is opened. The same
+  holds in any query for a file deleted under the latest result a key falls back to.
+- A view that mixes results this way is not one version's data. Run `barca get` first when
+  the query must be over one version.
+- A result that `barca get --refresh` replaced is not read, though it has the same run hash:
+  the view reads the refreshed one.
+- A task always runs, so a task's view is its latest successful result, for each key of a
+  partitioned task too.
+- A partitioned sensor's view is its keys' latest successful results as well. A sensor
+  always runs, so stderr has the first line above (`is stale`) for it every time, with no
+  count, also when its code did not change.
+- There is no flag to read the results of one past run (`barca.materializations` lists them
+  with their `run_hash` and `artifact`).
+- With a server, the server decides this from its deployed code ("With a server").
 
 If `partitions_from(...)` needs a source to run before its current keys are known,
 SQL leaves that view unavailable and explains which source must materialize.
@@ -125,7 +188,7 @@ is one document:
    {"statement": "create temp table big_regions as ...", "columns": ["Count"], "rows": [{"Count": 2}], "total": 1, "truncated": false},
    {"statement": "select count(*) as regions from big_regions", "columns": ["regions"], "rows": [{"regions": 2}], "total": 1, "truncated": false},
    {"statement": "select * from nowhere", "error": "no view named 'nowhere' ..."}],
- "statements_total": 4, "failed": 2, "error": "no view named 'nowhere' ..."}
+ "statements_total": 4, "failed": 2, "error": "no view named 'nowhere' ...", "view_notes": []}
 ```
 
 - `statements` has one entry per statement that ran, in order: the document of that query
@@ -133,6 +196,8 @@ is one document:
   as `statement`. A statement that returns nothing (`SET`) has no rows.
 - `statements_total` is how many statements the file holds; the ones past the end of
   `statements` did not run.
+- `view_notes` is the file's, as a single query has it ("Output"): the views any statement names.
+  The statements' own documents have none.
 - `failed` is the index in `statements` of the statement that failed, and `error` its
   message, the one stderr carries in the error envelope. Both are `null` when every statement
   succeeded. A file that is not SQL has `error` and no statement.
@@ -403,8 +468,8 @@ emea    12.0
 
 - The server resolves the views from its ledger (`GET /sql/views`): which result is current for
   each node, its store path, format and digest, and for a partitioned asset which keys are
-  current. The names, the stale results and their note, and the partition rules are those of a
-  local `barca sql`; they follow the server's deployed code.
+  current. The names, which result a view reads and its notes, and the partition rules are
+  those of a local `barca sql`; they follow the server's deployed code.
 - The artifacts are read from the store this project shares with the server, as above: a remote
   store's are downloaded into `.barca/sql-cache/` when the query names their view. The project's
   `[remote]` must be the server's store (exit 2 otherwise, as for `barca get`).
@@ -492,11 +557,35 @@ In a terminal the result is a table; piped, or with `--json`, it is one JSON doc
 
 ```
 {"columns": ["region", "amount"], "rows": [{"region": "amer", "amount": 70.5}, ...],
- "total": 3, "truncated": false}
+ "total": 3, "truncated": false, "view_notes": []}
 ```
 
 At most 100 rows are returned by default. `--limit N` and `--all` change that; when rows are cut
 off, `truncated` is true, `total` counts every row, and `hint` says how to see more.
+
+`view_notes` says which views the query names are not wholly the results for the current
+code and inputs ("Which result a view reads"). It is always there, and empty when there is
+nothing to say. It has one object for each partitioned asset with a key that fell back or has
+no result:
+
+```
+"view_notes": [{"view": "weekly", "fallback_keys": 2, "absent_keys": 1, "current_keys": 4}]
+```
+
+- `view` is the view's name as the query names it.
+- `fallback_keys` is how many keys of the view show their latest successful result because
+  they have none for the current code and inputs.
+- `absent_keys` is how many current keys have no result and no row.
+- `current_keys` is the node's current keys: the view has `current_keys - absent_keys` of
+  them.
+- Not in `view_notes`: an unpartitioned asset or a sensor that is stale (stderr's `is stale`
+  line only), and the other stderr notes (several nodes with one name, fetched artifacts). A
+  server from before the counts existed sends none: `view_notes` is empty for its views and
+  stderr has the `is stale` line.
+- A script comparing two versions of a partitioned asset checks that `view_notes` is empty
+  before it trusts the rows.
+- The key is not `notes` because a server's `POST /sql/query` answer has a `notes` of its own,
+  a list of strings (`barca docs server-mode`); `barca sql` prints those on stderr.
 
 `-f` prints one document for the whole file: "Several queries in one call".
 
@@ -536,7 +625,8 @@ never delete files under `.barca/` (other than `.barca/sql-cache/`).
 
 Python callers can use `barca.sql("select * from orders", "pipeline.py")`.
 It returns a dictionary with `columns`, `rows` (row dictionaries), `total`,
-`truncated`, and an optional `hint`. Pass `limit=20` or `all=True` to control
+`truncated`, `view_notes` (the views that fell back, "Output"; stderr is not returned), and
+an optional `hint`. Pass `limit=20` or `all=True` to control
 the row count, `env="dev"` to select an environment, and `server=True` or
 `server="https://..."` to query a server. It queries cached results without
 executing assets and raises `barca.BarcaError` on failure.
