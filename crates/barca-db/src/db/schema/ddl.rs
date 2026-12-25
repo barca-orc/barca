@@ -130,6 +130,7 @@ pub(crate) const ADDED_COLUMNS: &[(&str, &[&str])] = &[
     ("logs", LOG_COLUMNS),
     ("schedule_ticks", &["skipped INTEGER"]),
     ("cost_estimates", COST_ESTIMATE_COLUMNS),
+    ("pending_uploads", crate::pending_uploads::COLUMNS),
 ];
 
 /// The memory estimate of a node (#1152): a recent peak in bytes and how many known peaks it

@@ -16,7 +16,8 @@ from barca._transfer_requests import _Requests
 # `_LANE_BACKLOG` are waiting in every process, the helper starts another process of itself (a
 # lane, `--lane`) and shares them out, up to `BARCA_TRANSFER_PROCESSES` processes in all
 # (`_default_processes`). A lane holds at most `_SMALL_CONCURRENCY * _LANE_BYTES` bytes in
-# flight (16 MiB), so the bound on memory grows by that much per lane.
+# flight (16 MiB), so the bound on memory grows by that much per lane; uploads another
+# command waits for (`first`) go on up to 4 threads beside these, 1 MiB more.
 _LANE_BYTES = 256 * 1024
 _LANE_BACKLOG = 512
 
@@ -98,6 +99,14 @@ class _Lane:
             return False
         return True
 
+    def tell(self, msg: dict) -> None:
+        """Pass on a request that has no reply (`first`)."""
+        try:
+            with self._send:
+                _send_frame(self._sock, msg)
+        except OSError:
+            pass  # the lane is gone: what it had is answered as failed
+
     def _relay(self) -> None:
         while True:
             try:
@@ -170,6 +179,13 @@ class _Lanes:
         with self._lock:
             self._here += 1
         return False
+
+    def tell(self, msg: dict) -> None:
+        """Pass a request that has no reply (`first`) on to every other process: the one
+        that has a put it names serves it ahead of its turn, the others know none of them."""
+        for lane in self._lanes:
+            if lane.alive:
+                lane.tell(msg)
 
     def close(self) -> None:
         for lane in self._lanes:

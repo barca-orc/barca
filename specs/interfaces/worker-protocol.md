@@ -247,7 +247,7 @@ step; it does not invalidate a real database.
 
 Coordinator → worker: `execute`, `execute_batch`, `parallel_response`, `cancel`, `done`.
 Worker → coordinator: `results`, `result_checkpoint`, `log`, `submit`,
-`repeated_warnings`. Coordinator → transfer: `put`, `get`, `probe`, `stat`, `shutdown`.
+`repeated_warnings`. Coordinator → transfer: `put`, `get`, `probe`, `stat`, `first`, `shutdown`.
 Transfer → coordinator: `done`, `error`, correlated by request id. `stat` (`{type, id,
 remote}`, added for RFC-0009's `barca get` repair) asks whether an object is in the store and
 moves no bytes: `done` carries its `size_bytes` and, for a store that is a plain directory, its
@@ -257,6 +257,11 @@ version is unchanged, and a coordinator sends it only to a helper from the same 
 pending. The helper keeps large ones in a queue of their own, so they are never ahead of the
 run's transfers ([artifact-upload-receipts.md](artifact-upload-receipts.md), "Earlier pending
 uploads"); the reply is the same. Additive in the same way; absent, the upload is the run's own.
+`first` (`{type, ids}`, #1364) names `earlier` puts by their request ids: the helper serves
+each one that no thread has started next, ahead of the puts queued before it, and passes the
+request on to its other processes for the puts they have. One that has started, has its
+reply or is not known is left as it is. It has no reply of its own; each put still gets
+exactly one. Additive in the same way.
 
 `log` is `{type, node_id, line, stream?, t?}`, one frame per entry, sent when complete
 (or flushed at the end of the step). Stdout entries are physical lines; stderr entries

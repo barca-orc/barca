@@ -153,6 +153,7 @@ pub(crate) const TABLES: &[(&str, &[&str])] = &[
             "attempts",
             "created_at",
             "updated_at",
+            "awaited_at",
         ],
     ),
     (

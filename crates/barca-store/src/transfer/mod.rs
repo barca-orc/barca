@@ -30,7 +30,7 @@ mod launch;
 
 pub use barca_model::uri::diagnostic_uri;
 pub use barca_model::uri::local_path;
-pub use client::TransferClient;
+pub use client::{TransferClient, UploadFirst};
 pub use launch::Launching;
 
 /// Shared run-owned upload staging identity, handed to workers and the helper.
