@@ -1681,11 +1681,100 @@ With a target below a fan-in and `--with-upstream` (experimental), `partition_se
 fan-in and the node it collects). The key is absent when there are none. The run:
 
 <!-- BEGIN GENERATED schema get_partition_upstream -->
+| Key | Type | Present |
+|---|---|---|
+| `elapsed_seconds` | number | always |
+| `final_output` | object | always |
+| `final_output.<key>` | object | always |
+| `final_output.<key>._barca_artifact` | object | always |
+| `final_output.<key>._barca_artifact.format` | string | always |
+| `final_output.<key>._barca_artifact.path` | string | always |
+| `final_output.<key>._barca_artifact.size_bytes` | integer | always |
+| `partition_selection` | object | always |
+| `partition_selection.nodes` | array | always |
+| `partition_selection.nodes[]` | object | always |
+| `partition_selection.nodes[].id` | string | always |
+| `partition_selection.nodes[].selected` | integer | always |
+| `partition_selection.nodes[].skipped` | integer | always |
+| `partition_selection.selection` | object | always |
+| `partition_selection.selection.k` | array | always |
+| `partition_selection.selection.k[]` | string | always |
+| `partition_selection.skipped_nodes` | array | always |
+| `partition_selection.upstream_nodes` | array | always |
+| `partition_selection.upstream_nodes[]` | string | always |
+| `phases` | integer | always |
+| `run_id` | string | always |
+| `status` | string | always |
+| `steps` | array | always |
+| `steps[]` | object | always |
+| `steps[].attempts` | integer | always |
+| `steps[].detail` | string | always |
+| `steps[].elapsed_seconds` | number | always |
+| `steps[].id` | string | always |
+| `steps[].kind` | string | always |
+| `steps[].partitions` | object | sometimes |
+| `steps[].partitions.cached` | integer | always |
+| `steps[].partitions.total` | integer | always |
+| `steps[].partitions.will_run` | integer | always |
+| `steps[].partitions.will_run_keys` | array | always |
+| `steps[].partitions.will_run_keys[]` | string | always |
+| `steps[].reason` | string | always |
+| `steps[].run_hash` | string | sometimes |
+| `steps[].status` | string | always |
+| `steps_executed` | integer | always |
+| `timings` | object | always |
+| `timings.backup_seconds` | number | always |
+| `timings.plan_seconds` | number | always |
+| `timings.publish_seconds` | number | always |
+| `timings.record_seconds` | number | always |
+| `timings.sensor_seconds` | number | always |
+| `timings.sensors` | integer | always |
+| `timings.start_seconds` | number | always |
+| `timings.steps_seconds` | number | always |
+| `warnings` | array | always |
 <!-- END GENERATED schema get_partition_upstream -->
 
 and its dry run:
 
 <!-- BEGIN GENERATED schema get_partition_upstream_dry_run -->
+| Key | Type | Present |
+|---|---|---|
+| `capacity` | integer | always |
+| `command` | string | always |
+| `dry_run` | boolean | always |
+| `partition_selection` | object | always |
+| `partition_selection.nodes` | array | always |
+| `partition_selection.nodes[]` | object | always |
+| `partition_selection.nodes[].id` | string | always |
+| `partition_selection.nodes[].selected` | integer | always |
+| `partition_selection.nodes[].skipped` | integer | always |
+| `partition_selection.selection` | object | always |
+| `partition_selection.selection.k` | array | always |
+| `partition_selection.selection.k[]` | string | always |
+| `partition_selection.skipped_nodes` | array | always |
+| `partition_selection.upstream_nodes` | array | always |
+| `partition_selection.upstream_nodes[]` | string | always |
+| `steps` | array | always |
+| `steps[]` | object | always |
+| `steps[].action` | string | always |
+| `steps[].detail` | string | always |
+| `steps[].id` | string | always |
+| `steps[].kind` | string | always |
+| `steps[].partitions` | object | sometimes |
+| `steps[].partitions.cached` | integer | always |
+| `steps[].partitions.total` | integer | always |
+| `steps[].partitions.will_run` | integer | always |
+| `steps[].partitions.will_run_keys` | array | always |
+| `steps[].partitions.will_run_keys[]` | string | always |
+| `steps[].reason` | string | always |
+| `steps[].run_hash` | string | sometimes |
+| `summary` | object | always |
+| `summary.cached` | integer | always |
+| `summary.unknown` | integer | always |
+| `summary.will_run` | integer | always |
+| `target` | string | always |
+| `up_to_date` | boolean | always |
+| `warnings` | array | always |
 <!-- END GENERATED schema get_partition_upstream_dry_run -->
 
 `run` prints the same shape:
