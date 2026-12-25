@@ -558,6 +558,116 @@ async fn a_step_larger_than_the_budget_runs_alone() {
     pool.shutdown().await;
 }
 
+// What a step with no estimate reserves (`[execution] memory_default`, #1152).
+
+/// [`pool_with_memory`], where a step with no estimate reserves `default`.
+fn pool_with_default(name: &str, n: usize, budget: u64, default: u64) -> EngineLoop {
+    let mut config = test_config(name, n);
+    config.memory_budget = Some(budget);
+    config.memory_default = default;
+    loop_of(config, n).0
+}
+
+/// Budget 10, a default of 4, three workers: beside a step measured at 6, one step with no
+/// estimate fits (6 + 4) and the next waits, where without the default both run beside it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_step_with_no_estimate_reserves_the_default() {
+    let cost = memory_costs(&[("a", Some(6)), ("n1", None), ("n2", None)]);
+    let cancel = CancellationToken::new();
+
+    let mut pool = pool_with_memory("default-off", 3, 10);
+    let mut coord = Coordinator::new();
+    for name in ["a", "n1", "n2"] {
+        add_plain(&mut coord, name);
+    }
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(
+        leased(&pool, &coord),
+        ["p.py:a", "p.py:n1", "p.py:n2"],
+        "without a default a step with no estimate reserves nothing"
+    );
+    assert_eq!(pool.memory_against(10), (6, 0));
+    pool.shutdown().await;
+
+    let mut pool = pool_with_default("default-on", 3, 10, 4);
+    let mut coord = Coordinator::new();
+    for name in ["a", "n1", "n2"] {
+        add_plain(&mut coord, name);
+    }
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(leased(&pool, &coord), ["p.py:a", "p.py:n1"], "n2 waits");
+    assert_eq!(pool.memory_against(10), (10, 0));
+    finish(&mut pool, &mut coord, "p.py:a");
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(leased(&pool, &coord), ["p.py:n1", "p.py:n2"]);
+    assert_eq!(pool.memory_against(10), (8, 0));
+    pool.shutdown().await;
+}
+
+/// A recorded peak replaces the default, whichever is larger: a step measured at 1 beside
+/// two with no estimate (default 4, budget 9) all fit, 1 + 4 + 4.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_measured_step_is_counted_at_its_estimate_not_the_default() {
+    let mut pool = pool_with_default("default-measured", 3, 9, 4);
+    let mut coord = Coordinator::new();
+    let cost = memory_costs(&[("small", Some(1)), ("n1", None), ("n2", None)]);
+    for name in ["small", "n1", "n2"] {
+        add_plain(&mut coord, name);
+    }
+    let cancel = CancellationToken::new();
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(leased(&pool, &coord), ["p.py:n1", "p.py:n2", "p.py:small"]);
+    assert_eq!(pool.memory_against(9), (9, 0));
+    pool.shutdown().await;
+}
+
+/// A default above the whole budget counts as the budget: steps with no estimate run one at
+/// a time, rather than never.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_default_larger_than_the_budget_runs_unmeasured_steps_alone() {
+    let mut pool = pool_with_default("default-alone", 2, 10, 25);
+    let mut coord = Coordinator::new();
+    let cost = memory_costs(&[("n1", None), ("n2", None)]);
+    for name in ["n1", "n2"] {
+        add_plain(&mut coord, name);
+    }
+    let cancel = CancellationToken::new();
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(leased(&pool, &coord), ["p.py:n1"]);
+    finish(&mut pool, &mut coord, "p.py:n1");
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(leased(&pool, &coord), ["p.py:n2"]);
+    pool.shutdown().await;
+}
+
+/// A sensor that is not counted against the capacity reserves nothing, default or not: it is
+/// a poll, not a load.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_uncounted_sensor_reserves_no_default() {
+    let mut pool = pool_with_default("default-sensor", 2, 10, 25);
+    let mut coord = Coordinator::new();
+    let mut cost = CostModel::new();
+    for name in ["s1", "s2"] {
+        cost.observe(&format!("p.py:{name}"), 5.0, 5.0, None);
+        let mut spec = test_spec(name);
+        spec.set_weight(0);
+        coord.add_item(
+            barca_model::StepId::unpartitioned(format!("p.py:{name}")),
+            spec,
+            vec![],
+        );
+    }
+    let cancel = CancellationToken::new();
+    pool.assign_ready(&mut coord, &cost, &cancel);
+    assert_eq!(leased(&pool, &coord), ["p.py:s1", "p.py:s2"]);
+    assert_eq!(pool.memory_against(10), (0, 0));
+    pool.shutdown().await;
+}
+
 /// The last ready steps of a large phase go one to a worker (#1253). Sized on what is left
 /// alone, 19 steps of 50 ms were a trivial workload packed into two pulls: one worker ran ten
 /// of them in turn, half a second, while the rest of the pool had nothing to do.
@@ -1120,5 +1230,131 @@ async fn a_cancelled_run_nobody_waits_for_returns_at_once() {
     pool.run_wanted(&mut coord, &mut cost, None, None).await;
     assert_eq!(leased(&pool, &coord), ["p.py:a"]);
     assert!(seen.lock().unwrap().retired.is_empty());
+    pool.shutdown().await;
+}
+
+/// A host whose runs share steps and a capacity that admits nothing: another run holds the
+/// steps of `elsewhere` (display ids), and the host keeps what the pool asks of it.
+#[derive(Debug)]
+struct BusyHost {
+    elsewhere: std::collections::HashSet<String>,
+    changed: tokio::sync::watch::Sender<u64>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl crate::run_host::RunHost for BusyHost {
+    fn server_owned(&self) -> bool {
+        true
+    }
+    fn shared_capacity(&self) -> Option<crate::run_host::SharedBudget> {
+        Some(crate::run_host::SharedBudget {
+            total: 1,
+            source: "test",
+            memory: None,
+        })
+    }
+    fn capacity_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.changed.subscribe())
+    }
+    fn weight_of(&self, weight: u32) -> u32 {
+        weight
+    }
+    fn capacity_in_use(&self) -> u32 {
+        1
+    }
+    fn try_acquire(
+        &self,
+        _run_id: &str,
+        _release: crate::run_host::Load,
+        node: &str,
+        _want: crate::run_host::Load,
+    ) -> crate::run_host::Admit {
+        self.asked.lock().unwrap().push(format!("capacity {node}"));
+        crate::run_host::Admit::Refused { ask_again: None }
+    }
+    fn withdraw(&self, _run_id: &str) {}
+    fn release_capacity(&self, _run_id: &str, _load: crate::run_host::Load) {}
+    fn force_capacity(&self, _run_id: &str, _load: crate::run_host::Load) {}
+    fn leave_capacity(&self, _run_id: &str) {}
+    fn shares_steps(&self) -> bool {
+        true
+    }
+    fn claim_step(
+        &self,
+        _run_id: &str,
+        key: &crate::run_host::StepKey,
+    ) -> crate::run_host::StepClaim {
+        self.asked.lock().unwrap().push(format!("claim {}", key.0));
+        crate::run_host::StepClaim::Mine
+    }
+    fn step_elsewhere(
+        &self,
+        _run_id: &str,
+        key: &crate::run_host::StepKey,
+    ) -> Option<(String, crate::run_host::Settled)> {
+        self.elsewhere
+            .contains(&key.0)
+            .then(|| ("other".to_string(), Box::pin(std::future::pending()) as _))
+    }
+    fn finish_step(
+        &self,
+        _run_id: &str,
+        _key: &crate::run_host::StepKey,
+        _artifact: serde_json::Value,
+    ) {
+    }
+    fn release_step(&self, _run_id: &str, _key: &crate::run_host::StepKey) {}
+    fn leave_steps(&self, _run_id: &str) {}
+}
+
+/// #654: a step another run of the server is executing waits for that run as soon as it is at
+/// the head of this run's queue. It does not first wait for the shared capacity, which here
+/// admits nothing, nor for a worker, of which this run has none: a run that could not start
+/// the step would otherwise not be among its waiters, and the run executing it, cancelled,
+/// would stop it. The step behind it is the head then, and asks for the capacity.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_step_another_run_executes_is_waited_for_before_it_has_capacity_or_a_worker() {
+    let host = Arc::new(BusyHost {
+        elsewhere: ["p.py:a".to_string()].into(),
+        changed: tokio::sync::watch::channel(0).0,
+        asked: Default::default(),
+    });
+    let mut config = test_config("await-head", 1);
+    config.host = host.clone();
+    let (mut pool, seen) = loop_of(config, 0);
+    let mut coord = Coordinator::new();
+    let cost = CostModel::new();
+    let mut ids = Vec::new();
+    for step in ["a", "b"] {
+        let mut spec = test_spec(step);
+        spec.run_hash = Some(format!("hash-{step}"));
+        ids.push(coord.add_item(
+            barca_model::StepId::unpartitioned(format!("p.py:{step}")),
+            spec,
+            vec![],
+        ));
+    }
+
+    pool.assign_ready(&mut coord, &cost, &CancellationToken::new());
+    let steps = pool.steps.as_ref().expect("the host shares steps");
+    assert_eq!(
+        steps.awaiting.keys().copied().collect::<Vec<_>>(),
+        [ids[0]],
+        "a waits for the run executing it"
+    );
+    assert_eq!(
+        *host.asked.lock().unwrap(),
+        ["capacity p.py:b"],
+        "a asked for no capacity and was not claimed; b, this run's own, is in the line"
+    );
+    assert_eq!(coord.ready_count(), 1, "b is still ready");
+    assert_eq!(seen.lock().unwrap().started, 0, "no worker started for a");
+
+    // The other run finished it: a cache hit here, which took no capacity either.
+    let artifact = serde_json::to_value(crate::coordinator::tests_artifact("")).unwrap();
+    assert!(pool.settle(&mut coord, ids[0], Some(artifact), &mut None));
+    assert_eq!(pool.take_from_other_runs(), ["p.py:a"]);
+    assert_eq!(*host.asked.lock().unwrap(), ["capacity p.py:b"]);
     pool.shutdown().await;
 }
