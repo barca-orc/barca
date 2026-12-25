@@ -199,6 +199,12 @@ struct ImportPath {
     /// How many of those were read rather than answered from the map.
     #[cfg(test)]
     star_exports_read: std::cell::Cell<usize>,
+    /// Whether a star import of each module reaches a module a walk wants
+    /// ([`ImportPath::star_reach`]), answered once for the files that share this path.
+    star_reach: RefCell<HashMap<String, bool>>,
+    /// How many modules were scanned for those answers.
+    #[cfg(test)]
+    star_reach_scanned: std::cell::Cell<usize>,
 }
 
 impl ImportPath {
@@ -362,6 +368,68 @@ impl ImportPath {
         Some(exports)
     }
 
+    /// Whether the module `name`, or a project module it reaches through what reads as a
+    /// star import in it and in the modules after it, has a source `wanted` accepts
+    /// ([`star_imports_reach`]). Everything looked at for one answer is answered for: a
+    /// module of this path is read and scanned once, however many files and chains come to
+    /// it, and modules that star-import each other in a circle end. A module that is wanted
+    /// is not looked past.
+    fn star_reach(&self, name: &str, wanted: &impl Fn(&str) -> bool) -> bool {
+        if let Some(known) = self.star_reach.borrow().get(name) {
+            return *known;
+        }
+        // The modules not answered for yet that `name` leads to, each with the ones found
+        // to star-import it, and the ones that reach a wanted module at once.
+        let mut names = vec![name.to_string()];
+        let mut index: HashMap<String, usize> = HashMap::from([(name.to_string(), 0)]);
+        let mut importers: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut reaching: Vec<usize> = Vec::new();
+        let mut next = 0;
+        while next < names.len() {
+            let at = next;
+            next += 1;
+            let Some(module) = self.module(&names[at]) else {
+                continue;
+            };
+            #[cfg(test)]
+            self.star_reach_scanned
+                .set(self.star_reach_scanned.get() + 1);
+            if wanted(&module.source) {
+                reaching.push(at);
+                continue;
+            }
+            for star in module.star_import_lines() {
+                if let Some(known) = self.star_reach.borrow().get(&star) {
+                    if *known {
+                        reaching.push(at);
+                    }
+                    continue;
+                }
+                let child = match index.get(&star) {
+                    Some(child) => *child,
+                    None => {
+                        index.insert(star.clone(), names.len());
+                        names.push(star);
+                        importers.push(Vec::new());
+                        names.len() - 1
+                    }
+                };
+                importers[child].push(at);
+            }
+        }
+        let mut reaches = vec![false; names.len()];
+        while let Some(at) = reaching.pop() {
+            if !std::mem::replace(&mut reaches[at], true) {
+                reaching.extend(importers[at].iter().copied());
+            }
+        }
+        let answer = reaches[0];
+        self.star_reach
+            .borrow_mut()
+            .extend(names.into_iter().zip(reaches));
+        answer
+    }
+
     /// Pipeline files in other directories whose stem is the top-level name `name`.
     fn pipelines_named(&self, name: &str) -> impl Iterator<Item = &Rc<PipelineFile>> {
         let named = self.by_stem.get(name).map_or(&[][..], Vec::as_slice);
@@ -495,6 +563,9 @@ impl ProjectCones {
                 star_exports: RefCell::new(HashMap::new()),
                 #[cfg(test)]
                 star_exports_read: std::cell::Cell::new(0),
+                star_reach: RefCell::new(HashMap::new()),
+                #[cfg(test)]
+                star_reach_scanned: std::cell::Cell::new(0),
             });
         PipelineCones {
             module: Module::new(layout.module, file.source.clone(), layout.is_package),
@@ -941,17 +1012,19 @@ fn canonical_file(path: &Path, canonical_dirs: &mut HashMap<PathBuf, PathBuf>) -
         .join(name)
 }
 
-/// For each of `files` (a project file with its text), whether a star import in it reaches a
-/// project module whose source `wanted` accepts: the module it star-imports, or one that
-/// module star-imports in turn, however far. Modules are found on the import path the worker
-/// would use for the file, as a load finds them, and nothing is imported or run. A module that
-/// is not a project file (installed, missing) ends the chain.
+/// For each of `files` (a project file with its text), whether what reads as a star import in
+/// it reaches a project module whose source `wanted` accepts: the module it star-imports, or
+/// one that module star-imports in turn, however far. Modules are found on the import path
+/// the worker would use for the file, as a load finds them, and nothing is imported, run or
+/// parsed: the star imports are the ones a scan of the text finds
+/// ([`crate::cone::written_star_imports`]), a superset of the file's own, so a file is never
+/// left out for a star import the scan and the parser read differently. A module that is not
+/// a project file (installed, missing) ends the chain.
 ///
 /// A walk asks this for a file that does not mention barca ([`crate::discover`]): `from
 /// common import *` gives it barca's names when `common` has them (#1374). A project can have
-/// hundreds of such files that reach nothing of barca's (settings modules), so a file is
-/// parsed only when the lines of it that read as a star import reach such a module, and a
-/// module is answered for once for the files that share an import path.
+/// hundreds of such files (settings modules), so each module is read, scanned and answered
+/// for once for the files that share an import path ([`ImportPath::star_reach`]).
 pub(crate) fn star_imports_reach(
     root: &Path,
     files: &[(PathBuf, Rc<str>)],
@@ -963,44 +1036,13 @@ pub(crate) fn star_imports_reach(
             .iter()
             .map(|(path, source)| (path.as_path(), source.clone())),
     );
-    // Whether a module reaches one that is wanted, by import path and name.
-    let mut known: HashMap<(*const ImportPath, String), bool> = HashMap::new();
     (0..files.len())
         .map(|index| {
             let pipeline = cones.pipeline(index);
-            let path: *const ImportPath = pipeline.modules;
-            let mut reaches = |targets: &[String]| {
-                targets.iter().any(|target| {
-                    if let Some(reaches) = known.get(&(path, target.clone())) {
-                        return *reaches;
-                    }
-                    let mut seen: std::collections::HashSet<String> = Default::default();
-                    let mut todo = vec![target.clone()];
-                    let mut found = false;
-                    while let Some(name) = todo.pop() {
-                        if !seen.insert(name.clone()) {
-                            continue;
-                        }
-                        let Some(module) = pipeline.modules.module(&name) else {
-                            continue;
-                        };
-                        if wanted(&module.source) {
-                            found = true;
-                            break;
-                        }
-                        todo.extend(module.imported_stars().iter().cloned());
-                    }
-                    if found {
-                        known.insert((path, target.clone()), true);
-                    } else {
-                        // Nothing reached from any of them is wanted.
-                        known.extend(seen.into_iter().map(|name| ((path, name), false)));
-                    }
-                    found
-                })
-            };
-            reaches(&pipeline.module.star_import_lines())
-                && reaches(pipeline.module.imported_stars())
+            let stars = pipeline.module.star_import_lines();
+            stars
+                .iter()
+                .any(|star| pipeline.modules.star_reach(star, &wanted))
         })
         .collect()
 }

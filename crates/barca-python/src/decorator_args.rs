@@ -2359,9 +2359,9 @@ impl BarcaNames {
         // silence. A decorator (#1363): the function was left out. A helper (#1373): it was
         // read as the module's own, and the asset planned without its partitions. The star
         // imports that leave the doubt, in source order: one of a project module that was
-        // not read, one of a module that is not the project's (#1374: an installed or a
-        // missing one may bind anything), and one inside a block, which may not run, of a
-        // module that binds the name to barca's.
+        // not read, one inside a block, which may not run, of a module that binds the name to
+        // barca's, and beside either of those one of a module that is not the project's
+        // (#1374: an installed or a missing one may bind anything).
         if remember_shadowed && !bindings.foreign_stars.is_empty() {
             let unread = unread.borrow();
             let own = own.borrow();
@@ -2410,6 +2410,16 @@ impl BarcaNames {
                         Some((*star, doubt))
                     })
                     .collect();
+                // Star imports of modules that are not the project's, alone: the name is not
+                // taken for barca's, as before. An installed library's own `task`, `group` or
+                // `parallel` (`from invoke import *`, `from celery import *`) is the usual
+                // reading, and a file that is not a pipeline must not stop a whole project.
+                if doubts
+                    .iter()
+                    .all(|(_, doubt)| matches!(doubt, StarDoubt::Unreadable))
+                {
+                    continue;
+                }
                 if let Some((star, _)) = doubts.first() {
                     let star = *star;
                     shadowed.insert(

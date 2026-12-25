@@ -609,7 +609,8 @@ fn a_helper_only_an_unread_star_import_can_bind_is_an_error() {
 }
 
 /// A decorator's name the file never binds, with a star import of a module that is not the
-/// project's beside the one barca does not read, or alone: the file listed no nodes (#1374).
+/// project's beside the one barca does not read: the file listed no nodes (#1374). Star
+/// imports of modules that are not the project's, alone, leave the file read as before.
 #[test]
 fn a_star_import_of_a_module_outside_the_project_is_named_among_those_that_can_bind() {
     const UNREAD: &str = "from barca import asset, task\n\nNAMES = globals()\n";
@@ -626,13 +627,43 @@ fn a_star_import_of_a_module_outside_the_project_is_named_among_those_that_can_b
          project (an installed or a missing one); `from b import *` (line 2): b.py (line 3) \
          uses `globals`"
     );
-    let error = star_error(&format!("from nowhere import *\n{own}"), UNREAD);
-    assert_eq!(
-        error,
-        "Parse error: a.py:own (line 4): cannot tell whether this decorator is barca's @asset: \
-         this file does not import `asset`, only `from nowhere import *` (line 1) can bind it, \
-         and barca cannot read what it binds: it is not a module of this project (an installed \
-         or a missing one)"
+    // Alone, a star import of such a module is not a reason to stop: the name is taken for
+    // that module's, as before, whatever uses it (a decorator, `parallel()` in a body, a
+    // `group(...)` declaration). An invoke, fabric or celery file is read this way.
+    for a in [
+        format!("from nowhere import *\n{own}"),
+        format!("from os.path import *\nfrom nowhere import *\n{own}"),
+        "import barca\nfrom invoke import *\n\n\n@task\ndef deploy(c):\n    pass\n".to_string(),
+        "from celery import *\n\njob = group(1, 2)\n".to_string(),
+        "from joblib import *\nfrom barca import asset\n\n\n@asset\ndef own():\n    \
+         return parallel(lambda: 1)\n"
+            .to_string(),
+        // Beside a module barca reads that does not bind the name.
+        "from common import *\nfrom invoke import *\n\n\n@task\ndef deploy(c):\n    pass\n"
+            .to_string(),
+    ] {
+        let read = extract_pipeline(&a, "a.py", star_of(UNREAD, "from barca import asset\n"));
+        let (nodes, _) = read.ok().unwrap_or_else(|| panic!("{a}"));
+        assert_eq!(
+            nodes.len(),
+            usize::from(a.contains("from barca import asset")),
+            "{a}"
+        );
+    }
+    // Beside a star import in a block of a module that binds barca's name, it is named.
+    let error = star_error(
+        &format!(
+            "from nowhere import *\ntry:\n    from common import *\nexcept ImportError:\n    pass\n{own}"
+        ),
+        UNREAD,
+    );
+    assert!(
+        error.contains(
+            "`from nowhere import *` (line 1): it is not a module of this project (an installed \
+             or a missing one); `from common import *` (line 3): it is inside a block that may \
+             not run"
+        ),
+        "{error}"
     );
     // In a block, of a module that binds barca's: whether it runs is not in the source.
     let error = star_error(

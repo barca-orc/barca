@@ -181,27 +181,16 @@ impl Module {
         )
     }
 
-    /// The targets of the lines of the source that read as a star import (`from m import
-    /// *`), resolved as [`Module::imported_stars`] resolves them, without parsing: a superset
-    /// of those, since such a line may sit in a string. For a walk, which asks this of every
-    /// file with such a line and parses only the ones it may matter for
-    /// ([`crate::project_modules::star_imports_reach`]).
+    /// The targets of the statements of the source that read as a star import (`from m import
+    /// *`, [`written_star_imports`]), resolved as [`Module::imported_stars`] resolves them,
+    /// without parsing: a superset of those, since such text may sit in a string. For a walk,
+    /// which asks this of every file with such a line and of the project modules they reach
+    /// ([`crate::project_modules::star_imports_reach`]), and parses none of them for it.
     pub(crate) fn star_import_lines(&self) -> Vec<String> {
         let mut modules = BTreeSet::new();
-        for line in self.source.lines() {
-            let Some(rest) = line.trim_start().strip_prefix("from ") else {
-                continue;
-            };
-            let Some((written, names)) = rest.rsplit_once("import") else {
-                continue;
-            };
-            if !names.trim_start().starts_with('*') {
-                continue;
-            }
-            let written = written.trim();
+        for written in written_star_imports(&self.source) {
             let name = written.trim_start_matches('.');
             let level = written.len() - name.len();
-            let name = name.trim_start();
             let module = match level {
                 0 => name.to_string(),
                 _ => match self
@@ -214,7 +203,7 @@ impl Module {
                     None => name.to_string(),
                 },
             };
-            if module != "barca" {
+            if module != "barca" && !module.is_empty() {
                 modules.insert(module);
             }
         }
@@ -257,6 +246,67 @@ impl Module {
         self.definitions
             .get_or_init(|| collect_definitions(&self.source, self.package.as_deref()))
     }
+}
+
+/// The module of every statement of `source` that reads as a star import, as written with
+/// its leading dots and no spaces (`common`, `.shared`, `..`), in source order. A scan of the
+/// text, not a parse: it is what a walk can afford for every file of a project
+/// ([`crate::discover`]). It finds the statement at the start of a line, after a `;` or a `:`
+/// (`import os; from m import *`, `try: from m import *`), written with any spacing (tabs),
+/// continued over lines with a backslash, and after a byte order mark. It also finds such
+/// text in a string or a comment, so what it returns is a superset of the file's star
+/// imports; a file kept for one of those is read and has no nodes.
+pub(crate) fn written_star_imports(source: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    if !source.contains('*') {
+        return found;
+    }
+    let mut statement = |line: &str| {
+        if !line.contains('*') {
+            return;
+        }
+        for part in line.split([';', ':']) {
+            let part = part.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            let Some(rest) = part.strip_prefix("from") else {
+                continue;
+            };
+            if !rest.starts_with(|c: char| c.is_whitespace() || c == '.') {
+                continue;
+            }
+            let Some((written, names)) = rest.rsplit_once("import") else {
+                continue;
+            };
+            // `from m import*` and `from .import *` are statements; `from mimport *` is not.
+            if !names.trim_start().starts_with('*')
+                || !written.ends_with(|c: char| c.is_whitespace() || c == '.')
+            {
+                continue;
+            }
+            let written: String = written.chars().filter(|c| !c.is_whitespace()).collect();
+            let dotted = |c: char| c == '.' || c == '_' || c.is_alphanumeric();
+            if !written.is_empty() && written.chars().all(dotted) {
+                found.push(written);
+            }
+        }
+    };
+    // A backslash at the end of a line continues the statement on the next.
+    let mut continued = String::new();
+    for line in source.lines() {
+        match (line.strip_suffix('\\'), continued.is_empty()) {
+            (Some(head), _) => {
+                continued.push_str(head);
+                continued.push(' ');
+            }
+            (None, true) => statement(line),
+            (None, false) => {
+                continued.push_str(line);
+                statement(&continued);
+                continued.clear();
+            }
+        }
+    }
+    statement(&continued);
+    found
 }
 
 /// Resolves a dotted module name to the project file Python would import for it.

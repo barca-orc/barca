@@ -31,18 +31,49 @@ project to anchor it.
 With no file arguments, barca walks the whole root. A directory argument walks that directory.
 A walk keeps a `.py` file only if a line starts with `from barca` or `import barca`, or if the
 file star-imports a project module with such a line (`from common import *`, where `common.py`
-has `from barca import asset`), directly or through that module's own star imports. Such a
-file gets barca's names through the star import, so the walk reads it as it is read when
-named: its nodes are listed, or an error says why barca cannot tell what the star import
+has `from barca import asset`), directly or through that module's own star imports, and has
+something that can be barca's: a line that starts with `@` (a decorator) or the word `group`.
+Such a file gets barca's names through the star import, so the walk reads it as it is read
+when named: its nodes are listed, or an error says why barca cannot tell what the star import
 binds ([Assets, Sensors and Inputs](/reference/assets/)). The modules are found without importing anything, on the import
 path a step of the file would have. Helper modules, notebooks exported to `.py` and scratch
 scripts are never parsed as pipelines (they are still read when a step imports them, for
 cache hashing).
 
-A walk does not read a file with neither: one whose star imports reach only modules that are
-not the project's (installed, missing) or project modules without such a line. Its decorated
-functions are not listed and nothing is reported. Name the file on the command line, or give
-it an import line of its own.
+Both tests read the text of the file and parse nothing. A star import is found at the start
+of a line, after a `;` or a `:` (`import os; from common import *`, `try: from common import
+*`), written with tabs, continued with a backslash (`from common \` / `import *`) and after
+a byte order mark; a byte order mark before a first line `from barca import asset` is not
+part of the line either. Text of that shape inside a string or a comment counts too: such a
+file is read and has no nodes.
+
+A walk does not read:
+
+- a file whose star imports reach only modules that are not the project's (installed,
+  missing) or project modules without such a line;
+- a file that reaches such a module and has no decorator line and no `group`: a settings
+  module that star-imports another, the modules in the middle of a chain. (A `group(...)`
+  declared under another name, `from barca import group as g` in the star-imported module,
+  in a file with no decorator is the one thing this leaves out.)
+
+Its decorated functions are not listed and nothing is reported. Name the file on the command
+line, or give it an import line of its own.
+
+A file kept for its star import is read like any other, and one file that cannot be read
+fails the command (exit 2, no nodes printed; a server reports it in `load_errors` and keeps
+the rest). That includes layouts a walk passed over up to 0.63.9, each with its example and
+its fix in [Assets, Sensors and Inputs](/reference/assets/): a chain of star imports two or more deep (`leaf.py`: `from m1
+import *`, `m1.py`: `from m0 import *`, `m0.py`: `from barca import asset`; also `from pkg
+import *` where `pkg/__init__.py` has `from .common import *`), a sibling module in a
+directory that is not a package (`jobs/use.py`: `from common import *` with `jobs/common.py`
+a pipeline file), a syntax error in the file, and a file that is not a pipeline whose bare
+`@task` only a star import of a project module barca does not read can bind. To pass over
+such a file again, exclude it:
+
+```toml
+[discovery]
+exclude = ["leaf.py", "jobs/use.py"]
+```
 
 A walk skips:
 

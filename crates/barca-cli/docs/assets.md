@@ -145,11 +145,11 @@ doubt are:
 
 - one of a project module barca does not read (one of the constructs above, or a syntax
   error);
-- one of a module that is not the project's, installed or missing, which may bind
-  anything;
 - one inside a block of the file (`try: from common import *` / `except ImportError:
   pass`) whose module binds the name to barca's: barca does not decide whether the block
-  runs.
+  runs;
+- beside either of those, one of a module that is not the project's, installed or missing,
+  which may bind anything.
 
 The error names the file and the line of the use, each such star import with its line, and
 for a project module its file with the construct and its line
@@ -161,25 +161,69 @@ one); `from common import *` (line 2): common.py (line 3) uses `globals``). Impo
 name from barca in the file, below the star imports, or by name from the module that
 defines it when it is not barca's (`from invoke import task`).
 
+Star imports of modules that are not the project's, with no such project module beside
+them, are not an error: the name is taken for that module's, as it always was, and nothing
+is printed. A file with `from invoke import *` or `from fabric.api import *` and a bare
+`@task`, `from celery import *` with a bare `@task` or a module-level `job = group(...)`,
+`from dagster import *` with `@sensor`, an installed library's `parallel(...)` in a node's
+body: none of these is barca's, the file's own nodes (those whose names it imports from
+barca) are listed, and a repository that keeps such files beside its pipelines loads. The
+other side of it: a bare `@asset` whose only possible source is `from some_library import
+*` is not a node and nothing says so. Import barca's names from barca.
+
 Up to 0.63.9 only a decorator with a single star import of a project module that is not
 read was reported, and only for a file named on the command line. A helper was read as the
 module's own function: `@asset(partitions={"k": partitions([...])})` in a file that imports
 `asset` from barca and takes `partitions` through such a star import was planned as one
 step without its partitions, exit 0, and `barca get` then failed in the step. A file with
-a star import of an installed or missing module beside it, or with the star import in a
-block, listed no nodes without a message. Each is now the error, so a file that loaded
-that way stops until the name is imported.
+a star import of an installed or missing module beside the one of the project module, or
+with the star import in a block, listed no nodes without a message. Each is now the error,
+so a file that loaded that way stops until the name is imported.
 
 A walk (`barca list`, `barca list .`, `barca plan`, `barca status` or `barca serve` with no
 file) reads a file that has a line starting `from barca` or `import barca`, and a file
-that has none and star-imports a project module that has one, directly or through that
-module's own star imports (`barca docs discovery`). So a file whose only way to barca's
-names is `from common import *` is read by a walk as it is when named: its nodes are
-listed, or the error above is reported. Up to 0.63.9 a walk never read such a file: its
-nodes were not listed and nothing was reported, exit 0. A walk still does not read a file
-whose star imports reach no project module with such a line (only a module that is not
-the project's, or one that gets barca another way, as `asset = __import__("barca").asset`):
-name the file, or give it an import line of its own (`from barca import asset`).
+that has none, has a decorator line or the word `group`, and star-imports a project module
+that has such a line, directly or through that module's own star imports (`barca docs
+discovery`). So a file whose only way to barca's names is `from common import *` is read
+by a walk as it is when named: its nodes are listed, or the error above is reported. Up to
+0.63.9 a walk never read such a file: its nodes were not listed and nothing was reported,
+exit 0. A walk still does not read a file whose star imports reach no project module with
+such a line (only a module that is not the project's, or one that gets barca another way,
+as `asset = __import__("barca").asset`): name the file, or give it an import line of its
+own (`from barca import asset`).
+
+One file that stops fails the whole command: `barca list`, `barca plan` and `barca status`
+exit 2 and print no nodes (a server keeps the other files and reports the file in
+`load_errors`). A walk that reads these files therefore stops on layouts it passed over in
+silence up to 0.63.9, with their nodes missing:
+
+- A chain of star imports two or more deep. `leaf.py` has `from m1 import *` and an
+  `@asset`, `m1.py` has `from m0 import *`, `m0.py` has `from barca import asset`. barca
+  reads a star import one module deep, and `m1.py` has a star import of its own:
+  `leaf.py:own (line 4): ... only `from m1 import *` (line 1) can bind it, and barca cannot
+  read what it binds: m1.py (line 1) uses a star import of its own`. A package that
+  re-exports is the same chain: `pkg/__init__.py` with `from .common import *` and `use.py`
+  with `from pkg import *`. Write `from barca import asset` in `leaf.py`, below the star
+  import. (`from m0 import asset` does not do it: a name imported from a module that
+  imported it from barca is read as that module's own, and the function is not a node.)
+- A sibling module in a directory that is not a package, when that module is itself read
+  as a pipeline file: `jobs/common.py` with `from barca import asset` and `jobs/use.py`
+  with `from common import *` and an `@asset` is `project source '.../jobs/common.py' has
+  conflicting import identities 'jobs.common' and 'common' from '.../jobs/use.py'`, as it
+  is for a `jobs/use.py` with a barca line of its own. Write `from jobs.common import *`.
+- A file that does not parse. It is reported as a file with a barca line is (`syntax error
+  in <file>`).
+- A file that is not a pipeline, has a decorator the file never binds and star-imports a
+  project module barca does not read: `fabfile.py` with `from common import *` and a bare
+  `@task`, where `common.py` has `import barca` and `from fabric.api import *`. Python has
+  `task` fabric's; barca cannot tell. Write `from fabric.api import task` in `fabfile.py`.
+  Likewise `from common import *` and then `from invoke import *` above a bare `@task`
+  when `common.py` imports `task` from barca: the later star import may bind it again (the
+  error a named file already had).
+
+Where the file is not to be changed, leave it out of the walk: `[discovery]` `exclude =
+["leaf.py"]` in `barca.toml` (`barca docs discovery`). The walk then does not read it, and
+naming it on the command line still does.
 
 A file is read as before, without its decorated functions and without a message, when
 `common.py` binds the name to something of its own, by a statement at its top level or

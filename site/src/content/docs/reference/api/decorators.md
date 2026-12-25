@@ -156,17 +156,23 @@ with `common.py` holding `from barca import asset, partitions` (with or without 
 those functions are nodes; with `import barca` in `common.py`, so are functions decorated
 `@barca.asset`. Up to 0.63.6 such a file listed no nodes, so its nodes appear on upgrade.
 A walk (`barca list`, `barca plan` or `barca serve` with no file) reads such a file too
-([Discovery](/reference/discovery/)).
+when it has a decorator line or the word `group` ([Discovery](/reference/discovery/)).
 
 A Barca name that the file never binds and that only star imports Barca cannot answer for
 can bind is an error (exit 2) where a node uses it, a decorator or a helper such as
-`partitions(...)`: a star import of a project module that is not read, of a module that is
-not the project's (installed or missing), or inside a block of the file whose module binds
-the name to Barca's. The error names the file, the line of the use and each such star
-import; import the name from barca in the file, below the star imports, or by name from
-the module that defines it. Up to 0.63.9 a helper taken that way was read as the module's
-own function (an asset planned without its partitions), and a file with a star import of
-an installed module beside it listed no nodes, both without a message.
+`partitions(...)`: a star import of a project module that is not read, or one inside a
+block of the file whose module binds the name to Barca's, with any star import of a module
+that is not the project's (installed or missing) beside it. The error names the file, the
+line of the use and each such star import; import the name from barca in the file, below
+the star imports, or by name from the module that defines it. Up to 0.63.9 a helper taken
+that way was read as the module's own function (an asset planned without its partitions),
+and a file with a star import of an installed module beside the project module's listed no
+nodes, both without a message. One such file fails a whole-project command; `[discovery]`
+`exclude` in `barca.toml` leaves it out ([Assets](/reference/assets/) has the layouts).
+
+Star imports of installed or missing modules alone are not an error: `from invoke import *`
+with a bare `@task`, or `from celery import *` with `group(...)`, is that library's, and
+the file's own nodes are listed as before.
 
 What the star import does to a name imported from barca depends on how `shared` binds it:
 

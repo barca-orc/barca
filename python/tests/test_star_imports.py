@@ -1588,6 +1588,127 @@ def test_a_file_with_a_star_import_and_no_way_to_barca_is_not_parsed_by_a_walk(t
     assert ids(project(tmp_path, files)) == ["other.py:up"]
 
 
+# A star import written so that a line of the file does not start `from` and end `import *`.
+STAR_FORMS = {
+    "continued with a backslash": "from b \\\n    import *\n",
+    "after a semicolon": "import os; from b import *\n",
+    "tabs": "from\tb\timport\t*\n",
+    "a byte order mark": "\ufefffrom b import *\n",
+    "on the line of a try": "try: from b import *\nexcept ImportError: raise\n",
+    "no space before the star": "from b import*\n",
+}
+
+
+@pytest.mark.parametrize("form", STAR_FORMS)
+def test_a_walk_finds_a_star_import_however_it_is_written(tmp_path, form):
+    """The walk reads the text and does not parse: each of these was a star import the named
+    file had and the walk missed."""
+    a = STAR_FORMS[form] + "\n\n@asset\ndef own() -> int:\n    return 1\n"
+    root = project(tmp_path, {"b.py": "from barca import asset\n", "a.py": a})
+    code = 2 if "try" in form else 0
+    named = run(root, "list", "a.py", "--json", code=code)
+    walked = run(root, "list", "--json", code=code)
+    assert (walked.stdout, walked.stderr) == (named.stdout, named.stderr)
+    if code == 0:
+        assert [n["id"] for n in json.loads(named.stdout)["nodes"]] == ["a.py:own"]
+    else:
+        assert "it is inside a block that may not run" in error(named)["error"]
+
+
+def test_a_byte_order_mark_before_the_import_from_barca(tmp_path):
+    """A walk did not take `\\ufefffrom barca import asset` for a line that starts `from
+    barca`: the file was read only when named."""
+    root = project(
+        tmp_path, {"a.py": "\ufeff" + PIPELINE_B, "c.py": "from a import *\n" + ONLY_STAR[16:]}
+    )
+    assert sorted(ids(root)) == ["a.py:up", "c.py:own"]
+
+
+def test_a_walk_reads_a_file_with_something_that_can_be_barcas(tmp_path):
+    """A file with no decorator line and no `group` has no node to list: the modules a chain
+    of star imports goes through are not read as pipeline files, whatever is wrong in them."""
+    files = {
+        "common.py": "from barca import asset\n",
+        "middle.py": "from common import *\nVALUE = 1\ndef broken(:\n",
+        "settings.py": "from common import *\nDEBUG = False\n",
+        "other.py": PIPELINE_B,
+    }
+    root = project(tmp_path, files)
+    assert ids(root) == ["other.py:up"]
+    # A `group(...)` declaration is something that can be barca's.
+    (root / "common.py").write_text("from barca import asset, group\nfrom other import up\n")
+    (root / "settings.py").write_text(
+        'from common import *\n\nnightly = group("Nightly", members=[up], output=up)\n'
+    )
+    walked = json.loads(run(root, "list", "--groups", "--json").stdout)
+    assert [(g["name"], g["members"]) for g in walked["groups"]] == [("Nightly", ["other.py:up"])]
+
+
+def test_a_file_read_for_its_star_import_that_does_not_parse_fails_the_walk(tmp_path):
+    """As a file with a line `from barca import asset` does. The walk skipped it."""
+    broken = "\n\n@asset\ndef own(:\n    return 1\n"
+    root = project(
+        tmp_path, {"b.py": "from barca import asset\n", "a.py": "from b import *" + broken}
+    )
+    through = error(run(root, "list", "--json", code=2))
+    assert through["error"].startswith("Parse error: syntax error in a.py: line 4")
+    assert through["error"] == error(run(root, "list", "a.py", "--json", code=2))["error"]
+    (root / "a.py").write_text("from barca import asset" + broken)
+    assert error(run(root, "list", "--json", code=2)) == through
+
+
+# Layouts a walk passed over in silence up to 0.63.9, the node missing, and now stops on
+# (`barca docs assets`): the file, what the error says, and the edit that lists the node.
+WALK_STOPS = {
+    "a chain of star imports two deep": (
+        {
+            "m0.py": "from barca import asset\n",
+            "m1.py": "from m0 import *\n",
+            "leaf.py": ONLY_STAR.replace("from b import", "from m1 import"),
+        },
+        "only `from m1 import *` (line 1) can bind it, and barca cannot read what it binds: "
+        "m1.py (line 1) uses a star import of its own",
+        ("\n\n\n", "\nfrom barca import asset\n\n\n"),
+    ),
+    "a package that re-exports with a star import": (
+        {
+            "pkg/__init__.py": "from .common import *\n",
+            "pkg/common.py": "from barca import asset\n",
+            "leaf.py": ONLY_STAR.replace("from b import", "from pkg import"),
+        },
+        "pkg/__init__.py (line 1) uses a star import of its own",
+        ("\n\n\n", "\nfrom barca import asset\n\n\n"),
+    ),
+    "a sibling module in a directory that is not a package": (
+        {
+            "jobs/common.py": "from barca import asset\n",
+            "jobs/leaf.py": ONLY_STAR.replace("from b import", "from common import"),
+        },
+        "has conflicting import identities 'jobs.common' and 'common'",
+        ("from common import", "from jobs.common import"),
+    ),
+}
+
+
+@pytest.mark.parametrize("layout", WALK_STOPS)
+def test_a_walk_stops_on_what_naming_the_file_stops_on(tmp_path, layout):
+    """One such file fails the whole-project command. The edit the manual gives lists the
+    node, and `[discovery] exclude` passes over the file as 0.63.9 did."""
+    files, message, (old, new) = WALK_STOPS[layout]
+    root = project(tmp_path, {**files, "other.py": PIPELINE_B})
+    leaf = next(name for name in files if name.endswith("leaf.py"))
+    for command in (("list", "--json"), ("plan",), ("status", "--json")):
+        proc = run(root, *command, code=2)
+        assert proc.stdout == "", command
+        assert message in error(proc)["error"], command
+    (root / "barca.toml").write_text(f'[discovery]\nexclude = ["{leaf}"]\n')
+    assert "other.py:up" in ids(root)
+    assert f"{leaf}:own" not in ids(root)
+    (root / "barca.toml").write_text("")
+    (root / leaf).write_text(files[leaf].replace(old, new, 1))
+    assert {"other.py:up", f"{leaf}:own"} <= set(ids(root))
+
+
 def test_a_branch_that_binds_barcas_name_is_not_the_modules_own(tmp_path):
     """`try: from barca import asset` / `except ImportError: asset = None`: the name may be
     barca's, so the file is not left without its node in silence."""
@@ -1747,30 +1868,26 @@ def test_a_star_import_of_an_installed_or_missing_module_beside_it_is_named_too(
     assert ids(root) == ["a.py:own"]
 
 
-def test_a_decorator_only_a_star_import_of_an_installed_module_can_bind(tmp_path):
-    """Named, the file listed no nodes and said nothing; without the star import its bare
-    `@asset` is a node. A walk does not read it (`NOT_WALKED`)."""
+def test_a_star_import_of_an_installed_module_alone_is_not_an_error(tmp_path):
+    """Star imports of modules that are not the project's, alone: the name is taken for
+    that module's, as up to 0.63.9, and the file lists no node and says nothing. (An error
+    here stopped every invoke, fabric and celery file a project keeps beside its pipelines:
+    `test_star_imports_installed.py`.) A walk does not read the file (`NOT_WALKED`)."""
     a = ONLY_STAR.replace("from b import", "from os.path import")
     root = project(tmp_path, {"a.py": a})
-    failed = error(run(root, "list", "a.py", "--json", code=2))
-    assert failed["error"] == (
-        "Parse error: a.py:own (line 4): cannot tell whether this decorator is barca's "
-        "@asset: this file does not import `asset`, only `from os.path import *` (line 1) can "
-        "bind it, and barca cannot read what it binds: it is not a module of this project (an "
-        "installed or a missing one)"
-    )
-    assert failed["remediation"].startswith(
-        "barca reads a star import without running it only from a module of the project."
-    )
-    # Somebody else's decorator, and `asset` imported by name from elsewhere, are theirs.
-    (root / "a.py").write_text(
-        "from functools import *\n\n\n@lru_cache\ndef own():\n    return 1\n"
-    )
-    assert ids(root, "a.py") == []
-    (root / "a.py").write_text(
-        "from os.path import *\nfrom invoke import asset\n\n\n@asset\ndef own():\n    return 1\n"
-    )
-    assert ids(root, "a.py") == []
+    for source in (
+        a,
+        a.replace("from os.path", "from nowhere"),
+        "from os.path import *\nfrom nowhere import *\n" + a,
+        "from functools import *\n\n\n@lru_cache\ndef own():\n    return 1\n",
+        "from os.path import *\nfrom invoke import asset\n\n\n@asset\ndef own():\n    return 1\n",
+    ):
+        (root / "a.py").write_text(source)
+        proc = run(root, "list", "a.py", "--json")
+        assert (json.loads(proc.stdout)["nodes"], proc.stderr) == ([], ""), source
+    # Imported from barca, it is a node.
+    (root / "a.py").write_text(a.replace("\n\n\n", "\nfrom barca import asset\n\n\n", 1))
+    assert ids(root, "a.py") == ["a.py:own"]
 
 
 # Files that load as on 0.63.7: no decorator written with a name only the star import can
