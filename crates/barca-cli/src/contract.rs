@@ -167,11 +167,11 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     ),
     (
         "get --sinks",
-        "new in 0.64 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use",
+        "new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use",
     ),
     (
         "run --sinks",
-        "new in 0.64 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use",
+        "new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use",
     ),
     (
         "serve",

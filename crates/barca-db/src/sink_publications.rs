@@ -401,6 +401,94 @@ mod tests {
         );
     }
 
+    /// The declared sinks a run did not write are owed from the moment its step's result is
+    /// recorded, in that transaction (#1389): a run killed before its end leaves the mark,
+    /// and a transaction that is rolled back leaves neither the result nor the mark.
+    #[tokio::test]
+    async fn a_result_and_the_sinks_its_run_did_not_write_are_recorded_together() {
+        use crate::db::materializations::{NewMaterialization, StepInsert};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db").display().to_string();
+        db::init_db(&path).await.unwrap();
+        {
+            let (_db, conn) = db::open_conn(&path).await.unwrap();
+            conn.execute(
+                "INSERT INTO runs (run_id, command, files, status, sinks_mode) \
+                 VALUES ('r1', 'get', 'p.py', 'running', 'off')",
+                (),
+            )
+            .await
+            .unwrap();
+        }
+        // An earlier run published the sink under the run hash the step still has.
+        record(&path, "r0", &[publication("p.py:a", "out.json", "A")]).await;
+        let row = |node: &str, owed: &[&str]| {
+            NewMaterialization::from_artifact(
+                node,
+                "A",
+                &serde_json::json!({"path": "/a", "format": "json"}),
+                1,
+            )
+            .with_owed_sinks(owed.iter().map(|sink| sink.to_string()).collect())
+        };
+        let a = row("p.py:a", &["out.json", "ds/"]);
+        let host = barca_model::process::local_host();
+        let wanted: BTreeMap<String, Vec<(String, String)>> = [(
+            "p.py:a".to_string(),
+            vec![("p.py:a".to_string(), "out.json".to_string())],
+        )]
+        .into();
+        let verdict = |read: Published| read.verdict(&host, "p.py:a", "out.json", "A");
+
+        // Rolled back: no row, no mark.
+        {
+            let (_db, conn) = db::open_conn(&path).await.unwrap();
+            let rolled_back: Result<(), BarcaError> = db::with_tx(&conn, "BEGIN", "test", async {
+                let mut insert = StepInsert::prepare(&conn).await.unwrap();
+                assert_eq!(insert.run(&a, "r1").await.unwrap(), 1);
+                Err(BarcaError::Other("stop".into()))
+            })
+            .await;
+            assert!(rolled_back.is_err());
+        }
+        assert_eq!(owed(&path).await.unwrap(), Vec::new());
+        assert_eq!(
+            verdict(published(&path, &wanted).await.unwrap()),
+            Verdict::Current
+        );
+
+        // Committed, and the run never reaches its end: both are there.
+        {
+            let (_db, conn) = db::open_conn(&path).await.unwrap();
+            db::with_tx(&conn, "BEGIN", "test", async {
+                let mut insert = StepInsert::prepare(&conn).await.unwrap();
+                assert_eq!(insert.run(&a, "r1").await.unwrap(), 1);
+                // The same step again in this run is not written twice.
+                assert_eq!(insert.run(&a, "r1").await.unwrap(), 0);
+                // A row that owes nothing marks nothing.
+                assert_eq!(insert.run(&row("p.py:b", &[]), "r1").await.unwrap(), 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        let mark = |sink: &str| {
+            (
+                "p.py:a".to_string(),
+                sink.to_string(),
+                Some("off".to_string()),
+            )
+        };
+        assert_eq!(
+            owed(&path).await.unwrap(),
+            vec![mark("ds/"), mark("out.json")]
+        );
+        assert_eq!(
+            verdict(published(&path, &wanted).await.unwrap()),
+            Verdict::Stale
+        );
+    }
+
     /// A sink that was not published (#1006) is stale whatever its step holds, so the next
     /// run publishes it; publishing it replaces the mark.
     #[tokio::test]

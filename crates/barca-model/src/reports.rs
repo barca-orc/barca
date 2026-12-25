@@ -546,6 +546,9 @@ pub struct ExplainResult {
     /// The sensors of the plan and where the value the prediction used for each came from
     /// (#1160). Absent when the plan has no sensor.
     pub sensors: Option<SensorsReport>,
+    /// See `barca_service::results::GetResult::sinks_mode`: where the real run would write
+    /// its `@sink`s when not at the declared paths (#1389).
+    pub sinks_mode: Option<SinksModeReport>,
 }
 
 /// Where a dry run took a sensor's value from.
@@ -681,6 +684,9 @@ impl Serialize for ExplainResult {
         if let Some(selection) = &self.partition_selection {
             s.serialize_field("partition_selection", selection)?;
         }
+        if let Some(mode) = &self.sinks_mode {
+            s.serialize_field("sinks_mode", mode)?;
+        }
         s.end()
     }
 }
@@ -709,6 +715,8 @@ impl<'de> Deserialize<'de> for ExplainResult {
             partition_selection: Option<PartitionSelectionReport>,
             #[serde(default)]
             sensors: Option<SensorsReport>,
+            #[serde(default)]
+            sinks_mode: Option<SinksModeReport>,
         }
         let wire = WireExplain::deserialize(deserializer)?;
         if !wire.targets.is_empty() && (wire.targets.len() < 2 || wire.target.is_some()) {
@@ -730,6 +738,7 @@ impl<'de> Deserialize<'de> for ExplainResult {
             memory_budget: wire.memory_budget,
             partition_selection: wire.partition_selection,
             sensors: wire.sensors,
+            sinks_mode: wire.sinks_mode,
         })
     }
 }

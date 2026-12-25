@@ -762,7 +762,7 @@ pub(crate) enum Cli {
         /// directory, at a path made from each declared one) or `declared`. No sink writes
         /// its declared destination unless it is `declared`. Before BARCA_SINKS and `sinks`
         /// under `[env.<name>]` in barca.toml. A usage error when the command runs on a
-        /// server. Experimental
+        /// server whose own mode is another. Experimental
         #[arg(long, value_name = "off|local:<dir>|declared")]
         #[arg(help = "Write no @sink (off) or all under a directory (local:<dir>) (experimental)", long_help = None)]
         sinks: Option<String>,
@@ -850,7 +850,7 @@ pub(crate) enum Cli {
         /// directory, at a path made from each declared one) or `declared`. No sink writes
         /// its declared destination unless it is `declared`. Before BARCA_SINKS and `sinks`
         /// under `[env.<name>]` in barca.toml. A usage error when the command runs on a
-        /// server. Experimental
+        /// server whose own mode is another. Experimental
         #[arg(long, value_name = "off|local:<dir>|declared")]
         #[arg(help = "Write no @sink (off) or all under a directory (local:<dir>) (experimental)", long_help = None)]
         sinks: Option<String>,

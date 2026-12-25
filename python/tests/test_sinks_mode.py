@@ -14,7 +14,10 @@ declares, without editing the code. These tests check that:
   still written under `<dir>` by a redirected run;
 - the mode is in the run's JSON, the history and `barca status`;
 - flag, then `BARCA_SINKS`, then `sinks` under `[env.<name>]`;
-- a run on a server refuses the flag and the variable;
+- a run on a server is refused when the server's mode is not the one this machine set, and a
+  server whose setting changed after it started starts no run;
+- a symlink inside a redirected dataset is refused, for writes and for pruning;
+- a run killed with sinks off leaves the declared destination owed;
 - `barca.sink_path` gives user code the path this run writes.
 """
 
@@ -26,7 +29,7 @@ import pytest
 
 from barca import _sinks
 
-from .helpers import REPO, RUN, barca, clean_env
+from .helpers import REPO, RUN, _find_binary, barca, clean_env
 
 pytest.importorskip("pandas")
 pytest.importorskip("pyarrow")
@@ -475,24 +478,177 @@ def test_an_unknown_setting_in_the_file_is_a_usage_error(tmp_path):
     assert not (cwd / "exports").exists()
 
 
+# ─── A run on a server ───────────────────────────────────────────────────────
+
+
+def server_env(cwd: Path, **more: str) -> dict:
+    return clean_env(PYTHONPATH=f"{cwd}{os.pathsep}{os.environ.get('PYTHONPATH', '')}", **more)
+
+
+def refused(proc, *names: str) -> str:
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    for name in names:
+        assert name in proc.stderr, proc.stderr
+    return proc.stderr
+
+
+def test_a_server_that_started_before_the_setting_is_not_given_the_run(tmp_path, serve):
+    """The server read its configuration when it started. `sinks = "off"` written to
+    barca.toml afterwards is this machine's setting and not the server's: the run is refused
+    before it is sent, and names both."""
+    cwd = project(tmp_path, LOCAL_ONLY)
+    server = serve("--no-schedule", root=cwd, env=server_env(cwd))
+    (cwd / "barca.toml").write_text('[env.default]\nsinks = "off"\n')
+
+    # Found by its socket, and named by its address: the same answer.
+    for where in ([], ["--server", server.url]):
+        proc = run(cwd, "get", "report", "pipeline.py", "--json", *where)
+        text = refused(
+            proc,
+            "sinks are off on this machine",
+            'sinks = \\"off\\" under [env.default] in barca.toml',
+            "as declared on the barca server",
+            "restart it",
+            "--local",
+        )
+        assert "steps_executed" not in proc.stdout, text
+        assert not (cwd / "exports").exists()
+
+
+def test_a_named_server_without_the_setting_is_not_given_the_run(tmp_path, serve):
+    """`--server URL` from a project whose barca.toml sets the mode, to a server whose own
+    does not: refused, and nothing is written on the server."""
+    cwd = project(tmp_path, LOCAL_ONLY)
+    server = serve("--no-schedule", root=cwd, env=server_env(cwd))
+    client = tmp_path / "client"
+    client.mkdir()
+    (client / "barca.toml").write_text('[env.default]\nsinks = "off"\n')
+
+    proc = run(client, "get", "report", "--server", server.url, "--json")
+
+    refused(proc, "sinks are off on this machine", "as declared on the barca server", server.url)
+    assert not (cwd / "exports").exists()
+    # Without the setting the same command runs there, and the server writes its sink.
+    (client / "barca.toml").unlink()
+    proc = run(client, "get", "report", "--server", server.url, "--json")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "sinks_mode" not in json.loads(proc.stdout)
+    assert (cwd / "exports/report.json").exists()
+
+
 @pytest.mark.parametrize(
-    "args, env, asked",
+    "serves, args, env, mine, theirs",
     [
-        (["--sinks", "off"], {}, "--sinks off"),
-        (["--sinks", "local:out"], {}, "--sinks local:out"),
-        ([], {"BARCA_SINKS": "off"}, "BARCA_SINKS=off"),
+        (None, ["--sinks", "off"], {}, "off on this machine (--sinks off)", "as declared"),
+        (None, ["--sinks", "local:out"], {}, "(--sinks local:out)", "as declared"),
+        (None, [], {"BARCA_SINKS": "off"}, "(BARCA_SINKS=off)", "as declared"),
+        # Asking for the declared destinations by name, of a server that redirects.
+        ("local:out", ["--sinks", "declared"], {}, "as declared on this machine", "redirected"),
+        ("local:out", [], {"BARCA_SINKS": "declared"}, "(BARCA_SINKS=declared)", "redirected to"),
+        ("local:out", ["--sinks", "off"], {}, "off on this machine", "redirected to"),
+        ("off", ["--sinks", "local:out"], {}, "redirected to", "off on the barca server"),
     ],
 )
 @pytest.mark.parametrize("command", [["get", "report"], ["run", "report"]])
-def test_a_run_on_a_server_refuses_the_switch(tmp_path, command, args, env, asked):
-    """A request to a server does not carry the mode, so the command stops before it sends
-    anything: nothing listens at this address."""
+def test_a_run_on_a_server_with_another_mode_is_refused(
+    tmp_path, serve, command, serves, args, env, mine, theirs
+):
     cwd = project(tmp_path, LOCAL_ONLY)
+    more = {"BARCA_SINKS": serves} if serves else {}
+    server = serve("--no-schedule", root=cwd, env=server_env(cwd, **more))
 
-    proc = run(cwd, *command, "--server", "http://127.0.0.1:9", *args, env=env)
+    proc = run(cwd, *command, "--server", server.url, "--json", *args, env=env)
 
-    assert proc.returncode == 2, proc.stdout + proc.stderr
-    assert asked in proc.stderr and "--local" in proc.stderr, proc.stderr
+    refused(proc, mine, theirs, "restart it")
+    assert not (cwd / "exports").exists() and not (cwd / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "serves, args, env, mode",
+    [
+        ("off", ["--sinks", "off"], {}, {"mode": "off"}),
+        ("off", [], {"BARCA_SINKS": "off"}, {"mode": "off"}),
+        # A client that sets nothing takes the server's mode, and the run says which.
+        ("off", [], {}, {"mode": "off"}),
+        ("local:out", ["--sinks", "local:out"], {}, {"mode": "local"}),
+        # An empty variable is no setting.
+        ("local:out", [], {"BARCA_SINKS": ""}, {"mode": "local"}),
+    ],
+)
+def test_a_run_on_a_server_with_the_same_mode_runs_there(tmp_path, serve, serves, args, env, mode):
+    cwd = project(tmp_path, LOCAL_ONLY)
+    server = serve("--no-schedule", root=cwd, env=server_env(cwd, BARCA_SINKS=serves))
+    assert f"[barca] sinks: {'off' if serves == 'off' else 'redirected to'}" in server.stderr
+    assert "for every run of this server (BARCA_SINKS)" in server.stderr, server.stderr
+
+    proc = run(cwd, "get", "report", "--server", server.url, "--json", *args, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    result = json.loads(proc.stdout)
+    assert result["steps_executed"] == 1, result
+    assert {"mode": result["sinks_mode"]["mode"]} == mode, result
+    assert "[barca] sinks:" in proc.stderr, proc.stderr
+    assert not (cwd / "exports").exists()
+
+    # Its dry run says the same, on stderr and in the JSON.
+    proc = run(cwd, "get", "report", "--server", server.url, "--json", "--dry-run", *args, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert {"mode": json.loads(proc.stdout)["sinks_mode"]["mode"]} == mode, proc.stdout
+    assert "[barca] sinks:" in proc.stderr and "the server's setting" in proc.stderr
+
+
+def test_a_relative_directory_is_under_each_sides_own_root(tmp_path, serve):
+    """`sinks = "local:out"` in the barca.toml of two checkouts names `out/` under each: a
+    client in one agrees with a server in the other."""
+    cwd = project(tmp_path, LOCAL_ONLY)
+    toml = '[env.default]\nsinks = "local:out"\n'
+    (cwd / "barca.toml").write_text(toml)
+    server = serve("--no-schedule", root=cwd, env=server_env(cwd))
+    assert "for every run of this server (sinks in barca.toml)" in server.stderr
+    client = tmp_path / "client"
+    client.mkdir()
+    (client / "barca.toml").write_text(toml)
+
+    proc = run(client, "get", "report", "--server", server.url, "--json")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout)["sinks_mode"] == {"mode": "local", "dir": str(cwd / "out")}
+    assert (cwd / "out/_rel/exports/report.json").exists() and not (client / "out").exists()
+    # Another directory is another place.
+    (client / "barca.toml").write_text('[env.default]\nsinks = "local:elsewhere"\n')
+    proc = run(client, "get", "report", "--server", server.url, "--json")
+    refused(proc, "redirected to", "elsewhere")
+
+
+def test_a_server_starts_no_run_once_its_setting_changed(tmp_path, serve):
+    """A server reads barca.toml when it starts. When the file's `sinks` for its environment
+    is changed afterwards, the server neither applies the new mode nor carries on with the
+    old one: it starts no run, and says to restart it."""
+    cwd = project(tmp_path, LOCAL_ONLY)
+    (cwd / "barca.toml").write_text('[env.default]\nsinks = "off"\n')
+    server = serve("--no-schedule", root=cwd, env=server_env(cwd))
+    client = tmp_path / "client"  # sets nothing of its own
+    client.mkdir()
+    proc = run(client, "get", "report", "--server", server.url, "--json")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout)["sinks_mode"] == {"mode": "off"}
+
+    (cwd / "barca.toml").write_text("")  # as declared, says the file now
+
+    for more in ([], ["--dry-run"]):
+        proc = run(
+            client, "get", "report", "--server", server.url, "--json", "--refresh-all", *more
+        )
+        assert proc.returncode != 0, proc.stdout + proc.stderr
+        assert "started with sinks off" in proc.stderr, proc.stderr
+        assert "now say as declared" in proc.stderr and "Restart" in proc.stderr, proc.stderr
+        assert not (cwd / "exports").exists()
+
+    # Put back, the server runs again.
+    (cwd / "barca.toml").write_text('[env.default]\nsinks = "off"\n')
+    proc = run(client, "get", "report", "--server", server.url, "--json", "--refresh-all")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not (cwd / "exports").exists()
 
 
 def test_a_server_follows_its_own_setting_for_every_run(tmp_path, serve):
@@ -516,12 +672,277 @@ def test_a_server_follows_its_own_setting_for_every_run(tmp_path, serve):
     assert tree(cwd / "exports") == declared
 
 
-def test_a_dry_run_writes_nothing(tmp_path):
+def test_a_dry_run_writes_nothing_and_says_where_the_run_would(tmp_path):
     cwd = project(tmp_path, LOCAL_ONLY)
 
     proc = run(cwd, "get", "pipeline.py", "--dry-run", "--json", "--sinks", "local:out")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert not (cwd / "out").exists() and not (cwd / "exports").exists()
+    assert "[barca] sinks: redirected to" in proc.stderr and "(--sinks)" in proc.stderr
+    assert json.loads(proc.stdout)["sinks_mode"] == {"mode": "local", "dir": str(cwd / "out")}
+
+    proc = run(
+        cwd, "get", "report", "pipeline.py", "--dry-run", "--json", env={"BARCA_SINKS": "off"}
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[barca] sinks: off for this run (BARCA_SINKS)" in proc.stderr, proc.stderr
+    assert json.loads(proc.stdout)["sinks_mode"] == {"mode": "off"}
+
+    proc = run(cwd, "get", "pipeline.py", "--dry-run", "--json")
+    assert "sinks_mode" not in json.loads(proc.stdout) and "[barca] sinks" not in proc.stderr
+
+
+def test_an_empty_variable_is_no_setting(tmp_path):
+    cwd = project(tmp_path, LOCAL_ONLY)
+
+    result, stderr = get(cwd, env={"BARCA_SINKS": ""})
+
+    assert "sinks_mode" not in result and "[barca] sinks" not in stderr
+    assert (cwd / "exports/report.json").exists()
+
+
+def test_a_directory_that_is_a_file_is_a_usage_error_before_any_step(tmp_path):
+    cwd = project(tmp_path, LOCAL_ONLY)
+    (cwd / "notes.txt").write_text("keep")
+
+    for dir_ in ("notes.txt", "notes.txt/below"):
+        for more in ([], ["--dry-run"]):
+            proc = run(cwd, "get", "pipeline.py", "--json", "--sinks", f"local:{dir_}", *more)
+            assert proc.returncode == 2, proc.stdout + proc.stderr
+            assert "notes.txt exists and is not a directory" in proc.stderr, proc.stderr
+    assert (cwd / "notes.txt").read_text() == "keep"
+    assert not (cwd / "exports").exists()
+    history = run(cwd, "history", "--json")
+    assert json.loads(history.stdout)["runs"] == [], history.stdout
+
+
+@pytest.mark.parametrize(
+    "dir_, sink",
+    [
+        ("exports/scored/experiment", "exports/scored/"),
+        ("exports/scored", "exports/scored/"),
+        ("./exports/../exports/scored/k=a/x", "exports/scored/"),
+        ("exports/by_key.csv", "exports/by_key.csv"),
+        ("exports/report.json/out", "exports/report.json"),
+    ],
+)
+def test_a_directory_inside_a_declared_sink_is_a_usage_error(tmp_path, dir_, sink):
+    """Under a declared dataset prefix the directory is an entry barca did not write there:
+    a later run that writes sinks as declared would remove it when it prunes the dataset."""
+    cwd = project(tmp_path)
+
+    proc = run(cwd, "get", "pipeline.py", "--json", "--sinks", f"local:{dir_}")
+
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert f'at or inside the declared @sink(\\"{sink}\\")' in proc.stderr, proc.stderr
+    assert not (cwd / "exports").exists() and not (tmp_path / "tripped.txt").exists()
+    # Beside the declared sinks it is fine.
+    result, _ = get(cwd, "--sinks", "local:exports/experiment")
+    assert result["steps_executed"] == 3
+    assert sorted(p.name for p in (cwd / "exports").iterdir()) == ["experiment"]
+
+
+def test_sql_reads_the_mode_of_each_run(tmp_path):
+    pytest.importorskip("duckdb")
+    cwd = project(tmp_path, LOCAL_ONLY)
+    get(cwd, "--sinks", "local:out")
+    get(cwd, "--refresh-all")
+
+    proc = run(
+        cwd,
+        "sql",
+        "select sinks_mode.mode as mode, sinks_mode.dir as dir from barca.runs order by mode",
+        "--json",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    rows = json.loads(proc.stdout)["rows"]
+    assert sorted(rows, key=lambda row: row["mode"] or "") == [
+        {"mode": None, "dir": None},
+        {"mode": "local", "dir": str(cwd / "out")},
+    ], rows
+
+
+# ─── A symlink inside a redirected dataset ───────────────────────────────────
+
+TWO_LEVELS = """
+import pandas as pd
+from barca import asset, partitions, sink
+
+
+@asset(partitions={"a": partitions(["1", "2"]), "b": partitions(B)})
+@sink("exports/ds2/")
+def d2(a: str, b: str) -> pd.DataFrame:
+    return pd.DataFrame({"a": [a], "b": [b], "n": [1]})
+"""
+
+
+def victim(tmp_path: Path) -> Path:
+    """A directory outside the redirect directory, shaped like a key of the dataset."""
+    out = tmp_path / "victim"
+    (out / "b=1").mkdir(parents=True)
+    (out / "precious.txt").write_text("precious")
+    (out / "b=1/precious.txt").write_text("precious too")
+    return out
+
+
+def two_levels(tmp_path: Path) -> Path:
+    return project(tmp_path, TWO_LEVELS.replace("B", '["1", "2"]', 1))
+
+
+def test_a_symlinked_key_directory_takes_no_write_out_of_the_directory(tmp_path):
+    import shutil
+
+    cwd = two_levels(tmp_path)
+    result, _ = get(cwd, "--sinks", "local:out/s")
+    assert result["steps_executed"] == 4, result
+    level = cwd / "out/s/_rel/exports/ds2/a=1"
+    assert sorted(p.name for p in level.iterdir()) == ["b=1", "b=2"]
+    outside = victim(tmp_path)
+    before = tree(outside)
+    shutil.rmtree(level)
+    level.symlink_to(outside)
+
+    proc = run(cwd, "get", "d2", "pipeline.py", "--json", "--sinks", "local:out/s", "--refresh-all")
+
+    # A sink that cannot be published does not fail its step (#1006): the results are
+    # recorded, the run says which sinks it did not write and why, and they are owed.
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    sinks = json.loads(proc.stdout)["sinks"]
+    assert sinks["owed"] == 2 and "is reached through a symlink" in sinks["error"], sinks
+    assert sinks["nodes"] == ["pipeline.py:d2[a=1,b=1]", "pipeline.py:d2[a=1,b=2]"], sinks
+    assert "[barca] warning: 2 sinks not published" in proc.stderr, proc.stderr
+    assert tree(outside) == before
+    assert sorted(p.name for p in outside.rglob("*")) == ["b=1", "precious.txt", "precious.txt"]
+    assert level.is_symlink()
+    # The keys that are not behind the link were written.
+    assert sorted(p.name for p in (cwd / "out/s/_rel/exports/ds2/a=2").iterdir()) == ["b=1", "b=2"]
+
+
+def test_a_symlinked_key_directory_takes_no_pruning_out_of_the_directory(tmp_path):
+    import shutil
+
+    cwd = two_levels(tmp_path)
+    get(cwd, "--sinks", "local:out/s")
+    level = cwd / "out/s/_rel/exports/ds2/a=1"
+    outside = victim(tmp_path)
+    before = tree(outside)
+    shutil.rmtree(level)
+    level.symlink_to(outside)
+    # The key b=1 is dropped: its directories are what a run prunes from the dataset.
+    (cwd / "pipeline.py").write_text(TWO_LEVELS.replace("B", '["2"]', 1))
+
+    proc = run(cwd, "get", "d2", "pipeline.py", "--json", "--sinks", "local:out/s")
+
+    assert "is reached through a symlink" in proc.stdout + proc.stderr, proc.stdout + proc.stderr
+    assert tree(outside) == before
+    assert (outside / "b=1").is_dir()
+    # Nothing of the dataset was pruned either: the refusal comes before the first removal.
+    assert (cwd / "out/s/_rel/exports/ds2/a=2/b=1").is_dir()
+
+
+def test_a_symlinked_staging_directory_is_refused(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    prefix = out / "_rel/ds"
+    prefix.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setenv("BARCA_SINKS", f"local:{out}")
+    target = _sinks._target(str(prefix))
+    target.staging.symlink_to(outside)
+
+    with pytest.raises(_sinks.SinkError, match="reached through a symlink"):
+        target.new_stage()
+
+    assert list(outside.iterdir()) == []
+    # A run that writes sinks as declared follows the link, as it always did.
+    monkeypatch.delenv("BARCA_SINKS")
+    stage = _sinks._target(str(prefix)).new_stage()
+    assert stage.parent.resolve() == outside.resolve()
+
+
+# ─── A run that is killed ────────────────────────────────────────────────────
+
+KILLED = """
+import os
+import time
+
+from barca import asset, sink
+
+
+@asset()
+@sink("exports/a.json")
+def a() -> dict:
+    return {"at": time.time_ns()}
+
+
+@asset(inputs={"a": a})
+def slow(a: dict) -> dict:
+    if os.path.exists("slow.flag"):
+        time.sleep(600)
+    return a
+"""
+
+
+def test_a_run_killed_with_sinks_off_leaves_the_declared_sink_owed(tmp_path):
+    """The mark that a declared destination does not hold a result is written with the
+    result, not at the end of the run: a coordinator that is killed (SIGKILL) after a step
+    finished leaves the destination owed, and the next ordinary run publishes it."""
+    import signal
+    import sqlite3
+    import subprocess
+    import time
+
+    cwd = project(tmp_path, KILLED)
+    get(cwd)
+    published = json.loads((cwd / "exports/a.json").read_text())
+
+    def rows_of_a() -> int:
+        db = sqlite3.connect(f"file:{cwd}/.barca/metadata.db?mode=ro", uri=True, timeout=5)
+        try:
+            return db.execute(
+                "SELECT COUNT(*) FROM materializations "
+                "WHERE node_id = 'pipeline.py:a' AND status = 'success'"
+            ).fetchone()[0]
+        except sqlite3.OperationalError:
+            return 0
+        finally:
+            db.close()
+
+    assert rows_of_a() == 1
+    (cwd / "slow.flag").write_text("")
+    env = clean_env(PYTHONPATH=f"{cwd}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
+    coordinator = subprocess.Popen(
+        [_find_binary(), "get", "pipeline.py", "--json", "--sinks", "off", "--refresh-all"],
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + RUN
+        while rows_of_a() < 2:
+            assert coordinator.poll() is None, "the run ended before it was killed"
+            assert time.monotonic() < deadline, "a's result was not recorded"
+            time.sleep(0.1)
+        coordinator.send_signal(signal.SIGKILL)
+    finally:
+        coordinator.kill()
+        coordinator.wait()
+    (cwd / "slow.flag").unlink()
+    assert json.loads((cwd / "exports/a.json").read_text()) == published
+
+    cache = status_of(cwd, "pipeline.py:a")
+    assert (cache["state"], cache["reason"]) == ("unsynced", "sink_owed"), cache
+
+    proc = run(cwd, "get", "a", "pipeline.py", "--json")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "sink exports/a.json: republished the cached result of a" in proc.stderr, proc.stderr
+    now = json.loads((cwd / "exports/a.json").read_text())
+    assert now != published
+    value = run(cwd, "get", "a", "pipeline.py", "-o", "value")
+    assert json.loads(value.stdout) == now
+    assert status_of(cwd, "pipeline.py:a")["state"] == "cached"
 
 
 # ─── Reading a sink's file from user code ────────────────────────────────────

@@ -516,7 +516,7 @@ pub struct SinkDecl {
     /// declares, while `path` is where this run writes it. Absent on a sink as declared, so
     /// a declared sink serializes as it always did (it is part of the run hash).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declared: Option<String>,
+    pub declared: Option<Box<str>>,
 }
 
 impl SinkDecl {

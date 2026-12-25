@@ -63,25 +63,22 @@ fn files_are_checked_for_the_side_they_go_to() {
     }
 }
 
-/// `--sinks` is a setting of a run on this machine: a request to a server does not carry it,
-/// so it is refused there instead of running with the server's own setting (#1389).
+/// `--sinks` is kept as typed wherever the command runs: a run here applies it, and a run
+/// on a server compares it with the mode the server reports and is refused when they differ
+/// (`client::runs::sinks_agree`, #1389; `python/tests/test_sinks_mode.py` runs both).
 #[test]
-fn sinks_is_a_run_on_this_machine() {
+fn sinks_is_kept_for_a_run_here_and_for_the_check_against_a_server() {
     for command in ["get", "run"] {
         for value in ["off", "local:out", "declared"] {
             let line = format!("barca {command} total p.py --sinks {value}");
-            let (Request::Get { run, .. } | Request::Run { run, .. }) =
-                request(&line, Side::Here).unwrap()
-            else {
-                panic!("{line}");
-            };
-            assert_eq!(run.sinks.as_deref(), Some(value));
-            let refused = usage(&line, Side::Server);
-            assert!(
-                refused.contains(&format!("--sinks {value} applies to a run on this machine")),
-                "{refused}"
-            );
-            assert!(refused.contains("--local"), "{refused}");
+            for side in [Side::Here, Side::Server] {
+                let (Request::Get { run, .. } | Request::Run { run, .. }) =
+                    request(&line, side).unwrap()
+                else {
+                    panic!("{line}");
+                };
+                assert_eq!(run.sinks.as_deref(), Some(value));
+            }
         }
     }
     // It does not go with a read that runs nothing.

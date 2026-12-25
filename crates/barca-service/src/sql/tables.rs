@@ -86,6 +86,8 @@ pub const RUN_COLUMNS: &[(&str, &str)] = &[
         "cancellation",
         "STRUCT(\"by\" VARCHAR, principal VARCHAR, started BOOLEAN, waiting_behind VARCHAR[], same_as VARCHAR)",
     ),
+    // Null for a run that wrote its sinks as declared (#1389).
+    ("sinks_mode", "STRUCT(mode VARCHAR, dir VARCHAR)"),
 ];
 
 /// [`StepRow`]'s keys.
@@ -533,7 +535,8 @@ mod tests {
         let run: RunRecord = serde_json::from_value(json!({
             "run_id": "r", "command": "get", "files": [], "target": null, "status": "success",
             "steps_total": 1, "steps_executed": 1, "steps_cached": 0, "started_at": "t",
-            "finished_at": null, "elapsed_seconds": null
+            "finished_at": null, "elapsed_seconds": null,
+            "sinks_mode": {"mode": "local", "dir": "/x/out"}
         }))
         .unwrap();
         let keys: Vec<String> = crate::report::history_json(&run)

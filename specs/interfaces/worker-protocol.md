@@ -218,7 +218,7 @@ Conformance: [sink publication](../../python/tests/test_sink_publication.py) and
 
 ## The run's sinks setting
 
-Experimental (0.64, #1389). A run whose sinks are off or redirected
+Experimental (0.64.0, #1389). A run whose sinks are off or redirected
 ([artifact formats](artifact-formats.md), "Sinks off or redirected") changes its steps before
 they reach a worker: a step's `sinks` are the ones the run writes (none with sinks off, the
 redirected paths otherwise), and a redirected sink carries `declared`, the path the code

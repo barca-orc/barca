@@ -915,3 +915,90 @@ fn pack_small_is_on_by_default_and_read_from_the_file_and_the_environment() {
         "{msg}"
     );
 }
+
+/// What a client says about sinks to a server (#1389): its flag, then `BARCA_SINKS`, then
+/// `sinks` under `[env.<name>]` for the environment the server runs; nothing when none is
+/// set (an empty variable is unset). A relative `local:` directory is kept as written.
+#[test]
+fn a_client_reads_its_own_sinks_setting_for_the_servers_environment() {
+    use super::{Vars, client_sinks_with};
+    use crate::sinks_mode::{SinksMode, SinksSource};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let below = root.join("sub");
+    std::fs::create_dir(&below).unwrap();
+    let read = |flag, cli_env, server_env, vars| {
+        client_sinks_with(&below, flag, cli_env, server_env, vars).unwrap()
+    };
+    assert_eq!(read(None, None, None, Vars::NONE), None);
+    assert_eq!(
+        read(None, None, None, Vars::Fixed(&[("BARCA_SINKS", "")])),
+        None
+    );
+
+    write_toml(
+        root,
+        "[env.default]\nsinks = \"off\"\n[env.exp]\nsinks = \"local:./out/x/\"\n[env.prod]\n",
+    );
+    // The barca.toml above the directory the command was typed in, for the server's env.
+    let mine = read(None, None, Some("exp"), Vars::NONE).unwrap();
+    assert_eq!(
+        mine.mode,
+        SinksMode::Local(root.join("out/x").display().to_string())
+    );
+    assert_eq!(
+        (mine.source, mine.env.as_str(), mine.raw.as_str()),
+        (SinksSource::Toml, "exp", "local:./out/x/")
+    );
+    assert_eq!(mine.relative_dir.as_deref(), Some("out/x"));
+    assert_eq!(read(None, None, Some("prod"), Vars::NONE), None);
+    // Without the server's, the client's own: --env, then BARCA_ENV, then the default.
+    let own = |cli_env, vars| read(None, cli_env, None, vars).map(|mine| mine.mode);
+    assert_eq!(own(None, Vars::NONE), Some(SinksMode::Off));
+    assert_eq!(own(Some("prod"), Vars::NONE), None);
+    assert_eq!(own(None, Vars::Fixed(&[("BARCA_ENV", "prod")])), None);
+    // The variable before the file, the flag before both.
+    let var = Vars::Fixed(&[("BARCA_SINKS", "declared")]);
+    let mine = read(None, None, Some("exp"), var).unwrap();
+    assert_eq!(
+        (mine.mode.clone(), mine.source),
+        (SinksMode::Declared, SinksSource::EnvVar)
+    );
+    let mine = read(Some("local:/abs/out"), None, Some("exp"), var).unwrap();
+    assert_eq!(
+        (mine.mode, mine.source, mine.relative_dir),
+        (SinksMode::Local("/abs/out".into()), SinksSource::Flag, None)
+    );
+    let Err(super::BarcaError::Usage(msg)) =
+        client_sinks_with(&below, Some("sideways"), None, None, Vars::NONE)
+    else {
+        panic!("a usage error")
+    };
+    assert!(msg.starts_with("--sinks: unknown value"), "{msg}");
+}
+
+/// What a server's settings say about sinks now (#1389), against what it started with.
+#[test]
+fn a_servers_sinks_setting_is_read_again_from_its_file() {
+    use super::{Vars, sinks_now_with};
+    use crate::sinks_mode::{SinksMode, SinksSource};
+    let dir = tempfile::tempdir().unwrap();
+    let now = |vars| sinks_now_with(dir.path(), "default", vars);
+    assert_eq!(
+        now(Vars::NONE).unwrap(),
+        (SinksMode::Declared, SinksSource::BuiltIn)
+    );
+    write_toml(dir.path(), "[env.default]\nsinks = \"off\"\n");
+    assert_eq!(
+        now(Vars::NONE).unwrap(),
+        (SinksMode::Off, SinksSource::Toml)
+    );
+    let var = Vars::Fixed(&[("BARCA_SINKS", "declared")]);
+    assert_eq!(
+        now(var).unwrap(),
+        (SinksMode::Declared, SinksSource::EnvVar)
+    );
+    // A file that cannot be read says nothing: the caller starts no run.
+    write_toml(dir.path(), "[env.default]\nsinks = \n");
+    assert!(now(Vars::NONE).is_err());
+}

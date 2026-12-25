@@ -87,8 +87,8 @@ command is experimental with it):
 | `barca run --allow-paused` | new in 0.41: runs a paused target by hand; which requests need it may change after field use |
 | `barca get --queue` | new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use |
 | `barca run --queue` | new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use |
-| `barca get --sinks` | new in 0.64 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use |
-| `barca run --sinks` | new in 0.64 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use |
+| `barca get --sinks` | new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use |
+| `barca run --sinks` | new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use |
 | `barca serve` | the HTTP API and scheduler are young: opt-in project tokens, routes may change; the older trigger routes remain deprecated aliases for Python Client compatibility, with no scheduled removal; a removal migrates Client first and lands in a minor release; runs share identical in-flight asset steps (new in 0.39.4, #654), with cancellation survival still open |
 | `barca serve --capacity` | new in 0.31.0 (#628): the admission order across runs and the shape of capacity in /queue and /health may change after field use |
 | `barca state reset` | new in 0.28 (#508): the JSON shape and the name of the moved-aside file may change after field use |
@@ -176,7 +176,7 @@ stability; the row adds the keys and routes that go with it.
 | `partitions.failed` and `partitions.failed_keys` in `status --json`, `steps_page.nodes` in `history RUN_ID --json`, `recent_runs[].keys` and `recent_runs[].failed_keys` in `stats --json` | new in 0.38.0: what counts as a failed key (its latest attempt failed, with no later success) may change after field use |
 | `timings` in `get`/`run` JSON | new in 0.48.0 (#1160): which spans are reported and what each one covers may change after field use |
 | `sinks` in `get`/`run` JSON and the `sink_owed` reason in `status --json` | new in 0.48.0 (#1006): the keys may change after field use |
-| `--sinks off\|local:<dir>\|declared` of `get` and `run`, `BARCA_SINKS`, `sinks` under `[env.<name>]` in `barca.toml`, `sinks_mode` in `get`/`run` JSON, in `history --json` (each run and `history RUN_ID`) and in `status --json`, the `[barca] sinks: ...` stderr line, `redirected_from` on a recorded sink, and `barca.sink_path()` | new in 0.64 (#1389, `barca docs sinks`, "Redirecting or disabling sinks for a run"): the values, how a declared target maps under the directory, what a run with sinks off or redirected records and the keys of `sinks_mode` may change after field use. `--sinks` and `BARCA_SINKS` are a usage error (exit 2) with `--server`: a server follows its own environment and `barca.toml` |
+| `--sinks off\|local:<dir>\|declared` of `get` and `run`, `BARCA_SINKS`, `sinks` under `[env.<name>]` in `barca.toml`, `sinks_mode` in `get`/`run` JSON (and their `--dry-run --json`), in `history --json` (each run and `history RUN_ID`) and in `status --json`, the `sinks_mode` column of `barca.runs` in `barca sql`, the `[barca] sinks: ...` stderr line, `redirected_from` on a recorded sink, and `barca.sink_path()` | new in 0.64 (#1389, `barca docs sinks`, "Redirecting or disabling sinks for a run"): the values, how a declared target maps under the directory, what a run with sinks off or redirected records and the keys of `sinks_mode` may change after field use. A `get` or `run` on a server is a usage error (exit 2) when this machine sets a mode (`--sinks`, `BARCA_SINKS`, or `sinks` for the server's environment in the `barca.toml` here) that is not the one the server reports (`sinks_mode` of `GET /health`): a server follows its own environment and `barca.toml`, read when it starts, and starts no run once they say another mode |
 | `steps[].batch_execution` (its `divided` included) and `metadata_seconds` in `get`/`run` JSON, the `[barca] batch:<node> ...` and `[barca] metadata ...` lines | new in 0.38.0 (RFC-0013): which phases are reported and what each one covers may change after field use |
 | `steps_page.nodes[].status` (`ran`, `cached`, `skipped`) and `steps_page.nodes[].blocked_by` in `history RUN_ID --json` with a server | the server lists every planned node of a finished run whose plan it can rebuild; the local `history RUN_ID` lists only nodes with recorded steps and never has these keys (`barca docs server-mode`) |
 | `barca pin`, `barca unpin`, their JSON, the step reason `pinned`, `GET /pins`, `GET /assets/{name}/versions`, `POST` and `DELETE /assets/{name}/pin`, `barca pin --from-file` and `POST /assets/{name}/pin/upload` (a version's `upload`) | new in 0.41 (`barca docs pins`): the version list, the JSON shapes and what a pin covers (only unpartitioned assets) may change after field use |
@@ -362,7 +362,7 @@ default, and any aliases.
 | `--agent` | - | default `false` | stable | Print plain structured progress on stderr |
 | `--fields` | comma-separated: `id`, `kind`, `action`, `status`, `reason`, `detail`, `changed`, `run_hash`, `artifact`, `warning`, `artifact_mismatch`, `bytes_changed`, `elapsed_seconds`, `attempts`, `import_seconds`, `sink_seconds`, `partitions`, `env`, `undeclared_env`, `weight`, `batch`, `batch_execution` | - | stable | Select JSON fields as a comma-separated list; implies --json |
 | `--env` | `ENV` | - | stable | Use a separate cache and history for this environment |
-| `--sinks` | `off\|local:<dir>\|declared` | - | experimental: new in 0.64 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use | Write no @sink (off) or all under a directory (local:<dir>) (experimental) |
+| `--sinks` | `off\|local:<dir>\|declared` | - | experimental: new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use | Write no @sink (off) or all under a directory (local:<dir>) (experimental) |
 | `--allow-paused` | - | default `false` | experimental: new in 0.41: runs a paused target by hand; which requests need it may change after field use | Run a target even though it is paused (experimental) |
 | `--queue` | `next\|last` | - | experimental: new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use | On a server, join its run queue `next` (default) or `last`, behind scheduled runs (experimental) |
 | `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Use a server (URL or configured); get/run execute its deployed code |
@@ -387,7 +387,7 @@ default, and any aliases.
 | `--agent` | - | default `false` | stable | Print plain structured progress on stderr |
 | `--fields` | comma-separated: `id`, `kind`, `action`, `status`, `reason`, `detail`, `changed`, `run_hash`, `artifact`, `warning`, `artifact_mismatch`, `bytes_changed`, `elapsed_seconds`, `attempts`, `import_seconds`, `sink_seconds`, `partitions`, `env`, `undeclared_env`, `weight`, `batch`, `batch_execution` | - | stable | Select JSON fields as a comma-separated list; implies --json |
 | `--env` | `ENV` | - | stable | Use a separate cache and history for this environment |
-| `--sinks` | `off\|local:<dir>\|declared` | - | experimental: new in 0.64 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use | Write no @sink (off) or all under a directory (local:<dir>) (experimental) |
+| `--sinks` | `off\|local:<dir>\|declared` | - | experimental: new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use | Write no @sink (off) or all under a directory (local:<dir>) (experimental) |
 | `--allow-paused` | - | default `false` | experimental: new in 0.41: runs a paused target by hand; which requests need it may change after field use | Run a target even though it is paused (experimental) |
 | `--queue` | `next\|last` | - | experimental: new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use | On a server, join its run queue `next` (default) or `last`, behind scheduled runs (experimental) |
 | `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Use a server (URL or configured); get/run execute its deployed code |
@@ -2070,7 +2070,7 @@ be prepared still does (`barca docs sinks`).
 ### get and run: sinks off or redirected
 
 `--sinks off` and `--sinks local:<dir>` of `get` and `run`, `BARCA_SINKS` and `sinks` under
-`[env.<name>]` in `barca.toml` (experimental, new in 0.64, #1389) decide what a run on this
+`[env.<name>]` in `barca.toml` (experimental, new in 0.64.0, #1389) decide what a run on this
 machine does with every `@sink`: write none, or write each under `<dir>` and never to its
 declared destination. The flag beats the variable, which beats the file; `declared` is the
 default and overrides a lower setting. Such a run prints one `[barca] sinks: <off|redirected to
@@ -2081,8 +2081,21 @@ declared. `history --json` has the same object on each such run and in `history 
 and `status --json` has it at the top level when the environment's setting (the variable or the
 file; `status` takes no flag) is not `declared`. A step such a run computed has the reason
 `sink_owed` in `status` under the declared setting until a run that writes sinks as declared
-publishes them from the cached result. `--sinks` conflicts with `--cached-only`, and it and a
-`BARCA_SINKS` other than `declared` are a usage error (exit 2) with `--server`. `barca docs
+publishes them from the cached result; the mark is recorded with the step's result, so a run
+that is killed leaves it too. `--dry-run` prints the same stderr line and its JSON has the same
+`sinks_mode`. `--sinks` conflicts with `--cached-only`. A `local:<dir>` that is a file, or that
+is at or inside a sink the graph declares on this machine, is a usage error (exit 2) before any
+step runs; an empty `BARCA_SINKS` is no setting.
+
+A request to a server does not carry the mode: a server's runs follow the `BARCA_SINKS` and
+`barca.toml` it read when it started, which `GET /health` reports as `sinks_mode` (absent when
+sinks are written as declared). A `get` or `run` that goes to a server (`--server`, or this
+project's `barca serve`) with a mode set on this machine (`--sinks`, `BARCA_SINKS`, or `sinks`
+under `[env.<name>]` of the `barca.toml` here, for the server's environment) that is not the
+server's is a usage error (exit 2) naming both, before anything is sent; `declared` set here
+against a server that redirects is one too. With nothing set here the run takes the server's
+mode and reports it. A server whose settings no longer give the mode it started with starts no
+run (the run fails, exit 2 for the client that asked) until it is restarted. `barca docs
 sinks`, "Redirecting or disabling sinks for a run", has the mapping and the cache rules.
 
 <!-- BEGIN GENERATED schema get_sinks_mode -->
@@ -2123,6 +2136,33 @@ sinks`, "Redirecting or disabling sinks for a run", has the mapping and the cach
 | `timings.steps_seconds` | number | always |
 | `warnings` | array | always |
 <!-- END GENERATED schema get_sinks_mode -->
+
+`barca get exported pipeline.py --sinks off --dry-run --json` (the dry run of such a run: the
+same `sinks_mode`, and nothing is written):
+
+<!-- BEGIN GENERATED schema get_dry_run_sinks_mode -->
+| Key | Type | Present |
+|---|---|---|
+| `capacity` | integer | always |
+| `command` | string | always |
+| `dry_run` | boolean | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
+| `steps` | array | always |
+| `steps[]` | object | always |
+| `steps[].action` | string | always |
+| `steps[].artifact` | string | always |
+| `steps[].id` | string | always |
+| `steps[].kind` | string | always |
+| `steps[].run_hash` | string | always |
+| `summary` | object | always |
+| `summary.cached` | integer | always |
+| `summary.unknown` | integer | always |
+| `summary.will_run` | integer | always |
+| `target` | string | always |
+| `up_to_date` | boolean | always |
+| `warnings` | array | always |
+<!-- END GENERATED schema get_dry_run_sinks_mode -->
 
 <!-- BEGIN GENERATED schema get_uploads_pending -->
 | Key | Type | Present |

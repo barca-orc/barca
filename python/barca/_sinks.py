@@ -601,6 +601,24 @@ class _LocalTarget:
         self.root = Path(os.path.realpath(local))
         self.staging = self.root.parent / f".{self.root.name}{_STAGING_SUFFIX}"
 
+    def _no_symlink(self, path: Path) -> None:
+        """With sinks redirected (#1389), refuse `path` when a symlink is on the way to it
+        below the dataset, or is it: called before anything is created, replaced or removed
+        there. The prefix was checked to be inside the redirect directory (`_guard`), and a
+        symlink below it leads wherever it points, so a key directory that is one would take
+        the run's writes and deletions out of the directory. A run that writes sinks as
+        declared follows such a link, as it always did."""
+        if mode()[0] == "declared":
+            return
+        real = os.path.realpath(path)
+        if real != os.path.normpath(str(path)):
+            raise SinkError(
+                f"sinks are redirected for this run ({MODE_ENV}): {path} is reached through "
+                f"a symlink (it is {real}); refusing to write or delete through it. Remove "
+                "the symlink, or redirect to another directory"
+            )
+        _guard(real)
+
     def _read_marker(self) -> dict | None:
         try:
             with open(self.root / MARKER) as f:
@@ -642,6 +660,7 @@ class _LocalTarget:
         # A prepared key outlives the worker that staged it: it is named for the coordinator,
         # so no writer takes it for a dead writer's leftovers (`_clean_dead_stages`).
         owner = _owner_pid(root) if root is not None else os.getpid()
+        self._no_symlink(self.staging)
         while True:
             self.staging.mkdir(parents=True, exist_ok=True)
             try:
@@ -669,6 +688,8 @@ class _LocalTarget:
             dest = self.root
         else:
             dest = self.root / rel
+            # Before the key's parents are made: none of them, nor the key, is a symlink.
+            self._no_symlink(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
         if not dest.exists():
             os.rename(stage, dest)
@@ -695,6 +716,20 @@ class _LocalTarget:
             return {"removed": 0}
         _check_owner(self.shown, marker, asset)
         removed = 0
+
+        def levels(directory: Path, depth: int) -> None:
+            # The directories `walk` descends into, before it removes anything: with sinks
+            # redirected, one that is a symlink is refused (`_no_symlink`), and nothing of
+            # the dataset is removed.
+            for entry in sorted(os.listdir(directory)):
+                path = directory / entry
+                if entry.startswith(f"{dims[depth]}=") and path.is_dir():
+                    self._no_symlink(path)
+                    if depth + 2 < len(dims):
+                        levels(path, depth + 1)
+
+        if len(dims) > 1 and self.root.is_dir() and mode()[0] != "declared":
+            levels(self.root, 0)
 
         def walk(directory: Path, depth: int, rel: str) -> None:
             nonlocal removed

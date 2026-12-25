@@ -163,6 +163,84 @@ impl SinksMode {
         }
     }
 
+    /// The line a run (and its `--dry-run`) prints once when its sinks are not written as
+    /// declared: `None` when they are, or when `dag` declares no sink.
+    pub fn run_line(&self, source: SinksSource, dag: &Dag) -> Option<String> {
+        if self.is_declared() || !dag.graph.node_weights().any(|n| !n.decl.sinks.is_empty()) {
+            return None;
+        }
+        Some(format!(
+            "[barca] sinks: {} for this run ({}); no @sink writes its declared destination",
+            self.describe(),
+            source.describe()
+        ))
+    }
+
+    /// Refuse a `local:<dir>` this run cannot write under without touching something else,
+    /// before any step runs (a usage error): a `<dir>` that is a file, or below one; and a
+    /// `<dir>` at or inside a sink `dag` declares on this machine. Inside a dataset sink it
+    /// is an entry barca did not write there, which a later run that writes sinks as
+    /// declared removes when it prunes the dataset; at a file sink's path it takes the
+    /// place of the file. `root` is the project root declared relative paths are under.
+    pub fn check(&self, dag: &Dag, root: &Path) -> Result<(), BarcaError> {
+        let declared = dag.graph.node_weights().flat_map(|node| {
+            node.decl
+                .hashed_sinks()
+                .iter()
+                .map(|sink| (node.id.as_str(), sink.path.as_str()))
+        });
+        self.check_against(declared, root)
+    }
+
+    /// [`Self::check`] over the declared sinks as (node id, declared path).
+    fn check_against<'a>(
+        &self,
+        declared: impl Iterator<Item = (&'a str, &'a str)>,
+        root: &Path,
+    ) -> Result<(), BarcaError> {
+        let Self::Local(dir) = self else {
+            return Ok(());
+        };
+        let refuse = |why: String| {
+            Err(BarcaError::Usage(format!(
+                "sinks local:{dir}: {why} (`barca docs sinks`, \"Redirecting or disabling \
+                 sinks for a run\")"
+            )))
+        };
+        let dir_path = Path::new(dir);
+        if let Some(file) = dir_path
+            .ancestors()
+            .find(|p| p.symlink_metadata().is_ok())
+            .filter(|p| !p.is_dir())
+        {
+            return refuse(format!(
+                "{} exists and is not a directory; name a directory, or one that does not \
+                 exist yet",
+                file.display()
+            ));
+        }
+        let inside = |outer: &Path| dir_path == outer || dir_path.starts_with(outer);
+        let real_dir = resolve_existing(dir_path);
+        for (node, sink) in declared {
+            let Some(local) = declared_local_path(sink, root) else {
+                continue;
+            };
+            if inside(&local) || real_dir.starts_with(resolve_existing(&local)) {
+                let what = if sink.ends_with('/') {
+                    "a later run that writes sinks as declared would remove it as an entry it \
+                     did not write"
+                } else {
+                    "it would take the place of that sink's file"
+                };
+                return refuse(format!(
+                    "the directory is at or inside the declared @sink(\"{sink}\") of {node}; \
+                     {what}. Name a directory outside every declared sink"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Rewrite what one node declares: its sinks become the ones this run writes, and what it
     /// declared is kept for its run hash.
     fn apply(&self, decl: &mut NodeDecl) {
@@ -175,12 +253,12 @@ impl SinksMode {
                 .iter()
                 .map(|sink| SinkDecl {
                     path: local_target(dir, &sink.path),
-                    declared: Some(sink.path.clone()),
+                    declared: Some(sink.path.as_str().into()),
                     ..sink.clone()
                 })
                 .collect();
         }
-        decl.declared_sinks = Some(declared);
+        decl.declared_sinks = Some(declared.into_vec().into_boxed_slice());
     }
 
     /// The graph a run in this mode executes: `None` when it is the graph as loaded.
@@ -194,6 +272,35 @@ impl SinksMode {
         }
         Some(dag)
     }
+}
+
+/// A declared sink on this machine's disk (a plain path or `file://`), absolute and without
+/// `.`/`..`; `None` for a URI of another scheme.
+fn declared_local_path(declared: &str, root: &Path) -> Option<std::path::PathBuf> {
+    let body = declared.strip_suffix('/').unwrap_or(declared);
+    let path = match body.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => rest,
+        Some(_) => return None,
+        None => body,
+    };
+    if path.is_empty() {
+        return None;
+    }
+    Some(crate::config::normalize_lexically(&root.join(path)))
+}
+
+/// `path` with the longest part of it that exists resolved through symlinks, and the rest
+/// appended: two spellings of one place compare equal whether or not it exists yet.
+fn resolve_existing(path: &Path) -> std::path::PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(ancestor) {
+            return match path.strip_prefix(ancestor) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            };
+        }
+    }
+    path.to_path_buf()
 }
 
 /// One path segment under the redirect directory. `%` is escaped so that the names made here
@@ -298,6 +405,67 @@ mod tests {
             assert!(lexical.starts_with("/x"), "{declared} -> {written}");
             assert!(!written.contains("/../") && !written.ends_with("/.."));
         }
+    }
+
+    /// What a node costs a graph that is loaded and never redirected: `declared_sinks` is a
+    /// boxed slice (16 bytes, none allocated) and a sink's `declared` a boxed string. It was
+    /// 568 bytes before the sinks mode and 872 with both stored inline.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_node_that_is_not_redirected_pays_one_pointer_and_a_length() {
+        assert_eq!(std::mem::size_of::<Option<Box<[SinkDecl]>>>(), 16);
+        assert_eq!(std::mem::size_of::<Option<Box<str>>>(), 16);
+        let size = std::mem::size_of::<NodeDecl>();
+        assert!(size <= 616, "NodeDecl is {size} bytes");
+    }
+
+    #[test]
+    fn a_directory_the_run_cannot_redirect_under_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(root.join("notes.txt"), "keep").unwrap();
+        let sinks = ["exports/ds/", "exports/one.json", "s3://bucket/exports/"];
+        let declared = || sinks.iter().map(|sink| ("p.py:a", *sink));
+        let mode = |dir: &str| SinksMode::parse(&format!("local:{dir}"), "--sinks", &root).unwrap();
+        let check = |mode: SinksMode| mode.check_against(declared(), &root);
+        let refused = |dir: &str| check(mode(dir)).unwrap_err().to_string();
+
+        for dir in ["notes.txt", "notes.txt/below"] {
+            assert!(refused(dir).contains("is not a directory"), "{dir}");
+        }
+        for dir in [
+            "exports/ds",
+            "exports/ds/x",
+            "exports/ds/k=1/deep",
+            "exports/one.json",
+            "exports/one.json/x",
+        ] {
+            assert!(
+                refused(dir).contains("at or inside the declared @sink"),
+                "{dir}"
+            );
+        }
+        // A symlink to the dataset is the dataset.
+        std::fs::create_dir_all(root.join("exports/ds")).unwrap();
+        std::os::unix::fs::symlink(root.join("exports/ds"), root.join("alias")).unwrap();
+        assert!(refused("alias/x").contains("at or inside the declared @sink"));
+        // Beside the sinks, above them, and under a remote sink's name are other places.
+        for dir in [
+            "out",
+            "exports/other",
+            "exports",
+            "exports/dsx",
+            "s3/bucket/exports",
+        ] {
+            check(mode(dir)).unwrap_or_else(|e| panic!("{dir}: {e}"));
+        }
+        // Nothing is asked of a run that writes no sink, or writes them as declared.
+        check(SinksMode::Off).unwrap();
+        check(SinksMode::Declared).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "keep"
+        );
     }
 
     #[test]

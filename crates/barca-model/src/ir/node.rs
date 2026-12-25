@@ -49,9 +49,10 @@ pub struct NodeDecl {
     pub sinks: SmallVec<[SinkDecl; 2]>,
     /// Set on the graph of a run whose sinks are off or redirected (`--sinks`, #1389): the
     /// sinks as the code declares them, while `sinks` holds the ones the run writes (none, or
-    /// the redirected paths). `None` on a graph as loaded. See [`Self::hashed_sinks`].
+    /// the redirected paths). `None` on a graph as loaded. See [`Self::hashed_sinks`]. Boxed:
+    /// a graph as loaded pays one pointer and a length for it, in every node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declared_sinks: Option<SmallVec<[SinkDecl; 2]>>,
+    pub declared_sinks: Option<Box<[SinkDecl]>>,
     /// Explicit artifact serializer override from `@asset(serializer="parquet")`.
     pub artifact_serializer: Option<SerializerKind>,
     /// Declared environment variables (`@asset(env=["NAME", ...])`), in declaration order.

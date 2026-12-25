@@ -161,7 +161,7 @@ partitioned asset. When the asset is served from cache:
 
 ## Redirecting or disabling sinks for a run
 
-Experimental (#1389). To run a pipeline as an experiment, its sinks must stay away
+Experimental (new in 0.64.0, #1389). To run a pipeline as an experiment, its sinks must stay away
 from the destinations the code declares. `--sinks` does that for one run, without editing a
 `@sink`:
 
@@ -174,7 +174,12 @@ barca run deploy pipeline.py --sinks off
 - `off`: the steps run (or are read from cache) and no sink is written.
 - `local:<dir>`: every sink is written under `<dir>`, at a path made from the one it declares
   (the table below). `<dir>` is on this machine; a relative one is under the project root. It
-  is created when the first sink is written.
+  is created when the first sink is written. A `<dir>` that is a file (or below one), and a
+  `<dir>` at or inside a sink the graph declares on this machine (`--sinks
+  local:exports/scored/try` with `@sink("exports/scored/")`), are usage errors (exit 2)
+  before any step runs: inside a declared dataset the directory is an entry barca did not
+  write there, and the next run that writes sinks as declared would remove it when it prunes
+  the dataset.
 - `declared`: sinks are written where the code declares them, which is the default. It is
   there to override the two settings below for one run.
 
@@ -187,8 +192,9 @@ sinks = "local:out/experiment"
 ```
 
 The flag comes first, then `BARCA_SINKS`, then barca.toml. A value that is none of the three
-is a usage error (exit 2) naming the setting, before anything runs. A run that changes where
-its sinks go says so on stderr before its first step:
+is a usage error (exit 2) naming the setting, before anything runs. An empty `BARCA_SINKS` is
+no setting: the file, or the default, decides. A run that changes where its sinks go says so
+on stderr before its first step, and so does its `--dry-run`:
 
 ```
 [barca] sinks: redirected to /work/proj/out/experiment/ for this run (--sinks); no @sink writes its declared destination
@@ -224,9 +230,15 @@ before anything is planned: the workers, the publisher and the helpers that repu
 prune are handed the paths the run writes and never the declared ones. They are also told the
 mode, and refuse a sink path outside it (`SinkError: sinks are off for this run ...: refusing
 to write ...`): a declared path that reached one of them would fail its step or leave its
-sink owed, and would not be written. Under `local:<dir>` a symlink inside `<dir>` that leads
-out of it is refused the same way. Nothing is read from a declared destination either: no
-store is listed, and no credentials for it are needed.
+sink owed, and would not be written. Under `local:<dir>` a symlink inside `<dir>` is not
+followed out of it: a file sink whose path is a link to a file elsewhere, a dataset whose
+prefix is one, and a key directory or staging directory inside a dataset that is one
+(`a=1 -> /elsewhere`) are refused before anything is created, replaced or removed through
+them (`SinkError: ... is reached through a symlink ...: refusing to write or delete through
+it`). The steps' results are recorded and their sinks are owed under `<dir>`, as for any sink
+that cannot be published; a dataset with such a link is not pruned at all until the link is
+removed. Nothing is read from a declared destination either: no store is listed, and no
+credentials for it are needed.
 
 **The cache.** A step's run hash is made of the sinks it declares, in every mode, so a run
 with `--sinks` reads and writes the same cached results as any other run. What differs is
@@ -237,7 +249,9 @@ the record of what each destination holds, which is kept per path:
   whose sinks were off, so its sink exports/report.json is not published; ...`), and the next
   `get` or `run` that writes sinks as declared publishes them from the cached result, without
   running the step (`[barca] sink exports/report.json: republished the cached result of
-  report`). Until then the declared destination holds what it held before.
+  report`). Until then the declared destination holds what it held before. The mark is
+  recorded with the step's result, not at the end of the run: a run that is killed after the
+  step finished leaves the sink owed all the same.
 - *A step such a run reads from cache* leaves the record of its declared sinks alone: they
   hold what they held.
 - *Under `local:<dir>` a cached step's sinks are still written to `<dir>`* when `<dir>` does
@@ -251,13 +265,14 @@ the record of what each destination holds, which is kept per path:
 
 **Where it shows.**
 
-- `barca get --json` / `barca run --json`: `"sinks_mode": {"mode": "off"}` or `{"mode":
-  "local", "dir": "/work/proj/out/experiment"}` (`dir` is absolute); absent for a run that
-  writes sinks as declared. `sinks` (what is owed) keeps its meaning: under `local:<dir>` it
-  counts a sink that could not be written under `<dir>`.
+- `barca get --json` / `barca run --json`, and their `--dry-run --json`: `"sinks_mode":
+  {"mode": "off"}` or `{"mode": "local", "dir": "/work/proj/out/experiment"}` (`dir` is
+  absolute); absent for a run that writes sinks as declared. `sinks` (what is owed) keeps its
+  meaning: under `local:<dir>` it counts a sink that could not be written under `<dir>`.
 - `barca history` prints `sinks off` or `sinks redirected to <dir>/` under the run's row, and
   `barca history --json` and `barca history RUN_ID --json` carry the same `sinks_mode` on the
-  run.
+  run. `barca sql` has it as the `sinks_mode` column of `barca.runs` (a struct of `mode` and
+  `dir`, null for a run that wrote its sinks as declared).
 - `barca status`: the declared sinks of what such a run computed are owed, as above. When the
   environment itself has a mode (`BARCA_SINKS` is set, or barca.toml sets it for the
   environment), status classifies against the sinks that environment's runs write: nothing
@@ -299,12 +314,31 @@ the asset as an input.
 
 **Limits.**
 
-- **Servers.** A request to a server does not carry the mode. `barca get` and `barca run`
-  with `--sinks`, or with `BARCA_SINKS` set to `off` or `local:...`, are a usage error (exit
-  2) when the command runs on a server (`--server`, a configured server, or this project's own
-  `barca serve`): add `--local` to run it here. A `barca serve` follows its own `BARCA_SINKS`
-  and barca.toml for every run it starts, scheduled ones included, and then answers no `get`
-  from the cache alone, so that `<dir>` is filled.
+- **Servers.** A request to a server does not carry the mode: a `barca serve` follows its
+  own `BARCA_SINKS` and barca.toml for every run it starts, scheduled ones included, says so
+  when it starts (`[barca] sinks: off for every run of this server (BARCA_SINKS); ...`),
+  reports it as `sinks_mode` of `GET /health`, and then answers no `get` from the cache
+  alone, so that `<dir>` is filled. What this machine sets is compared with it before a
+  `get` or `run` is sent to a server (`--server`, or this project's own `barca serve`):
+  - This machine sets nothing (no flag, no `BARCA_SINKS`, no `sinks` for the server's
+    environment in the barca.toml here): the run takes the server's mode, and says which on
+    stderr and in `sinks_mode`.
+  - This machine sets the mode the server runs with: the run is sent. A relative
+    `local:<dir>` is under each side's own project root, so `sinks = "local:out/x"` in the
+    barca.toml of two checkouts agrees.
+  - This machine sets another one, `declared` included: a usage error (exit 2) that names
+    both, and nothing is sent. `sinks are off on this machine (--sinks off) and as declared
+    on the barca server at ...`. Give the server the same setting and restart it, leave the
+    setting out here, or run here with `--local`. A server before 0.64.0 reports no mode and
+    is taken to write sinks as declared.
+  - **A server reads its configuration when it starts.** `sinks` written to its barca.toml
+    afterwards is not applied to a running server, and is not ignored either: before each
+    run, scheduled ones included, and each dry run, the server reads the setting again, and
+    when it is no longer the one it started with (or barca.toml cannot be read) it starts no
+    run. The run fails with `this barca server started with sinks ... and its settings now
+    say ...; ... it starts no run until it is restarted`. Restart `barca serve`, with or
+    without `--watch`, or put the setting back. A command in the server's own project is
+    refused earlier, by the comparison above.
 - Only `@sink` is covered. What a step writes itself (a file it opens, an API it calls) is
   not a sink, and runs as written.
 - The record of what `<dir>` holds is this machine's, like that of any local sink.

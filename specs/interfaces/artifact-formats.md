@@ -231,10 +231,26 @@ facts.
 
 ## Sinks off or redirected
 
-Experimental (0.64, #1389). A run on this machine takes one sinks setting: `--sinks` of `get`
+Experimental (0.64.0, #1389). A run on this machine takes one sinks setting: `--sinks` of `get`
 and `run`, else `BARCA_SINKS`, else `sinks` under `[env.<name>]` of `barca.toml`, else
-`declared`. A `barca serve` takes the last three; a request cannot carry one, and a command
-with `--server` refuses the flag and the variable (exit 2).
+`declared`. An empty `BARCA_SINKS` is unset. A `barca serve` takes the last three, read when
+it starts, and reports the result as `sinks_mode` of `GET /health`; a request cannot carry
+one. A `get` or `run` that goes to a server from a machine that sets a mode (the flag, the
+variable, or `sinks` for the server's environment in the `barca.toml` there) is a usage error
+(exit 2) unless it is the server's mode (a relative `local:` directory is under each side's
+project root). A server whose settings give another mode than the one it started with starts
+no run.
+
+- **What `local:<dir>` may be.** Not a file, nor below one; not at or inside a sink the graph
+  declares on this machine (inside a declared dataset it would be an entry a later prune of
+  that dataset removes). Both are usage errors before any step runs.
+- **Symlinks under `<dir>`.** With sinks redirected, a dataset's key directory or staging
+  directory that is a symlink, or is reached through one below the dataset prefix, is refused
+  before anything is created, replaced or removed through it; a prune that would descend into
+  one removes nothing. With sinks as declared a link is followed, as before.
+- **Owed with the result.** The mark that a declared sink is owed is written in the
+  transaction that records the step's result (and again with the run's ledger), so a run
+  killed after the step finished leaves it.
 
 - **One decision.** The coordinator applies the setting to the run's graph before planning:
   with `off` no step has a sink; with `local:<dir>` every sink's path is its place under
