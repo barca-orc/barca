@@ -191,7 +191,8 @@ asset whose key source is stale, `barca try`, `barca status --disk`) and the deb
 call's rows keep the order the step returned). They share a step run without recording it and
 are designed together. Both need a design pass first and have no number.
 
-**Not scheduled.** The open gap of shared in-flight steps (#654: a cancelled owner), one trace
+**Not scheduled.** What is left of shared in-flight steps (#654: a cancelled owner keeps a step
+only for the runs already waiting for it, and not one stopped in `parallel()`), one trace
 per step (#845), the measurements of time outside the steps
 (#951), removing old history while runs that are not the server's are active (#1082),
 splitting batches by memory and reordering the queue (#1152 items 3 and 4), and the next
@@ -382,9 +383,10 @@ catch-up, one cleanup release for all four, following the checklist under "Clean
 
 **Shared in-flight steps (#796, 0.39.4).** Kept on under `serve` and experimental: two runs of
 one server that need the same asset step under the same run hash compute it once. The non-goal
-above is amended to allow it. One gap remains, tracked in #654: cancelling the owning run
-makes the waiting run re-execute the step. A setting to turn it off is new
-surface and belongs to a minor.
+above is amended to allow it. A cancelled run goes on with the steps another run is waiting
+for; what remains, tracked in #654: a run that would reach the step later does not keep it
+alive, and a step stopped in `parallel()` is executed again by the waiting run. A setting to
+turn it off is new surface and belongs to a minor.
 
 **The UI.** The UI is a vocabulary-faithful view of the ledger. It uses the CLI's state words
 (`cached`, `stale`, `unsynced`, `blocked`, `never_run`, `partial`, `always_runs`, `unknown`)

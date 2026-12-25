@@ -283,6 +283,57 @@ impl EngineLoop {
         });
     }
 
+    /// The run waits for no other run's step any more (it was cancelled): the waits are
+    /// dropped, so the runs that own those steps no longer count this run among their waiters.
+    pub(super) fn stop_waiting(&mut self) {
+        if let Some(steps) = self.steps.as_mut() {
+            for (_, task) in steps.awaiting.drain() {
+                task.abort();
+            }
+        }
+    }
+
+    /// For a cancelled run ([`Self::run_wanted`]): stop every worker that holds no step
+    /// another run is waiting for, and return the display ids of the steps that are waited
+    /// for, sorted. A worker that holds one keeps what else it has leased (a batch is sent
+    /// whole). A step stopped in `parallel()` is not kept: its branches would have to start.
+    ///
+    /// The claims of a stopped worker's steps stay with the host until the pool is shut down
+    /// ([`Steps`] is dropped after the workers are gone): released here, a run that came to
+    /// wait would start the step while this run's attempt is still being stopped.
+    pub(super) fn keep_wanted(&mut self, coord: &Coordinator) -> Vec<String> {
+        let Some(steps) = self.steps.as_mut() else {
+            return Vec::new();
+        };
+        let mut kept = Vec::new();
+        let mut stop = Vec::new();
+        for (worker, handle) in &self.workers {
+            let before = kept.len();
+            for &id in &handle.leases {
+                if let Some(key) = share_key(coord.item(id))
+                    && steps.held.contains(&key)
+                    && steps.host.step_wanted(&steps.run_id, &key)
+                {
+                    kept.push(key.0);
+                }
+            }
+            if kept.len() == before {
+                stop.push(*worker);
+            }
+        }
+        for worker in stop {
+            let handle = self.workers.remove(&worker).expect("listed above");
+            for &id in &handle.leases {
+                if let Some(key) = share_key(coord.item(id)) {
+                    steps.held.remove(&key);
+                }
+            }
+            self.runtimes.get(worker.runtime).retire(worker.id);
+        }
+        kept.sort();
+        kept
+    }
+
     /// What the head of the ready queue asks of the shared capacity: its weight and, under a
     /// shared memory budget, its memory estimate (a batched call's, for the head of one).
     fn head_share_load(&self, coord: &Coordinator, cost: &CostModel) -> Option<(Load, String)> {

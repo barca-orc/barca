@@ -736,6 +736,12 @@ pub(super) async fn drive_phases(session: &mut RunSession<'_, '_>) -> Result<(),
             break;
         }
     }
+    // A cancelled run of a server leaves its workers on the steps another run is waiting
+    // for until those end (#654); what they finish is collected below. A run on its own
+    // returns from this at once.
+    if session.started.cancel.is_cancelled() && session.pool.is_some() {
+        run_pool(session, &mut coord, true).await;
+    }
     // Keys were registered for preparation and the loop ended without handing them over,
     // with nothing that stops a run: reporting success would leave them unrun in silence
     // (#1342).

@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **Cancelling a run of `barca serve` no longer stops a step another run is waiting for (#654).** Runs of one server compute a matching asset step once (same node, partition key and run hash), and the run that reaches it second waits for the first. Until now, cancelling the first run (`barca cancel`, or its run timeout) stopped the step, and the waiting run executed it again from the start. A cancelled run now goes on with the steps another run is waiting for, and with nothing else: its other workers are stopped at once and none of its own steps starts. When the step finishes it is recorded, the waiting runs take it as `cached`, and the cancelled run ends `cancelled`. The step is stopped when nobody waits for it any more (the waiting runs were cancelled or ended, or the server stops), so until then the cancelled run is still `running` and holds its place under `--max-runs`; to end it sooner, cancel the runs that wait for it. Not covered: a run that would reach the step later does not keep it going, and a step stopped in `parallel()` is still executed again by the waiting run. Sharing between a server's runs stays experimental (`barca docs serve-ops`, "Runs share the steps they have in common").
+
 ## 0.63.9 (2026-12-24)
 
 ### Bug Fixes

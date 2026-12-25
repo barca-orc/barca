@@ -27,22 +27,30 @@
 //!
 //! A claim ends without a result when the step stops being leased to one of the owner's
 //! workers for any other reason: it failed (a retry claims it again), its worker died, or the
-//! owner's run ended or was cancelled before its worker reported the step
+//! owner's run ended before its worker reported the step
 //! ([`SharedSteps::release`], [`SharedSteps::leave`]); when the owner's run is over
 //! without having recorded a step its worker reported ([`SharedSteps::abandon`]); and, for a
 //! reported step another run waits for, when the owner's recorder has failed to write its
 //! rows for 5 s ([`SharedSteps::unrecorded`]). A run
 //! waiting on a claim that ends without a result claims the step itself and executes it, so a
-//! failed or cancelled owner never fails the runs that waited on it; the work done so far is
-//! lost and done again. A cancelled (or timed-out) owner releases its claims only once its
-//! workers have stopped, so the waiter's attempt never runs beside the owner's; one waiter
-//! claims the step and the others wait on it in turn.
+//! failed owner never fails the runs that waited on it; the work done so far is lost and done
+//! again. One waiter claims the step and the others wait on it in turn.
+//!
+//! A cancelled (or timed-out) owner goes on with the steps another run is waiting for
+//! ([`SharedSteps::wanted`], asked by `barca_engine`'s `EngineLoop::run_wanted`) and stops
+//! the rest, so cancelling one run does not cancel a computation another run needs. It keeps
+//! a step for as long as a run waits for it, and no longer: when the waiting runs stop
+//! waiting (cancelled, or ended) the step is stopped too. A cancelled run waits on no other
+//! run's claim, so two cancelled runs never keep each other going. The claims of the steps it
+//! stopped end only once its workers have stopped, so another run's attempt never runs beside
+//! the cancelled one's.
 //!
 //! Only steps leased to a worker, and steps reported whose row is not written yet, are held,
 //! so the registry is bounded by the work in flight, the rows the owners' recorders have still
 //! to write and [`FINISHED_KEPT`], never by the number of partition keys a run plans. There is
 //! no deadlock: a leased step only waits for its worker (and its own `parallel()` branches,
-//! which are never shared), never for a claim. A reported step waits for its run's recorder,
+//! which are never shared), never for a claim; a step a cancelled run keeps waits for its
+//! worker or for its last waiter to leave. A reported step waits for its run's recorder,
 //! not for its run's end, which may itself wait for a claim (two runs that each reported a
 //! step the other waits for): the recorder writes the row within about half a second, or its
 //! writes fail and, 5 s after the first that failed began (`HANDOFF_PATIENCE` in
@@ -325,6 +333,20 @@ impl SharedSteps {
         }
     }
 
+    /// Whether a run other than `run_id` is waiting now for `key`, which `run_id` claimed and
+    /// has not reported: what a cancelled run keeps executing. A run that stops waiting (it
+    /// was cancelled, or ended) no longer counts, so the answer can go back to false.
+    pub fn wanted(&self, run_id: &str, key: &StepKey) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .held
+            .get(key)
+            .is_some_and(|held| {
+                held.owner == run_id && held.reported.is_none() && held.result.receiver_count() > 0
+            })
+    }
+
     /// The workers of `run_id` are gone (its steps are over, or it was cancelled): release the
     /// claims on the steps none of them reported. A step one of them reported stays held until
     /// its row is recorded or the run is over ([`Self::abandon`]).
@@ -603,6 +625,41 @@ mod tests {
         assert_eq!(steps.unrecorded("a"), 1);
         assert_eq!(settled(w).await, None);
         assert!(steps.is_empty());
+    }
+
+    /// #654: a step is wanted while a run other than its owner waits for it and it is not
+    /// reported; what a cancelled owner keeps executing.
+    #[tokio::test]
+    async fn a_step_is_wanted_while_another_run_waits_for_it() {
+        let steps = SharedSteps::new();
+        steps.claim("a", &key("p.py:x"), 0);
+        assert!(!steps.wanted("a", &key("p.py:x")), "nobody waits");
+        assert!(!steps.wanted("a", &key("p.py:y")), "not claimed");
+        let Claim::Theirs { result, .. } = steps.claim("b", &key("p.py:x"), 0) else {
+            panic!("b should wait on a");
+        };
+        assert!(steps.wanted("a", &key("p.py:x")));
+        assert!(!steps.wanted("b", &key("p.py:x")), "only of its owner");
+        let Claim::Theirs { result: other, .. } = steps.claim("c", &key("p.py:x"), 0) else {
+            panic!("c should wait on a");
+        };
+        // A run that stops waiting drops its wait: the last one to go makes it unwanted.
+        drop(result);
+        assert!(steps.wanted("a", &key("p.py:x")));
+        let wait = tokio::spawn(settled(other));
+        tokio::task::yield_now().await;
+        assert!(steps.wanted("a", &key("p.py:x")), "a wait in a task counts");
+        wait.abort();
+        let _ = wait.await;
+        assert!(!steps.wanted("a", &key("p.py:x")));
+        // Reported, it is over: nothing to keep going, whoever waits.
+        let Claim::Theirs { result, .. } = steps.claim("b", &key("p.py:x"), 0) else {
+            panic!("b should wait on a");
+        };
+        steps.finish("a", &key("p.py:x"), serde_json::json!(1));
+        assert!(!steps.wanted("a", &key("p.py:x")));
+        steps.recorded("a", &key("p.py:x"));
+        assert_eq!(settled(result).await, Some(serde_json::json!(1)));
     }
 
     #[tokio::test]
