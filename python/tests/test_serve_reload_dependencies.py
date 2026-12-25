@@ -684,6 +684,47 @@ def test_watch_loads_a_followed_directory_that_is_deleted_and_the_one_made_again
         wait_until(lambda: watched() == [], "the watcher to load the file two directories down")
 
 
+def test_watch_loads_a_change_no_file_event_reports(project, gate):
+    """The watcher loaded for the file events it was given and for nothing else. macOS drops
+    events while the machine is busy, a directory over the limit on watches has none, and
+    some changes have no event the watcher takes for one: here a followed directory is a
+    symlink that is pointed at another directory, which was "noticed by the next request
+    only". With only `GET /health` asked the old graph stayed for as long as no request came
+    (#1362). The watcher now looks at the graph's files every few seconds, and `GET /health`
+    says how many directories it needs to watch and how many of them it does not."""
+    (project / "pipeline" / "down.py").write_text(gated(gate, "later/combos.py"))
+    for name, source in (("v1", COMBOS), ("v2", OTHER)):
+        (project / name).mkdir()
+        (project / name / "combos.py").write_text(source)
+    later = project / "later"
+    later.symlink_to("v1")
+    down = [["pipeline/down.py:down"]]
+
+    def watched() -> list[list[str]]:
+        return [e["affected_nodes"] for e in watched_errors(server)]
+
+    with start(project, "--watch", files=("pipeline/down.py",)) as server:
+        assert errors(server) == []
+        # The watcher follows a request's load a moment after it: the served file's
+        # directory, then the followed one too.
+        wait_until(
+            lambda: server.get("/health")["watch"]["directories"] >= 2,
+            "the watcher to follow the load",
+            timeout=QUICK,
+        )
+        assert server.get("/health")["watch"]["unwatched"] == 0
+        time.sleep(3)
+        later.unlink()
+        later.symlink_to("v2")
+        assert server.get("/health")["graph_stale"] is True
+        wait_until(lambda: watched() == down, "the watcher to look at the files", timeout=QUICK)
+        later.unlink()
+        later.symlink_to("v1")
+        wait_until(lambda: watched() == [], "the watcher to look at them again", timeout=QUICK)
+    with start(project, files=("pipeline/down.py",)) as server:
+        assert "watch" not in server.get("/health"), "no watcher without --watch"
+
+
 def test_watch_loads_a_served_file_outside_the_root_whose_directory_is_made_again(tmp_path):
     """The served file is outside the project root (`barca serve ../ext/base.py --watch`) and
     only `GET /health` is asked. Its directory is deleted, made again, and the file edited.

@@ -5096,6 +5096,25 @@ components:
           anyOf:
           - type: boolean
           - type: 'null'
+        watch:
+          type: object
+          additionalProperties: false
+          description: What barca serve --watch watches, as of its last look. Absent from a
+            server without a watcher (started without --watch, or one that could not make a
+            watcher) and from a server before 0.64.0. Experimental.
+          required: [directories, unwatched]
+          properties:
+            directories:
+              type: integer
+              minimum: 0
+              description: The directories the loaded graph was read from, which the watcher
+                needs to watch.
+            unwatched:
+              type: integer
+              minimum: 0
+              description: How many of them it does not watch (the open file limit on macOS,
+                fs.inotify.max_user_watches on Linux). A change there is loaded by the
+                watcher's look at the files every five seconds or by the next request.
         load_errors:
           type: array
           items:

@@ -41,6 +41,21 @@ pub struct CacheSize {
     pub size_bytes: u64,
 }
 
+/// `watch` of `GET /health`: how much of what `barca serve --watch` needs to watch it
+/// watches (#1362). Experimental.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct WatchHealth {
+    /// The directories the loaded graph was read from, which the watcher needs to watch.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub directories: usize,
+    /// How many of them it does not watch (the open file limit on macOS, the system's limit
+    /// on watches on Linux): an edit there is loaded by the watcher's look at the files every
+    /// few seconds or by the next request, not at once.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub unwatched: usize,
+}
+
 /// `queue.capacity` of `GET /health`: the capacity every run shares, in brief.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -132,6 +147,12 @@ pub struct ServerHealth {
     /// The artifact store this server writes to; `null` when artifacts stay on its machine.
     pub store_uri: Option<String>,
     pub version: String,
+    /// What `--watch` watches: absent from a server without a watcher (started without
+    /// `--watch`, or one that could not make a watcher) and from a server before 0.64.0.
+    /// Experimental.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub watch: Option<WatchHealth>,
 }
 
 /// `telemetry` of `GET /project`.

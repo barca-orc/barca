@@ -252,6 +252,9 @@ pub struct Sources {
     /// Counts the graphs loaded. `--watch` follows it to watch the files of a graph a request
     /// loaded ([`crate::watch`]).
     pub(crate) loads: Arc<tokio::sync::watch::Sender<u64>>,
+    /// How many directories `--watch` needs to watch and how many of those it does not, as
+    /// of its last look ([`crate::watch`]); `None` without a watcher. For `GET /health`.
+    pub(crate) watching: Arc<RwLock<Option<barca_service::served::WatchHealth>>>,
 }
 
 impl Sources {
@@ -263,6 +266,7 @@ impl Sources {
             generation: Arc::new(AtomicU64::new(0)),
             submitting: Arc::default(),
             loads: Arc::new(tokio::sync::watch::channel(0).0),
+            watching: Arc::default(),
         }
     }
 

@@ -1083,6 +1083,9 @@ the route reads no result view), with `notes` when a table was cut at the row li
   The observer lists configured schedules at `GET /schedule`. Its queue and health responses
   give the recorded run slots, or null when unknown. The health response's `graph_stale`
   indicates a change to configured sources since graph load, or null while a graph is loading.
+  With `--watch` the health response's `watch` gives the number of directories the watcher
+  needs to watch and how many of them it does not; it is absent without a watcher.
+  Experimental.
 - When ticks stop (the scheduler is down, the schedule paused or removed), a standing verdict
   expires within one interval plus the last tick's duration and grace, and the node reads
   `undecided` again; `last_check` keeps the record.
