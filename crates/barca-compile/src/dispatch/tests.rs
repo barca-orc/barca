@@ -821,3 +821,223 @@ fn build_provided_inputs_with_output_ref_partition_aligned() {
         _ => panic!("expected Single"),
     }
 }
+
+/// `versions -> cleaned -> scored`, each key for key over the keys the sensor returns, in
+/// batched calls: the chain of #655.
+fn keyed_chain() -> (barca_model::dag::Dag, Vec<Phase>) {
+    let source = "from barca import asset, sensor, partitions_from\n\n\n\
+                  @sensor()\ndef versions():\n    return True, {}\n\n\n\
+                  @asset(partitions={\"retailer\": partitions_from(versions)}, batch=2)\n\
+                  def cleaned(retailer: list[str], versions):\n    return {}\n\n\n\
+                  @asset(partitions={\"retailer\": partitions_from(cleaned)}, batch=2)\n\
+                  def scored(retailer: list[str], cleaned):\n    return {}\n";
+    let nodes = barca_python::parse::extract_nodes(source, "t.py").unwrap();
+    let dag = barca_python::link::build(&nodes).unwrap();
+    let plan = crate::planner::plan_from_dag(
+        &dag,
+        &crate::planner::ResourceConfig {
+            pool_size: 2,
+            concurrency_groups: HashMap::new(),
+        },
+    );
+    (dag, plan.phases)
+}
+
+/// The phase of `phases` with the steps of `base`, and only them.
+fn phase_of(phases: &[Phase], base: &str) -> Phase {
+    let steps: Vec<StreamStep> = phases
+        .iter()
+        .flat_map(|p| &p.streams)
+        .flat_map(|s| &s.steps)
+        .filter(|st| st.step_id.base_id() == base)
+        .cloned()
+        .collect();
+    assert!(!steps.is_empty(), "no step of {base}");
+    Phase {
+        reason: PhaseReason::Initial,
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps,
+        }],
+    }
+}
+
+fn expanded_step(expansion: &Expansion) -> &StreamStep {
+    expansion
+        .phase
+        .as_ref()
+        .unwrap()
+        .streams
+        .iter()
+        .flat_map(|s| &s.steps)
+        .find(|st| !st.partition_keys.is_empty())
+        .unwrap()
+}
+
+#[test]
+fn the_nodes_of_a_chain_share_what_was_read_of_their_source() {
+    // #655: each node of a chain read the source's artifact itself and held its own map of
+    // every key to its value's hash and its own map of every key to its position: two
+    // strings and two table slots a key, for each node.
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        test_output_ref(&path.to_string_lossy(), "json")
+    };
+    let (dag, phases) = keyed_chain();
+    let mut outputs = HashMap::new();
+    outputs.insert(
+        "t.py:versions".to_string(),
+        write("v1.json", r#"{"b": 1, "a": 2, "c": 3}"#),
+    );
+    let mut reads = SourceReads::default();
+    let expand = |reads: &mut SourceReads,
+                  outputs: &HashMap<String, OutputRef>,
+                  base: &str,
+                  keep: Option<&str>| {
+        expand_pending_partitions_filtered(
+            &dag,
+            &phase_of(&phases, base),
+            outputs,
+            2,
+            reads,
+            |_, _, _| None,
+            |_, dims| {
+                if let Some(keep) = keep {
+                    for values in dims.values_mut() {
+                        values.retain(|v| v == keep);
+                    }
+                }
+            },
+        )
+    };
+    // Every key of the node, over its chunks, sorted.
+    let keys = |expansion: &Expansion| -> Vec<String> {
+        let mut keys: Vec<String> = expansion
+            .phase
+            .as_ref()
+            .unwrap()
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .flat_map(|st| st.partition_keys.iter().map(|k| k.suffix()))
+            .collect();
+        keys.sort();
+        keys
+    };
+    let hashes = |e: &Expansion| {
+        expanded_step(e).keyed.sources.as_ref().unwrap()[0]
+            .hashes
+            .clone()
+    };
+    let order = |e: &Expansion| expanded_step(e).keyed.order.clone().unwrap();
+    let cleaned = expand(&mut reads, &outputs, "t.py:cleaned", None);
+    let scored = expand(&mut reads, &outputs, "t.py:scored", None);
+    assert_eq!(keys(&cleaned), ["retailer=a", "retailer=b", "retailer=c"]);
+    assert_eq!(keys(&scored), keys(&cleaned));
+    // One read of the source, one map of hashes and one of positions between them.
+    assert_eq!(reads.len(), 1);
+    assert!(std::sync::Arc::ptr_eq(&hashes(&cleaned), &hashes(&scored)));
+    assert_eq!(hashes(&cleaned).len(), 3);
+    assert!(std::sync::Arc::ptr_eq(&order(&cleaned), &order(&scored)));
+    // The positions are the source's order, not the sorted one.
+    assert_eq!(order(&scored)["retailer=b"], 0);
+    assert_eq!(order(&scored)["retailer=a"], 1);
+    // What each holds is what a read of its own gives.
+    let alone = expand(&mut SourceReads::default(), &outputs, "t.py:scored", None);
+    assert_eq!(*hashes(&alone), *hashes(&scored));
+    assert_eq!(*order(&alone), *order(&scored));
+    assert_eq!(keys(&alone), keys(&scored));
+    assert_eq!(alone.key_counts, scored.key_counts);
+    let steps = |e: &Expansion| -> Vec<(String, Vec<String>, Option<String>)> {
+        e.phase
+            .as_ref()
+            .unwrap()
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .map(|st| {
+                (
+                    st.step_id.display(),
+                    st.partition_keys.iter().map(|k| k.suffix()).collect(),
+                    st.keyed.sources.as_ref().unwrap()[0].param.clone(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(steps(&alone), steps(&scored), "the same chunks, in order");
+
+    // A node left with some of the keys has positions of its own, and leaves the shared
+    // ones as they are.
+    let part = expand(&mut reads, &outputs, "t.py:scored", Some("a"));
+    assert_eq!(keys(&part), ["retailer=a"]);
+    assert_eq!(order(&part).len(), 1);
+    assert_eq!(order(&part)["retailer=a"], 0);
+    let again = expand(&mut reads, &outputs, "t.py:scored", None);
+    assert!(std::sync::Arc::ptr_eq(&order(&again), &order(&cleaned)));
+
+    // The source computed again is another artifact: it is read, and replaces the entry.
+    outputs.insert(
+        "t.py:versions".to_string(),
+        write("v2.json", r#"{"a": 2, "d": 4}"#),
+    );
+    let next = expand(&mut reads, &outputs, "t.py:cleaned", None);
+    assert_eq!(keys(&next), ["retailer=a", "retailer=d"]);
+    assert_eq!(hashes(&next).len(), 2);
+    assert_eq!(order(&next)["retailer=d"], 1);
+    assert_eq!(reads.len(), 1);
+    // The first artifact's maps are those of the steps that still hold them.
+    assert_eq!(hashes(&cleaned).len(), 3);
+
+    // The same path written again (not what a run does to a result, but nothing stops it)
+    // is another file: it is read again.
+    let path = outputs["t.py:versions"].path.clone();
+    std::fs::write(&path, r#"{"a": 2, "d": 4, "e": 5}"#).unwrap();
+    let rewritten = expand(&mut reads, &outputs, "t.py:scored", None);
+    assert_eq!(keys(&rewritten), ["retailer=a", "retailer=d", "retailer=e"]);
+    assert_eq!(hashes(&rewritten).len(), 3);
+    assert_eq!(order(&rewritten).len(), 3);
+    std::fs::write(&path, r#"{"a": 2, "d": 4}"#).unwrap();
+
+    // Hashes no step holds are read again, not handed out empty.
+    let mut reads = SourceReads::default();
+    drop(expand(&mut reads, &outputs, "t.py:cleaned", None));
+    let later = expand(&mut reads, &outputs, "t.py:scored", None);
+    assert_eq!(hashes(&later).len(), 2);
+}
+
+#[test]
+fn nodes_that_read_one_list_source_share_its_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("regions.json");
+    std::fs::write(&path, r#"["us","eu","us"]"#).unwrap();
+    let mut outputs = HashMap::new();
+    outputs.insert(
+        "f:get_regions".to_string(),
+        test_output_ref(&path.to_string_lossy(), "json"),
+    );
+    let mut reads = SourceReads::default();
+    for _ in 0..2 {
+        let expansion = expand_pending_partitions_filtered(
+            &no_dag(),
+            &pending_phase("get_regions"),
+            &outputs,
+            4,
+            &mut reads,
+            |_, _, _| None,
+            |_, _| {},
+        );
+        let keys: Vec<String> = expansion
+            .phase
+            .unwrap()
+            .streams
+            .iter()
+            .flat_map(|s| &s.steps)
+            .flat_map(|st| st.partition_keys.iter().map(|k| k.suffix()))
+            .collect();
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert_eq!(expansion.key_counts["f:transform"], 2);
+        assert_eq!(reads.len(), 1);
+    }
+}

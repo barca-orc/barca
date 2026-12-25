@@ -127,6 +127,9 @@ pub(super) struct RunState {
     pub(super) intermediate_keys: HashMap<String, usize>,
     pub(super) spilled_outputs: super::spilled_outputs::SpilledOutputs,
     pub(super) results: RunResults,
+    /// What the run's expansions read of its `partitions_from` sources, shared by the nodes
+    /// that take their keys from one source (#655).
+    pub(super) source_reads: dispatch::SourceReads,
     pub(super) incremental: Option<crate::incremental::Incremental>,
     /// The metadata generation the run opened at, when it records what its steps resolved
     /// to (`crate::resolutions`): not against a server's ledger, whose rows are not here.

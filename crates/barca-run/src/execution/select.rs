@@ -456,6 +456,7 @@ pub(super) async fn expand_and_decide<'p>(
         phase,
         &session.state.results.outputs,
         session.prepared.pool_size,
+        &mut session.state.source_reads,
         |base, dim, source| {
             session
                 .state
