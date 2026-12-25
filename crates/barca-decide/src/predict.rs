@@ -681,6 +681,17 @@ async fn explain_dag_once(
             streamed.prune_pins(&target_ids, user_pins.clone());
         }
     }
+    // Keys decided a window at a time are read from the database once, in order: the pages
+    // behind them are not read again, so the connection keeps a view's page cache and not a
+    // writer's (#656). A prediction that holds every key reads as it always did, and says
+    // what it read through only when traced.
+    let page_cache_kib = match (&streamed, &cache) {
+        (Some(_), Some(cache)) => cache.bound_page_cache().await,
+        (None, Some(cache)) if std::env::var_os("BARCA_TRACE_TIMING").is_some() => {
+            cache.page_cache_kib().await
+        }
+        _ => None,
+    };
     if let Some(streamed) = &streamed {
         state.streamed = streamed.bases().clone();
         state.uniform_refresh = !matches!(&policy, CachePolicy::RefreshSelective { names, .. }
@@ -716,14 +727,17 @@ async fn explain_dag_once(
         predict_phase(&mut prediction, phase).await?;
         barca_store::text::trace_since(&format!("dry run: phase {}", i + 1), tp);
     }
-    // The keys this prediction holds one by one, and the windows it decided the others in:
+    // The keys this prediction holds one by one, the windows it decided the others in, and
+    // the page cache its connection to the metadata DB could fill (0 KiB: no database):
     // `scripts/perf-gate.py` reads this line.
     barca_store::text::trace_since(
         &format!(
-            "dry run: decided ({} keys held, {} windows, {} run hashes after a window)",
+            "dry run: decided ({} keys held, {} windows, {} run hashes after a window, \
+             {} KiB of page cache)",
             state.registered_steps(),
             streamed.as_ref().map_or(0, |s| s.windows),
-            streamed.as_ref().map_or(0, |s| s.hashes)
+            streamed.as_ref().map_or(0, |s| s.hashes),
+            page_cache_kib.unwrap_or(0)
         ),
         t0,
     );

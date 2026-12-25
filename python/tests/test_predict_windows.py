@@ -224,6 +224,38 @@ def test_as_recorded(project):
     same(project)
 
 
+DECIDED = re.compile(
+    r"dry run: decided \(\d+ keys held, (\d+) windows, \d+ run hashes after a window, "
+    r"(\d+) KiB of page cache\)"
+)
+
+
+def test_a_windowed_prediction_keeps_a_small_page_cache(project):
+    """Counted, not timed (#656): keys decided a window at a time are read from the metadata
+    DB once, so the connection they are read through may keep 2 MiB of its pages, where a
+    writer's keeps 32 MiB: at 200,000 keys an asset that cache was most of a dry run's
+    memory. A dry run reads through the connection the process writes through, `status`
+    through a view (2 MiB already); a prediction that holds every key reads as before."""
+
+    def decided(args: tuple[str, ...], window: str) -> list[tuple[int, int]]:
+        env = clean_env(BARCA_POOL_SIZE="2", BARCA_TRACE_TIMING="1")
+        env["BARCA_TEST_PREDICT_WINDOW"] = window
+        proc = barca(project, *args, env=env)
+        assert proc.returncode == 0, proc.stderr[-4000:]
+        found = [(int(w), int(kib)) for w, kib in DECIDED.findall(proc.stderr)]
+        assert found, proc.stderr[-4000:]
+        return found
+
+    dry_run = ("get", "pipeline.py", "--dry-run", "--json")
+    status = ("status", "pipeline.py", "--json")
+    for args in (dry_run, status):
+        for window in ("4096", "7"):
+            for windows, kib in decided(args, window):
+                assert (windows > 0, kib) == (True, 2048), (args, window, windows, kib)
+    assert decided(dry_run, "0") == [(0, 32768)]
+    assert decided(status, "0") == [(0, 2048)]
+
+
 @pytest.mark.parametrize(
     ("old", "new"),
     [
