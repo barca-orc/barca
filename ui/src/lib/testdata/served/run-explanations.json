@@ -81,7 +81,7 @@
     "explanation": {
       "attempts": null,
       "cancellation": {
-        "detail": "Steps that finished before the cancel are cached.",
+        "detail": "The steps it finished are cached, any it went on with after the cancel for another run that was waiting for them included.",
         "headline": "Cancelled by the server stopping while it ran.",
         "run": null
       },

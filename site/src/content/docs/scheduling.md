@@ -320,14 +320,16 @@ see [Deploying](/deploying/#in-a-container).
 
 ## Overlapping runs share their steps
 
-Experimental since 0.39.4, with known gaps: cancelling the run that computes a step makes the waiting run execute it again from the start (#654), and a run that overlaps more than 262,144 steps other runs finish can execute one of the oldest again.
+Experimental since 0.39.4, with known gaps: a cancelled run keeps a step going only for the runs already waiting for it (#654), and a run that overlaps more than 262,144 steps other runs finish can execute one of the oldest again.
 
 When two runs of one `barca serve` need the same asset step at the same time (same node,
 partition key and run hash), it is computed once. A scheduled tick and an API request for the
 same report, or two targets that share an upstream, wait for each other's steps instead of
 computing them twice; the run that waited reports the step `cached`. Keys the runs do not have in
 common still run concurrently. Tasks, sensors and `parallel()` branches are never shared. If the
-run computing a step fails it or is cancelled, a waiting run computes it itself (from the start).
+run computing a step fails it, a waiting run computes it itself (from the start). If it is
+cancelled while another run waits for the step, it goes on with that step alone until it ends
+or nobody waits for it, and the waiting run takes the result.
 Details: [Operating barca serve: Runs share the steps they have in common](/reference/serve-ops/#runs-share-the-steps-they-have-in-common).
 
 ## Heavy rebuilds beside a frequent job

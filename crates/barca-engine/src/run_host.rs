@@ -177,6 +177,11 @@ pub trait RunHost: Send + Sync + std::fmt::Debug {
     }
     /// `run_id` no longer executes `key` and has no result for it.
     fn release_step(&self, run_id: &str, key: &StepKey);
+    /// Whether another run is waiting now for `key`, which `run_id` claimed and is executing:
+    /// a cancelled run keeps such a step going ([`crate::io_loop::EngineLoop::run_wanted`]).
+    fn step_wanted(&self, _run_id: &str, _key: &StepKey) -> bool {
+        false
+    }
     /// The workers of `run_id` are gone: release its claims on the steps none of them reported.
     fn leave_steps(&self, run_id: &str);
 }
