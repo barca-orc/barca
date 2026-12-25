@@ -154,6 +154,7 @@ async fn a_released_pin_keeps_its_first_reference_even_when_the_ledger_answers_m
         &mut ExplainSummary::default(),
         &state.pinned,
         &pins,
+        &HashMap::new(),
     )
     .await
     .unwrap_err();

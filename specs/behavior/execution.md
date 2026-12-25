@@ -148,7 +148,23 @@ Unbatched and `batch=1` aligned readers can prepare their own keys after the fir
 window is loaded. Folded inputs still require settled values; ordinary inputs require held
 items and known hashes. Later windows wake coverage checks. Ordinary same-phase chains keep
 their existing combined loads. Multi-key grouping retains the stronger waits described below;
-an absent aligned key retains the completed producer's whole-result fallback. Conformance:
+an absent aligned key retains the completed producer's whole-result fallback. That fallback is
+decided for each key: a key with no aligned producer key is handed every key of the producer
+(the order of a `collect()`), whatever the other keys of its chunk read, the pool size, and
+whether the producer ran in this run or was cached; its run hash covers the same keys. A
+producer with no key at all gives each such key an empty list, under one run hash whether it
+was found empty in this run or an earlier one. A step with another number of keys than the
+partitioned step before it in its chain is planned with each key in one chunk. In a batched
+call an input read key for key is a dict of the call's keys whatever they read: an absent
+aligned key is there with the producer's list, and under a lazy table annotation it fails the
+call. An ordering-only (`_`) input is passed as `None` to every key. A step whose declared
+input has no value when it is dispatched is not called: the run ends as an internal failure
+(exit 3) naming the step, the parameter and the upstream id; no specified case reaches it.
+Not covered: under `--partition` an absent aligned key reads only the selected producer keys
+or is never prepared (#1403). Conformance:
+[`test_unaligned_partition_inputs.py`](../../python/tests/test_unaligned_partition_inputs.py),
+`a_key_with_no_aligned_upstream_key_reads_the_whole_result_at_every_pool_size`,
+`a_step_with_an_input_nothing_supplies_is_an_internal_error_not_a_call`,
 [`test_what_each_reader_of_a_whole_result_waits_for`](../../python/tests/test_phase_barriers.py),
 [`test_key_readiness.py`](../../python/tests/test_key_readiness.py),
 [`test_folded_key_readiness.py`](../../python/tests/test_folded_key_readiness.py) and

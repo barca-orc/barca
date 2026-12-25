@@ -426,6 +426,57 @@ async fn a_step_is_handed_the_artifact_of_what_it_reads() {
     assert!(seen.shut_down, "the loop's shutdown is the runtime's");
 }
 
+/// #1386: a step with a declared input that nothing supplies is not handed to a worker (its
+/// function would be called without the argument); the loop ends with an internal error that
+/// names the step and the input. An underscore-prefixed parameter orders the step only and
+/// needs no value.
+#[tokio::test]
+async fn a_step_with_an_input_nothing_supplies_is_an_internal_error_not_a_call() {
+    let (engine, seen) = fake_loop("fake-unresolved", 2);
+    let mut coord = Coordinator::new();
+    let a = coord.add_item(named("a"), fake(serde_json::json!({})), vec![]);
+    coord.add_item(
+        named("ordered"),
+        ItemSpec {
+            upstream_inputs: HashMap::from([("_after".to_string(), "nowhere".to_string())]),
+            ..fake(serde_json::json!({}))
+        },
+        vec![data(a)],
+    );
+    coord.add_item(
+        named("b"),
+        ItemSpec {
+            upstream_inputs: HashMap::from([
+                ("left".to_string(), "a".to_string()),
+                ("value".to_string(), "first[k=q]".to_string()),
+            ]),
+            ..fake(serde_json::json!({}))
+        },
+        vec![data(a)],
+    );
+
+    let (finished, result) = run_to_end(engine, &mut coord).await;
+    assert_eq!(
+        result,
+        Err(
+            "internal error: step 'b' has no value for its input 'value' (from \
+             'first[k=q]'); this is a bug in barca, please report it"
+                .to_string()
+        )
+    );
+    let finished = finished.lock().unwrap();
+    assert!(
+        finished.iter().all(|(step, _, _)| step != "b"),
+        "{finished:?}"
+    );
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.inputs.iter().all(|(step, _)| step != "b"),
+        "b was handed to a worker: {:?}",
+        seen.inputs
+    );
+}
+
 /// A failure with a retry: the attempt that fails costs one of the step's tries, the next
 /// one finishes it, and what reads it runs after that. A step out of tries fails for good and
 /// what reads it is skipped.

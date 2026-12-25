@@ -216,6 +216,11 @@ impl Incremental {
             || matches!(n.decl.freshness, Freshness::Manual)
             || n.decl.partitions.len() > 1
             || self.held.contains(id)
+            // A partitioned node that had no key at all (its `partitions_from` source returned
+            // none) has no result to keep. It is decided again, which costs nothing, so that
+            // what reads it is decided as in the run that first found it empty: with the same
+            // run hash, where a proof would leave the reader nothing of it to hash (#1386).
+            || (old.count == 0 && !n.decl.partitions.is_empty())
         {
             return Change::All;
         }

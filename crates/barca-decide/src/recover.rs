@@ -22,7 +22,7 @@
 //! `predict::explain_dag` predicts it with [`predict_recomputes`].
 
 use crate::cache::RunReason;
-use barca_compile::dispatch::build_provided_inputs;
+use barca_compile::dispatch::build_provided_inputs_known;
 use barca_compile::planner::{
     ExecutionPlan, Phase, PhaseReason, StreamStep, WorkerStream, returned_step,
 };
@@ -445,11 +445,14 @@ pub(crate) async fn predict_recomputes(
     steps: &mut [StepReport],
     summary: &mut ExplainSummary,
     pins: &HashMap<String, crate::freshness::Pin>,
+    decided: &HashMap<String, String>,
 ) -> Result<(), barca_model::BarcaError> {
     let gone = |oref: &&OutputRef| predicted_gone(oref, layout);
     // Each lost output's path is taken as it leaves `all_outputs`: copying every path first
     // cost a string per output per phase, 200k for a 200k-key node.
-    let lost = lose(cached_steps, all_outputs, needed, gone);
+    let lost = lose(cached_steps, all_outputs, needed, gone, &|id| {
+        decided.contains_key(id)
+    });
     if let Some((id, _)) = lost
         .iter()
         .find(|(id, _)| pins.get(id).is_some_and(|pin| pin.user.is_some()))
@@ -488,7 +491,7 @@ pub(crate) fn predict_lost(
     needed: &[String],
     gone: impl Fn(&&OutputRef) -> bool + Sync,
 ) -> Vec<String> {
-    lose(cached, outputs, needed.to_vec(), gone)
+    lose(cached, outputs, needed.to_vec(), gone, &|_| false)
         .into_iter()
         .map(|(id, _)| id)
         .collect()
@@ -500,6 +503,8 @@ fn lose(
     outputs: &mut HashMap<String, OutputRef>,
     needed: Vec<String>,
     gone: impl Fn(&&OutputRef) -> bool + Sync,
+    // Whether a step exists with no output in `outputs`: one predicted to run.
+    known: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
     let mut lost: Vec<(String, String)> = Vec::new();
     let mut needed: HashSet<String> = needed.into_iter().collect();
@@ -537,7 +542,7 @@ fn lose(
         // What the steps now due to run read is needed in turn.
         needed = recover
             .map(|phase| {
-                input_paths(&build_provided_inputs(&phase, outputs))
+                input_paths(&build_provided_inputs_known(&phase, outputs, known))
                     .into_iter()
                     .collect()
             })
