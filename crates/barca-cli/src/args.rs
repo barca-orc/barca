@@ -245,6 +245,8 @@ Examples:
   barca get sales pipeline.py --partition region=emea --refresh sales   # recompute only that key
   barca get pipeline.py --partition region=emea   # no target: every asset and sensor, for emea only
   barca get pipeline.py --partition region=emea --dry-run   # what runs for emea, which fan-ins are skipped
+  barca get share pipeline.py --partition region=emea --with-upstream   # a target below a fan-in: also run the fan-in, over every key it collects
+  barca get share pipeline.py --partition region=emea --with-upstream --dry-run   # what that would run, before running it
   barca get scored pipeline.py --batch all       # a backfill: every key that needs to run in one call (batch= nodes only)
   barca get scored pipeline.py --batch 20        # at most 20 keys per call, in key order
   barca get scored pipeline.py --batch none      # one key per call, to find the key that fails
@@ -277,6 +279,7 @@ Examples:
   barca run deploy pipeline.py --dry-run --refresh fetch   # preview: which steps run, which are cached
   barca run deploy pipeline.py --dry-run --poll-sensors    # preview with the sensors evaluated now; nothing is recorded
   barca run notify pipeline.py --partition region=emea   # the task's cone, for the emea keys only
+  barca run notify pipeline.py --partition region=emea --with-upstream   # also run a fan-in above the task, over every key it collects
   barca run notify pipeline.py --batch all             # override batch= of the cone's batched nodes for this run
   barca run deploy pipeline.py --json                  # JSON even in a terminal (the default when piped)
   barca run deploy pipeline.py --pretty                # summary for humans (the default in a terminal)
@@ -707,6 +710,12 @@ pub(crate) enum Cli {
         #[arg(long, value_name = "KEY=VALUE[,VALUE]|JSON")]
         #[arg(help = "Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped", long_help = None)]
         partition: Option<String>,
+        /// With --partition and a target: let the run execute steps outside the selection that
+        /// the selected keys read whole (a `collect()` fan-in above the target, every key of
+        /// what it collects). Without it those steps must all be cache hits. Experimental
+        #[arg(long, requires = "partition")]
+        #[arg(help = "With --partition: also run what the selected keys read whole (a fan-in above the target). Experimental", long_help = None)]
+        with_upstream: bool,
         /// Override `batch=` for this run: `none` (one key per call), `all` or a whole number,
         /// for every node that declares `batch=`; `NODE=V` (repeatable) for one node only.
         /// Nodes without `batch=` are never batched. Experimental
@@ -799,6 +808,12 @@ pub(crate) enum Cli {
         #[arg(long, value_name = "KEY=VALUE[,VALUE]|JSON")]
         #[arg(help = "Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped", long_help = None)]
         partition: Option<String>,
+        /// With --partition and a target: let the run execute steps outside the selection that
+        /// the selected keys read whole (a `collect()` fan-in above the target, every key of
+        /// what it collects). Without it those steps must all be cache hits. Experimental
+        #[arg(long, requires = "partition")]
+        #[arg(help = "With --partition: also run what the selected keys read whole (a fan-in above the target). Experimental", long_help = None)]
+        with_upstream: bool,
         /// Override `batch=` for this run, as for `barca get --batch`. Experimental
         #[arg(long, value_name = "[NODE=]none|all|N")]
         #[arg(help = "Override declared batching: none, all, N or NODE=N (experimental)", long_help = None)]

@@ -19,6 +19,9 @@ Options:
       --partition <KEY=VALUE[,VALUE]|JSON>
           Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped
 
+      --with-upstream
+          With --partition: also run what the selected keys read whole (a fan-in above the target). Experimental
+
       --batch <[NODE=]none|all|N>
           Override declared batching: none, all, N or NODE=N (experimental)
 
@@ -87,6 +90,7 @@ Examples:
   barca run deploy pipeline.py --dry-run --refresh fetch   # preview: which steps run, which are cached
   barca run deploy pipeline.py --dry-run --poll-sensors    # preview with the sensors evaluated now; nothing is recorded
   barca run notify pipeline.py --partition region=emea   # the task's cone, for the emea keys only
+  barca run notify pipeline.py --partition region=emea --with-upstream   # also run a fan-in above the task, over every key it collects
   barca run notify pipeline.py --batch all             # override batch= of the cone's batched nodes for this run
   barca run deploy pipeline.py --json                  # JSON even in a terminal (the default when piped)
   barca run deploy pipeline.py --pretty                # summary for humans (the default in a terminal)

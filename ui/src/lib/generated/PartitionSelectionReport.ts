@@ -22,4 +22,10 @@ nodes: Array<SelectedNode>,
  * The nodes not run: each reads a narrowed node across keys, or is below one. Each is also
  * a `steps` entry with status `skipped` and reason `partition_selection`.
  */
-skipped_nodes: Array<string>, };
+skipped_nodes: Array<string>,
+/**
+ * The nodes computed over their whole domain because the selected keys of a target read
+ * them (#1390): a fan-in, what it collects, a node between it and the target that is not
+ * narrowed. Absent when there are none.
+ */
+upstream_nodes?: Array<string>, };

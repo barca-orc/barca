@@ -14,6 +14,13 @@
 //!   over some keys only it would be a different result;
 //! - every other node is planned as without the flag.
 //!
+//! A target with a named dimension is never skipped. When its selected keys are below such a
+//! reader, [`PartitionSelection::scoped_to`] finds what they read (#1390): a node they read
+//! across keys keeps every key and so does everything above it (the *upstream*,
+//! [`Narrowing::upstream`]), the reader runs on all of them, and the nodes partitioned like
+//! the target that it reads key for key are narrowed as before. Nothing is ever computed from
+//! some of the keys it reads: the upstream is the full run's, with the full run's run hashes.
+//!
 //! A narrowed key is computed exactly as a full run computes it, so it has the same run hash
 //! and a later full run serves it from cache.
 
@@ -27,6 +34,60 @@ use barca_model::step_status::StepStatus;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 impl PartitionSelection {
+    /// The selection scoped to a run's `targets`, before the run is planned: which nodes the
+    /// selected keys of the targets read ([`Self::needed`]) and which of them keep every key
+    /// ([`Self::whole`]). Only a target with a named dimension has selected keys; with none
+    /// (no target, or targets the selection does not narrow) the scope is empty and
+    /// [`Self::apply`] narrows and skips as it always did.
+    ///
+    /// A needed node reads a node partitioned exactly like it key for key, so its selected
+    /// keys need the same keys of that node. It reads anything else whole: what it
+    /// `collect()`s, an input with other dimensions, and, once it is itself read whole,
+    /// everything above it.
+    pub fn scoped_to(&self, dag: &Dag, targets: &[&str]) -> Self {
+        let mut scoped = self.clone();
+        scoped.needed.clear();
+        scoped.whole.clear();
+        // Needed node -> whether every key of it is needed.
+        let mut every_key: HashMap<&str, bool> = HashMap::new();
+        for target in targets {
+            if let Some(node) = dag.get_node(target)
+                && self.narrows(&node.decl.partitions)
+            {
+                every_key.insert(node.id.as_str(), false);
+            }
+        }
+        if every_key.is_empty() {
+            return scoped;
+        }
+        // Readers before what they read.
+        for id in dag.topo_order().into_iter().rev() {
+            let (Some(&whole), Some(node)) = (every_key.get(id), dag.get_node(id)) else {
+                continue;
+            };
+            let mine: BTreeSet<&String> = node.decl.partitions.keys().collect();
+            for up in dag.upstream(id) {
+                let key_for_key = !whole
+                    && !node.resolved_collected.values().any(|c| c == up)
+                    && dag.get_node(up).is_some_and(|u| {
+                        !mine.is_empty() && mine == u.decl.partitions.keys().collect()
+                    });
+                *every_key.entry(up).or_insert(false) |= !key_for_key;
+            }
+        }
+        for (id, whole) in every_key {
+            scoped.needed.insert(id.to_string());
+            if whole
+                && dag
+                    .get_node(id)
+                    .is_some_and(|n| self.narrows(&n.decl.partitions))
+            {
+                scoped.whole.insert(id.to_string());
+            }
+        }
+        scoped
+    }
+
     /// Narrow `plan` (the plan of one run, for `targets`) to the selection; see the module
     /// documentation. A usage error, before anything runs, when no planned node has a named
     /// dimension, when a selected value is a key of no planned node with that dimension (when
@@ -96,12 +157,16 @@ impl PartitionSelection {
         let narrowed: HashSet<&str> = planned
             .iter()
             .copied()
-            .filter(|id| dims_of(id).is_some_and(|d| self.narrows(d)))
+            .filter(|id| dims_of(id).is_some_and(|d| self.narrows(d)) && !self.whole(id))
             .collect();
 
         // Skipped: a node reading a narrowed node across keys, and everything below one.
+        // A node the selected keys of a target need is not: what it reads across keys keeps
+        // every key (`scoped_to`). `upstream` lists those that would have been skipped and
+        // are not narrowed either, and the nodes kept whole.
         let mut skipped: Vec<SkippedNode> = Vec::new();
         let mut skipped_ids: HashSet<&str> = HashSet::new();
+        let mut upstream: Vec<String> = Vec::new();
         for id in &planned {
             let Some(node) = dag.get_node(id) else {
                 continue;
@@ -116,7 +181,7 @@ impl PartitionSelection {
             for (up, collected) in reads {
                 if skipped_ids.contains(up) {
                     below.get_or_insert(up);
-                } else if narrowed.contains(up) {
+                } else if narrowed.contains(up) || self.whole(up) {
                     let aligned = !collected && {
                         let mine: BTreeSet<&String> = node.decl.partitions.keys().collect();
                         let theirs: BTreeSet<&String> =
@@ -151,8 +216,21 @@ impl PartitionSelection {
                         short_name(up)
                     ),
                 },
-                (None, None) => continue,
+                (None, None) => {
+                    if self.whole(id) {
+                        upstream.push(id.to_string());
+                    }
+                    continue;
+                }
             };
+            if self.needed.contains(*id) {
+                // Counted as skipped for what is below it, which is needed too.
+                skipped_ids.insert(id);
+                if !narrowed.contains(id) {
+                    upstream.push(id.to_string());
+                }
+                continue;
+            }
             if targets.contains(id) {
                 let why = match (fan_in, below) {
                     (Some(up), _) => format!("reads every key of '{}'", short_name(up)),
@@ -169,6 +247,7 @@ impl PartitionSelection {
             skipped_ids.insert(id);
             skipped.push(entry);
         }
+        let skipped_ids: HashSet<&str> = skipped.iter().map(|s| s.id.as_str()).collect();
 
         self.check_values(dag, plan, &narrowed)?;
 
@@ -247,6 +326,7 @@ impl PartitionSelection {
             selection: self.clone(),
             nodes: counts,
             skipped,
+            upstream,
         })
     }
 
@@ -375,6 +455,35 @@ fn note_of(fan_ins: &[&str], skipped: usize) -> Option<String> {
     ))
 }
 
+/// The note [`Narrowing::upstream_note`] prints, from the upstream nodes (node ids).
+fn upstream_note_of(upstream: &[String]) -> Option<String> {
+    if upstream.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = upstream.iter().map(|id| short_name(id)).collect();
+    Some(format!(
+        "[barca] note: --partition: the selected keys read {} whole: {} brought up to date over \
+         every key, from cache where fresh.",
+        names.join(", "),
+        if names.len() == 1 {
+            "it is"
+        } else {
+            "they are"
+        },
+    ))
+}
+
+/// The upstream note of a dry run, rebuilt from its result as [`explain_note`] is.
+pub fn explain_upstream_note(result: &barca_model::reports::ExplainResult) -> Option<String> {
+    upstream_note_of(
+        result
+            .partition_selection
+            .as_ref()?
+            .upstream_nodes
+            .as_deref()?,
+    )
+}
+
 /// The note of a dry run, rebuilt from its result (a dry run on a server prints it on the
 /// client): the skipped nodes whose step reads a narrowed node itself are the fan-ins.
 pub fn explain_note(result: &barca_model::reports::ExplainResult) -> Option<String> {
@@ -446,6 +555,11 @@ pub struct Narrowing {
     pub nodes: BTreeMap<String, Option<KeyCounts>>,
     /// The nodes not run, in plan order.
     pub skipped: Vec<SkippedNode>,
+    /// The nodes planned over their whole domain because the selected keys of a target read
+    /// them, in plan order (#1390): a partitioned node with a selected dimension that keeps
+    /// every key, and a node the selection would otherwise skip (a fan-in, what is below
+    /// it). A node that is narrowed is not one, nor is one planned whole in any case.
+    pub upstream: Vec<String>,
 }
 
 impl Narrowing {
@@ -539,6 +653,21 @@ impl Narrowing {
             .collect()
     }
 
+    /// Whether `step_id` is a step outside the selection that the run plans because the
+    /// selected keys of a target need it: a step of an [`Self::upstream`] node, other than
+    /// the selected keys of one that has a selected dimension.
+    pub fn outside_selection(&self, step_id: &str) -> bool {
+        let step = barca_model::StepId::parse(step_id);
+        let base = step.base_id();
+        self.upstream.iter().any(|id| id == base)
+            && !(self.selection.whole(base) && self.selection.matches(&step.partition))
+    }
+
+    /// The stderr note naming the upstream nodes, or `None` when there are none.
+    pub fn upstream_note(&self) -> Option<String> {
+        upstream_note_of(&self.upstream)
+    }
+
     /// The one stderr note naming the skipped fan-ins, or `None` when nothing is skipped.
     pub fn note(&self) -> Option<String> {
         let fan_ins: Vec<&str> = self
@@ -570,6 +699,7 @@ impl Narrowing {
                 })
                 .collect(),
             skipped_nodes: self.skipped.iter().map(|s| s.id.clone()).collect(),
+            upstream_nodes: (!self.upstream.is_empty()).then(|| self.upstream.clone()),
         }
     }
 

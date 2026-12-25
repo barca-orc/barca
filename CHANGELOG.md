@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Bug Fixes
+
+- **`--partition` on a target below a fan-in computes the fan-in whole and then the selected keys, instead of refusing (#1390).** `barca get item --partition k=a`, where `item` reads a node that is below a `collect()` fan-in, was a usage error ("'item' depends on '...', which --partition skips, so it cannot be computed for a selection of keys"), which left building every key as the only way to get one. A target with a selected dimension now computes its selected keys, and what they read is brought up to date as a full run would: a node read across keys (a fan-in, an input partitioned differently) runs on every key of what it reads, so those nodes and everything above them keep all their keys, and a node partitioned like its reader computes the selected keys only. Nothing is computed from some of the keys it reads: the fan-in has the value and run hash of a full build, and no other key of the target runs. When everything outside the selection is cached the command needs no flag and runs the selected keys alone. When it would run steps outside the selection it is a usage error naming the new `--with-upstream` (experimental, `get` and `run`) and counting them, e.g. `would run 3 steps outside the selection (base: 2 keys; total)`; `--dry-run --with-upstream` lists them. The JSON result names the nodes computed whole in `partition_selection.upstream_nodes`, and stderr prints one note. Unchanged: with no target, fan-ins are skipped with the note as before, and a fan-in (or an unpartitioned node below one) named as the target is still a usage error. Limits: the check is one dry-run prediction before the run starts; a step that cannot be decided before the run (keys from `partitions_from` a list that has not run, a sensor never read) counts as one that would run; a server request does not carry `--with-upstream` yet, so on a server an upstream that is not cached is the usage error and `--with-upstream --server` is refused on the client. `barca docs partitions`, "Selecting keys".
+
 ## 0.63.9 (2026-12-24)
 
 ### Bug Fixes

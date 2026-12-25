@@ -661,6 +661,8 @@ fn chain_to_steps(
                 _ => None,
             })
             .collect();
+        // A node the selected keys read whole keeps every key.
+        let selection = selection.and_then(|s| s.for_node(node_id));
         if ranges && let Some(selection) = selection {
             static_sizes = selection
                 .static_axis_sizes(&node.decl.partitions)

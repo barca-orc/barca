@@ -10,6 +10,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub struct PartitionSelection {
     pub dimensions: BTreeMap<String, BTreeSet<String>>,
     pub(crate) exact_keys: Option<Vec<BTreeMap<String, String>>>,
+    /// `--with-upstream`: the run may execute steps outside the selection that the selected
+    /// keys of a target need (the other keys of a node in [`Self::whole`], a fan-in). Without
+    /// it those steps may only be cache hits (`barca_decide::predict`'s check).
+    pub with_upstream: bool,
+    /// The nodes the selected keys of a target read, the target included
+    /// ([`Self::scoped_to`]). Empty until a selection is scoped to a run's targets.
+    pub(crate) needed: BTreeSet<String>,
+    /// The nodes of `needed` with a selected dimension that one of them reads across keys (a
+    /// `collect()`, or an input partitioned differently): planned over every key, as without
+    /// the flag, because a result computed from some of their keys would be a different one.
+    pub(crate) whole: BTreeSet<String>,
 }
 
 const USAGE: &str = "Use --partition region=emea,amer (one dimension, comma-separated values) or a \
@@ -75,6 +86,7 @@ impl PartitionSelection {
         Ok(Self {
             dimensions: dims,
             exact_keys: None,
+            ..Self::default()
         })
     }
 
@@ -135,6 +147,7 @@ impl PartitionSelection {
         Ok(Self {
             dimensions,
             exact_keys: Some(keys.into_iter().collect()),
+            ..Self::default()
         })
     }
 
@@ -160,7 +173,11 @@ impl PartitionSelection {
                 .collect();
             return Self::parse(
                 &serde_json::to_string(&selected).expect("partition keys are JSON"),
-            );
+            )
+            .map(|narrowed| Self {
+                with_upstream: self.with_upstream,
+                ..narrowed
+            });
         }
         let mut narrowed = self.clone();
         for (dim, value) in key {
@@ -265,7 +282,24 @@ impl PartitionSelection {
         sizes
     }
 
-    /// Whether a node with these dimensions is narrowed: it has a named dimension.
+    /// Whether `node_id` is planned over every key although it has a selected dimension: the
+    /// selected keys of a target read it whole ([`Self::scoped_to`]).
+    pub fn whole(&self, node_id: &str) -> bool {
+        self.whole.contains(node_id)
+    }
+
+    /// Whether the selected keys of a target read some node whole ([`Self::scoped_to`]).
+    pub fn reads_whole(&self) -> bool {
+        !self.whole.is_empty()
+    }
+
+    /// The selection as it applies to the keys of `node_id`: `None` for a node read whole.
+    pub fn for_node(&self, node_id: &str) -> Option<&Self> {
+        (!self.whole(node_id)).then_some(self)
+    }
+
+    /// Whether a node with these dimensions has a named dimension: it is narrowed, unless the
+    /// selected keys of a target read it whole ([`Self::whole`]).
     pub(crate) fn narrows(
         &self,
         dims: &HashMap<String, barca_model::model::PartitionSpec>,

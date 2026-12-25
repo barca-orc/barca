@@ -270,6 +270,7 @@ fn keys_known_late_are_narrowed_once_expanded() {
         selection: PartitionSelection::parse("retailer=r2").unwrap(),
         nodes: BTreeMap::from([("p.py:late".to_string(), None)]),
         skipped: Vec::new(),
+        upstream: Vec::new(),
     };
     let dag = dag();
     let plan = plan_of(&dag, None);
@@ -377,4 +378,206 @@ fn malformed_selections_name_the_accepted_forms() {
         assert!(err.contains("--partition"), "{bad}: {err}");
         assert!(err.contains("region=emea,amer"), "{bad}: {err}");
     }
+}
+
+// ─── what the selected keys of a target read whole (#1390) ──────────────────
+
+const UPSTREAM_SRC: &str = r#"
+from barca import asset, collect, partitions
+
+@asset(partitions={"k": partitions(["a", "b", "c"])})
+def raw(k):
+    return 1
+
+@asset(inputs={"raw": raw}, partitions={"k": partitions(["a", "b", "c"])})
+def base(k, raw):
+    return 1
+
+@asset(partitions={"k": partitions(["a", "b", "c"])})
+def side(k):
+    return 1
+
+@asset(partitions={"day": partitions(["d1", "d2"])})
+def rate(day):
+    return 1
+
+@asset(inputs={"values": collect(base)})
+def total(values):
+    return 1
+
+@asset(inputs={"total": total})
+def summary(total):
+    return 1
+
+@asset(inputs={"b": base, "s": side, "t": total}, partitions={"k": partitions(["a", "b", "c"])})
+def share(k, b, s, t):
+    return 1
+
+@asset(inputs={"s": share}, partitions={"k": partitions(["a", "b", "c"])})
+def report(k, s):
+    return 1
+
+@asset(
+    inputs={"b": base, "rates": collect(rate)},
+    partitions={"k": partitions(["a", "b", "c"]), "day": partitions(["d1", "d2"])},
+)
+def detail(k, day, b, rates):
+    return 1
+"#;
+
+/// The plan of `targets` under `raw`, scoped to them as a run scopes it before planning.
+fn scoped(raw: &str, targets: &[&str]) -> Result<(ExecutionPlan, Narrowing), BarcaError> {
+    let dag =
+        barca_python::link::build(&crate::parse::extract_nodes(UPSTREAM_SRC, "p.py").unwrap())
+            .unwrap();
+    let sel = PartitionSelection::parse(raw)
+        .unwrap()
+        .scoped_to(&dag, targets);
+    let mut plan = plan_of(&dag, Some(&sel));
+    if !targets.is_empty() {
+        plan = crate::predict::filter_plan_to_subgraph(plan, &dag.subgraph_many(targets));
+    }
+    let n = sel.apply(&dag, &mut plan, targets)?;
+    Ok((plan, n))
+}
+
+/// The reported case: the target is partitioned like a node above a fan-in. The fan-in runs
+/// on every key of what it collects, and of what is above that; the nodes the target reads
+/// key for key compute the selected key only, and no other key of the target is planned.
+#[test]
+fn a_target_below_a_fan_in_gets_the_fan_in_whole_and_its_own_selected_keys() {
+    let (plan, n) = scoped("k=a", &["p.py:report"]).unwrap();
+    assert_eq!(
+        planned(&plan),
+        [
+            "p.py:base[k=a]",
+            "p.py:base[k=b]",
+            "p.py:base[k=c]",
+            "p.py:raw[k=a]",
+            "p.py:raw[k=b]",
+            "p.py:raw[k=c]",
+            "p.py:report[k=a]",
+            "p.py:share[k=a]",
+            "p.py:side[k=a]",
+            "p.py:total",
+        ]
+    );
+    assert_eq!(n.upstream, ["p.py:raw", "p.py:base", "p.py:total"]);
+    assert!(n.skipped.is_empty());
+    assert_eq!(
+        n.nodes.keys().collect::<Vec<_>>(),
+        ["p.py:report", "p.py:share", "p.py:side"]
+    );
+    assert_eq!(
+        n.nodes["p.py:report"],
+        Some(KeyCounts {
+            selected: 1,
+            skipped: 2
+        })
+    );
+    let report = n.report();
+    assert_eq!(report.upstream_nodes.as_deref(), Some(&n.upstream[..]));
+    assert!(report.skipped_nodes.is_empty());
+    assert_eq!(
+        n.upstream_note().unwrap(),
+        "[barca] note: --partition: the selected keys read raw, base, total whole: they are \
+         brought up to date over every key, from cache where fresh."
+    );
+    // What the run plans beyond the selection: the other keys of a node kept whole, and the
+    // fan-in. The selected key of a node kept whole is the selection's own.
+    for (step, outside) in [
+        ("p.py:base[k=b]", true),
+        ("p.py:raw[k=c]", true),
+        ("p.py:total", true),
+        ("p.py:base[k=a]", false),
+        ("p.py:share[k=a]", false),
+        ("p.py:report[k=a]", false),
+        ("p.py:side[k=a]", false),
+    ] {
+        assert_eq!(n.outside_selection(step), outside, "{step}");
+    }
+}
+
+/// A target that reads a node with other dimensions reads it whole, as a full run passes it.
+/// A dimension the selection does not name keeps its keys in any case and is not upstream.
+#[test]
+fn a_target_partitioned_differently_from_its_input_reads_it_whole() {
+    let (plan, n) = scoped("k=a", &["p.py:detail"]).unwrap();
+    let ids = planned(&plan);
+    for id in [
+        "p.py:base[k=b]",
+        "p.py:raw[k=c]",
+        "p.py:rate[day=d1]",
+        "p.py:rate[day=d2]",
+        "p.py:detail[day=d1,k=a]",
+        "p.py:detail[day=d2,k=a]",
+    ] {
+        assert!(ids.contains(&id.to_string()), "{id} in {ids:?}");
+    }
+    assert!(
+        !ids.iter()
+            .any(|id| id.starts_with("p.py:detail[day=d1,k=b"))
+    );
+    assert_eq!(n.upstream, ["p.py:raw", "p.py:base"]);
+    assert_eq!(n.nodes.keys().collect::<Vec<_>>(), ["p.py:detail"]);
+
+    // Naming the other dimension too: the node collected over it keeps every key of it.
+    let (plan, n) = scoped(r#"{"k": "a", "day": "d1"}"#, &["p.py:detail"]).unwrap();
+    let ids = planned(&plan);
+    assert!(ids.contains(&"p.py:rate[day=d2]".to_string()), "{ids:?}");
+    assert!(ids.contains(&"p.py:detail[day=d1,k=a]".to_string()));
+    assert!(!ids.contains(&"p.py:detail[day=d2,k=a]".to_string()));
+    let mut upstream = n.upstream.clone();
+    upstream.sort_unstable();
+    assert_eq!(upstream, ["p.py:base", "p.py:rate", "p.py:raw"]);
+}
+
+/// Scoping changes nothing where no target has selected keys: no target at all, a fan-in
+/// named as the target, and a target with no selected dimension below one.
+#[test]
+fn a_selection_without_a_narrowed_target_skips_as_before() {
+    let (plan, n) = scoped("k=a", &[]).unwrap();
+    assert!(n.upstream.is_empty());
+    assert!(n.report().upstream_nodes.is_none());
+    assert!(n.upstream_note().is_none());
+    let mut skipped: Vec<&str> = n.skipped.iter().map(|s| s.id.as_str()).collect();
+    skipped.sort_unstable();
+    assert_eq!(
+        skipped,
+        [
+            "p.py:detail",
+            "p.py:report",
+            "p.py:share",
+            "p.py:summary",
+            "p.py:total"
+        ]
+    );
+    let ids = planned(&plan);
+    assert!(ids.contains(&"p.py:base[k=a]".to_string()));
+    assert!(!ids.contains(&"p.py:base[k=b]".to_string()));
+
+    let err = scoped("k=a", &["p.py:total"]).unwrap_err().to_string();
+    assert!(err.contains("'total' reads every key of 'base'"), "{err}");
+    let err = scoped("k=a", &["p.py:summary"]).unwrap_err().to_string();
+    assert!(
+        err.contains("'summary' depends on 'total', which --partition skips"),
+        "{err}"
+    );
+}
+
+/// A target that reads nothing across keys has nothing upstream: the plan is the one an
+/// unscoped selection makes.
+#[test]
+fn a_target_that_reads_key_for_key_has_no_upstream() {
+    let (plan, n) = scoped("k=a,b", &["p.py:base"]).unwrap();
+    assert_eq!(
+        planned(&plan),
+        [
+            "p.py:base[k=a]",
+            "p.py:base[k=b]",
+            "p.py:raw[k=a]",
+            "p.py:raw[k=b]"
+        ]
+    );
+    assert!(n.upstream.is_empty() && n.skipped.is_empty());
 }

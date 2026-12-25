@@ -14,6 +14,8 @@ Options:
           Recompute every asset needed by the target
       --partition <KEY=VALUE[,VALUE]|JSON>
           Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped
+      --with-upstream
+          With --partition: also run what the selected keys read whole (a fan-in above the target). Experimental
       --batch <[NODE=]none|all|N>
           Override declared batching: none, all, N or NODE=N (experimental)
       --dry-run

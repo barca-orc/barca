@@ -597,6 +597,7 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
         expires,
         format,
         partition,
+        with_upstream,
         batch,
         refresh,
         no_cascade,
@@ -620,7 +621,11 @@ fn get(cli: Cli, side: Side) -> Result<Request, CliError> {
     let mut mode = get_mode(output, expires.as_deref(), format, fields.as_deref())?;
     mode.cached_only = cached_tier(cached_only.as_deref());
     check_signing(&mode, side)?;
-    let selection = parse_partition(partition.as_deref())?;
+    let selection = parse_partition(partition.as_deref())?.map(|mut selection| {
+        selection.with_upstream = with_upstream;
+        selection
+    });
+    with_upstream_here(with_upstream, side)?;
     let (target, files) = split_targets_files(args);
     get_files(side, &files, refresh.as_deref(), target.is_some())?;
     let targets = targets_arg(target.as_deref())?;
@@ -706,6 +711,7 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
         no_cascade,
         refresh_all,
         partition,
+        with_upstream,
         batch,
         dry_run,
         poll_sensors,
@@ -726,7 +732,11 @@ fn run(cli: Cli, side: Side) -> Result<Request, CliError> {
     let queue = queue_place("run", queue, side)?;
     poll_sensors_here("run", poll_sensors, side)?;
     let mode = get_run_mode(output, format, fields.as_deref())?;
-    let selection = parse_partition(partition.as_deref())?;
+    let selection = parse_partition(partition.as_deref())?.map(|mut selection| {
+        selection.with_upstream = with_upstream;
+        selection
+    });
+    with_upstream_here(with_upstream, side)?;
     let (target, files) = split_targets_files(args);
     match side {
         Side::Server => server_files("run", &files, refresh.as_deref())?,
@@ -995,6 +1005,21 @@ fn poll_sensors_here(sub: &str, poll_sensors: bool, side: Side) -> Result<(), Cl
 fn parse_batch(values: &[String]) -> Result<barca_service::batch::BatchOverride, CliError> {
     barca_service::batch::BatchOverride::parse(values)
         .map_err(|msg| CliError::from_prose(ErrorKind::Usage, format!("error: {msg}")))
+}
+
+/// `--with-upstream` is decided on the machine that runs the steps, and a server request does
+/// not carry it yet: a usage error under `--server`.
+fn with_upstream_here(with_upstream: bool, side: Side) -> Result<(), CliError> {
+    if with_upstream && side == Side::Server {
+        return Err(CliError::from_prose(
+            ErrorKind::Usage,
+            "error: --with-upstream is not sent to a server yet: a server request computes what \
+             the selected keys read whole only from cache\nRun it on this machine with --local, \
+             or bring the upstream up to date on the server without --partition."
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// `--partition`, parsed; a usage error naming the accepted forms when it does not parse.

@@ -70,13 +70,16 @@ pub enum Keys {
     /// [`Keys::Held`] keeps for each. For a caller that is handed the keys and not the run
     /// hashes: a node's key views and `barca sql`'s membership.
     Listed(usize),
+    /// As [`Keys::Held`], for the error alone ([`check_upstream_cached`]): the run that asked
+    /// prints the plan's capacity warnings itself.
+    Check,
 }
 
 impl Keys {
     /// The size of the windows, and whether the windowed nodes' keys are listed afterwards.
     fn windows(self) -> Option<(usize, bool)> {
         match self {
-            Keys::Held => None,
+            Keys::Held | Keys::Check => None,
             Keys::Windows(window) => Some((window, false)),
             Keys::Listed(window) => Some((window, true)),
         }
@@ -327,6 +330,7 @@ async fn explain_dag_inner(
             poll,
             Some((window, stopped.clone())),
             listed,
+            false,
             user_pins.clone(),
         )
         .await;
@@ -351,6 +355,7 @@ async fn explain_dag_inner(
         poll,
         None,
         false,
+        keys == Keys::Check,
         user_pins,
     )
     .await;
@@ -392,6 +397,8 @@ async fn explain_dag_once(
     by_window: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     // With `by_window`: hand back the keys of the windowed nodes too ([`Keys::Listed`]).
     listed: bool,
+    // Print no capacity warning: the caller's run prints it ([`Keys::Check`]).
+    quiet: bool,
     user_pins: std::sync::Arc<barca_store::pins::Snapshot>,
 ) -> Result<
     (
@@ -413,6 +420,18 @@ async fn explain_dag_once(
     } = pin_manual_with_snapshot(dag, &mut targets, cfg, &policy, rules, file_args, user_pins)
         .await?;
     let target_ids: Vec<&str> = targets.iter().map(|(_, id)| id.as_str()).collect();
+    // What the selected keys of the targets read whole keeps every key (#1390).
+    let scoped = partition.map(|selection| selection.scoped_to(dag, &target_ids));
+    let partition = scoped.as_ref();
+    if let (Some((_, stopped)), Some(selection)) = (&by_window, partition)
+        && selection.reads_whole()
+    {
+        // The windows narrow every node with a selected dimension: decided holding the keys.
+        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        return Err(BarcaError::Other(
+            "a node the selected keys read whole requires the held predictor".into(),
+        ));
+    }
     let pool_size = sizing_for(cfg, None).pool_size;
     let config = ResourceConfig {
         pool_size,
@@ -721,7 +740,9 @@ async fn explain_dag_once(
         r.memory = memory.get(recover::base_of(&r.id)).copied();
     }
     let capacity = sizing_for(cfg, None).capacity;
-    warn_over_capacity(&weights, capacity, sizing_for(cfg, None).capacity_source);
+    if !quiet {
+        warn_over_capacity(&weights, capacity, sizing_for(cfg, None).capacity_source);
+    }
     // Results of an earlier run still waiting for the store that the real run would take
     // and upload beside its steps: not the ones a run alive on this machine holds, and for
     // a command that takes its targets' only (`get -o url`), those.
@@ -767,6 +788,11 @@ async fn explain_dag_once(
         *hashes = state.run_hashes().clone();
     }
     let (mut members, mut will_run) = state.into_key_sets();
+    if let Some(n) = &narrowing
+        && !n.selection.with_upstream
+    {
+        refuse_uncached_upstream(n, &steps, &will_run)?;
+    }
     if listed && let Some(streamed) = &streamed {
         streamed.list_keys(&mut members, &mut will_run)?;
         barca_store::text::trace_since("dry run: keys listed", t0);
@@ -794,6 +820,110 @@ async fn explain_dag_once(
         will_run,
         held,
     ))
+}
+
+/// A usage error when a run without `--with-upstream` would execute a step outside the
+/// selection: a step of a node planned whole because the selected keys of a target read it
+/// ([`barca_compile::selection::Narrowing::upstream`]), other than its selected keys (#1390).
+/// Cache hits cost nothing and need no flag; a step that cannot be decided counts as one that
+/// would run.
+fn refuse_uncached_upstream(
+    narrowing: &barca_compile::selection::Narrowing,
+    steps: &[StepReport],
+    will_run: &crate::cache::ExpandedMembership,
+) -> Result<(), BarcaError> {
+    let mut total = 0;
+    let mut counted: Vec<String> = Vec::new();
+    // Nodes whose steps are not decided before the run (keys known late, a sensor never read).
+    let mut undecided: Vec<&str> = Vec::new();
+    for id in &narrowing.upstream {
+        let Some(report) = steps.iter().find(|r| r.id == *id) else {
+            continue;
+        };
+        let name = short_name(id);
+        if report.action.as_deref() == Some("unknown") {
+            undecided.push(name);
+        } else if report.partitions.is_some() {
+            let keys = will_run.get(id).map_or(0, |keys| {
+                keys.iter()
+                    .filter(|key| narrowing.outside_selection(key))
+                    .count()
+            });
+            if keys > 0 {
+                total += keys;
+                counted.push(format!(
+                    "{name}: {keys} key{}",
+                    if keys == 1 { "" } else { "s" }
+                ));
+            }
+        } else if report.action.as_deref() == Some("run") {
+            total += 1;
+            counted.push(name.to_string());
+        }
+    }
+    if total == 0 && undecided.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = narrowing
+        .upstream
+        .iter()
+        .map(|id| format!("'{}'", short_name(id)))
+        .collect();
+    let would = match (total, undecided.is_empty()) {
+        (0, _) => format!(
+            "may run steps outside the selection: what {} would run is not known before the run",
+            undecided.join(", ")
+        ),
+        (n, true) => format!(
+            "would run {n} step{} outside the selection ({})",
+            if n == 1 { "" } else { "s" },
+            counted.join("; ")
+        ),
+        (n, false) => format!(
+            "would run {n} step{} outside the selection ({}), and what {} would run is not \
+             known before the run",
+            if n == 1 { "" } else { "s" },
+            counted.join("; "),
+            undecided.join(", ")
+        ),
+    };
+    Err(BarcaError::Usage(format!(
+        "--partition: the selected keys read {} whole, and bringing {} up to date {would}.\nAdd \
+         --with-upstream to run what is not cached (with --dry-run, to list it first).",
+        names.join(", "),
+        if names.len() == 1 { "it" } else { "them" },
+    )))
+}
+
+/// The check of [`refuse_uncached_upstream`] for a run that is about to start: the same
+/// prediction a dry run of the request makes, for its error alone.
+#[allow(clippy::too_many_arguments)]
+pub async fn check_upstream_cached(
+    dag: &Dag,
+    cfg: &barca_model::config::ResolvedConfig,
+    target_names: &[String],
+    policy: CachePolicy,
+    command_label: &str,
+    partition: &barca_compile::selection::PartitionSelection,
+    rules: &crate::freshness::RunRules,
+    file_args: &[String],
+) -> Result<(), BarcaError> {
+    explain_dag_inner(
+        dag,
+        cfg,
+        target_names,
+        policy,
+        command_label,
+        Some(partition),
+        rules,
+        file_args,
+        None,
+        None,
+        None,
+        Keys::Check,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// [`recover::predict_recomputes`] of what `needs` names; with streamed nodes, their keys too
@@ -1372,17 +1502,23 @@ async fn predict_phase(ctx: &mut Prediction<'_>, phase: &Phase) -> Result<(), Ba
             &ready,
             ctx.all_outputs,
             ctx.pool_size,
-            |_, dim, source| {
+            |base, dim, source| {
                 dispatch::selected_source(
                     ctx.all_outputs,
-                    ctx.narrowing.as_ref().map(|n| &n.selection),
+                    ctx.narrowing
+                        .as_ref()
+                        .and_then(|n| n.selection.for_node(base)),
                     dim,
                     source,
                 )
             },
-            |_, dims| {
-                if let Some(narrowing) = ctx.narrowing.as_ref() {
-                    narrowing.selection.prefilter(dims);
+            |base, dims| {
+                if let Some(selection) = ctx
+                    .narrowing
+                    .as_ref()
+                    .and_then(|n| n.selection.for_node(base))
+                {
+                    selection.prefilter(dims);
                 }
             },
         );

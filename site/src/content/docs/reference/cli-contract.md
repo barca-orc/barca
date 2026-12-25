@@ -65,6 +65,8 @@ command is experimental with it):
 | `barca graph` | local graph document syntax and execution capabilities may evolve |
 | `barca get --poll-sensors` | new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use |
 | `barca run --poll-sensors` | new in 0.59 (#1160): as `get --poll-sensors` |
+| `barca get --with-upstream` | new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet |
+| `barca run --with-upstream` | new after 0.63.9 (#1390): as `get --with-upstream` |
 | `barca get --cached-only` | new in 0.47: completed-result reads and per-key outcome shapes may evolve |
 | `barca tokens` | new in 0.36 (RFC-0016): local bootstrap for opt-in project token access |
 | `barca tokens bootstrap` | prints a one-use bootstrap credential; token formats may evolve |
@@ -356,6 +358,7 @@ default, and any aliases.
 | `--json` | - | default `false` | stable | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | stable | Emit human-readable output (the default when stdout is a terminal) |
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | stable | Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped |
+| `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server request does not carry it yet | With --partition: also run what the selected keys read whole (a fan-in above the target). Experimental |
 | `--batch` | `[NODE=]none\|all\|N` | - | experimental: new in 0.32.0 (RFC-0013): batched partitions; the override's forms and the dry run's batch object may change after field use | Override declared batching: none, all, N or NODE=N (experimental) |
 | `--refresh` | comma-separated names | - | stable | Recompute assets or selected keys and their dependents: --refresh a,b |
 | `--no-cascade` | - | default `false` | stable | Refresh only named assets; cached downstream results may be outdated |
@@ -380,6 +383,7 @@ default, and any aliases.
 | `--no-cascade` | - | default `false` | stable | Refresh only named assets; cached downstream results may be outdated |
 | `--refresh-all` | - | default `false` | stable | Recompute every asset needed by the target |
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | stable | Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped |
+| `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): as `get --with-upstream` | With --partition: also run what the selected keys read whole (a fan-in above the target). Experimental |
 | `--batch` | `[NODE=]none\|all\|N` | - | experimental: new in 0.32.0 (RFC-0013): batched partitions; the override's forms may change after field use | Override declared batching: none, all, N or NODE=N (experimental) |
 | `--dry-run` | - | default `false` | stable | Preview cached and planned work; execute nothing and record no run |
 | `--poll-sensors` | - | default `false` | experimental: new in 0.59 (#1160): as `get --poll-sensors` | With --dry-run: run the sensors and predict with their values; record nothing (experimental) |
@@ -771,8 +775,18 @@ dimension, with or without a target, on `get`, `run` and `plan`; the result then
 `partition_selection` (`selection`, `nodes[]` with `id`, `selected`, `skipped`, and
 `skipped_nodes`), and a node it does not run is a step with status (dry run: action) `skipped`
 and reason `partition_selection`, without changing the exit code. A dimension no node in the
-cone has, a value no node with that dimension has, or a target the selection would skip, is a
+cone has, a value no node with that dimension has, or a target the selection would skip (a
+fan-in, or an unpartitioned node below one), is a
 usage error (exit 2) before anything runs. Up to 0.29.2 it narrowed only the target.
+
+A target with a named dimension that is below a fan-in is not skipped (#1390): its selected keys
+read the fan-in, so the run brings the fan-in up to date over every key of what it collects and
+then computes the selected keys, and `partition_selection.upstream_nodes` lists the nodes it
+computed whole (absent when there are none). Steps outside the selection may only be cache hits
+unless `--with-upstream` (experimental) is given: otherwise the command is a usage error
+(exit 2) before anything runs, whose `remediation` names the flag. `--with-upstream` requires
+`--partition`, and `--with-upstream --server` is a usage error: a server request does not carry
+it yet ([Partitions: Selecting keys](/reference/partitions/#selecting-keys)).
 
 Up to 0.24, `final_output` held the value of a json artifact and a terminal printed the value;
 `-o value` (with `--json` for the JSON line) prints it now. A partitioned target returned the

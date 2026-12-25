@@ -675,6 +675,9 @@ async fn explain_inner(
     if let Some(note) = crate::selection::explain_note(&result) {
         crate::errln!("{note}");
     }
+    if let Some(note) = crate::selection::explain_upstream_note(&result) {
+        crate::errln!("{note}");
+    }
     crate::warnings::print(&result.warnings);
     Ok(result)
 }
