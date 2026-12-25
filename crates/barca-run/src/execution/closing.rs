@@ -119,6 +119,7 @@ pub(super) async fn record_and_publish(
             pb: &session.pb,
             agent_mode: session.request.agent_mode,
             incremental: session.state.incremental.as_ref(),
+            resolved_from: session.state.resolved_from,
             proven_cached: session
                 .state
                 .incremental

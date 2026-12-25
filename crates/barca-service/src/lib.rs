@@ -144,6 +144,7 @@ pub use barca_analysis::key_query;
 pub use barca_analysis::liveness;
 pub use barca_analysis::partition_grid;
 pub use barca_analysis::refresh_path;
+pub use barca_analysis::resolutions;
 pub use barca_analysis::rollup;
 pub use barca_analysis::run_explanation;
 pub use barca_analysis::run_list;
@@ -163,6 +164,8 @@ mod ir_roundtrip_tests;
 mod layering_tests;
 #[cfg(test)]
 mod module_layering_tests;
+#[cfg(test)]
+mod resolutions_tests;
 #[cfg(test)]
 mod selection_tests;
 #[cfg(test)]

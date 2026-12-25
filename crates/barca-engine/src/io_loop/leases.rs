@@ -148,6 +148,26 @@ impl EngineLoop {
                 continue;
             }
 
+            // A step about to be called without one of its declared inputs is not called:
+            // the run stops as barca's failure, not as the step's `TypeError` (#1386).
+            if let Some(why) = batch.iter().find_map(|&iid| {
+                let item = coord.item(iid);
+                work::unresolved_input(item, coord).map(|(param, upstream)| {
+                    format!(
+                        "internal error: step '{}' has no value for its input '{param}' \
+                         (from '{upstream}'); this is a bug in barca, please report it",
+                        item.step_id.display()
+                    )
+                })
+            }) {
+                for &item_id in batch.iter().rev() {
+                    coord.return_leased(item_id);
+                }
+                self.unresolved_input = Some(why);
+                self.leave_line(coord);
+                return;
+            }
+
             if self.trace_on {
                 let names: Vec<String> = batch
                     .iter()

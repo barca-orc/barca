@@ -10,7 +10,8 @@
 //!    `definition_components`. Only a node's latest success is ever read, and the digests never
 //!    decide anything: a node without them says a plain `changed`.
 //! 2. `runs.outcome_json`, except the last [`KEPT_OUTCOMES`] runs'. `GET /runs/{id}` then
-//!    answers from the run's own row.
+//!    answers from the run's own row. With it, what those runs resolved their cached keys to
+//!    (`db::resolutions`): `barca history RUN_ID --keys` then lists what the run computed.
 //! 3. Rows older than their node's latest success whose artifact file is gone. A return to that
 //!    exact state computes again. A row whose file is on disk stays: it is what names the file.
 //! 4. Runs and their logs, oldest first, except the last [`KEPT_RUNS`], a run still running and
@@ -344,6 +345,11 @@ async fn row_batch(
     if ids.is_empty() {
         return Ok(0);
     }
+    // A run that took one of these from the cache must not be read as having taken an older
+    // one (`db::resolutions`).
+    db::resolutions::note_trimmed(conn, &ids)
+        .await
+        .map_err(failed("note removed results"))?;
     db::materializations::delete_rows(conn, &ids)
         .await
         .map_err(failed("delete rows"))
@@ -381,6 +387,12 @@ async fn run_batch(conn: &Connection) -> Result<u64, BarcaError> {
         if started.elapsed() >= RUN_BATCH_TIME {
             break;
         }
+    }
+    if deleted > 0 {
+        // The sets only those runs named.
+        db::resolutions::delete_unnamed(conn)
+            .await
+            .map_err(failed("delete resolution sets"))?;
     }
     Ok(deleted)
 }
@@ -572,7 +584,10 @@ pub async fn trim_as(
             1 => {
                 let changed = db::runs::clear_old_outcomes(&conn, KEPT_OUTCOMES, RUN_BATCH)
                     .await
-                    .map_err(failed("clear outcomes"))?;
+                    .map_err(failed("clear outcomes"))?
+                    + db::resolutions::clear_old(&conn, KEPT_OUTCOMES, RUN_BATCH)
+                        .await
+                        .map_err(failed("clear resolutions"))?;
                 done.outcomes += changed;
                 dirty |= changed > 0;
                 if changed == 0 {

@@ -2,11 +2,11 @@ use super::*;
 use barca_compile::planner::{ResourceConfig, decompose, plan};
 use barca_model::dag::Dag;
 
-fn dag_of(src: &str) -> Dag {
+pub(crate) fn dag_of(src: &str) -> Dag {
     barca_python::link::build(&barca_python::parse::extract_nodes(src, "p.py").unwrap()).unwrap()
 }
 
-fn phase_of(dag: &Dag) -> Phase {
+pub(crate) fn phase_of(dag: &Dag) -> Phase {
     let config = ResourceConfig {
         pool_size: 2,
         concurrency_groups: HashMap::new(),
@@ -50,7 +50,14 @@ pub(crate) fn incremental_for(phase: &Phase) -> Incremental {
         keywise_domains: HashMap::new(),
         seeded: HashSet::new(),
         held: HashSet::new(),
+        older: std::sync::OnceLock::new(),
     }
+}
+
+/// For the tests of `crate::resolutions`: `incremental` as it is once this run has reached
+/// the node `id` and holds `proof` of it.
+pub(crate) fn reached(incremental: &mut Incremental, id: &str, proof: Proof) {
+    incremental.next.nodes.insert(id.to_owned(), proof);
 }
 
 /// A node the run holds (paused under a tick, pinned) is never proven fresh, whatever its

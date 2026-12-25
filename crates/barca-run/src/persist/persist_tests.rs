@@ -110,6 +110,7 @@ impl Fixture {
             cached_node_ids: &self.cached,
             touched: &[],
             plan_reasons: None,
+            resolution: None,
             task_skips: &[],
             worker_failures: &[],
             run_hashes: &self.run_hashes,

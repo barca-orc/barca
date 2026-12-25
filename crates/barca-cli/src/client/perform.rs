@@ -170,6 +170,8 @@ pub(crate) async fn perform(
                     limit,
                     select,
                 } => super::run_detail(server, &run_id, limit, history.json, &select, env).await,
+                // Refused for a server before it gets here (`Request::of`).
+                HistoryView::Keys { .. } => unreachable!("--keys is read on this machine"),
                 HistoryView::Activity { filter } => {
                     super::activity(server, &filter, history.json, env).await
                 }

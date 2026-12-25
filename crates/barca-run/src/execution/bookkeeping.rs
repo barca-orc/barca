@@ -515,6 +515,7 @@ impl RunResults {
             cost_snapshot: &evidence.cost_snapshot,
             touched: run.touched,
             plan_reasons: run.decisions.plan_tally.json(),
+            resolution: None,
             task_skips: &self.task_skips,
             worker_failures: &self.worker_failures,
         }

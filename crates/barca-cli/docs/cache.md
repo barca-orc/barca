@@ -166,6 +166,106 @@ ledger publication still verify directly (`barca docs remote`, "Inspection cost 
 What `get` and `run` report per step (status, reason, timing, byte checks against an earlier
 result), and what happens when a cached result's file is gone, are in `barca docs artifacts`.
 
+## Which result a run read
+
+A step a run takes from the cache writes no row: `barca.materializations` and
+`barca history RUN_ID` hold what a run computed. To see what every step and partition key of a
+run resolved to, computed or cached, ask the run (experimental, 0.64.0):
+
+```bash
+barca history 7f30b3e9 --keys                        # every step and key: status, run hash, artifact
+barca history 7f30b3e9 --keys --node scored --json   # one node, one JSON object per line
+```
+
+```text
+pipeline.py:scored[key=k0]  cached  d3029e1c8ca0  .barca/artifacts/pipeline.py--scored/d3/d3029e1c....json
+pipeline.py:upstream  cached  6b1c3fb71c74  .barca/artifacts/pipeline.py--upstream/6b/6b1c3fb7....json
+```
+
+With `--json` each line is one object, written as it is read, so the lines of a node of
+100,000 keys are never all held:
+
+```json
+{"type":"run","run_id":"7f30b3e9","status":"success","recorded":true}
+{"type":"key","node_id":"pipeline.py:scored[key=k0]","node":"pipeline.py:scored","partition":"key=k0","status":"cached","run_hash":"d302...","artifact":".barca/artifacts/pipeline.py--scored/d3/d302....json","format":"json","size_bytes":26,"content_hash":"aec5...","computed_by":"5e83f8dc9fe0","computed_at":"2026-12-25T02:34:26.320Z","exact":true}
+{"type":"node","node":"pipeline.py:scored","partitioned":true,"keys":"recorded","expected":3,"listed":3,"computed":0,"cached":3,"skipped":0,"failed":0,"unknown":0,"exact":true}
+```
+
+The rule: a `run_hash`, `artifact`, `content_hash` or `computed_by` on a line is the one the
+run used. Where that cannot be told any more, the line says `unknown` and gives none.
+
+- A `key` line is one step or partition key. `status` is `computed` (this run wrote the
+  result), `cached` (it read the result an earlier run wrote: `computed_by` is that run),
+  `failed`, `skipped` (a task's `barca.Skip`) or `unknown` (below). `node_id`, `partition`,
+  `run_hash`, `artifact`, `format`, `size_bytes` and `content_hash` are those of the same
+  row in `barca.materializations`.
+- A `node` line follows the node's keys: how many keys the run had (`expected`), how many are
+  listed (`listed`) and with which status (`computed`, `cached`, `skipped`, `failed`,
+  `unknown`), and `exact`: every key the run had is listed with the result it resolved to,
+  and nothing else is.
+- Lines are in node order, then key order. `--node NAME` (a function name or a node id)
+  narrows them to one node; a node a recorded run did not have is exit 2.
+
+A run on earlier code is the case this is for. After version A, version B and A again, the
+last run computes nothing and reads A's results, while the newest result of every key, which
+is what `barca sql` and `barca.materializations` show, is B's. `--keys` on the last run lists
+A's artifacts, with `computed_by` naming the first run. It still does after a later
+`--refresh` computes A's run hashes again: a step whose output differs each time it runs
+(a timestamp, a random draw) then has two results at one run hash, and the earlier run is
+listed with the one it read.
+
+What is recorded, and when the answer is exact:
+
+- A successful run records the highest result id when it opened and, once for all the runs
+  that resolved alike, its nodes, the keys each had, and the keys that resolved to something
+  other than their step's newest result then (`specs/interfaces/metadata-schema.md`, "What a
+  run resolved to"). No row is written per cache hit: a warm run over many keys adds two
+  values to its own row.
+- `recorded: false` on the `run` line: the run did not succeed (`reason:
+  "run_not_successful"`), or it ran on barca before 0.64.0, against a server's ledger, or the
+  metadata trim cleared its record (`"not_recorded"`). Only the steps the run computed are
+  listed then, and there are no `node` lines. Such a run did not record which nodes it had
+  either: `--node NAME` with a name that matches none of the steps it computed prints the
+  `run` line alone and exits 0.
+- Which keys a node had: the run recorded them (`keys: "recorded"`), once for every run and
+  node with the same keys, so a key that has left the node's partitions is not listed. A run
+  that decided a selection (`--partition`, a refresh) recorded the keys it decided
+  (`"listed"`).
+- `keys: "counted"`: the run could tell how many keys the node had and not which (for
+  example, the output of its partition source could not be read when the run was recorded).
+  The keys listed are then those with a result up to the run. When their number is not the
+  number the run counted, a key that had left the node is among them with its last result:
+  every `key` line of the node then has `exact: false` (a `?` after the status in the text
+  output), and so has the `node` line.
+- `unknown`: the run had the key, and which result it resolved to cannot be told. The
+  metadata trim has since deleted a result of that step (one superseded and evicted,
+  `barca docs disk`), which may be the one the run read or the one it computed, so the
+  result still recorded is not known to be the run's; or a `--refresh` of the step was
+  running while this run started, and the history does not say whether the run read the
+  step's result before the refresh set it aside. No run hash or artifact is given, never
+  another result's. A database trimmed by barca before 0.64.0 after such a run has no note of
+  what was deleted: do not mix the two versions on one database if you rely on this.
+- Two runs at once: a result another run wrote while this run was running, and that this run
+  took from the cache, is listed as the newest result at its run hash when this run ended. If
+  a third run computed the same run hash again in between, that is the later of the two.
+- An artifact path is where the result was written. The file may have been evicted since
+  (`barca docs disk`); `--keys` does not check. Results of one step at one run hash are one
+  file: after a refresh computed a run hash again, the file holds the refresh's bytes, and
+  `content_hash` on the line is still that of the result the run read.
+- It reads this machine's metadata database: it takes `--env`, and `--server` is refused.
+- Memory: the lines are written as they are read, but the run's record is read whole: its
+  nodes, the keys of one node at a time, and the keys that resolved to an older result.
+  Measured at 100,000 keys of one node: a peak of about 60 MiB for a warm run, and about
+  100 MiB for a run whose every key resolved to an older result.
+
+To compare two runs in one query, write each to a file and join them:
+
+```bash
+barca history 5e83c4e99b20 --keys --json | gzip > a.ndjson.gz
+barca history 5e83f00377f8 --keys --json | gzip > b.ndjson.gz
+barca sql "select node_id, a.status, a.artifact, b.status, b.artifact from read_json_auto('a.ndjson.gz') a join read_json_auto('b.ndjson.gz') b using (node_id) where a.type = 'key'"
+```
+
 ## Incremental runs
 
 A normal `get` or `run` reuses previously validated freshness before expanding partition

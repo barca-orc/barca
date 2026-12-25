@@ -477,6 +477,24 @@ pub(super) fn load_phase(
         .filter(|base| dag.get_node(base).is_some_and(|n| n.decl.batch.is_some()))
         .map(str::to_string)
         .collect();
+    coord.read_by_key(
+        batched
+            .iter()
+            .filter_map(|base| {
+                let node = dag.get_node(base)?;
+                let params: Vec<String> = node
+                    .resolved_inputs
+                    .iter()
+                    .filter(|(param, up)| {
+                        !param.starts_with('_')
+                            && barca_compile::planner::reads_settled_key(dag, up, base)
+                    })
+                    .map(|(param, _)| param.clone())
+                    .collect();
+                (!params.is_empty()).then(|| (base.clone(), params))
+            })
+            .collect(),
+    );
     coord.require_calls(batched, *next_call);
     let loaded = coord.load_phase(filtered_phase, provided);
     // A deferred call whose keys' inputs were all over already was cut by the load.

@@ -31,7 +31,7 @@ argv ──clap──> Cli ──dispatch::place──> Target ──Request::of
   end with before it does anything comes from it. It takes the side the request is going to,
   because one check differs: on this machine the files are `.py` files and `get`, `run` and
   `status` need one; a server takes a directory or none (it has its deployed files). `get -o
-  url` and `history --reconcile` are refused for a server. The checks run in a fixed order, so
+  url`, `history --reconcile` and `history --keys` are refused for a server. The checks run in a fixed order, so
   a command line with two mistakes reports the same one wherever it runs.
 - **The backends** each have one `perform(request, ...)`: `commands` calls `barca_service`,
   `client` calls the server's routes. `doctor` is the one command both take part in (this
@@ -65,6 +65,7 @@ the test fails when this copy is out of date.
 | `gc` | runs there | runs there | not used | runs here |
 | `doctor` | checked too | not used | checked too | runs here |
 | `history --reconcile` | usage error (records a run here) | not used | not used | runs here |
+| `history --keys` | usage error (reads this machine's database) | not used | not used | runs here |
 | `plan` | usage error | not used | not used | runs here |
 | `graph` | usage error | not used | not used | runs here |
 | `state` | usage error | not used | not used | runs here |
@@ -73,8 +74,9 @@ the test fails when this copy is out of date.
 | `docs` | usage error | not used | not used | runs here |
 | `version` | usage error | not used | not used | runs here |
 
-`history --reconcile` has a row of its own because it is the one flag that changes where a
-command can run. `sql` with any server asks the server which result each view reads and runs
+`history --reconcile` and `history --keys` have rows of their own because they are the flags
+that change where a command can run (`--keys` pages through this machine's metadata database;
+no server route serves it yet). `sql` with any server asks the server which result each view reads and runs
 the query here; a query over barca's own tables alone is sent to the server.
 
 ## The module order
