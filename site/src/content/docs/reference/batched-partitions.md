@@ -115,7 +115,8 @@ Each input reads by where it comes from:
 | partitioned upstream, same dimension | `dict[str, T]` or none | key to that key's value; for a key the upstream does not have, the list of every key's value ([Partitions](/reference/partitions/)) |
 | partitioned upstream, same dimension | `duckdb.DuckDBPyRelation`, `polars.LazyFrame`, `pyarrow.dataset.Dataset` | one lazy table over the call's keys' artifacts, with the dimension as a column; a call with a key the upstream does not have fails naming the key; Dataset files are fetched locally before the call, while DuckDB and Polars parquet readers use Barca’s filesystem for remote-only inputs |
 | keyed source (a dict-returning `partitions_from` source) | none, or a dict | key to that key's value |
-| unpartitioned upstream, `collect(...)` | as usual | the whole value, once per call |
+| unpartitioned upstream | as usual | the whole value, once per call |
+| `collect(upstream)`, also of an upstream with the node's own keys | `list[T]` or none | the list of every key's value of `upstream`, once per call ([Partitions](/reference/partitions/)); not a dict of the call's keys |
 
 The function returns either:
 
@@ -193,7 +194,7 @@ def scored(retailer: list[str], cleaned: dict[str, pd.DataFrame]) -> dict:
 - **Per key:** `barca status`, `--partition` (it narrows first, then groups), `--refresh`,
   keyed sources (they decide which keys run; batching groups those), `cutoff=True` (each key's
   bytes are hashed), sinks (a dataset sink writes one directory per key; the keys are
-  published side by side after the call, [Sinks](/reference/sinks/)), `collect` (it reads
+  published side by side after the call, [Sinks](/reference/sinks/)), `collect` of the node (it reads
   every key's artifact), and a server's ledger (lookups and posts per key).
 - **One call is one step to run:** it runs in one worker; the calls of a node run in parallel up
   to the pool and the capacity. `weight=` applies per call (`batch="all"` with `weight=8` holds 8

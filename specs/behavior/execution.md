@@ -125,10 +125,20 @@ What a reader of a whole result waits for is that result and nothing else:
 |---|---|---|
 | `partitions_from(<unpartitioned source>)` | the source's one step | its keys are the source's output |
 | `partitions_from(<partitioned step>)` | key for key: its own key of the step | it has the step's keys, known when the step is loaded; it is the key-for-key reader below |
-| `collect(<step>)` | every key of the step | it is handed all of them; a partial list would be read as the whole |
+| `collect(<step>)`, whatever the reader's own partitions | every key of the step | it is handed all of them; a partial list would be read as the whole |
 | an aligned reader with a resolved domain of a partitioned sensor, `Manual` asset or `cutoff=True` asset | each key's settled observation/output before that reader key is decided; complete selected groups where grouping requires them | a full domain is registered; count cuts consume the settled prefix, and fixed/label calls retain the membership and validation rules below; ordinary aligned descendants prepare key for key |
 | a static-key reader with matching dimension names and every requested key present in the loaded upstream domain | its own key of the loaded upstream | loading fixes the domain; the coordinator resolves exact keys independently of their declarations |
 | a reader with different dimension names, or a partitioned reader of an unpartitioned input | the whole upstream | it does not read the same dimension key |
+
+A `collect()` is a whole-result read whatever the reader's partitions are: an unpartitioned
+reader, a reader on other dimensions and a reader with the dimensions and keys of what it
+collects are each handed the list of every key's value, in the order of a `collect()` (keys
+as text), and each of their keys has a run hash that covers every key of what is collected.
+No key of a `collect()` is resolved as an aligned key, in the provided inputs, the run hash,
+a refresh cascade, a prediction or a freshness proof; an input of the same upstream named
+without `collect()` beside it is still read key for key. In a batched call a `collect()` is
+that list, once per call, not a dict of the call's keys (#1411;
+`python/tests/test_collect_same_keys.py`).
 
 Aligned readers of folded outputs register their complete expanded domain before any
 subset is decided. A key waits for every folded input it reads. Ordinary descendants need
@@ -153,7 +163,12 @@ decided for each key: a key with no aligned producer key is handed every key of 
 (the order of a `collect()`), whatever the other keys of its chunk read, the pool size, and
 whether the producer ran in this run or was cached; its run hash covers the same keys. A
 producer with no key at all gives each such key an empty list, under one run hash whether it
-was found empty in this run or an earlier one. A step with another number of keys than the
+was found empty in this run or an earlier one. A key that reads the producer whole is decided
+again whenever any key of the producer changed, was added or was removed, also when a recorded
+freshness proof stands for the reader's other keys; a key that reads its own producer key is
+decided again only for that key. A producer whose changed keys were all removed keeps its
+remaining keys: what reads it whole (such a key, a `collect()`) is hashed from them, never as
+the reader of a producer with no key (#1410). A step with another number of keys than the
 partitioned step before it in its chain is planned with each key in one chunk. In a batched
 call an input read key for key is a dict of the call's keys whatever they read: an absent
 aligned key is there with the producer's list, and under a lazy table annotation it fails the
@@ -171,6 +186,9 @@ Conformance:
 [`test_partition_unaligned_keys.py`](../../python/tests/test_partition_unaligned_keys.py),
 `a_selected_key_the_upstream_lacks_reads_it_whole`,
 [`test_unaligned_partition_inputs.py`](../../python/tests/test_unaligned_partition_inputs.py),
+[`test_stale_whole_upstream_reader.py`](../../python/tests/test_stale_whole_upstream_reader.py),
+`a_key_that_reads_its_upstream_whole_is_decided_again_when_any_key_of_it_changes`,
+`a_key_added_to_or_removed_from_the_upstream_decides_the_keys_that_read_it_whole`,
 `a_key_with_no_aligned_upstream_key_reads_the_whole_result_at_every_pool_size`,
 `a_step_with_an_input_nothing_supplies_is_an_internal_error_not_a_call`,
 [`test_what_each_reader_of_a_whole_result_waits_for`](../../python/tests/test_phase_barriers.py),

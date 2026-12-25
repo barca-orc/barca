@@ -544,6 +544,7 @@ fn partition_stream(
             partition_range: None,
             partition_keys: pks.clone(),
             ranged_inputs: Default::default(),
+            collected_inputs: Default::default(),
             keyed: Default::default(),
         })
         .collect();
@@ -1062,6 +1063,7 @@ fn load_phase_assigns_run_hashes_per_item_and_partition() {
         partition_range: None,
         partition_keys: pks,
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
 
@@ -1130,6 +1132,7 @@ fn a_partition_key_is_dispatched_with_its_values_and_its_keyed_input() {
         partition_range: None,
         partition_keys: vec![pk("r1"), pk("r2")],
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: StepKeyed {
             // A source without a parameter gives the step its keys and no value.
             sources: Some(std::sync::Arc::new(vec![
@@ -1208,6 +1211,7 @@ fn load_phase_wires_partition_aligned_deps_regardless_of_stream_order() {
         partition_range: None,
         partition_keys: pks,
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
 
@@ -1303,6 +1307,7 @@ fn load_phase_resolves_unpartitioned_upstream_of_partitioned_step() {
         partition_range: None,
         partition_keys: pks,
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
 
@@ -1384,6 +1389,7 @@ fn load_phase_delivers_full_collected_list_cross_phase() {
         partition_range: None,
         partition_keys: vec![],
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
     let phase = Phase {
@@ -1437,6 +1443,99 @@ fn load_phase_delivers_full_collected_list_cross_phase() {
         item.spec.collected_inputs.get("data").map(|v| v.as_slice()),
         Some([oref_a, oref_b].as_slice())
     );
+}
+
+/// #1411: a key of a partitioned step that `collect()`s an upstream with the same keys takes
+/// the list of every key, also when its own key of the upstream is provided (another input
+/// of the step reads it key for key). It used to take its own key's artifact for both.
+#[test]
+fn load_phase_gives_each_key_the_whole_list_of_what_it_collects() {
+    use barca_compile::dispatch::{OutputRef, ProvidedInput};
+    use barca_compile::planner::{Phase, PhaseReason, StreamStep, WorkerStream};
+    use barca_model::{PartitionKey, StepId};
+
+    let oref = |key: &str| OutputRef {
+        path: format!("f--source_key_{key}.json"),
+        format: "json".to_string(),
+        size_bytes: 10,
+        elapsed_seconds: None,
+        content_hash: None,
+    };
+    let keys = ["a", "b"];
+    let step = StreamStep {
+        step_id: StepId::unpartitioned("f:reader"),
+        kind: barca_model::NodeKind::Asset,
+        invoke: std::sync::Arc::new(barca_model::python_content::function("f", "reader")),
+        inputs: HashMap::from([
+            ("own".to_string(), "f:source".to_string()),
+            ("all".to_string(), "f:source".to_string()),
+        ]),
+        pending_partitions: HashMap::new(),
+        serializer: None,
+        sinks: vec![],
+        run_hashes: HashMap::new(),
+        timeout_seconds: 300,
+        retries: 1,
+        weight: 1,
+        retry_backoff_seconds: 0.0,
+        partition_range: None,
+        partition_keys: keys
+            .iter()
+            .map(|k| PartitionKey::from(HashMap::from([("k".to_string(), k.to_string())])))
+            .collect(),
+        ranged_inputs: Default::default(),
+        collected_inputs: ["all".to_string()].into(),
+        keyed: Default::default(),
+    };
+    let phase = Phase {
+        reason: PhaseReason::FanIn {
+            node_id: "f:reader".to_string(),
+        },
+        streams: vec![WorkerStream {
+            stream_id: "w0".to_string(),
+            steps: vec![step],
+        }],
+    };
+    let refs = std::sync::Arc::new(vec![oref("a"), oref("b")]);
+    let provided = HashMap::from([
+        (
+            "f:source".to_string(),
+            ProvidedInput::Collected(refs.clone()),
+        ),
+        (
+            "f:source[k=a]".to_string(),
+            ProvidedInput::Single(oref("a")),
+        ),
+        (
+            "f:source[k=b]".to_string(),
+            ProvidedInput::Single(oref("b")),
+        ),
+    ]);
+
+    let mut c = Coordinator::new();
+    assert_eq!(c.load_phase(&phase, &provided), 2);
+    for key in keys {
+        let item = c
+            .items
+            .values()
+            .find(|it| it.step_id.display() == format!("f:reader[k={key}]"))
+            .unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&refs, &item.spec.collected_inputs["all"]),
+            "key {key} collects every key, in one list shared by the keys"
+        );
+        assert!(!item.spec.dag_inputs.contains_key("all"), "key {key}");
+        assert_eq!(
+            item.spec.dag_inputs.get("own"),
+            Some(&format!("f--source_key_{key}.json")),
+            "the key-for-key input beside it"
+        );
+        assert_eq!(item.spec.upstream_inputs["all"], "f:source");
+        assert_eq!(
+            item.spec.upstream_inputs["own"],
+            format!("f:source[k={key}]")
+        );
+    }
 }
 
 // ─── Capacity (#436) ────────────────────────────────────────────────────
@@ -1549,6 +1648,7 @@ fn every_partition_key_takes_its_nodes_weight() {
         partition_range: None,
         partition_keys: vec![pk("a"), pk("b"), pk("c")],
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
     let phase = Phase {
@@ -1628,6 +1728,7 @@ fn a_sensor_without_a_weight_is_not_counted_against_the_capacity() {
         partition_range: None,
         partition_keys: vec![],
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
     let phase = Phase {
@@ -1685,6 +1786,7 @@ fn a_node_closes_when_its_keys_are_terminal_and_a_load_is_released_alone() {
         partition_range: None,
         partition_keys: pks,
         ranged_inputs: Default::default(),
+        collected_inputs: Default::default(),
         keyed: Default::default(),
     };
     let phase_of = |steps: Vec<StreamStep>| Phase {

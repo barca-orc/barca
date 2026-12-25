@@ -100,6 +100,39 @@ def summary(all_sales: list[dict]) -> dict:
 - `collect(upstream)` inside `inputs=` aggregates all partitions of `upstream` into one list,
   sorted by key as text (`a`, `b`, `c`; `10` before `9`), whatever order the keys were declared
   or computed in.
+- The reader's own partitions do not change what `collect(upstream)` is. An unpartitioned
+  reader, a reader on another dimension, a reader with other keys and a reader with the very
+  keys of `upstream` are each called with the same list:
+  `@asset(inputs={"all_sales": collect(sales)}, partitions={"region": partitions(["emea", "amer", "apac"])})`
+  calls every region with every region's sales. To read a key's own value name the upstream
+  without `collect`, `inputs={"mine": sales}`; both may be given for one upstream
+  (`inputs={"mine": sales, "all_sales": collect(sales)}`), and a reader that takes its keys
+  with `partitions_from(sales)` still receives its own key's value as `sales` beside the
+  list. With `batch=` a `collect` is that list, once per call, and not a dict of the call's
+  keys.
+  - Every key of `upstream` is part of the run hash of every key that collects it: a change
+    of one key of `upstream`, `--refresh 'sales[region=emea]'`, or a key added or removed
+    re-runs every key of the reader. `--dry-run` and `barca status` say so before the run.
+  - **Up to 0.63.9 a reader partitioned on the dimensions of `upstream` was called with its
+    own key's value instead** (`a:97` where the list is `[97, 98, 99]`), for every key that
+    `upstream` has; with `batch=` the argument was a dict of the call's keys; and its run
+    hash covered that one key, so a change of another key left it cached (#1411). Every
+    key of a partitioned step that collects a step with its own dimensions is computed
+    again, once, by the first run after the upgrade (also a key the upstream lacks, which
+    already received the list): its results from earlier releases are not served. A step
+    that meant the key's own value reads it with a plain input, `inputs={"mine": sales}`.
+  - Cost: each key of the reader loads every value of `upstream` and hashes every key of it,
+    so a reader of N keys that collects N keys reads N x N values. With values of a few
+    bytes on 8 workers, a cold run of 1,000 keys took 28 s where the same pipeline reading
+    key for key took 1.3 s, 3,000 keys took 217 s, and 10,000 keys had computed 1,507 of
+    them after 8 minutes, where key for key takes 10 s (a machine under load; `--dry-run`
+    took 1.5 s at 1,000 keys and 15 s at 3,000). Past a few thousand keys, compute what the
+    keys share once, in an unpartitioned asset that collects (`summary = collect(sales)`),
+    and give it to the partitioned reader as an ordinary input
+    (`inputs={"summary": summary}`), which every key receives whole.
+  - `--partition` on such a reader needs every key of `upstream`, as for any target that
+    reads a fan-in ("Selecting keys" below): cached, or computed with `--with-upstream`, or
+    the command is a usage error that counts the steps it would run.
 - A partitioned asset in an *unpartitioned* asset's `inputs=` without `collect()`, for example
   `@asset(inputs={"all_sales": sales})`, is a usage error (exit 2) naming both fixes:
   `collect(sales)` for one list of every partition, or `partitions_from(sales)` to run once per
@@ -115,7 +148,9 @@ def summary(all_sales: list[dict]) -> dict:
   `second[k=a]` is called with `first[k=a]`'s value, and `second[k=q]`, a key `first` does not
   have, with the list of every key's value of `first`, sorted by key as text like
   `collect(first)`. Such a key starts once every key of `first` is over, and its run hash
-  covers every key of `first`: adding a key to `first` re-runs `q` and leaves `a` cached. The
+  covers every key of `first`: when any key of `first` is computed again with other inputs,
+  added or removed, `q` re-runs, and `a` stays cached unless `first[k=a]` is the key that
+  changed (if `first` loses `a`, `second[k=a]` reads the list from then on, and re-runs). The
   list and the run hash are the same whether `first` ran in this run or was cached, and
   whatever the pool size. When `first` has no key at all (its `partitions_from` source returned
   none) the list is empty: every key of `second` is called with `[]`, also when the parameter
@@ -127,6 +162,18 @@ def summary(all_sales: list[dict]) -> dict:
     computed from those keys is still served from cache after the upgrade, until the upstream
     changes: nothing is invalidated. Run `barca get second pipeline.py --refresh second` once
     for each step that has keys its upstream lacks (#1386).
+  - **Stale lists from 0.63.9 and earlier (#1410).** Up to 0.63.9 a run that computed one
+    key of `first` again, or found a key added to or removed from the source of its keys,
+    left `second[k=q]` cached with the list of the old values, where a run from nothing
+    gives the new one. Nothing to do for these: the first run after the upgrade decides every
+    step through the cache once and recomputes such a key. One case is not found that way.
+    When `first` takes its keys from a source that returns a dict (`partitions_from`) and a
+    run found only keys removed from it, what read `first` whole in that run (a
+    `collect(first)`, or a key `first` lacks) was recorded under the run hash of a `first`
+    with no key at all, and a second removal in a row was served the result of the first.
+    Such a result is still served from cache when `first` later has no key. If keys were ever
+    removed from such a source, run `barca get <reader> pipeline.py --refresh <reader>` once
+    for each step that reads `first` whole.
   - With `batch=` the input is a dict of the call's keys, as for any input read key for key
     (`barca docs batched-partitions`): a key the upstream has with its value, a key it lacks
     with the list. A lazy table annotation (`duckdb.DuckDBPyRelation`, `polars.LazyFrame`,

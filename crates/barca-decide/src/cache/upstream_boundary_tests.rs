@@ -623,3 +623,149 @@ fn counted_refresh_reports_preserve_partial_and_accepted_time_successes() {
         }
     }
 }
+
+const SAME_KEYS: &str = r#"
+from barca import asset, collect, partitions
+@asset(partitions={"k": partitions(["a", "b", "c"])})
+def part(k: str) -> str:
+    return k
+@asset(inputs={"own": part}, partitions={"k": partitions(["a", "b", "c"])})
+def each(k: str, own: str) -> str:
+    return own
+@asset(inputs={"every": collect(part)}, partitions={"k": partitions(["a", "b", "c"])})
+def whole(k: str, every: list) -> int:
+    return len(every)
+@asset(inputs={"own": part, "every": collect(part)}, partitions={"k": partitions(["a", "b", "c"])})
+def both(k: str, own: str, every: list) -> int:
+    return len(every)
+@asset(inputs={"every": collect(part)}, partitions={"k": partitions(["a", "q"])})
+def other_keys(k: str, every: list) -> int:
+    return len(every)
+"#;
+
+/// The run hashes of the readers of `part` when `part[k=b]` has the run hash `b`, at a pool
+/// size: the hash of every other step is what a run computes.
+fn reader_hashes(pool: usize, b: &str) -> HashMap<String, String> {
+    let nodes = barca_python::parse::extract_nodes(SAME_KEYS, "t.py").unwrap();
+    let dag = barca_python::link::build(&nodes).unwrap();
+    let phases = barca_compile::planner::plan_from_dag(
+        &dag,
+        &ResourceConfig {
+            pool_size: pool,
+            concurrency_groups: HashMap::new(),
+        },
+    )
+    .phases;
+    let mut state = DecideState::default();
+    for phase in &phases {
+        state.register_phase(phase);
+        for (_, step) in in_dependency_order(&dag, phase) {
+            hash_step(&dag, &mut state, step).unwrap();
+            if step.step_id.base_id() == "t.py:part"
+                && state.run_hashes.contains_key("t.py:part[k=b]")
+            {
+                state.run_hashes.insert("t.py:part[k=b]".into(), b.into());
+            }
+        }
+    }
+    state.into_run_hashes()
+}
+
+/// #1411: `collect(part)` in a step with the keys of `part` hashed each key against its own
+/// key of `part` alone, as for an ordinary input, so a change of `part[k=b]` left
+/// `whole[k=a]` cached with a list it was never given. Every key of what a `collect()` reads
+/// is part of the hash of every key that reads it; an ordinary input is still its own key.
+#[test]
+fn a_collect_of_an_upstream_with_the_same_keys_hashes_every_key_of_it() {
+    let before = reader_hashes(2, "one");
+    let after = reader_hashes(2, "two");
+    for key in ["a", "b", "c"] {
+        for reader in ["whole", "both"] {
+            let id = format!("t.py:{reader}[k={key}]");
+            assert_ne!(before[&id], after[&id], "{id} reads part[k=b]");
+        }
+    }
+    for key in ["a", "q"] {
+        let id = format!("t.py:other_keys[k={key}]");
+        assert_ne!(before[&id], after[&id], "{id} reads part[k=b]");
+    }
+    assert_eq!(before["t.py:each[k=a]"], after["t.py:each[k=a]"]);
+    assert_eq!(before["t.py:each[k=c]"], after["t.py:each[k=c]"]);
+    assert_ne!(before["t.py:each[k=b]"], after["t.py:each[k=b]"]);
+    // A key-for-key input beside the collect() is still part of the hash: `both` and
+    // `whole` differ in definition anyway, so compare what each key of `both` adds.
+    assert_ne!(before["t.py:both[k=a]"], before["t.py:both[k=b]"]);
+
+    // The same hashes whatever the pool size cuts the keys into.
+    for pool in [1, 3, 8] {
+        assert_eq!(reader_hashes(pool, "one"), before, "pool size {pool}");
+    }
+}
+
+/// #1411, an upstream with one key: its one token is also the whole list's, so the key that
+/// collects it would hash as it did when it read that key alone, and the value 0.63.9 stored
+/// (the key's own, where a list of one is due) would be served from cache. A key of a node
+/// that collects a node with its own dimensions therefore never has the run hash 0.63.9 gave
+/// it; a node of any other shape hashes as it did.
+#[test]
+fn a_key_that_collects_its_own_dimensions_does_not_keep_the_run_hash_of_0_63_9() {
+    const ONE_KEY: &str = r#"
+from barca import asset, collect, partitions
+@asset(partitions={"k": partitions(["a"])})
+def part(k: str) -> str:
+    return k
+@asset(inputs={"every": collect(part)}, partitions={"k": partitions(["a"])})
+def whole(k: str, every: list) -> int:
+    return len(every)
+@asset(inputs={"every": collect(part)}, partitions={"d": partitions(["a"])})
+def other_dimension(d: str, every: list) -> int:
+    return len(every)
+@asset(inputs={"own": part}, partitions={"k": partitions(["a"])})
+def each(k: str, own: str) -> str:
+    return own
+@asset(inputs={"every": collect(part)})
+def report(every: list) -> int:
+    return len(every)
+"#;
+    let nodes = barca_python::parse::extract_nodes(ONE_KEY, "t.py").unwrap();
+    let dag = barca_python::link::build(&nodes).unwrap();
+    let phases = barca_compile::planner::plan_from_dag(
+        &dag,
+        &ResourceConfig {
+            pool_size: 2,
+            concurrency_groups: HashMap::new(),
+        },
+    )
+    .phases;
+    let mut state = DecideState::default();
+    for phase in &phases {
+        state.register_phase(phase);
+        for (_, step) in in_dependency_order(&dag, phase) {
+            hash_step(&dag, &mut state, step).unwrap();
+        }
+    }
+    let hashes = state.into_run_hashes();
+    // What 0.63.9 computed for each: the definition, the key, and the one token of `part`.
+    let before = |name: &str, key: Option<&str>| {
+        let definition = &dag
+            .get_node(&format!("t.py:{name}"))
+            .unwrap()
+            .fingerprint
+            .definition_hash;
+        compute_run_hash(
+            definition,
+            key,
+            ["t.py:part"].iter(),
+            &hashes,
+            &HashMap::new(),
+            None,
+        )
+    };
+    assert_ne!(hashes["t.py:whole[k=a]"], before("whole", Some("k=a")));
+    assert_eq!(
+        hashes["t.py:other_dimension[d=a]"],
+        before("other_dimension", Some("d=a"))
+    );
+    assert_eq!(hashes["t.py:each[k=a]"], before("each", Some("k=a")));
+    assert_eq!(hashes["t.py:report"], before("report", None));
+}

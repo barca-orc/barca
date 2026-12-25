@@ -115,7 +115,9 @@ argument that does not count are not followed: with `partitions(REGIONS)` or
 `description=SUMMARY`, editing `REGIONS` or `SUMMARY` re-runs nothing (a new key in `REGIONS`
 runs that key). An upstream named in `inputs=`, `collect(...)` or `partitions_from(...)` is not
 followed either, and does not need to be: the upstream's run hash, which covers its code, is
-already part of the step's run hash.
+already part of the step's run hash. For a partitioned step that is the run hash of the key's
+own key of an upstream in `inputs=`, and of every key of an upstream in `collect(...)`,
+whatever the step's own keys (`barca docs partitions`).
 
 **A decorator barca cannot prove is its own counts in full**, even if it is named `asset`,
 `sensor`, `task`, `sink` or `unsafe`: its arguments, their order and the wrapper's code can
