@@ -73,11 +73,18 @@ pub(super) struct Steps {
     pub(super) awaiting: HashMap<ItemId, JoinHandle<()>>,
     /// Steps another run finished for this one, by display id: cache hits, not executed here.
     pub(super) from_others: Vec<String>,
+    /// For a cancelled run: each task that waits for a worker the run stopped to be gone and
+    /// then releases the claims on what the worker had leased ([`EngineLoop::keep_wanted`]).
+    pub(super) releasing: Vec<JoinHandle<()>>,
 }
 
 impl Drop for Steps {
     fn drop(&mut self) {
         for (_, task) in self.awaiting.drain() {
+            task.abort();
+        }
+        // The workers are gone: what these would release, `leave_steps` releases.
+        for task in self.releasing.drain(..) {
             task.abort();
         }
         self.host.leave_steps(&self.run_id);
@@ -298,9 +305,12 @@ impl EngineLoop {
     /// for, sorted. A worker that holds one keeps what else it has leased (a batch is sent
     /// whole). A step stopped in `parallel()` is not kept: its branches would have to start.
     ///
-    /// The claims of a stopped worker's steps stay with the host until the pool is shut down
-    /// ([`Steps`] is dropped after the workers are gone): released here, a run that came to
-    /// wait would start the step while this run's attempt is still being stopped.
+    /// The claim on a stopped worker's step is released when the worker is gone
+    /// ([`crate::runtime::Runtime::stop`]), not here: released here, a run that came for the
+    /// step would start it while this run's attempt is still being stopped. Released then, and
+    /// not when the pool is shut down, another run can execute the step while this run still
+    /// keeps a different one going. The claim of a step stopped in `parallel()` does stay
+    /// until the pool is shut down: its worker is not stopped before that.
     pub(super) fn keep_wanted(&mut self, coord: &Coordinator) -> Vec<String> {
         let Some(steps) = self.steps.as_mut() else {
             return Vec::new();
@@ -321,14 +331,27 @@ impl EngineLoop {
                 stop.push(*worker);
             }
         }
+        steps.releasing.retain(|task| !task.is_finished());
         for worker in stop {
             let handle = self.workers.remove(&worker).expect("listed above");
-            for &id in &handle.leases {
-                if let Some(key) = share_key(coord.item(id)) {
-                    steps.held.remove(&key);
-                }
+            let claimed: Vec<crate::run_host::StepKey> = handle
+                .leases
+                .iter()
+                .filter_map(|&id| share_key(coord.item(id)))
+                .filter(|key| steps.held.remove(key))
+                .collect();
+            let gone = self.runtimes.get(worker.runtime).stop(worker.id);
+            if claimed.is_empty() {
+                continue;
             }
-            self.runtimes.get(worker.runtime).retire(worker.id);
+            let host = steps.host.clone();
+            let run_id = steps.run_id.clone();
+            steps.releasing.push(tokio::spawn(async move {
+                gone.await;
+                for key in &claimed {
+                    host.release_step(&run_id, key);
+                }
+            }));
         }
         kept.sort();
         kept

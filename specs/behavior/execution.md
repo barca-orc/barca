@@ -677,21 +677,29 @@ retries nothing. Ten times a second the run looks whether each kept step is stil
 and stops the ones that are not (their waiters were cancelled or ended). The run ends, as
 cancelled, when no worker of it holds a step another run waits for; until then it is
 `running`, holds its place among the server's concurrent runs and its step's capacity, and
-says once on the server's stderr which steps go on. Every wait here ends: the cancelled run
+says once on the server's stderr which steps go on. A cancellation therefore does not free the
+run's place at once: it frees it when the kept step ends, at most that step's own timeout
+later, and a second cancellation of the run changes nothing. Every wait here ends: the cancelled run
 waits only for its own workers, each kept step is bounded by its own timeout and by the runs
 waiting for it (a run timeout, a cancellation and a server's stop all end their wait), and a
 server that stops cancels every run, so nobody is left waiting and each kept step is stopped
 within a tenth of a second. A cancelled run records the steps its workers had reported, and its
-waiters take those. A
-cancelled run's remaining claims end only after its workers have stopped, so another run's
-attempt never overlaps the cancelled one's. Conformance: [shared steps](../../python/tests/test_serve_shared_steps.py)
+waiters take those. The
+claim on a step the cancelled run stopped ends when the worker that ran the step is gone (its
+process group killed and the worker reaped), not before and not at the run's end: another
+run's attempt never overlaps the cancelled one's, and another run that wants the stopped step
+executes it while the cancelled run still keeps a different one. The claim on a step stopped
+in `parallel()` ends when the cancelled run's pool does, since that worker is stopped only
+then. Conformance: [shared steps](../../python/tests/test_serve_shared_steps.py)
 (a waiting run is not told `cached` while the owner's row cannot be written; a step its
 cancelled owner had finished is recorded and not computed again; a step another run waits for
 survives its owner's cancellation and its owner's run timeout and is computed once, for one
 waiter and for two; the cancelled owner stops it once its waiter is cancelled too and when the server stops, stops at
-once the step nobody waits for, and a kept step that fails is executed by the waiter),
+once the step nobody waits for, which a third run then executes while the other step is still
+kept, and a kept step that fails or loses its worker is executed by the waiter),
 [the loop](../../crates/barca-engine/src/io_loop/tests.rs) (`a_cancelled_run_*`,
-`a_kept_step_that_fails_*`, against a runtime that starts no process),
+`a_kept_step_that_fails_*`, `a_stopped_steps_claim_is_released_when_its_worker_is_gone_*`,
+against a runtime that starts no process and says when a stopped worker is gone),
 [claims](../../crates/barca-service/src/serve/claims.rs),
 [the recorder](../../crates/barca-run/src/persist/persist_tests.rs) (the host is told of a row
 once it is written, and not of a write that failed; it is told to release the run's steps once
@@ -702,14 +710,20 @@ report and its row.
 
 Known gaps against [the approved design](current-state-and-execution.md), for INV-CANCEL-01:
 a cancelled run keeps a step only for the runs waiting for it when it is cancelled or while it
-goes on. A run that would reach the step later (it still computes something upstream of it)
-does not count, and computes the step itself. A step stopped in `parallel()` when its run is
+goes on. A run that has not reached the step then does not count, and computes the step
+itself, so the step runs twice: a run still planning or computing something upstream of it (a
+run submitted a moment before the cancellation; seen 20 times of 50 for one submitted up to
+0.25 s before it), and a run whose step waits in the line for the shared capacity, which
+claims a step only when it is leased. A step stopped in `parallel()` when its run is
 cancelled is not kept, since its branches would have to start: the waiting run executes it
-from the start. A worker that was handed several steps in one batch and holds a waited one
+from the start, and when the cancelled run keeps another step, only once that one has ended
+(its claim ends with the pool, above). A worker that was handed several steps in one batch and holds a waited one
 also runs the steps before it in that batch. The computation still lives in the cancelled
 run's worker pool: nothing can end that run sooner than the step, short of cancelling the runs
-that wait for it or stopping the server. Not run end to end: a kept step that loses its
-worker. The handoff waits for the owner's row
+that wait for it or stopping the server, and until then it holds its place among the server's
+concurrent runs. A kept step that loses its worker is run end to end
+(`test_a_kept_step_that_loses_its_worker_is_executed_by_the_waiter`: the owner ends cancelled
+and the waiter executes the step). The handoff waits for the owner's row
 (above). Not exercised end to end: a step whose row the owner's last write records, not its
 recorder (unit-tested in the claims), and a write that fails because the database stays locked
 by another process for 5 s or more (the tests refuse the rows with an index). A run that

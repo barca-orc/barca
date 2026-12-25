@@ -41,9 +41,10 @@
 //! the rest, so cancelling one run does not cancel a computation another run needs. It keeps
 //! a step for as long as a run waits for it, and no longer: when the waiting runs stop
 //! waiting (cancelled, or ended) the step is stopped too. A cancelled run waits on no other
-//! run's claim, so two cancelled runs never keep each other going. The claims of the steps it
-//! stopped end only once its workers have stopped, so another run's attempt never runs beside
-//! the cancelled one's.
+//! run's claim, so two cancelled runs never keep each other going. The claim on a step it
+//! stopped ends once the worker that ran the step is gone ([`SharedSteps::release`]), so
+//! another run's attempt never runs beside the cancelled one's and does not wait for the
+//! steps it keeps; the claim on a step stopped in `parallel()` ends when the run's pool does.
 //!
 //! Only steps leased to a worker, and steps reported whose row is not written yet, are held,
 //! so the registry is bounded by the work in flight, the rows the owners' recorders have still
@@ -660,6 +661,41 @@ mod tests {
         assert!(!steps.wanted("a", &key("p.py:x")));
         steps.recorded("a", &key("p.py:x"));
         assert_eq!(settled(result).await, Some(serde_json::json!(1)));
+    }
+
+    /// #654: run `a` executes `x` and `y`, run `b` waits for `x`, and `a` is cancelled: it
+    /// keeps `x` and stops `y`. Run `c`, which comes for `y`, waits while `a`'s worker on it
+    /// is being stopped, and executes it as soon as `a` releases it (the worker is gone),
+    /// with `x` still `a`'s and still wanted: `c` does not wait for the kept step.
+    #[tokio::test]
+    async fn a_step_a_cancelled_run_stopped_is_another_runs_while_it_keeps_a_wanted_one() {
+        let steps = SharedSteps::new();
+        steps.claim("a", &key("p.py:x"), 0);
+        steps.claim("a", &key("p.py:y"), 0);
+        let Claim::Theirs { result: for_b, .. } = steps.claim("b", &key("p.py:x"), 0) else {
+            panic!("b should wait on a");
+        };
+        // What the cancelled run asks: `x` is kept, `y` is stopped.
+        assert!(steps.wanted("a", &key("p.py:x")));
+        assert!(!steps.wanted("a", &key("p.py:y")));
+        // Its worker on `y` is still being stopped: `c` waits, and `a` is not asked to keep
+        // `y` for it (it dropped the step from what it holds before `c` came).
+        let Claim::Theirs { result: for_c, .. } = steps.claim("c", &key("p.py:y"), 0) else {
+            panic!("c should wait while a's worker is being stopped");
+        };
+        // The worker is gone: `a` releases `y`, and `c` executes it.
+        steps.release("a", &key("p.py:y"));
+        assert_eq!(settled(for_c).await, None, "released without a result");
+        assert!(matches!(steps.claim("c", &key("p.py:y"), 0), Claim::Mine));
+        assert!(steps.wanted("a", &key("p.py:x")), "x is still kept for b");
+        // Both end: `c`'s on its own, `a`'s kept step for `b`.
+        steps.finish("c", &key("p.py:y"), serde_json::json!(2));
+        steps.recorded("c", &key("p.py:y"));
+        steps.finish("a", &key("p.py:x"), serde_json::json!(1));
+        steps.recorded("a", &key("p.py:x"));
+        assert_eq!(settled(for_b).await, Some(serde_json::json!(1)));
+        steps.leave("a");
+        assert!(steps.is_empty());
     }
 
     #[tokio::test]

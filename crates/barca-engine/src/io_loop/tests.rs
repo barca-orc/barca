@@ -932,8 +932,9 @@ fn worker_of(pool: &EngineLoop, coord: &Coordinator, node: &str) -> WorkerId {
 
 /// #654: a cancelled run stops the workers on steps nobody else waits for at once, keeps the
 /// one on a step another run waits for until it ends, and gives that step's result to its
-/// claim. The stopped step's claim is not released while the pool lives: it ends when the
-/// workers are gone, so a run that comes to wait never starts it beside this run's attempt.
+/// claim. The stopped step's claim is not released while its worker is not gone (here it
+/// never is, before the pool is shut down), so a run that comes for the step never starts it
+/// beside this run's attempt.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_cancelled_run_finishes_the_step_another_run_waits_for_and_stops_the_rest() {
@@ -970,10 +971,79 @@ async fn a_cancelled_run_finishes_the_step_another_run_waits_for_and_stops_the_r
         [on_b, on_a],
         "b's worker is stopped first, a's once its step is over"
     );
-    assert_eq!(host.told(), ["finish p.py:a"], "b's claim is still held");
+    assert_eq!(
+        host.told(),
+        ["finish p.py:a"],
+        "b's claim is still held: its worker is not gone"
+    );
     assert!(pool.workers.is_empty());
     pool.shutdown().await;
     assert_eq!(host.told(), ["finish p.py:a", "leave"]);
+}
+
+/// #654: the claim on a step a cancelled run stopped is released when the step's worker is
+/// gone, while the run still keeps another step going for a run that waits for it: a third
+/// run that wants the stopped step executes it then, and does not wait for the kept step to
+/// end. Not before the worker is gone, or that run's attempt would run beside this one's.
+/// Nothing here is timed: the worker is gone when the test says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stopped_steps_claim_is_released_when_its_worker_is_gone_while_another_is_kept() {
+    let host = WaitedHost::waiting_for(&["p.py:a"], usize::MAX);
+    let (mut pool, mut coord, mut cost, events, seen) =
+        cancelled_with_two_steps("wanted-release", host.clone());
+    let (on_a, on_b) = (
+        worker_of(&pool, &coord, "p.py:a"),
+        worker_of(&pool, &coord, "p.py:b"),
+    );
+    {
+        let run = pool.run_wanted(&mut coord, &mut cost, None, None);
+        tokio::pin!(run);
+        // Whether the cancelled run is still going, after everything else had its turn.
+        macro_rules! still_going {
+            () => {{
+                for _ in 0..64 {
+                    tokio::task::yield_now().await;
+                }
+                futures_poll_once(run.as_mut()).await.is_none()
+            }};
+        }
+        assert!(still_going!(), "a is kept");
+        // b's worker was asked to stop, and is not gone: its claim is held.
+        let (worker, gone) = seen.lock().unwrap().stopping.pop().expect("b is stopped");
+        assert_eq!(worker, on_b);
+        assert!(seen.lock().unwrap().stopping.is_empty(), "a's is not");
+        assert!(still_going!());
+        assert!(host.told().is_empty(), "held while its worker is stopped");
+        // The worker is gone: the claim goes, and the kept step is still running.
+        gone.send(()).unwrap();
+        assert!(still_going!(), "a is still kept");
+        assert_eq!(host.told(), ["release p.py:b"]);
+        // The kept step ends: the cancelled run is over.
+        assert!(
+            events
+                .send(Event::Completed {
+                    worker: on_a,
+                    step: "p.py:a".into(),
+                    artifact: crate::coordinator::tests_artifact("/fake/a"),
+                })
+                .await
+        );
+        run.await;
+    }
+    assert_eq!(host.told(), ["release p.py:b", "finish p.py:a"]);
+    assert_eq!(seen.lock().unwrap().retired, [on_b, on_a]);
+    pool.shutdown().await;
+    assert_eq!(host.told(), ["release p.py:b", "finish p.py:a", "leave"]);
+}
+
+/// Poll `future` once: its output when it is over, `None` when it is not.
+async fn futures_poll_once<F: Future + Unpin>(mut future: F) -> Option<F::Output> {
+    std::future::poll_fn(|cx| match std::pin::Pin::new(&mut future).poll(cx) {
+        std::task::Poll::Ready(out) => std::task::Poll::Ready(Some(out)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await
 }
 
 /// #654: the run that waited for the step stops waiting (it was cancelled too, or ended):

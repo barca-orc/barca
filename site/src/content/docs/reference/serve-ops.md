@@ -284,21 +284,39 @@ step it is computing goes on with that step, and with nothing else: its other wo
 stopped at once and none of its own steps starts. When the step finishes, the cancelled run
 records it, the waiting runs take it as `cached`, and the run ends `cancelled` (`failed` for a
 run timeout), so the step was computed once. Until then the cancelled run is still `running`
-in `barca runs` and counts against `--max-runs`, and the server says once on stderr which steps
+in `barca queue` and `barca history`, and the server says once on stderr which steps
 go on (`run <id> is cancelled; another run waits for <steps>, which goes on until it ends or
 nobody waits for it`). The step is stopped, and the run ends, when nobody waits for it any more:
 the waiting runs were cancelled or ended (looked for ten times a second), or the server stops.
-To end a cancelled run that keeps a step, cancel the runs that wait for it. If the kept step
-fails, one waiting run computes it itself.
+If the kept step fails or its worker dies, the cancelled run ends and one waiting run computes
+the step itself.
 
-Limits: only runs already waiting for the step count. A run that would reach it later (it is
-still computing something else first) does not keep it going, and computes it itself. A step
-that called `parallel()` and is waiting for its branches is not kept: the waiting run executes
-it from the start. A worker that was handed several steps at once and holds a waited one also
-runs the steps before it. A step the cancelled run's worker had already reported is recorded
-as the run ends, and the waiting runs take it. A run that comes to a step of a cancelled run
-that nobody waited for starts it only once the cancelled run's workers have stopped, so the two
-attempts never run at the same time.
+A step of the cancelled run that nobody waited for is stopped, and another run that wants it
+starts it as soon as the worker that ran it is gone: it does not wait for the kept step to end,
+and the two attempts never run at the same time.
+
+Limits, stated plainly:
+
+- **The cancelled run keeps its place.** While it keeps a step it is `running` and holds one of
+  the `--max-runs` places and the step's capacity, so cancelling it does not let a queued run
+  start at once. That lasts until the kept step ends, at most the step's own timeout
+  (`timeout_seconds`). Cancelling it a second time changes nothing. To end it sooner, cancel
+  the runs that wait for the step.
+- **Only runs already waiting for the step count.** A run that has not reached the step when
+  the owner is cancelled does not keep it going: one that is still planning or computing
+  something upstream of it (a run submitted a moment before the cancel, for one), and one
+  whose step is waiting for the shared `--capacity`. The step is stopped, and that run
+  computes it from the start, so it runs twice. Seen for a run submitted up to a quarter of a
+  second before the cancel: 20 times of 50.
+- **`parallel()`.** A step that called `parallel()` and is waiting for its branches is not
+  kept: the waiting run executes it from the start. Its worker is stopped only when the
+  cancelled run ends, so if the cancelled run also keeps another step, a run that wants the
+  `parallel()` step waits until then to start it.
+- A worker that was handed several steps at once and holds a waited one also runs the steps
+  before it.
+
+A step the cancelled run's worker had already reported is recorded as the run ends, and the
+waiting runs take it.
 
 ## Stopping the server
 
