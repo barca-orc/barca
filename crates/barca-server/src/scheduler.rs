@@ -408,16 +408,44 @@ const UNSETTLED_REREAD: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// With whether the jobs are the graph's to keep: `false` when a file the graph was loaded
 /// from changed while it was loading (`crate::sources::Graph::settled`). The jobs are used
-/// for [`UNSETTLED_REREAD`] and then read again.
-async fn reload_jobs(state: &AppState) -> (Vec<ScheduledJob>, bool) {
-    match state.reads.sources.loaded_graph().await {
-        Ok(graph) => (
-            barca_service::schedule::jobs_from_dag(&graph.dag),
-            graph.settled,
-        ),
+/// for [`UNSETTLED_REREAD`] and then read again. `Err` with the message when the load failed.
+async fn reload_jobs(state: &AppState) -> Result<(Vec<ScheduledJob>, bool), String> {
+    let graph = state.reads.sources.loaded_graph().await;
+    let graph = graph.map_err(|error| error.to_string())?;
+    Ok((
+        barca_service::schedule::jobs_from_dag(&graph.dag),
+        graph.settled,
+    ))
+}
+
+/// The jobs a read gave ([`reload_jobs`]), `None` when it failed.
+///
+/// A load that fails says nothing about the schedule: the scheduler keeps the `kept` jobs it
+/// has and reads again after [`UNSETTLED_REREAD`], as for a graph that is not one to keep.
+/// A failed read gave no jobs, to keep, before (#1362): a server without `--watch` whose
+/// startup load was of files that were changing, and whose read five seconds later failed,
+/// dropped every job and never read again. The failure is printed once for as long as it
+/// stays the same (`failure` is the last one).
+fn jobs_read(
+    read: Result<(Vec<ScheduledJob>, bool), String>,
+    kept: usize,
+    failure: &mut Option<String>,
+) -> Option<(Vec<ScheduledJob>, bool)> {
+    match read {
+        Ok(read) => {
+            *failure = None;
+            Some(read)
+        }
         Err(error) => {
-            barca_service::errln!("[barca] scheduler load failed: {error}");
-            (Vec::new(), true)
+            if failure.as_ref() != Some(&error) {
+                barca_service::errln!(
+                    "[barca] scheduler load failed: {error}; keeping {kept} job(s) and reading \
+                     again every {} s",
+                    UNSETTLED_REREAD.as_secs()
+                );
+                *failure = Some(error);
+            }
+            None
         }
     }
 }
@@ -542,10 +570,14 @@ async fn scheduler_loop(state: &AppState) -> Result<&'static str, String> {
     // loading, DB initialization or catch-up must remain pending for the first tick.
     let startup = zone.now();
     let mut seen_gen = state.reads.sources.generation.load(Ordering::Relaxed);
-    let (mut jobs, mut settled) = progress
+    let read = progress
         .startup("reload_jobs", || async { Ok(reload_jobs(state).await) })
         .await
         .map_err(|e| e.to_string())?;
+    let mut load_failure = None;
+    // A load that failed: no jobs yet, and they are read again.
+    let (mut jobs, mut settled) =
+        jobs_read(read, 0, &mut load_failure).unwrap_or((Vec::new(), false));
     let mut read_at = std::time::Instant::now();
 
     // `--watch` and `[server] operations` can both bring a schedule after startup, and so can
@@ -697,50 +729,56 @@ async fn scheduler_loop(state: &AppState) -> Result<&'static str, String> {
         };
         if due {
             read_at = std::time::Instant::now();
-            let Ok((fresh, kept)) = progress.bounded("reload_jobs", reload_jobs(state)).await
-            else {
+            let Ok(read) = progress.bounded("reload_jobs", reload_jobs(state)).await else {
                 continue;
             };
-            let same = current_gen == seen_gen
-                && fresh.len() == jobs.len()
-                && fresh.iter().zip(&jobs).all(|(new, old)| {
-                    new.id == old.id && new.kind == old.kind && new.cron_str == old.cron_str
-                });
-            seen_gen = current_gen;
-            settled = kept;
-            if same {
-                // Read again only because the last graph was not one to keep, and it says
-                // the same: nothing to report or record.
-                jobs = fresh;
-                publish_registry(state, &jobs, &book);
-            } else {
-                barca_service::errln!("[barca] schedule reloaded: {} job(s)", fresh.len());
-                let discovered = zone.now().timestamp() - 1;
-                for job in &fresh {
-                    if !jobs.iter().any(|old| old.id == job.id) {
-                        book.last_fired.insert(job.id.clone(), discovered);
+            'read: {
+                let Some((fresh, kept)) = jobs_read(read, jobs.len(), &mut load_failure) else {
+                    // The jobs stay as they are, and are read again.
+                    settled = false;
+                    break 'read;
+                };
+                let same = current_gen == seen_gen
+                    && fresh.len() == jobs.len()
+                    && fresh.iter().zip(&jobs).all(|(new, old)| {
+                        new.id == old.id && new.kind == old.kind && new.cron_str == old.cron_str
+                    });
+                seen_gen = current_gen;
+                settled = kept;
+                if same {
+                    // Read again only because the last graph was not one to keep, and it says
+                    // the same: nothing to report or record.
+                    jobs = fresh;
+                    publish_registry(state, &jobs, &book);
+                } else {
+                    barca_service::errln!("[barca] schedule reloaded: {} job(s)", fresh.len());
+                    let discovered = zone.now().timestamp() - 1;
+                    for job in &fresh {
+                        if !jobs.iter().any(|old| old.id == job.id) {
+                            book.last_fired.insert(job.id.clone(), discovered);
+                        }
                     }
+                    discard_changed_retries(state, &mut book, &jobs, &fresh);
+                    jobs = fresh;
+                    if let Some(path) = &db_path
+                        && let Err(e) = progress
+                            .bounded(
+                                "record_scheduler",
+                                barca_service::liveness::record_scheduler(
+                                    path,
+                                    zone.now().timestamp(),
+                                    jobs.iter().map(|j| j.id.clone()).collect(),
+                                    &state.config.timezone,
+                                ),
+                            )
+                            .await
+                            .and_then(|v| v)
+                    {
+                        barca_service::errln!("[barca] could not record scheduler: {e}");
+                    }
+                    log_schedule(&jobs, &zone);
+                    publish_registry(state, &jobs, &book);
                 }
-                discard_changed_retries(state, &mut book, &jobs, &fresh);
-                jobs = fresh;
-                if let Some(path) = &db_path
-                    && let Err(e) = progress
-                        .bounded(
-                            "record_scheduler",
-                            barca_service::liveness::record_scheduler(
-                                path,
-                                zone.now().timestamp(),
-                                jobs.iter().map(|j| j.id.clone()).collect(),
-                                &state.config.timezone,
-                            ),
-                        )
-                        .await
-                        .and_then(|v| v)
-                {
-                    barca_service::errln!("[barca] could not record scheduler: {e}");
-                }
-                log_schedule(&jobs, &zone);
-                publish_registry(state, &jobs, &book);
             }
         }
 
