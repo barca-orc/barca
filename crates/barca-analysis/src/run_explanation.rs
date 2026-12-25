@@ -796,7 +796,13 @@ pub fn cancellation_notice(c: &Cancellation) -> CancellationNotice {
     if c.started {
         return CancellationNotice {
             headline: format!("{how} while it ran."),
-            detail: Some("Steps that finished before the cancel are cached.".to_string()),
+            // True of a run of a server that kept a step for another run too (#654): that
+            // step finished after the cancel, and which steps those were is not recorded.
+            detail: Some(
+                "The steps it finished are cached, any it went on with after the cancel for \
+                 another run that was waiting for them included."
+                    .to_string(),
+            ),
             run: None,
         };
     }

@@ -164,6 +164,9 @@ impl RunHost for ServeHost {
     fn release_step(&self, run_id: &str, key: &StepKey) {
         self.steps.release(run_id, key);
     }
+    fn step_wanted(&self, run_id: &str, key: &StepKey) -> bool {
+        self.steps.wanted(run_id, key)
+    }
     fn leave_steps(&self, run_id: &str) {
         self.steps.leave(run_id);
     }

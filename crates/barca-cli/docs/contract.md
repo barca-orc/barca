@@ -237,7 +237,7 @@ own row above.
   a killed worker's `.barca/.batch-*` directory and a killed run's `live-logs/` file count
   toward the budget but are never cleaned up.
 - `barca serve`: stays experimental. Its HTTP API changed in every minor from 0.36.0 to 0.39.0,
-  shared in-flight steps have three open gaps (#654), and bounded cold planning and inspection
+  shared in-flight steps have open gaps (#654), and bounded cold planning and inspection
   are unmet (#655, #656).
 - `barca queue`: stays experimental. It reads `serve`'s run queue, which stays experimental,
   and its JSON has no schema snapshot.
