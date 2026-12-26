@@ -19,7 +19,7 @@ class TierTests(unittest.TestCase):
                 ["CHANGELOG.md"],
                 ["ui/a", "python/barca/a.py"],
                 ["ui/a", "crates/a.rs"],
-                ["ui/a", ".depot/workflows/ci.yml"],
+                ["ui/a", ".github/workflows/ci.yml"],
             ):
                 self.assertEqual(
                     select(event, "feat/ui", [], "ui", files),
@@ -42,7 +42,7 @@ class TierTests(unittest.TestCase):
             [".github/workflows/site.yml"],
             ["site/a.md", "crates/barca-cli/docs/cache.md"],
             ["site/a.md", "python/barca/a.py"],
-            ["site/a.md", ".depot/workflows/ci.yml"],
+            ["site/a.md", ".github/workflows/ci.yml"],
             ["site/a.md", "ui/src/App.tsx"],
             ["site/src/content/docs/recipes/ordering-only-deps.md"],
         ):

@@ -100,7 +100,7 @@ def test_dependencies_and_the_workflow_turn_everything_on(monkeypatch):
     monkeypatch.setattr(
         ci_changes, "changed_lines_mention", lambda base, path, pattern, head="HEAD": False
     )
-    for f in ["pyproject.toml", "uv.lock", ".depot/workflows/ci.yml"]:
+    for f in ["pyproject.toml", "uv.lock", ".github/workflows/ci.yml"]:
         why = ci_changes.decide("base", [f])
         assert why == {"emulators": [f], "duckdb1": [f], "checkpoint": [f]}
 

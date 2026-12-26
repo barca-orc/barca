@@ -55,7 +55,7 @@ a pre-commit hook.
 `.github/examples/release.yml` runs on a `v*` tag:
 
 1. **Restores or builds the web UI** in each build job: `ui/dist` comes from the cache CI's
-   `build` job fills, keyed on a hash of `ui/` (Depot Cache is shared across refs), or from
+   `build` job fills, keyed on a hash of `ui/` (`.github/workflows/ci-cache.yml` saves it on each push to `main`, and a tag's run reads `main`'s caches), or from
    `pnpm --dir ui install` and `build` on a miss. The UI's own tests ran in CI's full tier on
    the release pull request.
 2. **Builds wheels** with maturin for two targets: Linux x86_64 (manylinux) and macOS arm64.

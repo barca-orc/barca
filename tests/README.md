@@ -18,7 +18,7 @@ CI runs them in the full tier (a release PR, its merge group, or a PR labelled `
 the `integration` job runs the cache, CLI, env, partitions, remote-state and run-refresh
 scripts and the benchmark examples (`test_benchmark_examples.sh`), and the `proxy` job runs
 `test_reverse_proxy.sh` and `test_server_mode.sh` (they need nginx). Every script here must be
-named in `.depot/workflows/ci.yml`: `python/tests/test_ci_coverage.py` fails otherwise.
+named in `.github/workflows/ci.yml`: `python/tests/test_ci_coverage.py` fails otherwise.
 
 ## simulation/
 

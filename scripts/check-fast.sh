@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The checks to run before pushing: what CI's fast tier (every pull request) and merge tier
-# (the merge queue) gate, locally, in a few minutes (.depot/workflows/ci.yml).
+# (the merge queue) gate, locally, in a few minutes (.github/workflows/ci.yml).
 #
 #   scripts/check-fast.sh                  # everything below, Python tests chosen by the diff
 #   scripts/check-fast.sh --python-all     # the whole Python suite instead of the selection
@@ -235,7 +235,7 @@ if [ "$PYTHON_MODE" != none ] && [ "$HAVE_VENV" -eq 1 ] && [ "$BUILD_OK" -eq 0 ]
     echo "python tests skipped: fix the build first" >&2
 elif [ "$PYTHON_MODE" != none ] && [ "$HAVE_VENV" -eq 1 ]; then
 
-    # The quick subset, shared with CI's merge tier (.depot/workflows/ci.yml).
+    # The quick subset, shared with CI's merge tier (.github/workflows/ci.yml).
     FAST=()
     while IFS= read -r f; do FAST+=("$f"); done < <(grep -v '^#' scripts/fast-tests.txt | grep .)
     SELECTED=()

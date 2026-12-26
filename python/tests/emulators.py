@@ -4,7 +4,7 @@ The backend tests run against local emulators (MinIO, fake-gcs-server, Azurite).
 without Docker they skip, so the rest of the suite still runs. On CI the `backends` check's
 Python shards start the emulators in the full tier (a release PR, its merge group, or a PR
 labelled `ci-full`; `scripts/ci-changes.py --all`), and say so by setting the variables below
-(.depot/workflows/ci.yml); there an unreachable emulator is a failure, because a skip would
+(.github/workflows/ci.yml); there an unreachable emulator is a failure, because a skip would
 report green for tests that never ran. Without them, as on a PR and in the merge queue, these
 tests skip.
 

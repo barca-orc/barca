@@ -550,8 +550,9 @@ def test_a_command_that_waits_holds_no_result_it_uploads_beside_its_steps(team, 
         assert {"noisy", "feed", "from_feed"} <= set(before), before
         y = Started(team, "y", "get", "noisy", "-o", "value", "--json", BARCA_TRANSFER_TIMEOUT="20")
         wait_until(lambda: f"held by run {w_run}" in y.stderr, "Y to wait for W", proc=y.proc)
-        # Y waits and has taken nothing: every result is still whose it was.
-        while_waiting = upload_rows(team.a)
+        # Y waits and has taken nothing: every result is still whose it was. W may have
+        # recorded its own `base` since `before` was read; that row is W's, not one Y took.
+        while_waiting = {n: run for n, run in upload_rows(team.a).items() if n in before}
         y.proc.send_signal(signal.SIGSTOP)
         w.proc.send_signal(signal.SIGKILL)
         w.proc.wait(timeout=30)

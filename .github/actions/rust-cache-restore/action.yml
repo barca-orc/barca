@@ -1,0 +1,41 @@
+name: Restore the Rust build directory
+description: >-
+  Restores ./target and the cargo registry from main's newest cache entry for this job and
+  Cargo.lock (.github/workflows/ci.yml explains the keys). Only .github/workflows/ci-cache.yml
+  saves an entry, with rust-cache-save under the `key` output.
+
+inputs:
+  name:
+    description: The job's cache prefix (clippy, tests, wheel-fast, wheel-release)
+    required: true
+  toolchain:
+    description: The rustc cache key (dtolnay/rust-toolchain's `cachekey` output)
+    required: true
+
+outputs:
+  key:
+    description: The key rust-cache-save writes this run's entry under
+    value: ${{ steps.restore.outputs.cache-primary-key }}
+  prefix:
+    description: What every entry for this job starts with (rust-cache-save removes the older ones)
+    value: rust-v3-${{ inputs.name }}-
+
+runs:
+  using: composite
+  steps:
+    - name: Restore the build directory
+      id: restore
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          target
+        # Unique to the run, so it never matches: the restore takes the newest entry under a
+        # prefix below, and a save writes a new entry instead of failing on an existing key.
+        key: rust-v3-${{ inputs.name }}-${{ inputs.toolchain }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+        # Main's latest for this Cargo.lock, then main's with another Cargo.lock.
+        restore-keys: |
+          rust-v3-${{ inputs.name }}-${{ inputs.toolchain }}-${{ hashFiles('Cargo.lock') }}-
+          rust-v3-${{ inputs.name }}-${{ inputs.toolchain }}-

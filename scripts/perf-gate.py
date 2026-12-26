@@ -148,7 +148,13 @@ ROOT = Path(__file__).resolve().parents[1]
 # Defaults (specs/behavior/performance.md, "Gates", has the measurements behind them):
 # - memory: resources.md's <20 MB for really simple coordination, as performance.md's
 #   conservative 19,531 KiB. It was 20,480 KiB for 0.54.0, while the peak was 19,200-19,800
-#   KiB on the CI runner; the time zone tables that were 1.8 MB of it are gone (#1231);
+#   KiB on the CI runner; the time zone tables that were 1.8 MB of it are gone (#1231).
+#   The default is 30,720 KiB (30 MiB) since CI moved to GitHub's hosted runners
+#   (2026-12-26). There the `fast` wheel of a merge group peaks at 22,100-26,968 KiB (one
+#   run of the gate) and the release wheel of the full tier at 19,940-21,984 KiB (three),
+#   against about 18,800-20,200 KiB for the `fast` wheel on the runners before. The limit
+#   is 14% above the highest of those, from few samples, and is what CI enforces, not the
+#   20 MB target, which this runner does not meet;
 # - trivial CPU: 2.7 times the 9.1 ms the CI runner measures and 1.5 times the 16.8 ms the
 #   reference machine measured with its CPUs shared (load 13-21); resources.md's target for
 #   Barca's own overhead on ordinary work is <50 ms, which was the limit until #1253;
@@ -166,7 +172,7 @@ TRIVIAL_MAX_MS = float(os.environ.get("TRIVIAL_MAX_MS", "100"))
 TRIVIAL_MAX_CPU_MS = float(os.environ.get("TRIVIAL_MAX_CPU_MS", "25"))
 WORKER_START_RUNS = int(os.environ.get("WORKER_START_RUNS", "25"))
 WORKER_START_MAX_RATIO = float(os.environ.get("WORKER_START_MAX_RATIO", "4.7"))
-COORDINATOR_MAX_KIB = int(os.environ.get("COORDINATOR_MAX_KIB", "19531"))
+COORDINATOR_MAX_KIB = int(os.environ.get("COORDINATOR_MAX_KIB", "30720"))
 # - memory, every run: the limit above plus this. 0: every run is under the limit itself. The
 #   spread between runs of one binary on one machine is about 900 KiB (performance.md).
 COORDINATOR_SPREAD_KIB = int(os.environ.get("COORDINATOR_SPREAD_KIB", "0"))

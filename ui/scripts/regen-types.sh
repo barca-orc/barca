@@ -2,7 +2,7 @@
 # Regenerate the TypeScript bindings in ui/src/lib/generated/ from the Rust
 # API-boundary types (the single source of truth). Run after changing any type
 # exposed by barca-server. CI's merge tier runs this and `git diff --exit-code` to
-# catch drift (.depot/workflows/ci.yml, rust-tests).
+# catch drift (.github/workflows/ci.yml, rust-tests).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

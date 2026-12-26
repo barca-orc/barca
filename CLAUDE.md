@@ -253,7 +253,7 @@ changes `site/` or `CHANGELOG.md` redeploys barca.sh.
 - **Topic branches**: one per issue, branched off main, PRed straight into main
 - **Merging**: through the merge queue. The `protect-main` ruleset allows **squash merges
   only** and requires `CI / test` and `CI / backends`, on the PR's head and again on the merge
-  group (the queued PRs on top of main, `merge_group` in `.depot/workflows/ci.yml`). Queue a
+  group (the queued PRs on top of main, `merge_group` in `.github/workflows/ci.yml`). Queue a
   green PR with `gh pr merge <n> --squash --auto` (or "Merge when ready"); do not rebase or
   update branches by hand to keep them up to date with main, the queue tests each PR against
   the main it will land on. To ship several PRs as one release, combine them on one branch, run
@@ -270,7 +270,7 @@ changes `site/` or `CHANGELOG.md` redeploys barca.sh.
   depend on them (from `cargo metadata`) and the tests that read a changed file from outside
   their crate (its `READERS` table: site pages, specifications, UI fixtures, the guards that
   scan every crate), runs no Rust test for a diff that can affect none, runs everything for
-  the root manifest, `Cargo.lock`, `.depot/`, `python/barca/` or a path it does not know, and
+  the root manifest, `Cargo.lock`, `.github/workflows/ci.yml`, `.github/actions/`, `python/barca/` or a path it does not know, and
   prints the reason for each crate in the `changes` job. A Rust test that reads a file outside
   its crate must be listed in `READERS` (`scripts/test-ci-rust-tests.py` fails otherwise).
   `scripts/check-fast.sh` runs the same gates locally, with the same Rust selection
@@ -286,8 +286,12 @@ changes `site/` or `CHANGELOG.md` redeploys barca.sh.
   A PR labelled `ci-full` runs the full tier too. A site-only diff (`site/**`, optionally
   `CHANGELOG.md`) skips clippy, the wheel, Python and perf: its PR runs `checks` (which builds
   the site) and its merge group adds the Rust tests that read site pages
-  (`scripts/ci-tier.py`). Nothing runs on push to main: main only
+  (`scripts/ci-tier.py`). CI runs on GitHub's standard hosted runners (4 CPUs). No test
+  runs on push to main: main only
   moves to a merge group's commit, which the queue has tested. The exceptions are the
+  caches: `.github/workflows/ci-cache.yml` builds what CI's jobs build and saves the caches
+  they restore (a run reads only the caches of its own ref and of main, so only a run on
+  main can save one the others read), the
   site: `.github/workflows/site.yml` deploys barca.sh when a commit on main changes `site/`
   or `CHANGELOG.md`, and uploads a preview of a PR that does, linked in a PR comment
   (`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` secrets), and the release tag:

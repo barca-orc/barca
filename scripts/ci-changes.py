@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Decide which optional parts of the `backends` CI job a change needs.
 
-Three parts of `.depot/workflows/ci.yml` run in its full tier (a release; `--all`). The
+Three parts of `.github/workflows/ci.yml` run in its full tier (a release; `--all`). The
 `--base` mode below, which picks the parts a change can affect, is for local use:
 
 - **emulators**: the object-store emulators (MinIO, fake-gcs-server, Azurite) and the
@@ -38,7 +38,7 @@ REPO = Path(__file__).resolve().parents[1]
 ALWAYS = [
     "pyproject.toml",
     "uv.lock",
-    ".depot/workflows/ci.yml",
+    ".github/workflows/ci.yml",
     "scripts/ci-changes.py",
 ]
 
