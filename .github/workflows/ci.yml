@@ -54,11 +54,15 @@ concurrency:
 #           || (merge_group && checked-out commit message contains "chore(release)")
 #   merge = merge_group || full
 #
-# Sandbox sizes: Depot bills per vCPU-second, so a larger sandbox costs the same CPU time and
-# only shortens the wall time. Jobs that compile or run tests in parallel use more CPUs.
+# Runners: GitHub's standard hosted runners, which a public repository uses at no charge
+# (4 CPUs and 16 GB on Linux). Every job uses the same size.
+
+# Read-only: no job writes to the repository, and caches and artifacts need no permission.
+permissions:
+  contents: read
+
 env:
-  # Python test shards in the backends check (scripts/ci-shards.py). Three are as fast as four
-  # (the longest test files set the floor) and cost one sandbox less.
+  # Python test shards in the backends check (scripts/ci-shards.py).
   PYTHON_SHARDS: 3
   # What the aggregators run on the results of the jobs they need. A job the tier runs must
   # succeed; a job the tier skips may be skipped. A failed or cancelled job always fails the
@@ -91,20 +95,19 @@ jobs:
   # checks, clippy (fast set); rust-tests, and integration against the wheel `build` makes
   # once for both checks (full set).
   #
-  # Cargo must build on local disk: builds on the shared cache volume produced corrupt
-  # .rlib/.rmeta files, even with a target dir per PR. So each Rust job builds incrementally in
-  # ./target, restored before the build from an immutable cache archive (actions/cache: an
-  # entry is written whole under a new key, never updated in place) and saved after it
-  # (.depot/actions/rust-cache-restore and rust-cache-save). Keys carry the job, the rustc
-  # version, the Cargo.lock hash, the branch and the run; a PR starts from its own latest
-  # entry, else main's. A merge group saves under `main`, since its commit is what main
-  # becomes: each run writes its own key, so concurrent merge groups never write the same
-  # entry, and a restore takes the newest under the prefix. Rust jobs use no sccache: it
-  # cannot cache incremental crates, and the restored target dir already holds the compiled
-  # dependencies. Jobs that test against the wheel set up Python, uv and the wheel with
-  # .depot/actions/setup-wheel.
+  # Each Rust job builds incrementally in ./target, restored before the build from main's
+  # newest cache entry for the job (.github/actions/rust-cache-restore). Keys carry the job,
+  # the rustc version, the Cargo.lock hash and the run that saved the entry. Nothing here
+  # saves one: GitHub lets a run read the caches of its own ref and of the default branch
+  # only, so an entry saved by a pull request or a merge group (whose ref is
+  # gh-readonly-queue/main/...) could be read by no other run. .github/workflows/ci-cache.yml
+  # runs on each push to main, builds what these jobs build and saves the entries they
+  # restore, with the other caches below (the hook environments, ui/dist, the package
+  # downloads). Rust jobs use no sccache: it cannot cache incremental crates, and the
+  # restored target dir already holds the compiled dependencies. Jobs that test against the
+  # wheel set up Python, uv and the wheel with .github/actions/setup-wheel.
   checks:
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -188,7 +191,7 @@ jobs:
   clippy:
     needs: [changes]
     if: ${{ needs.changes.outputs.tier != 'ui' && needs.changes.outputs.tier != 'site' && needs.changes.outputs.tier != 'site-merge' }}
-    runs-on: depot-ubuntu-24.04-4
+    runs-on: ubuntu-24.04
     # A hung step fails the job instead of holding it for hours (#637).
     timeout-minutes: 30
     env:
@@ -206,28 +209,19 @@ jobs:
           components: clippy
 
       - name: Restore the build directory
-        id: rust-cache
-        uses: ./.depot/actions/rust-cache-restore
+        uses: ./.github/actions/rust-cache-restore
         with:
           name: clippy
           toolchain: ${{ steps.toolchain.outputs.cachekey }}
       - name: Clippy (warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # Saved from a PR's own runs, and from a merge group as main's next entry. Incremental
-      # session dirs not used for 2 days are pruned first, which bounds the entry's size.
-      - name: Save the build directory
-        if: success()
-        uses: ./.depot/actions/rust-cache-save
-        with:
-          key: ${{ steps.rust-cache.outputs.key }}
-
   rust-tests:
     needs: [changes]
     # Tier full, and a merge group whose diff can affect a Rust test or the UI's generated
     # types (the changes job decides: rust_job).
     if: ${{ needs.changes.outputs.rust_job == 'true' }}
-    runs-on: depot-ubuntu-24.04-8
+    runs-on: ubuntu-24.04
     # See clippy (#637).
     timeout-minutes: 30
     env:
@@ -248,8 +242,7 @@ jobs:
           tool: cargo-nextest
 
       - name: Restore the build directory
-        id: rust-cache
-        uses: ./.depot/actions/rust-cache-restore
+        uses: ./.github/actions/rust-cache-restore
         with:
           name: tests
           toolchain: ${{ steps.toolchain.outputs.cachekey }}
@@ -293,26 +286,18 @@ jobs:
           git add --intent-to-add ui/src/lib/generated
           git diff --exit-code -- ui/src/lib/generated
 
-      # Saved from a PR's own runs, and from a merge group as main's next entry. Incremental
-      # session dirs not used for 2 days are pruned first, which bounds the entry's size.
-      - name: Save the build directory
-        if: success()
-        uses: ./.depot/actions/rust-cache-save
-        with:
-          key: ${{ steps.rust-cache.outputs.key }}
-
   integration:
     # The shell integration tests and benchmark examples, against the wheel `build` makes.
     # Tier full only.
     needs: [build, changes]
     if: ${{ needs.changes.outputs.tier == 'full' }}
-    runs-on: depot-ubuntu-24.04-4
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Python, uv and the wheel
-        uses: ./.depot/actions/setup-wheel
+        uses: ./.github/actions/setup-wheel
         with:
           uv-cache: true
           # scikit-learn: only benchmarks/spaceflights needs it; pandas, pyarrow: only
@@ -347,13 +332,13 @@ jobs:
     # About a minute. Tier merge and up.
     needs: [build, changes]
     if: ${{ needs.changes.outputs.tier == 'merge' || needs.changes.outputs.tier == 'full' }}
-    runs-on: depot-ubuntu-24.04-4
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Python, uv and the wheel
-        uses: ./.depot/actions/setup-wheel
+        uses: ./.github/actions/setup-wheel
 
       - name: Performance budgets
         timeout-minutes: 5
@@ -364,7 +349,7 @@ jobs:
     # skipped job fails it instead of leaving the check missing.
     needs: [changes, checks, clippy, rust-tests, build, integration, perf]
     if: always()
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Every test job succeeded
@@ -387,7 +372,7 @@ jobs:
   # conformance tests skip (python/tests/emulators.py); without the checkpoint part,
   # BARCA_TEST_MINUTE_CHECKPOINT=0 skips python/tests/test_minute_checkpoints.py.
   changes:
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       tier: ${{ steps.decide.outputs.tier }}
@@ -476,7 +461,7 @@ jobs:
     # wheel `build` makes. The build job builds `ui/dist` (or restores it) on its own.
     # UI-only changes and full runs.
     if: ${{ needs.changes.outputs.tier == 'full' || needs.changes.outputs.tier == 'ui' }}
-    runs-on: depot-ubuntu-24.04-4
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -499,7 +484,7 @@ jobs:
           pnpm --dir ui test
 
       - name: Install Python, uv and the wheel
-        uses: ./.depot/actions/setup-wheel
+        uses: ./.github/actions/setup-wheel
 
       - name: Install Playwright's Chromium
         run: pnpm --dir ui exec playwright install --with-deps chromium
@@ -527,7 +512,7 @@ jobs:
     # ships to users; ordinary merge groups use the incremental fast profile.
     # Tier merge and up.
     if: ${{ needs.changes.outputs.tier != 'fast' && needs.changes.outputs.tier != 'site' && needs.changes.outputs.tier != 'site-merge' }}
-    runs-on: depot-ubuntu-24.04-16
+    runs-on: ubuntu-24.04
     # See clippy (#637).
     timeout-minutes: 40
     env:
@@ -579,8 +564,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Restore the build directory
-        id: rust-cache
-        uses: ./.depot/actions/rust-cache-restore
+        uses: ./.github/actions/rust-cache-restore
         with:
           name: wheel-${{ env.WHEEL_PROFILE }}
           toolchain: ${{ steps.toolchain.outputs.cachekey }}
@@ -597,26 +581,18 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-      # Saved from a PR's own runs, and from a merge group as main's next entry. Incremental
-      # session dirs not used for 2 days are pruned first, which bounds the entry's size.
-      - name: Save the build directory
-        if: success()
-        uses: ./.depot/actions/rust-cache-save
-        with:
-          key: ${{ steps.rust-cache.outputs.key }}
-
   proxy:
     # The shell tests that need the UI-embedded binary, beside the Python shards.
     # Tier full only.
     needs: [build, changes]
     if: ${{ needs.changes.outputs.tier == 'full' }}
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Python, uv and the wheel
-        uses: ./.depot/actions/setup-wheel
+        uses: ./.github/actions/setup-wheel
 
       - name: barca serve behind nginx (prefix, embedded UI, live events)
         run: bash tests/integration/test_reverse_proxy.sh
@@ -631,7 +607,7 @@ jobs:
     # the duckdb 1.x rerun.
     name: python (${{ matrix.name }})
     needs: [changes, build]
-    runs-on: depot-ubuntu-24.04-8
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -674,7 +650,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Install Python and uv, download the wheel
-        uses: ./.depot/actions/setup-wheel
+        uses: ./.github/actions/setup-wheel
         with:
           uv-cache: true
           install: false
@@ -738,7 +714,7 @@ jobs:
       - name: Run the shard's Python tests
         timeout-minutes: 30
         # One pytest worker per CPU. Failures and each file's duration go to the check's
-        # summary, readable without the Depot log (`scripts/ci-shards.py --update-durations`
+        # summary, readable without the job's log (`scripts/ci-shards.py --update-durations`
         # takes the JUnit report the same way).
         run: |
           mapfile -t files < test-files.txt
@@ -795,7 +771,7 @@ jobs:
     # a release.
     needs: [changes, python]
     if: ${{ !cancelled() && needs.changes.outputs.tier == 'full' }}
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -825,7 +801,7 @@ jobs:
     # run) skipped job fails it instead of leaving the check missing.
     needs: [changes, ui, build, proxy, python]
     if: always()
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Every backends job succeeded

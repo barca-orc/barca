@@ -8,7 +8,7 @@ PR. This keeps that from happening again.
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-WORKFLOW = REPO / ".depot" / "workflows" / "ci.yml"
+WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
 
 
 def test_ci_runs_every_integration_script():

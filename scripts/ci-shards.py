@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Split the Python test files into CI shards balanced by duration.
 
-The `backends` check in `.depot/workflows/ci.yml` runs `python/tests` as several parallel
+The `backends` check in `.github/workflows/ci.yml` runs `python/tests` as several parallel
 jobs. Each job asks this script for its files:
 
     python3 scripts/ci-shards.py --shards 3 --shard 1              # one path per line
@@ -48,10 +48,11 @@ REPO = Path(__file__).resolve().parents[1]
 TESTS = REPO / "python" / "tests"
 DURATIONS = REPO / "scripts" / "ci-test-durations.json"
 MAPS = ("with_emulators", "without_emulators")
-# Workers per shard (`pytest -n`, one per CPU of the 8-CPU shard sandbox).
-WORKERS = 8
-# Measured on CI: 8 workers do about 6 workers of serial test time (setup, uneven scopes).
-EFFECTIVE_WORKERS = 6
+# Workers per shard (`pytest -n`, one per CPU of the 4-CPU runner).
+WORKERS = 4
+# 8 workers were measured to do about 6 workers of serial test time (setup, uneven scopes);
+# the same share of 4. Not measured again on 4.
+EFFECTIVE_WORKERS = 3
 # Files that skip unless their part of `scripts/ci-changes.py` is on, and their weight then.
 GATED = {"python/tests/test_minute_checkpoints.py": 0.1}
 

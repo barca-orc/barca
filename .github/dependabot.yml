@@ -58,9 +58,10 @@ updates:
         update-types: [minor, patch]
 
   - package-ecosystem: github-actions
-    # Covers .github/workflows; .depot/ (the CI workflow and its composite actions) is not
-    # a directory Dependabot reads, so bump those action versions by hand when these move.
-    directory: /
+    # `/` is .github/workflows; the composite actions CI uses are listed beside it.
+    directories:
+      - /
+      - /.github/actions/*
     schedule:
       interval: weekly
       day: monday

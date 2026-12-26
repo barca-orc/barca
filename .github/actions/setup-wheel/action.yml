@@ -2,7 +2,7 @@ name: Set up Python and the barca wheel
 description: >-
   Python, uv, the `barca-wheel` artifact CI's `build` job uploads (into dist-wheel/), and, by
   default, `uv pip install --system` of that wheel. Used by the jobs that test against the wheel
-  (.depot/workflows/ci.yml).
+  (.github/workflows/ci.yml).
 
 inputs:
   python-version:

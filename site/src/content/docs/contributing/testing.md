@@ -234,7 +234,7 @@ The other site pages are written by hand, and no test compares them with the man
 
 ## What CI runs
 
-`.depot/workflows/ci.yml` runs on every pull request into `main` and on every merge group in
+`.github/workflows/ci.yml` runs on every pull request into `main` and on every merge group in
 the merge queue. It does not run on push to `main`: `main` only moves to a merge group's
 commit, which the queue has just tested. The required checks are `CI / test` and
 `CI / backends`. Each is a job that passes when the jobs it needs succeeded.
@@ -281,7 +281,7 @@ the diff can affect, chosen by `scripts/ci-rust-tests.py`. Each changed file sel
 | --- | --- |
 | Is inside a crate (`crates/<dir>/`) | Every test of that crate and of every crate that depends on it, directly or not. The crates and their dependencies (normal, dev and build) are read from `cargo metadata`, so a new crate needs no entry anywhere |
 | Is read by a test in another crate | That test alone, in its own crate. The script's `READERS` table lists them: the guards in `barca-service` and `barca-proc` that scan every crate's sources and manifests, the CLI crate's tests of the site, `README.md` and `SKILL.md`, the tests of `specs/interfaces/artifact-formats.md` and `specs/interfaces/server-api.openapi.yaml`, the UI fixtures in `ui/src/lib/testdata/`, and the unused-input sweep over every pipeline in `examples/`, `benchmarks/`, `python/`, the manual and the site |
-| Is the root `Cargo.toml`, `Cargo.lock`, a toolchain file, `.cargo/`, anything under `.depot/` (the CI workflow and its actions), the selection or tier scripts and their tests, `python/barca/` or `pyproject.toml` | The whole workspace |
+| Is the root `Cargo.toml`, `Cargo.lock`, a toolchain file, `.cargo/`, `.github/workflows/ci.yml`, `.github/workflows/ci-cache.yml`, anything under `.github/actions/` (the CI workflow, the one that saves its caches and their actions), the selection or tier scripts and their tests, `python/barca/` or `pyproject.toml` | The whole workspace |
 | Is known to affect no Rust test (the rest of `site/`, `ui/`, `specs/`, `docs/`, `scripts/`, `python/tests/`, the root documents) | Nothing |
 | Is anything else: a new top-level directory, a file under `crates/` that no crate owns, a workflow the script does not list | The whole workspace |
 
@@ -311,7 +311,7 @@ which the `changes` job runs on every pull request, fails when a source under `c
 `CARGO_MANIFEST_DIR` with a parent path, or includes a file from outside its crate, and is not
 listed; it also fails when a listed test or path no longer exists.
 
-**perf** runs `scripts/perf-gate.py` on a 4-CPU sandbox against the wheel. It checks the
+**perf** runs `scripts/perf-gate.py` against the wheel. It checks the
 budgets in `specs/behavior/performance.md` ("Gates"): the one-asset pipeline of
 `benchmarks/trivial` (`barca get --refresh-all`, 15 runs after three warm-ups) for median wall
 time, median coordinator CPU and peak coordinator memory; what a worker does before its first
@@ -352,7 +352,7 @@ a list in `python/tests/test_worker_startup.py` (in the quick subset): a new one
 test, and is imported where it is used instead or added to the list with its measured cost.
 
 **python** installs the wheel with the `test` extra (with uv) and runs the suite split by file
-into shards (`PYTHON_SHARDS` in the workflow), each on an 8-CPU sandbox with one pytest worker
+into shards (`PYTHON_SHARDS` in the workflow), each with one pytest worker
 per CPU (`-n "$(nproc)" --dist loadscope`). Tests are grouped by class or module to reuse
 fixtures; the slowest 30 tests of each shard are printed in the log, and failures and each
 file's duration are written to the check's summary. API tests use a separate temporary
@@ -376,7 +376,7 @@ script's `--base` mode, which picks parts from the changed paths, is kept for lo
 `scripts/ci-test-durations.json` holds each test file's duration, with and without the
 emulators, and the shard split balances on the map that matches the run (counting the minute
 checkpoint test only when it runs). A shard's estimated length is its tests spread over its
-workers (counted as six of the eight, as measured), but no less than its longest file, which
+workers (counted as three of the four: six of eight were measured on 8-CPU machines), but no less than its longest file, which
 one worker runs. A file the map does not list is weighted by its size.
 
 The file is refreshed by the release process, not by hand. Each full-tier shard uploads its
@@ -392,16 +392,24 @@ it). The job is not gating: a failed shard still leaves a report, and nothing he
 release. To refresh a map by hand, run the suite with `--junitxml` and pass the report to
 `scripts/ci-shards.py --update-durations` (add `--emulators` for a run with them).
 
+Every job runs on one of GitHub's standard hosted runners, which a public repository uses at
+no charge: 4 CPUs and 16 GB on Linux.
+
 Cargo builds in the runner's local `target/` directory, incrementally (`CARGO_INCREMENTAL=1`).
-Each Rust job (clippy, rust-tests, build) restores that directory before the build from a
-cache entry keyed on the job, the rustc version, the `Cargo.lock` hash and the branch (a merge
-group starts from `main`'s latest), and saves a new entry after it under a key unique to the
-run (the composite actions `.depot/actions/rust-cache-restore` and `rust-cache-save`; the
-jobs that test against the wheel set up Python, uv and the wheel with
-`.depot/actions/setup-wheel`). A merge group saves under `main`, since its commit becomes `main`; concurrent merge groups
-write separate entries, and the next restore takes the newest.
-Building directly on Depot's shared cache disk caused truncated object files and invalid Rust
-metadata, including after target directories were separated by PR.
+Each Rust job (clippy, rust-tests, build) restores that directory before the build from
+`main`'s newest cache entry for the job, keyed on the job, the rustc version and the
+`Cargo.lock` hash (the composite action `.github/actions/rust-cache-restore`; the jobs that
+test against the wheel set up Python, uv and the wheel with `.github/actions/setup-wheel`).
+No CI job saves an entry. GitHub lets a run read the caches of its own ref and of the default
+branch only, and a merge group has a ref of its own, so an entry a pull request or a merge
+group saved could be read by no later run. `.github/workflows/ci-cache.yml` runs on each push
+to `main` that can change a build: it builds what the three jobs build, saves each directory
+under a key unique to the run (`.github/actions/rust-cache-save`) and deletes `main`'s older
+entries for the job, so the repository's cache limit (10 GB) holds one entry a job. The same
+workflow saves the caches the other jobs look up: `ui/dist`, the pnpm store, uv's downloads of
+the test extra, the hook environments, `tla2tools.jar` and the site's npm cache. It runs no
+test. The full tier's release-profile wheel has no entry and is built from nothing, and so is
+every wheel of the release workflow.
 
 ## Reference for test authors
 

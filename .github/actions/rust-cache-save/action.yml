@@ -1,0 +1,54 @@
+name: Save the Rust build directory
+description: >-
+  Prunes incremental session dirs not used for 2 days (which bounds the entry's size), reports
+  the size of ./target in the step summary, saves ./target and the cargo registry under the
+  key rust-cache-restore produced and deletes this ref's older entries for the job, so a
+  repository's cache limit (10 GB) holds one entry a job. Call it with `if: success()` from a
+  job that has `actions: write`.
+
+inputs:
+  key:
+    description: The key to save under (rust-cache-restore's `key` output)
+    required: true
+  prefix:
+    description: What every entry for this job starts with (rust-cache-restore's `prefix` output)
+    required: true
+  token:
+    description: A token that may delete caches, `github.token` in a job with the actions write permission
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Prune stale incremental sessions
+      shell: bash
+      run: |
+        find target -path '*/incremental/*' -mindepth 3 -maxdepth 3 -type d -mtime +2 \
+          -exec rm -rf {} + 2>/dev/null || true
+        echo "target: $(du -sh target | cut -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+    - name: Save the build directory
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          target
+        key: ${{ inputs.key }}
+
+    # Not gating: an entry left behind is evicted by GitHub when the limit is reached.
+    - name: Delete this ref's older entries
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        KEY: ${{ inputs.key }}
+        PREFIX: ${{ inputs.prefix }}
+      run: |
+        gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" --key "$PREFIX" --limit 100 \
+          --json id,key --jq '.[] | select(.key != env.KEY) | .id' > older.txt || true
+        while read -r id; do
+          gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true
+        done < older.txt
+        echo "deleted $(wc -l < older.txt) older entries under $PREFIX"
+        rm -f older.txt

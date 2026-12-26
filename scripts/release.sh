@@ -177,7 +177,7 @@ fi
 
 step "checking the bump"
 (cd "$tree" && scripts/check-version-sync.sh >&2)
-shards="$(sed -n 's/^  PYTHON_SHARDS: *\([0-9]*\).*/\1/p' "$tree/.depot/workflows/ci.yml" | head -1)"
+shards="$(sed -n 's/^  PYTHON_SHARDS: *\([0-9]*\).*/\1/p' "$tree/.github/workflows/ci.yml" | head -1)"
 (cd "$tree" && python3 scripts/ci-shards.py --shards "${shards:-3}" --check 2>&1 | tail -1 >&2)
 (cd "$tree" && python3 scripts/check-changelog.py --base origin/main >&2)
 (cd "$tree" && python3 scripts/changelog-section.py "$version" >/dev/null)

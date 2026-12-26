@@ -4,7 +4,7 @@ on:
   push:
     tags: ["v*"]
   # Dry-run the build jobs (no release/publish: those are gated to tags below)
-  # when this workflow changes, or on demand to pre-warm the build cache.
+  # when this workflow changes, or on demand.
   pull_request:
     paths: [".github/workflows/release.yml", "scripts/smoke-release-package.py", "scripts/wait-pypi-wheel.py", "scripts/changelog-section.py"]
   workflow_dispatch:
@@ -20,8 +20,8 @@ jobs:
   # The web UI is embedded in every wheel's barca binary (crates/barca-server/src/ui.rs embeds
   # ui/dist at compile time) and shipped prebuilt in the sdist so building from source does
   # not need Node. Each build job restores ui/dist from the cache CI's `build` job fills,
-  # keyed on a hash of ui/ (Depot Cache is shared across refs, so a tag finds the entry the
-  # release PR's merge group wrote), or builds it; no job waits on a separate UI build. The
+  # keyed on a hash of ui/ (a tag's run reads main's caches, and .github/workflows/ci-cache.yml
+  # saves that entry on each push to main), or builds it; no job waits on a separate UI build. The
   # UI's own tests ran in CI's full tier on the release PR.
 
   # CHANGELOG.md is the source of release notes: the release body is the version's
@@ -29,7 +29,7 @@ jobs:
   # release and the PyPI upload both need it, so a version without notes publishes nothing.
   # On a pull request or manual run it checks the version in pyproject.toml.
   release-notes:
-    runs-on: depot-ubuntu-24.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -49,29 +49,29 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: depot-ubuntu-24.04
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             maturin-target: x86_64
             name: linux-x86_64
-          - os: depot-ubuntu-24.04-arm
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             maturin-target: aarch64
             name: linux-arm64
-          - os: depot-ubuntu-24.04
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             maturin-target: x86_64-unknown-linux-musl
             name: linux-musl-x86_64
             container: quay.io/pypa/musllinux_1_2_x86_64:latest
             compatibility: musllinux_1_2
             runtime: python:3.13-alpine
-          - os: depot-ubuntu-24.04-arm
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             maturin-target: aarch64-unknown-linux-musl
             name: linux-musl-arm64
             container: quay.io/pypa/musllinux_1_2_aarch64:latest
             compatibility: musllinux_1_2
             runtime: python:3.13-alpine
-          - os: depot-macos-15
+          - os: macos-15
             target: aarch64-apple-darwin
             maturin-target: aarch64
             name: macos-arm64
@@ -106,20 +106,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # On Depot runners the GitHub Actions cache API is backed by Depot Cache,
-      # which is not isolated per ref -- so a tag build can restore the cache
-      # saved by the previous tag (GitHub's own cache cannot: each tag is a new
-      # ref). No sccache: maturin-action's `sccache: true` exports
-      # RUSTC_WRAPPER=sccache for the whole job, which breaks this step's
-      # post-run `cargo metadata` on the host (sccache is only installed in the
-      # manylinux container) so it saved an empty cache, and sccache's own
-      # GitHub-cache writes failed on every compile anyway.
-      # rust-cache never re-saves on an exact-key hit, so a bad entry sticks
-      # until the key changes. Bump the `v2` below if a cache ever needs busting
-      # (v1 held an empty Linux cache from the sccache breakage above).
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-v2-${{ matrix.target }}
+      # No build cache: each tag is a new ref, and a run reads only the caches of its own
+      # ref and of the default branch, so an entry one release saved the next could not
+      # read. Every release builds from nothing. No sccache either: maturin-action's
+      # `sccache: true` exports RUSTC_WRAPPER=sccache for the whole job, and sccache is
+      # only installed in the manylinux container.
 
       - uses: actions/setup-python@v7
         with:
@@ -176,7 +167,7 @@ jobs:
           path: barca-${{ matrix.name }}.tar.gz
 
   build-sdist:
-    runs-on: depot-ubuntu-24.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -217,7 +208,7 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [release-notes, build-wheels, build-sdist]
-    runs-on: depot-ubuntu-24.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write   # create the GitHub Release and upload its assets
@@ -244,7 +235,7 @@ jobs:
   publish-pypi:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [release-notes, build-wheels, build-sdist]
-    runs-on: depot-ubuntu-24.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     # The upload uses the PYPI_API_TOKEN secret, so it needs no GitHub permission of its own
     # (trusted publishing would need `id-token: write` here). PEP 740 attestations need
@@ -278,7 +269,7 @@ jobs:
   wait-pypi:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: publish-pypi
-    runs-on: depot-ubuntu-24.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -300,10 +291,10 @@ jobs:
       fail-fast: false
       matrix:
         architecture:
-          - runner: depot-ubuntu-24.04
+          - runner: ubuntu-24.04
             machine: x86_64
             name: x86_64
-          - runner: depot-ubuntu-24.04-arm
+          - runner: ubuntu-24.04-arm
             machine: aarch64
             name: arm64
         libc:

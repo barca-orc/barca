@@ -1,0 +1,248 @@
+name: CI cache
+
+# Saves the caches CI restores (.github/workflows/ci.yml). GitHub lets a run read the caches
+# of its own ref and of the default branch only, and a merge group's ref is its own
+# (gh-readonly-queue/main/...), so what a pull request or a merge group saves no later run
+# can read. This runs on each push to main that can change a build, builds what CI's jobs
+# build and saves each cache under the key they look up. It tests nothing and gates nothing:
+# the merge queue tested the commit before main moved to it.
+#
+# - clippy, tests, wheel: the Rust build directories (.github/actions/rust-cache-save writes a
+#   new entry and deletes main's older ones for the job). The full tier's release-profile
+#   wheel has no entry: a release builds it from nothing.
+# - wheel: also ui/dist and the pnpm store, which release.yml's build jobs restore too.
+# - python: uv's downloads of the test extra.
+# - tools: the hook environments of prek.toml, tla2tools.jar and the site's npm cache.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "ui/**"
+      - "site/package-lock.json"
+      - "python/barca/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "prek.toml"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/ci-cache.yml"
+      - ".github/actions/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to main supersedes the older run: only main's latest entries are restored.
+concurrency:
+  group: ci-cache
+  cancel-in-progress: true
+
+env:
+  CARGO_TARGET_DIR: target
+  CARGO_INCREMENTAL: 1
+
+jobs:
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write   # delete main's older cache entries
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        id: toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Restore the build directory
+        id: rust-cache
+        uses: ./.github/actions/rust-cache-restore
+        with:
+          name: clippy
+          toolchain: ${{ steps.toolchain.outputs.cachekey }}
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Save the build directory
+        uses: ./.github/actions/rust-cache-save
+        with:
+          key: ${{ steps.rust-cache.outputs.key }}
+          prefix: ${{ steps.rust-cache.outputs.prefix }}
+          token: ${{ github.token }}
+
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write   # delete main's older cache entries
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        id: toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Restore the build directory
+        id: rust-cache
+        uses: ./.github/actions/rust-cache-restore
+        with:
+          name: tests
+          toolchain: ${{ steps.toolchain.outputs.cachekey }}
+
+      - name: Build the test binaries
+        run: cargo nextest run --workspace --no-run
+
+      - name: Save the build directory
+        uses: ./.github/actions/rust-cache-save
+        with:
+          key: ${{ steps.rust-cache.outputs.key }}
+          prefix: ${{ steps.rust-cache.outputs.prefix }}
+          token: ${{ github.token }}
+
+  wheel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: write   # delete main's older cache entries
+    steps:
+      - uses: actions/checkout@v7
+
+      # The same steps as ci.yml's `build` job, so the same keys.
+      - name: Restore the web UI build
+        id: ui-dist
+        uses: actions/cache@v6
+        with:
+          path: ui/dist
+          key: ui-dist-v1-${{ hashFiles('ui/**') }}
+
+      - if: steps.ui-dist.outputs.cache-hit != 'true'
+        uses: pnpm/action-setup@v6
+        with:
+          package_json_file: ui/package.json
+
+      - if: steps.ui-dist.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Build the web UI
+        if: steps.ui-dist.outputs.cache-hit != 'true'
+        run: |
+          pnpm --dir ui install --frozen-lockfile
+          pnpm --dir ui build
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install Rust
+        id: toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore the build directory
+        id: rust-cache
+        uses: ./.github/actions/rust-cache-restore
+        with:
+          name: wheel-fast
+          toolchain: ${{ steps.toolchain.outputs.cachekey }}
+
+      - name: Build the barca wheel
+        run: |
+          mkdir -p dist-wheel
+          uvx maturin build --profile fast --out dist-wheel
+
+      - name: Upload the wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: barca-wheel
+          path: dist-wheel/*.whl
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Save the build directory
+        uses: ./.github/actions/rust-cache-save
+        with:
+          key: ${{ steps.rust-cache.outputs.key }}
+          prefix: ${{ steps.rust-cache.outputs.prefix }}
+          token: ${{ github.token }}
+
+  python:
+    # setup-uv saves its cache when the job ends, under the key ci.yml's `python` and
+    # `integration` jobs look up (the runner, the Python and uv versions, pyproject.toml).
+    needs: [wheel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Python and uv, download the wheel
+        uses: ./.github/actions/setup-wheel
+        with:
+          uv-cache: true
+          install: false
+
+      - name: Install barca and test extras
+        run: uv pip install --system "$(ls dist-wheel/*.whl)[test]"
+
+  tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Restore the hook environments
+        id: prek
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/prek
+          key: prek-v1-${{ runner.os }}-${{ hashFiles('prek.toml') }}
+
+      - name: Install the hook environments
+        if: steps.prek.outputs.cache-hit != 'true'
+        run: uvx prek install-hooks
+
+      - name: Restore tla2tools.jar
+        id: tla2tools
+        uses: actions/cache@v6
+        with:
+          path: .spec-check/tla2tools.jar
+          key: tla2tools-v1.7.4
+
+      - name: Download tla2tools.jar
+        if: steps.tla2tools.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .spec-check
+          curl --retry 3 --max-time 60 -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o .spec-check/tla2tools.jar
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Download the site's packages
+        working-directory: site
+        run: npm ci

@@ -52,7 +52,7 @@ def test_ci_declares_every_emulator_it_starts():
     """CI must set the three variables where it starts the emulators, or its skips stay silent."""
     from pathlib import Path
 
-    workflow = Path(__file__).resolve().parents[2] / ".depot" / "workflows" / "ci.yml"
+    workflow = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
     if not workflow.exists():
         pytest.skip("not a source checkout")
     text = workflow.read_text()
