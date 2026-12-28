@@ -165,6 +165,10 @@ Cached-only get (#1085) is implemented under [execution](behavior/execution.md#c
 with the approved decision and original proposal retained in PR #1086 history. [Engineering notes](../docs/engineering/README.md) retain rationale and one empirical
 investigation; completed implementation plans were deleted and remain in linked PR history.
 They are not current contract owners.
+[Request inputs](proposals/request-inputs.md) proposes running a slice of the graph on a
+server with a value the caller supplies in place of an asset (a pin that lasts one request,
+kept out of the ledger and the store) and a front place in the run queue (#1434). Unapproved
+and unimplemented.
 
 ## Maintaining a specification
 

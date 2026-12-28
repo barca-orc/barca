@@ -8,6 +8,13 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Documentation
+
+- **A proposal for request inputs (#1434).** `specs/proposals/request-inputs.md` is an
+  unapproved draft: a server runs a slice of the graph with a value the caller supplies in
+  place of an asset (`given`, a pin that lasts one request, kept out of the ledger and the
+  store), and a request may ask for the front of the run queue. Nothing in it is implemented.
+
 ## 0.64.2 (2026-12-25)
 
 ### Features
