@@ -1787,6 +1787,16 @@ async fn a_run_queued_last_matches_contract() {
             .contains("queue_first = true"),
         "{refused}"
     );
+    // A dry run for a place the server refuses is refused too, not predicted.
+    let (status, refused) = checked_json(
+        &router,
+        "POST",
+        "/runs",
+        "/runs",
+        json!({"command": "get", "targets": ["first"], "queue": "first", "dry_run": true}),
+    )
+    .await;
+    assert_eq!(status, 403, "{refused}");
     let queue = checked(&router, "GET", "/queue", "/queue", 200).await;
     assert_eq!(queue["queued"].as_array().unwrap().len(), 2, "{queue}");
     checked(&router, "POST", "/queue/resume", "/queue/resume", 200).await;

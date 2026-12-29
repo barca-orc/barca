@@ -94,11 +94,12 @@ async fn create_run(
     }
     let partition = partition_of(&request)?;
     batch_of(&request)?;
+    // Before the dry run: a prediction for a place the real request would be refused is no use.
+    crate::guards::refuse_queue_place(&state.config, request.queue)?;
     if request.dry_run {
         return dry_run(&state, &request, &files).await;
     }
     refuse_if_read_only(&state.config)?;
-    crate::guards::refuse_queue_place(&state.config, request.queue)?;
     let verb = request.command.as_str();
     let mut nodes = Vec::new();
     for target in &request.targets {
