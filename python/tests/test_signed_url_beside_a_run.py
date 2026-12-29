@@ -13,6 +13,7 @@ upload any transfer helper starts is one line of `<dir>/put.pids`, so the tests 
 
 import json
 import os
+import re
 import signal
 import sqlite3
 import time
@@ -123,7 +124,12 @@ def _url_behind_a_backlog(project: Path, env: dict, tmp_path: Path):
     """A `get archive total` whose every upload takes 2 s has computed `total` behind the
     keys of `archive`; `get total -o url` is run beside it. Returns the link command's
     stdout and stderr, the id of the run, how many of the run's uploads were left when the
-    link command ended, and how many uploads were started."""
+    link command stopped waiting for it, and how many uploads were started.
+
+    What was left is the last count the link command printed while it waited ("which has 192
+    left to upload"), or what was pending when it ended if that is more. The command backs
+    the metadata DB up after the wait, which took 2 s on a 4-CPU runner: by its end the run
+    had uploaded everything, though the wait was over with 192 left."""
     puts = tmp_path / "puts"
     err = tmp_path / "run.err"
     url_err = tmp_path / "url.err"
@@ -153,7 +159,8 @@ def _url_behind_a_backlog(project: Path, env: dict, tmp_path: Path):
     # It ran no step and uploaded nothing: the object is the run's.
     assert "uploading 1 pending result" not in said, said
     assert said.count("computing total") == 0, said
-    return out, said, holder, len(left), _uploads_started(puts)
+    reported = [int(n) for n in re.findall(r"which has (\d+) left to upload", said)]
+    return out, said, holder, max([len(left), *reported[-1:]]), _uploads_started(puts)
 
 
 def _assert_one_link_to_the_stored_object(out: str, store: dict) -> None:
@@ -176,10 +183,11 @@ def test_get_o_url_of_a_step_the_holding_run_computed_does_not_wait_for_its_back
     out, said, _, left, started = _url_behind_a_backlog(project, store, tmp_path)
     _assert_one_link_to_the_stored_object(out, store)
     # 64 small uploads go at once, each 2 s: the backlog alone is 10 s of uploads.
-    # Without the fix none is left, which is what this tells apart: a quiet machine prints
-    # the link with 191 left, a 4-CPU runner beside a shard's other workers with 128, 55
-    # and 37 (the v0.65.0 release PR).
-    assert left > 0, f"the link came with {left} of the run's uploads left\n{said}"
+    # Without the fix the wait lasts to the run's last wave of 64 (and `total`); with it the
+    # wait ends a wave or two in, with 193 or 129 left. (Any left, should no count be printed.)
+    assert left >= (100 if "left to upload" in said else 1), (
+        f"the link came with {left} of the run's uploads left\n{said}"
+    )
     assert started == BACKLOG + 1
     assert _pending(project) == {}
 
@@ -190,10 +198,11 @@ def test_get_o_url_with_a_server_beside_the_run_that_computes_its_target(project
     and the run is recorded on the server once, by the run itself."""
     out, said, holder, left, started = _url_behind_a_backlog(project, served, tmp_path)
     _assert_one_link_to_the_stored_object(out, served)
-    # Without the fix none is left, which is what this tells apart: a quiet machine prints
-    # the link with 191 left, a 4-CPU runner beside a shard's other workers with 128, 55
-    # and 37 (the v0.65.0 release PR).
-    assert left > 0, f"the link came with {left} of the run's uploads left\n{said}"
+    # Without the fix the wait lasts to the run's last wave of 64 (and `total`); with it the
+    # wait ends a wave or two in, with 193 or 129 left. (Any left, should no count be printed.)
+    assert left >= (100 if "left to upload" in said else 1), (
+        f"the link came with {left} of the run's uploads left\n{said}"
+    )
     assert started == BACKLOG + 1
     assert _pending(project) == {}
     assert "no longer waiting for" not in said, said
