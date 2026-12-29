@@ -25,6 +25,8 @@ pub struct ServeHost {
     /// The run's id, once one of its workers reported a shared step: what it reported and
     /// did not record is released when the run is over.
     reported_as: std::sync::Mutex<Option<String>>,
+    /// Whether the run shares asset steps with the server's other runs ([`Self::alone`]).
+    shares: bool,
 }
 
 impl ServeHost {
@@ -42,7 +44,18 @@ impl ServeHost {
             origin,
             stop_starting: None,
             reported_as: std::sync::Mutex::new(None),
+            shares: true,
         }
+    }
+
+    /// The run shares no asset step: it computes every step itself, waits for no other run's
+    /// and hands none of its own to another run. For an evaluation, whose steps are recorded
+    /// in a scratch state of their own and not in the server's metadata database, where a
+    /// run that took one as a cache hit would look for its row. It still waits for the
+    /// server's shared capacity.
+    pub fn alone(mut self) -> Self {
+        self.shares = false;
+        self
     }
 
     /// The run starts no new step once `flag` is set ([`RunHost::starts_steps`]); the steps it
@@ -70,7 +83,10 @@ impl Drop for ServeHost {
 
 impl RunHost for ServeHost {
     fn set_executing(&self, run_id: &str, nodes: std::collections::HashMap<String, usize>) {
-        self.steps.set_executing(run_id, nodes);
+        // A run that shares no step is not shown computing the server's nodes either.
+        if self.shares {
+            self.steps.set_executing(run_id, nodes);
+        }
     }
     fn server_owned(&self) -> bool {
         true
@@ -130,7 +146,7 @@ impl RunHost for ServeHost {
         }
     }
     fn shares_steps(&self) -> bool {
-        true
+        self.shares
     }
     fn claim_step(&self, run_id: &str, key: &StepKey) -> StepClaim {
         match self.steps.claim(run_id, key, self.started) {

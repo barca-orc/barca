@@ -18,10 +18,17 @@ use std::path::{Path, PathBuf};
 
 /// The most bytes one given value may be.
 pub const MAX_GIVEN_BYTES: usize = 16 * 1024 * 1024;
-/// The scratch state is emptied once it is this old...
+/// A generation of the scratch state takes no new evaluation once it is this old...
 const SCRATCH_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
-/// ...or holds this much.
+/// ...or holds this much ([`Scratch`]).
 const SCRATCH_MAX_BYTES: u64 = 1 << 30;
+/// How long an evaluation may take when its request does not say (`timeout_seconds`,
+/// `--timeout`), in seconds.
+pub const DEFAULT_TIMEOUT_SECS: f64 = 60.0;
+/// The longest `timeout_seconds` a request may ask for: a day.
+pub const MAX_TIMEOUT_SECS: f64 = 86_400.0;
+/// The most bytes the body of `POST /evaluate` may be.
+pub const MAX_REQUEST_BYTES: usize = 4 * MAX_GIVEN_BYTES;
 
 /// A value supplied for a node.
 #[derive(Debug, Clone, PartialEq)]
@@ -307,9 +314,18 @@ fn given_run_hash(format: &str, bytes: &[u8]) -> String {
     crate::hash::sha256_hex(&tagged)
 }
 
-/// The scratch state of an environment's evaluations, `evaluate/` beside its metadata
-/// database: a metadata database and artifacts of its own, and the given values. While this
-/// lives the directory is not emptied.
+/// The scratch state of an environment's evaluations, under `evaluate/` beside its metadata
+/// database: a *generation* directory (`evaluate/g<unix seconds>/`) with a metadata database
+/// and artifacts of its own, and the given values. While this lives its generation is not
+/// deleted.
+///
+/// The scratch is bounded by generations, not by one reset of the whole: an evaluation uses
+/// the newest generation while that is younger than an hour and smaller than 1 GiB, and starts
+/// a new one otherwise. A generation no evaluation holds any more (in this process or another)
+/// is deleted by the next evaluation that opens the scratch, so under a steady stream of
+/// overlapping evaluations the old generation still empties and goes. What is kept is at most
+/// the current generation (1 GiB plus what the evaluations under way add) and the generations
+/// evaluations that started before it are still using.
 pub struct Scratch {
     /// The configuration an evaluation runs with: this state, no store, no ledger, no backup.
     pub cfg: crate::config::ResolvedConfig,
@@ -317,55 +333,154 @@ pub struct Scratch {
     _lock: std::fs::File,
 }
 
+/// The generations under `root`, oldest first: when each began (unix seconds, its name) and
+/// its directory.
+fn generations(root: &Path) -> Vec<(u64, PathBuf)> {
+    let mut found: Vec<(u64, PathBuf)> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let born = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix('g')?
+                .parse()
+                .ok()?;
+            Some((born, entry.path()))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Whether `file` is still the file at `path`: a generation deleted while this process waited
+/// for its lock leaves a lock on a file no path names.
+fn still_at(file: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), std::fs::metadata(path)) {
+            (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        path.is_file()
+    }
+}
+
+/// Delete the generation at `dir` when no evaluation holds it. Its database's kept connection
+/// (this process may have one) is closed first; no other connection is.
+fn retire(dir: &Path) {
+    let lock = match std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("lock"))
+    {
+        Ok(lock) => lock,
+        // Half deleted before (the lock goes with the rest): nothing holds it.
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    crate::db::close_connection(&dir.join("metadata.db").display().to_string());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 impl Scratch {
-    /// Open (and create) the scratch state of `cfg`'s environment. When no other evaluation
-    /// is using it and it is older than an hour or larger than 1 GiB, it is emptied first.
+    /// Open the scratch state of `cfg`'s environment: its current generation, or a new one
+    /// when that is an hour old or holds 1 GiB. The generations nothing holds are deleted.
     pub fn open(cfg: &crate::config::ResolvedConfig) -> Result<Self, BarcaError> {
         let root = Path::new(&cfg.db_path)
             .parent()
             .unwrap_or(Path::new("."))
             .join("evaluate");
+        Self::open_at(cfg, &root, SCRATCH_MAX_AGE, SCRATCH_MAX_BYTES)
+    }
+
+    fn open_at(
+        cfg: &crate::config::ResolvedConfig,
+        root: &Path,
+        max_age: std::time::Duration,
+        max_bytes: u64,
+    ) -> Result<Self, BarcaError> {
         let failed = |e: std::io::Error| {
             BarcaError::Io(std::io::Error::new(
                 e.kind(),
                 format!("the evaluation scratch directory {}: {e}", root.display()),
             ))
         };
-        std::fs::create_dir_all(&root).map_err(failed)?;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(root.join("lock"))
-            .map_err(failed)?;
-        // Exclusive only when no evaluation, of this process or another, is under way: each
-        // holds the lock shared until it has read its results.
-        if lock.try_lock().is_ok() {
-            sweep(&root).map_err(failed)?;
-            lock.unlock().map_err(failed)?;
+        std::fs::create_dir_all(root).map_err(failed)?;
+        // A generation chosen here can be deleted by another evaluation before its lock is
+        // held (it turned an hour old in between): then choose again.
+        for _ in 0..16 {
+            let now = barca_model::time::now_secs_f64() as u64;
+            let found = generations(root);
+            let current = found.last().filter(|(born, dir)| {
+                now.saturating_sub(*born) <= max_age.as_secs() && !dir.join("full").exists()
+            });
+            let current = match current {
+                Some((_, dir)) if dir_bytes(dir) > max_bytes => {
+                    // Said once, so the next evaluation does not measure it again.
+                    let _ = std::fs::write(dir.join("full"), b"");
+                    None
+                }
+                other => other,
+            };
+            let dir = match current {
+                Some((_, dir)) => dir.clone(),
+                None => {
+                    let born = found.last().map_or(now, |(last, _)| now.max(last + 1));
+                    root.join(format!("g{born}"))
+                }
+            };
+            std::fs::create_dir_all(&dir).map_err(failed)?;
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(dir.join("lock"))
+                .map_err(failed)?;
+            lock.lock_shared().map_err(failed)?;
+            if !still_at(&lock, &dir.join("lock")) {
+                continue;
+            }
+            for (_, other) in found.iter().filter(|(_, other)| *other != dir) {
+                retire(other);
+            }
+            let artifacts = dir.join("artifacts");
+            let given = dir.join("given");
+            std::fs::create_dir_all(&artifacts).map_err(failed)?;
+            std::fs::create_dir_all(&given).map_err(failed)?;
+            let mut scratch = cfg.clone();
+            scratch.db_path = dir.join("metadata.db").display().to_string();
+            scratch.artifact_root = artifacts.display().to_string();
+            scratch.local_artifact_dir = scratch.artifact_root.clone();
+            scratch.ledger = None;
+            scratch.backup_uri = None;
+            scratch.check_store = false;
+            scratch.returned_uploads_only = false;
+            // The size check after a run measures and evicts the project's `.barca/`: an
+            // evaluation changes nothing there. The scratch is bounded here instead.
+            scratch.cache_max_size = barca_model::cache_size::MaxSize::Off;
+            scratch.cache_pack_small = false;
+            return Ok(Self {
+                cfg: scratch,
+                given,
+                _lock: lock,
+            });
         }
-        lock.lock_shared().map_err(failed)?;
-        let artifacts = root.join("artifacts");
-        let given = root.join("given");
-        std::fs::create_dir_all(&artifacts).map_err(failed)?;
-        std::fs::create_dir_all(&given).map_err(failed)?;
-        let mut scratch = cfg.clone();
-        scratch.db_path = root.join("metadata.db").display().to_string();
-        scratch.artifact_root = artifacts.display().to_string();
-        scratch.local_artifact_dir = scratch.artifact_root.clone();
-        scratch.ledger = None;
-        scratch.backup_uri = None;
-        scratch.check_store = false;
-        scratch.returned_uploads_only = false;
-        // The size check after a run measures and evicts the project's `.barca/`: an
-        // evaluation changes nothing there. The scratch is bounded here instead.
-        scratch.cache_max_size = barca_model::cache_size::MaxSize::Off;
-        scratch.cache_pack_small = false;
-        Ok(Self {
-            cfg: scratch,
-            given,
-            _lock: lock,
-        })
+        Err(BarcaError::Other(format!(
+            "the evaluation scratch directory {} kept being emptied by other evaluations; \
+             run the evaluation again",
+            root.display()
+        )))
     }
 }
 
@@ -381,37 +496,6 @@ fn dir_bytes(dir: &Path) -> u64 {
             Err(_) => 0,
         })
         .sum()
-}
-
-/// Empty the scratch at `root` when it is too old or too large. The caller holds its lock
-/// exclusively. Everything goes at once, the database with the artifacts it names, so no
-/// recorded result is left without its file.
-fn sweep(root: &Path) -> std::io::Result<()> {
-    let since = root.join("since");
-    let old = std::fs::metadata(&since)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|at| at.elapsed().ok())
-        .is_some_and(|age| age > SCRATCH_MAX_AGE);
-    if old || dir_bytes(root) > SCRATCH_MAX_BYTES {
-        // A long-lived process may keep a connection to the scratch database.
-        crate::db::close_connections();
-        for entry in std::fs::read_dir(root)?.flatten() {
-            if entry.file_name() == "lock" {
-                continue;
-            }
-            let path = entry.path();
-            if path.is_dir() {
-                std::fs::remove_dir_all(&path)?;
-            } else {
-                std::fs::remove_file(&path)?;
-            }
-        }
-    }
-    if !since.exists() {
-        std::fs::write(&since, b"")?;
-    }
-    Ok(())
 }
 
 /// The project's recorded results, read in place: nothing is written to them.
@@ -695,6 +779,283 @@ pub struct Evaluation {
     pub failure: Option<BarcaError>,
 }
 
+/// The body of `POST /evaluate` (experimental).
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluateRequest {
+    /// The assets to return, named as `get` targets are. At least one.
+    pub targets: Vec<String>,
+    /// The value of each given node, by its name: a JSON value for a node that writes json, a
+    /// list of row objects for a node that writes a table. At least one.
+    pub given: serde_json::Map<String, serde_json::Value>,
+    /// The deployed files to read (`[]`: all of them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Where the evaluation joins the run queue: `next` (the default) or `first`.
+    #[serde(default, skip_serializing_if = "crate::outcome::QueuePlace::is_next")]
+    pub queue: crate::outcome::QueuePlace,
+    /// How long the evaluation may take from when it is accepted, in seconds
+    /// ([`DEFAULT_TIMEOUT_SECS`] when absent): past it, it is cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<f64>,
+    /// Hold the request until the evaluation has ended (the default), or answer `202` at once.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub wait: bool,
+    /// Why, in one line, as `reason` of `POST /runs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(value: &bool) -> bool {
+    *value
+}
+
+impl EvaluateRequest {
+    /// `timeout_seconds`, checked: more than 0 and at most [`MAX_TIMEOUT_SECS`].
+    pub fn timeout(&self) -> Result<std::time::Duration, String> {
+        timeout_of(self.timeout_seconds, "`timeout_seconds`")
+    }
+
+    /// The given values as [`Given`]s.
+    pub fn given(&self) -> Vec<Given> {
+        self.given
+            .iter()
+            .map(|(node, value)| Given {
+                node: node.clone(),
+                value: Supplied::Json(value.clone()),
+            })
+            .collect()
+    }
+}
+
+/// A timeout in seconds as given by `what` (`--timeout`, `timeout_seconds`), or the default.
+pub fn timeout_of(seconds: Option<f64>, what: &str) -> Result<std::time::Duration, String> {
+    let seconds = seconds.unwrap_or(DEFAULT_TIMEOUT_SECS);
+    if !(seconds.is_finite() && seconds > 0.0 && seconds <= MAX_TIMEOUT_SECS) {
+        return Err(format!(
+            "{what} must be more than 0 and at most {MAX_TIMEOUT_SECS} seconds, not {seconds}"
+        ));
+    }
+    Ok(std::time::Duration::from_secs_f64(seconds))
+}
+
+/// The error of an evaluation stopped at its timeout: an infrastructure failure (exit 3), as
+/// a run stopped at a server's run timeout is.
+pub fn timed_out(limit: std::time::Duration, what: &str) -> BarcaError {
+    BarcaError::Other(format!(
+        "the evaluation timed out after {}s ({what}) and was cancelled\nGive it longer with \
+         {what}, or see why it waits: a step that takes long, or a server whose run slots or \
+         capacity are taken.",
+        limit.as_secs_f64()
+    ))
+}
+
+/// What is wrong with `[server] given`, entry by entry, against the loaded graph: an entry
+/// that names no node or several, a node that is not an unpartitioned asset, or one whose
+/// declared format cannot be given. Reported under `load_errors` of `GET /health`; the server
+/// keeps running, and an evaluation that gives such a node is refused when it is asked.
+pub fn given_setting_errors(dag: &Dag, given: &[String]) -> Vec<crate::load::LoadError> {
+    let mut errors = Vec::new();
+    for name in given {
+        let (why, affected) = match crate::targets::find_target_id(dag, name) {
+            Err(e) => (
+                e.to_string().lines().next().unwrap_or_default().to_string(),
+                Vec::new(),
+            ),
+            Ok(id) => {
+                let node = dag.get_node(&id).expect("resolved node exists");
+                let why =
+                    if node.kind() != crate::NodeKind::Asset || !node.decl.partitions.is_empty() {
+                        Some("only an unpartitioned asset can be given a value".to_string())
+                    } else {
+                        node.decl
+                            .artifact_serializer
+                            .and_then(|kind| declared_format(&id, kind).err())
+                            .map(|e| {
+                                let text = e.to_string();
+                                let line = text.lines().next().unwrap_or_default();
+                                line.split_once("cannot be given: ")
+                                    .map_or(line, |(_, why)| why)
+                                    .to_string()
+                            })
+                    };
+                match why {
+                    Some(why) => (why, vec![id]),
+                    None => continue,
+                }
+            }
+        };
+        errors.push(crate::load::LoadError {
+            file: "barca.toml".into(),
+            error: format!("[server] given: '{name}' cannot be given: {why}"),
+            affected_nodes: affected,
+        });
+    }
+    errors
+}
+
+/// Whether `[server] given` (`setting`) lists the node a request names `name`: the same node,
+/// however either spells it.
+pub fn given_allowed(dag: &Dag, setting: &[String], name: &str) -> bool {
+    if setting.iter().any(|listed| listed == name) {
+        return true;
+    }
+    let Ok(id) = crate::targets::find_target_id(dag, name) else {
+        return false;
+    };
+    setting
+        .iter()
+        .any(|listed| crate::targets::find_target_id(dag, listed).is_ok_and(|l| l == id))
+}
+
+impl Evaluation {
+    /// The evaluation as a run's [`crate::outcome::Outcome`]: its JSON, with the error
+    /// envelope of its first failed target as the last key when a step failed (taken out of
+    /// `self`).
+    pub fn outcome(&mut self, ctx: &crate::envelope::Context) -> crate::outcome::Outcome {
+        let mut text = serde_json::to_string(&*self).expect("an evaluation is JSON");
+        if let Some(error) = self.failure.take() {
+            text.pop();
+            text.push_str(",\"envelope\":");
+            text.push_str(
+                &crate::outcome::envelope_of(error, ctx)
+                    .to_json()
+                    .to_string(),
+            );
+            text.push('}');
+        }
+        crate::outcome::Outcome::from_text(text).expect("a status is in it")
+    }
+}
+
+/// Compact JSON `text` laid out as `serde_json::to_string_pretty` lays a value out, with the
+/// keys of every object in the order written: a parsed value would list the targets by
+/// name. `text` must be valid JSON without insignificant whitespace (what a server answers).
+pub fn pretty_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut depth = 0usize;
+    let mut chars = text.chars().peekable();
+    let indent = |out: &mut String, depth: usize| {
+        out.push('\n');
+        out.extend(std::iter::repeat_n("  ", depth));
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                out.push(c);
+                while let Some(c) = chars.next() {
+                    out.push(c);
+                    match c {
+                        '\\' => out.extend(chars.next()),
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '{' | '[' => {
+                out.push(c);
+                match chars.peek() {
+                    Some('}' | ']') => out.extend(chars.next()),
+                    _ => {
+                        depth += 1;
+                        indent(&mut out, depth);
+                    }
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                indent(&mut out, depth);
+                out.push(c);
+            }
+            ',' => {
+                out.push(c);
+                indent(&mut out, depth);
+            }
+            ':' => out.push_str(": "),
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The entries of the JSON object `text`, each as it is written, in the order written: a
+/// parsed value would list the targets by name, not in the order they were asked for.
+fn entries(text: &str) -> Option<Vec<(String, Box<serde_json::value::RawValue>)>> {
+    struct Entries(Vec<(String, Box<serde_json::value::RawValue>)>);
+    impl<'de> serde::Deserialize<'de> for Entries {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Entries;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Entries, A::Error> {
+                    let mut entries = Vec::new();
+                    while let Some(entry) = map.next_entry()? {
+                        entries.push(entry);
+                    }
+                    Ok(Entries(entries))
+                }
+            }
+            deserializer.deserialize_map(Visitor)
+        }
+    }
+    serde_json::from_str::<Entries>(text).ok().map(|e| e.0)
+}
+
+/// The targets of an evaluation's JSON `text`, in the order it lists them.
+pub fn target_names(text: &str) -> Vec<String> {
+    entries(text)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|(key, _)| key == "targets")
+        .and_then(|(_, targets)| entries(targets.get()))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// `entries` as a JSON object again, without the key `without`.
+fn object_without(entries: &[(String, Box<serde_json::value::RawValue>)], without: &str) -> String {
+    let kept: Vec<String> = entries
+        .iter()
+        .filter(|(key, _)| key != without)
+        .map(|(key, value)| format!("{}:{}", serde_json::Value::from(key.as_str()), value.get()))
+        .collect();
+    format!("{{{}}}", kept.join(","))
+}
+
+/// An evaluation's outcome as it is recorded: without the values it returned.
+pub fn recorded_outcome(outcome: &crate::outcome::Outcome) -> crate::outcome::Outcome {
+    match entries(outcome.text()) {
+        Some(entries) if entries.iter().any(|(key, _)| key == "values") => {
+            crate::outcome::Outcome::from_text(object_without(&entries, "values"))
+                .unwrap_or_else(|_| outcome.clone())
+        }
+        _ => outcome.clone(),
+    }
+}
+
+/// What `POST /evaluate` answers `200` with, from the outcome of an evaluation that ran: the
+/// evaluation's JSON text (without the envelope), `values` and `targets` in the order the
+/// targets were asked for. `None` for an outcome that is only an error (a refusal found when
+/// it started, a cancel, a timeout).
+pub fn answer_of(outcome: &crate::outcome::Outcome) -> Option<String> {
+    let entries = entries(outcome.text())?;
+    let has = |name: &str| entries.iter().any(|(key, _)| key == name);
+    (has("targets") && has("values")).then(|| object_without(&entries, "envelope"))
+}
+
 /// What a request asks.
 pub struct Request<'a> {
     /// The assets to return, named as `get` targets are.
@@ -761,7 +1122,14 @@ pub async fn evaluate(
             known.insert(id.as_str(), format);
         }
     }
+    // From before the inputs are looked up until the values are read, an eviction in this
+    // process (a server's `POST /gc`, the size check after another run) leaves the recorded
+    // results this evaluation reads where they are: the run takes its own hold only when it
+    // starts, and a run in the scratch state names no result of the project.
+    let hold = barca_store::gc::pin("evaluation");
     let mut seeds = boundary_seeds(cfg, &recorded, &checked.boundary).await?;
+    hold.run_hashes(seeds.iter().map(|seed| &seed.run_hash));
+    hold.nodes(seeds.iter().map(|seed| seed.node_id.clone()));
     // Its reader and view close before the run: the project's database is not held meanwhile.
     drop(recorded);
     let scratch = Scratch::open(cfg)?;
@@ -778,6 +1146,27 @@ pub async fn evaluate(
         );
     }
     let mut options = run.options;
+    // What a seeded node's missing file is reported as (a file removed while the run read it).
+    let lost: Vec<(String, BarcaError)> = seeds
+        .iter()
+        .map(|seed| {
+            let name = short_name(&seed.node_id);
+            let said = barca_decide::freshness::pin_lost(&seed.node_id);
+            let means = match seed.kind {
+                Seeded::Given => format!(
+                    "the value given for '{name}' is no longer in the evaluation's scratch \
+                     directory: it was removed while the evaluation ran\nRun the evaluation \
+                     again."
+                ),
+                Seeded::Recorded => format!(
+                    "'{name}', an input read as the pipeline recorded it, lost its artifact \
+                     while the evaluation ran\nBring it back and evaluate again: barca get \
+                     {name}"
+                ),
+            };
+            (said, usage(means))
+        })
+        .collect();
     options.given = seeds;
     let result = barca_run::commands::evaluate(
         crate::commands::FRONTEND,
@@ -793,7 +1182,15 @@ pub async fn evaluate(
             options,
         },
     )
-    .await?;
+    .await
+    .map_err(|e| match e {
+        // Written for `barca pin`: it tells the user to unpin a node nobody pinned.
+        BarcaError::Usage(said) => match lost.into_iter().find(|(pinned, _)| *pinned == said) {
+            Some((_, means)) => means,
+            None => BarcaError::Usage(said),
+        },
+        other => other,
+    })?;
     let returned: Vec<(&str, &OutputRef)> = result
         .targets
         .iter()
@@ -813,6 +1210,7 @@ pub async fn evaluate(
             })?,
         ));
     }
+    drop(hold);
     let failure = crate::results::first_multi_failure(&result);
     Ok(Evaluation {
         status: if failure.is_some() {

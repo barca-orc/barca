@@ -183,7 +183,7 @@ def _refused(project, *args):
     assert out is None, r.stdout
     envelope = json.loads(r.stderr.strip().splitlines()[-1])
     assert envelope["kind"] == "usage", envelope
-    assert not (project / ".barca" / "evaluate" / "metadata.db").exists(), "nothing may run"
+    assert not list((project / ".barca").glob("evaluate/*/metadata.db")), "nothing may run"
     return envelope["error"] + "\n" + (envelope.get("remediation") or "")
 
 
@@ -303,7 +303,7 @@ def test_the_projects_own_state_is_untouched(project):
     assert _get(project, "validated") == real
     assert _calls(project, "normalised") == calls
     # What the evaluation kept is in its scratch directory.
-    scratch = project / ".barca" / "evaluate"
+    (scratch,) = (project / ".barca" / "evaluate").iterdir()
     assert (scratch / "metadata.db").is_file()
     assert any((scratch / "given").iterdir()) and any((scratch / "artifacts").iterdir())
 

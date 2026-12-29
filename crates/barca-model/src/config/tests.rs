@@ -1085,3 +1085,24 @@ fn queue_first_is_off_by_default_and_the_headroom_needs_it() {
     write_toml(dir.path(), "[server]\nqueue_first = 1\n");
     assert!(resolve_none(None, dir.path()).is_err());
 }
+
+#[test]
+fn the_nodes_an_evaluation_may_be_given_are_none_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        resolve_none(None, dir.path())
+            .unwrap()
+            .server_given
+            .is_empty()
+    );
+    write_toml(
+        dir.path(),
+        "[server]\ngiven = [\"raw_form\", \"p.py:applicant\"]\n",
+    );
+    assert_eq!(
+        resolve_none(None, dir.path()).unwrap().server_given,
+        ["raw_form", "p.py:applicant"]
+    );
+    write_toml(dir.path(), "[server]\ngiven = \"raw_form\"\n");
+    assert!(resolve_none(None, dir.path()).is_err());
+}

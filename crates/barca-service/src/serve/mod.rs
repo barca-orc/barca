@@ -85,6 +85,28 @@ pub async fn record_cached_run(
     .await
 }
 
+/// Record how an evaluation ended on the pending row its acceptance wrote
+/// ([`crate::db::finish_evaluation_run`]): `outcome_json` is its outcome without the values
+/// it returned.
+pub async fn finish_evaluation_run(
+    db_path: &str,
+    run_id: &str,
+    status: &str,
+    elapsed_seconds: f64,
+    steps_executed: usize,
+    outcome_json: &str,
+) -> Result<bool, crate::BarcaError> {
+    crate::db::finish_evaluation_run(
+        db_path,
+        run_id,
+        status,
+        elapsed_seconds,
+        steps_executed,
+        outcome_json,
+    )
+    .await
+}
+
 /// Accept a queue entry and its pending history record in one transaction.
 pub async fn record_queued_run(
     db_path: &str,
