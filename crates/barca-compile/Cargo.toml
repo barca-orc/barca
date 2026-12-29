@@ -1,6 +1,6 @@
 [package]
 name = "barca-compile"
-version = "0.64.2"
+version = "0.65.0"
 edition = "2024"
 description = "Planning layer — a graph in, an execution plan out: targets, selection, the planner, partition expansion, plan warnings"
 
