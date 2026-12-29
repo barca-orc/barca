@@ -1,5 +1,5 @@
 """`barca evaluate TARGET... --given NODE=VALUE` (experimental,
-`specs/proposals/request-inputs.md`): what the targets would be if each given node had the
+`specs/behavior/evaluate.md`): what the targets would be if each given node had the
 supplied value. The nodes that read a given value are computed in a scratch state; every other
 input is read as the project recorded it, and the project's own state is left as it was.
 """

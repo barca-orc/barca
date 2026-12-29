@@ -1,5 +1,5 @@
 """`POST /evaluate`, `barca evaluate --server` and `barca.evaluate(...)` (experimental,
-`specs/proposals/request-inputs.md`): targets computed on a server from values given in the
+`specs/behavior/evaluate.md`): targets computed on a server from values given in the
 request.
 
 An evaluation is a run of the server (queue, slots, cancel), whose given and returned values
@@ -225,6 +225,55 @@ def test_what_cannot_be_evaluated_is_refused(serve):
     big = {"email": "x" * (17 * 1024 * 1024), "age": 1}
     code, refused = evaluate(server, ["validated"], {"raw_form": big})
     assert code == 413 and refused["kind"] == "usage", refused
+
+
+def test_a_name_that_matches_several_nodes_is_a_conflict(project, serve):
+    (project / "other.py").write_text(
+        "from barca import asset\n\n\n@asset()\ndef validated() -> dict:\n    return {}\n"
+    )
+    server = serve("--no-schedule", files=(".",))
+    code, refused = server.request(
+        "POST", "/evaluate", {"targets": ["validated"], "given": {"raw_form": FORM}}
+    )
+    assert code == 409 and refused["kind"] == "usage", refused
+    assert "pipeline.py:validated" in refused["error"] and "other.py:validated" in refused["error"]
+    # Its full id names one.
+    real_get(server, "pipeline.py:validated")
+    code, answer = server.request(
+        "POST", "/evaluate", {"targets": ["pipeline.py:validated"], "given": {"raw_form": FORM}}
+    )
+    assert code == 200 and answer["values"] == {"pipeline.py:validated": REFUSED}, answer
+
+
+def test_a_body_over_the_limit_of_the_route_is_refused_whole(serve):
+    """More than 64 MiB: refused as a body, whatever it holds. The server may stop reading
+    before the client has sent it all, so the client here keeps what it was answered."""
+    import socket
+    from urllib.parse import urlparse
+
+    server = serve("--no-schedule")
+    address = urlparse(server.url)
+    length = 65 * 1024 * 1024
+    with socket.create_connection((address.hostname, address.port), timeout=RUN) as conn:
+        conn.sendall(
+            f"POST /evaluate HTTP/1.1\r\nHost: {address.netloc}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {length}\r\n"
+            "Connection: close\r\n\r\n".encode()
+        )
+        chunk = b" " * (1 << 16)
+        try:
+            for _ in range(length // len(chunk)):
+                conn.sendall(chunk)
+        except OSError:
+            pass
+        answer = b""
+        while block := conn.recv(1 << 16):
+            answer += block
+    head, _, body = answer.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 413"), head
+    refused = json.loads(body)
+    assert refused["kind"] == "usage" and "request body" in refused["error"], refused
+    assert server.get("/history?triggered_by=evaluation")["runs"] == []
 
 
 def test_a_read_only_server_refuses_an_evaluation(serve):
@@ -469,6 +518,33 @@ def test_the_command_evaluates_on_a_server_and_prints_as_it_does_here(project, s
         assert envelope(done)["kind"] == "usage"
         assert says in envelope(done)["error"], envelope(done)
     assert [r["command"] for r in server.get("/history")["runs"]] == ["get"]
+
+
+def test_local_beside_a_running_server_evaluates_on_this_machine(project, serve, tmp_path):
+    """`--local` in a project whose `barca serve` is running: not sent to the server, so it
+    is not one of its runs, and `[server] given` (a server's rule) does not apply."""
+    server = serve("--no-schedule")
+    real_get(server)
+    done = barca(project, "evaluate", "validated", "--given", "raw_form=" + json.dumps(FORM))
+    assert done.returncode == 0, done.stderr
+    assert "serve.sock" in done.stderr, done.stderr
+    assert len(server.get("/history?triggered_by=evaluation")["runs"]) == 1
+
+    done = barca(
+        project,
+        "evaluate",
+        "validated",
+        "--local",
+        "--given",
+        'normalised={"email": "a@b", "age": 3}',
+    )
+    assert done.returncode == 0, done.stderr
+    assert "serve.sock" not in done.stderr, done.stderr
+    assert json.loads(done.stdout)["values"] == {"validated": REFUSED}
+    assert len(server.get("/history?triggered_by=evaluation")["runs"]) == 1
+    # The server's own results are as they were.
+    assert barca(project, "get", "validated", "-o", "value").stdout.strip() != ""
+    assert [r["command"] for r in server.get("/history")["runs"]] == ["get", "get"]
 
 
 def test_on_this_machine_the_command_has_a_timeout_and_no_queue(project):
