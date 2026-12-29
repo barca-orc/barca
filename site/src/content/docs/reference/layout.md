@@ -18,6 +18,7 @@ what a run records while it goes and after it is killed, and what an upgrade rec
 .barca/artifacts/<asset>/packs/<id>.pack          small results of the asset's keys, packed (`[cache] pack_small`, on by default) (`barca docs disk`, "Small results are packed")
 .barca/envs/<env>/                          the same layout for a named environment (`barca docs cache`, "Environments")
 .barca/backups/                             with a store: the five newest backups of the metadata DB (`barca docs remote`)
+.barca/evaluate/g<unix seconds>/            the scratch state of `barca evaluate`: its own database, results and the given values, deleted by later evaluations (`barca docs evaluate`)
 ```
 
 Every other entry barca writes under `.barca/` (locks, `serve.sock`, `servers/`, `run-owners/`, `staging/`, `sql-cache/`,

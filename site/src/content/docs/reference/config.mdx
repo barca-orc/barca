@@ -129,6 +129,9 @@ queue_first = true
 # The weight the steps of runs queued first may take above capacity (experimental; needs
 # queue_first = true and capacity). Default: 0.
 first_headroom = 1
+# The nodes POST /evaluate (`barca evaluate --server`) may be given a value for
+# (experimental). Default: none, every evaluation on the server is refused with 403.
+given = ["raw_form"]
 # The most the memory estimates of the steps of every run may add up to (experimental; needs
 # capacity). Default: off. BARCA_SERVER_MEMORY_BUDGET wins over it.
 memory_budget = "24GB"
@@ -203,6 +206,7 @@ endpoint_url = "https://<account-id>.r2.cloudflarestorage.com"
 | `[server].scheduled_share` | 0.25 | Experimental. Under `admission = "requested_first"`, the share of the shared capacity's time scheduled runs get at least while requested and scheduled steps both wait: a scheduled step goes ahead of requested ones while schedules are behind it. A number from 0 (no share) to 1; set with `"first_come"` it exits 2. See [Operating barca serve](/reference/serve-ops/#a-capacity-shared-by-every-run). |
 | `[server].queue_first` | `false` | Experimental. Whether `barca serve` accepts `"queue": "first"` in `POST /runs` (`--queue first` of `barca get` and `barca run`): a requested run that starts ahead of every waiting run, and whose steps are ahead of every step waiting for the shared capacity. Without it such a request is refused with `403`. See [Operating barca serve](/reference/serve-ops/#queue-a-run-first---queue-first). |
 | `[server].first_headroom` | 0 | Experimental. The weight the steps of runs queued first may take above `[server].capacity`: a first step is admitted while the weight in use and its own add up to at most the capacity plus this. A whole number of at least 0. Needs `queue_first = true` (else barca.toml is a usage error, exit 2) and a shared capacity (else `barca serve` exits 2). |
+| `[server].given` | none | Experimental. The nodes an evaluation on `barca serve` (`POST /evaluate`, `barca evaluate --server`) may be given a value for, by name or node id. Without it, or empty, the server refuses every evaluation with `403`. An entry that names no node or several, or a node that cannot be given (partitioned, not an asset, a declared format other than json, parquet or csv) is reported in `load_errors` of `GET /health` and the server keeps running. It does not apply to `barca evaluate` on this machine. See [barca evaluate](/reference/cli/evaluate/#on-a-server). |
 | `[server].run_timeout_seconds` | `0` (no limit) | Seconds a run under `barca serve` may take, from when it leaves the queue; a run that takes longer is stopped and recorded as an error naming the setting. `--run-timeout` overrides it; `Schedule(..., timeout_seconds=N)` wins for its ticks. Before 0.31.0 the limit was a fixed 600 s. |
 | `[server].request_timeout_seconds` | 30 | Experimental. Seconds the CLI waits for one answer from a server (a run's checks and submit, an inspection command), connection included. No answer in time exits 3 with a message naming the setting. A whole number of at least 1; anything else exits 2. `BARCA_SERVER_REQUEST_TIMEOUT` overrides it. See [Server Mode](/reference/server-mode/#how-long-the-client-waits). |
 | `[server].health_timeout_seconds` | 5 | Experimental. Seconds the CLI waits for this project's `barca serve` (its socket) to answer `GET /health`; past it the command runs on this machine with a warning. A whole number of at least 1; anything else exits 2. `BARCA_SERVER_HEALTH_TIMEOUT` overrides it. |

@@ -59,6 +59,7 @@ command is experimental with it):
 | `barca history --keys` | new in 0.64.0 (#1387): the lines, their keys and what a run records of its cached keys may change after field use |
 | `barca history --node` | new in 0.64.0 (#1387): as `history --keys` |
 | `barca graph` | local graph document syntax and execution capabilities may evolve |
+| `barca evaluate` | new (#1434): the command, its flags, its JSON, the scratch directory, `POST /evaluate` and `[server] given` may change after field use |
 | `barca get --poll-sensors` | new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use |
 | `barca run --poll-sensors` | new in 0.59 (#1160): as `get --poll-sensors` |
 | `barca get --with-upstream` | new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server takes it when `capabilities.with_upstream` of its `GET /health` says so |
@@ -148,8 +149,8 @@ stability; the row adds the keys and routes that go with it.
 | `barca plan` and its JSON | prints the planner's internal phase/stream layout, which changes with scheduling work (`reason` is an object, `{"type": "initial"}` or `{"type": "fan_in", "node_id": ...}`) |
 | `barca serve` and all its flags | the HTTP API and scheduler are young: opt-in project tokens, routes may change. Its run outcomes (`GET /runs/{run_id}`, `run_finished`) and inspection routes (`/list`, `/nodes`, `/history`, `/stats/{name}`, `/assets`) are the CLI's `--json` bodies, built by the same functions, and its errors are this envelope. The older trigger routes (`POST /run`, `/run/{target}`, `/get/{target}`, `DELETE /run/{run_id}`, `GET /status/{run_id}`, `/events/{run_id}`) are deprecated aliases with no scheduled removal; a removal migrates the Python `Client` first and lands as a breaking change in a minor release |
 | `get -o url`, `get --expires`, and `url` / `url_expires_at` in a `_barca_artifact` pointer | new (RFC-0011): signed HTTPS links to results in a cloud store. The URL's form is the cloud's own (SigV4, GCS V4, Azure SAS); `url_expires_at` is RFC 3339 UTC. `get -o url` with no cloud store, or an `--expires` over `7d`, is exit 2; a result missing from the store or credentials that cannot sign is exit 3 |
-| `--server [<URL>]` and `--local` on `get`, `run`, `status`, `list`, `history`, `stats`, `logs`, `sql`, `queue`, `pause`, `resume`, `cancel`, `pin`, `unpin`, `gc`, `doctor`; `BARCA_SERVER` and `[server] url` | server mode is new (RFC-0007). A `--server` command prints what the local command prints, with the differences `barca docs server-mode` lists (the server's paths, `triggered_by: api`, lines the Python workers print themselves stay on the server). Without `--server`, a configured server is the ledger of a local `get`/`run` (`POST /ledger/lookup`, `POST /ledger/runs`) and answers `status` (with `nodes[].local` and the `unsynced`/`not_in_ledger` state), `history`, `stats` and `logs`; `sql` resolves its views and barca's tables from it and runs the query here; `--local` ignores it. How the server is chosen and the client's own messages may change |
-| The project socket: a `barca serve` running in the project is used by the commands typed there (`.barca/serve.sock`, `POST /gc`, `barca gc --server` / `--local`) | new in 0.46.0 (#1056). With a server running in the project and neither `--local` nor `--server`: `get` and `run` join its queue, `status`, `history`, `stats`, `logs`, `queue`, `pause`, `resume`, `pin`, `unpin` and `cancel` are answered by it, `sql` resolves from it, `gc` is run by it, and stderr says once `[barca] server .barca/serve.sock (this project's barca serve; --local runs on this machine)`. `--local` ignores it. No token is asked on the socket. `state restore` and `state reset` refuse while the server is up (exit 3). Which commands are routed, the socket's path, the announcement's wording, the 5-second answer limit and the `POST /gc` body may change after field use (`barca docs server-mode`) |
+| `--server [<URL>]` and `--local` on `get`, `run`, `status`, `list`, `history`, `stats`, `logs`, `sql`, `queue`, `pause`, `resume`, `cancel`, `pin`, `unpin`, `gc`, `evaluate`, `doctor`; `BARCA_SERVER` and `[server] url` | server mode is new (RFC-0007). A `--server` command prints what the local command prints, with the differences `barca docs server-mode` lists (the server's paths, `triggered_by: api`, lines the Python workers print themselves stay on the server). Without `--server`, a configured server is the ledger of a local `get`/`run` (`POST /ledger/lookup`, `POST /ledger/runs`) and answers `status` (with `nodes[].local` and the `unsynced`/`not_in_ledger` state), `history`, `stats` and `logs`; `sql` resolves its views and barca's tables from it and runs the query here; `evaluate` does not use it (it runs on this machine unless `--server` is given); `--local` ignores it. How the server is chosen and the client's own messages may change |
+| The project socket: a `barca serve` running in the project is used by the commands typed there (`.barca/serve.sock`, `POST /gc`, `barca gc --server` / `--local`) | new in 0.46.0 (#1056). With a server running in the project and neither `--local` nor `--server`: `get` and `run` join its queue, `status`, `history`, `stats`, `logs`, `queue`, `pause`, `resume`, `pin`, `unpin` and `cancel` are answered by it, `sql` resolves from it, `gc` is run by it, `evaluate` is sent to it (`POST /evaluate`), and stderr says once `[barca] server .barca/serve.sock (this project's barca serve; --local runs on this machine)`. `--local` ignores it. No token is asked on the socket. `state restore` and `state reset` refuse while the server is up (exit 3). Which commands are routed, the socket's path, the announcement's wording, the 5-second answer limit and the `POST /gc` body may change after field use (`barca docs server-mode`) |
 | `barca sql` with a server (`GET /sql/views`, `GET /materializations`) and the `barca` schema (`barca.runs`, `barca.materializations`, `barca.nodes`, `barca.schedules`, `barca.ticks`, `barca.queue`) | new in 0.29.3 (the last three in 0.44.1): the columns of barca's tables, the limit of rows read from a server and the wording of the notes may change after field use; the result JSON is `sql`'s |
 | `barca.resolutions` in `barca sql`, and `resolution_notes` in its JSON | new (#1387): the table's columns, how a query names the runs it reads (their ids as strings of the query), the keys of `resolution_notes`, the wording of the notes and of the usage errors, and that the table is read on this machine only may change after field use |
 | `barca sql` with a server, for a query that names only barca's tables (`POST /sql/query`) | new in 0.44.0: the server answers it instead of this machine. Which queries are sent to the server, its limits (5 seconds, 10000 rows and 4MB an answer, 100000 rows a table, four queries at once), the `notes` and the wording of its refusals may change; the result JSON is `sql`'s, a refusal is exit 2 with the standard envelope |
@@ -166,6 +167,7 @@ stability; the row adds the keys and routes that go with it.
 | `control` of `GET /runs/{run_id}`, run-list and queue entries, and node `running` badges | experimental: cancellation authority of the answering server, with `cancellable`, descriptive `owner`, and nullable refusal `reason`. A CLI-owned or interrupted run cannot be cancelled by the server; write permissions are separate. |
 | `queue` of `POST /runs` (`--queue next\|last\|first` of `get` and `run`), and `queue` in the answer of `POST /runs`, on each run of `GET /queue` (`barca queue --json`) and in `GET /runs/{run_id}` | new in 0.46.0: `"last"` queues a requested run behind every waiting run and orders it with scheduled work (`barca docs serve-ops`, "Queue a run last"); the values, the rule and where it shows may change after field use. `--queue` is a usage error (exit 2) on a command that runs on this machine |
 | `"first"` as a `queue` of `POST /runs` (`--queue first` of `get` and `run`) and wherever `queue` shows, `[server] queue_first`, `[server] first_headroom`, `capacity.first_headroom` in `GET /queue`, `first` as a `capacity.waiting[].origin`, and `capacity.in_use` above `capacity.total` | new (#1434): `"first"` starts a requested run ahead of every waiting run and its steps ahead of every waiting step, on a server with `[server] queue_first = true`; any other server refuses it with `403` (exit 2) (`barca docs serve-ops`, "Queue a run first"). Who may ask, what a first step goes ahead of, the extra run slot and the headroom may change after field use |
+| `barca evaluate` and its JSON, `barca.evaluate`, `POST /evaluate` (its body, its `200`, `202` and error answers), `[server] given`, `capabilities.evaluate` of `GET /health`, `evaluation` as a `triggered_by` (and `--triggered-by evaluation`), `evaluate` as a run's `command`, and the scratch directory `.barca/evaluate/` | new (#1434, `barca docs evaluate`): what may be given and evaluated, the refusals and their status codes, that a failed step answers `200` with `status: "failed"`, the default timeout (60 s), the limits (16 MiB a value, 64 MiB a body), the scratch generations (an hour, 1 GiB), what a server records of an evaluation and which lists leave it out may change after field use |
 | `undeclared_env`: the plan-warning kind, `steps[].undeclared_env` in `get`/`run` (and `--dry-run`) JSON, `nodes[].undeclared_env` in `status --json` | new in 0.29.1 (#574): which environment reads are found statically may grow |
 | the `[barca] <n> more: ...` line | collapsing repeated library warnings is new; which output counts as a warning may change |
 | `BARCA_ARTIFACT_URI` | 0.4.0 back-compat override, superseded by `BARCA_REMOTE_URI` / `[remote].artifacts_uri` |
@@ -240,6 +242,9 @@ own row above.
   `python/tests/test_state_reset.py`. `POST /state/reset` stays with `serve`.
 - `barca graph`: experimental local JSON graph execution. `--plan` uses the plan schema,
   and execution uses the single- or multi-target run schema. See `barca docs graph`.
+- `barca evaluate`: experimental, new (#1434). Partitioned nodes, named evaluations, a token
+  scope and binary values are undecided (`specs/behavior/evaluate.md`, "Open questions and
+  gaps"). See `barca docs evaluate`.
 - `barca plan`: stays experimental. Its JSON (unchanged since 0.31.0) is the planner's internal
   phase and stream layout, which the bounded-scheduling work in #655 is expected to change.
 - `barca gc`: stays experimental. Its JSON changed in 0.36.0, and the eviction order is
@@ -271,6 +276,7 @@ as `barca state restore --examples`. Detailed semantics live in `barca docs <top
 | `barca tokens bootstrap` | - | experimental: prints a one-use bootstrap credential; token formats may evolve | Print a one-use 15-minute bootstrap code; replaces any unconsumed grant |
 | `barca get` | `[<ARGS>...]` | stable | Get assets; reuse unchanged results and print their artifact paths |
 | `barca run` | `<ARGS>...` | stable | Run a task and its dependencies; the task runs every time |
+| `barca evaluate` | `[<ARGS>...]` | experimental: new (#1434): the command, its flags, its JSON, the scratch directory, `POST /evaluate` and `[server] given` may change after field use | Return what assets would be for values given in place of other assets (experimental) |
 | `barca graph` | `<SOURCE> <TARGET>...` | experimental: local graph document syntax and execution capabilities may evolve | Plan or run a local graph document (experimental) |
 | `barca plan` | `[<FILES>...]` | experimental: prints the planner's internal phase/stream layout, which changes with scheduling work | Parse source files and emit the execution plan as JSON |
 | `barca doctor` | `[<FILES>...]` | experimental: new prerequisite report; check names and provider-specific data may evolve | Diagnose project prerequisites without running pipeline steps |
@@ -403,6 +409,21 @@ default, and any aliases.
 | `--local` | - | default `false` | experimental: server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) | Run on this machine; ignore a configured server and this project's barca serve |
 | `--examples` | - | - | stable | Show all command examples without running anything |
 
+#### barca evaluate
+
+| Argument | Value | Notes | Stability | Description |
+|---|---|---|---|---|
+| `<ARGS>...` | - | - | experimental (with the command) | Target asset(s), then optional files/directories; omit files to discover the project |
+| `--given` | `NODE=VALUE` | required | experimental (with the command) | Give NODE this value: @file (.json, .parquet, .csv) or inline JSON; repeatable |
+| `--json` | - | default `false` | experimental (with the command) | Accepted for symmetry with the other commands: the output is always JSON |
+| `--pretty` | - | default `false` | experimental (with the command) | Accepted for symmetry with the other commands: the output is always pretty-printed JSON (there is no table form) |
+| `--env` | `ENV` | - | experimental (with the command) | Read the other inputs from this environment's results |
+| `--timeout` | `SECONDS` | - | experimental (with the command) | Cancel the evaluation and fail (exit 3) after this many seconds (default: 60) |
+| `--queue` | `next\|last\|first` | - | experimental (with the command) | On a server, join its run queue `next` (default) or `first` (if the server allows it); `last` is refused |
+| `--server` | `URL` | - | experimental (with the command) | Use a server (URL or configured); get/run execute its deployed code |
+| `--local` | - | default `false` | experimental (with the command) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
+
 #### barca graph
 
 | Argument | Value | Notes | Stability | Description |
@@ -461,7 +482,7 @@ default, and any aliases.
 | `--reconcile` | `RUN_ID\|all` | - | experimental: explicit operator recovery for stopped runs whose owner cannot be verified | After verifying a run stopped, record it as interrupted; refuses a proven live owner. `all`: every run still recorded as running whose owner is not seen alive |
 | `--status` | `STATUS[,...]` | - | experimental: new in 0.29.3: the history filters' values and matching may change after field use | Only runs with one of these statuses (comma-separated): pending, running, success, skipped, failed, cancelled, interrupted; not_successful means failed, cancelled or interrupted |
 | `--target` | `NAME` | - | experimental: new in 0.29.3: the history filters' values and matching may change after field use | Only runs whose target or job is this node (a function name or node id); runs of every node (`all`) are left out |
-| `--triggered-by` | `TRIGGER[,...]` | - | experimental: new in 0.29.3: the history filters' values and matching may change after field use | Only runs started this way (comma-separated): manual, api, schedule, client |
+| `--triggered-by` | `TRIGGER[,...]` | - | experimental: new in 0.29.3: the history filters' values and matching may change after field use | Only runs started this way (comma-separated): manual, api, schedule, client, evaluation |
 | `--not-triggered-by` | `T[,...]` | - | experimental: new in 0.44 (#969): the history filters' values and matching may change after field use | Without the runs started this way (comma-separated): schedule hides the cron ticks and keeps the runs that recorded no trigger |
 | `--search` | `TEXT` | - | experimental: new in 0.44 (#969): what the text is looked for in, and how, may change after field use | Only runs whose run id, target or job contains this text, whatever its case |
 | `--activity` | - | default `false` | experimental: new in 0.44 (#991): the activity's keys, its window and its human table may change after field use | Instead of the runs: how many started in each of the last 24 hours (UTC), by status and by what started them, with each hour's median time and leading failure, counted over every recorded run; takes --status, --triggered-by, --not-triggered-by, --search |
@@ -745,7 +766,8 @@ one rule, first match wins:
 2. `BARCA_OUTPUT=json|pretty`;
 3. the terminal: stdout is a TTY, human output; anything else, JSON.
 
-`plan` and `graph` always print JSON. `docs` prints markdown unless `--json` or `--fields` is given. Errors
+`plan`, `graph` and `evaluate` always print JSON (`evaluate` pretty-printed; its `--json` and
+`--pretty` change nothing). `docs` prints markdown unless `--json` or `--fields` is given. Errors
 follow the same rule: in JSON mode they are the envelope on stderr (see Errors).
 
 ### What `get` returns (stable)
@@ -4254,8 +4276,10 @@ output selection and `--env` still apply. Successful step rows/artifacts and pro
 preserved, and an unknown end time/duration is not invented. Ordinary history stays read-only.
 
 `runs[].triggered_by` says what started a run: `manual` (a command typed on a machine), `api`
-(an HTTP request to `barca serve`), `schedule` (a cron tick) or `client` (a run a laptop posted
-to a server's ledger); `null` for runs recorded before barca recorded it. A scheduled run also
+(an HTTP request to `barca serve`), `schedule` (a cron tick), `client` (a run a laptop posted
+to a server's ledger) or `evaluation` (experimental: a server's `POST /evaluate`, whose runs
+`history` lists only with `--triggered-by evaluation`; `barca docs evaluate`); `null` for runs
+recorded before barca recorded it. A scheduled run also
 has `scheduled_at` (the tick, RFC 3339 in UTC) and `schedule_id` (the scheduled node); both are
 `null` on every other run. The three keys are additive. `runs[].client_run_id` is the run id
 a `client` run had on the laptop that posted it (`barca docs server-mode`), `null` on every other
@@ -5178,6 +5202,50 @@ stderr. These keys are experimental (0.29, #436).
 | `warnings` | array | always |
 | `weights` | object | always |
 <!-- END GENERATED schema graph_plan -->
+
+### evaluate (experimental)
+
+`barca evaluate TARGET... --given NODE=VALUE` prints one JSON document on stdout, on this
+machine and from a server, always pretty-printed. `values` and `targets` are keyed by target as
+typed, in the order asked. `values` holds only the targets that succeeded; a target's value is
+what `get -o value` prints for it. `steps_executed` does not count a step served from the
+evaluation scratch. A refusal prints nothing on stdout and the `usage` envelope on stderr
+(exit 2); the timeout is `infra` (exit 3). See `barca docs evaluate`.
+
+<!-- BEGIN GENERATED schema evaluate -->
+| Key | Type | Present |
+|---|---|---|
+| `elapsed_seconds` | number | always |
+| `run_id` | string | always |
+| `status` | string | always |
+| `steps_executed` | integer | always |
+| `targets` | object | always |
+| `targets.<name>` | object | always |
+| `targets.<name>.status` | string | always |
+| `values` | object | always |
+| `values.<name>` | `<user value>` | always |
+| `warnings` | array | always |
+<!-- END GENERATED schema evaluate -->
+
+When a step fails the document is still printed, with `status` `failed`, and the command exits
+1 with the `step_failed` envelope on stderr. Each target that failed, or was skipped behind the
+failure, has `failed_node` and `error`:
+
+<!-- BEGIN GENERATED schema evaluate_failed -->
+| Key | Type | Present |
+|---|---|---|
+| `elapsed_seconds` | number | always |
+| `run_id` | string | always |
+| `status` | string | always |
+| `steps_executed` | integer | always |
+| `targets` | object | always |
+| `targets.<name>` | object | always |
+| `targets.<name>.error` | string | always |
+| `targets.<name>.failed_node` | string | always |
+| `targets.<name>.status` | string | always |
+| `values` | object | always |
+| `warnings` | array | always |
+<!-- END GENERATED schema evaluate_failed -->
 
 ### docs
 

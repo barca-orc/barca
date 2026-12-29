@@ -388,6 +388,7 @@ Examples:
   barca history --status failed,interrupted --since 24h   # what went wrong in the last day
   barca history --target clean             # runs whose target or job is clean
   barca history --triggered-by schedule    # runs started by a cron tick (manual, api, schedule, client)
+  barca history --triggered-by evaluation --server   # a server's evaluations (barca evaluate), which no other list shows
   barca history --not-triggered-by schedule   # every run but the schedule's, also the ones that recorded no trigger
   barca history --status not_successful --not-triggered-by schedule   # what went wrong in the runs someone started
   barca history --search daily_report      # runs whose run id, target or job contains the text
@@ -1081,7 +1082,7 @@ pub(crate) enum Cli {
         /// every node (`all`) are left out
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
-        /// Only runs started this way (comma-separated): manual, api, schedule, client
+        /// Only runs started this way (comma-separated): manual, api, schedule, client, evaluation
         #[arg(long, value_name = "TRIGGER[,...]")]
         triggered_by: Option<String>,
         /// Without the runs started this way (comma-separated): schedule hides the cron

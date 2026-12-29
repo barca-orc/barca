@@ -47,6 +47,14 @@ const SITE_PAGES: &[SitePage] = &[
         description: "Plan or run a local experimental JSON graph document.",
     },
     SitePage {
+        topic: "evaluate",
+        file: "evaluate.md",
+        slug: "reference/cli/evaluate",
+        title: "barca evaluate",
+        description: "Return what assets would be for values given in place of other assets, \
+                      without recording anything in the project (experimental).",
+    },
+    SitePage {
         topic: "doctor",
         file: "doctor.md",
         slug: "reference/cli/doctor",

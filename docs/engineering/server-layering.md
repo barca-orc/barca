@@ -23,7 +23,7 @@ cycle. `lib.rs` wires the modules (`serve`, the drain) and is not one of them.
 | 8 | view | `health_view` | health assembly, the rows of `GET /state`, `node_status`, the warm-up task |
 | 9 | runs | `runs` | admission, dispatch, a run's life, its projection and its routes |
 | 10 | scheduler | `scheduler` | the cron scheduler |
-| 11 | routes | `asset_pauses`, `assets`, `fallback`, `gc`, `inspect`, `ledger`, `pins`, `queue_routes`, `reset`, `schedule_routes`, `sql_query`, `state_routes`, `telemetry`, `watch` | one route family each, and the background tasks |
+| 11 | routes | `asset_pauses`, `assets`, `cached`, `dynamic`, `evaluate`, `fallback`, `gc`, `inspect`, `ledger`, `pins`, `queue_routes`, `reset`, `schedule_routes`, `sql_query`, `state_routes`, `telemetry`, `watch` | one route family each, and the background tasks |
 | 12 | router | `routes` | the router |
 
 The rule the order encodes: a stateful part (rows 1 to 3) owns a struct and knows nothing of

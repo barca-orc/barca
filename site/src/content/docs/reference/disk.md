@@ -33,6 +33,10 @@ max_size = "20GB"        # or "500MB", "20GiB", a number of bytes, "10%" of the 
   copies in `.barca/backups/` and `.barca/envs/<env>/backups/` are reported separately,
   outside this budget; the five-copy rotation stays. Unrelated files and directories merely
   named `backups` remain budgeted. Physical totals still include backup storage.
+- The scratch state of `barca evaluate` (`.barca/evaluate/`, `.barca/envs/<env>/evaluate/`) is
+  outside the budget too, and is not measured at all: no size `barca gc` or `barca status`
+  reports includes it. It bounds itself, at about 1 GiB a generation, and is deleted by later
+  evaluations ([barca evaluate: Scratch storage](/reference/cli/evaluate/#scratch-storage)).
 
 ## When eviction runs
 
@@ -121,7 +125,10 @@ protection without stopping the server or taking its metadata lock from a second
   `barca state restore` moved aside (`metadata.db.reset-<UTC>`, `metadata.db.pre-restore`):
   never deleted (a DB's old rows can be: "The metadata database" below). Backups are outside the budget; the DBs and moved-aside copies are counted.
   Nothing outside `.barca/` is ever deleted, and the artifact store is
-  never touched.
+  never touched;
+- anything under `.barca/evaluate/` (and `.barca/envs/<env>/evaluate/`), the scratch state of
+  `barca evaluate`: an evaluation under way reads and writes it, and evaluations delete it
+  themselves.
 
 ## The metadata database
 

@@ -27,6 +27,7 @@ available topics for scripts and agents. Help and examples never load a project 
 | See recent runs, or one run's errors | [`barca history`](/reference/cli/history/) |
 | Read a step's printed output | [`barca logs`](/reference/cli/logs/) |
 | Query cached results with SQL | [`barca sql "select * from revenue"`](/reference/cli/sql/) |
+| Ask what an asset would be for a value of your own | [`barca evaluate validated --given raw_form=@form.json`](/reference/cli/evaluate/) |
 | Roll an asset back one version | [`barca pin revenue --previous`](/reference/cli/pin/) |
 | Run schedules, the web UI and the HTTP API | [`barca serve`](/reference/cli/serve/) |
 | Free disk space under `.barca/` | [`barca gc`](/reference/cli/gc/) |
@@ -76,6 +77,7 @@ you have installed.
 | [`get`](/reference/cli/get/) | `barca get [target[,target...]] [file.py\|dir/ ...] [--refresh a,b [--no-cascade] \| --refresh-all]` | Get assets — cache-aware; prints their artifact paths |
 | [`run`](/reference/cli/run/) | `barca run <task[,task...]> [file.py\|dir/ ...] [--refresh a,b [--no-cascade] \| --refresh-all]` | Run task(s) (always re-run) |
 | [`plan`](/reference/cli/plan/) | `barca plan [file.py\|dir/ ...]` | Emit the execution plan as JSON (experimental) |
+| [`evaluate`](/reference/cli/evaluate/) | `barca evaluate <target...> [file.py\|dir/ ...] --given NODE=VALUE [--timeout SECONDS] [--server [URL] \| --local]` | What assets would be for values given in place of other assets; records nothing in the project (experimental) |
 | [`doctor`](/reference/cli/doctor/) | `barca doctor [file.py\|dir/ ...] [--json] [--server [URL] \| --local]` | Diagnose project prerequisites (and a server) without running steps |
 | [`logs`](/reference/cli/logs/) | `barca logs [run_id] [--step NAME] [--stream S] [-f] [--json]` | A run's recorded step stdout and stderr (default: the most recent run) |
 | [`history`](/reference/cli/history/) | `barca history [RUN_ID] [--status S] [--target NAME] [--triggered-by T] [--not-triggered-by T] [--search TEXT] [--since WHEN] [--until WHEN] [--activity] [-l N \| --all] [--json\|--pretty]`, `barca history RUN_ID --keys [--node NAME]` | Show recent runs (with `--status running`, what each is executing now), one run's steps and errors, or the last day's activity by hour |
