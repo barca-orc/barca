@@ -163,6 +163,8 @@ def test_a_run_list_never_counts_fewer_runs_than_it_lists(tmp_path, serve):
     assert not torn, f"{len(torn)} of {polls} lists: {torn[:3]}"
 
 
+# 2,000 submissions: 44 s alone, 98 s beside a shard's other workers on a 4-CPU runner.
+@pytest.mark.timeout(300)
 def test_a_run_list_stays_prompt_beside_the_runs_a_server_remembers(tmp_path, serve):
     """A server remembers the runs it finished in the last hour, and `GET /runs` asked the
     database about each of them: 0.8 s for a page of 50 beside 2,000 finished runs, on a
