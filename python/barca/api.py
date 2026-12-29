@@ -363,6 +363,65 @@ def get(
     return output
 
 
+def evaluate(
+    targets: "str | list[str]",
+    *files: str,
+    given: "dict[str, Any]",
+    server: bool | str = False,
+    queue: str | None = None,
+    timeout: "int | float | None" = None,
+) -> Any:
+    """Return what assets would be for values given in place of other assets. Experimental.
+
+    ``given={"raw_form": {...}}`` replaces the output of each named node for this call
+    only (``barca evaluate TARGET --given NODE=VALUE``). The assets that read a given value
+    on the way to a target are computed; every other input is read as the project last
+    recorded it and never computed. Nothing is recorded in the project: ``get`` returns
+    what it returned before. A value is anything ``json.dumps`` writes (NaN and infinity
+    are refused with :class:`ValueError`); a table is given as a list of row dicts.
+
+    ``targets="validated"`` returns that asset's value; a list returns a dict of target
+    to value, a list of one included. A table comes back as a list of row dicts.
+
+    A step that fails raises :class:`BarcaError` (``kind == "step_failed"``), and so does
+    a request that cannot be evaluated (``kind == "usage"``): a given node that is not an
+    unpartitioned asset, a target that reads no given node, an input with no recorded
+    result.
+
+    ``timeout=`` is how long it may take, in seconds (default 60, ``--timeout``): past it
+    the evaluation is cancelled and :class:`BarcaError` is raised (``kind == "infra"``).
+
+    ``server=True`` evaluates on the configured barca server (``BARCA_SERVER`` or
+    ``[server] url``), ``server="https://..."`` on that one, against its deployed code and
+    results; files are then optional. The server must list each given node under
+    ``[server] given`` in its barca.toml, or it refuses (``kind == "usage"``). There the
+    evaluation is a run in the server's queue: ``queue="first"`` puts it ahead of every
+    waiting run where the server allows it (``--queue``).
+    """
+    import tempfile
+
+    several = not isinstance(targets, str)
+    names = list(targets) if several else [targets]
+    if not names:
+        raise ValueError("evaluate needs at least one target")
+    if not given:
+        raise ValueError("evaluate needs at least one given value")
+    args: list[str] = ["evaluate", *names, *files]
+    if queue is not None:
+        args += ["--queue", queue]
+    if timeout is not None:
+        args += ["--timeout", repr(float(timeout))]
+    with tempfile.TemporaryDirectory(prefix="barca-given-") as directory:
+        for index, (node, value) in enumerate(given.items()):
+            path = os.path.join(directory, f"{index}.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(value, handle, allow_nan=False)
+            args += ["--given", f"{node}=@{path}"]
+        result = _exec(args + _server_args(server))
+    values = result.get("values", {})
+    return values if several else values.get(names[0])
+
+
 def _read_cached_output(output: Any) -> Any:
     from barca import _cached_value
 
