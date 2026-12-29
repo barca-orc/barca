@@ -1,0 +1,593 @@
+"""`POST /evaluate`, `barca evaluate --server` and `barca.evaluate(...)` (experimental,
+`specs/proposals/request-inputs.md`): targets computed on a server from values given in the
+request.
+
+An evaluation is a run of the server (queue, slots, cancel), whose given and returned values
+are never recorded: the project's own results, `barca get` and the history a user reads are
+as they were. A node may be given only when `[server] given` lists it.
+
+Every test runs a real `barca serve`.
+"""
+
+import json
+import os
+import signal
+import sqlite3
+import textwrap
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+import barca as barca_api
+
+from . import helpers
+from .helpers import RUN, clean_env, wait_until
+from .served import Serve
+
+PIPELINE = """
+import time
+from pathlib import Path
+
+from barca import asset
+
+HERE = Path(__file__).parent
+
+
+@asset()
+def raw_form() -> dict:
+    return {"email": "pipeline@example.com", "age": 40}
+
+
+@asset()
+def threshold() -> int:
+    return 18
+
+
+@asset(inputs={"raw_form": raw_form})
+def normalised(raw_form: dict) -> dict:
+    return {"email": raw_form["email"].strip().lower(), "age": raw_form["age"]}
+
+
+@asset(inputs={"normalised": normalised, "threshold": threshold})
+def validated(normalised: dict, threshold: int) -> dict:
+    errors = []
+    if "@" not in normalised["email"]:
+        errors.append("email")
+    if normalised["age"] < threshold:
+        errors.append("age")
+    return {"ok": not errors, "errors": errors}
+
+
+@asset(inputs={"raw_form": raw_form})
+def strict(raw_form: dict) -> str:
+    return raw_form["required"]
+
+
+@asset(inputs={"raw_form": raw_form})
+def slow(raw_form: dict) -> str:
+    time.sleep(raw_form.get("sleep", 0))
+    return "slept"
+
+
+@asset(inputs={"raw_form": raw_form})
+def echoed(raw_form: dict) -> dict:
+    return {"marker": "returnedmark-" + raw_form["email"].split("@")[0][-4:]}
+
+
+@asset(inputs={"raw_form": raw_form})
+def held(raw_form: dict) -> str:
+    with open(HERE / "held.starts", "a") as f:
+        f.write("start\\n")
+    deadline = time.time() + 120
+    while not (HERE / "release-held").exists() and time.time() < deadline:
+        time.sleep(0.05)
+    return raw_form["email"]
+"""
+
+GIVEN = '[server]\ngiven = ["raw_form", "threshold"]\n'
+FORM = {"email": " Ada@Example.com ", "age": 10}
+#: What `validated` is for `FORM`, and for the pipeline's own `raw_form`.
+REFUSED = {"ok": False, "errors": ["age"]}
+REAL = {"ok": True, "errors": []}
+
+
+@pytest.fixture()
+def project(tmp_path) -> Path:
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "pipeline.py").write_text(textwrap.dedent(PIPELINE))
+    (root / "barca.toml").write_text(GIVEN)
+    return root
+
+
+@pytest.fixture()
+def serve(project, serve):
+    def start(*args: str, **options) -> Serve:
+        return serve(*args, root=project, env=clean_env(BARCA_POOL_SIZE="2"), **options)
+
+    return start
+
+
+def barca(cwd: Path, *args: str, **env: str):
+    return helpers.barca(cwd, *args, env=clean_env(BARCA_POOL_SIZE="2", **env), timeout=RUN)
+
+
+def real_get(server: Serve, target: str = "validated") -> dict:
+    """An ordinary `get` of `target` on the server, waited for: its recorded run."""
+    accepted = server.submit(target, "get")
+    done = server.finished(accepted["run_id"])
+    assert done["run"]["status"] == "success", done
+    return done
+
+
+def evaluate(server: Serve, targets: list[str], given: dict, timeout: float = 60, **more):
+    """`POST /evaluate`: the status and the decoded body."""
+    body = json.dumps({"targets": targets, "given": given, **more}).encode()
+    request = urllib.request.Request(
+        f"{server.url}/evaluate",
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def envelope(done) -> dict:
+    """The error envelope of a command: the last stderr line that is a JSON object."""
+    lines = [line for line in done.stderr.splitlines() if line.startswith("{")]
+    assert lines, done.stderr
+    return json.loads(lines[-1])
+
+
+# ─── the route ───────────────────────────────────────────────────────────────
+
+
+def test_an_evaluation_answers_with_the_targets_for_the_given_values(serve):
+    server = serve("--no-schedule")
+    assert server.get("/health")["capabilities"]["evaluate"] is True
+    real_get(server)
+
+    status, answer = evaluate(server, ["validated"], {"raw_form": FORM})
+    assert status == 200, answer
+    assert answer["status"] == "success"
+    assert answer["values"] == {"validated": REFUSED}
+    assert answer["targets"] == {"validated": {"status": "success"}}
+    assert answer["steps_executed"] == 2  # normalised, validated; threshold is read
+    assert answer["warnings"] == []
+    assert answer["run_id"] and answer["elapsed_seconds"] >= 0
+
+    # Several targets and values, in the order asked for.
+    status, answer = evaluate(
+        server, ["validated", "normalised"], {"raw_form": FORM, "threshold": 5}
+    )
+    assert status == 200, answer
+    assert list(answer["values"]) == ["validated", "normalised"]
+    assert answer["values"]["validated"] == REAL
+    assert answer["values"]["normalised"] == {"email": "ada@example.com", "age": 10}
+
+    # The same values again: nothing is computed twice.
+    status, again = evaluate(server, ["validated"], {"raw_form": FORM})
+    assert status == 200 and again["steps_executed"] == 0, again
+    assert again["values"] == {"validated": REFUSED}
+
+
+def test_a_failed_step_is_an_answer_with_status_failed(serve):
+    server = serve("--no-schedule")
+    status, answer = evaluate(server, ["strict"], {"raw_form": {"email": "a@b"}})
+    assert status == 200, answer
+    assert answer["status"] == "failed"
+    assert answer["values"] == {}
+    target = answer["targets"]["strict"]
+    assert target["status"] == "failed"
+    assert target["failed_node"].endswith(":strict")
+    assert "required" in target["error"]
+    assert "envelope" not in answer
+
+
+def test_what_cannot_be_evaluated_is_refused(serve):
+    server = serve("--no-schedule")
+    given = {"raw_form": FORM}
+    for body, status, says in [
+        ({"targets": ["validated"]}, 400, "given"),
+        ({"targets": [], "given": given}, 400, "target"),
+        ({"targets": ["validated"], "given": {}}, 400, "given"),
+        ({"targets": ["validated"], "given": given, "surprise": 1}, 400, "surprise"),
+        ({"targets": ["validated"], "given": given, "queue": "last"}, 400, "last"),
+        ({"targets": ["validated"], "given": given, "timeout_seconds": -1}, 400, "timeout"),
+        # Listed under `[server] given` or not given at all.
+        ({"targets": ["validated"], "given": {"normalised": {}}}, 403, "[server] given"),
+        ({"targets": ["nowhere"], "given": given}, 404, "nowhere"),
+        # `threshold` is not given and reads no given node: nothing in this request can
+        # change it.
+        ({"targets": ["threshold"], "given": given}, 400, "threshold"),
+        # `threshold` is outside the slice and has no recorded result yet.
+        ({"targets": ["validated"], "given": given}, 400, "threshold"),
+    ]:
+        code, refused = server.request("POST", "/evaluate", body)
+        assert code == status, (body, refused)
+        assert refused["kind"] == "usage", refused
+        assert says in refused["error"] + (refused.get("remediation") or ""), (body, refused)
+
+    # Queue first is for a server that allows it.
+    code, refused = server.request(
+        "POST", "/evaluate", {"targets": ["validated"], "given": given, "queue": "first"}
+    )
+    assert code == 403 and "queue_first" in refused["remediation"], refused
+
+    # One value over 16 MiB.
+    big = {"email": "x" * (17 * 1024 * 1024), "age": 1}
+    code, refused = evaluate(server, ["validated"], {"raw_form": big})
+    assert code == 413 and refused["kind"] == "usage", refused
+
+
+def test_a_read_only_server_refuses_an_evaluation(serve):
+    server = serve("--no-schedule", "--read-only")
+    code, refused = server.request(
+        "POST", "/evaluate", {"targets": ["normalised"], "given": {"raw_form": FORM}}
+    )
+    assert code == 403 and "read-only" in refused["error"], refused
+
+
+def test_queue_first_is_taken_by_a_server_that_allows_it(project, serve):
+    (project / "barca.toml").write_text(GIVEN + "queue_first = true\n")
+    server = serve("--no-schedule")
+    status, answer = evaluate(server, ["normalised"], {"raw_form": FORM}, queue="first")
+    assert status == 200, answer
+    assert answer["values"]["normalised"]["email"] == "ada@example.com"
+
+
+def test_an_entry_of_the_setting_that_cannot_be_given_is_a_load_error(project, serve):
+    (project / "barca.toml").write_text('[server]\ngiven = ["raw_form", "nowhere"]\n')
+    server = serve("--no-schedule")
+    errors = server.get("/health")["load_errors"]
+    assert len(errors) == 1, errors
+    assert errors[0]["file"] == "barca.toml"
+    assert "[server] given" in errors[0]["error"] and "nowhere" in errors[0]["error"]
+    # The entries that can be given still are.
+    status, answer = evaluate(server, ["normalised"], {"raw_form": FORM})
+    assert status == 200, answer
+
+
+def test_without_wait_the_answer_is_the_run_and_its_result_is_read_from_it(serve):
+    server = serve("--no-schedule")
+    status, accepted = evaluate(server, ["normalised"], {"raw_form": FORM}, wait=False)
+    assert status == 202, accepted
+    assert accepted["status"] in ("pending", "running")
+    done = server.finished(accepted["run_id"])
+    run = done["run"]
+    assert run["status"] == "success", done
+    assert run["outcome"]["values"] == {"normalised": {"email": "ada@example.com", "age": 10}}
+    assert run["command"] == "evaluate" and run["triggered_by"] == "evaluation"
+
+
+def test_at_the_timeout_the_evaluation_is_cancelled_and_the_answer_is_504(serve):
+    server = serve("--no-schedule")
+    began = time.monotonic()
+    status, refused = evaluate(server, ["slow"], {"raw_form": {"sleep": 60}}, timeout_seconds=1)
+    took = time.monotonic() - began
+    assert status == 504, refused
+    assert refused["kind"] == "infra" and refused["code"] == 3, refused
+    assert "did not finish within 1s" in refused["error"]
+    assert took < 20, took
+    (row,) = server.get("/history?triggered_by=evaluation")["runs"]
+    assert row["run_id"] in refused["error"] + (refused.get("remediation") or "")
+    # It was stopped: recorded failed, not left running.
+    wait_until(
+        lambda: server.get(f"/runs/{row['run_id']}")["run"]["status"] == "failed",
+        "the timed-out evaluation to be recorded",
+    )
+    assert server.get("/queue")["running"] == []
+
+
+def test_a_client_that_goes_away_cancels_its_evaluation(serve):
+    server = serve("--no-schedule")
+    # The client's own socket timeout: it hangs up before there is an answer.
+    with pytest.raises(OSError):
+        evaluate(server, ["slow"], {"raw_form": {"sleep": 60}}, timeout=1.5)
+    (row,) = server.get("/history?triggered_by=evaluation")["runs"]
+    wait_until(
+        lambda: server.get(f"/runs/{row['run_id']}")["run"]["status"] == "cancelled",
+        "the abandoned evaluation to be cancelled",
+    )
+
+
+# ─── what is recorded ────────────────────────────────────────────────────────
+
+
+def _materializations(project: Path) -> int:
+    with sqlite3.connect(f"file:{project / '.barca/metadata.db'}?mode=ro", uri=True) as db:
+        return db.execute("SELECT COUNT(*) FROM materializations").fetchone()[0]
+
+
+def test_an_evaluation_leaves_the_projects_records_as_they_were(project, serve):
+    server = serve("--no-schedule")
+    real = real_get(server)
+    real_get(server, "echoed")
+    before = _materializations(project)
+
+    given = {"email": "markergiven-7f3a@example.com", "age": 10}
+    status, answer = evaluate(server, ["validated", "echoed"], {"raw_form": given})
+    assert status == 200, answer
+    assert answer["values"]["echoed"] == {"marker": "returnedmark-7f3a"}
+    evaluation = answer["run_id"]
+
+    # The history a user reads leaves evaluations out, unless asked for them.
+    listed = [r["run_id"] for r in server.get("/history")["runs"]]
+    assert evaluation not in listed and real["run"]["run_id"] in listed
+    assert evaluation not in [r["run_id"] for r in server.get("/runs")["runs"]]
+    only = server.get("/history?triggered_by=evaluation")["runs"]
+    assert [r["run_id"] for r in only] == [evaluation]
+    assert only[0]["command"] == "evaluate" and only[0]["status"] == "success"
+    # `barca history` in the project is answered by its server.
+    shown = barca(project, "history", "--json")
+    assert shown.returncode == 0, shown.stderr
+    assert evaluation not in shown.stdout and real["run"]["run_id"] in shown.stdout
+    shown = barca(project, "history", "--json", "--triggered-by", "evaluation")
+    assert shown.returncode == 0, shown.stderr
+    assert evaluation in shown.stdout and real["run"]["run_id"] not in shown.stdout
+
+    # `get` still returns the project's own value, from cache.
+    again = real_get(server)
+    assert again["run"]["steps_executed"] == 0, again
+    value = barca(project, "get", "validated", "-o", "value")
+    assert value.returncode == 0, value.stderr
+    assert json.loads(value.stdout) == REAL
+
+    assert server.stop() == 0
+    # No result of the project was written, and the run's own row is all there is of it.
+    assert _materializations(project) == before
+    with sqlite3.connect(project / ".barca/metadata.db") as db:
+        row = db.execute(
+            "SELECT command, triggered_by, status, scope_json, outcome_json FROM runs "
+            "WHERE run_id = ?",
+            (evaluation,),
+        ).fetchone()
+    assert row[:4] == ("evaluate", "evaluation", "success", None), row
+    assert "values" not in json.loads(row[4])
+    # Neither a given nor a returned value is anywhere under `.barca/` but the scratch.
+    scratch = project / ".barca" / "evaluate"
+    for marker in (b"markergiven-7f3a", b"returnedmark-7f3a"):
+        holding = [
+            path
+            for path in (project / ".barca").rglob("*")
+            if path.is_file() and marker in path.read_bytes()
+        ]
+        assert holding, f"{marker!r} is not even in the scratch"
+        outside = [p for p in holding if scratch not in p.parents]
+        assert outside == [], (marker, outside)
+    logs = server.err + server.stdout
+    assert "markergiven-7f3a" not in logs and "returnedmark-7f3a" not in logs
+
+
+def test_an_evaluation_and_a_run_of_the_same_step_do_not_share_it(project, serve):
+    server = serve("--no-schedule")
+    real = server.submit("held", "get")
+    starts = project / "held.starts"
+    wait_until(lambda: starts.exists(), "the run's step to start")
+    status, accepted = evaluate(
+        server, ["held"], {"raw_form": {"email": "given@example.com"}}, wait=False
+    )
+    assert status == 202, accepted
+    # Both execute the step, each with its own input: neither waits for the other's result.
+    wait_until(lambda: len(starts.read_text().split()) == 2, "the evaluation's step to start")
+    # Nothing shows the evaluation's node as running: only the real run works on it.
+    running = server.get("/runs?status=running")["runs"]
+    assert [r["run_id"] for r in running] == [real["run_id"]], running
+    (project / "release-held").write_text("")
+    evaluated = server.finished(accepted["run_id"])["run"]
+    assert evaluated["outcome"]["values"] == {"held": "given@example.com"}
+    assert server.finished(real["run_id"])["run"]["status"] == "success"
+    value = barca(project, "get", "held", "-o", "value")
+    assert value.returncode == 0, value.stderr
+    assert json.loads(value.stdout) == "pipeline@example.com"
+    assert len(starts.read_text().split()) == 2
+
+
+def test_an_evaluation_that_waits_is_cancelled_when_the_server_drains(project, serve):
+    server = serve("--no-schedule", "--max-runs", "1")
+    real = server.submit("held", "get")
+    wait_until(lambda: (project / "held.starts").exists(), "the run's step to start")
+    status, accepted = evaluate(server, ["normalised"], {"raw_form": FORM}, wait=False)
+    assert status == 202 and accepted["status"] == "pending", accepted
+    server.send(signal.SIGTERM)
+    wait_until(
+        lambda: server.run(accepted["run_id"])["run"]["status"] == "cancelled",
+        "the waiting evaluation to be cancelled",
+    )
+    (project / "release-held").write_text("")
+    assert server.exited() == 0
+    # The next server starts nothing of it: its values went with the server that had them.
+    after = serve("--no-schedule", "--max-runs", "1")
+    assert after.run(accepted["run_id"])["run"]["status"] == "cancelled"
+    assert after.run(real["run_id"])["run"]["status"] == "success"
+    assert after.get("/queue")["queued"] == []
+    code, refused = after.request("POST", f"/runs/{accepted['run_id']}/replay", {})
+    assert code == 409, refused
+
+
+# ─── the command ─────────────────────────────────────────────────────────────
+
+
+def test_the_command_evaluates_on_a_server_and_prints_as_it_does_here(project, serve, tmp_path):
+    server = serve("--no-schedule")
+    real_get(server)
+    form = tmp_path / "form.json"
+    form.write_text(json.dumps(FORM))
+
+    # Named, from anywhere; and found by its socket, in the project.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    for cwd, where in [(elsewhere, ["--server", server.url]), (project, [])]:
+        done = barca(
+            cwd, "evaluate", "validated", "normalised", "--given", f"raw_form=@{form}", *where
+        )
+        assert done.returncode == 0, done.stderr
+        answer = json.loads(done.stdout)
+        assert answer["status"] == "success"
+        assert list(answer["values"]) == ["validated", "normalised"]
+        assert answer["values"]["validated"] == REFUSED
+        assert done.stdout.startswith('{\n  "run_id": ')
+
+    # An inline value.
+    done = barca(
+        project, "evaluate", "validated", "--given", f"raw_form=@{form}", "--given", "threshold=5"
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["values"] == {"validated": REAL}
+
+    # A failed step: the answer on stdout, the step's error on stderr, exit 1.
+    done = barca(project, "evaluate", "strict", "--given", 'raw_form={"email": "a@b"}')
+    assert done.returncode == 1, (done.stdout, done.stderr)
+    assert json.loads(done.stdout)["status"] == "failed"
+    assert envelope(done)["kind"] == "step_failed"
+
+    # The server's refusal is the command's error.
+    done = barca(project, "evaluate", "validated", "--given", "normalised={}")
+    assert done.returncode == 2, (done.stdout, done.stderr)
+    assert "[server] given" in envelope(done)["error"]
+
+    # The timeout: exit 3.
+    done = barca(project, "evaluate", "slow", "--given", 'raw_form={"sleep": 60}', "--timeout", "1")
+    assert done.returncode == 3, (done.stdout, done.stderr)
+    assert envelope(done)["kind"] == "infra" and "timeout" in envelope(done)["error"]
+
+    # Refused before anything is sent: a table file, and a place behind the schedule.
+    for args, says in [
+        (["--given", "raw_form=@rows.parquet"], "JSON"),
+        (["--given", "raw_form={}", "--queue", "last"], "--queue last"),
+        (["--given", "raw_form={}", "--timeout", "0"], "--timeout"),
+    ]:
+        done = barca(project, "evaluate", "validated", *args)
+        assert done.returncode == 2, (args, done.stdout, done.stderr)
+        assert envelope(done)["kind"] == "usage"
+        assert says in envelope(done)["error"], envelope(done)
+    assert [r["command"] for r in server.get("/history")["runs"]] == ["get"]
+
+
+def test_on_this_machine_the_command_has_a_timeout_and_no_queue(project):
+    done = barca(
+        project,
+        "evaluate",
+        "slow",
+        "pipeline.py",
+        "--given",
+        'raw_form={"sleep": 60}',
+        "--timeout",
+        "1",
+    )
+    assert done.returncode == 3, (done.stdout, done.stderr)
+    assert envelope(done)["kind"] == "infra" and "timed out" in envelope(done)["error"]
+    done = barca(
+        project, "evaluate", "slow", "pipeline.py", "--given", "raw_form={}", "--queue", "first"
+    )
+    assert done.returncode == 2, (done.stdout, done.stderr)
+    assert "--queue" in envelope(done)["error"]
+
+
+def test_a_server_without_the_route_is_refused_before_anything_is_sent(project, tmp_path):
+    """A server that reports no `capabilities.evaluate` (an older barca)."""
+    import http.server
+    import threading
+
+    seen: list[str] = []
+
+    class Old(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            body = json.dumps(
+                {
+                    "status": "ok",
+                    "version": "0.64.2",
+                    "api_version": 1,
+                    "env": "default",
+                    "capabilities": {"event_resume": 1},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            seen.append(self.path)
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    old = http.server.HTTPServer(("127.0.0.1", 0), Old)
+    threading.Thread(target=old.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{old.server_port}"
+        done = barca(project, "evaluate", "validated", "--given", "raw_form={}", "--server", url)
+    finally:
+        old.shutdown()
+    assert done.returncode == 2, (done.stdout, done.stderr)
+    assert "has no `evaluate`" in envelope(done)["error"]
+    assert "/evaluate" not in seen
+
+
+# ─── barca.evaluate ──────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def api(project, monkeypatch):
+    for name in [n for n in os.environ if n.startswith(helpers.SCRUB)]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("BARCA_POOL_SIZE", "2")
+    monkeypatch.chdir(project)
+    return barca_api
+
+
+def test_the_python_function_evaluates_here(project, api):
+    assert barca(project, "get", "validated", "pipeline.py").returncode == 0
+    given = {"raw_form": FORM}
+    assert api.evaluate("validated", "pipeline.py", given=given) == REFUSED
+    assert api.evaluate(["validated"], "pipeline.py", given=given) == {"validated": REFUSED}
+    several = api.evaluate(["normalised", "validated"], "pipeline.py", given=given)
+    assert several == {"normalised": {"email": "ada@example.com", "age": 10}, "validated": REFUSED}
+    assert api.get("validated", "pipeline.py") == REAL
+
+    with pytest.raises(api.BarcaError) as failed:
+        api.evaluate("strict", "pipeline.py", given={"raw_form": {"email": "a@b"}})
+    assert failed.value.kind == "step_failed"
+    with pytest.raises(api.BarcaError) as refused:
+        api.evaluate("threshold", "pipeline.py", given=given)
+    assert refused.value.kind == "usage"
+    with pytest.raises(api.BarcaError) as late:
+        api.evaluate("slow", "pipeline.py", given={"raw_form": {"sleep": 60}}, timeout=1)
+    assert late.value.kind == "infra"
+    with pytest.raises(ValueError):
+        api.evaluate("validated", "pipeline.py", given={"raw_form": float("nan")})
+    with pytest.raises(ValueError):
+        api.evaluate("validated", "pipeline.py", given={})
+
+
+def test_the_python_function_evaluates_on_a_server(project, serve, api, tmp_path):
+    server = serve("--no-schedule")
+    real_get(server)
+    given = {"raw_form": FORM}
+    assert api.evaluate("validated", given=given, server=server.url) == REFUSED
+    assert api.evaluate(["validated"], given=given, server=server.url) == {"validated": REFUSED}
+    assert api.evaluate("validated", given={**given, "threshold": 5}, server=server.url) == REAL
+
+    with pytest.raises(api.BarcaError) as failed:
+        api.evaluate("strict", given={"raw_form": {"email": "a@b"}}, server=server.url)
+    assert failed.value.kind == "step_failed"
+    # A node the server does not let a request give.
+    with pytest.raises(api.BarcaError) as refused:
+        api.evaluate("validated", given={"normalised": {}}, server=server.url)
+    assert refused.value.kind == "usage"
+    assert "[server] given" in str(refused.value)
+    with pytest.raises(api.BarcaError) as first:
+        api.evaluate("validated", given=given, server=server.url, queue="first")
+    assert first.value.kind == "usage"
