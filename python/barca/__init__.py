@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     )
     from barca.client import Client, Run
 
-__version__ = "0.64.2"
+__version__ = "0.65.0"
 
 __all__ = [
     "group",
