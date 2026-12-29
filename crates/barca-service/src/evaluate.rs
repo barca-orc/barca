@@ -29,6 +29,9 @@ pub const DEFAULT_TIMEOUT_SECS: f64 = 60.0;
 pub const MAX_TIMEOUT_SECS: f64 = 86_400.0;
 /// The most bytes the body of `POST /evaluate` may be.
 pub const MAX_REQUEST_BYTES: usize = 4 * MAX_GIVEN_BYTES;
+/// How often a generation of the scratch is measured against [`SCRATCH_MAX_BYTES`] at most:
+/// measuring walks every file of it.
+const SCRATCH_MEASURE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A value supplied for a node.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,22 +61,24 @@ impl TableFormat {
 impl Supplied {
     /// The value in a file named `name`, by its extension: `.json`, `.parquet` or `.csv`.
     pub fn from_file(name: &str, bytes: Vec<u8>) -> Result<Self, BarcaError> {
+        match Self::file_format(name)? {
+            None => Self::from_json(&bytes).map_err(|why| usage(format!("'{name}' {why}"))),
+            Some(format) => Ok(Supplied::Table { format, bytes }),
+        }
+    }
+
+    /// What the file named `name` holds, by its extension: `None` for JSON, else the table
+    /// format. Any other extension is refused.
+    fn file_format(name: &str) -> Result<Option<TableFormat>, BarcaError> {
         let ext = Path::new(name)
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
         match ext.as_str() {
-            "json" => Self::from_json(&bytes)
-                .map_err(|e| BarcaError::Usage(format!("'{name}' is not valid JSON: {e}"))),
-            "parquet" => Ok(Supplied::Table {
-                format: TableFormat::Parquet,
-                bytes,
-            }),
-            "csv" => Ok(Supplied::Table {
-                format: TableFormat::Csv,
-                bytes,
-            }),
+            "json" => Ok(None),
+            "parquet" => Ok(Some(TableFormat::Parquet)),
+            "csv" => Ok(Some(TableFormat::Csv)),
             _ => Err(BarcaError::Usage(format!(
                 "'{name}' cannot be given: a value is a .json, .parquet or .csv file (a pickle \
                  is never accepted: loading one runs the code it names)"
@@ -81,10 +86,93 @@ impl Supplied {
         }
     }
 
-    /// The JSON value `text` is.
-    pub fn from_json(text: &[u8]) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(text).map(Supplied::Json)
+    /// Read the value for `node` from the file at `path`. Its extension, that it is a regular
+    /// file and its size are checked before a byte of it is read.
+    pub fn read_file(node: &str, path: &str) -> Result<Self, BarcaError> {
+        Self::file_format(path)?;
+        let bytes = read_given_file(node, path)?;
+        Self::from_file(path, bytes)
     }
+
+    /// The JSON value `text` is, or why it is not one that can be given (the rest of a
+    /// sentence that names the value: `is not valid JSON: ...`).
+    pub fn from_json(text: &[u8]) -> Result<Self, String> {
+        json_value(text).map(Supplied::Json)
+    }
+}
+
+/// The bytes of the file at `path`, given for `node`: a regular file of at most
+/// [`MAX_GIVEN_BYTES`], checked before it is read (a device or a pipe is never opened).
+pub fn read_given_file(node: &str, path: &str) -> Result<Vec<u8>, BarcaError> {
+    let cannot = |why: String| {
+        BarcaError::Usage(format!(
+            "cannot read the value given for '{node}' from {path}: {why}"
+        ))
+    };
+    let meta = std::fs::metadata(path).map_err(|e| cannot(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(cannot("it is not a regular file".into()));
+    }
+    if meta.len() > MAX_GIVEN_BYTES as u64 {
+        return Err(usage(format!(
+            "the value given for '{node}' ({path}) is {} bytes, more than the {} a given value \
+             may be",
+            meta.len(),
+            crate::text::human(MAX_GIVEN_BYTES as u64)
+        )));
+    }
+    std::fs::read(path).map_err(|e| cannot(e.to_string()))
+}
+
+/// The JSON value `text` is, or why it cannot be given, as the rest of a sentence that names
+/// the value. An integer outside 64 bits is refused: it would be read as a float, and reach
+/// the step rounded (`12345678901234567890123` as `1.2345678901234568e+22`), where the
+/// pipeline's own JSON artifact keeps the integer.
+pub fn json_value(text: &[u8]) -> Result<serde_json::Value, String> {
+    let value = serde_json::from_slice(text).map_err(|e| format!("is not valid JSON: {e}"))?;
+    match inexact_integer(text) {
+        Some(integer) => Err(format!(
+            "holds the integer {integer}, which is outside the 64-bit range a given value \
+             keeps exactly (-9223372036854775808 to 18446744073709551615): it would reach the \
+             step as a rounded float\nGive it as a string, or as a float if the rounding is \
+             meant ({integer}.0)."
+        )),
+        None => Ok(value),
+    }
+}
+
+/// The first integer literal of the valid JSON `text` that neither an `i64` nor a `u64`
+/// holds: what `serde_json` reads as a float.
+fn inexact_integer(text: &[u8]) -> Option<String> {
+    let mut at = 0;
+    while at < text.len() {
+        match text[at] {
+            b'"' => {
+                at += 1;
+                while at < text.len() && text[at] != b'"' {
+                    at += if text[at] == b'\\' { 2 } else { 1 };
+                }
+                at += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = at;
+                while at < text.len()
+                    && matches!(text[at], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    at += 1;
+                }
+                let token = std::str::from_utf8(&text[start..at]).unwrap_or_default();
+                if !token.contains(['.', 'e', 'E'])
+                    && token.parse::<i64>().is_err()
+                    && token.parse::<u64>().is_err()
+                {
+                    return Some(token.to_string());
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    None
 }
 
 /// One `NODE=VALUE`.
@@ -306,6 +394,8 @@ fn pickle_refused(id: &str) -> BarcaError {
 
 /// The run hash of a given value: a hash of its bytes under a prefix of its own, never equal
 /// to a computed run hash or an uploaded pin's.
+/// `format` is the format of `bytes`, or `<format>-rows` for the JSON of rows that were
+/// converted to a table: a `.csv` file whose text is that JSON is another value.
 fn given_run_hash(format: &str, bytes: &[u8]) -> String {
     let mut tagged = b"barca-given\0".to_vec();
     tagged.extend_from_slice(format.as_bytes());
@@ -375,22 +465,41 @@ fn still_at(file: &std::fs::File, path: &Path) -> bool {
 /// Delete the generation at `dir` when no evaluation holds it. Its database's kept connection
 /// (this process may have one) is closed first; no other connection is.
 fn retire(dir: &Path) {
-    let lock = match std::fs::OpenOptions::new()
+    // The lock is created when it is missing (a generation half deleted before, or one an
+    // evaluation is creating right now): whoever is about to use the directory takes the
+    // same lock, and either holds it already (nothing is deleted) or waits for this to end
+    // and finds its lock file gone ([`still_at`]).
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .create(true)
         .write(true)
+        .truncate(false)
         .open(dir.join("lock"))
-    {
-        Ok(lock) => lock,
-        // Half deleted before (the lock goes with the rest): nothing holds it.
-        Err(_) => {
-            let _ = std::fs::remove_dir_all(dir);
-            return;
-        }
+    else {
+        // The directory itself is gone, or cannot be written: nothing to delete here.
+        let _ = std::fs::remove_dir(dir);
+        return;
     };
     if lock.try_lock().is_err() {
         return;
     }
     crate::db::close_connection(&dir.join("metadata.db").display().to_string());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Whether the generation at `dir` holds more than `max_bytes`, measured at most once in
+/// `every`: the time of the last measurement is the modification time of `measured` in it.
+fn over_size(dir: &Path, max_bytes: u64, every: std::time::Duration) -> bool {
+    let mark = dir.join("measured");
+    let recent = std::fs::metadata(&mark)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age < every);
+    if recent {
+        return false;
+    }
+    let _ = std::fs::write(&mark, b"");
+    dir_bytes(dir) > max_bytes
 }
 
 impl Scratch {
@@ -401,7 +510,13 @@ impl Scratch {
             .parent()
             .unwrap_or(Path::new("."))
             .join(barca_store::gc::EVALUATE_DIR);
-        Self::open_at(cfg, &root, SCRATCH_MAX_AGE, SCRATCH_MAX_BYTES)
+        Self::open_at(
+            cfg,
+            &root,
+            SCRATCH_MAX_AGE,
+            SCRATCH_MAX_BYTES,
+            SCRATCH_MEASURE_EVERY,
+        )
     }
 
     fn open_at(
@@ -409,6 +524,7 @@ impl Scratch {
         root: &Path,
         max_age: std::time::Duration,
         max_bytes: u64,
+        measure_every: std::time::Duration,
     ) -> Result<Self, BarcaError> {
         let failed = |e: std::io::Error| {
             BarcaError::Io(std::io::Error::new(
@@ -426,7 +542,7 @@ impl Scratch {
                 now.saturating_sub(*born) <= max_age.as_secs() && !dir.join("full").exists()
             });
             let current = match current {
-                Some((_, dir)) if dir_bytes(dir) > max_bytes => {
+                Some((_, dir)) if over_size(dir, max_bytes, measure_every) => {
                     // Said once, so the next evaluation does not measure it again.
                     let _ = std::fs::write(dir.join("full"), b"");
                     None
@@ -441,13 +557,19 @@ impl Scratch {
                 }
             };
             std::fs::create_dir_all(&dir).map_err(failed)?;
-            let lock = std::fs::OpenOptions::new()
+            let lock = match std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(false)
                 .open(dir.join("lock"))
-                .map_err(failed)?;
+            {
+                Ok(lock) => lock,
+                // Deleted by another evaluation between the two lines above.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(failed(e)),
+            };
             lock.lock_shared().map_err(failed)?;
+            // Checked with the lock held: from here no other evaluation deletes it.
             if !still_at(&lock, &dir.join("lock")) {
                 continue;
             }
@@ -470,6 +592,11 @@ impl Scratch {
             // evaluation changes nothing there. The scratch is bounded here instead.
             scratch.cache_max_size = barca_model::cache_size::MaxSize::Off;
             scratch.cache_pack_small = false;
+            // No sink is written, whatever the project's setting says: the nodes computed
+            // have none (`not_evaluable`), and a held node's sink is the project's to
+            // publish. Without this, a held node's cache hit would be published again at
+            // its real destination, because this state has no record that it ever was.
+            scratch.sinks = barca_model::sinks_mode::SinksMode::Off;
             return Ok(Self {
                 cfg: scratch,
                 given,
@@ -526,49 +653,72 @@ impl Recorded {
     }
 
     /// The result a run of the project reads `id` at: its pinned one, else its latest
-    /// successful one.
-    async fn result(&self, id: &str) -> Option<(String, OutputRef)> {
+    /// successful one. With the id of its row.
+    async fn result(&self, id: &str) -> Option<(String, OutputRef, i64)> {
         let reader = self.reader.as_ref()?;
         match self.pins.get(id) {
-            Some(pin) => crate::db::success_at(reader, id, &pin.run_hash)
+            Some(pin) => crate::db::success_row_at(reader, id, &pin.run_hash)
                 .await
-                .map(|output| (pin.run_hash.clone(), output)),
+                .map(|(row, output)| (pin.run_hash.clone(), output, row)),
             None => crate::db::latest_success(reader, id)
                 .await
-                .map(|row| (row.run_hash, row.output)),
+                .map(|row| (row.run_hash, row.output, row.id)),
         }
     }
+}
+
+/// The run hash a boundary node is held at: its recorded run hash with which materialization
+/// of it is read, so that a result written again under the same run hash (`barca get
+/// --refresh NODE` of unchanged code) is another input and what was computed from the old
+/// bytes is not a cache hit. The materialization is named by the hash of its bytes when that
+/// was recorded, else by its row. Only the scratch state ever sees this hash.
+fn recorded_run_hash(run_hash: &str, output: &OutputRef, row: i64) -> String {
+    let which = match &output.content_hash {
+        Some(digest) => format!("content\0{digest}"),
+        None => format!("row\0{row}"),
+    };
+    crate::hash::sha256_hex(format!("barca-recorded\0{run_hash}\0{which}").as_bytes())
 }
 
 /// `recorded` as a file this machine has: itself, or its local copy when it names an object
 /// of the project's store. `None` when it is not on this disk.
 fn local_copy(cfg: &crate::config::ResolvedConfig, recorded: &str) -> Option<String> {
-    if barca_model::uri::local_path(recorded).is_some() {
-        return crate::packs::is_file(recorded).then(|| recorded.to_string());
-    }
-    let rel = recorded
-        .strip_prefix(cfg.artifact_root.trim_end_matches('/'))?
-        .strip_prefix('/')?;
-    if rel
-        .split('/')
-        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    // The local copy of an object of the project's store first: it is what a run reads.
+    let mirrored = || {
+        let rel = recorded
+            .strip_prefix(cfg.artifact_root.trim_end_matches('/'))?
+            .strip_prefix('/')?;
+        if rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return None;
+        }
+        let local = Path::new(&cfg.local_artifact_dir).join(rel);
+        local.is_file().then(|| local.display().to_string())
+    };
+    if recorded.contains("://")
+        && let Some(local) = mirrored()
     {
-        return None;
+        return Some(local);
     }
-    let local = Path::new(&cfg.local_artifact_dir).join(rel);
-    local.is_file().then(|| local.display().to_string())
+    // A plain path, or a `file://` store's object: the file it names.
+    let path = barca_model::uri::local_path(recorded)?.to_str()?;
+    crate::packs::is_file(path).then(|| path.to_string())
 }
 
-/// Each boundary node held at the result the project recorded.
+/// Each boundary node held at the result the project recorded, and the run hashes the
+/// project recorded those results under.
 async fn boundary_seeds(
     cfg: &crate::config::ResolvedConfig,
     recorded: &Recorded,
     boundary: &[(String, String)],
-) -> Result<Vec<Seed>, BarcaError> {
+) -> Result<(Vec<Seed>, Vec<String>), BarcaError> {
     let mut seeds = Vec::with_capacity(boundary.len());
+    let mut run_hashes = Vec::with_capacity(boundary.len());
     for (id, reader) in boundary {
         let name = short_name(id);
-        let Some((run_hash, mut output)) = recorded.result(id).await else {
+        let Some((run_hash, mut output, row)) = recorded.result(id).await else {
             return Err(usage(format!(
                 "'{name}', an input of '{}', is not given and has no recorded result: an \
                  evaluation reads such an input as the pipeline last computed it and never \
@@ -588,12 +738,13 @@ async fn boundary_seeds(
         output.path = local;
         seeds.push(Seed {
             node_id: id.clone(),
-            run_hash,
+            run_hash: recorded_run_hash(&run_hash, &output, row),
             output,
             kind: Seeded::Recorded,
         });
+        run_hashes.push(run_hash);
     }
-    Ok(seeds)
+    Ok((seeds, run_hashes))
 }
 
 /// `python -m barca._value` for the scratch state.
@@ -670,7 +821,11 @@ async fn given_seed(
             )));
         }
     };
-    let run_hash = given_run_hash(format, &bytes);
+    let run_hash = if format == supplied {
+        given_run_hash(format, &bytes)
+    } else {
+        given_run_hash(&format!("{format}-rows"), &bytes)
+    };
     let dest = scratch.given.join(format!("{run_hash}.{format}"));
     let dest_str = dest.display().to_string();
     let io = |e: std::io::Error| {
@@ -681,9 +836,13 @@ async fn given_seed(
     };
     // The same value given before is already there, checked.
     if !dest.is_file() {
+        // Its own name, also among the requests of this process that give the same value
+        // at the same moment.
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let tmp = scratch.given.join(format!(
-            ".{run_hash}.{}.{}.tmp",
+            ".{run_hash}.{}.{}.{}.tmp",
             std::process::id(),
+            WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             barca_model::time::now_secs_f64().to_bits()
         ));
         let tmp_str = tmp.display().to_string();
@@ -787,7 +946,7 @@ pub struct EvaluateRequest {
     pub targets: Vec<String>,
     /// The value of each given node, by its name: a JSON value for a node that writes json, a
     /// list of row objects for a node that writes a table. At least one.
-    pub given: serde_json::Map<String, serde_json::Value>,
+    pub given: GivenValues,
     /// The deployed files to read (`[]`: all of them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
@@ -820,15 +979,80 @@ impl EvaluateRequest {
         timeout_of(self.timeout_seconds, "`timeout_seconds`")
     }
 
-    /// The given values as [`Given`]s.
-    pub fn given(&self) -> Vec<Given> {
-        self.given
-            .iter()
+    /// The given values as [`Given`]s, taken out of the request.
+    pub fn take_given(&mut self) -> Vec<Given> {
+        std::mem::take(&mut self.given.0)
+            .into_iter()
             .map(|(node, value)| Given {
-                node: node.clone(),
-                value: Supplied::Json(value.clone()),
+                node,
+                value: Supplied::Json(value),
             })
             .collect()
+    }
+}
+
+/// `given` of a request: each node named once, with its JSON value, in the order written.
+/// Read from JSON, a node named twice is refused (a JSON object read into a map keeps the
+/// last and says nothing), and so is a value with an integer outside 64 bits
+/// ([`json_value`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GivenValues(pub Vec<(String, serde_json::Value)>);
+
+impl GivenValues {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The nodes, as the request names them.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// Add `value` for `name`; `false` when the node is already given.
+    pub fn insert(&mut self, name: String, value: serde_json::Value) -> bool {
+        if self.0.iter().any(|(given, _)| *given == name) {
+            return false;
+        }
+        self.0.push((name, value));
+        true
+    }
+}
+
+impl Serialize for GivenValues {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        as_map(&self.0, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for GivenValues {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = GivenValues;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object of node to JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<GivenValues, A::Error> {
+                use serde::de::Error;
+                let mut given = GivenValues::default();
+                while let Some((name, raw)) =
+                    map.next_entry::<String, Box<serde_json::value::RawValue>>()?
+                {
+                    let value = json_value(raw.get().as_bytes()).map_err(|why| {
+                        let why = why.lines().next().unwrap_or_default();
+                        A::Error::custom(format!("the value given for '{name}' {why}"))
+                    })?;
+                    if !given.insert(name.clone(), value) {
+                        return Err(A::Error::custom(format!("'{name}' is given twice")));
+                    }
+                }
+                Ok(given)
+            }
+        }
+        deserializer.deserialize_map(Visitor)
     }
 }
 
@@ -836,8 +1060,11 @@ impl EvaluateRequest {
 pub fn timeout_of(seconds: Option<f64>, what: &str) -> Result<std::time::Duration, String> {
     let seconds = seconds.unwrap_or(DEFAULT_TIMEOUT_SECS);
     if !(seconds.is_finite() && seconds > 0.0 && seconds <= MAX_TIMEOUT_SECS) {
+        // As JSON writes it: `1e308`, not its 309 digits.
+        let shown = serde_json::Number::from_f64(seconds)
+            .map_or_else(|| seconds.to_string(), |n| n.to_string());
         return Err(format!(
-            "{what} must be more than 0 and at most {MAX_TIMEOUT_SECS} seconds, not {seconds}"
+            "{what} must be more than 0 and at most {MAX_TIMEOUT_SECS} seconds, not {shown}"
         ));
     }
     Ok(std::time::Duration::from_secs_f64(seconds))
@@ -1060,7 +1287,9 @@ pub fn answer_of(outcome: &crate::outcome::Outcome) -> Option<String> {
 pub struct Request<'a> {
     /// The assets to return, named as `get` targets are.
     pub targets: &'a [String],
-    pub given: &'a [Given],
+    /// The given values. They are dropped once written to the scratch: the run reads the
+    /// files, so a server holds a request's values in memory no longer than that.
+    pub given: Vec<Given>,
     /// The files the graph was loaded from, for messages.
     pub files: &'a [String],
 }
@@ -1105,7 +1334,10 @@ pub async fn evaluate(
         let node = dag.get_node(id).expect("resolved node exists");
         let format = match node.decl.artifact_serializer {
             Some(kind) => Some(declared_format(id, kind)?.to_string()),
-            None => recorded.result(id).await.map(|(_, output)| output.format),
+            None => recorded
+                .result(id)
+                .await
+                .map(|(_, output, _)| output.format),
         };
         match format.as_deref() {
             Some("pickle") => return Err(pickle_refused(id)),
@@ -1127,8 +1359,8 @@ pub async fn evaluate(
     // results this evaluation reads where they are: the run takes its own hold only when it
     // starts, and a run in the scratch state names no result of the project.
     let hold = barca_store::gc::pin("evaluation");
-    let mut seeds = boundary_seeds(cfg, &recorded, &checked.boundary).await?;
-    hold.run_hashes(seeds.iter().map(|seed| &seed.run_hash));
+    let (mut seeds, recorded_hashes) = boundary_seeds(cfg, &recorded, &checked.boundary).await?;
+    hold.run_hashes(recorded_hashes.iter());
     hold.nodes(seeds.iter().map(|seed| seed.node_id.clone()));
     // Its reader and view close before the run: the project's database is not held meanwhile.
     drop(recorded);
@@ -1144,6 +1376,8 @@ pub async fn evaluate(
             )
             .await?,
         );
+        // Written (or refused): this copy of the value is not needed again.
+        drop(given);
     }
     let mut options = run.options;
     // What a seeded node's missing file is reported as (a file removed while the run read it).

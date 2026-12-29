@@ -289,15 +289,36 @@ def test_the_same_value_again_is_a_cache_hit(project):
     assert again["steps_executed"] == 0
 
 
+def _dump(db: Path) -> list[str]:
+    """Every statement and row of the database at `db`, as `sqlite3` dumps it."""
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        return list(con.iterdump())
+    finally:
+        con.close()
+
+
 def test_the_projects_own_state_is_untouched(project):
     real = _get(project, "validated")
     assert real == {"ok": True, "errors": []}
     _get(project, "risk_score")
+    _get(project, "exported")  # a node with a sink, which the pipeline wrote
+    database = project / ".barca" / "metadata.db"
+    # The database's own journal files are not content: they are folded in by any reader.
+    # `calls/` is this pipeline's own count of the steps that ran.
+    transient = (".barca/evaluate", ".barca/metadata.db-wal", ".barca/metadata.db-shm", "calls")
     before = _state(project)
+    dump = _dump(database)
+    files = _digests(project, skip=transient)
     out, _ = _evaluate(project, "validated", "risk_score", "--given", f"raw_form={FORM}")
     assert out["values"]["validated"] == {"ok": False, "errors": ["age"]}
     _evaluate(project, "strict", "--given", "raw_form={}", code=1)
     assert _state(project) == before
+    # Every row of the project's database, and every file of the project outside the
+    # scratch (its sinks and its artifacts included), is as it was: an evaluation on this
+    # machine adds nothing to the project and changes nothing in it.
+    assert _dump(database) == dump
+    assert _digests(project, skip=transient) == files
     # The pipeline's own value is still the pipeline's, and nothing is computed for it.
     calls = _calls(project, "normalised")
     assert _get(project, "validated") == real
@@ -349,7 +370,7 @@ def test_what_cannot_be_evaluated_is_a_usage_error_naming_the_node(project, args
 
 
 def test_a_given_value_must_be_json_or_a_data_file(project):
-    assert "is not JSON" in _refused(project, "validated", "--given", "raw_form=hello")
+    assert "is not valid JSON" in _refused(project, "validated", "--given", "raw_form=hello")
     assert "is not NODE=VALUE" in _refused(project, "validated", "--given", "raw_form")
     (project / "form.pkl").write_bytes(b"\x80\x05N.")
     message = _refused(project, "validated", "--given", "raw_form=@form.pkl")
@@ -462,3 +483,236 @@ def _refused_any(project, *args):
     envelope = json.loads(r.stderr.strip().splitlines()[-1])
     assert envelope["kind"] == "usage", envelope
     return envelope["error"] + "\n" + (envelope.get("remediation") or "")
+
+
+# ─── nothing leaves the scratch ──────────────────────────────────────────────
+
+SIDE = """
+import time
+
+from barca import asset, sink
+
+
+@asset()
+def a() -> int:
+    return 1
+
+
+@asset()
+@sink("out/side.json")
+def side() -> dict:
+    return {"side": time.time()}
+
+
+@asset()
+@sink("out/dataset/")
+def table():
+    import pyarrow as pa
+
+    return pa.table({"n": [1, 2]})
+
+
+@asset(inputs={"a": a, "side": side})
+def d(a: int, side: dict) -> dict:
+    return {"a": a, "side": side["side"]}
+
+
+@asset(inputs={"a": a, "table": table})
+def rows(a: int, table) -> int:
+    return a + len(table)
+
+
+@asset(inputs={"a": a})
+@sink("out/slice.json")
+def sunk(a: int) -> dict:
+    return {"a": a}
+
+
+@asset(inputs={"secret": a})
+def boom(secret) -> int:
+    print(f"printing {secret}")
+    raise ValueError(f"bad value {secret}")
+
+
+@asset(inputs={"a": a})
+def echo(a):
+    return {"got": a, "type": type(a).__name__}
+"""
+
+
+def _digests(project: Path, *, skip: tuple[str, ...] = ()) -> dict[str, str]:
+    """Every file under `project` with its digest, but those under a directory in `skip`
+    (relative to the project) and Python's bytecode caches."""
+    out = {}
+    for path in sorted(project.rglob("*")):
+        rel = path.relative_to(project).as_posix()
+        if "__pycache__" in rel or any(rel == s or rel.startswith(s + "/") for s in skip):
+            continue
+        if path.is_file():
+            out[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return out
+
+
+def test_a_sink_of_an_input_read_as_recorded_is_never_written(tmp_path: Path):
+    pytest.importorskip("pyarrow")
+    (tmp_path / "pipeline.py").write_text(SIDE)
+    for target in ("d", "rows"):
+        assert barca(tmp_path, "get", target).returncode == 0
+    # The sinks are changed by hand after the pipeline wrote them: an evaluation that
+    # published a sink again would put the recorded result back.
+    file_sink = tmp_path / "out" / "side.json"
+    file_sink.write_text('{"tampered": 1}')
+    dataset_files = [p for p in (tmp_path / "out" / "dataset").rglob("*") if p.is_file()]
+    assert dataset_files, "the pipeline wrote its dataset sink"
+    for path in dataset_files:
+        path.write_bytes(b"tampered")
+    before = _digests(tmp_path, skip=(".barca",))
+    for _ in range(2):
+        out, r = _evaluate(tmp_path, "d", "rows", "--given", "a=4")
+        assert out["values"]["d"]["a"] == 4 and out["values"]["rows"] == 6
+        assert "sink" not in r.stderr, r.stderr
+        assert _digests(tmp_path, skip=(".barca",)) == before
+    assert file_sink.read_text() == '{"tampered": 1}'
+    # A node the evaluation would compute is still refused for its sink, not run without it.
+    message = _refused_any(tmp_path, "sunk", "--given", "a=4")
+    assert "'sunk'" in message and "it has a sink" in message
+    assert not (tmp_path / "out" / "slice.json").exists()
+    # The project's next run finds its sinks as an evaluation left them: owed nothing.
+    assert _digests(tmp_path, skip=(".barca",)) == before
+
+
+class _Recorder:
+    """An HTTP server that records every request it is sent, of any method."""
+
+    def __init__(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.requests: list[tuple[str, str, bytes]] = []
+        recorder = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _any(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                recorder.requests.append((self.command, self.path, body))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            do_GET = do_POST = do_PUT = _any
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_an_evaluation_reports_to_no_telemetry_integration(tmp_path: Path):
+    from .helpers import clean_env
+
+    (tmp_path / "pipeline.py").write_text(SIDE)
+    recorder = _Recorder()
+    try:
+        env = clean_env(
+            "DD_",
+            "SLACK_",
+            BARCA_SLACK_WEBHOOK_URL=f"{recorder.url}/services/T0/B0/TOKEN",
+            BARCA_TEST_SLACK_ALLOW_HTTP="1",
+            BARCA_TELEMETRY="datadog",
+            DD_TRACE_AGENT_URL=recorder.url,
+        )
+        given = 'a={"k": "GIVEN-SECRET-VALUE"}'
+        failed = barca(tmp_path, "evaluate", "boom", "pipeline.py", "--given", given, env=env)
+        assert failed.returncode == 1, failed.stderr
+        assert "GIVEN-SECRET-VALUE" in failed.stderr, "the caller still sees its step's error"
+        ok = barca(tmp_path, "evaluate", "echo", "--given", "a=5", env=env)
+        assert ok.returncode == 0, ok.stderr
+        assert recorder.requests == [], [(m, p) for m, p, _ in recorder.requests]
+        # The integrations are on for a run of the project: the recorder would have seen one.
+        real = barca(tmp_path, "get", "boom", env=env)
+        assert real.returncode == 1, real.stderr
+        assert recorder.requests, "a real failing run posts"
+    finally:
+        recorder.close()
+    # No notification state and no trace mark in the scratch either.
+    (scratch,) = (tmp_path / ".barca" / "evaluate").iterdir()
+    con = sqlite3.connect(f"file:{scratch / 'metadata.db'}?mode=ro", uri=True)
+    try:
+        tables = {n for (n,) in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "notifications" in tables:
+            assert con.execute("SELECT count(*) FROM notifications").fetchone()[0] == 0
+        assert con.execute("SELECT count(*) FROM runs WHERE trace IS NOT NULL").fetchone()[0] == 0
+    finally:
+        con.close()
+
+
+def test_a_boundary_input_refreshed_in_place_is_read_anew(tmp_path: Path):
+    (tmp_path / "pipeline.py").write_text(SIDE)
+    assert barca(tmp_path, "get", "d").returncode == 0
+    first, _ = _evaluate(tmp_path, "d", "--given", "a=2")
+    again, _ = _evaluate(tmp_path, "d", "--given", "a=2")
+    assert again["steps_executed"] == 0 and again["values"] == first["values"]
+    # The same code computed again: the result is rewritten under the run hash it had.
+    refreshed = barca(tmp_path, "get", "d", "--refresh", "side", "--sinks", "off")
+    assert refreshed.returncode == 0, refreshed.stderr
+    real = _get(tmp_path, "d")["side"]
+    assert real != first["values"]["d"]["side"]
+    second, _ = _evaluate(tmp_path, "d", "--given", "a=2")
+    assert second["values"]["d"] == {"a": 2, "side": real}, "the refreshed input is read"
+    assert second["steps_executed"] == 1
+
+
+def test_an_inline_value_is_split_at_the_first_equals_sign_only(tmp_path: Path):
+    (tmp_path / "pipeline.py").write_text(SIDE)
+    out, _ = _evaluate(tmp_path, "echo", "--given", 'a="k=@v"')
+    assert out["values"]["echo"]["got"] == "k=@v"
+    out, _ = _evaluate(tmp_path, "echo", "--given", 'a={"x": "=@y", "=@": 1}')
+    assert out["values"]["echo"]["got"] == {"x": "=@y", "=@": 1}
+    # A file is still a file, read where the command is typed.
+    (tmp_path / "v.json").write_text('"from the file"')
+    out, _ = _evaluate(tmp_path, "echo", "--given", "a=@v.json")
+    assert out["values"]["echo"]["got"] == "from the file"
+
+
+def test_a_file_store_is_read_from_and_never_written(tmp_path: Path):
+    from .helpers import clean_env
+
+    project = tmp_path / "p"
+    project.mkdir()
+    (project / "pipeline.py").write_text(SIDE)
+    store = tmp_path / "store"
+    env = clean_env(BARCA_REMOTE_URI=f"file://{store}")
+    assert barca(project, "get", "d", "--sinks", "off", env=env).returncode == 0
+    before = _digests(store)
+    assert before, "the run uploaded its results"
+    r = barca(project, "evaluate", "d", "--given", "a=77", env=env)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["values"]["d"]["a"] == 77
+    again = barca(project, "evaluate", "d", "--given", "a=77", env=env)
+    assert json.loads(again.stdout)["steps_executed"] == 0
+    # Nothing of it in the store or its backups: no object, no backup, no ledger.
+    assert _digests(store) == before
+    assert not any(b"77" == p.read_bytes().strip() for p in store.rglob("*") if p.is_file())
+
+
+@pytest.mark.parametrize("big", [2**64, 12345678901234567890123, -(2**63) - 1])
+def test_an_integer_json_cannot_keep_exactly_is_refused(tmp_path: Path, big: int):
+    (tmp_path / "pipeline.py").write_text(SIDE)
+    message = _refused(tmp_path, "echo", "--given", f"a={big}")
+    assert "'a'" in message and str(big) in message and "integer" in message
+    message = _refused(tmp_path, "echo", "--given", f'a={{"deep": [1, {big}]}}')
+    assert "'a'" in message and str(big) in message
+    # The largest integers that are kept exactly, and a float, are given as they are.
+    for exact in (2**64 - 1, -(2**63)):
+        out, _ = _evaluate(tmp_path, "echo", "--given", f"a={exact}")
+        assert out["values"]["echo"] == {"got": exact, "type": "int"}
+    out, _ = _evaluate(tmp_path, "echo", "--given", "a=1.5e300")
+    assert out["values"]["echo"] == {"got": 1.5e300, "type": "float"}

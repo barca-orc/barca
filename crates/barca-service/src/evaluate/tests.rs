@@ -257,7 +257,9 @@ fn an_old_or_full_generation_is_replaced_and_deleted_once_nothing_holds_it() {
     let cfg = scratch_cfg(dir.path());
     let root = dir.path().join("state").join("evaluate");
     let hour = SCRATCH_MAX_AGE;
-    let open = |max_age, max_bytes| Scratch::open_at(&cfg, &root, max_age, max_bytes).unwrap();
+    let open = |max_age, max_bytes| {
+        Scratch::open_at(&cfg, &root, max_age, max_bytes, std::time::Duration::ZERO).unwrap()
+    };
     // An hour-old generation, still held by an evaluation that began in it.
     let old = root.join("g1000");
     std::fs::create_dir_all(&old).unwrap();
@@ -307,13 +309,14 @@ async fn a_deleted_generation_takes_its_kept_connection_and_no_other() {
     std::fs::create_dir_all(other.parent().unwrap()).unwrap();
     let other = other.display().to_string();
     crate::db::init_db(&other).await.unwrap();
-    let first = Scratch::open_at(&cfg, &root, SCRATCH_MAX_AGE, u64::MAX).unwrap();
+    let never = std::time::Duration::ZERO;
+    let first = Scratch::open_at(&cfg, &root, SCRATCH_MAX_AGE, u64::MAX, never).unwrap();
     crate::db::init_db(&first.cfg.db_path).await.unwrap();
     let gone = first.cfg.db_path.clone();
     drop(first);
     // Zero age: every generation is old at once.
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    let second = Scratch::open_at(&cfg, &root, std::time::Duration::ZERO, u64::MAX).unwrap();
+    let second = Scratch::open_at(&cfg, &root, std::time::Duration::ZERO, u64::MAX, never).unwrap();
     assert_ne!(second.cfg.db_path, gone);
     assert!(!Path::new(&gone).exists());
     // Both still usable: the other database through whatever connection it has, a new
@@ -338,7 +341,7 @@ fn a_recorded_path_is_used_where_this_machine_has_it() {
     // An object of the project's store is read from its local copy, when there is one.
     assert_eq!(
         local_copy(&cfg, "s3://bucket/prefix/node/abc.json"),
-        Some(path)
+        Some(path.clone())
     );
     assert_eq!(
         local_copy(&cfg, "s3://bucket/prefix/node/evicted.json"),
@@ -346,6 +349,19 @@ fn a_recorded_path_is_used_where_this_machine_has_it() {
     );
     assert_eq!(local_copy(&cfg, "s3://bucket/prefix/../abc.json"), None);
     assert_eq!(local_copy(&cfg, "s3://elsewhere/node/abc.json"), None);
+    // A `file://` store: its object is a file of this machine, read where it is, or from
+    // the local copy when there is one.
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(store.join("node")).unwrap();
+    std::fs::write(store.join("node").join("only-store.json"), b"1").unwrap();
+    cfg.artifact_root = format!("file://{}", store.display());
+    let object = |name: &str| format!("file://{}/node/{name}", store.display());
+    assert_eq!(
+        local_copy(&cfg, &object("only-store.json")),
+        Some(store.join("node/only-store.json").display().to_string())
+    );
+    assert_eq!(local_copy(&cfg, &object("abc.json")), Some(path.clone()));
+    assert_eq!(local_copy(&cfg, &object("nowhere.json")), None);
 }
 
 #[test]
@@ -403,7 +419,7 @@ fn a_request_body_takes_its_six_fields_and_no_other() {
         DEFAULT_TIMEOUT_SECS
     );
     assert_eq!(
-        request.given(),
+        request.clone().take_given(),
         [Given {
             node: "raw".into(),
             value: Supplied::Json(serde_json::json!({"a": 1})),
@@ -435,6 +451,167 @@ fn a_request_body_takes_its_six_fields_and_no_other() {
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, MAX_TIMEOUT_SECS + 1.0] {
         assert!(timeout_of(Some(bad), "--timeout").is_err(), "{bad}");
     }
+    // The refused number is shown as it was written, not as its 309 digits.
+    assert_eq!(
+        timeout_of(Some(1e308), "`timeout_seconds`").unwrap_err(),
+        "`timeout_seconds` must be more than 0 and at most 86400 seconds, not 1e+308"
+    );
+}
+
+/// `given` of a request names each node once, and holds no integer JSON would round.
+#[test]
+fn a_request_gives_each_node_once_and_no_integer_that_would_be_rounded() {
+    let read = |given: &str| {
+        serde_json::from_str::<EvaluateRequest>(&format!(
+            r#"{{"targets": ["report"], "given": {given}}}"#
+        ))
+        .map_err(|e| e.to_string())
+    };
+    let twice = read(r#"{"raw": 1, "other": 2, "raw": 3}"#).unwrap_err();
+    assert!(twice.contains("'raw' is given twice"), "{twice}");
+    let big = read(r#"{"raw": {"n": [1, 12345678901234567890123]}}"#).unwrap_err();
+    assert!(
+        big.contains("the value given for 'raw' holds the integer 12345678901234567890123"),
+        "{big}"
+    );
+    // In the order written, and written again as an object.
+    let request = read(r#"{"raw": 1, "other": {"b": 1, "a": "x"}}"#).unwrap();
+    assert_eq!(request.given.names().collect::<Vec<_>>(), ["raw", "other"]);
+    assert_eq!(
+        serde_json::to_string(&request.given).unwrap(),
+        r#"{"raw":1,"other":{"a":"x","b":1}}"#,
+        "the keys inside a value are in sorted order"
+    );
+    let mut given = GivenValues::default();
+    assert!(given.insert("raw".into(), serde_json::json!(1)));
+    assert!(!given.insert("raw".into(), serde_json::json!(2)));
+}
+
+#[test]
+fn an_integer_outside_64_bits_is_not_a_value_that_can_be_given() {
+    for exact in [
+        "0",
+        "-0",
+        "18446744073709551615",
+        "-9223372036854775808",
+        "1e400000",
+        "12345678901234567890123.0",
+        "1.5e300",
+        r#""18446744073709551616""#,
+        r#"{"18446744073709551616": "a key", "s": "\" 99999999999999999999999 \""}"#,
+        "[1, -2, 3.5, true, null]",
+    ] {
+        // `1e400000` is not a number serde reads at all; what is checked here is the scan.
+        assert_eq!(inexact_integer(exact.as_bytes()), None, "{exact}");
+    }
+    for (text, found) in [
+        ("18446744073709551616", "18446744073709551616"),
+        ("-9223372036854775809", "-9223372036854775809"),
+        (
+            r#"{"a": [1, {"b": 12345678901234567890123}]}"#,
+            "12345678901234567890123",
+        ),
+        (
+            r#"["99999999999999999999", 99999999999999999999]"#,
+            "99999999999999999999",
+        ),
+    ] {
+        assert_eq!(inexact_integer(text.as_bytes()).as_deref(), Some(found));
+        let why = json_value(text.as_bytes()).unwrap_err();
+        assert!(
+            why.starts_with(&format!("holds the integer {found},")),
+            "{why}"
+        );
+    }
+    assert_eq!(
+        json_value(b"18446744073709551615").unwrap(),
+        serde_json::json!(u64::MAX)
+    );
+    assert!(
+        json_value(b"{")
+            .unwrap_err()
+            .starts_with("is not valid JSON: ")
+    );
+    assert!(Supplied::from_json(b"2e3").is_ok());
+}
+
+/// A result written again under the run hash it had is another input: the hash a boundary
+/// node is held at names which materialization is read.
+#[test]
+fn a_boundary_node_is_held_at_its_run_hash_and_its_materialization() {
+    let output = |digest: Option<&str>| OutputRef {
+        path: "a.json".into(),
+        format: "json".into(),
+        size_bytes: 1,
+        elapsed_seconds: None,
+        content_hash: digest.map(str::to_string),
+    };
+    let held = recorded_run_hash("hash", &output(Some("one")), 1);
+    assert_eq!(
+        held,
+        recorded_run_hash("hash", &output(Some("one")), 2),
+        "the same bytes"
+    );
+    assert_ne!(held, recorded_run_hash("hash", &output(Some("two")), 1));
+    assert_ne!(held, recorded_run_hash("other", &output(Some("one")), 1));
+    // No digest recorded: the row is what tells a rewritten result apart.
+    let by_row = recorded_run_hash("hash", &output(None), 1);
+    assert_eq!(by_row, recorded_run_hash("hash", &output(None), 1));
+    assert_ne!(by_row, recorded_run_hash("hash", &output(None), 2));
+    assert_ne!(by_row, held);
+    assert_ne!(held, "hash");
+    assert_eq!(held.len(), 64);
+    // Rows converted to a table are not the file whose text is their JSON.
+    assert_ne!(
+        given_run_hash("csv-rows", b"[]"),
+        given_run_hash("csv", b"[]")
+    );
+}
+
+/// The size of a generation is measured at most once in a while: an evaluation that opens
+/// the scratch soon after another does not walk it again.
+#[test]
+fn a_generation_is_measured_at_most_once_in_the_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = scratch_cfg(dir.path());
+    let root = dir.path().join("state").join("evaluate");
+    let hour = SCRATCH_MAX_AGE;
+    let first = Scratch::open_at(&cfg, &root, hour, 1024, hour).unwrap();
+    let generation = first.given.parent().unwrap().to_path_buf();
+    // The next evaluation measures it (under the bound), and notes when.
+    let again = Scratch::open_at(&cfg, &root, hour, 1024, hour).unwrap();
+    assert_eq!(again.given, first.given);
+    assert!(generation.join("measured").exists());
+    std::fs::write(first.given.join("big.json"), vec![b'1'; 4096]).unwrap();
+    // Over the bound, but measured a moment ago: still the current generation.
+    let second = Scratch::open_at(&cfg, &root, hour, 1024, hour).unwrap();
+    assert_eq!(second.given, first.given);
+    assert!(!generation.join("full").exists());
+    // Once the interval has passed it is measured, and found full.
+    let third = Scratch::open_at(&cfg, &root, hour, 1024, std::time::Duration::ZERO).unwrap();
+    assert_ne!(third.given, first.given);
+    assert!(generation.join("full").exists());
+}
+
+/// A generation without its lock file (one an evaluation is creating, or one half deleted)
+/// is deleted through the lock all the same, and never while an evaluation holds it.
+#[test]
+fn a_generation_is_deleted_only_through_its_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare = dir.path().join("g1");
+    std::fs::create_dir_all(bare.join("given")).unwrap();
+    retire(&bare);
+    assert!(!bare.exists(), "nothing held it");
+    let held = dir.path().join("g2");
+    std::fs::create_dir_all(&held).unwrap();
+    let lock = std::fs::File::create(held.join("lock")).unwrap();
+    lock.lock_shared().unwrap();
+    retire(&held);
+    assert!(held.join("lock").exists(), "held: not deleted");
+    drop(lock);
+    retire(&held);
+    assert!(!held.exists());
+    retire(&dir.path().join("never-there"));
 }
 
 #[test]

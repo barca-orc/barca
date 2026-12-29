@@ -11,20 +11,24 @@ use std::path::Path;
 /// typed), anything else is an inline JSON value.
 fn supplied(node: &str, value: &str) -> Result<Supplied, BarcaError> {
     match value.strip_prefix('@') {
-        Some(file) => {
-            let bytes = std::fs::read(file).map_err(|e| {
-                BarcaError::Usage(format!(
-                    "cannot read the value given for '{node}' from {file}: {e}"
-                ))
-            })?;
-            Supplied::from_file(file, bytes)
-        }
-        None => Supplied::from_json(value.as_bytes()).map_err(|e| {
-            BarcaError::Usage(format!(
-                "the value given for '{node}' is not JSON: {e}\n\
-                 Write an inline JSON value (a string needs its quotes: --given name='\"text\"'), \
-                 or @file to read a .json, .parquet or .csv file."
-            ))
+        // Its extension and its size are checked before it is read.
+        Some(file) => Supplied::read_file(node, file).map_err(|e| match e {
+            // What is wrong with the value, said of the node it is given for.
+            BarcaError::Usage(why) if !why.contains(&format!("'{node}'")) => {
+                BarcaError::Usage(format!("the value given for '{node}': {why}"))
+            }
+            other => other,
+        }),
+        None => Supplied::from_json(value.as_bytes()).map_err(|why| {
+            BarcaError::Usage(if why.starts_with("is not valid JSON") {
+                format!(
+                    "the value given for '{node}' {why}\n\
+                     Write an inline JSON value (a string needs its quotes: --given \
+                     name='\"text\"'), or @file to read a .json, .parquet or .csv file."
+                )
+            } else {
+                format!("the value given for '{node}' {why}")
+            })
         }),
     }
 }
@@ -69,7 +73,7 @@ pub(crate) async fn perform(request: EvaluateRequest, python: &Path) -> Result<(
         python,
         Request {
             targets: &request.targets,
-            given: &given,
+            given,
             files: &files,
         },
         Run {

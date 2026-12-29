@@ -133,17 +133,31 @@ paths:
         unless triggered_by names evaluation. The given values exist only in the memory of the
         server that accepted them: an evaluation that waits when the server drains ends cancelled,
         one that runs then finishes or ends cancelled, and one a killed server left behind is
-        ended cancelled (it waited) or interrupted (it ran) at the next start; none is resumed and
-        POST /runs/{run_id}/replay of one is 409. Checks, in order: the body (400), reason (400), a
-        read-only server (403), a draining server (503), queue first without [server] queue_first
-        (403), a given node that [server] given of barca.toml does not list (403), then the
-        targets and given nodes against the loaded project (400; 404 unknown node; 409 ambiguous
-        name). With wait true (the default) the request is held until the evaluation ends or
-        timeout_seconds pass; at the timeout the evaluation is cancelled and the answer is 504. A
-        client that disconnects while it waits cancels the evaluation. With wait false the answer
-        is 202 and the result is outcome of GET /runs/{run_id} while the server keeps the run in
-        memory; the timeout still applies. A body is at most 67108864 bytes and one given value at
-        most 16777216 bytes.'
+        ended cancelled (it waited) or failed (it ran: evaluation interrupted) at the next start;
+        none is resumed and POST /runs/{run_id}/replay of one is 409. An evaluation writes no
+        sink and reports to no telemetry integration (no Slack post, no Datadog trace), whatever
+        the server is configured with. Checks, in order: a read-only server (403) and a draining
+        server (503), both before the body is parsed; the body (400: also a node named twice in
+        given, and a given value holding an integer outside 64 bits, which JSON would round);
+        reason (400); queue first without [server] queue_first (403); a given node that [server]
+        given of barca.toml does not list (403); then the targets and given nodes against the
+        loaded project (400; 404 unknown node; 409 ambiguous name); one given value over
+        16777216 bytes (413); and the given values the unfinished evaluations of this server
+        hold together, at most 268435456 bytes (429). With wait true (the default) the request
+        is held until the evaluation ends or timeout_seconds pass; at the timeout the evaluation
+        is cancelled, recorded failed, and the answer is 504, also when it ended just after. A
+        client that disconnects while it waits cancels the evaluation. The values a waited
+        evaluation returns are in its answer only: outcome of GET /runs/{run_id} and the
+        run_finished event of GET /runs/{run_id}/events hold the outcome without values. With
+        wait false the answer is 202 and the result, values included, is outcome of GET
+        /runs/{run_id} and of the run_finished event while the server keeps the run in memory
+        (until it has finished for an hour, or the finished runs hold more than 64 MiB),
+        readable by every caller that may read this server: there are no token scopes. The
+        timeout still applies. The output lines of an evaluation''s steps (a step that prints
+        its input prints the given value) are in the run''s events and logs like any run''s. A
+        body is at most 67108864 bytes and one given value at most 16777216 bytes; the given
+        values are dropped from the server''s memory once written to the scratch, at the latest
+        when the evaluation ends.'
       operationId: evaluatePost
       requestBody:
         required: true
@@ -162,7 +176,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/RunAccepted'}
         '400':
-          description: Malformed body, unknown field, no target, nothing given, queue last, a timeout out of range, a slice that cannot be evaluated, a given value the node cannot take, or an upstream outside the slice with no recorded result
+          description: Malformed body, unknown field, no target, nothing given, a node given twice, a given value with an integer outside 64 bits, queue last, a timeout out of range, a slice that cannot be evaluated, a given value the node cannot take, or an upstream outside the slice with no recorded result
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
@@ -186,13 +200,18 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          description: The unfinished evaluations of this server already hold as many bytes of given values as it takes (268435456); Retry-After is set
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
         '500':
           description: Metadata or other server failure
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
         '503':
-          description: Server shutting down
+          description: Server shutting down; also the answer to a request whose waiting evaluation the stopping server cancelled
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
@@ -4833,7 +4852,10 @@ components:
           additionalProperties: true
           description: 'The value of each given node, by its name: any JSON value for a node that
             writes json, a list of row objects for a node that writes a table. Every name must be
-            listed in [server] given.'
+            listed in [server] given. A name written twice is 400 (a JSON reader would keep the
+            last), and so is a value that holds an integer outside -9223372036854775808 to
+            18446744073709551615, which would reach the step as a rounded float. The keys of an
+            object inside a value reach the step in sorted order.'
         files:
           type: array
           items: {type: string}

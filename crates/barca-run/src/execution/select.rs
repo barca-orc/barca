@@ -623,7 +623,9 @@ pub(super) async fn expand_and_decide<'p>(
         .flat_map(recover::output_ids)
         .filter(|id| session.state.cached_node_ids.contains(id))
         .collect();
-    if !republish.is_empty() {
+    // Never for an evaluation: the nodes it holds are the project's, and their sinks are
+    // the project's to publish (its scratch state has no record that they were).
+    if !republish.is_empty() && !session.request.options.is_evaluation() {
         queue.push_front(Work::Republish(republish));
     }
     if decided.streams.is_empty() {

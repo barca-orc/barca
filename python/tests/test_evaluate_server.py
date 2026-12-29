@@ -105,8 +105,10 @@ def project(tmp_path) -> Path:
 
 @pytest.fixture()
 def serve(project, serve):
-    def start(*args: str, **options) -> Serve:
-        return serve(*args, root=project, env=clean_env(BARCA_POOL_SIZE="2"), **options)
+    def start(*args: str, env: dict | None = None, **options) -> Serve:
+        return serve(
+            *args, root=project, env=clean_env(BARCA_POOL_SIZE="2", **(env or {})), **options
+        )
 
     return start
 
@@ -126,6 +128,21 @@ def real_get(server: Serve, target: str = "validated") -> dict:
 def evaluate(server: Serve, targets: list[str], given: dict, timeout: float = 60, **more):
     """`POST /evaluate`: the status and the decoded body."""
     body = json.dumps({"targets": targets, "given": given, **more}).encode()
+    request = urllib.request.Request(
+        f"{server.url}/evaluate",
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def post_raw(server: Serve, body: bytes, timeout: float = 60):
+    """`POST /evaluate` with `body` as written: the status and the decoded body."""
     request = urllib.request.Request(
         f"{server.url}/evaluate",
         data=body,
@@ -201,6 +218,7 @@ def test_what_cannot_be_evaluated_is_refused(serve):
         ({"targets": ["validated"], "given": given, "surprise": 1}, 400, "surprise"),
         ({"targets": ["validated"], "given": given, "queue": "last"}, 400, "last"),
         ({"targets": ["validated"], "given": given, "timeout_seconds": -1}, 400, "timeout"),
+        ({"targets": ["validated"], "given": given, "timeout_seconds": 1e308}, 400, "1e+308"),
         # Listed under `[server] given` or not given at all.
         ({"targets": ["validated"], "given": {"normalised": {}}}, 403, "[server] given"),
         ({"targets": ["nowhere"], "given": given}, 404, "nowhere"),
@@ -221,10 +239,67 @@ def test_what_cannot_be_evaluated_is_refused(serve):
     )
     assert code == 403 and "queue_first" in refused["remediation"], refused
 
+    # A number far out of range is named as it was written, not as its 309 digits.
+    code, refused = server.request(
+        "POST",
+        "/evaluate",
+        {"targets": ["validated"], "given": given, "timeout_seconds": 1e308},
+    )
+    assert code == 400 and len(refused["error"]) < 200, refused
+
     # One value over 16 MiB.
     big = {"email": "x" * (17 * 1024 * 1024), "age": 1}
     code, refused = evaluate(server, ["validated"], {"raw_form": big})
     assert code == 413 and refused["kind"] == "usage", refused
+
+
+def test_a_node_given_twice_or_an_integer_that_would_be_rounded_is_refused(serve):
+    """What a JSON reader would take without a word: the last of two values for one node,
+    and an integer outside 64 bits as a rounded float."""
+    server = serve("--no-schedule")
+    real_get(server)
+    twice = b'{"targets": ["normalised"], "given": {"raw_form": {"email": "a@b", "age": 1}, "raw_form": {"email": "c@d", "age": 2}}}'
+    code, refused = post_raw(server, twice)
+    assert code == 400 and refused["kind"] == "usage", refused
+    assert "'raw_form' is given twice" in refused["error"], refused
+    rounded = b'{"targets": ["validated"], "given": {"threshold": 12345678901234567890123}}'
+    code, refused = post_raw(server, rounded)
+    assert code == 400 and refused["kind"] == "usage", refused
+    assert "'threshold'" in refused["error"] and "12345678901234567890123" in refused["error"]
+    # Nothing ran for either.
+    assert server.get("/history?triggered_by=evaluation")["runs"] == []
+    # The largest integer that is kept exactly is taken as it is.
+    exact = b'{"targets": ["validated"], "given": {"threshold": 18446744073709551615}}'
+    code, answer = post_raw(server, exact)
+    assert code == 200 and answer["status"] == "success", answer
+
+
+@pytest.mark.parametrize(
+    ("name", "status"),
+    [
+        ("raw_form", 200),
+        # Its full id names the node the setting lists by its short name.
+        ("pipeline.py:raw_form", 200),
+        ("Raw_Form", 403),
+        (" raw_form", 403),
+        ("raw_form ", 403),
+        ("./pipeline.py:raw_form", 403),
+        ("", 403),
+        ("normalised", 403),
+    ],
+)
+def test_the_setting_lists_a_node_by_its_name_or_its_full_id_and_no_other_spelling(
+    project, serve, name, status
+):
+    (project / "barca.toml").write_text('[server]\ngiven = ["raw_form"]\n')
+    server = serve("--no-schedule")
+    code, answer = evaluate(server, ["normalised"], {name: FORM})
+    assert code == status, (name, answer)
+    if status == 403:
+        assert "[server] given" in answer["error"], answer
+        assert server.get("/history?triggered_by=evaluation")["runs"] == []
+    else:
+        assert answer["values"]["normalised"]["email"] == "ada@example.com"
 
 
 def test_a_name_that_matches_several_nodes_is_a_conflict(project, serve):
@@ -282,6 +357,10 @@ def test_a_read_only_server_refuses_an_evaluation(serve):
         "POST", "/evaluate", {"targets": ["normalised"], "given": {"raw_form": FORM}}
     )
     assert code == 403 and "read-only" in refused["error"], refused
+    # Whatever the body is: the server refuses before it reads one (up to 64 MiB).
+    for body in (b"not json", b'{"targets": []}', b""):
+        code, refused = post_raw(server, body)
+        assert code == 403 and "read-only" in refused["error"], (body, refused)
 
 
 def test_queue_first_is_taken_by_a_server_that_allows_it(project, serve):
@@ -316,6 +395,67 @@ def test_without_wait_the_answer_is_the_run_and_its_result_is_read_from_it(serve
     assert run["command"] == "evaluate" and run["triggered_by"] == "evaluation"
 
 
+def _run_events(server: Serve, run_id: str) -> str:
+    """The run's recorded events, replayed: the text of `GET /runs/{run_id}/events`."""
+    with urllib.request.urlopen(f"{server.url}/runs/{run_id}/events", timeout=RUN) as response:
+        return response.read().decode()
+
+
+def test_the_values_of_a_waited_evaluation_are_in_its_answer_and_in_no_view_of_the_run(serve):
+    server = serve("--no-schedule")
+    given = {"email": "markergiven-9c1d@example.com", "age": 10}
+    status, answer = evaluate(server, ["echoed"], {"raw_form": given})
+    assert status == 200 and answer["values"] == {"echoed": {"marker": "returnedmark-9c1d"}}
+    run_id = answer["run_id"]
+    # The caller has them; the run another caller can read has not.
+    shown = server.get(f"/runs/{run_id}")
+    assert shown["run"]["status"] == "success", shown
+    assert "values" not in shown["run"]["outcome"], shown
+    assert shown["run"]["outcome"]["targets"] == {"echoed": {"status": "success"}}
+    events = _run_events(server, run_id)
+    assert "run_finished" in events, events
+    for text in (json.dumps(shown), events):
+        assert "returnedmark-9c1d" not in text and "markergiven-9c1d" not in text
+    # Without a request that waits, the run's outcome is the one place to read them.
+    status, accepted = evaluate(server, ["echoed"], {"raw_form": given}, wait=False)
+    assert status == 202, accepted
+    done = server.finished(accepted["run_id"])
+    assert done["run"]["outcome"]["values"] == {"echoed": {"marker": "returnedmark-9c1d"}}
+    assert "returnedmark-9c1d" in _run_events(server, accepted["run_id"])
+
+
+def test_the_given_values_held_for_unfinished_evaluations_are_bounded(project, serve):
+    """The values wait in the server's memory with their evaluation, and the queue has no
+    bound of its own: together they hold a bounded amount (256 MiB; a few kB here), which an
+    evaluation gives back when it ends."""
+    server = serve(
+        "--no-schedule", "--max-runs", "1", env={"BARCA_TEST_EVALUATE_HELD_BYTES": "3000"}
+    )
+    real = server.submit("held", "get")
+    wait_until(lambda: (project / "held.starts").exists(), "the run's step to start")
+    form = {"email": "a@example.com", "age": 1, "pad": "x" * 2000}
+    status, first = evaluate(server, ["normalised"], {"raw_form": form}, wait=False)
+    assert status == 202 and first["status"] == "pending", first
+    status, refused = evaluate(server, ["normalised"], {"raw_form": form}, wait=False)
+    assert status == 429, refused
+    assert refused["kind"] == "infra" and "given values" in refused["error"], refused
+    # Nothing was accepted for it.
+    assert len(server.get("/history?triggered_by=evaluation&status=pending")["runs"]) <= 1
+    assert len(server.get("/queue")["queued"]) == 1
+    # The first one ends (cancelled here): what it held is given back.
+    code, _ = server.request("DELETE", f"/runs/{first['run_id']}")
+    assert code in (200, 202, 204), code
+    status, third = evaluate(server, ["normalised"], {"raw_form": form}, wait=False)
+    assert status == 202, third
+    (project / "release-held").write_text("")
+    assert server.finished(real["run_id"])["run"]["status"] == "success"
+    done = server.finished(third["run_id"])
+    assert done["run"]["status"] == "success", done
+    # Ended: it holds nothing, and the next is taken.
+    status, fourth = evaluate(server, ["normalised"], {"raw_form": form})
+    assert status == 200, fourth
+
+
 def test_at_the_timeout_the_evaluation_is_cancelled_and_the_answer_is_504(serve):
     server = serve("--no-schedule")
     began = time.monotonic()
@@ -345,6 +485,10 @@ def test_a_client_that_goes_away_cancels_its_evaluation(serve):
         lambda: server.get(f"/runs/{row['run_id']}")["run"]["status"] == "cancelled",
         "the abandoned evaluation to be cancelled",
     )
+    # What it says to do next is true of an evaluation: no step of it is kept for the
+    # project's next run.
+    shown = server.get(f"/runs/{row['run_id']}")["run"]["outcome"]["envelope"]
+    assert shown["remediation"] == "Run the evaluation again.", shown
 
 
 # ─── what is recorded ────────────────────────────────────────────────────────
@@ -461,6 +605,56 @@ def test_an_evaluation_that_waits_is_cancelled_when_the_server_drains(project, s
     assert code == 409, refused
 
 
+def test_a_request_that_waits_is_answered_503_when_the_server_drains(project, serve):
+    import threading
+
+    server = serve("--no-schedule", "--max-runs", "1")
+    real = server.submit("held", "get")
+    wait_until(lambda: (project / "held.starts").exists(), "the run's step to start")
+    answered: list = []
+    waiting = threading.Thread(
+        target=lambda: answered.append(evaluate(server, ["normalised"], {"raw_form": FORM})),
+        daemon=True,
+    )
+    waiting.start()
+    wait_until(lambda: len(server.get("/queue")["queued"]) == 1, "the evaluation to queue")
+    (queued,) = server.get("/queue")["queued"]
+    server.send(signal.SIGTERM)
+    waiting.join(timeout=RUN)
+    assert not waiting.is_alive(), "the waiting request was not answered"
+    ((status, refused),) = answered
+    assert status == 503, refused
+    assert refused["kind"] == "infra" and "shutting down" in refused["error"], refused
+    assert "not started again" in refused["error"], refused
+    (project / "release-held").write_text("")
+    assert server.exited() == 0
+    after = serve("--no-schedule", "--max-runs", "1")
+    assert after.run(queued["run_id"])["run"]["status"] == "cancelled"
+    assert after.run(real["run_id"])["run"]["status"] == "success"
+
+
+def test_a_server_killed_while_an_evaluation_runs_records_it_failed(project, serve):
+    server = serve("--no-schedule")
+    status, accepted = evaluate(
+        server, ["held"], {"raw_form": {"email": "given@example.com"}}, wait=False
+    )
+    assert status == 202, accepted
+    wait_until(lambda: (project / "held.starts").exists(), "the evaluation's step to start")
+    server.kill()
+    (project / "release-held").write_text("")
+    after = serve("--no-schedule")
+    # Every view of it agrees: failed, by the server that stopped.
+    shown = after.run(accepted["run_id"])["run"]
+    assert shown["status"] == "failed", shown
+    assert "evaluation interrupted: the server stopped while it ran" in shown["error"]
+    assert shown["outcome"]["envelope"]["kind"] == "infra", shown
+    listed = after.get("/history?triggered_by=evaluation")["runs"]
+    assert [(r["run_id"], r["status"]) for r in listed] == [(accepted["run_id"], "failed")]
+    # It is not started again, and not in the queue.
+    assert after.get("/queue")["queued"] == [] and after.get("/queue")["running"] == []
+    assert len((project / "held.starts").read_text().split()) == 1
+
+
 # ─── the command ─────────────────────────────────────────────────────────────
 
 
@@ -565,6 +759,29 @@ def test_on_this_machine_the_command_has_a_timeout_and_no_queue(project):
     )
     assert done.returncode == 2, (done.stdout, done.stderr)
     assert "--queue" in envelope(done)["error"]
+
+
+def test_on_a_server_the_command_names_its_own_flags(project, serve):
+    """What the server says of the request's fields, the command says of its flags."""
+    server = serve("--no-schedule")
+    done = barca(project, "evaluate", "slow", "--given", 'raw_form={"sleep": 60}', "--timeout", "1")
+    assert done.returncode == 3, (done.stdout, done.stderr)
+    said = envelope(done)
+    text = said["error"] + (said.get("remediation") or "")
+    assert said["kind"] == "infra" and "timed out after 1s (--timeout)" in text, said
+    assert "timeout_seconds" not in text, said
+    wait_until(lambda: server.get("/queue")["running"] == [], "the evaluation to be stopped")
+    # A node given twice is refused here, before a request is sent with the last value only.
+    done = barca(
+        project, "evaluate", "normalised", "--given", "raw_form={}", "--given", "raw_form=1"
+    )
+    assert done.returncode == 2, (done.stdout, done.stderr)
+    assert "'raw_form' is given twice" in envelope(done)["error"]
+    # An integer the JSON would round, too.
+    done = barca(project, "evaluate", "validated", "--given", f"threshold={2**70}")
+    assert done.returncode == 2, (done.stdout, done.stderr)
+    assert "'threshold'" in envelope(done)["error"] and str(2**70) in envelope(done)["error"]
+    assert server.get("/history?triggered_by=evaluation")["runs"][1:] == []
 
 
 def test_a_server_without_the_route_is_refused_before_anything_is_sent(project, tmp_path):

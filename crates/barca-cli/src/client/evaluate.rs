@@ -17,12 +17,16 @@ const ANSWER_MARGIN: Duration = Duration::from_secs(30);
 fn value(server: &Server, node: &str, typed: &str) -> Result<Value, CliError> {
     let usage = |text: String| CliError::from_prose(ErrorKind::Usage, text);
     let Some(file) = typed.strip_prefix('@') else {
-        return serde_json::from_str(typed).map_err(|e| {
-            usage(format!(
-                "error: the value given for '{node}' is not JSON: {e}\n\
-                 Write an inline JSON value (a string needs its quotes: --given \
-                 name='\"text\"'), or @file to read a .json file."
-            ))
+        return barca_service::evaluate::json_value(typed.as_bytes()).map_err(|why| {
+            usage(if why.starts_with("is not valid JSON") {
+                format!(
+                    "error: the value given for '{node}' {why}\n\
+                     Write an inline JSON value (a string needs its quotes: --given \
+                     name='\"text\"'), or @file to read a .json file."
+                )
+            } else {
+                format!("error: the value given for '{node}' {why}")
+            })
         });
     };
     let ext = std::path::Path::new(file)
@@ -38,13 +42,14 @@ fn value(server: &Server, node: &str, typed: &str) -> Result<Value, CliError> {
             server.instead()
         )));
     }
-    let bytes = std::fs::read(file).map_err(|e| {
+    // A regular file within the size a value may be, checked before it is read.
+    let bytes = barca_service::evaluate::read_given_file(node, file)
+        .map_err(|e| usage(format!("error: {e}")))?;
+    barca_service::evaluate::json_value(&bytes).map_err(|why| {
         usage(format!(
-            "error: cannot read the value given for '{node}' from {file}: {e}"
+            "error: the value given for '{node}': '{file}' {why}"
         ))
-    })?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| usage(format!("error: '{file}' is not valid JSON: {e}")))
+    })
 }
 
 /// The server has `POST /evaluate`: it says so under `capabilities` of `GET /health`. One
@@ -86,9 +91,14 @@ pub(super) async fn evaluate(
     request: EvaluateRequest,
     ctx: &Context,
 ) -> Result<(), CliError> {
-    let mut given = serde_json::Map::new();
+    let mut given = barca_service::evaluate::GivenValues::default();
     for (node, typed) in &request.given {
-        given.insert(node.clone(), value(server, node, typed)?);
+        if !given.insert(node.clone(), value(server, node, typed)?) {
+            return Err(CliError::from_prose(
+                ErrorKind::Usage,
+                format!("error: '{node}' is given twice\nGive each node one value."),
+            ));
+        }
     }
     let health = server.health(request.env.as_deref()).await?;
     takes_evaluate(server, &health)?;
@@ -129,6 +139,14 @@ pub(super) async fn evaluate(
         // The dropped request cancels the evaluation on the server.
         () = stopped() => return Err(CliError::from_barca(BarcaError::Cancelled, ctx)),
     };
+    // The server's own timeout, said as this command names it (the server says
+    // `timeout_seconds`, the field this flag was sent as).
+    if status == reqwest::StatusCode::GATEWAY_TIMEOUT {
+        return Err(CliError::from_barca(
+            barca_service::evaluate::timed_out(request.timeout, "--timeout"),
+            ctx,
+        ));
+    }
     if !status.is_success() {
         return Err(server.refusal(status, &body, what));
     }

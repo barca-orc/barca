@@ -82,7 +82,14 @@ impl RunStart {
             .clone()
             .unwrap_or_else(db::generate_run_id);
         let run_started = std::time::SystemTime::now();
-        let telemetry = crate::telemetry::configured();
+        // An evaluation reports nowhere, whatever the environment switches on: no Slack
+        // post, no Datadog trace of the run or of a step (the given values are in its errors
+        // and its logs), and so no notification state in its scratch database.
+        let telemetry = if request.options.is_evaluation() {
+            Vec::new()
+        } else {
+            crate::telemetry::configured()
+        };
         let cfg = request.cfg;
         let python = request.python;
         // Start remote I/O first so it overlaps parsing and planning: the artifact transfer

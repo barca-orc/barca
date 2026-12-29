@@ -459,6 +459,10 @@ impl ErrorEnvelope {
                 "Choose a caller-controlled fallback or run ordinary get explicitly.".into()
             }
             BarcaError::Usage(_) => format!("See `{}`.", ctx.help_cmd()),
+            // An evaluation records nothing in the project: there is no run to pick up.
+            BarcaError::Cancelled if ctx.command == "evaluate" => {
+                "Run the evaluation again.".to_string()
+            }
             BarcaError::Cancelled => "Re-run the same command; steps that finished before the \
                                       cancel are cached and will not re-run."
                 .to_string(),

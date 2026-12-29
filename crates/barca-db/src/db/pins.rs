@@ -389,10 +389,22 @@ pub async fn record_upload(db_path: &str, up: &UploadedArtifact) -> Result<(), B
 /// The newest successful materialization of `node_id` under `run_hash` whose artifact this run
 /// may read: what a pin at `run_hash` reads.
 pub async fn success_at(cache: &CacheReader, node_id: &str, run_hash: &str) -> Option<OutputRef> {
+    success_row_at(cache, node_id, run_hash)
+        .await
+        .map(|(_, output)| output)
+}
+
+/// [`success_at`] with the row's id: a result written again under the same run hash (a
+/// refresh of unchanged code) is another row.
+pub async fn success_row_at(
+    cache: &CacheReader,
+    node_id: &str,
+    run_hash: &str,
+) -> Option<(i64, OutputRef)> {
     let mut rows = cache
         .conn()
         .query(
-            "SELECT artifact_path, artifact_format, artifact_size_bytes, output_hash \
+            "SELECT artifact_path, artifact_format, artifact_size_bytes, output_hash, id \
              FROM materializations WHERE node_id = ?1 AND run_hash = ?2 AND status = 'success' \
              AND artifact_path IS NOT NULL ORDER BY id DESC",
             [node_id.to_string(), run_hash.to_string()],
@@ -406,13 +418,16 @@ pub async fn success_at(cache: &CacheReader, node_id: &str, run_hash: &str) -> O
         if !cache.allows_artifact(&path) {
             continue;
         }
-        return Some(OutputRef {
-            path,
-            format: row.get::<String>(1).ok()?,
-            size_bytes: row.get::<i64>(2).ok().unwrap_or(0) as u64,
-            elapsed_seconds: None,
-            content_hash: row.get::<String>(3).ok().filter(|h| !h.is_empty()),
-        });
+        return Some((
+            row.get::<i64>(4).ok().unwrap_or(0),
+            OutputRef {
+                path,
+                format: row.get::<String>(1).ok()?,
+                size_bytes: row.get::<i64>(2).ok().unwrap_or(0) as u64,
+                elapsed_seconds: None,
+                content_hash: row.get::<String>(3).ok().filter(|h| !h.is_empty()),
+            },
+        ));
     }
     None
 }

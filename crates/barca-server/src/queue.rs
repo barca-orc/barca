@@ -47,6 +47,8 @@ pub struct Queue {
     /// How the rows this server accepts name it (`barca_service::backup::Presence::id`), once
     /// `serve` has recorded this server among the project's. Unset in a state nothing serves.
     owner: std::sync::OnceLock<String>,
+    /// The given values the evaluations that have not finished hold (`POST /evaluate`).
+    pub(crate) given: crate::run_model::GivenBudget,
 }
 
 /// The counts of a recorded queue: paused, queued, running.
@@ -75,6 +77,7 @@ impl Queue {
             recorded: Mutex::new(None),
             recording: AtomicBool::new(false),
             owner: std::sync::OnceLock::new(),
+            given: Default::default(),
         }
     }
 

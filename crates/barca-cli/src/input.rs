@@ -389,7 +389,12 @@ pub(crate) fn locate_given_files(cli: &mut Cli) -> Result<(), String> {
         return Ok(());
     };
     for entry in given.iter_mut() {
-        let Some((node, file)) = entry.split_once("=@") else {
+        // At the first `=`, as the request splits it: an inline value may hold `=@` itself
+        // (`--given 's="k=@v"'`), and is not a file.
+        let Some((node, file)) = entry
+            .split_once('=')
+            .and_then(|(node, value)| Some((node, value.strip_prefix('@')?)))
+        else {
             continue;
         };
         if Path::new(file).is_absolute() {

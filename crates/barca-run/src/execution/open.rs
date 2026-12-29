@@ -48,7 +48,8 @@ async fn open_state(
             trigger: &request.options.trigger,
             // The run's steps are traced with the integration `execution::workers` starts for
             // the same `BARCA_TELEMETRY`.
-            traced: crate::telemetry::is_on("datadog"),
+            // An evaluation starts none (`RunStart::begin`).
+            traced: !request.options.is_evaluation() && crate::telemetry::is_on("datadog"),
             sinks: request.cfg.sinks.as_setting(),
             scope: Some(&request.scope()),
         },

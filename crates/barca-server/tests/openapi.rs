@@ -2402,6 +2402,18 @@ async fn evaluate_refusals_match_the_contract() {
     let (status, refused) = checked_json(&read_only, "POST", "/evaluate", "/evaluate", good).await;
     assert_eq!(status, 403, "{refused}");
     assert!(refused["error"].as_str().unwrap().contains("read-only"));
+    // Before the body is read: a body that is not the request is refused for the server it
+    // was sent to, not for what it holds.
+    let (status, refused) = checked_json(
+        &read_only,
+        "POST",
+        "/evaluate",
+        "/evaluate",
+        json!({"targets": []}),
+    )
+    .await;
+    assert_eq!(status, 403, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("read-only"));
     let health = checked(&router, "GET", "/health", "/health", 200).await;
     assert_eq!(health["capabilities"]["evaluate"], true);
 }

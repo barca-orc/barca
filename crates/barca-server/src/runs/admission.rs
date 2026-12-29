@@ -435,8 +435,8 @@ pub async fn resume_at_startup(state: &AppState) -> Result<Resumed, barca_servic
 }
 
 /// An evaluation (`POST /evaluate`) another server accepted and did not finish: its row is
-/// recorded `cancelled` when it was still queued and `interrupted` when it had started, with
-/// why, and leaves the queue. It is never started again here: the values it was given were
+/// recorded `cancelled` when it was still queued and `failed` (`evaluation interrupted: ...`,
+/// an infrastructure error) when it had started, and leaves the queue. It is never started again here: the values it was given were
 /// only in that server's memory.
 async fn evaluation_lost(state: &AppState, run_id: &str, spec: &RunSpec, queued: bool) {
     use barca_service::envelope::{ErrorEnvelope, ErrorKind};
@@ -460,8 +460,10 @@ async fn evaluation_lost(state: &AppState, run_id: &str, spec: &RunSpec, queued:
             ),
         )
     } else {
+        // `failed`, as its outcome says: a run's views take its status from the outcome, and
+        // a row recorded `interrupted` beside it was listed as one thing and shown as another.
         (
-            "interrupted",
+            "failed",
             Outcome::ended(
                 OutcomeStatus::Failed,
                 &ErrorEnvelope::from_prose(

@@ -434,14 +434,22 @@ async fn evaluate(
             let timed_out = spec
                 .evaluation
                 .as_ref()
-                .is_some_and(|e| e.timed_out.load(std::sync::atomic::Ordering::SeqCst));
+                .is_some_and(|e| e.ending.timed_out());
             finish(
                 state, run_id, spec, channel, None, outcome, false, timed_out,
             )
             .await;
         }
     };
-    let Some(evaluating) = spec.evaluation.clone().filter(|_| !cancel.is_cancelled()) else {
+    // The values leave the run's entry here: from now on only this task holds them, and the
+    // service drops each once it is written to the scratch. Their share of the server's
+    // budget is held until the run has ended.
+    let started = spec
+        .evaluation
+        .clone()
+        .filter(|_| !cancel.is_cancelled())
+        .and_then(|evaluating| Some((evaluating.take_given()?, evaluating)));
+    let Some((given, evaluating)) = started else {
         // Cancelled (or timed out) as it was leaving the queue, or read back from a queue
         // without its values (which `resume_at_startup` ends before this): never started.
         ended(evaluation_stopped(&spec)).await;
@@ -449,6 +457,10 @@ async fn evaluate(
         crate::runs::dispatch(&state);
         return;
     };
+    let crate::run_model::HeldGiven {
+        values: given,
+        reserved: _reserved,
+    } = given;
     if let Err(e) =
         barca_service::serve::run_queue::mark_running(&state.config.resolved.db_path, &run_id).await
     {
@@ -480,7 +492,7 @@ async fn evaluate(
                 &state.config.python,
                 barca_service::evaluate::Request {
                     targets: &spec.targets,
-                    given: &evaluating.given,
+                    given,
                     files: run_files(&state, &spec.files),
                 },
                 barca_service::evaluate::Run {
@@ -513,7 +525,7 @@ async fn evaluate(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                if evaluating.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+                if evaluating.ending.timed_out() {
                     run_reason.set(format!(
                         "evaluation timed out after {}s (timeout_seconds)",
                         evaluating.timeout.as_secs_f64()
@@ -527,7 +539,11 @@ async fn evaluate(
         }
     };
     let _ = drain.await;
+    // Decided once, against the deadline: a run that ended just after it was stopped by it,
+    // whatever it had computed, because its caller was told so (504).
+    let stands = evaluating.ending.settle();
     let outcome = match result {
+        _ if !stands => evaluation_stopped(&spec),
         Ok(mut evaluation) => evaluation.outcome(&ctx),
         Err(BarcaError::Cancelled) => evaluation_stopped(&spec),
         Err(e) => Outcome::of_error(e, &ctx),
@@ -544,16 +560,10 @@ async fn evaluate(
 pub(super) fn evaluation_stopped(spec: &RunSpec) -> Outcome {
     let ctx = context_of(spec);
     match &spec.evaluation {
-        Some(evaluating)
-            if evaluating
-                .timed_out
-                .load(std::sync::atomic::Ordering::SeqCst) =>
-        {
-            Outcome::of_error(
-                barca_service::evaluate::timed_out(evaluating.timeout, "timeout_seconds"),
-                &ctx,
-            )
-        }
+        Some(evaluating) if evaluating.ending.timed_out() => Outcome::of_error(
+            barca_service::evaluate::timed_out(evaluating.timeout, "timeout_seconds"),
+            &ctx,
+        ),
         _ => {
             let mut envelope = barca_service::outcome::envelope_of(BarcaError::Cancelled, &ctx);
             envelope.error = "evaluation cancelled".into();
@@ -568,7 +578,6 @@ pub(super) fn evaluation_stopped(spec: &RunSpec) -> Outcome {
 /// ends `failed` with the timeout as its error. `false` when it had already ended (or is not
 /// an evaluation): nothing was stopped.
 pub(crate) async fn time_out_evaluation(state: &AppState, run_id: &str) -> bool {
-    use std::sync::atomic::Ordering;
     // With DELETE and the drain: one of them ends a queued run.
     let _transition = state.runs.queue.admit.lock().await;
     if let Some(waiting) = state.runs.queue.take(run_id) {
@@ -577,7 +586,7 @@ pub(crate) async fn time_out_evaluation(state: &AppState, run_id: &str) -> bool 
             state.runs.queue.waiting.lock().unwrap().push_back(waiting);
             return false;
         };
-        evaluating.timed_out.store(true, Ordering::SeqCst);
+        evaluating.ending.time_out();
         if let Some(run) = state.runs.registry.get(run_id) {
             run.cancel.cancel();
         }
@@ -601,10 +610,13 @@ pub(crate) async fn time_out_evaluation(state: &AppState, run_id: &str) -> bool 
         return false;
     };
     match (&run.evaluation, run.status) {
+        // `false` when its result already stands: it ended just before.
         (Some(evaluating), RunStatus::Pending | RunStatus::Running) => {
-            evaluating.timed_out.store(true, Ordering::SeqCst);
-            run.cancel.cancel();
-            true
+            let stopped = evaluating.ending.time_out();
+            if stopped {
+                run.cancel.cancel();
+            }
+            stopped
         }
         _ => false,
     }
@@ -679,10 +691,21 @@ pub(super) async fn finish(
     timed_out: bool,
 ) {
     let status = outcome.status();
-    if let Some(evaluating) = &spec.evaluation {
-        // Kept for the request that waits, whatever becomes of the registry's entry.
-        let _ = evaluating.outcome.set(outcome.clone());
-    }
+    // An evaluation's values: the given ones are dropped (one that never started still had
+    // them), and the returned ones go to the request that waits and to nobody else. Only
+    // when no request waits (`"wait": false`) do they stay in the run's outcome, which is
+    // then the one place to read them.
+    let outcome = match &spec.evaluation {
+        Some(evaluating) => {
+            evaluating.forget_given();
+            if evaluating.answer_with(&outcome) {
+                barca_service::evaluate::recorded_outcome(&outcome)
+            } else {
+                outcome
+            }
+        }
+        None => outcome,
+    };
     if let Err(e) = persist_outcome(state, run_id, spec, &outcome, recorded, timed_out).await {
         barca_service::errln!("[barca] could not record the outcome of run {run_id}: {e}");
     }
@@ -760,6 +783,8 @@ pub(crate) const FINISHED_RUNS_BUDGET: usize = 64 << 20;
 fn retained_bytes(state: &AppState, handle: &str, run: &RunState) -> usize {
     run.outcome.as_ref().map_or(0, |o| o.text().len())
         + state.runs.events.get(handle).map_or(0, |c| c.bytes())
+        // An evaluation's answer nobody took (its given values are gone when it ends).
+        + run.evaluation.as_ref().map_or(0, |e| e.retained_bytes())
 }
 
 /// Drop the oldest finished runs from memory until those left hold at most `budget` bytes.

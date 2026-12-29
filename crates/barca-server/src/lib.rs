@@ -1156,6 +1156,45 @@ fn runs(n: usize) -> String {
     format!("{n} run{}", if n == 1 { "" } else { "s" })
 }
 
+/// The evaluations (`POST /evaluate`) among the runs in flight.
+fn evaluations_in_flight(state: &AppState) -> usize {
+    state
+        .runs
+        .registry
+        .iter()
+        .filter(|r| r.status == run_model::RunStatus::Running && r.evaluation.is_some())
+        .count()
+}
+
+/// What a drain past its timeout does to the `runs` and the `evaluations` still in flight:
+/// a run goes back in the queue and starts again on the next server; an evaluation is
+/// cancelled, because its given values are in this server's memory only.
+fn stopping_line(runs_stopped: usize, evaluations: usize) -> String {
+    let mut parts = Vec::new();
+    if runs_stopped > 0 || evaluations == 0 {
+        parts.push(format!(
+            "stopping {} and putting {} back in the queue; {} again from the beginning when \
+             the server restarts (matching completed assets are reused; tasks may repeat)",
+            runs(runs_stopped),
+            if runs_stopped == 1 { "it" } else { "them" },
+            if runs_stopped == 1 {
+                "it starts"
+            } else {
+                "they start"
+            },
+        ));
+    }
+    if evaluations > 0 {
+        parts.push(format!(
+            "cancelling {evaluations} evaluation{}, which {} not started again (the given \
+             values are kept only in this server's memory)",
+            if evaluations == 1 { "" } else { "s" },
+            if evaluations == 1 { "is" } else { "are" },
+        ));
+    }
+    parts.join("; ")
+}
+
 /// Record the runs in flight as draining (#628): if whatever sent the stop signal kills the
 /// server before the drain ends, the next server puts them back in the queue instead of
 /// recording them interrupted.
@@ -1282,12 +1321,11 @@ async fn drain_then_stop(
         }
         Some(Stop::Requeue) => {
             let n = runs_in_flight(state);
+            // An evaluation is not put back: the next server could not start it.
+            let evaluations = evaluations_in_flight(state);
             barca_service::errln!(
-                "[barca] the drain timeout ({secs}s) passed: stopping {} and putting {} back in \
-                 the queue; {} again from the beginning when the server restarts (matching completed assets are reused; tasks may repeat)",
-                runs(n),
-                if n == 1 { "it" } else { "them" },
-                if n == 1 { "it starts" } else { "they start" },
+                "[barca] the drain timeout ({secs}s) passed: {}",
+                stopping_line(n - evaluations.min(n), evaluations)
             );
             state
                 .runs
@@ -1375,6 +1413,26 @@ impl StopSignals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line of a drain past its timeout says what happens to an evaluation: it is
+    /// cancelled, never put back in the queue.
+    #[test]
+    fn a_drain_past_its_timeout_says_an_evaluation_is_cancelled_not_put_back() {
+        let only = stopping_line(0, 1);
+        assert!(only.starts_with("cancelling 1 evaluation, which is not started again"));
+        assert!(!only.contains("back in the queue"), "{only}");
+        let both = stopping_line(2, 3);
+        assert!(both.starts_with("stopping 2 runs and putting them back in the queue; they start"));
+        assert!(both.ends_with(
+            "; cancelling 3 evaluations, which are not started again (the given values are \
+             kept only in this server's memory)"
+        ));
+        let runs_only = stopping_line(1, 0);
+        assert!(
+            runs_only.starts_with("stopping 1 run and putting it back in the queue; it starts")
+        );
+        assert!(!runs_only.contains("evaluation"));
+    }
 
     #[test]
     fn only_a_writing_holder_of_the_lock_owns_the_recorded_queue() {

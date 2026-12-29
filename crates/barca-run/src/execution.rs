@@ -483,6 +483,15 @@ pub struct RunOptions {
     pub given: Vec<barca_store::pins::Seed>,
 }
 
+impl RunOptions {
+    /// Whether this run is an evaluation (`barca evaluate`): it holds nodes at artifacts
+    /// chosen for the request. Such a run has no effect outside its own state: it reports to
+    /// no telemetry integration and publishes no sink (`specs/behavior/evaluate.md`).
+    pub fn is_evaluation(&self) -> bool {
+        !self.given.is_empty()
+    }
+}
+
 impl Default for RunOptions {
     fn default() -> Self {
         Self {

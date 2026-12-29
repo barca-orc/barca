@@ -24,7 +24,7 @@ use crate::auth_http::Principal;
 use crate::error::ApiError;
 use crate::guards::{refuse_if_draining, refuse_if_read_only, refuse_queue_place};
 use crate::respond::json_text;
-use crate::run_model::{Evaluating, RunSpec, RunStatus};
+use crate::run_model::{Evaluating, HeldGiven, MAX_HELD_GIVEN_BYTES, RunSpec, RunStatus};
 use crate::state::AppState;
 use axum::Extension;
 use axum::extract::State;
@@ -108,16 +108,17 @@ async fn respond(
     principal: Option<String>,
     body: Body,
 ) -> Result<Response, ApiError> {
-    let (request, timeout) = parse(body)?;
-    let reason = crate::runs::checked_reason(request.reason.as_deref())?;
+    // What the server refuses whatever is asked, before the body (up to 64 MiB) is parsed.
     refuse_if_read_only(&state.config)?;
     refuse_if_draining(&state.lifecycle, &state.config)?;
+    let (mut request, timeout) = parse(body)?;
+    let reason = crate::runs::checked_reason(request.reason.as_deref())?;
     refuse_queue_place(&state.config, request.queue)?;
     let dag = crate::runs::admission_dag(&state).await?;
     let allowed = &state.config.resolved.server_given;
     if let Some(node) = request
         .given
-        .keys()
+        .names()
         .find(|node| !barca_service::evaluate::given_allowed(&dag, allowed, node))
     {
         return Err(ApiError::Forbidden(format!(
@@ -127,10 +128,11 @@ async fn respond(
         )));
     }
     let files = crate::runs::check_files(&state, &request.files)?;
-    let names: Vec<String> = request.given.keys().cloned().collect();
+    let names: Vec<String> = request.given.names().map(str::to_string).collect();
     barca_service::evaluate::slice(&dag, &request.targets, &names)
         .map_err(|e| ApiError::run(e, context()))?;
-    for (node, value) in &request.given {
+    let mut held_bytes = 0;
+    for (node, value) in &request.given.0 {
         // As it is stored: compact JSON.
         let bytes = serde_json::to_vec(value).map_or(0, |text| text.len());
         if bytes > MAX_GIVEN_BYTES {
@@ -139,14 +141,31 @@ async fn respond(
                  {MAX_GIVEN_BYTES} a given value may be"
             )));
         }
+        held_bytes += bytes;
     }
-    let evaluating = Arc::new(Evaluating {
-        given: request.given(),
+    // The values wait in this server's memory until their run has started, and the queue
+    // has no bound: together, the evaluations that have not finished hold a bounded amount.
+    let most = barca_service::test_hooks::evaluate_held_bytes().unwrap_or(MAX_HELD_GIVEN_BYTES);
+    let Some(reserved) = state.runs.queue.given.reserve(held_bytes, most) else {
+        return Err(ApiError::Busy {
+            message: format!(
+                "this server already holds {} bytes of given values for evaluations that have \
+                 not finished, and takes at most {most} bytes of them at once \
+                 (this request gives {held_bytes})\nSend the request again when the evaluations \
+                 under way have ended: GET /queue lists them.",
+                state.runs.queue.given.held()
+            ),
+            retry_after: 1,
+        });
+    };
+    let evaluating: Arc<Evaluating> = Evaluating::new(
+        HeldGiven {
+            values: request.take_given(),
+            reserved,
+        },
         timeout,
-        deadline: tokio::time::Instant::now() + timeout,
-        timed_out: Default::default(),
-        outcome: Default::default(),
-    });
+        request.wait,
+    );
     let spec = RunSpec {
         files,
         trigger: Trigger {
@@ -207,6 +226,7 @@ async fn respond(
         state: state.clone(),
         run_id: run_id.clone(),
         principal,
+        evaluating: evaluating.clone(),
         answered: false,
     };
     let timed_out = |evaluating: &Evaluating| {
@@ -235,7 +255,8 @@ async fn respond(
         }
     }
     waiting.answered = true;
-    let outcome: Option<Outcome> = evaluating.outcome.get().cloned();
+    // Taken: the values it holds are this answer's, and are kept nowhere else.
+    let outcome: Option<Outcome> = evaluating.take_answer();
     let Some(outcome) = outcome else {
         return Err(ApiError::Barca(barca_service::BarcaError::Other(format!(
             "evaluation {run_id} ended without an outcome"
@@ -244,10 +265,7 @@ async fn respond(
     if let Some(answer) = barca_service::evaluate::answer_of(&outcome) {
         return Ok(json_text(StatusCode::OK, answer));
     }
-    if evaluating
-        .timed_out
-        .load(std::sync::atomic::Ordering::SeqCst)
-    {
+    if evaluating.ending.timed_out() {
         return Err(timed_out(&evaluating));
     }
     let envelope = outcome.envelope().unwrap_or_else(|| {
@@ -281,11 +299,14 @@ struct CancelUnlessAnswered {
     state: AppState,
     run_id: String,
     principal: Option<String>,
+    evaluating: Arc<Evaluating>,
     answered: bool,
 }
 
 impl Drop for CancelUnlessAnswered {
     fn drop(&mut self) {
+        // Nobody reads the answer from here on: its values are not kept for anybody.
+        self.evaluating.take_answer();
         if self.answered {
             return;
         }
