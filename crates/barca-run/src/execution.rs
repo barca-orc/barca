@@ -477,6 +477,10 @@ pub struct RunOptions {
     /// Set by `barca serve`: when it accepted the run, in seconds since the epoch, for the
     /// run's `timings.queued_seconds` (#951).
     pub accepted_at: Option<f64>,
+    /// `barca evaluate`: the nodes this run reads at an artifact chosen for it, as a pin that
+    /// lasts the run. A given value, and each input outside what is evaluated at the result
+    /// the project recorded. Empty for every other run.
+    pub given: Vec<barca_store::pins::Seed>,
 }
 
 impl Default for RunOptions {
@@ -489,6 +493,7 @@ impl Default for RunOptions {
             batch: barca_engine::batch::BatchOverride::default(),
             polling: None,
             accepted_at: None,
+            given: Vec::new(),
         }
     }
 }

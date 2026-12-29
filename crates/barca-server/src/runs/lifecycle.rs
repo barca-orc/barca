@@ -255,6 +255,7 @@ async fn execute(
                             zone: crate::config::zone_of(&state.config),
                             now: chrono::Utc::now(),
                         }),
+                    given: Vec::new(),
                 },
                 partition: spec.partition.clone(),
                 rules: spec.rules.clone(),

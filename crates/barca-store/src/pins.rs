@@ -8,7 +8,7 @@
 mod demand;
 pub use demand::Demand;
 mod snapshot;
-pub use snapshot::Snapshot;
+pub use snapshot::{Seed, Seeded, Snapshot};
 
 use barca_compile::targets::{find_target_id, short_name};
 use barca_db::db::{self, AssetPin, Version};
@@ -293,7 +293,7 @@ pub fn upload_run_hash(bytes: &[u8]) -> String {
 }
 
 /// Load the artifact at `path` with the reader runs use (`barca._value` `check`); why not.
-async fn check_loads(
+pub async fn check_loads(
     python: &std::path::Path,
     cfg: &barca_model::config::ResolvedConfig,
     path: &str,

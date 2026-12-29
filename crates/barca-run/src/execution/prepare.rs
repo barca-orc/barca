@@ -144,6 +144,7 @@ pub(super) async fn prepare_run(
         policy,
         &request.rules,
         file_args,
+        &request.options.given,
     )
     .await?;
     let cone: Option<Vec<String>> = cone.map(|c| c.into_iter().map(str::to_string).collect());

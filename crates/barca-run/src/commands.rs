@@ -312,6 +312,44 @@ pub async fn serve_run(frontend: Frontend, run: ServedRun<'_>) -> Result<RunResu
     run_result(executed, run.targets.len())
 }
 
+/// A `barca evaluate` run over a loaded graph.
+pub struct Evaluated<'a> {
+    pub dag: std::sync::Arc<barca_model::dag::Dag>,
+    /// The scratch state the evaluation records in.
+    pub cfg: &'a barca_model::config::ResolvedConfig,
+    pub targets: &'a [String],
+    pub files: &'a [String],
+    pub python: &'a std::path::Path,
+    pub agent_mode: bool,
+    pub interrupt: barca_engine::interrupt::Interrupt,
+    pub event_tx: Option<UnboundedSender<barca_model::RunEvent>>,
+    /// `options.given` holds the given values and the inputs read as recorded.
+    pub options: crate::execution::RunOptions,
+}
+
+/// `barca evaluate`: a cache-aware `get` of the targets with the nodes in `options.given` read
+/// at the artifacts named there, reported per target whether it names one or several.
+pub async fn evaluate(frontend: Frontend, run: Evaluated<'_>) -> Result<MultiResult, BarcaError> {
+    execute(ExecuteRequest {
+        frontend,
+        dag: Some(run.dag),
+        cfg: run.cfg,
+        target_names: run.targets,
+        file_args: run.files,
+        python: run.python,
+        agent_mode: run.agent_mode,
+        policy: CachePolicy::CacheAware,
+        command_label: "get",
+        interrupt: run.interrupt,
+        event_tx: run.event_tx,
+        partition: None,
+        options: run.options,
+        rules: barca_decide::freshness::RunRules::request(),
+    })
+    .await
+    .map(Executed::into_multi)
+}
+
 /// Run a local graph document over the union of the requested targets' upstream cones.
 pub async fn run_graph(
     frontend: Frontend,
