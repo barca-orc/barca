@@ -68,17 +68,19 @@ impl Sim {
             Admission::RequestedFirst { max_wait: MAX_WAIT }
         };
         let mut cap = SharedCapacity::with_admission(total, "[server] capacity", admission)
-            .with_scheduled_share([0, 250, 500][rng.below(3)]);
+            .with_scheduled_share([0, 250, 500][rng.below(3)])
+            // Half the time the steps of runs queued first may go above the capacity (#1434).
+            .with_first_headroom([0, 0, 1, 3][rng.below(4)]);
         if rng.below(2) == 0 {
             cap = cap.with_memory_budget(MEMORY_BUDGET, "[server] memory_budget");
         }
         let runs = (0..5)
             .map(|n| SimRun {
                 id: format!("run{n}"),
-                origin: if rng.below(2) == 0 {
-                    Origin::Requested
-                } else {
-                    Origin::Scheduled
+                origin: match rng.below(5) {
+                    0 | 1 => Origin::Requested,
+                    2 | 3 => Origin::Scheduled,
+                    _ => Origin::First,
                 },
                 told: cap.subscribe(),
                 waiting: None,
@@ -117,6 +119,22 @@ impl Sim {
             Admit::Admitted => {
                 r.waiting = None;
                 r.running.push(want);
+                // An admission never takes the weight in use above the capacity, or above
+                // the capacity and the headroom for a run queued first (#1434). (Only a step
+                // resumed after `parallel()` goes over, by force, and then nothing is
+                // admitted until the weight is back under.)
+                let now = self.cap.snapshot();
+                let limit = match r.origin {
+                    Origin::First => now.total + now.first_headroom,
+                    Origin::Requested | Origin::Scheduled => now.total,
+                };
+                assert!(
+                    now.in_use <= limit || want.weight == 0,
+                    "{} ({:?}) was admitted above {limit}: {now:?}\n{}",
+                    r.id,
+                    r.origin,
+                    self.log.join("\n")
+                );
             }
             Admit::Refused { ask_again } => r.waiting = Some(Waiting { want, ask_again }),
         }

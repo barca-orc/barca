@@ -1187,3 +1187,168 @@ fn a_run_at_the_front_that_asks_for_a_step_that_takes_nothing_tells_the_run_behi
     );
     assert!(cap.try_acquire("light", "y", 1));
 }
+
+// ─── a run queued first (`queue: "first"`, #1434) ───────────────────────────
+
+fn waiting_ids(cap: &SharedCapacity) -> Vec<String> {
+    cap.snapshot()
+        .waiting
+        .into_iter()
+        .map(|w| w.run_id)
+        .collect()
+}
+
+#[test]
+fn a_first_step_goes_ahead_of_every_waiting_step_and_stops_nothing() {
+    let cap = SharedCapacity::with_admission(1, "[server] capacity", AGING);
+    assert!(cap.try_acquire_as("sched", "s1", 1, Scheduled));
+    assert!(!cap.try_acquire_as("req", "r1", 1, Requested));
+    assert!(!cap.try_acquire_as("tick", "t1", 1, Scheduled));
+    // Nothing running is stopped: it waits for the step that holds the capacity.
+    assert!(!cap.try_acquire_as("first", "f1", 1, Origin::First));
+    assert_eq!(waiting_ids(&cap), ["first", "req", "tick"]);
+    assert_eq!(cap.snapshot().waiting[0].origin, Origin::First);
+    cap.release("sched", 1);
+    assert!(!cap.try_acquire_as("req", "r1", 1, Requested));
+    assert!(cap.try_acquire_as("first", "f1", 1, Origin::First));
+    // And keeps the capacity from one step to the next: it gives the weight back and asks
+    // for its next step in one call, as the engine does.
+    assert!(
+        cap.release_and_try_acquire(
+            "first",
+            Load::weight(1),
+            "f2",
+            Load::weight(1),
+            Origin::First
+        )
+        .admitted()
+    );
+    assert!(!cap.try_acquire_as("req", "r1", 1, Requested));
+    cap.leave("first");
+    assert!(cap.try_acquire_as("req", "r1", 1, Requested));
+}
+
+#[test]
+fn a_first_step_goes_ahead_of_a_scheduled_step_past_its_bound_or_owed_its_share() {
+    let base = Instant::now();
+    let cap =
+        SharedCapacity::with_admission(1, "[server] capacity", AGING).with_scheduled_share(500);
+    assert!(cap.acquire_at("req", "r0", 1, Requested, at(base, 0.0)));
+    assert!(!cap.acquire_at("sched", "s", 1, Scheduled, at(base, 0.5)));
+    // 200 s later the scheduled step is past its bound (120 s) and owed its share, and is
+    // ahead of a requested step.
+    assert!(!cap.acquire_at("other", "o", 1, Requested, at(base, 200.0)));
+    assert_eq!(waiting_ids(&cap), ["sched", "other"]);
+    // A first step asked after both is still ahead of it.
+    assert!(!cap.acquire_at("first", "f", 1, Origin::First, at(base, 201.0)));
+    assert_eq!(waiting_ids(&cap), ["first", "sched", "other"]);
+    cap.release("req", 1);
+    assert!(!cap.acquire_at("sched", "s", 1, Scheduled, at(base, 202.0)));
+    assert!(cap.acquire_at("first", "f", 1, Origin::First, at(base, 202.0)));
+}
+
+#[test]
+fn first_runs_go_in_the_order_they_first_asked() {
+    let cap = SharedCapacity::with_admission(1, "[server] capacity", AGING);
+    assert!(cap.try_acquire_as("f1", "a1", 1, Origin::First));
+    assert!(!cap.try_acquire_as("f2", "b1", 1, Origin::First));
+    for n in 2..5 {
+        cap.release("f1", 1);
+        assert!(cap.try_acquire_as("f1", &format!("a{n}"), 1, Origin::First));
+        assert!(!cap.try_acquire_as("f2", "b1", 1, Origin::First));
+    }
+    cap.leave("f1");
+    assert!(cap.try_acquire_as("f2", "b1", 1, Origin::First));
+}
+
+#[test]
+fn under_first_come_a_first_step_is_still_ahead_of_older_tickets() {
+    let cap = first_come(1, "[server] capacity");
+    assert!(cap.try_acquire_as("a", "x", 1, Requested));
+    assert!(!cap.try_acquire_as("b", "y", 1, Scheduled));
+    assert!(!cap.try_acquire_as("c", "z", 1, Requested));
+    assert!(!cap.try_acquire_as("first", "f", 1, Origin::First));
+    // The others keep their arrival order behind it.
+    assert_eq!(waiting_ids(&cap), ["first", "b", "c"]);
+    cap.release("a", 1);
+    assert!(!cap.try_acquire_as("b", "y", 1, Scheduled));
+    assert!(cap.try_acquire_as("first", "f", 1, Origin::First));
+}
+
+#[test]
+fn headroom_lets_a_first_step_run_beside_a_full_capacity_and_nobody_else() {
+    let cap = SharedCapacity::with_admission(1, "[server] capacity", AGING).with_first_headroom(1);
+    assert_eq!(cap.snapshot().first_headroom, 1);
+    assert!(cap.try_acquire_as("long", "big", 1, Requested));
+    // A requested step and a scheduled one wait: the headroom is not theirs.
+    assert!(!cap.try_acquire_as("req", "r", 1, Requested));
+    assert!(!cap.try_acquire_as("sched", "s", 1, Scheduled));
+    // A first step is admitted above the capacity, without anything being stopped.
+    assert!(cap.try_acquire_as("first", "f1", 1, Origin::First));
+    let s = cap.snapshot();
+    assert_eq!((s.in_use, s.total), (2, 1));
+    assert_eq!(waiting_ids(&cap), ["req", "sched"]);
+    assert_eq!(s.waiting[0].waiting_for, CapacityWait::Weight);
+    // The headroom is a bound too: a second first run waits for it.
+    assert!(!cap.try_acquire_as("first2", "g1", 1, Origin::First));
+    assert_eq!(cap.snapshot().waiting[0].waiting_for, CapacityWait::Weight);
+    // The long step ends: the weight in use is the capacity again (the first step), so the
+    // next first step fits the headroom, and the requested step still waits.
+    cap.release("long", 1);
+    assert!(!cap.try_acquire_as("req", "r", 1, Requested));
+    assert!(cap.try_acquire_as("first2", "g1", 1, Origin::First));
+    assert!(!cap.try_acquire_as("req", "r", 1, Requested));
+    // While the weight in use is above the capacity nobody else is admitted; once it is
+    // back under, the line goes on.
+    cap.leave("first");
+    assert!(
+        !cap.try_acquire_as("req", "r", 1, Requested),
+        "1 of 1 in use"
+    );
+    cap.leave("first2");
+    assert!(cap.try_acquire_as("req", "r", 1, Requested));
+    assert_eq!(cap.snapshot().in_use, 1);
+}
+
+#[test]
+fn without_headroom_a_first_step_waits_for_the_capacity() {
+    let cap = SharedCapacity::with_admission(2, "[server] capacity", AGING);
+    assert_eq!(cap.snapshot().first_headroom, 0);
+    assert!(cap.try_acquire_as("long", "big", 2, Requested));
+    assert!(!cap.try_acquire_as("first", "f", 1, Origin::First));
+    assert_eq!(cap.snapshot().waiting[0].waiting_for, CapacityWait::Weight);
+    cap.release("long", 2);
+    assert!(cap.try_acquire_as("first", "f", 1, Origin::First));
+}
+
+#[test]
+fn a_first_step_counts_as_requested_for_the_scheduled_share() {
+    // A first run holding the capacity while a scheduled step waits is the competition the
+    // share measures: the tally runs, as it does for a requested run.
+    let base = Instant::now();
+    let cap =
+        SharedCapacity::with_admission(1, "[server] capacity", AGING).with_scheduled_share(250);
+    assert!(cap.acquire_at("first", "f", 1, Origin::First, at(base, 0.0)));
+    assert!(!cap.acquire_at("sched", "s", 1, Scheduled, at(base, 0.0)));
+    let inner = cap.inner.lock().unwrap();
+    assert!(inner.competing());
+    assert_eq!(inner.in_use_by, [1, 0]);
+}
+
+#[test]
+fn a_waiting_run_is_told_when_a_first_step_gives_its_headroom_back() {
+    let cap = SharedCapacity::with_admission(1, "[server] capacity", AGING).with_first_headroom(1);
+    assert!(cap.try_acquire_as("first", "f", 1, Origin::First));
+    assert!(cap.try_acquire_as("first2", "g", 1, Origin::First));
+    assert!(!cap.try_acquire_as("req", "r", 1, Requested));
+    let mut told = cap.subscribe();
+    told.borrow_and_update();
+    cap.release("first", 1);
+    assert!(told.has_changed().unwrap());
+    assert!(
+        !cap.try_acquire_as("req", "r", 1, Requested),
+        "1 of 1 in use"
+    );
+    cap.release("first2", 1);
+    assert!(cap.try_acquire_as("req", "r", 1, Requested));
+}

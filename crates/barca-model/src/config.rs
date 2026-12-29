@@ -364,6 +364,14 @@ pub struct ServerToml {
     /// `barca serve` (#1152), in the grammar of `[execution] memory_budget`. Needs a shared
     /// capacity (`[server] capacity` or `--capacity`). Off when not set.
     pub memory_budget: Option<toml::Value>,
+    /// Whether the server accepts `"queue": "first"` (`--queue first`), a run that starts
+    /// ahead of every waiting run (#1434, experimental). Not set: `false`, such a request is
+    /// refused with 403.
+    pub queue_first: Option<bool>,
+    /// The weight the steps of `first` runs may take above the shared capacity (#1434): a
+    /// whole number of at least 0, default 0. Needs `queue_first = true` and a shared
+    /// capacity (`[server] capacity` or `--capacity`).
+    pub first_headroom: Option<toml::Value>,
     /// Python files, relative to the project root, whose public top-level functions a graph
     /// submitted to `POST /dynamic` may call. Not set: the server runs no submitted graph.
     pub operations: Option<Vec<String>>,
@@ -644,6 +652,12 @@ pub struct ResolvedConfig {
     /// `BARCA_SERVER_MEMORY_BUDGET` > `[server] memory_budget`: the memory budget every run of
     /// `barca serve` shares (#1152). Only `serve` reads it.
     pub server_memory_budget: MemoryBudget,
+    /// `[server] queue_first`: whether `barca serve` accepts a run asked to queue first
+    /// (#1434). Only `serve` reads it.
+    pub server_queue_first: bool,
+    /// `[server] first_headroom`: the weight the steps of `first` runs may take above the
+    /// shared capacity (0: none), and that it was set. Only `serve` reads it.
+    pub server_first_headroom: Option<u32>,
     /// `[server] run_timeout_seconds`: how long a run under `barca serve` may take (`None`:
     /// not set; `Some(0)`: no limit). Only `serve` reads it.
     pub server_run_timeout_secs: Option<(u64, &'static str)>,
@@ -1039,6 +1053,32 @@ fn server_scheduled_share(
     Ok((share * 1000.0).round() as u16)
 }
 
+/// `[server] queue_first` and `[server] first_headroom` (#1434): whether a run may ask to
+/// queue first, and the weight its steps may take above the shared capacity. The headroom is
+/// `None` when the file does not set it; `barca serve` checks that a set one has a capacity.
+fn server_queue_first(server: Option<&ServerToml>) -> Result<(bool, Option<u32>), BarcaError> {
+    let allowed = server.and_then(|s| s.queue_first).unwrap_or(false);
+    let headroom = match server.and_then(|s| s.first_headroom.as_ref()) {
+        None => None,
+        Some(toml::Value::Integer(n)) if (0..=i64::from(u32::MAX)).contains(n) => Some(*n as u32),
+        Some(other) => {
+            return Err(BarcaError::Usage(format!(
+                "[server] first_headroom: expected a whole number of at least 0 (the weight \
+                 steps of runs queued first may take above the capacity), got {other}"
+            )));
+        }
+    };
+    if headroom.is_some() && !allowed {
+        return Err(BarcaError::Usage(
+            "[server] first_headroom applies only with queue_first = true (it is the weight \
+             steps of runs queued first may take above the capacity); set queue_first = true \
+             or remove it"
+                .to_string(),
+        ));
+    }
+    Ok((allowed, headroom))
+}
+
 /// [`resolve_in`] reading the `BARCA_*` variables from `vars`. Tests pass [`Vars::NONE`] or
 /// [`Vars::Fixed`], so that what they resolve does not depend on the process environment.
 pub fn resolve_with(
@@ -1133,6 +1173,7 @@ pub fn resolve_with(
     let server_scheduled_share_permille =
         server_scheduled_share(file.server.as_ref(), server_admission)?;
     let server_memory_budget = server_memory_budget(vars, file.server.as_ref())?;
+    let (server_queue_first, server_first_headroom) = server_queue_first(file.server.as_ref())?;
 
     // env name: CLI > BARCA_ENV > default_env in toml > "default"
     let (env, env_source) = match (cli_env, vars.get("BARCA_ENV"), file.default_env) {
@@ -1263,6 +1304,8 @@ pub fn resolve_with(
                 server_admission,
                 server_scheduled_share_permille,
                 server_memory_budget,
+                server_queue_first,
+                server_first_headroom,
                 server_run_timeout_secs,
                 server_url: vars.get("BARCA_SERVER").or_else(|| {
                     file.server
@@ -1390,6 +1433,8 @@ pub fn resolve_with(
         server_admission,
         server_scheduled_share_permille,
         server_memory_budget,
+        server_queue_first,
+        server_first_headroom,
         server_run_timeout_secs,
         server_url,
         capacity,
