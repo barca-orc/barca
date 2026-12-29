@@ -1756,15 +1756,49 @@ async fn a_run_queued_last_matches_contract() {
         .collect();
     assert_eq!(specs[0]["queue"], "last");
     assert_eq!(specs[1].get("queue"), None);
+    // A place that is none of the three is 400; `first` is one, and this server does not
+    // give it (`[server] queue_first`): 403, naming the setting.
     let (status, refused) = request_json(
         &router,
         "POST",
         "/runs",
-        json!({"command": "get", "targets": ["first"], "queue": "first"}),
+        json!({"command": "get", "targets": ["first"], "queue": "front"}),
     )
     .await;
     assert_eq!(status, 400, "{refused}");
     validate(&contract()["components"]["schemas"]["Error"], &refused);
+    let (status, refused) = checked_json(
+        &router,
+        "POST",
+        "/runs",
+        "/runs",
+        json!({"command": "get", "targets": ["first"], "queue": "first"}),
+    )
+    .await;
+    assert_eq!(status, 403, "{refused}");
+    assert_eq!(
+        (&refused["kind"], &refused["code"]),
+        (&json!("usage"), &json!(2))
+    );
+    assert!(
+        refused["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("queue_first = true"),
+        "{refused}"
+    );
+    // A dry run for a place the server refuses is refused too, not predicted.
+    let (status, refused) = checked_json(
+        &router,
+        "POST",
+        "/runs",
+        "/runs",
+        json!({"command": "get", "targets": ["first"], "queue": "first", "dry_run": true}),
+    )
+    .await;
+    assert_eq!(status, 403, "{refused}");
+    let queue = checked(&router, "GET", "/queue", "/queue", 200).await;
+    assert_eq!(queue["queued"].as_array().unwrap().len(), 2, "{queue}");
     checked(&router, "POST", "/queue/resume", "/queue/resume", 200).await;
     for run in [&next, &last] {
         let done = wait(&router, run["run_id"].as_str().unwrap()).await;
@@ -1780,6 +1814,109 @@ async fn a_run_queued_last_matches_contract() {
     )
     .await;
     assert_eq!(run["run"]["queue"], Value::Null);
+}
+
+/// `queue: "first"` of `POST /runs` (experimental, #1434), on a server that gives it
+/// (`[server] queue_first = true`): the answer, `GET /queue` and `GET /runs/{run_id}` say so,
+/// the run is ahead of the requests accepted before it, the capacity reports the headroom,
+/// and a replay keeps the place.
+#[tokio::test]
+async fn a_run_queued_first_matches_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path(), false);
+    cfg.resolved.server_queue_first = true;
+    cfg.resolved.server_capacity = Some((2, "[server] capacity"));
+    cfg.resolved.server_first_headroom = Some(1);
+    let router = app(cfg);
+    checked(&router, "POST", "/queue/pause", "/queue/pause", 200).await;
+    let accepted = &contract()["components"]["schemas"]["RunAccepted"];
+    let mut post = Vec::new();
+    for (target, place) in [
+        ("second", json!("next")),
+        ("first", json!("last")),
+        ("first", json!("first")),
+        ("second", json!("first")),
+    ] {
+        let (status, run) = request_json(
+            &router,
+            "POST",
+            "/runs",
+            json!({"command": "get", "targets": [target], "queue": place, "refresh_all": true}),
+        )
+        .await;
+        assert_eq!(status, 202, "{run}");
+        validate(accepted, &run);
+        post.push(run);
+    }
+    let [next, last, first, first_2] = &post[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        (&first["queue"], &first["position"]),
+        (&json!("first"), &json!(1))
+    );
+    assert_eq!(
+        (&first_2["queue"], &first_2["position"]),
+        (&json!("first"), &json!(2))
+    );
+    let queue = checked(&router, "GET", "/queue", "/queue", 200).await;
+    let order: Vec<(&Value, &Value)> = queue["queued"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (&e["run_id"], &e["queue"]))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (&first["run_id"], &json!("first")),
+            (&first_2["run_id"], &json!("first")),
+            (&next["run_id"], &Value::Null),
+            (&last["run_id"], &json!("last")),
+        ]
+    );
+    assert_eq!(queue["capacity"]["first_headroom"], 1, "{queue}");
+    assert_eq!(queue["capacity"]["total"], 2, "{queue}");
+    let id = first["run_id"].as_str().unwrap();
+    let run = checked(
+        &router,
+        "GET",
+        &format!("/runs/{id}"),
+        "/runs/{run_id}",
+        200,
+    )
+    .await;
+    assert_eq!(run["run"]["queue"], "first");
+    let db = dir.path().join("metadata.db").display().to_string();
+    let rows = barca_service::serve::run_queue::list(&db).await.unwrap();
+    let places: Vec<Value> = rows
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(&r.spec).unwrap()["queue"].clone())
+        .collect();
+    assert_eq!(
+        places,
+        [Value::Null, json!("last"), json!("first"), json!("first")]
+    );
+    checked(&router, "POST", "/queue/resume", "/queue/resume", 200).await;
+    for run in &post {
+        let done = wait(&router, run["run_id"].as_str().unwrap()).await;
+        assert_eq!(done["run"]["status"], "success", "{done}");
+    }
+    // A replay keeps the recorded place.
+    checked(&router, "POST", "/queue/pause", "/queue/pause", 200).await;
+    let (status, replay) = checked_json(
+        &router,
+        "POST",
+        &format!("/runs/{id}/replay"),
+        "/runs/{run_id}/replay",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 202, "{replay}");
+    assert_eq!(replay["queue"], "first", "{replay}");
+    checked(&router, "POST", "/queue/resume", "/queue/resume", 200).await;
+    let done = wait(&router, replay["run_id"].as_str().unwrap()).await;
+    assert_eq!(done["run"]["status"], "success", "{done}");
 }
 
 #[tokio::test]

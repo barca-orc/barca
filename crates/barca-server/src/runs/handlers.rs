@@ -94,6 +94,8 @@ async fn create_run(
     }
     let partition = partition_of(&request)?;
     batch_of(&request)?;
+    // Before the dry run: a prediction for a place the real request would be refused is no use.
+    crate::guards::refuse_queue_place(&state.config, request.queue)?;
     if request.dry_run {
         return dry_run(&state, &request, &files).await;
     }
@@ -276,15 +278,11 @@ pub async fn replay_run(
         },
         ReplayCache::Original => CachePolicy::CacheAware,
     };
-    let queue = match scope.queue.as_str() {
-        "next" => barca_service::outcome::QueuePlace::Next,
-        "last" => barca_service::outcome::QueuePlace::Last,
-        other => {
-            return Err(ApiError::Conflict(format!(
-                "cannot replay queue placement '{other}'"
-            )));
-        }
-    };
+    let queue = barca_service::outcome::QueuePlace::parse(&scope.queue).ok_or_else(|| {
+        ApiError::Conflict(format!("cannot replay queue placement '{}'", scope.queue))
+    })?;
+    // The recorded place is kept, `first` included, when this server still gives it.
+    crate::guards::refuse_queue_place(&state.config, queue)?;
     let admitted = super::admit(
         &state,
         RunSpec {

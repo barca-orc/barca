@@ -6,7 +6,9 @@
 //! CLI) starts ahead of waiting scheduled runs, and when every slot is taken it may use one
 //! extra slot of its own, so an interactive `get` never waits behind cron work. A request
 //! that says `queue: "last"` gives that up: it waits its turn with the scheduled runs, in the
-//! order they were accepted, and takes no extra slot.
+//! order they were accepted, and takes no extra slot. A request that says `queue: "first"`
+//! (accepted only with `[server] queue_first = true`, #1434) starts ahead of every waiting
+//! run, and may use the extra slot whatever holds the others.
 //!
 //! A run leaves the queue when it has recorded how it ended. A server that starts resumes the runs
 //! it finds queued, in order (`runs::resume_at_startup`). A run the stopping server stopped at its
@@ -115,18 +117,21 @@ impl Queue {
         *self.paused_at.lock().unwrap() = at;
     }
 
-    /// The ids of the runs waiting, in the order they will start: runs someone asked for
-    /// first, then scheduled runs and the runs asked to queue last ([`goes_ahead`]), each in
-    /// the order they were accepted.
+    /// The ids of the runs waiting, in the order they will start ([`rank`]): the runs asked
+    /// to queue first, then the other runs someone asked for, then scheduled runs and the
+    /// runs asked to queue last, each in the order they were accepted.
     pub fn waiting_ids(&self) -> Vec<String> {
         let waiting = self.waiting.lock().unwrap();
-        let (asked, scheduled): (Vec<_>, Vec<_>) =
-            waiting.iter().partition(|w| goes_ahead(&w.spec));
-        asked
-            .into_iter()
-            .chain(scheduled)
-            .map(|w| w.run_id.clone())
-            .collect()
+        let mut order: Vec<&Waiting> = waiting.iter().collect();
+        // Stable: runs of one rank keep the order accepted.
+        order.sort_by_key(|w| rank(&w.spec));
+        order.into_iter().map(|w| w.run_id.clone()).collect()
+    }
+
+    /// The index in `waiting` of the run that starts next: the earliest accepted of the
+    /// lowest [`rank`].
+    pub(crate) fn next_of(waiting: &VecDeque<Waiting>) -> Option<usize> {
+        (0..waiting.len()).min_by_key(|&at| (rank(&waiting[at].spec), at))
     }
 
     /// Take `run_id` off the queue, if it is still waiting.
@@ -179,7 +184,7 @@ struct Stored {
     /// How many times it was put back after its server was killed during a drain.
     #[serde(default)]
     kill_requeues: u32,
-    /// `queue` of `POST /runs`, when it is not the default: `"last"`.
+    /// `queue` of `POST /runs`, when it is not the default: `"last"` or `"first"`.
     #[serde(default, skip_serializing_if = "QueuePlace::is_next")]
     queue: QueuePlace,
     /// The submitted graphs in force when it was accepted.
@@ -294,17 +299,33 @@ pub(crate) fn is_scheduled(spec: &RunSpec) -> bool {
     spec.trigger.triggered_by == TriggeredBy::Schedule
 }
 
-/// A run that starts ahead of waiting scheduled work: someone asked for it, and did not ask
-/// for it to queue last (`queue: "last"`). Every other run, a tick's or one queued last, starts
-/// in the order it was accepted, after the runs that go ahead.
-pub(crate) fn goes_ahead(spec: &RunSpec) -> bool {
-    !is_scheduled(spec) && spec.queue != QueuePlace::Last
+/// Where a waiting run stands (`QueuePlace::rank`): 0 for a run asked to queue first
+/// (`queue: "first"`), 1 for a run someone asked for in the default place, 2 for every other
+/// run, a tick's or one queued last. The lowest rank starts first; runs of one rank start in
+/// the order they were accepted.
+pub(crate) fn rank(spec: &RunSpec) -> u8 {
+    spec.queue.rank(is_scheduled(spec))
 }
 
 /// Whether a run of this trigger and place is ordered with scheduled work: for the extra run
 /// slot, and for the shared capacity its steps wait for.
 pub(crate) fn with_scheduled(trigger: &Trigger, queue: QueuePlace) -> bool {
-    trigger.triggered_by == TriggeredBy::Schedule || queue == QueuePlace::Last
+    queue.rank(trigger.triggered_by == TriggeredBy::Schedule) == 2
+}
+
+/// How the steps of a run of this trigger and place wait for the shared capacity: a run
+/// queued first ahead of every step, one ordered with scheduled work as a scheduled run's
+/// (aging rule and share included), every other as a requested run's.
+pub(crate) fn capacity_origin(
+    trigger: &Trigger,
+    queue: QueuePlace,
+) -> barca_service::serve::capacity::Origin {
+    use barca_service::serve::capacity::Origin;
+    match queue.rank(trigger.triggered_by == TriggeredBy::Schedule) {
+        0 => Origin::First,
+        1 => Origin::Requested,
+        _ => Origin::Scheduled,
+    }
 }
 
 #[cfg(test)]
@@ -346,8 +367,76 @@ mod tests {
         );
     }
 
+    /// The rule of `queue: "first"` for a run slot (#1434): ahead of every waiting run, in
+    /// the order accepted; the rest as before. `next_of` is the head of that order.
+    #[test]
+    fn a_run_queued_first_is_ahead_of_every_waiting_run_in_the_order_accepted() {
+        let queue = Queue::new(1);
+        let tick = |id: &str| Trigger::schedule(id, 0);
+        for (id, spec) in [
+            ("tick-a", spec(tick("p.py:a"), QueuePlace::Next)),
+            ("asked-1", spec(Trigger::api(), QueuePlace::Next)),
+            ("last-1", spec(Trigger::api(), QueuePlace::Last)),
+            ("first-1", spec(Trigger::api(), QueuePlace::First)),
+            ("asked-2", spec(Trigger::api(), QueuePlace::Next)),
+            ("first-2", spec(Trigger::api(), QueuePlace::First)),
+        ] {
+            queue.waiting.lock().unwrap().push_back(Waiting {
+                run_id: id.into(),
+                spec,
+            });
+        }
+        assert_eq!(
+            queue.waiting_ids(),
+            [
+                "first-1", "first-2", "asked-1", "asked-2", "tick-a", "last-1"
+            ]
+        );
+        // What starts next is the head of that order, whatever is taken off.
+        let mut started = Vec::new();
+        loop {
+            let mut waiting = queue.waiting.lock().unwrap();
+            let Some(at) = Queue::next_of(&waiting) else {
+                break;
+            };
+            started.push(waiting.remove(at).unwrap().run_id);
+        }
+        assert_eq!(
+            started,
+            [
+                "first-1", "first-2", "asked-1", "asked-2", "tick-a", "last-1"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_capacity_origin_follows_the_place_and_the_trigger() {
+        use barca_service::serve::capacity::Origin;
+        let tick = Trigger::schedule("p.py:a", 0);
+        assert_eq!(
+            capacity_origin(&Trigger::api(), QueuePlace::First),
+            Origin::First
+        );
+        assert_eq!(
+            capacity_origin(&Trigger::api(), QueuePlace::Next),
+            Origin::Requested
+        );
+        assert_eq!(
+            capacity_origin(&Trigger::api(), QueuePlace::Last),
+            Origin::Scheduled
+        );
+        assert_eq!(capacity_origin(&tick, QueuePlace::Next), Origin::Scheduled);
+        // Only scheduled work and the runs queued last are "with scheduled".
+        assert!(!with_scheduled(&Trigger::api(), QueuePlace::First));
+        assert!(with_scheduled(&Trigger::api(), QueuePlace::Last));
+        assert!(with_scheduled(&tick, QueuePlace::Next));
+    }
+
     #[test]
     fn the_place_is_kept_in_the_stored_description_and_absent_by_default() {
+        let first = store(&spec(Trigger::api(), QueuePlace::First), 1.0, None);
+        assert!(first.contains(r#""queue":"first""#), "{first}");
+        assert_eq!(load(&first).unwrap().0.queue, QueuePlace::First);
         let last = store(&spec(Trigger::api(), QueuePlace::Last), 1.0, None);
         assert!(last.contains(r#""queue":"last""#), "{last}");
         assert_eq!(load(&last).unwrap().0.queue, QueuePlace::Last);

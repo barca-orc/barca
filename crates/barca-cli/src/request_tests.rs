@@ -235,6 +235,35 @@ fn cached_reads_have_tiers_and_reject_execution_options() {
     }
 }
 
+/// `--queue first` (#1434) is a place in a server's run queue, as `last` is: sent to a
+/// server, a usage error on this machine.
+#[test]
+fn queue_first_goes_to_a_server_and_is_a_usage_error_here() {
+    use barca_service::outcome::QueuePlace;
+    for (line, place) in [
+        ("barca get a --queue first", QueuePlace::First),
+        ("barca run a --queue=first", QueuePlace::First),
+        ("barca get a --queue last", QueuePlace::Last),
+        ("barca get a --queue next", QueuePlace::Next),
+        ("barca get a", QueuePlace::Next),
+    ] {
+        let (Ok(Request::Get { run, .. }) | Ok(Request::Run { run, .. })) =
+            request(line, Side::Server)
+        else {
+            panic!("{line}")
+        };
+        assert_eq!(run.queue, place, "{line}");
+    }
+    for line in [
+        "barca get a p.py --queue first",
+        "barca run a p.py --queue first",
+    ] {
+        let err = usage(line, Side::Here);
+        assert!(err.contains("--queue places a run"), "{err}");
+    }
+    assert!(Cli::try_parse_from(["barca", "get", "a", "--queue", "front"]).is_err());
+}
+
 /// The targets and files of a `get`/`run` request.
 fn targets_files(line: &str) -> (Vec<String>, Vec<PathBuf>) {
     match request(line, Side::Here).unwrap_or_else(|e| panic!("{line}: {}", e.render(false))) {

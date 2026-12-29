@@ -4,7 +4,7 @@
 
 use super::RunSpec;
 use crate::error::ApiError;
-use crate::queue::{Waiting, goes_ahead, load, owner_of, store, with_scheduled};
+use crate::queue::{Queue, Waiting, load, owner_of, rank, store, with_scheduled};
 use crate::replay::RunChannel;
 use crate::run_model::{RunState, RunStatus};
 use crate::state::AppState;
@@ -178,6 +178,17 @@ fn scheduled_running(state: &AppState) -> bool {
         .any(|r| r.status == RunStatus::Running && with_scheduled(&r.trigger, r.queue))
 }
 
+/// Whether a waiting run of `rank` ([`crate::queue::rank`]) may start in the one extra slot
+/// when every run slot is taken: a run queued first always; a request in the default place
+/// while scheduled work (or a run queued last) executes; no other run.
+fn extra_slot(rank: u8, scheduled_running: impl FnOnce() -> bool) -> bool {
+    match rank {
+        0 => true,
+        1 => scheduled_running(),
+        _ => false,
+    }
+}
+
 /// The live record and event channel of a run that joins the queue.
 fn track(state: &AppState, run_id: &str, spec: &RunSpec, accepted_at: f64, channel: RunChannel) {
     // Child of the server-wide shutdown token: DELETE /runs/{id} cancels just this run;
@@ -218,21 +229,17 @@ pub fn dispatch(state: &AppState) {
             return;
         }
         let mut waiting = state.runs.queue.waiting.lock().unwrap();
-        // The first run someone asked for goes ahead of scheduled runs and of the runs asked
-        // to queue last.
-        let Some(at) = waiting
-            .iter()
-            .position(|w| goes_ahead(&w.spec))
-            .or((!waiting.is_empty()).then_some(0))
-        else {
+        // A run asked to queue first goes ahead of every other; then the first run someone
+        // asked for, ahead of scheduled runs and of the runs asked to queue last.
+        let Some(at) = Queue::next_of(&waiting) else {
             return;
         };
-        let interactive = goes_ahead(&waiting[at].spec);
         let permit = match state.runs.slots.clone().try_acquire_owned() {
             Ok(permit) => permit,
             // The extra slot is for running past scheduled work, not for running two
-            // requested runs past `max_runs`.
-            Err(_) if interactive && scheduled_running(state) => {
+            // requested runs past `max_runs`; a run queued first may take it whatever holds
+            // the slots. It is one slot: a second such run waits for it.
+            Err(_) if extra_slot(rank(&waiting[at].spec), || scheduled_running(state)) => {
                 match state.runs.interactive_slot.clone().try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => return,
@@ -635,4 +642,21 @@ async fn fresh_read(
         Outcome::multi_with(&multi, &values, &super::context(spec.command, &spec.files)),
         answer.lines,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extra_slot;
+
+    /// Who may start in the one extra slot when every run slot is taken (#1434).
+    #[test]
+    fn the_extra_slot_is_for_a_run_queued_first_or_a_request_beside_scheduled_work() {
+        // A run queued first: whatever holds the slots, without asking what runs.
+        assert!(extra_slot(0, || panic!("not asked")));
+        // A request in the default place: only beside scheduled work.
+        assert!(extra_slot(1, || true));
+        assert!(!extra_slot(1, || false));
+        // Scheduled runs and the runs queued last: never.
+        assert!(!extra_slot(2, || true));
+    }
 }

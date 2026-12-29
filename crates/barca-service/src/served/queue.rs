@@ -73,7 +73,8 @@ pub struct QueueEntry {
     pub waiting_for: Option<WaitingFor>,
     /// `last` for a run asked to queue last (`queue` of `POST /runs`, `--queue last`): it
     /// waits behind the scheduled runs accepted before it and is ordered with scheduled work;
-    /// `null` for every other run. Experimental.
+    /// `first` for a run asked to queue first: it starts ahead of every waiting run; `null`
+    /// for every other run. Experimental.
     #[serde(default)]
     pub queue: Option<QueuePlace>,
 }
@@ -148,8 +149,9 @@ pub struct RecordedRun {
 /// The queue a metadata database records, as of `now` (unix seconds): `rows` in the order the
 /// server accepted them, with the starts and estimates `timing` has
 /// ([`crate::liveness::recorded_timing`]). A run counts as running once `timing` knows when it
-/// started. The waiting runs someone asked for go ahead of the scheduled ones and of the runs
-/// asked to queue last, as the server starts them. `draining` is the answering host's own: the records do not say whether the
+/// started. The waiting runs asked to queue first go ahead of the others someone asked for,
+/// and those ahead of the scheduled ones and of the runs asked to queue last, as the server
+/// starts them ([`QueuePlace::rank`]). `draining` is the answering host's own: the records do not say whether the
 /// server that writes them drains.
 pub fn recorded(
     rows: Vec<RecordedRun>,
@@ -195,7 +197,12 @@ pub fn recorded(
             queued.push(item);
         }
     }
-    queued.sort_by_key(|entry| entry.schedule_id.is_some() || entry.queue.is_some());
+    queued.sort_by_key(|entry| {
+        entry
+            .queue
+            .unwrap_or_default()
+            .rank(entry.schedule_id.is_some())
+    });
     for (i, entry) in queued.iter_mut().enumerate() {
         entry.position = Some(i + 1);
     }

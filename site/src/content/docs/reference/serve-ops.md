@@ -39,7 +39,9 @@ start in the order they were accepted, at most `--max-runs` at once (`[server] m
 `202 {"run_id", "status", "position", "waiting_for"}`: `running` when it started at once, or
 `pending` and its place in the queue (1 = next); `waiting_for` is `"restart"` when the server is
 draining (below) and `null` otherwise. A run someone asked for (API, UI, CLI) starts ahead of waiting scheduled runs, and while a
-scheduled run holds a slot and every slot is taken, it may use one extra slot of its own.
+scheduled run holds a slot and every slot is taken, it may use one extra slot of its own. A
+request can give that place up (`--queue last`) or, where the server allows it, ask for the
+front (`--queue first`); both are below.
 
 ### Queue a run last: `--queue last`
 
@@ -74,6 +76,74 @@ curl -X POST http://127.0.0.1:8274/runs -d '{"command": "run", "targets": ["back
   ledger): a run there starts at once and has no queue.
 - Nothing running is stopped, and the order among scheduled runs is unchanged. The web UI has
   no control for it yet.
+
+### Queue a run first: `--queue first`
+
+A request can also ask for the front of the queue (experimental, #1434), on a server that
+allows it. `barca get` / `barca run` with `--queue first`, or `"queue": "first"` in the body of
+`POST /runs`, starts ahead of every run that waits, the requests accepted before it included.
+Use it for a short run a person waits on while a large requested run and the schedules hold
+the server.
+
+```toml
+# barca.toml of the server
+[server]
+queue_first = true     # accept "queue": "first"; without it such a request is refused (403)
+capacity = 4
+first_headroom = 1     # optional: weight the steps of first runs may take above the capacity
+```
+
+```bash
+barca get validated --server --queue first     # ahead of every waiting run
+barca run hotfix --queue first                 # in the project a `barca serve` runs in
+curl -X POST http://127.0.0.1:8274/runs -d '{"command": "get", "targets": ["validated"], "queue": "first"}'
+```
+
+- **Who may ask**: only a server started with `[server] queue_first = true` (default
+  `false`). If every caller may send `first`, it is the same queue again, so the setting is
+  the server's. Without it the request is refused with `403` and nothing is queued: `error:
+  this server does not accept "queue": "first" (--queue first)`, with the setting named in
+  the remediation; `barca get` / `barca run` exit 2, as for a read-only server's refusal.
+  With token authentication every caller that may start runs may ask: there is no per-caller
+  rule.
+- **For a run slot**: the runs queued first start before every other waiting run (requested,
+  scheduled, queued last), and several of them in the order accepted. When every slot is
+  taken, a run queued first may use the one extra slot of its own that a default request may
+  use beside a scheduled run, whatever holds the slots, another run queued first included: with
+  `--max-runs 1`, two runs queued first execute at once. It is one slot: a third waits for
+  it, or for a slot to come free.
+- **For the shared capacity** (`--capacity`, below): its steps are ahead of every waiting
+  step, requested or scheduled, including a scheduled step that has waited
+  `scheduled_max_wait_seconds` and one owed its `scheduled_share`. Several first runs go in
+  the order they first asked, each finished before the next. `capacity.waiting[].origin`
+  reads `first` for its steps. The same holds under `admission = "first_come"`: the steps of
+  first runs go ahead, and the others keep their arrival order behind them. With `capacity =
+  1` and no headroom, a steady stream of first runs keeps scheduled steps waiting for as long
+  as it lasts: the bound and the share do not apply against them.
+- **Nothing running is stopped.** A first step still waits for the steps that hold the
+  capacity. `[server] first_headroom = N` (a weight, a whole number of at least 0, default 0)
+  lets it start anyway: a step of a first run is admitted while the weight in use and its own
+  add up to at most the capacity plus `N`. Only steps of first runs may use the headroom, so
+  while the weight in use is above the capacity every other step waits. With `capacity = 1`
+  and `first_headroom = 1`, one first step of weight 1 runs beside a long step; a second
+  waits for one of the two to end. The headroom is weight only: a memory budget (below) still
+  applies to a first step. `first_headroom` needs `queue_first = true` and a shared capacity:
+  without `queue_first` barca.toml is refused (a usage error, exit 2, by `barca serve` and by
+  the other commands that resolve the configuration, such as `barca get`), and without `[server] capacity` or `--capacity`, `barca serve` refuses to start
+  (exit 2). A step heavier than the capacity counts as all of it, so it starts once the
+  weight in use is at most the headroom.
+- **Where it shows**: `queue` is `"first"` in the answer of `POST /runs`, on the run's entry
+  in `GET /queue` (`barca queue --json`; the table ends its row with `queued first`) and in
+  `GET /runs/{run_id}` while the run waits or executes, as `"last"` is, and `null` in
+  `GET /runs/{run_id}` once the run has finished. `capacity.first_headroom` of `GET /queue`
+  is the headroom, and `capacity.in_use` can exceed `capacity.total` by up to it.
+- **A replay** (`POST /runs/{run_id}/replay`) keeps the recorded place, `first` included, and
+  is refused with the same `403` when the server no longer allows it. A run queued first that
+  waits across a restart keeps its place on the next server, whatever that server's setting:
+  it was accepted.
+- As with `--queue last`, `--queue first` is a usage error (exit 2) when the command runs on
+  this machine. The web UI has no control for it; a step of such a run that waits for the
+  capacity reads `first` under Origin on the Runs page.
 
 ```bash
 barca serve pipeline.py --max-runs 2           # two runs at a time; the rest wait, in order
@@ -647,6 +717,10 @@ a second weight-3 step waits. How a step is admitted:
 - **First come, first served on request.** `admission = "first_come"` puts the oldest waiting
   step at the front whatever started its run, the order before 0.45.0 (a requested run that
   overlaps a scheduled run then takes turns with it step by step).
+- **A request queued first is ahead of all of them.** On a server with `[server] queue_first =
+  true`, the steps of a run started with `--queue first` (`"queue": "first"`) go ahead of every
+  waiting step under either order, and may take `first_headroom` above the capacity ("Queue a
+  run first", above).
 
 ```toml
 # barca.toml
@@ -655,6 +729,8 @@ capacity = 1
 admission = "requested_first"     # the default; "first_come" restores arrival order
 scheduled_max_wait_seconds = 120  # the default; at least 1, only with requested_first
 scheduled_share = 0.25            # the default; 0 to 1, only with requested_first
+queue_first = false               # the default; true accepts "queue": "first" (--queue first)
+# first_headroom = 1              # weight first steps may take above capacity; needs queue_first = true
 ```
 
 - **No deadlock.** Only running steps hold weight, and they finish, fail or are cancelled. A
@@ -697,11 +773,14 @@ estimates from earlier peaks: steps that are larger this time, or memory that is
 (the server itself, idle workers), are not covered, so leave headroom.
 
 `GET /queue` (and `barca queue --server --json`) has `capacity: {total, source, admission,
-scheduled_max_wait_seconds, scheduled_share, scheduled_share_used, in_use, runs, waiting}`:
+scheduled_max_wait_seconds, scheduled_share, scheduled_share_used, in_use, first_headroom, runs,
+waiting}`:
 the order in effect, the share scheduled runs are given and the share they have had since
-requested and scheduled work began to compete (`null` while they do not), the weight in use,
+requested and scheduled work began to compete (`null` while they do not), the weight in use
+(above `total` by up to `first_headroom` while first steps use the headroom), the headroom
+(`[server] first_headroom`, 0 when not set),
 the weight each run holds, and the steps waiting in admission order with their run, weight,
-`waiting_seconds` and `origin` (`requested`, or `scheduled` for a tick's run and for a run queued last); `null` without a server capacity.
+`waiting_seconds` and `origin` (`requested`, `scheduled` for a tick's run and for a run queued last, or `first` for a run queued first); `null` without a server capacity.
 With a memory budget it also has `memory_budget`, `memory_budget_source` and `memory_in_use`
 (the sum of the estimates admitted, not a measurement), each run's `memory_bytes`, and each
 waiting step's `memory_bytes` (its estimate, or the `memory_default` it reserves; `null` when it has neither) and `waiting_for`:

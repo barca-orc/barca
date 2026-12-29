@@ -53,6 +53,14 @@ pub(crate) async fn serve_cmd(
              barca.toml or pass --capacity"
         ))));
     }
+    // The headroom of runs queued first is weight above the shared capacity (#1434).
+    if let (Some(_), None) = (resolved.server_first_headroom, resolved.server_capacity) {
+        return Err(engine(barca_service::BarcaError::Usage(
+            "[server] first_headroom needs a capacity the server's runs share: set [server] \
+             capacity in barca.toml or pass --capacity"
+                .to_string(),
+        )));
+    }
     // `--run-timeout` > `[server] run_timeout_seconds` > none (#628).
     if let Some(secs) = run_timeout {
         resolved.server_run_timeout_secs = Some((secs, "--run-timeout"));

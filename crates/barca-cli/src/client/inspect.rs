@@ -475,9 +475,11 @@ fn render_queue(view: &QueueView) -> String {
             (None, Some(at)) => format!("~{at}"),
             (None, None) => "-".to_string(),
         };
-        // A run asked to wait its turn behind scheduled work (`--queue last`) says so.
+        // A run asked to wait its turn behind scheduled work (`--queue last`), or to go
+        // ahead of every waiting run (`--queue first`), says so.
         let start = match run.queue {
             Some(barca_service::outcome::QueuePlace::Last) => format!("{start}  queued last"),
+            Some(barca_service::outcome::QueuePlace::First) => format!("{start}  queued first"),
             _ => start,
         };
         out.push_str(&format!(

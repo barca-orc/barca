@@ -1022,3 +1022,66 @@ fn a_servers_sinks_setting_is_read_again_from_its_file() {
     write_toml(dir.path(), "[env.default]\nsinks = \n");
     assert!(now(Vars::NONE).is_err());
 }
+
+#[test]
+fn queue_first_is_off_by_default_and_the_headroom_needs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = resolve_none(None, dir.path()).unwrap();
+    assert_eq!(
+        (cfg.server_queue_first, cfg.server_first_headroom),
+        (false, None)
+    );
+    write_toml(dir.path(), "[server]\nqueue_first = true\n");
+    let cfg = resolve_none(None, dir.path()).unwrap();
+    assert_eq!(
+        (cfg.server_queue_first, cfg.server_first_headroom),
+        (true, None)
+    );
+    write_toml(
+        dir.path(),
+        "[server]\ncapacity = 1\nqueue_first = true\nfirst_headroom = 2\n",
+    );
+    let cfg = resolve_none(None, dir.path()).unwrap();
+    assert_eq!(
+        (cfg.server_queue_first, cfg.server_first_headroom),
+        (true, Some(2))
+    );
+    write_toml(
+        dir.path(),
+        "[server]\nqueue_first = true\nfirst_headroom = 0\n",
+    );
+    assert_eq!(
+        resolve_none(None, dir.path())
+            .unwrap()
+            .server_first_headroom,
+        Some(0)
+    );
+    // The headroom is weight for runs queued first: without the setting that lets a run
+    // ask, it is a usage error, whatever its value.
+    for body in [
+        "[server]\ncapacity = 1\nfirst_headroom = 1\n",
+        "[server]\ncapacity = 1\nqueue_first = false\nfirst_headroom = 0\n",
+    ] {
+        write_toml(dir.path(), body);
+        let err = resolve_none(None, dir.path()).unwrap_err();
+        assert!(matches!(err, BarcaError::Usage(_)), "{err:?}");
+        let err = err.to_string();
+        assert!(
+            err.contains("first_headroom") && err.contains("queue_first = true"),
+            "{err}"
+        );
+    }
+    for bad in ["-1", "1.5", "\"1\"", "true"] {
+        write_toml(
+            dir.path(),
+            &format!("[server]\nqueue_first = true\nfirst_headroom = {bad}\n"),
+        );
+        let err = resolve_none(None, dir.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("[server] first_headroom: expected a whole number of at least 0"),
+            "{err}"
+        );
+    }
+    write_toml(dir.path(), "[server]\nqueue_first = 1\n");
+    assert!(resolve_none(None, dir.path()).is_err());
+}

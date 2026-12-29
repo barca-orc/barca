@@ -39,7 +39,7 @@ Options:
       --allow-paused
           Run a target even though it is paused (experimental)
       --queue <PLACE>
-          On a server, join its run queue `next` (default) or `last`, behind scheduled runs (experimental) [possible values: next, last]
+          On a server, join its run queue `next` (default), `last` (behind scheduled runs) or `first` (ahead of all, if the server allows it) (experimental) [possible values: next, last, first]
       --server [<URL>]
           Use a server (URL or configured); get/run execute its deployed code
       --local
