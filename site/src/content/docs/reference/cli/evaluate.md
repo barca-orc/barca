@@ -357,7 +357,8 @@ the memory of the server that accepted the request. So:
   evaluate, for the nodes `[server] given` lists.
 - A given value and its results are plain files under `.barca/evaluate/` for up to an hour
   after the last evaluation of their generation, or until the next evaluation after that.
-- The web UI has no view for evaluations.
+- The web UI has no page for evaluations; its run lists leave them out, as the API's do by
+  default.
 
 ## Measured
 

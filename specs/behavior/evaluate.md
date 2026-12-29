@@ -204,7 +204,7 @@ the shapes considered are in the history of PR #1435):
 - A step of a run queued `first` goes ahead of a scheduled step past its wait bound
   ([resources](resources.md)).
 - The scratch: generations of an hour and 1 GiB. History keeps the run without its values and
-  leaves it out of lists by default; the web UI has no view of evaluations.
+  leaves it out of lists by default; the web UI has no page for evaluations.
 - The names: `evaluate`, `given`, `[server] given`, `"queue": "first"`.
 
 Differences from the proposal:
