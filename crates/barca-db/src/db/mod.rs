@@ -126,10 +126,10 @@ pub use run_steps::{get_run_steps, run_has_step};
 pub(crate) use runs::create_run_with;
 pub use runs::{
     ActivityDuration, ActivityFailure, ActivityRow, NewRun, RunActivityFacts, RunFilter, RunRecord,
-    count_runs, count_runs_filtered, create_run, encode_files, finish_run, generate_run_id,
-    get_recent_runs, get_run, get_run_outcome, get_run_scope, get_runs_filtered, reconcile_run,
-    record_cached_run, record_unstarted_run, replace_run_outcome, run_activity, run_artifact,
-    set_cancellation, set_plan_reasons, set_run_outcome,
+    count_runs, count_runs_filtered, create_run, encode_files, finish_evaluation_run, finish_run,
+    generate_run_id, get_recent_runs, get_run, get_run_outcome, get_run_scope, get_runs_filtered,
+    reconcile_run, record_cached_run, record_unstarted_run, replace_run_outcome, run_activity,
+    run_artifact, set_cancellation, set_plan_reasons, set_run_outcome,
 };
 pub use runs::{RunFailure, StartedRun, split_exception, start_run};
 pub use schedule::{
@@ -682,6 +682,12 @@ fn handle_of_kept(path: &str, conn: &libsql::Connection, lock: FileLock) -> DbHa
 /// has released it ([`FileLock`]), whatever copies of its descriptor a starting child holds.
 pub fn close_connections() {
     close_kept(|_| true);
+}
+
+/// [`close_connections`] for the database at `path` alone: before its file is deleted by this
+/// process (an evaluation's scratch database). No other database's connection is touched.
+pub fn close_connection(path: &str) {
+    close_kept(|kept| kept == path);
 }
 
 /// [`close_connections`] for the databases `which` picks. Only the caller's own: every one

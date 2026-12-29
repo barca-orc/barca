@@ -18,15 +18,19 @@ pub enum TriggeredBy {
     /// A command typed on this machine (`barca get`, `barca run`).
     #[default]
     Manual,
+    /// An evaluation on `barca serve` (`POST /evaluate`): what assets would be for values the
+    /// caller gave. Run lists and `barca history` leave such runs out unless asked for them.
+    Evaluation,
 }
 
 impl TriggeredBy {
     /// Every way a run is started.
-    pub const ALL: [TriggeredBy; 4] = [
+    pub const ALL: [TriggeredBy; 5] = [
         TriggeredBy::Schedule,
         TriggeredBy::Api,
         TriggeredBy::Client,
         TriggeredBy::Manual,
+        TriggeredBy::Evaluation,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -35,6 +39,7 @@ impl TriggeredBy {
             TriggeredBy::Api => "api",
             TriggeredBy::Client => "client",
             TriggeredBy::Manual => "manual",
+            TriggeredBy::Evaluation => "evaluation",
         }
     }
 
@@ -44,6 +49,7 @@ impl TriggeredBy {
             "api" => TriggeredBy::Api,
             "client" => TriggeredBy::Client,
             "manual" => TriggeredBy::Manual,
+            "evaluation" => TriggeredBy::Evaluation,
             _ => return None,
         })
     }

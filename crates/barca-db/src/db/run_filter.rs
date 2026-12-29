@@ -11,13 +11,15 @@
 use super::*;
 use barca_model::trigger::TriggeredBy;
 
-/// Which runs to read. Empty: every run. The parts combine with AND.
+/// Which runs to read. Empty: every run but the evaluations (`POST /evaluate`, whose runs a
+/// list leaves out unless `triggers` names them). The parts combine with AND.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunFilter {
     /// Any of these statuses. `interrupted` also names a `running` row whose owner is gone,
     /// and `running` leaves those out, as a run list reports them.
     pub statuses: Vec<String>,
-    /// Started by any of these.
+    /// Started by any of these. A run an evaluation started is kept only when this names
+    /// [`TriggeredBy::Evaluation`].
     pub triggers: Vec<TriggeredBy>,
     /// Started by none of these: a run that recorded no trigger is kept.
     pub not_triggers: Vec<TriggeredBy>,
@@ -77,9 +79,15 @@ impl RunFilter {
     }
 
     /// The filter without its time window and its triggers: what the activity's query keeps
-    /// (the window is its own, and the triggers are counted apart).
+    /// (the window is its own, and the triggers are counted apart). Triggers that name the
+    /// evaluations stay, so that the query reads them.
     pub fn for_activity(&self) -> RunFilter {
         RunFilter {
+            triggers: if self.triggers.contains(&TriggeredBy::Evaluation) {
+                self.triggers.clone()
+            } else {
+                Vec::new()
+            },
             search: self.search.clone(),
             names: self.names.clone(),
             ..Default::default()
@@ -204,7 +212,33 @@ impl RunFilter {
             });
             indexed = true;
         }
-        if !self.not_triggers.is_empty() && shape.trigger {
+        // An evaluation's run is left out of every list, count and window unless the caller
+        // named it: `triggers` then holds it, and the condition above keeps it.
+        if shape.trigger && !self.triggers.contains(&TriggeredBy::Evaluation) {
+            let others: Vec<&str> = TriggeredBy::ALL
+                .iter()
+                .filter(|t| **t != TriggeredBy::Evaluation && !self.not_triggers.contains(t))
+                .map(|t| t.as_str())
+                .collect();
+            if !self.not_triggers.is_empty() {
+                all.push(if others.is_empty() {
+                    "triggered_by IS NULL".to_string()
+                } else {
+                    format!(
+                        "(triggered_by IN ({}) OR triggered_by IS NULL)",
+                        in_list(others.into_iter())
+                    )
+                });
+                indexed = true;
+            } else if self.triggers.is_empty() {
+                // By id, from the trigger index alone: the rows the other parts keep are not
+                // read for it, so a search still reads `idx_runs_search` and no row.
+                all.push(format!(
+                    "id NOT IN (SELECT id FROM runs WHERE triggered_by = {})",
+                    quote(TriggeredBy::Evaluation.as_str())
+                ));
+            }
+        } else if !self.not_triggers.is_empty() && shape.trigger {
             let others: Vec<&str> = TriggeredBy::ALL
                 .iter()
                 .filter(|t| !self.not_triggers.contains(t))
@@ -279,10 +313,60 @@ mod tests {
         format!("{}|{}", w.index.trim(), w.condition)
     }
 
+    const EXCEPT_EVALUATIONS: &str =
+        "id NOT IN (SELECT id FROM runs WHERE triggered_by = 'evaluation')";
+
     #[test]
-    fn an_empty_filter_is_every_run() {
-        assert!(RunFilter::default().sql(&SHAPE, &[]).is_none());
+    fn an_empty_filter_is_every_run_but_the_evaluations() {
+        assert_eq!(
+            sql(&RunFilter::default(), &[]),
+            format!("|{EXCEPT_EVALUATIONS}")
+        );
         assert!(RunFilter::default().is_empty());
+        // A database from before triggers were recorded holds none.
+        let old = RunsShape {
+            parent: false,
+            trigger: false,
+            job: true,
+            search_index: false,
+        };
+        assert!(RunFilter::default().sql(&old, &[]).is_none());
+    }
+
+    #[test]
+    fn evaluations_are_read_only_when_the_triggers_name_them() {
+        let of = |triggers: &[TriggeredBy], not: &[TriggeredBy]| RunFilter {
+            triggers: triggers.to_vec(),
+            not_triggers: not.to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            sql(&of(&[TriggeredBy::Evaluation], &[]), &[]),
+            "|triggered_by IN ('evaluation')"
+        );
+        assert_eq!(
+            sql(&of(&[TriggeredBy::Api, TriggeredBy::Evaluation], &[]), &[]),
+            "|triggered_by IN ('api','evaluation')"
+        );
+        // Named triggers that are not evaluations keep none, with nothing added.
+        assert_eq!(
+            sql(&of(&[TriggeredBy::Api], &[]), &[]),
+            "|triggered_by IN ('api')"
+        );
+        // Leaving a trigger out does not bring them in.
+        assert_eq!(
+            sql(&of(&[], &[TriggeredBy::Evaluation]), &[]),
+            "|(triggered_by IN ('schedule','api','client','manual') OR triggered_by IS NULL)"
+        );
+        // A status or a text alone still leaves them out, and the text still scans its index.
+        let failed = RunFilter {
+            statuses: vec!["failed".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            sql(&failed, &[]),
+            format!("|(status IN ('failed','error')) AND {EXCEPT_EVALUATIONS}")
+        );
     }
 
     #[test]
@@ -313,13 +397,19 @@ mod tests {
         };
         assert_eq!(
             sql(&of(&["running"]), &["r'1"]),
-            "|((status = 'running' AND run_id NOT IN ('r''1')))"
+            format!("|((status = 'running' AND run_id NOT IN ('r''1'))) AND {EXCEPT_EVALUATIONS}")
         );
         assert_eq!(
             sql(&of(&["failed", "interrupted"]), &["r1"]),
-            "|(status IN ('failed','interrupted','error') OR run_id IN ('r1'))"
+            format!(
+                "|(status IN ('failed','interrupted','error') OR run_id IN ('r1')) AND \
+                 {EXCEPT_EVALUATIONS}"
+            )
         );
-        assert_eq!(sql(&of(&["running"]), &[]), "|(status = 'running')");
+        assert_eq!(
+            sql(&of(&["running"]), &[]),
+            format!("|(status = 'running') AND {EXCEPT_EVALUATIONS}")
+        );
     }
 
     #[test]
@@ -330,8 +420,11 @@ mod tests {
         };
         assert_eq!(
             sql(&filter, &[]),
-            "INDEXED BY idx_runs_search|(run_id LIKE '%50\\%\\_o''k%' ESCAPE '\\' \
-             OR target LIKE '%50\\%\\_o''k%' ESCAPE '\\' OR job LIKE '%50\\%\\_o''k%' ESCAPE '\\')"
+            format!(
+                "INDEXED BY idx_runs_search|{EXCEPT_EVALUATIONS} AND (run_id LIKE \
+                 '%50\\%\\_o''k%' ESCAPE '\\' OR target LIKE '%50\\%\\_o''k%' ESCAPE '\\' OR job \
+                 LIKE '%50\\%\\_o''k%' ESCAPE '\\')"
+            )
         );
         // With a part an index answers, the planner picks.
         let narrowed = RunFilter {
@@ -350,9 +443,12 @@ mod tests {
         };
         assert_eq!(
             sql(&hour, &[]),
-            "|((started_at >= '2026-10-22 23:00:00' AND started_at < '2026-10-22T') \
-             OR (started_at >= '2026-10-22T23:00:00' AND started_at < '2026-10-23 00:00:00') \
-             OR (started_at >= '2026-10-23T' AND started_at < '2026-10-23T00:00:00'))"
+            format!(
+                "|((started_at >= '2026-10-22 23:00:00' AND started_at < '2026-10-22T') \
+                 OR (started_at >= '2026-10-22T23:00:00' AND started_at < '2026-10-23 00:00:00') \
+                 OR (started_at >= '2026-10-23T' AND started_at < '2026-10-23T00:00:00')) AND \
+                 {EXCEPT_EVALUATIONS}"
+            )
         );
     }
 }
