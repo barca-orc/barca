@@ -3,7 +3,9 @@
 //! `LIMIT` applies to the runs kept. Every part is answered from an index of `runs`:
 //!
 //! - a status: `idx_runs_status`;
-//! - what started it, or did not: `idx_runs_trigger`;
+//! - what started it, or did not: `idx_runs_trigger`; the evaluations a filter leaves out by
+//!   default are a test of each row read, not a list of their ids (but under a text alone,
+//!   which reads no row);
 //! - when it started: `idx_runs_started`;
 //! - text in its run id, target or job: a scan of `idx_runs_search`, which holds the three
 //!   columns, so the scan never reads the table's rows (a run's stored outcome is in them).
@@ -192,6 +194,7 @@ impl RunFilter {
             all.push("id NOT IN (SELECT id FROM runs WHERE parent_run_id IS NOT NULL)".to_string());
         }
         let mut indexed = false;
+        let mut leave_out_evaluations = false;
         if let Some(window) = self.window_sql() {
             all.push(window);
             indexed = true;
@@ -231,12 +234,7 @@ impl RunFilter {
                 });
                 indexed = true;
             } else if self.triggers.is_empty() {
-                // By id, from the trigger index alone: the rows the other parts keep are not
-                // read for it, so a search still reads `idx_runs_search` and no row.
-                all.push(format!(
-                    "id NOT IN (SELECT id FROM runs WHERE triggered_by = {})",
-                    quote(TriggeredBy::Evaluation.as_str())
-                ));
+                leave_out_evaluations = true;
             }
         } else if !self.not_triggers.is_empty() && shape.trigger {
             let others: Vec<&str> = TriggeredBy::ALL
@@ -273,15 +271,33 @@ impl RunFilter {
                 job.replace("{}", &like)
             ));
         }
+        let by_text =
+            !indexed && shape.search_index && (self.search.is_some() || self.names.is_some());
+        if leave_out_evaluations && by_text {
+            // A text alone scans `idx_runs_search`, every run of it, and reads no row of the
+            // table (a run's stored outcome is in them): the evaluations are left out by id,
+            // from the trigger index, which costs less than the scan it joins.
+            all.push(format!(
+                "id NOT IN (SELECT id FROM runs WHERE triggered_by = {})",
+                quote(TriggeredBy::Evaluation.as_str())
+            ));
+        } else if leave_out_evaluations {
+            // On the row itself, last: a list walks the newest rows and stops at its limit,
+            // and a count scans `idx_runs_trigger`. Nothing is read per evaluation recorded
+            // (a list of their ids would be: 90k evaluations among 300k runs took a page of
+            // the list from 0.05 ms to 14 ms). A run that recorded no trigger (an older barca
+            // wrote it) is kept.
+            all.push(format!(
+                "(triggered_by IS NULL OR triggered_by <> {})",
+                quote(TriggeredBy::Evaluation.as_str())
+            ));
+        }
         if all.is_empty() {
             return None;
         }
         Some(RunsWhere {
             condition: all.join(" AND "),
-            index: if !indexed
-                && shape.search_index
-                && (self.search.is_some() || self.names.is_some())
-            {
+            index: if by_text {
                 " INDEXED BY idx_runs_search"
             } else {
                 ""
@@ -313,8 +329,7 @@ mod tests {
         format!("{}|{}", w.index.trim(), w.condition)
     }
 
-    const EXCEPT_EVALUATIONS: &str =
-        "id NOT IN (SELECT id FROM runs WHERE triggered_by = 'evaluation')";
+    const EXCEPT_EVALUATIONS: &str = "(triggered_by IS NULL OR triggered_by <> 'evaluation')";
 
     #[test]
     fn an_empty_filter_is_every_run_but_the_evaluations() {
@@ -420,11 +435,9 @@ mod tests {
         };
         assert_eq!(
             sql(&filter, &[]),
-            format!(
-                "INDEXED BY idx_runs_search|{EXCEPT_EVALUATIONS} AND (run_id LIKE \
-                 '%50\\%\\_o''k%' ESCAPE '\\' OR target LIKE '%50\\%\\_o''k%' ESCAPE '\\' OR job \
-                 LIKE '%50\\%\\_o''k%' ESCAPE '\\')"
-            )
+            "INDEXED BY idx_runs_search|(run_id LIKE '%50\\%\\_o''k%' ESCAPE '\\' OR target LIKE \
+             '%50\\%\\_o''k%' ESCAPE '\\' OR job LIKE '%50\\%\\_o''k%' ESCAPE '\\') AND id NOT IN \
+             (SELECT id FROM runs WHERE triggered_by = 'evaluation')"
         );
         // With a part an index answers, the planner picks.
         let narrowed = RunFilter {
