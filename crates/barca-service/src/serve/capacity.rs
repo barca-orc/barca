@@ -34,6 +34,14 @@
 //!   still waits for the steps that hold the capacity when it asks.
 //! - [`Admission::FirstCome`]: the oldest ticket is at the front, whatever its run.
 //!
+//! Under either order the step of a run asked to queue first ([`Origin::First`], `queue:
+//! "first"`, #1434) is ahead of every other ticket, a scheduled one that has waited `max_wait`
+//! or is owed its share included; several such runs go in the order they first asked. Its
+//! step may also be admitted up to `first_headroom` above the capacity (`[server]
+//! first_headroom`, 0 by default), so it need not wait for a step that is running. No other
+//! step may use that headroom: while the weight in use is above the capacity, every other
+//! ticket waits.
+//!
 //! The capacity is a ledger: it starts nothing and wakes nobody by itself. A run that is refused
 //! asks again when [`SharedCapacity::subscribe`] says weight came back or the line moved. A
 //! scheduled step reaching `max_wait` changes the order with none of that happening, so a
@@ -79,6 +87,10 @@ pub enum Origin {
     Requested,
     /// A cron tick of the server.
     Scheduled,
+    /// Someone asked for it and for the front of the queue (`queue: "first"`, #1434): its
+    /// steps are ahead of every other waiting step and may use the headroom. In the share
+    /// tallies it counts as requested.
+    First,
 }
 
 impl Origin {
@@ -146,6 +158,9 @@ pub struct SharedCapacity {
     /// Of the capacity's time, what scheduled runs get at least while requested and scheduled
     /// steps both wait for it (`[server] scheduled_share`, #1105). 0 gives them none.
     scheduled_share: f64,
+    /// The weight the steps of [`Origin::First`] runs may take above `total` (`[server]
+    /// first_headroom`, #1434). 0: none.
+    first_headroom: u32,
     /// The memory the estimates of the steps admitted may add up to (`[server] memory_budget`,
     /// #1152). `None`: memory is not counted.
     memory_budget: Option<(u64, &'static str)>,
@@ -185,7 +200,7 @@ const SHARE_CHANGE_MARGIN: Duration = Duration::from_millis(1);
 
 fn slot(origin: Origin) -> usize {
     match origin {
-        Origin::Requested => 0,
+        Origin::Requested | Origin::First => 0,
         Origin::Scheduled => 1,
     }
 }
@@ -193,9 +208,9 @@ fn slot(origin: Origin) -> usize {
 impl Inner {
     /// Whether requested and scheduled work both hold or wait for the capacity.
     fn competing(&self) -> bool {
-        [Origin::Requested, Origin::Scheduled]
-            .into_iter()
-            .all(|o| self.in_use_by[slot(o)] > 0 || self.line.iter().any(|t| t.origin == o))
+        [Origin::Requested, Origin::Scheduled].into_iter().all(|o| {
+            self.in_use_by[slot(o)] > 0 || self.line.iter().any(|t| slot(t.origin) == slot(o))
+        })
     }
 
     /// The capacity time each origin has held while competing, as of `now`.
@@ -252,8 +267,13 @@ pub struct CapacitySnapshot {
     /// requested ones (`[server] scheduled_max_wait_seconds`); `null` under `first_come`.
     #[cfg_attr(feature = "ts", ts(type = "number | null"))]
     pub scheduled_max_wait_seconds: Option<u64>,
-    /// The weight the steps running now (or being leased) take, all runs together.
+    /// The weight the steps running now (or being leased) take, all runs together. It can
+    /// exceed `total` by up to `first_headroom`, and after a `parallel()` step resumes.
     pub in_use: u32,
+    /// The weight the steps of runs queued first may take above `total` (`[server]
+    /// first_headroom`, #1434); 0 when they may take none. Experimental.
+    #[serde(default)]
+    pub first_headroom: u32,
     /// The memory budget every run shares (`[server] memory_budget`), in bytes (#1152). The
     /// memory fields are absent without one: the view is what it was before memory counted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -308,6 +328,7 @@ pub struct WaitingStep {
     pub waiting_seconds: f64,
     /// Whether its run was requested or scheduled: under `requested_first`, a requested run's
     /// step goes ahead of a scheduled run's that has not waited `scheduled_max_wait_seconds`.
+    /// `first` for a run asked to queue first: its step is ahead of every other.
     pub origin: Origin,
     /// Under a memory budget, the step's memory estimate in bytes (at most the budget), `null`
     /// when the step has none (#1152); absent without a budget.
@@ -352,6 +373,7 @@ impl SharedCapacity {
             source,
             admission,
             scheduled_share: 0.0,
+            first_headroom: 0,
             memory_budget: None,
             inner: Mutex::new(Inner::default()),
             changed,
@@ -364,6 +386,22 @@ impl SharedCapacity {
     pub fn with_scheduled_share(mut self, permille: u16) -> Self {
         self.scheduled_share = f64::from(permille.min(1000)) / 1000.0;
         self
+    }
+
+    /// Let the steps of runs queued first ([`Origin::First`]) take up to `weight` above the
+    /// capacity (`[server] first_headroom`, #1434).
+    pub fn with_first_headroom(mut self, weight: u32) -> Self {
+        self.first_headroom = weight;
+        self
+    }
+
+    /// The weight the steps of a run of `origin` may add up to with everything else in use:
+    /// the capacity, and the headroom above it for a run queued first.
+    fn limit(&self, origin: Origin) -> u32 {
+        match origin {
+            Origin::First => self.total.saturating_add(self.first_headroom),
+            Origin::Requested | Origin::Scheduled => self.total,
+        }
     }
 
     /// Whether scheduled work is behind its share at `now`: requested and scheduled work
@@ -411,7 +449,7 @@ impl SharedCapacity {
 
     /// Why `t` waits ([`CapacityWait`]).
     fn waiting_for(&self, inner: &Inner, t: &Ticket) -> CapacityWait {
-        if inner.in_use + t.weight > self.total {
+        if inner.in_use.saturating_add(t.weight) > self.limit(t.origin) {
             CapacityWait::Weight
         } else if !self.memory_fits(inner, t.memory) {
             CapacityWait::Memory
@@ -429,15 +467,17 @@ impl SharedCapacity {
         let t = &inner.line[at];
         let order = inner.order.get(&t.run_id).copied().unwrap_or(u64::MAX);
         match (self.admission, t.origin) {
-            (Admission::FirstCome, _) => (0, 0, at),
+            // Ahead of everything under either order, in the order the runs first asked.
+            (_, Origin::First) => (0, order, at),
+            (Admission::FirstCome, _) => (1, 0, at),
             (Admission::RequestedFirst { max_wait }, Origin::Scheduled)
                 if now.saturating_duration_since(t.since) >= max_wait
                     || self.scheduled_is_owed(inner, now) =>
             {
-                (0, order, at)
+                (1, order, at)
             }
-            (_, Origin::Requested) => (1, order, at),
-            (_, Origin::Scheduled) => (2, order, at),
+            (_, Origin::Requested) => (2, order, at),
+            (_, Origin::Scheduled) => (3, order, at),
         }
     }
 
@@ -658,7 +698,7 @@ impl SharedCapacity {
             .front(inner, now)
             .expect("the ticket was just put in line");
         let admitted = inner.line[front].run_id == run_id
-            && inner.in_use + weight <= self.total
+            && inner.in_use.saturating_add(weight) <= self.limit(origin)
             && self.memory_fits(inner, memory);
         if admitted {
             inner.line.remove(front);
@@ -818,6 +858,7 @@ impl SharedCapacity {
             admission: self.admission.as_str().to_string(),
             scheduled_max_wait_seconds: self.admission.max_wait_seconds(),
             in_use: inner.in_use,
+            first_headroom: self.first_headroom,
             memory_budget: self.memory_budget(),
             memory_budget_source: self.memory_budget.map(|(_, source)| source.to_string()),
             memory_in_use: self.memory_budget.map(|_| inner.memory_in_use),

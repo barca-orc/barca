@@ -95,7 +95,7 @@ Content-Type: application/json
   "with_upstream": true,        // optional --with-upstream, with partition and a target: also run what the selected keys read whole (experimental)
   "values": false,              // get -o value: final_output holds the values, not artifact pointers
   "allow_paused": false,        // --allow-paused: run a target that `barca pause` paused
-  "queue": "next",              // --queue: "last" joins the run queue behind every waiting run, scheduled ones included (experimental)
+  "queue": "next",              // --queue: "last" joins the run queue behind every waiting run, scheduled ones included; "first" ahead of every waiting run, 403 unless the server sets [server] queue_first = true (experimental)
   "reason": "backfill after the fees fix", // optional: why, recorded with the run
   "agent": true                 // which stderr lines the client will print
 }

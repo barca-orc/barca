@@ -2,8 +2,8 @@
 openapi: 3.1.0
 info:
   title: Barca current HTTP API
-  version: '40'
-  description: 'Normative current wire contract; specification version 40 is independent of package versions.
+  version: '41'
+  description: 'Normative current wire contract; specification version 41 is independent of package versions.
     Scope: registered barca-server routes and fallback responses. Authentication defaults off. Opt-in token mode requires a bearer token for every API method,
     including health, HEAD, ETag and SSE; read-only is an independent operating mode.
     Only exact UI static routes and GET /auth/status are public reads. POST /auth/bootstrap
@@ -3747,7 +3747,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Read-only server refuses to run
+          description: Read-only server refuses to run; or queue first on a server without [server]
+            queue_first = true
           content:
             application/json:
               schema:
@@ -3786,7 +3787,7 @@ paths:
         are checked first: no run starts for a request the CLI would refuse. A failed step is not an HTTP
         error: it is a run whose outcome is failed. The run joins the run queue (GET /queue), recorded in
         the metadata DB before the answer: it starts in order (a requested run ahead of waiting scheduled runs, unless it says queue
-        last) when fewer than max_runs run, the queue
+        last; ahead of every waiting run when it says queue first, which a server without [server] queue_first = true refuses with 403) when fewer than max_runs run, the queue
         is not paused and the server is not draining. A draining server accepts it too (status pending,
         waiting_for restart): the next server resumes it under the same run id, after the drain, which
         lasts until the runs in flight finish or [server] drain_timeout passes. With no next server
@@ -3974,7 +3975,8 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
         '403':
-          description: Read-only server
+          description: Read-only server; or the recorded place is first and the server does not set
+            [server] queue_first = true
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
@@ -5209,7 +5211,8 @@ components:
           anyOf:
           - $ref: '#/components/schemas/QueuePlace'
           - type: 'null'
-          description: last for a run asked to queue last (queue of POST /runs), while it waits or
+          description: last for a run asked to queue last (queue of POST /runs) and first for one
+            asked to queue first, while it waits or
             executes; null for every other run, and in GET /runs/{run_id} once the run has finished
             (it is not recorded with the run). Experimental.
         run_id:
@@ -5237,12 +5240,20 @@ components:
       enum:
       - next
       - last
+      - first
       description: 'Where a requested run joins the run queue. next (the default): ahead of the
         scheduled runs that wait, behind the requests accepted before it. last: behind every run
         that waits, scheduled ones included; from then on the run is ordered with scheduled work,
         in the order accepted for a run slot (it takes no slot past max_runs), and as a scheduled
         run for the shared capacity its steps wait for (origin scheduled, the bound of
-        scheduled_max_wait_seconds included). Experimental.'
+        scheduled_max_wait_seconds included). first: ahead of every run that waits, requested
+        ones included, runs queued first in the order accepted; when every run slot is taken it
+        may use the one extra slot, whatever holds the others; for the shared capacity its steps
+        are ahead of every waiting step (origin first), a scheduled step past
+        scheduled_max_wait_seconds or owed its scheduled_share included, under either admission
+        order, and may be admitted up to first_headroom above the capacity. Nothing running is
+        stopped. A server accepts first only with [server] queue_first = true; otherwise the
+        request is 403. Experimental.'
     WaitingFor:
       type: string
       enum:
@@ -5482,12 +5493,18 @@ components:
       - admission
       - scheduled_max_wait_seconds
       - in_use
+      - first_headroom
       - runs
       - waiting
       properties:
         total:
           type: integer
           minimum: 1
+        first_headroom:
+          type: integer
+          minimum: 0
+          description: The weight the steps of runs queued first (queue first of POST /runs) may
+            take above total ([server] first_headroom); 0 when they may take none. Experimental.
         source:
           type: string
           description: --capacity or [server] capacity.
@@ -5524,7 +5541,9 @@ components:
         in_use:
           type: integer
           minimum: 0
-          description: The weight the running steps of every run take together.
+          description: The weight the running steps of every run take together. It can exceed
+            total by up to first_headroom while steps of runs queued first use the headroom
+            (and briefly when a step resumes after parallel()).
         memory_budget:
           type: integer
           minimum: 1
@@ -5587,8 +5606,10 @@ components:
                 enum:
                 - requested
                 - scheduled
+                - first
                 description: scheduled for a run a schedule's tick started and for a run asked to
-                  queue last (queue of POST /runs), requested for any other.
+                  queue last (queue of POST /runs), first for a run asked to queue first (its
+                  step is ahead of every other), requested for any other.
               memory_bytes:
                 description: Under a memory budget, the step's memory estimate in bytes (at most
                   the budget), null when it has none; absent without a memory budget.
@@ -9172,7 +9193,8 @@ components:
           $ref: '#/components/schemas/QueuePlace'
           description: --queue. Where the run joins the run queue; next when absent. last puts it
             behind every waiting run, scheduled ones included, and orders it with scheduled work.
-            Any other value is 400. Experimental.
+            first puts it ahead of every waiting run, and is 403 unless the server sets [server]
+            queue_first = true. Any other value is 400. Experimental.
         reason:
           type: string
           maxLength: 500
@@ -9663,7 +9685,7 @@ components:
         tick: {type: [string, 'null']}
         values: {type: boolean}
         timeout: {type: [integer, 'null'], minimum: 0}
-        queue: {type: string, enum: [next, last]}
+        queue: {type: string, enum: [next, last, first]}
     RunInfo:
       type: object
       additionalProperties: false

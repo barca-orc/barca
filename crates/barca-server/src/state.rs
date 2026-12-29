@@ -194,7 +194,8 @@ impl AppState {
             let shared = barca_service::serve::capacity::SharedCapacity::with_admission(
                 total, source, admission,
             )
-            .with_scheduled_share(config.resolved.server_scheduled_share_permille);
+            .with_scheduled_share(config.resolved.server_scheduled_share_permille)
+            .with_first_headroom(config.resolved.server_first_headroom.unwrap_or(0));
             Arc::new(match config.resolved.server_memory_budget {
                 Some((bytes, source)) => shared.with_memory_budget(bytes, source),
                 None => shared,

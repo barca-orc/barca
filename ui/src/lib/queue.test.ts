@@ -53,6 +53,7 @@ describe('shared capacity', () => {
     scheduled_share: 0.25,
     scheduled_share_used: null,
     in_use: 3,
+    first_headroom: 0,
     runs: [{ run_id: 'r1', weight: 3 }],
     waiting: [
       { run_id: 'r2', node: 'p.py:big', weight: 3, waiting_seconds: 12.4, origin: 'requested' as const, waiting_for: 'weight' as const },
@@ -74,6 +75,10 @@ describe('shared capacity', () => {
   it('says the order of the line', () => {
     expect(admissionLabel(capacity)).toBe('requested runs first; a scheduled step waits at most 120s')
     expect(admissionLabel({ ...capacity, admission: 'first_come', scheduled_max_wait_seconds: null })).toBe('first come, first served')
+    // A headroom for runs queued first (`[server] first_headroom`) explains weight above the capacity.
+    expect(admissionLabel({ ...capacity, first_headroom: 1 })).toBe('requested runs first; a scheduled step waits at most 120s; steps of runs queued first may take 1 above it')
+    expect(sharedCapacityLabel({ ...capacity, in_use: 5, first_headroom: 1, waiting: [] })).toBe('weight 5 of 4 in use')
+    expect(waitingRows({ ...capacity, waiting: [{ run_id: 'r4', node: 'p.py:check', weight: 1, waiting_seconds: 1, origin: 'first', waiting_for: 'weight' }] }).map(row => row.origin)).toEqual(['first'])
   })
 })
 

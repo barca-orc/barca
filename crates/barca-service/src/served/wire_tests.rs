@@ -330,7 +330,7 @@ fn project_and_auth_status_are_the_bodies_the_routes_built_by_hand() {
 fn the_recorded_queue_orders_requested_runs_first_and_numbers_them() {
     use crate::run_queue::QueueState;
     use crate::trigger::{Trigger, TriggeredBy};
-    let run = |id: &str, by, schedule: Option<&str>, state| RecordedRun {
+    let placed = |id: &str, by, schedule: Option<&str>, state, queue| RecordedRun {
         run_id: id.into(),
         state,
         accepted_at: 100.0,
@@ -342,8 +342,64 @@ fn the_recorded_queue_orders_requested_runs_first_and_numbers_them() {
             scheduled_at: schedule.map(|_| "2026-11-19T10:00:00Z".to_string()),
             ..Default::default()
         },
-        queue: Default::default(),
+        queue,
     };
+    let run = |id: &str, by, schedule: Option<&str>, state| {
+        placed(id, by, schedule, state, Default::default())
+    };
+    // A run queued first is ahead of the requests accepted before it; one queued last is
+    // with the scheduled runs, in the order accepted (#1434).
+    let places = recorded_queue(
+        vec![
+            placed(
+                "last",
+                TriggeredBy::Api,
+                None,
+                QueueState::Queued,
+                crate::outcome::QueuePlace::Last,
+            ),
+            run(
+                "tick",
+                TriggeredBy::Schedule,
+                Some("p.py:a"),
+                QueueState::Queued,
+            ),
+            run("asked", TriggeredBy::Api, None, QueueState::Queued),
+            placed(
+                "first-1",
+                TriggeredBy::Api,
+                None,
+                QueueState::Queued,
+                crate::outcome::QueuePlace::First,
+            ),
+            placed(
+                "first-2",
+                TriggeredBy::Api,
+                None,
+                QueueState::Queued,
+                crate::outcome::QueuePlace::First,
+            ),
+        ],
+        None,
+        &Default::default(),
+        false,
+        150,
+    );
+    let order: Vec<_> = places
+        .queued
+        .iter()
+        .map(|e| (e.run_id.as_str(), e.position, e.queue.map(|q| q.as_str())))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("first-1", Some(1), Some("first")),
+            ("first-2", Some(2), Some("first")),
+            ("asked", Some(3), None),
+            ("last", Some(4), Some("last")),
+            ("tick", Some(5), None),
+        ]
+    );
     let timing = crate::liveness::RecordedTiming {
         started: [("r1".to_string(), 130)].into(),
         starts: [("r3".to_string(), 198)].into(),

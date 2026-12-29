@@ -42,6 +42,10 @@ pub enum QueuePlace {
     /// Behind every run that waits, scheduled ones included, and ordered with scheduled work
     /// from then on: for a run slot, and for the shared capacity its steps wait for.
     Last,
+    /// Ahead of every run that waits, requested ones included: for a run slot, and for the
+    /// shared capacity its steps wait for (#1434). A server accepts it only with `[server]
+    /// queue_first = true`.
+    First,
 }
 
 impl QueuePlace {
@@ -49,6 +53,27 @@ impl QueuePlace {
         match self {
             QueuePlace::Next => "next",
             QueuePlace::Last => "last",
+            QueuePlace::First => "first",
+        }
+    }
+
+    /// The place `text` names (`next`, `last`, `first`), as [`Self::as_str`] writes it.
+    pub fn parse(text: &str) -> Option<Self> {
+        [QueuePlace::Next, QueuePlace::Last, QueuePlace::First]
+            .into_iter()
+            .find(|place| place.as_str() == text)
+    }
+
+    /// Where a waiting run of this place stands among the waiting runs, `scheduled` saying
+    /// whether a tick started it: the runs of the smallest rank start first, and runs of one
+    /// rank in the order accepted. 0 for a run queued first; 1 for a request in the default
+    /// place; 2 for scheduled runs and the runs queued last, together. The one order the
+    /// server's queue, its views and the recorded queue all use.
+    pub fn rank(self, scheduled: bool) -> u8 {
+        match self {
+            QueuePlace::First => 0,
+            QueuePlace::Next if !scheduled => 1,
+            QueuePlace::Next | QueuePlace::Last => 2,
         }
     }
 
@@ -56,10 +81,10 @@ impl QueuePlace {
         *self == QueuePlace::Next
     }
 
-    /// What a view shows of a run's place: `last` for a run asked to queue last, nothing for
-    /// every other run (the default order).
+    /// What a view shows of a run's place: `last` for a run asked to queue last, `first` for
+    /// one asked to queue first, nothing for every other run (the default order).
     pub fn shown(self) -> Option<QueuePlace> {
-        (self == QueuePlace::Last).then_some(self)
+        (self != QueuePlace::Next).then_some(self)
     }
 }
 
@@ -1094,5 +1119,26 @@ mod tests {
             Trigger::schedule("p.py:a", 0).scheduled_at.unwrap(),
             "1970-01-01T00:00:00Z"
         );
+    }
+
+    /// The one order of waiting runs (#1434): queued first, then requests in the default
+    /// place, then scheduled runs and the runs queued last together.
+    #[test]
+    fn a_place_ranks_first_then_requests_then_scheduled_work_and_the_runs_queued_last() {
+        assert_eq!(QueuePlace::First.rank(false), 0);
+        assert_eq!(QueuePlace::Next.rank(false), 1);
+        assert_eq!(QueuePlace::Last.rank(false), 2);
+        assert_eq!(QueuePlace::Next.rank(true), 2, "a tick's run");
+        for place in [QueuePlace::Next, QueuePlace::Last, QueuePlace::First] {
+            assert_eq!(QueuePlace::parse(place.as_str()), Some(place));
+            assert_eq!(
+                serde_json::to_value(place).unwrap(),
+                serde_json::json!(place.as_str())
+            );
+        }
+        assert_eq!(QueuePlace::parse("front"), None);
+        assert_eq!(QueuePlace::Next.shown(), None);
+        assert_eq!(QueuePlace::Last.shown(), Some(QueuePlace::Last));
+        assert_eq!(QueuePlace::First.shown(), Some(QueuePlace::First));
     }
 }

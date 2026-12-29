@@ -1073,6 +1073,7 @@ fn queue_place(
         )),
         (Some(crate::args::QueueArg::Next), Side::Server) => Ok(QueuePlace::Next),
         (Some(crate::args::QueueArg::Last), Side::Server) => Ok(QueuePlace::Last),
+        (Some(crate::args::QueueArg::First), Side::Server) => Ok(QueuePlace::First),
     }
 }
 

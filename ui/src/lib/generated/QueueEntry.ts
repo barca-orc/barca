@@ -55,6 +55,7 @@ waiting_for: WaitingFor | null,
 /**
  * `last` for a run asked to queue last (`queue` of `POST /runs`, `--queue last`): it
  * waits behind the scheduled runs accepted before it and is ordered with scheduled work;
- * `null` for every other run. Experimental.
+ * `first` for a run asked to queue first: it starts ahead of every waiting run; `null`
+ * for every other run. Experimental.
  */
 queue: QueuePlace | null, };

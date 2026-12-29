@@ -236,12 +236,9 @@ async fn execute(
                             state.runs.capacity.clone(),
                             state.runs.shared_steps.clone(),
                             // A run asked to queue last waits for capacity as a scheduled
-                            // run does, aging rule included.
-                            if crate::queue::with_scheduled(&spec.trigger, spec.queue) {
-                                barca_service::serve::capacity::Origin::Scheduled
-                            } else {
-                                barca_service::serve::capacity::Origin::Requested
-                            },
+                            // run does, aging rule included; one asked to queue first is
+                            // ahead of every step.
+                            crate::queue::capacity_origin(&spec.trigger, spec.queue),
                         )
                         .stop_starting_on(state.lifecycle.stop_starting.clone()),
                     ),

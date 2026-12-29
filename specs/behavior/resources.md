@@ -116,6 +116,36 @@ holds across a restart while the run waits; it is not recorded with the finished
 command that runs on the caller's machine has no queue and refuses the option as a usage
 error. Conformance: `python/tests/test_serve_queue_last.py`.
 
+A request may also ask for the front (decided 2026-12-29, #1434; `queue: "first"` of
+`POST /runs`, `--queue first` of `barca get` and `barca run`, experimental), where the server
+allows it: `[server] queue_first = true`, default false. A server that does not allow it
+refuses the request (`403`, naming the setting) and queues nothing. The rules:
+
+- For a run slot a run queued first starts ahead of every waiting run (requested, scheduled,
+  queued last); several go in the order the server accepted them. When every slot is taken it
+  may use the one extra slot a default request may use beside scheduled work, whatever holds
+  the slots. It is the same single slot.
+- For the shared capacity its steps are ahead of every waiting step, including a scheduled
+  step that has waited `scheduled_max_wait_seconds` and one owed its `scheduled_share`, under
+  either `admission` order; several such runs go in the order they first asked. In the share's
+  tallies its time counts as requested. With no headroom a steady stream of such runs can
+  therefore starve scheduled steps: the setting that allows the place is the control.
+- Nothing running is stopped. `[server] first_headroom = N` (a weight, default 0) admits a
+  step of a run queued first while the weight in use plus its own is at most the capacity plus
+  `N`; no other step may use the headroom, so while the weight in use is above the capacity
+  every other step waits. It needs `queue_first = true` and a shared capacity; either missing
+  is a usage error. A memory budget is not widened by it.
+- The capacity's snapshot (`GET /queue`) reports the headroom, and its weight in use may
+  exceed its total by up to the headroom.
+- A replay keeps the recorded place and is refused when the server no longer allows it. A run
+  queued first that waits across a restart keeps its place: it was accepted.
+- As with `last`, the place is part of the queue's durable description, is not recorded with
+  the finished run, and is a usage error on a command that runs on the caller's machine.
+
+Conformance: `python/tests/test_serve_queue_first.py`, `a_run_queued_first_matches_contract`
+in [the router's tests](../../crates/barca-server/tests/openapi.rs), and the `first` tests of
+[the shared capacity](../../crates/barca-service/src/serve/capacity/tests.rs).
+
 Hold back new work as a job-memory budget fills. If running jobs exceed a configured hard
 memory budget, report a resource-limit failure and preserve completed results. Resource
 exhaustion must not erase successful peers or masquerade as a cache hit. Identify the

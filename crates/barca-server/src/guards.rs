@@ -23,6 +23,25 @@ pub(crate) fn refuse_if_draining(
     Ok(())
 }
 
+/// Refuse a request for a place this server does not give (`[server] queue_first`, #1434):
+/// every place but `first` is always allowed; `first` only when the setting is on. The
+/// refusal is `403` and names the setting. Every route that accepts a queue place calls it
+/// before it admits the run (`POST /runs`, a replay).
+pub(crate) fn refuse_queue_place(
+    config: &ServeConfig,
+    place: barca_service::outcome::QueuePlace,
+) -> Result<(), ApiError> {
+    if place == barca_service::outcome::QueuePlace::First && !config.resolved.server_queue_first {
+        return Err(ApiError::Forbidden(
+            "this server does not accept \"queue\": \"first\" (--queue first)\nSet queue_first = \
+             true under [server] in the server's barca.toml and restart it, or send the \
+             request without it."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a request that would run or cancel work on a `--read-only` server.
 pub(crate) fn refuse_if_read_only(config: &ServeConfig) -> Result<(), ApiError> {
     if config.read_only {

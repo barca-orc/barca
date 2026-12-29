@@ -48,6 +48,8 @@ pub enum QueueArg {
     Next,
     /// Behind every waiting run, scheduled ones included
     Last,
+    /// Ahead of every waiting run, where the server allows it (`[server] queue_first`)
+    First,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -267,6 +269,7 @@ Examples:
   barca get pipeline.py --sinks local:out/experiment   # every @sink is written under out/experiment/ instead of its declared path
   BARCA_SINKS=local:out/experiment barca get pipeline.py   # the same from the environment; the flag wins
   barca get sales --server --queue last --refresh-all   # a backfill that waits its turn behind the server's scheduled runs (barca docs serve-ops)
+  barca get validated --server --queue first            # ahead of every waiting run; the server needs [server] queue_first = true (barca docs serve-ops)
   barca get --examples                     # the complete example collection; runs nothing
 
 More: barca docs cache, barca docs partitions, barca docs types, barca docs sinks, barca docs agents";
@@ -299,6 +302,7 @@ Examples:
   barca run deploy pipeline.py --sinks off             # the task and its cone, with no @sink written (barca docs sinks)
   barca run deploy pipeline.py --sinks local:out/experiment   # every @sink of the cone under out/experiment/ instead of its declared path
   barca run deploy --server --queue last               # behind the server's waiting runs, scheduled ones included (barca docs serve-ops)
+  barca run hotfix --server --queue first              # ahead of every waiting run; the server needs [server] queue_first = true (barca docs serve-ops)
   barca list pipeline.py                               # not sure of the name? list assets and tasks first
 
 More: barca docs tasks, barca docs cache, barca docs agents";
@@ -801,10 +805,11 @@ pub(crate) enum Cli {
         #[arg(help = "Run a target even though it is paused (experimental)", long_help = None)]
         allow_paused: bool,
         /// Where the run joins a server's run queue: `next` (the default) ahead of waiting
-        /// scheduled runs, `last` behind every waiting run and at scheduled priority. A usage
-        /// error when the command runs on this machine. Experimental
+        /// scheduled runs, `last` behind every waiting run and at scheduled priority, `first`
+        /// ahead of every waiting run (refused unless the server sets `[server] queue_first`).
+        /// A usage error when the command runs on this machine. Experimental
         #[arg(long, value_enum, value_name = "PLACE")]
-        #[arg(help = "On a server, join its run queue `next` (default) or `last`, behind scheduled runs (experimental)", long_help = None)]
+        #[arg(help = "On a server, join its run queue `next` (default), `last` (behind scheduled runs) or `first` (ahead of all, if the server allows it) (experimental)", long_help = None)]
         queue: Option<QueueArg>,
         #[command(flatten)]
         server: ServerFlags,
@@ -896,10 +901,11 @@ pub(crate) enum Cli {
         #[arg(help = "Run a target even though it is paused (experimental)", long_help = None)]
         allow_paused: bool,
         /// Where the run joins a server's run queue: `next` (the default) ahead of waiting
-        /// scheduled runs, `last` behind every waiting run and at scheduled priority. A usage
-        /// error when the command runs on this machine. Experimental
+        /// scheduled runs, `last` behind every waiting run and at scheduled priority, `first`
+        /// ahead of every waiting run (refused unless the server sets `[server] queue_first`).
+        /// A usage error when the command runs on this machine. Experimental
         #[arg(long, value_enum, value_name = "PLACE")]
-        #[arg(help = "On a server, join its run queue `next` (default) or `last`, behind scheduled runs (experimental)", long_help = None)]
+        #[arg(help = "On a server, join its run queue `next` (default), `last` (behind scheduled runs) or `first` (ahead of all, if the server allows it) (experimental)", long_help = None)]
         queue: Option<QueueArg>,
         #[command(flatten)]
         server: ServerFlags,

@@ -442,10 +442,10 @@ def test_a_step_queued_last_that_has_waited_long_enough_goes_ahead_of_requests(p
 def test_an_unknown_place_is_refused(project, serve):
     server = serve("--no-schedule")
     status, body = server.request(
-        "POST", "/runs", {"command": "run", "targets": ["one"], "queue": "first"}
+        "POST", "/runs", {"command": "run", "targets": ["one"], "queue": "front"}
     )
     assert status == 400, body
-    assert "unknown variant `first`, expected `next` or `last`" in body["error"], body
+    assert "unknown variant `front`, expected one of `next`, `last`, `first`" in body["error"]
     assert queue(server)["queued"] == [] and order(project) == []
 
 
@@ -532,6 +532,6 @@ def test_the_flag_is_a_usage_error_where_the_command_runs_on_this_machine(projec
     assert wanted in envelope["error"], envelope
     assert order(project) == [] and order(other) == [], "nothing ran"
     # Not a place: clap's own usage error, naming the values.
-    bad = barca(project, "run", "one", "--queue", "first")
+    bad = barca(project, "run", "one", "--queue", "front")
     assert bad.returncode == 2, bad.stderr
     assert "next" in bad.stderr and "last" in bad.stderr, bad.stderr

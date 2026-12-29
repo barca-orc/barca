@@ -3,4 +3,4 @@
 /**
  * Where a run came from, as far as the line is concerned.
  */
-export type Origin = "requested" | "scheduled";
+export type Origin = "requested" | "scheduled" | "first";
