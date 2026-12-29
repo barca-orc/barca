@@ -49,6 +49,7 @@ const STARTED_BY: Record<TriggeredBy, string> = {
   api: 'the API',
   client: 'a client',
   manual: 'the CLI',
+  evaluation: 'an evaluation',
 }
 
 /** Who started the run, in words. */

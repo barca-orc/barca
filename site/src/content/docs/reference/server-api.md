@@ -448,6 +448,41 @@ accepted when the store reported the object's digest. With a store that reports 
 and both results are invalidated. Ordinary conflicting posts retain the existing digest
 checks. See [Server mode](/reference/server-mode/) for what a refresh guarantees.
 
+### Evaluate assets for given values
+
+Experimental. `POST /evaluate` returns what assets would be if other assets had the values in
+the request, and waits for the result:
+
+```json
+{
+  "targets": ["validated", "risk_score"],
+  "given": {"raw_form": {"email": "eve@spam.example", "age": 17}},
+  "timeout_seconds": 10
+}
+```
+
+```json
+{"run_id": "d20db88408ba", "status": "success", "elapsed_seconds": 0.041, "steps_executed": 2,
+ "values": {"validated": {"errors": ["email", "age"], "ok": false}, "risk_score": 0.9},
+ "targets": {"validated": {"status": "success"}, "risk_score": {"status": "success"}},
+ "warnings": []}
+```
+
+Each node of `given` must be listed under `[server] given` in the server's barca.toml (`403`
+otherwise). The assets that read a given value on the way to a target are computed in a
+scratch state of the server; every other input is read as the server last recorded it, stale
+or not, and never computed. A step that fails still answers `200`, with `"status": "failed"`.
+The evaluation is a run in the queue (`"queue": "first"` where the server allows it), is
+cancelled when the client disconnects or at `timeout_seconds` (default 60, answer `504`), and
+is recorded without its values, with `triggered_by: "evaluation"`; run lists leave it out
+unless asked (`?triggered_by=evaluation`). It cannot be replayed (`409`). It writes no sink and
+reports to no telemetry integration. A node given twice, or an integer JSON cannot keep exactly
+(outside the 64-bit range), is refused (`400`); a server already holding 256 MiB of given values
+for evaluations that have not finished answers `429` with `Retry-After`. The fields, every
+status code, what may be evaluated and the limitations are on the
+[barca evaluate](/reference/cli/evaluate/#over-http) page; the schemas are `EvaluateRequest`
+and `EvaluateAnswer` in the [OpenAPI document](/reference/server-api-endpoints/).
+
 ### Replay a run
 
 `POST /runs/{run_id}/replay` accepts `cache` (`original`, the default; `cached`; or

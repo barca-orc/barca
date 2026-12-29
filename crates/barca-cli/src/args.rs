@@ -160,6 +160,7 @@ Inspect:
 Tools:
   plan      Inspect the execution plan as JSON
   graph     Plan or run a local JSON graph document (experimental)
+  evaluate  Return assets for values given in place of others (experimental)
   doctor    Check project prerequisites
   stats     Inspect asset execution statistics
   pin       Hold an asset at an earlier result
@@ -314,6 +315,22 @@ Examples:
 
 More: barca docs graph";
 
+const EVALUATE_HELP: &str = "\
+Examples:
+  barca evaluate validated --given raw_form=@form.json           # what `validated` would be if `raw_form` were this file
+  barca evaluate validated risk_score --given raw_form=@form.json --given applicant=@applicant.json   # several targets and values, one evaluation
+  barca evaluate threshold_ok --given threshold=0.75             # an inline JSON value
+  barca evaluate scored pipeline.py --given rows=@rows.parquet   # a table in the format the node writes; name files to skip discovery
+  barca evaluate scored --given rows=@rows.json                  # or its rows as a JSON list of objects
+  barca evaluate validated --given raw_form=@form.json --env staging   # read the other inputs as that environment recorded them
+  barca evaluate validated --given raw_form=@form.json --json    # the output is always JSON; --json and --pretty change nothing
+  barca evaluate validated --given raw_form=@form.json --timeout 5   # cancel it and fail (exit 3) when it takes longer than 5 seconds (default: 60)
+  barca evaluate validated --given raw_form=@form.json --server http://localhost:8274   # on a server, against its deployed code and results; values are sent as JSON (experimental)
+  barca evaluate validated --given raw_form=@form.json --server --queue first   # ahead of every run waiting in the server's queue ([server] queue_first)
+  barca evaluate validated --given raw_form=@form.json --local   # on this machine, though a `barca serve` is running in this project
+
+More: barca docs evaluate";
+
 const PLAN_HELP: &str = "\
 Examples:
   barca plan                          # the whole project
@@ -371,6 +388,7 @@ Examples:
   barca history --status failed,interrupted --since 24h   # what went wrong in the last day
   barca history --target clean             # runs whose target or job is clean
   barca history --triggered-by schedule    # runs started by a cron tick (manual, api, schedule, client)
+  barca history --triggered-by evaluation --server   # a server's evaluations (barca evaluate), which no other list shows
   barca history --not-triggered-by schedule   # every run but the schedule's, also the ones that recorded no trigger
   barca history --status not_successful --not-triggered-by schedule   # what went wrong in the runs someone started
   barca history --search daily_report      # runs whose run id, target or job contains the text
@@ -897,6 +915,51 @@ pub(crate) enum Cli {
         #[command(flatten)]
         server: ServerFlags,
     },
+    /// Return what assets would be for values given in place of other assets (experimental)
+    ///
+    /// Each `--given NODE=VALUE` replaces a node's output for this command only. The assets
+    /// that read a given value on the way to a target are computed; every other input is read
+    /// as the project last recorded it and never computed. Nothing is recorded in the project:
+    /// results are kept in a scratch directory.
+    #[command(after_help = quick_help("evaluate", EVALUATE_HELP), after_long_help = EVALUATE_HELP, long_about = None)]
+    Evaluate {
+        /// TARGET... [file.py|dir/ ...] — one or more assets, separated by spaces or commas,
+        /// then optional files; no files reads the whole project (`barca docs discovery`)
+        #[arg(help = "Target asset(s), then optional files/directories; omit files to discover the project", long_help = None)]
+        args: Vec<String>,
+        /// A value for a node, in place of its output: `NODE=@file` reads a `.json`, `.parquet`
+        /// or `.csv` file, `NODE=<json>` is an inline JSON value. A table may be given as a
+        /// JSON list of row objects. Repeat it for several nodes
+        #[arg(long, value_name = "NODE=VALUE", required = true)]
+        #[arg(help = "Give NODE this value: @file (.json, .parquet, .csv) or inline JSON; repeatable", long_help = None)]
+        given: Vec<String>,
+        /// Accepted for symmetry with the other commands: the output is always JSON
+        #[arg(long)]
+        json: bool,
+        /// Accepted for symmetry with the other commands: the output is always pretty-printed
+        /// JSON (there is no table form)
+        #[arg(long)]
+        pretty: bool,
+        /// Environment name (separates cache/state per environment)
+        #[arg(long)]
+        #[arg(help = "Read the other inputs from this environment's results", long_help = None)]
+        env: Option<String>,
+        /// How long the evaluation may take, in seconds (a fraction is allowed; at most
+        /// 86400). Past it the evaluation is cancelled and the command fails (exit 3). On a
+        /// server the time it waits in the run queue counts
+        #[arg(long, value_name = "SECONDS")]
+        #[arg(help = "Cancel the evaluation and fail (exit 3) after this many seconds (default: 60)", long_help = None)]
+        timeout: Option<f64>,
+        /// Where the evaluation joins a server's run queue: `next` (the default) or `first`,
+        /// ahead of every waiting run (refused unless the server sets `[server] queue_first`).
+        /// `last` is refused: an evaluation is waited for. A usage error when the command
+        /// runs on this machine
+        #[arg(long, value_enum, value_name = "PLACE")]
+        #[arg(help = "On a server, join its run queue `next` (default) or `first` (if the server allows it); `last` is refused", long_help = None)]
+        queue: Option<QueueArg>,
+        #[command(flatten)]
+        server: ServerFlags,
+    },
     /// Plan or run a local graph document (experimental)
     #[command(after_help = quick_help("graph", GRAPH_HELP), after_long_help = GRAPH_HELP, long_about = None)]
     Graph {
@@ -1019,7 +1082,7 @@ pub(crate) enum Cli {
         /// every node (`all`) are left out
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
-        /// Only runs started this way (comma-separated): manual, api, schedule, client
+        /// Only runs started this way (comma-separated): manual, api, schedule, client, evaluation
         #[arg(long, value_name = "TRIGGER[,...]")]
         triggered_by: Option<String>,
         /// Without the runs started this way (comma-separated): schedule hides the cron

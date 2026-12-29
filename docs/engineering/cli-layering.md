@@ -63,6 +63,7 @@ the test fails when this copy is out of date.
 | `pin` | runs there | runs there | answers | runs here |
 | `unpin` | runs there | runs there | answers | runs here |
 | `gc` | runs there | runs there | not used | runs here |
+| `evaluate` | runs there | runs there | not used | runs here |
 | `doctor` | checked too | not used | checked too | runs here |
 | `history --reconcile` | usage error (records a run here) | not used | not used | runs here |
 | `history --keys` | usage error (reads this machine's database) | not used | not used | runs here |

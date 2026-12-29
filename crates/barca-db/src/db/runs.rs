@@ -562,6 +562,36 @@ pub async fn record_unstarted_run(
     Ok(())
 }
 
+/// Record how an evaluation of `barca serve` ended (`POST /evaluate`) on the pending row its
+/// acceptance wrote: its status, how long it took, how many steps it computed and its outcome
+/// (without the values it returned). Its steps are not this database's: they are recorded in
+/// the evaluation's scratch state. `false` when the run has no pending row.
+pub async fn finish_evaluation_run(
+    db_path: &str,
+    run_id: &str,
+    status: &str,
+    elapsed_seconds: f64,
+    steps_executed: usize,
+    outcome_json: &str,
+) -> Result<bool, BarcaError> {
+    let _g = db_guard_for(db_path).await;
+    let (_db, conn) = open_conn(db_path).await?;
+    let changed = conn
+        .execute(
+            "UPDATE runs SET status = ?2, finished_at = datetime('now'), elapsed_seconds = ?3, steps_total = ?4, steps_executed = ?4, steps_cached = 0, outcome_json = ?5 WHERE run_id = ?1 AND status = 'pending'",
+            libsql::params![
+                run_id,
+                status,
+                elapsed_seconds,
+                steps_executed as i64,
+                outcome_json
+            ],
+        )
+        .await
+        .map_err(|e| BarcaError::Db(format!("failed to record the evaluation: {e}")))?;
+    Ok(changed == 1)
+}
+
 /// Record an ordinary get completed entirely by cache I/O, before acknowledging its id.
 /// It has no execution ledger or attempts, but retains the planned/cache counts and job.
 pub async fn record_cached_run(
@@ -1085,11 +1115,9 @@ async fn read_runs(
     Ok(records)
 }
 
-/// How many recorded runs `filter` keeps (every run when empty), counted in an index.
+/// How many recorded runs `filter` keeps: the runs [`get_runs_filtered`] lists without its
+/// limit, so an empty filter counts every run but the evaluations.
 pub async fn count_runs_filtered(db_path: &str, filter: &RunFilter) -> Result<usize, BarcaError> {
-    if filter.is_empty() {
-        return count_runs(db_path).await;
-    }
     let _g = db_guard_for(db_path).await;
     let (_db, conn) = open_conn(db_path).await?;
     let interrupted = interrupted_runs(&conn, db_path).await;
@@ -1314,15 +1342,17 @@ pub async fn run_activity(
     Ok(facts)
 }
 
-/// Total number of recorded runs (for `barca history` truncation reporting).
+/// Total number of recorded runs (for `barca history` truncation reporting and `barca.runs`),
+/// as [`get_recent_runs`] lists them: without the evaluations (`POST /evaluate`).
 pub async fn count_runs(db_path: &str) -> Result<usize, BarcaError> {
     let _g = db_guard_for(db_path).await;
     let (_db, conn) = open_conn(db_path).await?;
-    let query = if has_column(&conn, "runs", "parent_run_id").await? {
-        "SELECT COUNT(*) FROM runs WHERE parent_run_id IS NULL"
-    } else {
-        "SELECT COUNT(*) FROM runs"
+    let shape = super::run_filter::RunsShape::of(&conn).await?;
+    let query = match RunFilter::default().sql(&shape, &[]) {
+        Some(w) => format!("SELECT COUNT(*) FROM runs WHERE {}", w.condition),
+        None => "SELECT COUNT(*) FROM runs".to_string(),
     };
+    let query = query.as_str();
     let mut rows = conn
         .query(query, ())
         .await

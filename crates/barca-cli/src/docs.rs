@@ -93,6 +93,11 @@ pub const TOPICS: &[Topic] = &[
         "disk.md"
     ),
     topic!(
+        "evaluate",
+        "barca evaluate: what assets would be for values given in place of other assets (experimental)",
+        "evaluate.md"
+    ),
+    topic!(
         "pins",
         "barca pin / unpin: roll an asset back to an earlier result, held until unpinned",
         "pins.md"

@@ -146,6 +146,11 @@ Conformance: `python/tests/test_serve_queue_first.py`, `a_run_queued_first_match
 in [the router's tests](../../crates/barca-server/tests/openapi.rs), and the `first` tests of
 [the shared capacity](../../crates/barca-service/src/serve/capacity/tests.rs).
 
+An evaluation (`POST /evaluate`, experimental) queues as a requested run: it takes a run slot
+and the shared capacity under these rules, may ask for `first` under the same setting, and is
+refused `last`, because its caller waits. Its deadline is counted from acceptance, time in the
+queue included. What it computes and records is owned by [evaluations](evaluate.md).
+
 Hold back new work as a job-memory budget fills. If running jobs exceed a configured hard
 memory budget, report a resource-limit failure and preserve completed results. Resource
 exhaustion must not erase successful peers or masquerade as a cache hit. Identify the

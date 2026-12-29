@@ -38,6 +38,12 @@ scheduled run holds a slot and every slot is taken, it may use one extra slot of
 request can give that place up (`--queue last`) or, where the server allows it, ask for the
 front (`--queue first`); both are below.
 
+An evaluation (`POST /evaluate`, `barca evaluate`; experimental) joins the queue too, as a
+requested run: it takes a run slot and waits for the shared capacity, and may ask for the
+front. Its queue row carries no given value (the values stay in the server's memory), so it
+is the one kind of run a restart does not resume: a server that stops ends it `cancelled`
+(`barca docs evaluate`).
+
 ### Queue a run last: `--queue last`
 
 A requested run can give that place up (experimental). `barca get` / `barca run` with `--queue
@@ -132,6 +138,9 @@ curl -X POST http://127.0.0.1:8274/runs -d '{"command": "get", "targets": ["vali
   `GET /runs/{run_id}` while the run waits or executes, as `"last"` is, and `null` in
   `GET /runs/{run_id}` once the run has finished. `capacity.first_headroom` of `GET /queue`
   is the headroom, and `capacity.in_use` can exceed `capacity.total` by up to it.
+- **An evaluation** takes it too: `barca evaluate ... --queue first`, or `"queue": "first"` in
+  the body of `POST /evaluate`, under the same setting and the same `403`. `last` is refused
+  there: a caller waits for an evaluation.
 - **A replay** (`POST /runs/{run_id}/replay`) keeps the recorded place, `first` included, and
   is refused with the same `403` when the server no longer allows it. A run queued first that
   waits across a restart keeps its place on the next server, whatever that server's setting:
@@ -727,6 +736,7 @@ scheduled_max_wait_seconds = 120  # the default; at least 1, only with requested
 scheduled_share = 0.25            # the default; 0 to 1, only with requested_first
 queue_first = false               # the default; true accepts "queue": "first" (--queue first)
 # first_headroom = 1              # weight first steps may take above capacity; needs queue_first = true
+# given = ["raw_form"]            # the nodes POST /evaluate may be given a value for; none by default (barca docs evaluate)
 ```
 
 - **No deadlock.** Only running steps hold weight, and they finish, fail or are cancelled. A

@@ -27,14 +27,18 @@ mod projection;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use admission::{admit, admit_as, dispatch, ensure_db, resume_at_startup, sync_pause};
+pub(crate) use admission::{
+    admit, admit_as, dispatch, end_queued_evaluations, ensure_db, resume_at_startup, sync_pause,
+};
 pub(crate) use handlers::{
-    cancel, create, detail, events, get_target, in_flight_now, list, logs, output, replay_run,
-    run_all, run_target, status,
+    cancel, cancel_run, checked_reason, create, detail, events, get_target, in_flight_now, list,
+    logs, output, replay_run, run_all, run_target, status,
 };
 #[cfg(test)]
 pub(crate) use lifecycle::start;
-pub(crate) use lifecycle::{evict_finished_runs, launch, record_tick_finished, start_as};
+pub(crate) use lifecycle::{
+    evict_finished_runs, launch, record_tick_finished, start_as, time_out_evaluation,
+};
 
 /// How long a run may take, and which setting said so: `Schedule(..., timeout_seconds=N)` for
 /// a scheduled tick > `--run-timeout` > `[server] run_timeout_seconds` > no limit (#628). 0 at
@@ -72,7 +76,7 @@ pub(crate) async fn check_target(
 }
 
 /// The graph a request is checked against before a run is accepted for it.
-async fn admission_dag(
+pub(crate) async fn admission_dag(
     state: &AppState,
 ) -> Result<std::sync::Arc<barca_service::dag::Dag>, ApiError> {
     let python = !state.config.python.is_absolute() || state.config.python.is_file();
@@ -175,7 +179,7 @@ pub(crate) async fn check_any_asset(state: &AppState) -> Result<(), ApiError> {
 
 /// The request's files, each one of the deployed files, spelled as the deployment spells it (so
 /// node ids are the deployment's); a usage error listing the deployed files otherwise.
-fn check_files(state: &AppState, files: &[String]) -> Result<Vec<String>, ApiError> {
+pub(crate) fn check_files(state: &AppState, files: &[String]) -> Result<Vec<String>, ApiError> {
     let canonical = |f: &str| std::fs::canonicalize(f).ok();
     let deployed: Vec<(std::path::PathBuf, &String)> = state
         .config
@@ -219,5 +223,14 @@ fn context(command: RunCommand, files: &[String]) -> Context {
     Context {
         command: command.as_str(),
         files: files.to_vec(),
+    }
+}
+
+/// The envelope context of the local command `spec` is the request of: `barca evaluate` for
+/// an evaluation.
+fn context_of(spec: &RunSpec) -> Context {
+    Context {
+        command: spec.command_name(),
+        files: spec.files.clone(),
     }
 }

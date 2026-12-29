@@ -108,6 +108,7 @@ fn insert_run(
             cancel: barca_service::CancellationToken::new(),
             cancel_requested: false,
             cancellation: None,
+            evaluation: None,
         },
     );
 }
@@ -1697,6 +1698,7 @@ async fn a_run_nobody_scheduled_writes_no_tick() {
         timeout: None,
         kill_requeues: 0,
         graphs: Default::default(),
+        evaluation: None,
         queue: Default::default(),
     };
     let handle = crate::runs::start_as(st.clone(), db::generate_run_id(), spec)

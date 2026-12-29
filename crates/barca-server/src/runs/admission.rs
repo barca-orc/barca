@@ -52,7 +52,14 @@ pub async fn admit_as(
     let channel = state.runs.replay.channel()?;
     let accepted_at = now_ts();
     spec.graphs = state.reads.sources.active()?;
-    if let Some((result, outcome, lines)) = fresh_read(state, &spec, &run_id).await {
+    // An evaluation is never answered from the cache of the project: that would be the
+    // pipeline's own value of its targets, not what they are for the given values.
+    let fresh = if spec.is_evaluation() {
+        None
+    } else {
+        fresh_read(state, &spec, &run_id).await
+    };
+    if let Some((result, outcome, lines)) = fresh {
         ensure_db(state).await?;
         // A cache read has no durable queue entry to recover. Refuse it if its terminal
         // record cannot be written, rather than acknowledge an identity that can be lost.
@@ -74,9 +81,9 @@ pub async fn admit_as(
         barca_service::serve::record_cached_run(
             &state.config.resolved.db_path,
             barca_service::serve::UnstartedRun {
-                scope: Some(&spec.scope(&state.config.files)),
+                scope: spec.recorded_scope(&state.config.files).as_ref(),
                 run_id: &run_id,
-                command: spec.command.as_str(),
+                command: spec.command_name(),
                 files: super::run_files(state, &spec.files),
                 target: target.as_deref(),
                 trigger: &spec.trigger,
@@ -121,16 +128,16 @@ pub async fn admit_as(
         let _admitting = state.runs.queue.admit.lock().await;
         ensure_db(state).await?;
         let target = (!spec.targets.is_empty()).then(|| spec.targets.join(","));
-        let scope = spec.scope(&state.config.files);
+        let scope = spec.recorded_scope(&state.config.files);
         barca_service::serve::record_queued_run(
             &state.config.resolved.db_path,
             barca_service::serve::UnstartedRun {
                 run_id: &run_id,
-                command: spec.command.as_str(),
+                command: spec.command_name(),
                 files: super::run_files(state, &spec.files),
                 target: target.as_deref(),
                 trigger: &spec.trigger,
-                scope: Some(&scope),
+                scope: scope.as_ref(),
             },
             &store(&spec, accepted_at, state.runs.queue.owner()),
             &timestamp(accepted_at),
@@ -199,7 +206,7 @@ fn track(state: &AppState, run_id: &str, spec: &RunSpec, accepted_at: f64, chann
         RunState {
             handle: run_id.to_string(),
             db_run_id: None,
-            command: spec.command.as_str().into(),
+            command: spec.command_name().into(),
             target: (!spec.targets.is_empty()).then(|| spec.targets.join(",")),
             nodes: spec.nodes.clone(),
             trigger: spec.trigger.clone(),
@@ -215,6 +222,7 @@ fn track(state: &AppState, run_id: &str, spec: &RunSpec, accepted_at: f64, chann
             cancel,
             cancel_requested: false,
             cancellation: None,
+            evaluation: spec.evaluation.clone(),
         },
     );
     state.runs.events.insert(run_id.to_string(), channel);
@@ -347,6 +355,11 @@ pub async fn resume_at_startup(state: &AppState) -> Result<Resumed, barca_servic
             row.spec = mine;
         }
         match (row.state, load(&row.spec)) {
+            // An evaluation's given values were in the memory of the server that accepted it:
+            // it cannot be started here, queued or not. It ends, and its row leaves the queue.
+            (was, Ok((spec, _))) if spec.is_evaluation() => {
+                evaluation_lost(state, &row.run_id, &spec, was == QueueState::Queued).await;
+            }
             (QueueState::Queued, Ok((spec, accepted_at))) => {
                 track(
                     state,
@@ -421,6 +434,113 @@ pub async fn resume_at_startup(state: &AppState) -> Result<Resumed, barca_servic
     Ok(Resumed { left })
 }
 
+/// An evaluation (`POST /evaluate`) another server accepted and did not finish: its row is
+/// recorded `cancelled` when it was still queued and `failed` (`evaluation interrupted: ...`,
+/// an infrastructure error) when it had started, and leaves the queue. It is never started again here: the values it was given were
+/// only in that server's memory.
+async fn evaluation_lost(state: &AppState, run_id: &str, spec: &RunSpec, queued: bool) {
+    use barca_service::envelope::{ErrorEnvelope, ErrorKind};
+    use barca_service::outcome::{Outcome, OutcomeStatus};
+    let cfg = &state.config.resolved;
+    barca_service::errln!(
+        "[barca] evaluation {run_id} was {} when the server last stopped; it is not started \
+         again (its given values were kept only in that server's memory)",
+        if queued { "queued" } else { "running" }
+    );
+    let (status, outcome) = if queued {
+        (
+            "cancelled",
+            Outcome::ended(
+                OutcomeStatus::Cancelled,
+                &ErrorEnvelope::from_prose(
+                    ErrorKind::Cancelled,
+                    "evaluation cancelled: the server stopped before it started, and its given \
+                     values were kept only in that server's memory\nSend the request again.",
+                ),
+            ),
+        )
+    } else {
+        // `failed`, as its outcome says: a run's views take its status from the outcome, and
+        // a row recorded `interrupted` beside it was listed as one thing and shown as another.
+        (
+            "failed",
+            Outcome::ended(
+                OutcomeStatus::Failed,
+                &ErrorEnvelope::from_prose(
+                    ErrorKind::Infra,
+                    "evaluation interrupted: the server stopped while it ran, and its given \
+                     values were kept only in that server's memory\nSend the request again.",
+                ),
+            ),
+        )
+    };
+    let target = (!spec.targets.is_empty()).then(|| spec.targets.join(","));
+    if let Err(e) = barca_service::serve::record_unstarted_run(
+        &cfg.db_path,
+        barca_service::serve::UnstartedRun {
+            scope: None,
+            run_id,
+            command: spec.command_name(),
+            files: super::run_files(state, &spec.files),
+            target: target.as_deref(),
+            trigger: &spec.trigger,
+        },
+        status,
+        outcome.text(),
+    )
+    .await
+    {
+        barca_service::errln!("[barca] warning: evaluation {run_id}: {e}");
+    }
+    if let Err(e) = run_queue::remove(&cfg.db_path, run_id).await {
+        barca_service::errln!("[barca] warning: evaluation {run_id}: {e}");
+    }
+}
+
+/// The server begins to drain: the evaluations still waiting in the queue end `cancelled`
+/// now. Nothing starts during a drain, and the next server could not start them (their given
+/// values are in this server's memory), so whoever waits for one is answered at once. The
+/// evaluations in flight go on like the other runs, and end `cancelled` if the drain stops
+/// them.
+pub(crate) async fn end_queued_evaluations(state: &AppState) {
+    let _transition = state.runs.queue.admit.lock().await;
+    let waiting: Vec<Waiting> = {
+        let mut queue = state.runs.queue.waiting.lock().unwrap();
+        let (ours, rest): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut *queue)
+            .into_iter()
+            .partition(|w| w.spec.is_evaluation());
+        queue.extend(rest);
+        ours
+    };
+    for waiting in waiting {
+        let Some(channel) = state.runs.events.get(&waiting.run_id).map(|c| c.clone()) else {
+            continue;
+        };
+        if let Some(mut run) = state.runs.registry.get_mut(&waiting.run_id) {
+            run.cancellation = Some(barca_service::run_explain::Cancellation {
+                by: barca_service::run_explain::CancelledBy::Shutdown,
+                principal: None,
+                started: false,
+                waiting_behind: Vec::new(),
+                same_as: None,
+            });
+            run.cancel.cancel();
+        }
+        let outcome = super::lifecycle::evaluation_stopped(&waiting.spec);
+        super::lifecycle::finish(
+            state,
+            &waiting.run_id,
+            &waiting.spec,
+            &channel,
+            None,
+            outcome,
+            false,
+            false,
+        )
+        .await;
+    }
+}
+
 /// A run the last server started and never finished recording: it was killed (SIGKILL, a
 /// crash, a supervisor's grace period that ran out). It is not started again; its row, when it
 /// wrote one, is recorded `interrupted` by queue ownership, and one that never wrote a row
@@ -456,9 +576,9 @@ async fn interrupted(state: &AppState, run_id: &str, spec: Option<RunSpec>) {
         let _ = barca_service::serve::record_unstarted_run(
             &cfg.db_path,
             barca_service::serve::UnstartedRun {
-                scope: Some(&spec.scope(&state.config.files)),
+                scope: spec.recorded_scope(&state.config.files).as_ref(),
                 run_id,
-                command: spec.command.as_str(),
+                command: spec.command_name(),
                 files,
                 target: target.as_deref(),
                 trigger: &spec.trigger,

@@ -473,6 +473,15 @@ pub struct TriggerCounts {
     pub client: usize,
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub unknown: usize,
+    /// Evaluations (`POST /evaluate`): counted only when `triggered_by` names `evaluation`,
+    /// and absent when 0. Experimental.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[cfg_attr(feature = "ts", ts(type = "number", optional))]
+    pub evaluation: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What most of an hour's unsuccessful runs say went wrong.
@@ -558,6 +567,7 @@ impl ActivityHour {
             Some(TriggeredBy::Api) => &mut by_trigger.api,
             Some(TriggeredBy::Manual) => &mut by_trigger.manual,
             Some(TriggeredBy::Client) => &mut by_trigger.client,
+            Some(TriggeredBy::Evaluation) => &mut by_trigger.evaluation,
             None => &mut by_trigger.unknown,
         } += runs;
     }
@@ -627,7 +637,8 @@ impl ActivityFilter {
     }
 
     fn included(&self, trigger: Option<TriggeredBy>) -> bool {
-        self.triggered_by.is_empty() || trigger.is_some_and(|t| self.triggered_by.contains(&t))
+        // An evaluation counts only when it was asked for, as in the list.
+        crate::history_filter::keeps_trigger(&self.triggered_by, &[], trigger)
     }
 
     fn excluded(&self, trigger: Option<TriggeredBy>) -> bool {
@@ -798,6 +809,7 @@ pub fn run_activity(
         (by.api, "api"),
         (by.manual, "manual"),
         (by.client, "client"),
+        (by.evaluation, "evaluation"),
         (by.unknown, "unknown"),
     ]
     .iter()

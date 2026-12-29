@@ -267,6 +267,20 @@ CASES: list[tuple[str, list[str], str, int]] = [
     ),
     ("graph_run", ["graph", "graph.json", "result"], "stdout", 0),
     ("graph_multi", ["graph", "graph.json", "result", "other"], "stdout", 0),
+    # Last: an evaluation records nothing in the project, so no case above or below sees it.
+    (
+        "evaluate",
+        ["evaluate", "total", "pipeline.py", "--given", 'numbers=[{"n": 4}]'],
+        "stdout",
+        0,
+    ),
+    # A row without `n` raises: the document is still printed, and the command exits 1.
+    (
+        "evaluate_failed",
+        ["evaluate", "total", "pipeline.py", "--given", "numbers=[{}]"],
+        "stdout",
+        1,
+    ),
 ]
 
 # Cases that need a setup of their own, run after CASES: (case, stream, expected exit code).
@@ -477,10 +491,12 @@ USER_VALUES = {
     "nodes[].shape.sample",
     "rows",
     "statements[].rows",
+    "values.<name>",
 }
 # Objects keyed by user-chosen names (targets, environment variables): keys become `<name>`.
 # `error` of `status --grid`: a failed cell's index to its error group.
-NAME_MAPS = {"steps[].env", "targets", "error"}
+# `values` of `barca evaluate`: target to value.
+NAME_MAPS = {"steps[].env", "targets", "error", "values"}
 # A partitioned target's `final_output`: an object keyed by partition key (`k=a`), each an
 # artifact pointer or a value. Keys become `<key>`.
 PARTITION_MAPS = {"final_output", "targets.<name>.final_output"}
@@ -1261,6 +1277,8 @@ def test_warnings_is_always_an_array_filled_only_where_the_plan_has_report(runs)
         "graph_plan",
         "graph_run",
         "graph_multi",
+        "evaluate",
+        "evaluate_failed",
         "get_partition_selection",
         "get_partition_selection_dry_run",
         "get_dry_run",

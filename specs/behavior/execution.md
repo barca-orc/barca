@@ -65,6 +65,11 @@ behavior follows the coordinator dependency rules, not ordinary data-failure pro
 | Caller cancels | Stop owned work, persist truthful progress/outcome and reap owned helpers |
 | Server drains/restarts | Apply queue requeue/interruption rules and reuse already committed successes |
 
+An evaluation (`POST /evaluate`, `barca evaluate`; experimental) is a run with two exceptions
+to this table, owned by [evaluations](evaluate.md): its results are committed to a scratch
+state and not to the project's, and its queue entry holds no given value, so a drain or a
+restart ends it instead of requeueing it.
+
 A cancelled, interrupted, or infrastructure-error run cannot infer cache hits from planned
 nodes with no recorded result: an interrupted call may have started without completing.
 Run inspectors preserve recorded results and label dispatch counts as started, not successful.

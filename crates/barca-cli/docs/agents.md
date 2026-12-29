@@ -536,6 +536,9 @@ barca.run("send_email", "pipeline.py", refresh=["report"])
 `barca.plan`, `barca.history` and `barca.stats` return parsed dicts, and `barca.BarcaError` is
 raised on failure; for `get`/`run`/`plan` its `kind`, `code`, `remediation` (and for a failed step
 `node`, `traceback`, `artifact_dir`, `phase`) come from the error envelope. Or read a parquet `path` directly with duckdb/pandas/polars.
+`barca.evaluate("validated", "pipeline.py", given={"raw_form": form})` (experimental) returns
+what `validated` would be if `raw_form` were `form`, computing only the assets that read it and
+recording nothing in the project; a list of targets returns a dict (`barca docs evaluate`).
 `barca.signed_url("s3://bucket/key.csv", expires=3600)` (experimental) returns a time-limited
 HTTPS link to any object in S3, GCS or Azure; `barca get <target> -o url` gives one for a result
 (`barca docs remote`, "Sharing a result: signed URLs").

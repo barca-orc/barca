@@ -79,6 +79,9 @@ pub(crate) async fn in_flight(state: &AppState, read_path: Option<&str>) -> Vec<
         .registry
         .iter()
         .filter(|r| matches!(r.status, RunStatus::Pending | RunStatus::Running))
+        // An evaluation computes nothing of the pipeline: no node is running for it, and
+        // the run lists leave it out.
+        .filter(|r| r.evaluation.is_none())
         .map(|r| InFlight {
             run_id: r.handle.clone(),
             triggered_by: Some(r.trigger.triggered_by),

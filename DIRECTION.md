@@ -16,7 +16,9 @@ An embedded orchestrator. You mark Python functions with `@asset`, `@sensor`, `@
 - Sharing state without a server. Two machines writing one bucket is not supported; a store without a server is one machine's backup and cache.
 - Running code sent by a client on the server (experiments, overlays, namespaces). A submitted
   graph is not that: it wires functions the project already offers (`[server] operations`) and
-  carries no code.
+  carries no code. Nor is an evaluation (`POST /evaluate`, experimental): it carries values
+  for nodes the server lists (`[server] given`), computed by the project's own assets in a
+  run of its own, and is not a serving layer.
 - Built-in user accounts and SSO/OIDC providers. Opt-in API tokens issued and validated by
   barca are the approved 0.36.0 exception (#187); existing proxy deployments remain supported.
 - More than one project root per server.

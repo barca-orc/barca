@@ -38,14 +38,14 @@ fn the_refusal_names_the_commands_in_the_tables_order() {
     assert_eq!(
         flag_commands(),
         "get, run, status, list, history, stats, logs, sql, queue, pause, resume, cancel, pin, \
-         unpin, gc and doctor"
+         unpin, gc, evaluate and doctor"
     );
     let err = refuse_on_local_commands(&argv("barca plan p.py --local")).unwrap();
     assert_eq!(
         err.render(false).trim_end(),
         "error: `barca plan` always runs on this machine; it does not take --local\n\
          --server and --local apply to get, run, status, list, history, stats, logs, sql, queue, \
-         pause, resume, cancel, pin, unpin, gc and doctor (barca docs server-mode)."
+         pause, resume, cancel, pin, unpin, gc, evaluate and doctor (barca docs server-mode)."
     );
 }
 
@@ -135,6 +135,7 @@ fn sample(route: &Route) -> Vec<String> {
         ("cancel", _) => "r1",
         ("sql", _) => "select",
         ("graph", _) => "g.json node",
+        ("evaluate", _) => "node --given other=1",
         ("tokens", _) => "bootstrap",
         ("state", _) => "backups",
         _ => "",

@@ -5,6 +5,11 @@
  */
 export type Capabilities = {
 /**
+ * The server has `POST /evaluate`. Absent from a server that does not, which a client
+ * asked to evaluate refuses to send to. Experimental.
+ */
+evaluate: boolean,
+/**
  * The version of event-stream resume (`Last-Event-ID`) the server speaks.
  */
 event_resume: number,

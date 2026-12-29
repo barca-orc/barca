@@ -45,6 +45,7 @@ fn live(handle: &str) -> RunState {
         cancel: barca_service::CancellationToken::new(),
         cancel_requested: false,
         cancellation: None,
+        evaluation: None,
     }
 }
 #[tokio::test]

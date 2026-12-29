@@ -53,8 +53,16 @@ pub async fn pin_manual<'a>(
     policy: &CachePolicy,
     rules: &crate::freshness::RunRules,
     file_args: &[String],
+    given: &[barca_store::pins::Seed],
 ) -> Result<Planned<'a>, BarcaError> {
-    let pins = capture_pins(cfg).await?;
+    let mut pins = capture_pins(cfg).await?;
+    if !given.is_empty() {
+        // Held for this request only (`barca evaluate`): nothing else has the snapshot yet.
+        let snapshot = std::sync::Arc::get_mut(&mut pins).expect("captured just above");
+        for seed in given {
+            snapshot.give(seed)?;
+        }
+    }
     pin_manual_with_snapshot(dag, targets, cfg, policy, rules, file_args, pins).await
 }
 
@@ -324,6 +332,7 @@ mod tests {
             &CachePolicy::CacheAware,
             &RunRules::request(),
             &[],
+            &[],
         )
         .await
         .unwrap();
@@ -355,6 +364,7 @@ mod tests {
                 &cfg,
                 &CachePolicy::CacheAware,
                 &rules,
+                &[],
                 &[],
             ),
         )

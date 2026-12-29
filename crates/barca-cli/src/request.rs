@@ -56,6 +56,7 @@ pub(crate) enum Request {
     Doctor(DoctorRequest),
     Plan(PlanRequest),
     Graph(GraphRequest),
+    Evaluate(EvaluateRequest),
     State(StateRequest),
     Serve(ServeArgs),
 }
@@ -273,6 +274,19 @@ pub(crate) struct GraphRequest {
     pub(crate) targets: Vec<String>,
     pub(crate) partition: Option<PartitionSelection>,
     pub(crate) plan: bool,
+}
+
+/// `barca evaluate`.
+pub(crate) struct EvaluateRequest {
+    pub(crate) targets: Vec<String>,
+    pub(crate) files: Vec<PathBuf>,
+    /// Each `--given`, split at its first `=`: the node as typed and the value as typed.
+    pub(crate) given: Vec<(String, String)>,
+    pub(crate) env: Option<String>,
+    /// `--timeout`, or the default.
+    pub(crate) timeout: std::time::Duration,
+    /// `--queue`: `next` or `first`, with a server only.
+    pub(crate) queue: barca_service::outcome::QueuePlace,
 }
 
 /// `barca plan`.
@@ -535,6 +549,7 @@ impl Request {
                 partition: parse_partition(partition.as_deref())?,
                 plan,
             }),
+            cli @ Cli::Evaluate { .. } => evaluate(cli, side)?,
             Cli::Plan {
                 files, partition, ..
             } => Request::Plan(PlanRequest {
@@ -722,6 +737,76 @@ fn get_files(
         }
     }
     Ok(())
+}
+
+/// `barca evaluate`: the targets, the files and each `--given NODE=VALUE`.
+fn evaluate(cli: Cli, side: Side) -> Result<Request, CliError> {
+    let Cli::Evaluate {
+        args,
+        given,
+        env,
+        timeout,
+        queue,
+        ..
+    } = cli
+    else {
+        unreachable!("called for `barca evaluate`")
+    };
+    check_order("evaluate", &args)?;
+    let queue = queue_place("evaluate", queue, side)?;
+    if queue == barca_service::outcome::QueuePlace::Last {
+        return Err(CliError::from_prose(
+            ErrorKind::Usage,
+            "error: --queue last is not taken by `barca evaluate`: an evaluation is waited for, \
+             and one queued behind every scheduled run would time out\nLeave out --queue (next: \
+             ahead of the scheduled runs that wait), or pass --queue first where the server \
+             allows it.",
+        ));
+    }
+    let timeout = barca_service::evaluate::timeout_of(timeout, "--timeout")
+        .map_err(|e| CliError::from_prose(ErrorKind::Usage, format!("error: {e}")))?;
+    let (target, files) = split_targets_files(args);
+    let targets = targets_arg(target.as_deref())?;
+    if targets.is_empty() {
+        return Err(usage_error(&format!(
+            "error: name at least one asset to evaluate\n\n{}",
+            crate::input::EVALUATE_USAGE
+        )));
+    }
+    match side {
+        // No files: every file the server has deployed.
+        Side::Server => server_files("evaluate", &files, None)?,
+        Side::Here => {
+            check_py_files("evaluate", &files, None)?;
+            if files.is_empty() {
+                return Err(usage_error(&format!(
+                    "error: no .py files provided\n\n{}",
+                    crate::input::EVALUATE_USAGE
+                )));
+            }
+        }
+    }
+    let given = given
+        .into_iter()
+        .map(|entry| match entry.split_once('=') {
+            Some((node, value)) if !node.is_empty() && !value.is_empty() => {
+                Ok((node.to_string(), value.to_string()))
+            }
+            _ => Err(usage_error(&format!(
+                "error: --given '{entry}' is not NODE=VALUE\n\n\
+                 Write the node, `=`, then @file (.json, .parquet, .csv) or an inline JSON \
+                 value: --given raw_form=@form.json"
+            ))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Request::Evaluate(EvaluateRequest {
+        targets,
+        files,
+        given,
+        env,
+        timeout,
+        queue,
+    }))
 }
 
 /// `barca run`: a `get` that requires a target task.

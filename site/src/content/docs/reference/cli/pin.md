@@ -101,6 +101,10 @@ provide, with the same semantics as any pin:
 The file may be at most 256 MiB. The value is not checked against the asset's return type or
 what reads it: a consumer that expects other columns fails when it runs, as with any input.
 
+To ask what assets would be for a value without holding it for anyone else, use `barca
+evaluate TARGET --given NODE=VALUE` (experimental): the value holds for that one request and
+nothing is recorded in the project ([barca evaluate](/reference/cli/evaluate/)).
+
 ## JSON output
 
 | Command | Shape |

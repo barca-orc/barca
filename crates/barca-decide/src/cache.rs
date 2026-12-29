@@ -236,6 +236,10 @@ pub enum Held {
     CutoffUnchanged,
     /// Pinned with `barca pin`: its pinned materialization, until `barca unpin`.
     Pinned,
+    /// Given a value for this request (`barca evaluate`): the supplied value is read.
+    Given,
+    /// An input outside what `barca evaluate` computes: the result the project recorded.
+    Recorded,
     /// This refresh already has a matching result produced after acceptance.
     RefreshedByThisRun,
     /// A sensor the scheduler of this server polled since its last tick was due (#1160): a
@@ -258,6 +262,11 @@ impl Held {
             Held::Polled => {
                 "polled by the scheduler since its last tick was due: that observation is read \
                  as it is; name it in --refresh to poll it now"
+            }
+            Held::Given => "given: the value supplied with this request is read in its place",
+            Held::Recorded => {
+                "read as recorded: an input outside what is evaluated is never computed; \
+                 `barca get` it to bring it up to date"
             }
             Held::Pinned => {
                 "pinned: its pinned materialization is read as it is and never recomputed; \
@@ -1215,7 +1224,15 @@ pub async fn decide_step(
             oref: pin.output.clone(),
             stale_root: None,
             held: Some(match pin.user {
-                Some(_) => Held::Pinned,
+                Some(_) => match state
+                    .partition_pins
+                    .as_ref()
+                    .and_then(|pins| pins.seeded(step.step_id.base_id()))
+                {
+                    Some(barca_store::pins::Seeded::Given) => Held::Given,
+                    Some(barca_store::pins::Seeded::Recorded) => Held::Recorded,
+                    None => Held::Pinned,
+                },
                 None if pin.paused => Held::Paused,
                 None => Held::Manual { stale: pin.stale },
             }),

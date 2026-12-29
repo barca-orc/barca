@@ -15,7 +15,18 @@ from barca._branches import BranchResultError, ParallelError, parallel, parallel
 from barca._skip import Skip
 
 if TYPE_CHECKING:
-    from barca.api import BarcaError, CacheMiss, get, history, plan, run, signed_url, sql, stats
+    from barca.api import (
+        BarcaError,
+        CacheMiss,
+        evaluate,
+        get,
+        history,
+        plan,
+        run,
+        signed_url,
+        sql,
+        stats,
+    )
     from barca.client import Client, Run
 
 __version__ = "0.64.2"
@@ -44,6 +55,7 @@ __all__ = [
     "ParallelError",
     "BranchResultError",
     "duckdb_connection",
+    "evaluate",
     "get",
     "run",
     "plan",
@@ -462,6 +474,7 @@ def duckdb_connection() -> Any:
 _LAZY = {
     "BarcaError": "barca.api",
     "CacheMiss": "barca.api",
+    "evaluate": "barca.api",
     "get": "barca.api",
     "history": "barca.api",
     "plan": "barca.api",

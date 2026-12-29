@@ -47,6 +47,8 @@ pub struct Queue {
     /// How the rows this server accepts name it (`barca_service::backup::Presence::id`), once
     /// `serve` has recorded this server among the project's. Unset in a state nothing serves.
     owner: std::sync::OnceLock<String>,
+    /// The given values the evaluations that have not finished hold (`POST /evaluate`).
+    pub(crate) given: crate::run_model::GivenBudget,
 }
 
 /// The counts of a recorded queue: paused, queued, running.
@@ -75,6 +77,7 @@ impl Queue {
             recorded: Mutex::new(None),
             recording: AtomicBool::new(false),
             owner: std::sync::OnceLock::new(),
+            given: Default::default(),
         }
     }
 
@@ -150,7 +153,8 @@ impl Queue {
 
 // ─── what is recorded ───────────────────────────────────────────────────────
 
-/// A run as `run_queue.spec` keeps it: everything [`RunSpec`] holds.
+/// A run as `run_queue.spec` keeps it: everything [`RunSpec`] holds, but the given values of
+/// an evaluation (`RunSpec::evaluation`), which stay in this server's memory.
 #[derive(Debug, Serialize, Deserialize)]
 struct Stored {
     command: RunCommand,
@@ -290,6 +294,8 @@ pub(crate) fn load(text: &str) -> Result<(RunSpec, f64), String> {
         kill_requeues: stored.kill_requeues,
         queue: stored.queue,
         graphs: stored.graphs,
+        // Never recorded: an evaluation read back is one that cannot be started.
+        evaluation: None,
     };
     Ok((spec, stored.accepted_at))
 }

@@ -202,3 +202,10 @@ surface PythonDecorators {
 -- call with code 1 / kind cache_miss. Other read failures remain BarcaError/code 3.
 -- CLI/HTTP ownership: contract.md and server-api.openapi.yaml /cached.
 -- Conformance: python/tests/test_cached_only.py.
+-- Evaluations (experimental, #1434): evaluate(targets, *files, given, server=False,
+-- queue=None, timeout=None) returns what the targets would be for the given node values.
+-- A str target returns the value, a list a dict. Values are JSON (NaN and infinity raise
+-- ValueError, as do no target and an empty given). A failed step raises BarcaError
+-- (step_failed) with no partial result; a refusal is usage, the timeout infra.
+-- Behavior: ../behavior/evaluate.md. CLI/HTTP ownership: contract.md and
+-- server-api.openapi.yaml /evaluate. Conformance: python/tests/test_evaluate_server.py.

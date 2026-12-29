@@ -4,4 +4,9 @@
  * Runs by what started them: the values of `barca history --triggered-by`, and `unknown` for
  * runs recorded by a barca that did not record it.
  */
-export type TriggerCounts = { schedule: number, api: number, manual: number, client: number, unknown: number, };
+export type TriggerCounts = { schedule: number, api: number, manual: number, client: number, unknown: number,
+/**
+ * Evaluations (`POST /evaluate`): counted only when `triggered_by` names `evaluation`,
+ * and absent when 0. Experimental.
+ */
+evaluation?: number, };

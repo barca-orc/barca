@@ -32,6 +32,7 @@ pub(crate) fn usage_line(sub: &str) -> &'static str {
     match sub {
         "run" => RUN_USAGE,
         "status" => STATUS_USAGE,
+        "evaluate" => EVALUATE_USAGE,
         _ => GET_USAGE,
     }
 }
@@ -197,6 +198,8 @@ pub(crate) fn check_py_files(
 
 pub(crate) const GET_USAGE: &str =
     "Usage: barca get [TARGET...] <FILES>... [--refresh a,b [--no-cascade] | --refresh-all]";
+pub(crate) const EVALUATE_USAGE: &str =
+    "Usage: barca evaluate <TARGET>... [FILES]... --given NODE=VALUE [--given NODE=VALUE]...";
 pub(crate) const STATUS_USAGE: &str = "Usage: barca status [TARGET] <FILES>...";
 pub(crate) const RUN_USAGE: &str =
     "Usage: barca run <TARGET>... <FILES>... [--refresh a,b | --refresh-all]";
@@ -238,7 +241,7 @@ pub(crate) fn json_output(cli: &Cli) -> bool {
             ..
         } => get_run_mode(*output, *format, fields.as_deref())
             .is_ok_and(|m| matches!(m, OutputMode::Json)),
-        Cli::Plan { .. } | Cli::Graph { .. } => true,
+        Cli::Plan { .. } | Cli::Graph { .. } | Cli::Evaluate { .. } => true,
         Cli::History { format, fields, .. }
         | Cli::Stats { format, fields, .. }
         | Cli::List { format, fields, .. }
@@ -272,6 +275,7 @@ pub(crate) fn command_name(cli: &Cli) -> &'static str {
         Cli::Run { .. } => "run",
         Cli::Plan { .. } => "plan",
         Cli::Graph { .. } => "graph",
+        Cli::Evaluate { .. } => "evaluate",
         Cli::Doctor { .. } => "doctor",
         Cli::Stats { .. } => "stats",
         Cli::Pin { .. } => "pin",
@@ -299,9 +303,10 @@ pub(crate) fn context(cli: &Cli) -> Context {
     let paths = |files: &[PathBuf]| files.iter().map(|p| p.display().to_string()).collect();
     let files = match cli {
         Cli::Graph { source, .. } => paths(std::slice::from_ref(source)),
-        Cli::Get { args, .. } | Cli::Run { args, .. } | Cli::Status { args, .. } => {
-            paths(&split_positionals(cli, args.clone()).1)
-        }
+        Cli::Get { args, .. }
+        | Cli::Run { args, .. }
+        | Cli::Status { args, .. }
+        | Cli::Evaluate { args, .. } => paths(&split_positionals(cli, args.clone()).1),
         Cli::Plan { files, .. }
         | Cli::Doctor { files, .. }
         | Cli::Stats { files, .. }
@@ -344,6 +349,7 @@ pub(crate) fn env_of(cli: &Cli) -> Option<&str> {
         | Cli::Pin { env, .. }
         | Cli::Unpin { env, .. }
         | Cli::Cancel { env, .. }
+        | Cli::Evaluate { env, .. }
         | Cli::Gc { env, .. } => env.as_deref(),
         _ => None,
     }
@@ -376,12 +382,38 @@ pub(crate) fn read_sql_file(cli: &mut Cli) -> Result<(), String> {
     Ok(())
 }
 
+/// `barca evaluate --given NODE=@file`: the file is named where the command was typed, so its
+/// path is made absolute before the project root is entered. It is read by the command.
+pub(crate) fn locate_given_files(cli: &mut Cli) -> Result<(), String> {
+    let Cli::Evaluate { given, .. } = cli else {
+        return Ok(());
+    };
+    for entry in given.iter_mut() {
+        // At the first `=`, as the request splits it: an inline value may hold `=@` itself
+        // (`--given 's="k=@v"'`), and is not a file.
+        let Some((node, file)) = entry
+            .split_once('=')
+            .and_then(|(node, value)| Some((node, value.strip_prefix('@')?)))
+        else {
+            continue;
+        };
+        if Path::new(file).is_absolute() {
+            continue;
+        }
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("cannot determine the working directory: {e}"))?;
+        *entry = format!("{node}=@{}", cwd.join(file).display());
+    }
+    Ok(())
+}
+
 /// Whether the command line named files (before discovery fills them in at the project root).
 pub(crate) fn files_given(cli: &Cli) -> bool {
     match cli {
-        Cli::Get { args, .. } | Cli::Run { args, .. } | Cli::Status { args, .. } => {
-            !split_positionals(cli, args.clone()).1.is_empty()
-        }
+        Cli::Get { args, .. }
+        | Cli::Run { args, .. }
+        | Cli::Status { args, .. }
+        | Cli::Evaluate { args, .. } => !split_positionals(cli, args.clone()).1.is_empty(),
         Cli::Stats { files, .. }
         | Cli::Pin { files, .. }
         | Cli::Unpin { files, .. }
@@ -395,7 +427,10 @@ pub(crate) fn files_given(cli: &Cli) -> bool {
 pub(crate) fn drop_discovered_files(cli: &mut Cli) {
     let several = several_targets(cli);
     match cli {
-        Cli::Get { args, .. } | Cli::Run { args, .. } | Cli::Status { args, .. } => {
+        Cli::Get { args, .. }
+        | Cli::Run { args, .. }
+        | Cli::Status { args, .. }
+        | Cli::Evaluate { args, .. } => {
             // The target words stay as typed (the usage checks read them).
             args.truncate(target_words(several, args));
         }
@@ -426,6 +461,7 @@ pub(crate) fn server_flags(cli: &Cli) -> Option<&ServerFlags> {
         | Cli::Pause { server, .. }
         | Cli::Resume { server, .. }
         | Cli::Gc { server, .. }
+        | Cli::Evaluate { server, .. }
         | Cli::Sql { server, .. } => Some(server),
         _ => None,
     }
@@ -668,7 +704,10 @@ pub(crate) fn enter_project_root(cli: &mut Cli) -> Result<(), barca_service::Bar
                 *source = rebase(source);
             }
         }
-        Cli::Get { args, .. } | Cli::Run { args, .. } | Cli::Status { args, .. } => {
+        Cli::Get { args, .. }
+        | Cli::Run { args, .. }
+        | Cli::Status { args, .. }
+        | Cli::Evaluate { args, .. } => {
             // The target words stay as typed (the usage checks read them).
             let files: Vec<PathBuf> = args
                 .split_off(target_words(several, args))
@@ -741,7 +780,10 @@ pub(crate) fn split_positionals(cli: &Cli, args: Vec<String>) -> (Option<String>
 
 /// Whether a command's positionals may start with several targets (`get`, `run`).
 fn several_targets(cli: &Cli) -> bool {
-    matches!(cli, Cli::Get { .. } | Cli::Run { .. })
+    matches!(
+        cli,
+        Cli::Get { .. } | Cli::Run { .. } | Cli::Evaluate { .. }
+    )
 }
 
 /// How many of the leading positionals are target words: all those before the first file

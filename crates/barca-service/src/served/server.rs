@@ -19,6 +19,10 @@ pub enum HealthStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct Capabilities {
+    /// The server has `POST /evaluate`. Absent from a server that does not, which a client
+    /// asked to evaluate refuses to send to. Experimental.
+    #[serde(default)]
+    pub evaluate: bool,
     /// The version of event-stream resume (`Last-Event-ID`) the server speaks.
     pub event_resume: u32,
     /// The largest body `POST /ledger/runs` and `POST /ledger/lookup` accept, in bytes. A

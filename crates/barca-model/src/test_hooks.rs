@@ -38,6 +38,13 @@ pub fn predict_window() -> Option<usize> {
     var("BARCA_TEST_PREDICT_WINDOW")?.parse().ok()
 }
 
+/// `BARCA_TEST_EVALUATE_HELD_BYTES`: how many bytes of given values a server's unfinished
+/// evaluations may hold together, in place of 256 MiB, so a test reaches the bound with a few
+/// kilobytes. `None` unless a whole number.
+pub fn evaluate_held_bytes() -> Option<usize> {
+    var("BARCA_TEST_EVALUATE_HELD_BYTES")?.parse().ok()
+}
+
 /// `BARCA_TEST_PACK_CRASH`: the step of `barca gc`'s pack pass at which the process aborts
 /// (`after-pack-written`, `after-repoint`, `after-first-unlink`, `after-rewrite-written`,
 /// `after-rewrite-repoint`), so a test can look at what a crash there leaves.

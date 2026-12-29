@@ -372,6 +372,10 @@ pub struct ServerToml {
     /// whole number of at least 0, default 0. Needs `queue_first = true` and a shared
     /// capacity (`[server] capacity` or `--capacity`).
     pub first_headroom: Option<toml::Value>,
+    /// The nodes a caller of `POST /evaluate` may give a value for (`barca evaluate --server`,
+    /// experimental), each named as a target is. Not set, or empty: none, and every
+    /// evaluation on the server is refused with 403.
+    pub given: Option<Vec<String>>,
     /// Python files, relative to the project root, whose public top-level functions a graph
     /// submitted to `POST /dynamic` may call. Not set: the server runs no submitted graph.
     pub operations: Option<Vec<String>>,
@@ -640,6 +644,9 @@ pub struct ResolvedConfig {
     pub server_allowed_hosts: Vec<String>,
     /// `[server] operations`: the files a submitted graph may call functions of.
     pub server_operations: Vec<String>,
+    /// `[server] given`: the nodes an evaluation on `barca serve` may be given a value for.
+    /// Only `serve` reads it.
+    pub server_given: Vec<String>,
     /// `[server] capacity`: the weight budget every run of `barca serve` shares (`None`: each
     /// run has only its own). Only `serve` reads it.
     pub server_capacity: Option<(usize, &'static str)>,
@@ -1111,6 +1118,11 @@ pub fn resolve_with(
         .as_ref()
         .and_then(|s| s.operations.clone())
         .unwrap_or_default();
+    let server_given = file
+        .server
+        .as_ref()
+        .and_then(|s| s.given.clone())
+        .unwrap_or_default();
     let server_allowed_hosts: Vec<String> = file
         .server
         .as_ref()
@@ -1300,6 +1312,7 @@ pub fn resolve_with(
                 server_auth,
                 server_allowed_hosts,
                 server_operations,
+                server_given,
                 server_capacity,
                 server_admission,
                 server_scheduled_share_permille,
@@ -1429,6 +1442,7 @@ pub fn resolve_with(
         server_auth,
         server_allowed_hosts,
         server_operations,
+        server_given,
         server_capacity,
         server_admission,
         server_scheduled_share_permille,

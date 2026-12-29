@@ -525,6 +525,93 @@ async fn the_run_list_by_trigger_reads_the_newest_of_those_runs_from_the_index()
     assert!(!plan.iter().any(|d| d.starts_with("SCAN")), "{plan:?}");
 }
 
+/// Evaluations are left out of the list and of its count by a test of each row read, not by
+/// a list of every evaluation's id: the default page reads the newest rows and stops, and a
+/// run that recorded no trigger (written by an older barca) is still listed and counted.
+#[tokio::test]
+async fn the_default_list_leaves_out_evaluations_without_reading_them_and_keeps_legacy_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db").to_string_lossy().to_string();
+    init_db(&path).await.unwrap();
+    let evaluations: Vec<String> = (0..30).map(|i| format!("eval{i:02}")).collect();
+    let mut rows: Vec<(&str, &str, Option<&str>, &str)> = vec![
+        ("legacy1", "success", None, "2026-10-22 08:00:00"),
+        ("api1", "failed", Some("api"), "2026-10-22 08:00:01"),
+    ];
+    rows.extend(evaluations.iter().map(|id| {
+        (
+            id.as_str(),
+            "success",
+            Some("evaluation"),
+            "2026-10-22 09:00:00",
+        )
+    }));
+    rows.push(("legacy2", "success", None, "2026-10-22 10:00:00"));
+    rows.push(("manual1", "success", Some("manual"), "2026-10-22 10:00:01"));
+    seed_runs(&path, &rows).await;
+    let names = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let all = RunFilter::default();
+    assert_eq!(
+        listed(&path, 100, &all).await,
+        (names(&["manual1", "legacy2", "api1", "legacy1"]), 4)
+    );
+    assert_eq!(
+        listed(&path, 2, &all).await.0,
+        names(&["manual1", "legacy2"])
+    );
+    assert_eq!(count_runs(&path).await.unwrap(), 4, "the count agrees");
+    // With another part of the filter, and with a text.
+    let succeeded = RunFilter {
+        statuses: vec!["success".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        listed(&path, 100, &succeeded).await,
+        (names(&["manual1", "legacy2", "legacy1"]), 3)
+    );
+    let text = RunFilter {
+        search: Some("l".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        listed(&path, 100, &text).await,
+        (names(&["manual1", "legacy2", "legacy1"]), 3)
+    );
+    // Asked for, they are the list.
+    let asked = RunFilter {
+        triggers: vec![barca_model::trigger::TriggeredBy::Evaluation],
+        ..Default::default()
+    };
+    assert_eq!(listed(&path, 100, &asked).await.1, 30);
+    // No list of the evaluations is built: the plan has no subquery over the trigger index.
+    let plan = list_plan(&path, &all).await;
+    assert!(
+        !plan.iter().any(|d| d.contains("idx_runs_trigger")),
+        "{plan:?}"
+    );
+    let shape = {
+        let (_db, conn) = open_conn(&path).await.unwrap();
+        super::super::run_filter::RunsShape::of(&conn)
+            .await
+            .unwrap()
+    };
+    let w = all.sql(&shape, &[]).unwrap();
+    let plan = plan_of(
+        &path,
+        &format!("SELECT COUNT(*) FROM runs WHERE {}", w.condition),
+    )
+    .await;
+    assert!(
+        !plan
+            .iter()
+            .any(|d| d.contains("LIST SUBQUERY") && d.contains("trigger"))
+            && !plan
+                .iter()
+                .any(|d| d.contains("idx_runs_trigger (triggered_by=?)")),
+        "{plan:?}"
+    );
+}
+
 /// #969: hiding the schedule's runs is an exclusion, so a run from before barca recorded
 /// what started it stays listed; and each filter is read from an index.
 #[tokio::test]

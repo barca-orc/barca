@@ -11,7 +11,7 @@ Options:
       --reconcile <RUN_ID|all>        After verifying a run stopped, record it as interrupted; refuses a proven live owner. `all`: every run still recorded as running whose owner is not seen alive
       --status <STATUS[,...]>         Only runs with one of these statuses (comma-separated): pending, running, success, skipped, failed, cancelled, interrupted; not_successful means failed, cancelled or interrupted
       --target <NAME>                 Only runs whose target or job is this node (a function name or node id); runs of every node (`all`) are left out
-      --triggered-by <TRIGGER[,...]>  Only runs started this way (comma-separated): manual, api, schedule, client
+      --triggered-by <TRIGGER[,...]>  Only runs started this way (comma-separated): manual, api, schedule, client, evaluation
       --not-triggered-by <T[,...]>    Without the runs started this way (comma-separated): schedule hides the cron ticks and keeps the runs that recorded no trigger
       --search <TEXT>                 Only runs whose run id, target or job contains this text, whatever its case
       --activity                      Instead of the runs: how many started in each of the last 24 hours (UTC), by status and by what started them, with each hour's median time and leading failure, counted over every recorded run; takes --status, --triggered-by, --not-triggered-by, --search

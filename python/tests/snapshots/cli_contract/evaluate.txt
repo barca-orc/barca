@@ -1,0 +1,11 @@
+# barca evaluate total pipeline.py --given numbers=[{"n": 4}]  (stdout, exit 0)
+elapsed_seconds : number
+run_id : string
+status : string
+steps_executed : integer
+targets : object
+targets.<name> : object
+targets.<name>.status : string
+values : object
+values.<name> : <user value>
+warnings : array

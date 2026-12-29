@@ -1,0 +1,26 @@
+Return what assets would be for values given in place of other assets (experimental)
+
+Usage: barca evaluate [OPTIONS] --given <NODE=VALUE> [ARGS]...
+
+Arguments:
+  [ARGS]...  Target asset(s), then optional files/directories; omit files to discover the project
+
+Options:
+      --given <NODE=VALUE>  Give NODE this value: @file (.json, .parquet, .csv) or inline JSON; repeatable
+      --json                Accepted for symmetry with the other commands: the output is always JSON
+      --pretty              Accepted for symmetry with the other commands: the output is always pretty-printed JSON (there is no table form)
+      --env <ENV>           Read the other inputs from this environment's results
+      --timeout <SECONDS>   Cancel the evaluation and fail (exit 3) after this many seconds (default: 60)
+      --queue <PLACE>       On a server, join its run queue `next` (default) or `first` (if the server allows it); `last` is refused [possible values: next, last, first]
+      --server [<URL>]      Use a server (URL or configured); get/run execute its deployed code
+      --local               Run on this machine; ignore a configured server and this project's barca serve
+  -h, --help                Show concise command help
+      --examples            Show all command examples without running anything
+
+Examples:
+  barca evaluate validated --given raw_form=@form.json           # what `validated` would be if `raw_form` were this file
+  barca evaluate validated risk_score --given raw_form=@form.json --given applicant=@applicant.json   # several targets and values, one evaluation
+  barca evaluate threshold_ok --given threshold=0.75             # an inline JSON value
+
+All examples: barca evaluate --examples
+More: barca docs evaluate

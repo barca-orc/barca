@@ -304,6 +304,7 @@ pub(crate) async fn perform(
             )
             .await
         }
+        Request::Evaluate(request) => super::evaluate(server, request, ctx).await,
         Request::Doctor(_)
         | Request::Plan(_)
         | Request::Graph(_)

@@ -1545,6 +1545,8 @@ async fn predict_step(
                 Some(
                     crate::cache::Held::Manual { .. }
                         | crate::cache::Held::Pinned
+                        | crate::cache::Held::Given
+                        | crate::cache::Held::Recorded
                         | crate::cache::Held::Paused
                 )
             ) {

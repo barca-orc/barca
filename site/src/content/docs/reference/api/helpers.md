@@ -320,6 +320,7 @@ installed through a runtime assignment is not seen. The signatures here are thos
 | `ParallelError` | What `parallel()` returns in place of a branch that raised. |
 | `BranchResultError` | Raised by `parallel()` when a branch returned a value that cannot be passed back to the caller. |
 | `get`, `run`, `plan`, `history`, `stats` | Python functions that start the `barca` binary and return parsed results. See [Scripts and AI Agents: Getting values, not pointers](/reference/agents/#getting-values-not-pointers). |
+| `evaluate()` | Experimental. `barca.evaluate("validated", given={"raw_form": form})` returns what `validated` would be if `raw_form` had that value, computing only the assets that read it and recording nothing in the project; a list of targets returns a dict. `server=`, `queue=` and `timeout=` as the command's flags. See [barca evaluate](/reference/cli/evaluate/#in-python). |
 | `BarcaError` | Raised by those functions; carries `kind`, `code`, `remediation`, and for a failed step `node`, `traceback`, `artifact_dir`, `phase`. |
 | `Client`, `Run` | HTTP client for `barca serve`. See [Server API](/reference/server-api/#python-client). |
 | `sql()` | Query cached results with DuckDB from Python, as `barca sql` does. See [SQL](/reference/cli/sql/). |

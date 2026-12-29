@@ -27,7 +27,26 @@ pub const NOT_SUCCESSFUL: &str = "not_successful";
 pub(crate) const NOT_SUCCESSFUL_STATUSES: &[&str] = &["failed", "cancelled", "interrupted"];
 
 /// The values of `--triggered-by`.
-pub(crate) const TRIGGERS: &[&str] = &["manual", "api", "schedule", "client"];
+pub(crate) const TRIGGERS: &[&str] = &["manual", "api", "schedule", "client", "evaluation"];
+
+/// Whether a filter with these `--triggered-by` and `--not-triggered-by` keeps a run started
+/// by `trigger`. A run an evaluation started (`POST /evaluate`) is kept only when
+/// `--triggered-by` names `evaluation`: a list, its count and the activity leave such runs
+/// out otherwise, so they agree.
+pub(crate) fn keeps_trigger(
+    triggered_by: &[TriggeredBy],
+    not_triggered_by: &[TriggeredBy],
+    trigger: Option<TriggeredBy>,
+) -> bool {
+    if trigger == Some(TriggeredBy::Evaluation) && !triggered_by.contains(&TriggeredBy::Evaluation)
+    {
+        return false;
+    }
+    if !triggered_by.is_empty() && !trigger.is_some_and(|t| triggered_by.contains(&t)) {
+        return false;
+    }
+    !trigger.is_some_and(|t| not_triggered_by.contains(&t))
+}
 
 /// The filter flags as text: the flags of `barca history`, or the query parameters of
 /// `GET /history` and `GET /runs`.
@@ -42,7 +61,8 @@ pub struct HistoryFlags<'a> {
     pub search: Option<&'a str>,
 }
 
-/// Which runs `barca history` lists. Empty: every run.
+/// Which runs `barca history` lists. Empty: every run but the evaluations
+/// ([`keeps_trigger`]); [`Self::is_empty`] and [`Self::query_pairs`] say only what was asked.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HistoryFilter {
     /// Any of these statuses.
@@ -176,12 +196,7 @@ impl HistoryFilter {
         if !self.statuses.is_empty() && !self.statuses.iter().any(|s| s == status) {
             return false;
         }
-        if !self.triggered_by.is_empty()
-            && !triggered_by.is_some_and(|t| self.triggered_by.contains(&t))
-        {
-            return false;
-        }
-        if triggered_by.is_some_and(|t| self.not_triggered_by.contains(&t)) {
+        if !keeps_trigger(&self.triggered_by, &self.not_triggered_by, triggered_by) {
             return false;
         }
         if self.since.is_some() || self.until.is_some() {
@@ -210,17 +225,7 @@ impl HistoryFilter {
         if !self.statuses.is_empty() && !self.statuses.contains(&run.status) {
             return false;
         }
-        if !self.triggered_by.is_empty()
-            && !run
-                .triggered_by
-                .is_some_and(|t| self.triggered_by.contains(&t))
-        {
-            return false;
-        }
-        if run
-            .triggered_by
-            .is_some_and(|t| self.not_triggered_by.contains(&t))
-        {
+        if !keeps_trigger(&self.triggered_by, &self.not_triggered_by, run.triggered_by) {
             return false;
         }
         if !self.names(run) {
@@ -597,5 +602,49 @@ mod tests {
                 ("since", "24h".to_string()),
             ]
         );
+    }
+
+    /// A run an evaluation started is in no list, count or window unless `--triggered-by`
+    /// names it; the filter still reads as empty, and sends nothing it was not asked.
+    #[test]
+    fn evaluations_are_left_out_unless_the_triggers_name_them() {
+        let mut evaluation = run("success", Some("p.py:a"), None, "2026-10-22 08:00:00");
+        evaluation.triggered_by = Some(TriggeredBy::Evaluation);
+        let scheduled = run("success", Some("p.py:a"), None, "2026-10-22 08:00:00");
+        let all = HistoryFilter::default();
+        assert!(all.is_empty() && all.query_pairs().is_empty());
+        assert!(!all.matches(&evaluation) && all.matches(&scheduled));
+        assert!(!all.keeps_unrecorded(
+            "running",
+            Some(TriggeredBy::Evaluation),
+            "2026-10-22 08:00:00",
+            &[]
+        ));
+        for narrowed in [
+            filter(Some("success"), None, None, None),
+            filter(None, Some("a"), None, None),
+            filter(None, None, Some("api,schedule"), None),
+            flags(HistoryFlags {
+                not_triggered_by: Some("schedule"),
+                ..Default::default()
+            }),
+        ] {
+            assert!(!narrowed.matches(&evaluation), "{narrowed:?}");
+        }
+        let asked = filter(None, None, Some("evaluation"), None);
+        assert!(asked.matches(&evaluation) && !asked.matches(&scheduled));
+        assert!(asked.keeps_unrecorded(
+            "pending",
+            Some(TriggeredBy::Evaluation),
+            "2026-10-22 08:00:00",
+            &[]
+        ));
+        assert_eq!(
+            asked.query_pairs(),
+            vec![("triggered_by", "evaluation".to_string())]
+        );
+        assert_eq!(asked.run_filter().triggers, [TriggeredBy::Evaluation]);
+        let both = filter(None, None, Some("schedule,evaluation"), None);
+        assert!(both.matches(&evaluation) && both.matches(&scheduled));
     }
 }

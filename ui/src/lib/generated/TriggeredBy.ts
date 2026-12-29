@@ -3,4 +3,4 @@
 /**
  * What started a run.
  */
-export type TriggeredBy = "schedule" | "api" | "client" | "manual";
+export type TriggeredBy = "schedule" | "api" | "client" | "manual" | "evaluation";

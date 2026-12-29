@@ -56,6 +56,7 @@ barca get total pipeline.py      # second time: everything is a cache hit
 | `barca pin [target] [--previous \| --run-hash H \| --versions]` / `barca unpin target` | Hold an asset at an earlier materialization: every run reads it and none recomputes it until unpinned (`barca docs pins`). |
 | `barca doctor [files...]` | Check project, Python, cache, metadata and stores without running steps (`barca docs doctor`). |
 | `barca graph SOURCE TARGET...` | Plan or run a local JSON graph document (experimental). See `barca docs graph`. |
+| `barca evaluate target... --given NODE=VALUE` | What the targets would be if NODE had VALUE: the assets that read it are computed, every other input is read as recorded, and nothing is recorded in the project (experimental). See `barca docs evaluate`. |
 | `barca plan [files...]` | Emit the tiered execution plan as JSON. |
 | `barca gc [--dry-run] [--max-size SIZE]` | Evict cached results to keep `.barca/` under `[cache] max_size` (default 10% of the filesystem; barca also does this after every `get` and `run`) (`barca docs disk`). |
 | `barca state backups` / `barca state restore` | List the metadata backups, or put one back in place of the local database (`barca docs backup`). |
@@ -98,6 +99,8 @@ Getting work done:
 - `barca docs status` — one view of cache state, last run and artifact shape per node
 - `barca docs status-fields` — each node's fields in `barca status`, its JSON document, limits and disk usage
 - `barca docs logs` — a run's recorded step output (stdout, stderr, tracebacks), following a live run
+- `barca docs evaluate` — what assets would be for values given in place of other assets,
+  without recording anything in the project (experimental)
 - `barca docs sql` — query cached results with DuckDB while debugging, without writing a step
 - `barca docs doctor` — prerequisite checks without running steps, and a copyable local-only debugging profile
 - `barca docs groups` — organizational groups and nesting in the UI and CLI

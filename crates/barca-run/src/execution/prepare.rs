@@ -115,7 +115,10 @@ pub(super) async fn prepare_run(
     // point every reader of a node's sinks sees the paths this run writes.
     // A directory the run cannot redirect under is a usage error here, before any step.
     request.cfg.sinks.check(&dag, &request.cfg.project_root)?;
-    if let Some(line) = request.cfg.sinks.run_line(request.cfg.sinks_source, &dag) {
+    // Not said of an evaluation: its sinks are off by what it is, not by a setting.
+    if !request.options.is_evaluation()
+        && let Some(line) = request.cfg.sinks.run_line(request.cfg.sinks_source, &dag)
+    {
         barca_model::run_line!(Always, "{line}");
     }
     let dag = match request.cfg.sinks.applied(&dag) {
@@ -144,6 +147,7 @@ pub(super) async fn prepare_run(
         policy,
         &request.rules,
         file_args,
+        &request.options.given,
     )
     .await?;
     let cone: Option<Vec<String>> = cone.map(|c| c.into_iter().map(str::to_string).collect());

@@ -1398,3 +1398,96 @@ def test_sql_topic_health_queries(binary, topics, tmp_path):
     # A server that only reads answers the same from the same records (`POST /sql/query`).
     with Serve(tmp_path, "--read-only") as server:
         check("--server", server.url)
+
+
+def test_evaluate_topic_example(binary, topics, tmp_path):
+    """`barca docs evaluate`: the example, on this machine, from Python and over HTTP."""
+    import sys
+
+    from .served import Serve
+
+    topic = topics["evaluate"]
+    write_example(topics, "evaluate", tmp_path)
+    form = {"email": "eve@spam.example", "age": 17}
+    (tmp_path / "form.json").write_text(json.dumps(form))
+    shown, request = (json.loads(block) for block in blocks(topic, "json"))
+    evaluate = ("evaluate", "validated", "risk_score", "pipeline.py", "--given")
+
+    # Before the pipeline ran: an input outside the slice has no recorded result.
+    refused = barca(binary, tmp_path, *evaluate, "raw_form=@form.json")
+    assert refused.returncode == 2 and refused.stdout == "", refused
+    assert "Compute it first: barca get blocked_domains" in refused.stderr
+    assert not (tmp_path / ".barca" / "evaluate").exists()
+
+    first = result(barca(binary, tmp_path, "get", "risk_score", "pipeline.py", "--json"))
+    assert first["steps_executed"] == 4
+
+    answer = result(barca(binary, tmp_path, *evaluate, "raw_form=@form.json"))
+    kept = ("status", "steps_executed", "values", "targets", "warnings")
+    assert {k: answer[k] for k in kept} == {k: shown[k] for k in kept}
+    assert list(answer) == list(shown), "the keys, in the order the topic prints them"
+    assert list(answer["values"]) == ["validated", "risk_score"]
+    again = result(barca(binary, tmp_path, *evaluate, "raw_form=@form.json"))
+    assert again["steps_executed"] == 0 and again["values"] == answer["values"]
+
+    # The project is as the `get` left it: its own value, and no run of the evaluations.
+    own = barca(binary, tmp_path, "get", "validated", "pipeline.py", "-o", "value")
+    assert json.loads(own.stdout) == {"ok": True, "errors": []}
+    history = result(barca(binary, tmp_path, "history", "--json"))
+    assert {run["command"] for run in history["runs"]} == {"get"}
+    asked = result(barca(binary, tmp_path, "history", "--triggered-by", "evaluation", "--json"))
+    assert asked["runs"] == []
+    assert sorted(p.name[0] for p in (tmp_path / ".barca" / "evaluate").iterdir()) == ["g"]
+
+    # An inline value, as "Values" writes it.
+    inline = result(
+        barca(binary, tmp_path, *evaluate, 'raw_form={"email": "ada@example.com", "age": 36}')
+    )
+    assert inline["values"] == {"validated": {"ok": True, "errors": []}, "risk_score": 0.1}
+
+    # "In Python".
+    code = blocks(topic, "python")[1] + (
+        '\nimport json\nprint(json.dumps([barca.evaluate("validated", "pipeline.py", '
+        'given={"raw_form": form}), out]))\n'
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
+    one, several = json.loads(done.stdout.splitlines()[-1])
+    assert one == {"ok": False, "errors": ["email", "age"]}
+    assert several == {"validated": one, "risk_score": 0.9}
+
+    # "On a server" and "Over HTTP": the setting, the request and its answers.
+    (tmp_path / "barca.toml").write_text(blocks(topic, "toml")[0])
+    with Serve(tmp_path, "--no-schedule") as server:
+        assert server.get("/health")["capabilities"]["evaluate"] is True
+        status, body = server.request("POST", "/evaluate", request)
+        assert status == 200 and body["status"] == "success", body
+        assert body["values"] == shown["values"] and list(body) == list(shown)
+        # Not listed under `[server] given`.
+        unlisted = {"targets": ["validated"], "given": {"blocked_domains": []}}
+        status, body = server.request("POST", "/evaluate", unlisted)
+        assert status == 403 and "[server] given" in body["error"], body
+        # A failed step is still 200.
+        failing = {"targets": ["validated", "risk_score"], "given": {"raw_form": [1]}}
+        status, body = server.request("POST", "/evaluate", failing)
+        assert status == 200 and body["status"] == "failed" and body["values"] == {}, body
+        assert {t["failed_node"] for t in body["targets"].values()} == {"pipeline.py:validated"}
+        # Without waiting: 202 and the run.
+        status, body = server.request("POST", "/evaluate", {**request, "wait": False})
+        assert status == 202 and set(body) == {
+            "run_id",
+            "status",
+            "position",
+            "queue",
+            "waiting_for",
+        }, body
+        done = server.finished(body["run_id"])
+        assert done["run"]["command"] == "evaluate"
+        assert done["run"]["triggered_by"] == "evaluation"
+        assert done["run"]["outcome"]["values"] == shown["values"]
+        # Left out of the lists unless asked.
+        assert {run["command"] for run in server.get("/history")["runs"]} == {"get"}
+        listed = server.get("/history?triggered_by=evaluation")["runs"]
+        assert len(listed) == 3 and {run["command"] for run in listed} == {"evaluate"}

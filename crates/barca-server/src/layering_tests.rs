@@ -88,6 +88,7 @@ const LAYERS: &[(Layer, &[&str])] = &[
         &[
             "asset_pauses",
             "dynamic",
+            "evaluate",
             "assets",
             "fallback",
             "gc",

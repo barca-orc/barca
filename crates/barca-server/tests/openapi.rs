@@ -2338,6 +2338,86 @@ async fn gc_matches_contract_and_a_read_only_server_refuses_it() {
     assert!(refused["error"].as_str().unwrap().contains("read-only"));
 }
 
+/// `POST /evaluate` (experimental): each refusal that needs no project is the contract's, in
+/// the order the contract gives, and a request body the contract accepts is the one read.
+#[tokio::test]
+async fn evaluate_refusals_match_the_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = app(config(dir.path(), false));
+    let good = json!({"targets": ["first"], "given": {"first": 1}, "timeout_seconds": 5});
+    validate(
+        &contract()["paths"]["/evaluate"]["post"]["requestBody"]["content"]["application/json"]["schema"],
+        &good,
+    );
+    for (body, says) in [
+        (json!({"targets": ["first"]}), "given"),
+        (json!({"targets": [], "given": {"first": 1}}), "target"),
+        (json!({"targets": ["first"], "given": {}}), "given"),
+        (
+            json!({"targets": ["first"], "given": {"first": 1}, "extra": 1}),
+            "extra",
+        ),
+        (
+            json!({"targets": ["first"], "given": {"first": 1}, "queue": "last"}),
+            "last",
+        ),
+        (
+            json!({"targets": ["first"], "given": {"first": 1}, "timeout_seconds": 0}),
+            "timeout_seconds",
+        ),
+    ] {
+        let (status, refused) =
+            checked_json(&router, "POST", "/evaluate", "/evaluate", body.clone()).await;
+        assert_eq!(status, 400, "{body}: {refused}");
+        assert_eq!(refused["kind"], "usage", "{refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains(says),
+            "{body}: {refused}"
+        );
+    }
+    // Nothing may be given until `[server] given` lists it.
+    let (status, refused) =
+        checked_json(&router, "POST", "/evaluate", "/evaluate", good.clone()).await;
+    assert_eq!(status, 403, "{refused}");
+    let error = refused["error"].as_str().unwrap();
+    assert!(
+        error.contains("first") && error.contains("[server] given"),
+        "{refused}"
+    );
+    // Queue first is refused before the given nodes are looked at.
+    let mut first = good.clone();
+    first["queue"] = json!("first");
+    let (status, refused) = checked_json(&router, "POST", "/evaluate", "/evaluate", first).await;
+    assert_eq!(status, 403, "{refused}");
+    assert!(
+        refused["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("queue_first"),
+        "{refused}"
+    );
+    checked(&router, "GET", "/evaluate", "/evaluate", 405).await;
+
+    let read_only = app(config(dir.path(), true));
+    let (status, refused) = checked_json(&read_only, "POST", "/evaluate", "/evaluate", good).await;
+    assert_eq!(status, 403, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("read-only"));
+    // Before the body is read: a body that is not the request is refused for the server it
+    // was sent to, not for what it holds.
+    let (status, refused) = checked_json(
+        &read_only,
+        "POST",
+        "/evaluate",
+        "/evaluate",
+        json!({"targets": []}),
+    )
+    .await;
+    assert_eq!(status, 403, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("read-only"));
+    let health = checked(&router, "GET", "/health", "/health", 200).await;
+    assert_eq!(health["capabilities"]["evaluate"], true);
+}
+
 /// `request_json`, with the status and body checked against the contract's operation.
 async fn checked_json(
     router: &Router,

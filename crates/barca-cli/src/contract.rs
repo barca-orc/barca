@@ -54,6 +54,10 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
         "local graph document syntax and execution capabilities may evolve",
     ),
     (
+        "evaluate",
+        "new (#1434): the command, its flags, its JSON, the scratch directory, `POST /evaluate` and `[server] given` may change after field use",
+    ),
+    (
         "get --poll-sensors",
         "new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use",
     ),
