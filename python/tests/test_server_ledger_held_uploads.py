@@ -797,8 +797,11 @@ def test_the_run_uploads_first_a_step_it_computed_that_another_command_waits_for
     assert (x_code, y_code) == (0, 0), x.stderr + y.stderr
     assert "waiting for pending uploads" in y.stderr, y.stderr
     assert "no longer waiting for" not in y.stderr, y.stderr
-    # 64 small uploads go at once, each 2 s: the backlog alone is 10 s of uploads.
-    assert left > BACKLOG // 2, f"X uploaded `late` with {left} of its uploads left"
+    # 64 small uploads go at once, each 2 s: the backlog alone is 10 s of uploads. Without
+    # the fix `late` goes in the last wave, with fewer than 64 left; a quiet machine sends it
+    # with more than half the backlog left, a 4-CPU runner beside a shard's other workers
+    # with 128 (the v0.65.0 release PR's merge group).
+    assert left >= 64, f"X uploaded `late` with {left} of its uploads left"
     assert computed(json.loads(y_out)) == {"pipeline.py:late"}, y.stderr
     assert pending_count(team.a) == 0
     assert unsynced(team.a) == []
