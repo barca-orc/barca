@@ -238,6 +238,13 @@ def test_ctrl_c_while_several_processes_upload_keeps_what_was_not_confirmed_pend
         # Every process has uploads waiting in the store: the helper and its two lanes.
         wait_until(lambda: stub.stats()["held"] > 64, "uploads held in the store", timeout=SERVE)
         wait_until(lambda: len(project.helpers()) == 3, "the helper's three processes")
+        # Every step finished before the Ctrl-C: on a 4-CPU runner it came with 1,269 and
+        # 1,444 of the 1,500 done, and the steps it cut short are not this test's.
+        wait_until(
+            lambda: (project.recorded(), project.pending()) == (KEYS, KEYS),
+            "the steps to be recorded behind their pending uploads",
+            timeout=SERVE,
+        )
         helpers = project.helpers()
         run.send_signal(signal.SIGINT)
         out, err = run.communicate(timeout=SERVE)
