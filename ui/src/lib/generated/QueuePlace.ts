@@ -4,4 +4,4 @@
  * Where a requested run joins a server's run queue (`queue` of `POST /runs`, `--queue`).
  * Experimental.
  */
-export type QueuePlace = "next" | "last";
+export type QueuePlace = "next" | "last" | "first";

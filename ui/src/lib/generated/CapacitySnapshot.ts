@@ -24,9 +24,15 @@ admission: string,
  */
 scheduled_max_wait_seconds: number | null,
 /**
- * The weight the steps running now (or being leased) take, all runs together.
+ * The weight the steps running now (or being leased) take, all runs together. It can
+ * exceed `total` by up to `first_headroom`, and after a `parallel()` step resumes.
  */
 in_use: number,
+/**
+ * The weight the steps of runs queued first may take above `total` (`[server]
+ * first_headroom`, #1434); 0 when they may take none. Experimental.
+ */
+first_headroom: number,
 /**
  * The memory budget every run shares (`[server] memory_budget`), in bytes (#1152). The
  * memory fields are absent without one: the view is what it was before memory counted.

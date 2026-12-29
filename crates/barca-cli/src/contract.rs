@@ -175,11 +175,11 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     ),
     (
         "get --queue",
-        "new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use",
+        "new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use; `first` (#1434), the setting that allows it and its headroom are newer still",
     ),
     (
         "run --queue",
-        "new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use",
+        "new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use; `first` (#1434), the setting that allows it and its headroom are newer still",
     ),
     (
         "get --sinks",

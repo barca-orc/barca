@@ -98,6 +98,7 @@ async fn create_run(
         return dry_run(&state, &request, &files).await;
     }
     refuse_if_read_only(&state.config)?;
+    crate::guards::refuse_queue_place(&state.config, request.queue)?;
     let verb = request.command.as_str();
     let mut nodes = Vec::new();
     for target in &request.targets {
@@ -276,15 +277,11 @@ pub async fn replay_run(
         },
         ReplayCache::Original => CachePolicy::CacheAware,
     };
-    let queue = match scope.queue.as_str() {
-        "next" => barca_service::outcome::QueuePlace::Next,
-        "last" => barca_service::outcome::QueuePlace::Last,
-        other => {
-            return Err(ApiError::Conflict(format!(
-                "cannot replay queue placement '{other}'"
-            )));
-        }
-    };
+    let queue = barca_service::outcome::QueuePlace::parse(&scope.queue).ok_or_else(|| {
+        ApiError::Conflict(format!("cannot replay queue placement '{}'", scope.queue))
+    })?;
+    // The recorded place is kept, `first` included, when this server still gives it.
+    crate::guards::refuse_queue_place(&state.config, queue)?;
     let admitted = super::admit(
         &state,
         RunSpec {

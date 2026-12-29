@@ -14,6 +14,7 @@ weight: number, waiting_seconds: number,
 /**
  * Whether its run was requested or scheduled: under `requested_first`, a requested run's
  * step goes ahead of a scheduled run's that has not waited `scheduled_max_wait_seconds`.
+ * `first` for a run asked to queue first: its step is ahead of every other.
  */
 origin: Origin,
 /**

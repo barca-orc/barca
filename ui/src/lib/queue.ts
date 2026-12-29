@@ -57,12 +57,16 @@ export function sharedCapacityLabel(capacity: CapacitySnapshot | null | undefine
 
 /**
  * How the shared capacity orders the steps that wait (`[server] admission`), for the capacity's
- * tooltip: `requested runs first; a scheduled step waits at most 120s`.
+ * tooltip: `requested runs first; a scheduled step waits at most 120s`. With a headroom
+ * (`[server] first_headroom`) it says why the weight in use can be above the capacity.
  */
 export function admissionLabel(capacity: CapacitySnapshot): string {
-  return capacity.admission === 'first_come'
+  const order = capacity.admission === 'first_come'
     ? 'first come, first served'
     : `requested runs first; a scheduled step waits at most ${capacity.scheduled_max_wait_seconds ?? '?'}s`
+  // An older server sends no headroom: `undefined > 0` is false.
+  const headroom = capacity.first_headroom
+  return headroom > 0 ? `${order}; steps of runs queued first may take ${headroom} above it` : order
 }
 
 /** One step waiting for the shared capacity, in admission order. */

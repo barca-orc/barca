@@ -334,6 +334,22 @@ pub fn observe(
     }
 }
 
+impl RecordedRun {
+    /// Where a waiting run stands in the order the server starts them (the smallest first,
+    /// runs of one rank in the order accepted): 0 for a run asked to queue first, 1 for the
+    /// other runs someone asked for, 2 for scheduled runs and the runs asked to queue last.
+    /// The same ranks as `barca_service::outcome::QueuePlace::rank`.
+    pub fn start_rank(&self) -> u8 {
+        if self.queue_first {
+            0
+        } else if self.schedule.is_some() || self.queue_last {
+            2
+        } else {
+            1
+        }
+    }
+}
+
 /// A run the serving server's queue records (`run_queue`): accepted and not finished.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordedRun {
@@ -347,6 +363,8 @@ pub struct RecordedRun {
     /// The request asked to queue last (`queue` of the server's description): it starts with
     /// the scheduled runs, in the order they were accepted, not ahead of them.
     pub queue_last: bool,
+    /// The request asked to queue first: it starts ahead of every other waiting run.
+    pub queue_first: bool,
     /// Its resolved target node ids; empty for a run of everything.
     pub targets: Vec<String>,
     /// It started executing (`run_queue` state `running` or `draining`).
@@ -390,6 +408,7 @@ pub async fn recorded_runs(db_path: &str) -> Result<Vec<RecordedRun>, BarcaError
             schedule: spec["trigger"]["schedule_id"].as_str().map(str::to_string),
             triggered_by: serde_json::from_value(spec["trigger"]["triggered_by"].clone()).ok(),
             queue_last: spec["queue"].as_str() == Some("last"),
+            queue_first: spec["queue"].as_str() == Some("first"),
             targets: spec["nodes"]
                 .as_array()
                 .map(|nodes| {
@@ -536,13 +555,8 @@ pub fn recorded_timing(
     if gone {
         return out;
     }
-    // The order they start in: runs someone asked for first, then scheduled runs and the
-    // runs asked to queue last.
-    let behind = |r: &&RecordedRun| r.schedule.is_some() || r.queue_last;
-    let waiting = runs
-        .iter()
-        .filter(|r| !r.started && !behind(r))
-        .chain(runs.iter().filter(|r| !r.started && behind(r)));
+    let mut waiting: Vec<&RecordedRun> = runs.iter().filter(|r| !r.started).collect();
+    waiting.sort_by_key(|r| r.start_rank());
     let queue: Vec<QueueRun> = runs
         .iter()
         .filter(|r| r.started)
@@ -799,5 +813,74 @@ def unclaimed(): return 1
         let scheduler = recorded.scheduler.unwrap();
         assert_eq!(scheduler.stopped_at, Some(130));
         assert_eq!(scheduler.schedules, vec!["p.py:a".to_string()]);
+    }
+
+    /// The recorded queue starts runs in the server's order (#1434): the runs queued first,
+    /// then the other requests, then scheduled runs and the runs queued last.
+    #[test]
+    fn waiting_runs_are_timed_in_the_order_the_server_starts_them() {
+        let run = |id: &str, schedule: Option<&str>, place: &str| RecordedRun {
+            run_id: id.into(),
+            command: "get".into(),
+            refreshes: false,
+            schedule: schedule.map(str::to_string),
+            triggered_by: None,
+            queue_last: place == "last",
+            queue_first: place == "first",
+            targets: Vec::new(),
+            started: false,
+            queued_at: Some(100),
+            started_at: None,
+            last_step: None,
+        };
+        let runs = [
+            run("tick", Some("p.py:a"), "next"),
+            run("last", None, "last"),
+            run("asked", None, "next"),
+            run("first", None, "first"),
+        ];
+        assert_eq!(
+            runs.iter().map(RecordedRun::start_rank).collect::<Vec<_>>(),
+            [2, 2, 1, 0]
+        );
+        // One slot held by a run, every run typically 10 seconds: the waiting runs start
+        // one after the other in that order.
+        let mut started = run("running", None, "next");
+        started.started = true;
+        started.started_at = Some(195);
+        let recorded = Recorded {
+            serving: Some(ServingRecord {
+                started_at: 0,
+                stopped_at: None,
+                max_runs: 1,
+                workers: 0,
+            }),
+            ..Default::default()
+        };
+        let ticks: HashMap<String, crate::schedule_standing::Ticks> = [(
+            "p.py:a".to_string(),
+            crate::schedule_standing::Ticks {
+                run_seconds: vec![10.0],
+                ..Default::default()
+            },
+        )]
+        .into();
+        let all: Vec<RecordedRun> = std::iter::once(started).chain(runs).collect();
+        let timing = recorded_timing(
+            &all,
+            &ticks,
+            &recorded,
+            false,
+            false,
+            &barca_model::dag::Dag::from_parts(Default::default()).unwrap(),
+            200,
+        );
+        let at = |id: &str| timing.starts[id];
+        assert_eq!(
+            [at("first"), at("asked"), at("tick"), at("last")],
+            [205, 215, 225, 235],
+            "{:?}",
+            timing.starts
+        );
     }
 }
