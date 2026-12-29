@@ -69,7 +69,8 @@ What that means for `get` and `run`:
   the server has not loaded, pass `--local`.
 - Work requiring execution waits for a run slot (`barca queue`), and Ctrl-C cancels it on the
   server. Like every requested run it starts ahead of the scheduled runs that wait; `--queue
-  last` puts it behind them instead (`barca docs serve-ops`, "Queue a run last").
+  last` puts it behind them instead, and `--queue first` ahead of every waiting run where the
+  server allows it (`barca docs serve-ops`, "Queue a run last", "Queue a run first").
 - `-o url` is not available on a server yet; pass `--local` for it.
 - A command a step starts (`barca.get(...)` inside a task) does not go to the server: it runs
   in the step's own process, as it did before the socket, so it never waits for a run slot its
@@ -566,8 +567,10 @@ Your edits run only on this machine (leave out `--server`), or after you deploy 
 
 `--queue last` (experimental) joins the server's run queue behind every waiting run, scheduled
 ones included, instead of ahead of the scheduled ones: `barca get sales --server --queue last`
-(`barca docs serve-ops`, "Queue a run last"). It is a usage error on a command that runs on
-this machine.
+(`barca docs serve-ops`, "Queue a run last"). `--queue first` (experimental) asks for the front
+instead, ahead of every waiting run, on a server whose barca.toml sets `[server] queue_first =
+true`; any other server refuses it (`403`, exit 2) (`barca docs serve-ops`, "Queue a run
+first"). Either is a usage error on a command that runs on this machine.
 
 ### What prints
 

@@ -361,7 +361,7 @@ no external format, and executing a plan built elsewhere stays undecided.
 **A command beside a server (2026-11-19, 0.46.0).** In a project a `barca serve` is running in,
 commands go to that server over `.barca/serve.sock`: reads are answered by it, `get` and `run`
 join its queue ahead of scheduled work, in the order asked (`--queue last` waits behind
-scheduled work too), and `--local` runs in the command's own process. The project's own server
+scheduled work too; `--queue first`, where the server allows it, goes ahead of every waiting run), and `--local` runs in the command's own process. The project's own server
 wins over a configured remote one. The socket needs no token: it is owner-only, and whoever can
 open it can write the database.
 

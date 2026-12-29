@@ -73,11 +73,12 @@ Options:
           Run a target even though it is paused (experimental)
 
       --queue <PLACE>
-          On a server, join its run queue `next` (default) or `last`, behind scheduled runs (experimental)
+          On a server, join its run queue `next` (default), `last` (behind scheduled runs) or `first` (ahead of all, if the server allows it) (experimental)
 
           Possible values:
-          - next: Ahead of waiting scheduled runs, behind earlier requests (the default)
-          - last: Behind every waiting run, scheduled ones included
+          - next:  Ahead of waiting scheduled runs, behind earlier requests (the default)
+          - last:  Behind every waiting run, scheduled ones included
+          - first: Ahead of every waiting run, where the server allows it (`[server] queue_first`)
 
       --server [<URL>]
           Use a server (URL or configured); get/run execute its deployed code
@@ -149,6 +150,7 @@ Examples:
   barca get pipeline.py --sinks local:out/experiment   # every @sink is written under out/experiment/ instead of its declared path
   BARCA_SINKS=local:out/experiment barca get pipeline.py   # the same from the environment; the flag wins
   barca get sales --server --queue last --refresh-all   # a backfill that waits its turn behind the server's scheduled runs (barca docs serve-ops)
+  barca get validated --server --queue first            # ahead of every waiting run; the server needs [server] queue_first = true (barca docs serve-ops)
   barca get --examples                     # the complete example collection; runs nothing
 
 More: barca docs cache, barca docs partitions, barca docs types, barca docs sinks, barca docs agents
