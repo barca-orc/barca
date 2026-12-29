@@ -150,7 +150,8 @@ impl Queue {
 
 // ─── what is recorded ───────────────────────────────────────────────────────
 
-/// A run as `run_queue.spec` keeps it: everything [`RunSpec`] holds.
+/// A run as `run_queue.spec` keeps it: everything [`RunSpec`] holds, but the given values of
+/// an evaluation (`RunSpec::evaluation`), which stay in this server's memory.
 #[derive(Debug, Serialize, Deserialize)]
 struct Stored {
     command: RunCommand,
@@ -290,6 +291,8 @@ pub(crate) fn load(text: &str) -> Result<(RunSpec, f64), String> {
         kill_requeues: stored.kill_requeues,
         queue: stored.queue,
         graphs: stored.graphs,
+        // Never recorded: an evaluation read back is one that cannot be started.
+        evaluation: None,
     };
     Ok((spec, stored.accepted_at))
 }

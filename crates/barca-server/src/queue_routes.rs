@@ -410,6 +410,7 @@ mod tests {
             batch: vec!["all".into()],
             rules: barca_service::freshness::RunRules::tick("p.py:report"),
             graphs: BTreeMap::from([("sales".to_string(), "0".repeat(64))]),
+            evaluation: None,
             timeout: None,
             kill_requeues: 0,
             queue: Default::default(),

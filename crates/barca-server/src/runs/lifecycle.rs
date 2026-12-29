@@ -2,7 +2,7 @@
 //! back in the queue when a stopping server interrupted it ([`requeue`]), recording how it
 //! ended ([`finish`], [`persist_outcome`]) and dropping finished runs from memory.
 
-use super::{RunSpec, context, run_files, run_timeout};
+use super::{RunSpec, context_of, run_files, run_timeout};
 use crate::error::ApiError;
 use crate::replay::RunChannel;
 use crate::run_model::{RunState, RunStatus};
@@ -132,9 +132,12 @@ async fn execute(
     channel: RunChannel,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
+    if spec.is_evaluation() {
+        return evaluate(state, run_id, spec, cancel, channel, permit).await;
+    }
     // The run holds one run slot (`--max-runs`) until it ends. Runs execute in parallel; the
     // shared metadata.db is kept safe by barca-service's process-wide DB lock.
-    let ctx = context(spec.command, &spec.files);
+    let ctx = context_of(&spec);
 
     if cancel.is_cancelled() {
         // Cancelled as it was leaving the queue: never started, nothing to clean up.
@@ -191,32 +194,7 @@ async fn execute(
             state.config.resolved.sinks_unchanged()?;
             // A request that names files reads only those, as `barca get x a.py` does.
             let files = run_files(&state, &spec.files);
-            let dag = if !spec.graphs.is_empty() || !state.reads.sources.active()?.is_empty() {
-                state
-                    .reads
-                    .sources
-                    .dag_with(
-                        files,
-                        &spec.graphs,
-                        barca_service::process::Until::cancelled(&cancel),
-                    )
-                    .await?
-            } else if spec.files.is_empty() {
-                state
-                    .reads
-                    .sources
-                    .current_dag_until(barca_service::process::Until::cancelled(&cancel))
-                    .await?
-            } else {
-                std::sync::Arc::new(
-                    barca_service::load::build_dag_until(
-                        files,
-                        &state.config.python,
-                        barca_service::process::Until::cancelled(&cancel),
-                    )
-                    .await?,
-                )
-            };
+            let dag = run_dag(&state, &spec, &cancel).await?;
             serve_run(ServedRun {
                 dag,
                 cfg: &state.config.resolved,
@@ -413,6 +391,225 @@ async fn execute(
     crate::runs::dispatch(&state);
 }
 
+/// The graph a run that left the queue executes: the deployed files (or the ones its request
+/// named), with the submitted graphs in force when it was accepted.
+async fn run_dag(
+    state: &AppState,
+    spec: &RunSpec,
+    cancel: &barca_service::CancellationToken,
+) -> Result<std::sync::Arc<barca_service::dag::Dag>, BarcaError> {
+    let files = run_files(state, &spec.files);
+    let until = barca_service::process::Until::cancelled(cancel);
+    if !spec.graphs.is_empty() || !state.reads.sources.active()?.is_empty() {
+        state
+            .reads
+            .sources
+            .dag_with(files, &spec.graphs, until)
+            .await
+    } else if spec.files.is_empty() {
+        state.reads.sources.current_dag_until(until).await
+    } else {
+        Ok(std::sync::Arc::new(
+            barca_service::load::build_dag_until(files, &state.config.python, until).await?,
+        ))
+    }
+}
+
+/// Execute an evaluation (`POST /evaluate`) the queue let start: the service operation, in
+/// its scratch state, with the given values this server holds in memory. It holds a run slot
+/// and waits for the shared capacity like any run; it shares no step with another run, and
+/// is never put back in the queue: stopped by the server, it ends `cancelled`.
+async fn evaluate(
+    state: AppState,
+    run_id: String,
+    spec: RunSpec,
+    cancel: barca_service::CancellationToken,
+    channel: RunChannel,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let ctx = context_of(&spec);
+    let ended = |outcome: Outcome| {
+        let (state, run_id, spec, channel) = (&state, &run_id, &spec, &channel);
+        async move {
+            let timed_out = spec
+                .evaluation
+                .as_ref()
+                .is_some_and(|e| e.timed_out.load(std::sync::atomic::Ordering::SeqCst));
+            finish(
+                state, run_id, spec, channel, None, outcome, false, timed_out,
+            )
+            .await;
+        }
+    };
+    let Some(evaluating) = spec.evaluation.clone().filter(|_| !cancel.is_cancelled()) else {
+        // Cancelled (or timed out) as it was leaving the queue, or read back from a queue
+        // without its values (which `resume_at_startup` ends before this): never started.
+        ended(evaluation_stopped(&spec)).await;
+        drop(permit);
+        crate::runs::dispatch(&state);
+        return;
+    };
+    if let Err(e) =
+        barca_service::serve::run_queue::mark_running(&state.config.resolved.db_path, &run_id).await
+    {
+        barca_service::errln!("[barca] warning: run {run_id}: {e}");
+    }
+    channel.emit(RunEvent::RunStarted {
+        run_id: run_id.clone(),
+    });
+    // The engine's `run_started` says a row exists in the scratch database: it is not the
+    // server's, so it is neither forwarded nor noted.
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
+    let drain = {
+        let channel = channel.clone();
+        tokio::spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                if !matches!(event, RunEvent::RunStarted { .. }) {
+                    channel.emit(event);
+                }
+            }
+        })
+    };
+    let run_reason = barca_service::interrupt::CancelReason::new();
+    let result: Result<barca_service::evaluate::Evaluation, BarcaError> = {
+        let fut = run_reason.clone().scope(async {
+            let dag = run_dag(&state, &spec, &cancel).await?;
+            barca_service::evaluate::evaluate(
+                &state.config.resolved,
+                dag,
+                &state.config.python,
+                barca_service::evaluate::Request {
+                    targets: &spec.targets,
+                    given: &evaluating.given,
+                    files: run_files(&state, &spec.files),
+                },
+                barca_service::evaluate::Run {
+                    interrupt: cancel.clone().into(),
+                    event_tx: Some(event_tx),
+                    agent_mode: false,
+                    options: RunOptions {
+                        scope: None,
+                        run_id: Some(run_id.clone()),
+                        trigger: spec.trigger.clone(),
+                        host: std::sync::Arc::new(
+                            barca_service::serve::ServeHost::new(
+                                state.runs.capacity.clone(),
+                                state.runs.shared_steps.clone(),
+                                crate::queue::capacity_origin(&spec.trigger, spec.queue),
+                            )
+                            .alone()
+                            .stop_starting_on(state.lifecycle.stop_starting.clone()),
+                        ),
+                        batch: Default::default(),
+                        accepted_at: state.runs.registry.get(&run_id).map(|r| r.started_at),
+                        polling: None,
+                        given: Vec::new(),
+                    },
+                },
+            )
+            .await
+        });
+        tokio::pin!(fut);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if evaluating.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+                    run_reason.set(format!(
+                        "evaluation timed out after {}s (timeout_seconds)",
+                        evaluating.timeout.as_secs_f64()
+                    ));
+                } else if let Some(why) = state.lifecycle.cancel_reason.get() {
+                    run_reason.set(why);
+                }
+                fut.await
+            }
+            res = &mut fut => res,
+        }
+    };
+    let _ = drain.await;
+    let outcome = match result {
+        Ok(mut evaluation) => evaluation.outcome(&ctx),
+        Err(BarcaError::Cancelled) => evaluation_stopped(&spec),
+        Err(e) => Outcome::of_error(e, &ctx),
+    };
+    ended(outcome).await;
+    drop(permit);
+    crate::runs::dispatch(&state);
+}
+
+/// The outcome of an evaluation that was stopped: `failed` with the timeout as its error when
+/// its deadline passed ([`time_out_evaluation`]), else `cancelled` (by `DELETE
+/// /runs/{run_id}`, by a client that went away, or by a server that stops, which does not
+/// start it again).
+pub(super) fn evaluation_stopped(spec: &RunSpec) -> Outcome {
+    let ctx = context_of(spec);
+    match &spec.evaluation {
+        Some(evaluating)
+            if evaluating
+                .timed_out
+                .load(std::sync::atomic::Ordering::SeqCst) =>
+        {
+            Outcome::of_error(
+                barca_service::evaluate::timed_out(evaluating.timeout, "timeout_seconds"),
+                &ctx,
+            )
+        }
+        _ => {
+            let mut envelope = barca_service::outcome::envelope_of(BarcaError::Cancelled, &ctx);
+            envelope.error = "evaluation cancelled".into();
+            Outcome::ended(OutcomeStatus::Cancelled, &envelope)
+        }
+    }
+}
+
+/// Stop the evaluation `run_id` because its deadline passed (`timeout_seconds` of `POST
+/// /evaluate`, counted from when it was accepted): one still queued leaves the queue and
+/// ends at once; one executing is cancelled, and ends when its workers have stopped. Either
+/// ends `failed` with the timeout as its error. `false` when it had already ended (or is not
+/// an evaluation): nothing was stopped.
+pub(crate) async fn time_out_evaluation(state: &AppState, run_id: &str) -> bool {
+    use std::sync::atomic::Ordering;
+    // With DELETE and the drain: one of them ends a queued run.
+    let _transition = state.runs.queue.admit.lock().await;
+    if let Some(waiting) = state.runs.queue.take(run_id) {
+        let Some(evaluating) = &waiting.spec.evaluation else {
+            // Not an evaluation: back where it was.
+            state.runs.queue.waiting.lock().unwrap().push_back(waiting);
+            return false;
+        };
+        evaluating.timed_out.store(true, Ordering::SeqCst);
+        if let Some(run) = state.runs.registry.get(run_id) {
+            run.cancel.cancel();
+        }
+        let outcome = evaluation_stopped(&waiting.spec);
+        if let Some(channel) = state.runs.events.get(run_id).map(|c| c.clone()) {
+            finish(
+                state,
+                run_id,
+                &waiting.spec,
+                &channel,
+                None,
+                outcome,
+                false,
+                true,
+            )
+            .await;
+        }
+        return true;
+    }
+    let Some(run) = state.runs.registry.get(run_id) else {
+        return false;
+    };
+    match (&run.evaluation, run.status) {
+        (Some(evaluating), RunStatus::Pending | RunStatus::Running) => {
+            evaluating.timed_out.store(true, Ordering::SeqCst);
+            run.cancel.cancel();
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Put a run the stopping server stopped back in the queue ([`barca_service::serve::run_queue::requeue`]):
 /// the next server starts it again, under the same id. Its event stream ends without
 /// `run_finished` when the server stops; a client following it reconnects to the next one.
@@ -482,6 +679,10 @@ pub(super) async fn finish(
     timed_out: bool,
 ) {
     let status = outcome.status();
+    if let Some(evaluating) = &spec.evaluation {
+        // Kept for the request that waits, whatever becomes of the registry's entry.
+        let _ = evaluating.outcome.set(outcome.clone());
+    }
     if let Err(e) = persist_outcome(state, run_id, spec, &outcome, recorded, timed_out).await {
         barca_service::errln!("[barca] could not record the outcome of run {run_id}: {e}");
     }
@@ -607,6 +808,28 @@ pub(super) async fn persist_outcome(
 ) -> Result<(), BarcaError> {
     let cfg = &state.config.resolved;
     let status = outcome.status().as_str();
+    // An evaluation's values stay in memory: what is recorded is its outcome without them,
+    // on the pending row its acceptance wrote (its steps are in its scratch state).
+    let stripped;
+    let outcome = if spec.is_evaluation() {
+        stripped = barca_service::evaluate::recorded_outcome(outcome);
+        let facts: serde_json::Value = serde_json::from_str(stripped.text()).unwrap_or_default();
+        if barca_service::serve::finish_evaluation_run(
+            &cfg.db_path,
+            run_id,
+            status,
+            facts["elapsed_seconds"].as_f64().unwrap_or(0.0),
+            facts["steps_executed"].as_u64().unwrap_or(0) as usize,
+            stripped.text(),
+        )
+        .await?
+        {
+            return Ok(());
+        }
+        &stripped
+    } else {
+        outcome
+    };
     // A run stopped at its timeout recorded itself `cancelled`: it is an `error`, with the
     // reason in its outcome.
     if recorded && timed_out {
@@ -621,9 +844,9 @@ pub(super) async fn persist_outcome(
     barca_service::serve::record_unstarted_run(
         &cfg.db_path,
         barca_service::serve::UnstartedRun {
-            scope: Some(&spec.scope(&state.config.files)),
+            scope: spec.recorded_scope(&state.config.files).as_ref(),
             run_id,
-            command: spec.command.as_str(),
+            command: spec.command_name(),
             files: run_files(state, &spec.files),
             target: target.as_deref(),
             trigger: &spec.trigger,

@@ -80,6 +80,38 @@ pub struct RunState {
     /// Who cancelled it and whether it had started (#925), recorded with its outcome.
     #[serde(skip)]
     pub cancellation: Option<barca_service::run_explain::Cancellation>,
+    /// For an evaluation (`POST /evaluate`): what only this server's memory holds of it.
+    #[serde(skip)]
+    pub(crate) evaluation: Option<std::sync::Arc<Evaluating>>,
+}
+
+/// What an evaluation (`POST /evaluate`) is beyond a run, kept in memory only: the given
+/// values are never written to the run queue, to the run's recorded scope or outcome, or
+/// anywhere else in the metadata database, so an evaluation cannot be started again by
+/// another server.
+pub(crate) struct Evaluating {
+    /// The value of each given node.
+    pub given: Vec<barca_service::evaluate::Given>,
+    /// `timeout_seconds` of the request.
+    pub timeout: std::time::Duration,
+    /// When the request was accepted plus `timeout`: past it the evaluation is cancelled.
+    pub deadline: tokio::time::Instant,
+    /// Set when the evaluation was stopped at its deadline, before it is cancelled: it then
+    /// ends `failed` with the timeout as its error, not `cancelled`.
+    pub timed_out: std::sync::atomic::AtomicBool,
+    /// How it ended, with the values it returned: what the waiting request answers with,
+    /// whatever became of the run's entry in the registry meanwhile.
+    pub outcome: std::sync::OnceLock<barca_service::outcome::Outcome>,
+}
+
+impl std::fmt::Debug for Evaluating {
+    /// Without the values.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Evaluating")
+            .field("given", &self.given.len())
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A run to start: what to run, how, and what asked for it.
@@ -114,9 +146,37 @@ pub(crate) struct RunSpec {
     /// The submitted graphs in force when the run was accepted: it runs those, whatever is
     /// submitted before it starts. Set by `runs::admit_as`.
     pub graphs: barca_service::submitted::Active,
+    /// For an evaluation (`POST /evaluate`): its given values and deadline, in memory only.
+    /// `None` for every other run, and for an evaluation read back from the run queue (its
+    /// trigger still says what it was: [`Self::is_evaluation`]).
+    pub evaluation: Option<std::sync::Arc<Evaluating>>,
 }
 
 impl RunSpec {
+    /// Whether this is an evaluation (`POST /evaluate`), also when its given values are gone
+    /// (a row of the run queue another server wrote).
+    pub fn is_evaluation(&self) -> bool {
+        self.trigger.triggered_by == barca_service::outcome::TriggeredBy::Evaluation
+    }
+
+    /// The command as the run's row and the views name it: `evaluate` for an evaluation.
+    pub fn command_name(&self) -> &'static str {
+        if self.is_evaluation() {
+            "evaluate"
+        } else {
+            self.command.as_str()
+        }
+    }
+
+    /// The scope recorded with the run, from which it can be replayed: none for an
+    /// evaluation, whose given values are not recorded.
+    pub fn recorded_scope(
+        &self,
+        default_files: &[String],
+    ) -> Option<barca_service::run_scope::RunScope> {
+        (!self.is_evaluation()).then(|| self.scope(default_files))
+    }
+
     pub fn scope(&self, default_files: &[String]) -> barca_service::run_scope::RunScope {
         let (refresh, refresh_all, cascade) = match &self.policy {
             CachePolicy::CacheAware => (Vec::new(), false, false),
@@ -167,6 +227,7 @@ impl RunSpec {
             kill_requeues: 0,
             queue: Default::default(),
             graphs: Default::default(),
+            evaluation: None,
         }
     }
 }

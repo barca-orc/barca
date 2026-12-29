@@ -2,8 +2,8 @@
 openapi: 3.1.0
 info:
   title: Barca current HTTP API
-  version: '41'
-  description: 'Normative current wire contract; specification version 41 is independent of package versions.
+  version: '42'
+  description: 'Normative current wire contract; specification version 42 is independent of package versions.
     Scope: registered barca-server routes and fallback responses. Authentication defaults off. Opt-in token mode requires a bearer token for every API method,
     including health, HEAD, ETag and SSE; read-only is an independent operating mode.
     Only exact UI static routes and GET /auth/status are public reads. POST /auth/bootstrap
@@ -115,6 +115,94 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
+  /evaluate:
+    post:
+      summary: Compute targets from values given in the request, recording no result (experimental)
+      description: 'Experimental. Computes targets with the nodes named in given taking the values of the
+        request, and returns the values of the targets. Only the steps between the given nodes and the
+        targets run; what is above a given node is not read, and an upstream outside that slice that
+        is not given is read from its latest recorded result (400 when it has none). Nothing is
+        recorded as a result of the project: values and intermediate results stay in a scratch
+        area of the server (.barca/evaluate/) that is bounded and discarded, the same given values
+        are not computed twice while that scratch lives, and barca get, the ledger and the
+        freshness of every node are unchanged. An evaluation is a run: it takes a place in the run
+        queue (queue: next or first; last is 400), a run slot and the shared capacity, is listed
+        by GET /queue, is cancelled by DELETE /runs/{run_id}, and is recorded as a run with
+        command evaluate and triggered_by evaluation, without its scope and without the given or
+        returned values. GET /history, GET /runs and the 24-hour activity leave evaluations out
+        unless triggered_by names evaluation. The given values exist only in the memory of the
+        server that accepted them: an evaluation that waits when the server drains ends cancelled,
+        one that runs then finishes or ends cancelled, and one a killed server left behind is
+        ended cancelled (it waited) or interrupted (it ran) at the next start; none is resumed and
+        POST /runs/{run_id}/replay of one is 409. Checks, in order: the body (400), reason (400), a
+        read-only server (403), a draining server (503), queue first without [server] queue_first
+        (403), a given node that [server] given of barca.toml does not list (403), then the
+        targets and given nodes against the loaded project (400; 404 unknown node; 409 ambiguous
+        name). With wait true (the default) the request is held until the evaluation ends or
+        timeout_seconds pass; at the timeout the evaluation is cancelled and the answer is 504. A
+        client that disconnects while it waits cancels the evaluation. With wait false the answer
+        is 202 and the result is outcome of GET /runs/{run_id} while the server keeps the run in
+        memory; the timeout still applies. A body is at most 67108864 bytes and one given value at
+        most 16777216 bytes.'
+      operationId: evaluatePost
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EvaluateRequest'}
+      responses:
+        '200':
+          description: The evaluation ended; status failed when a step failed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EvaluateAnswer'}
+        '202':
+          description: wait false; the evaluation was accepted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RunAccepted'}
+        '400':
+          description: Malformed body, unknown field, no target, nothing given, queue last, a timeout out of range, a slice that cannot be evaluated, a given value the node cannot take, or an upstream outside the slice with no recorded result
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '403':
+          description: Read-only server, queue first not enabled, or a given node not listed in [server] given
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '404':
+          description: Unknown target or given node
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '409':
+          description: Ambiguous name, or the evaluation was cancelled by another request
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '413':
+          description: The body is over 67108864 bytes, or a given value over 16777216 bytes
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '500':
+          description: Metadata or other server failure
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503':
+          description: Server shutting down
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '504':
+          description: The evaluation did not end within timeout_seconds and was cancelled; the message names its run id
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '405':
+          description: Unsupported method
   /auth/status:
     get:
       summary: Public authentication mode
@@ -716,7 +804,7 @@ paths:
         in: query
         required: false
         schema: *id005
-        description: 'barca history --triggered-by: comma-separated, any of manual, api, schedule, client.'
+        description: 'barca history --triggered-by: comma-separated, any of manual, api, schedule, client, evaluation. Evaluations (POST /evaluate) are listed only when this names evaluation.'
       - name: since
         in: query
         required: false
@@ -4728,6 +4816,74 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
   schemas:
+    EvaluateRequest:
+      type: object
+      additionalProperties: false
+      required: [targets, given]
+      description: Experimental.
+      properties:
+        targets:
+          type: array
+          minItems: 1
+          items: {type: string}
+          description: The nodes to return, named as get targets are.
+        given:
+          type: object
+          minProperties: 1
+          additionalProperties: true
+          description: 'The value of each given node, by its name: any JSON value for a node that
+            writes json, a list of row objects for a node that writes a table. Every name must be
+            listed in [server] given.'
+        files:
+          type: array
+          items: {type: string}
+          description: The deployed files to read; all of them when absent or empty.
+        queue:
+          $ref: '#/components/schemas/QueuePlace'
+          description: next (the default) or first; last is 400.
+        timeout_seconds:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 86400
+          description: How long the evaluation may take from when it is accepted, waiting in the
+            queue included; 60 when absent. Past it the evaluation is cancelled and recorded failed.
+        wait:
+          type: boolean
+          description: Hold the request until the evaluation ends (the default), or answer 202 at once.
+        reason:
+          type: string
+          description: Why, in one line, as reason of POST /runs.
+    EvaluateAnswer:
+      type: object
+      additionalProperties: false
+      required: [run_id, status, elapsed_seconds, steps_executed, values, targets, warnings]
+      description: Experimental.
+      properties:
+        run_id: {type: string}
+        status: {type: string, enum: [success, failed]}
+        elapsed_seconds: {type: number, minimum: 0}
+        steps_executed:
+          type: integer
+          minimum: 0
+          description: Steps computed; 0 when every value was computed from the same given values before.
+        values:
+          type: object
+          additionalProperties: true
+          description: The value of each target that succeeded, by the name the request gave it, in request order.
+        targets:
+          type: object
+          description: Every target, by the name the request gave it, in request order.
+          additionalProperties:
+            type: object
+            additionalProperties: false
+            required: [status]
+            properties:
+              status: {type: string, enum: [success, failed]}
+              failed_node: {type: string, description: The node whose step failed.}
+              error: {type: string, description: The first line of the failure.}
+        warnings:
+          type: array
+          items: {type: object}
     CachedRequest:
       type: object
       additionalProperties: false
@@ -5046,6 +5202,11 @@ components:
               const: true
               description: POST /runs takes with_upstream. Absent from a server that does not (0.64.0 and
                 earlier); a client given --with-upstream sends no run to such a server. Experimental.
+            evaluate:
+              type: boolean
+              const: true
+              description: The server has POST /evaluate. Absent from a server that does not; barca
+                evaluate --server sends nothing to such a server. Experimental.
         started_at:
           type: string
           description: When this server process started, RFC 3339 UTC with milliseconds.
@@ -8496,6 +8657,11 @@ components:
             manual: {type: integer, minimum: 0}
             client: {type: integer, minimum: 0}
             unknown: {type: integer, minimum: 0}
+            evaluation:
+              type: integer
+              minimum: 1
+              description: Evaluations (POST /evaluate), counted only when triggered_by names
+                evaluation; absent when zero. Experimental.
         median_seconds:
           type: [number, 'null']
           minimum: 0
@@ -8972,8 +9138,10 @@ components:
       - api
       - client
       - manual
+      - evaluation
       description: 'What started a run: a cron tick, an HTTP request, a laptop posting to the ledger,
-        or a command typed on a machine.'
+        a command typed on a machine, or POST /evaluate (evaluation, experimental: such a run is
+        left out of every list of runs and of the activity unless triggered_by names it).'
     BatchExecution:
       type: object
       additionalProperties: false

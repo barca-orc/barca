@@ -135,6 +135,7 @@ export function triggeredByLabel(triggeredBy: TriggeredBy | null): string {
     .with('api', () => 'api')
     .with('client', () => 'client')
     .with('manual', () => 'manual')
+    .with('evaluation', () => 'evaluation')
     .exhaustive()
 }
 

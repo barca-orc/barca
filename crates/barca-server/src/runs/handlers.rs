@@ -58,7 +58,12 @@ fn api_trigger(principal: Option<String>, reason: Option<String>) -> Trigger {
 /// `RunRequest.reason`, checked: trimmed, one line of at most
 /// [`barca_service::outcome::MAX_REASON_CHARS`] characters; empty is none.
 fn reason_of(request: &RunRequest) -> Result<Option<String>, ApiError> {
-    let Some(reason) = request.reason.as_deref().map(str::trim) else {
+    checked_reason(request.reason.as_deref())
+}
+
+/// A request's `reason`, checked ([`reason_of`]).
+pub(crate) fn checked_reason(reason: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(reason) = reason.map(str::trim) else {
         return Ok(None);
     };
     if reason.chars().count() > barca_service::outcome::MAX_REASON_CHARS {
@@ -139,6 +144,7 @@ async fn create_run(
             kill_requeues: 0,
             queue: request.queue,
             graphs: Default::default(),
+            evaluation: None,
         },
     )
     .await?;
@@ -308,6 +314,7 @@ pub async fn replay_run(
             kill_requeues: 0,
             queue,
             graphs: Default::default(),
+            evaluation: None,
         },
     )
     .await?;
@@ -445,20 +452,33 @@ pub async fn cancel(
     Path(run_id): Path<String>,
 ) -> Result<Json<RunCancelling>, ApiError> {
     refuse_if_read_only(&state.config)?;
-    let principal = principal.map(|p| p.0.0);
+    cancel_run(&state, run_id, principal.map(|p| p.0.0))
+        .await
+        .map(Json)
+}
+
+/// Cancel the pending or running run `run_id` for `principal` ([`cancel`]): `DELETE
+/// /runs/{run_id}`, and a request that stops waiting for the run it started (`POST
+/// /evaluate` whose client went away). `409` when the run has already finished, which the
+/// caller that raced its end reads as "it is over".
+pub(crate) async fn cancel_run(
+    state: &AppState,
+    run_id: String,
+    principal: Option<String>,
+) -> Result<RunCancelling, ApiError> {
     let _transition = state.runs.queue.admit.lock().await;
     if let Some(waiting) = state.runs.queue.take(&run_id) {
-        let cancellation = queued_cancellation(&state, &run_id, principal);
+        let cancellation = queued_cancellation(state, &run_id, principal);
         if let Some(mut run) = state.runs.registry.get_mut(&run_id) {
             run.cancel_requested = true;
             run.cancellation = Some(cancellation);
             run.cancel.cancel();
         }
-        let ctx = context(waiting.spec.command, &waiting.spec.files);
-        let outcome = cancelled(&state, &ctx);
+        let ctx = super::context_of(&waiting.spec);
+        let outcome = cancelled(state, &ctx);
         if let Some(channel) = state.runs.events.get(&run_id).map(|c| c.clone()) {
             finish(
-                &state,
+                state,
                 &run_id,
                 &waiting.spec,
                 &channel,
@@ -469,7 +489,7 @@ pub async fn cancel(
             )
             .await;
         }
-        return Ok(Json(RunCancelling::cancelled(run_id)));
+        return Ok(RunCancelling::cancelled(run_id));
     }
     let finished = match state.runs.registry.get_mut(&run_id) {
         Some(mut run) => match run.status {
@@ -483,7 +503,7 @@ pub async fn cancel(
                     same_as: None,
                 });
                 run.cancel.cancel();
-                return Ok(Json(RunCancelling::of(run_id)));
+                return Ok(RunCancelling::of(run_id));
             }
             status => json!(status).as_str().unwrap_or("finished").to_string(),
         },

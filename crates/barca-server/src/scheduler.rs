@@ -152,6 +152,7 @@ async fn trigger(
             kill_requeues: 0,
             queue: Default::default(),
             graphs: Default::default(),
+            evaluation: None,
         },
     )
     .await

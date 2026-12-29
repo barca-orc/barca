@@ -4,7 +4,8 @@
 //! something that does not exist, 409 for an ambiguous name or a conflict with the state of
 //! a run, 403 on a `--read-only` server, 408 for a query cancelled at its time limit), `infra`
 //! is 500, and a server that is shutting down, or a route whose helper process is missing,
-//! answers 503; a route that admits no more requests at once answers 429. A failed step is never an HTTP error: it is a run whose outcome is `failed`.
+//! answers 503; a route that admits no more requests at once answers 429; an evaluation
+//! stopped at its timeout answers 504. A failed step is never an HTTP error: it is a run whose outcome is `failed`.
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -53,6 +54,23 @@ pub enum ApiError {
         message: String,
         retry_after: u64,
     },
+    /// What the request waited for did not end within the time the request gave it
+    /// (`timeout_seconds` of `POST /evaluate`) and was cancelled: `504`.
+    GatewayTimeout(String),
+    /// An envelope a run ended with, answered as the error of the request that waited for
+    /// the run: the status follows its kind ([`envelope_status`]).
+    Ended(Box<ErrorEnvelope>),
+}
+
+/// The HTTP status of a request answered with the envelope a run ended with: `usage` is 400,
+/// a cancelled run 409, a missing cached result 404, anything else 500.
+pub(crate) fn envelope_status(kind: ErrorKind) -> StatusCode {
+    match kind {
+        ErrorKind::Usage => StatusCode::BAD_REQUEST,
+        ErrorKind::CacheMiss => StatusCode::NOT_FOUND,
+        ErrorKind::Cancelled => StatusCode::CONFLICT,
+        ErrorKind::StepFailed | ErrorKind::Infra => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 impl From<BarcaError> for ApiError {
@@ -114,6 +132,11 @@ impl ApiError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorEnvelope::from_prose(ErrorKind::Infra, message),
             ),
+            ApiError::GatewayTimeout(msg) => (
+                StatusCode::GATEWAY_TIMEOUT,
+                ErrorEnvelope::from_prose(ErrorKind::Infra, msg),
+            ),
+            ApiError::Ended(envelope) => (envelope_status(envelope.kind), *envelope),
             ApiError::Barca(err) => engine(err, &Context::default()),
             ApiError::Run(run) => {
                 let (err, ctx) = *run;
@@ -127,12 +150,7 @@ fn engine(err: BarcaError, ctx: &Context) -> (StatusCode, ErrorEnvelope) {
     let status = match &err {
         BarcaError::AssetNotFound(..) => StatusCode::NOT_FOUND,
         BarcaError::AmbiguousTarget(_) => StatusCode::CONFLICT,
-        e => match ErrorKind::of(e) {
-            ErrorKind::Usage => StatusCode::BAD_REQUEST,
-            ErrorKind::CacheMiss => StatusCode::NOT_FOUND,
-            ErrorKind::Cancelled => StatusCode::CONFLICT,
-            ErrorKind::StepFailed | ErrorKind::Infra => StatusCode::INTERNAL_SERVER_ERROR,
-        },
+        e => envelope_status(ErrorKind::of(e)),
     };
     (status, barca_service::outcome::envelope_of(err, ctx))
 }
@@ -213,6 +231,35 @@ mod tests {
                     retry_after: 1,
                 },
                 429,
+                "infra",
+            ),
+            (
+                ApiError::GatewayTimeout("timed out (run r1)".into()),
+                504,
+                "infra",
+            ),
+            (
+                ApiError::Ended(Box::new(ErrorEnvelope::from_prose(
+                    ErrorKind::Usage,
+                    "'x' has no recorded result\nbarca get x",
+                ))),
+                400,
+                "usage",
+            ),
+            (
+                ApiError::Ended(Box::new(ErrorEnvelope::from_prose(
+                    ErrorKind::Cancelled,
+                    "run cancelled",
+                ))),
+                409,
+                "cancelled",
+            ),
+            (
+                ApiError::Ended(Box::new(ErrorEnvelope::from_prose(
+                    ErrorKind::Infra,
+                    "no worker",
+                ))),
+                500,
                 "infra",
             ),
             (

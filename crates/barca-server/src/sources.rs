@@ -467,6 +467,13 @@ impl Sources {
                 again = false;
                 continue;
             }
+            // `[server] given` names nodes of this graph: an entry that names none, or one
+            // that cannot be given, is said with the sources that did not load.
+            let mut errors = errors;
+            errors.extend(barca_service::evaluate::given_setting_errors(
+                &dag,
+                &self.config.resolved.server_given,
+            ));
             {
                 let mut old_errors = self.load_errors.write().unwrap();
                 if *old_errors != errors {

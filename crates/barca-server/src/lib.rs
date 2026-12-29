@@ -22,6 +22,7 @@ mod cached;
 mod config;
 mod dynamic;
 mod error;
+mod evaluate;
 mod fallback;
 mod gc;
 mod guards;
@@ -1198,6 +1199,8 @@ async fn drain_then_stop(
     mark_flying_draining(state).await;
     state.lifecycle.draining.cancel();
     state.runs.tasks.close();
+    // The evaluations still queued end now: the next server could not start them.
+    runs::end_queued_evaluations(state).await;
     if state.runs.writer_recorded.get().is_some()
         && let Err(e) = barca_service::liveness::record_stopped(
             &state.config.resolved.db_path,

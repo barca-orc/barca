@@ -249,6 +249,21 @@ impl RunChannel {
         }
         self.lease.emitted.send_replace(sequence);
     }
+    /// Wait until the run's terminal event (`run_finished`) has been emitted. Returns at once
+    /// when it already was: the run may be over before anyone waits. A run a stopping server
+    /// puts back in the queue emits none, so a caller also waits on the server's shutdown.
+    pub async fn finished(&self) {
+        // Subscribed before the first look, so an event emitted in between is not missed.
+        let mut emitted = self.lease.emitted.subscribe();
+        loop {
+            if self.lease.hub.inner.lock().unwrap().windows[&self.lease.id].terminal {
+                return;
+            }
+            if emitted.changed().await.is_err() {
+                return;
+            }
+        }
+    }
     pub fn snapshot(&self) -> Vec<RunEvent> {
         let rows: Vec<_> = self.lease.hub.inner.lock().unwrap().windows[&self.lease.id]
             .rows
@@ -460,6 +475,37 @@ mod tests {
         });
     }
 
+    /// `finished` returns when the terminal event is emitted, before or after it is awaited,
+    /// and not for any other event.
+    #[tokio::test]
+    async fn finished_waits_for_the_terminal_event_and_returns_at_once_after_it() {
+        let channel = RunChannel::new();
+        let waiting = tokio::spawn({
+            let channel = channel.clone();
+            async move { channel.finished().await }
+        });
+        channel.emit(event(1));
+        channel.emit(event(2));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!waiting.is_finished(), "a log line is not the end");
+        finish(&channel);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the waiter is told")
+            .unwrap();
+        // Already over: no wait, however often it is asked.
+        for _ in 0..2 {
+            tokio::time::timeout(std::time::Duration::from_secs(5), channel.finished())
+                .await
+                .expect("returns at once");
+        }
+        // Over before anything else was emitted, and before anyone waited.
+        let other = RunChannel::new();
+        finish(&other);
+        tokio::time::timeout(std::time::Duration::from_secs(5), other.finished())
+            .await
+            .expect("returns at once");
+    }
     #[tokio::test]
     async fn cursor_resume_is_strictly_after_and_terminal_acknowledgement_is_empty() {
         let channel = RunChannel::new();

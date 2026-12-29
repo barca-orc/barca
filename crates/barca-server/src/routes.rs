@@ -65,6 +65,14 @@ pub fn router(state: AppState) -> Router {
         .route("/dynamic", post(crate::dynamic::submit))
         .route("/dynamic/{revision}", get(crate::dynamic::document))
         .route("/cached", post(crate::cached::get))
+        // What assets would be for values the request gives (experimental). The request
+        // waits for the result; its body holds the values, under a limit of its own.
+        .route(
+            "/evaluate",
+            post(crate::evaluate::evaluate).layer(axum::extract::DefaultBodyLimit::max(
+                barca_service::evaluate::MAX_REQUEST_BYTES,
+            )),
+        )
         .route("/auth/status", get(crate::auth_http::status))
         .route("/auth/bootstrap", post(crate::auth_http::bootstrap))
         .route(
