@@ -127,6 +127,8 @@ pub(crate) static ROUTES: &[Route] = &[
     },
     local("plan"),
     local("graph"),
+    // Stage 1 of the experiment: on this machine only.
+    local("evaluate"),
     local("state"),
     local("serve"),
     local("tokens"),

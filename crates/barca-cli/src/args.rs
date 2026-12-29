@@ -158,6 +158,7 @@ Inspect:
 Tools:
   plan      Inspect the execution plan as JSON
   graph     Plan or run a local JSON graph document (experimental)
+  evaluate  Return assets for values given in place of others (experimental)
   doctor    Check project prerequisites
   stats     Inspect asset execution statistics
   pin       Hold an asset at an earlier result
@@ -309,6 +310,18 @@ Examples:
   barca graph pipeline.json summary publish
 
 More: barca docs graph";
+
+const EVALUATE_HELP: &str = "\
+Examples:
+  barca evaluate validated --given raw_form=@form.json           # what `validated` would be if `raw_form` were this file
+  barca evaluate validated risk_score --given raw_form=@form.json --given applicant=@applicant.json   # several targets and values, one evaluation
+  barca evaluate threshold_ok --given threshold=0.75             # an inline JSON value
+  barca evaluate scored pipeline.py --given rows=@rows.parquet   # a table in the format the node writes; name files to skip discovery
+  barca evaluate scored --given rows=@rows.json                  # or its rows as a JSON list of objects
+  barca evaluate validated --given raw_form=@form.json --env staging   # read the other inputs as that environment recorded them
+  barca evaluate validated --given raw_form=@form.json --json    # the output is always JSON; --json and --pretty change nothing
+
+More: barca docs evaluate";
 
 const PLAN_HELP: &str = "\
 Examples:
@@ -890,6 +903,36 @@ pub(crate) enum Cli {
         queue: Option<QueueArg>,
         #[command(flatten)]
         server: ServerFlags,
+    },
+    /// Return what assets would be for values given in place of other assets (experimental)
+    ///
+    /// Each `--given NODE=VALUE` replaces a node's output for this command only. The assets
+    /// that read a given value on the way to a target are computed; every other input is read
+    /// as the project last recorded it and never computed. Nothing is recorded in the project:
+    /// results are kept in a scratch directory.
+    #[command(after_help = quick_help("evaluate", EVALUATE_HELP), after_long_help = EVALUATE_HELP, long_about = None)]
+    Evaluate {
+        /// TARGET... [file.py|dir/ ...] — one or more assets, separated by spaces or commas,
+        /// then optional files; no files reads the whole project (`barca docs discovery`)
+        #[arg(help = "Target asset(s), then optional files/directories; omit files to discover the project", long_help = None)]
+        args: Vec<String>,
+        /// A value for a node, in place of its output: `NODE=@file` reads a `.json`, `.parquet`
+        /// or `.csv` file, `NODE=<json>` is an inline JSON value. A table may be given as a
+        /// JSON list of row objects. Repeat it for several nodes
+        #[arg(long, value_name = "NODE=VALUE", required = true)]
+        #[arg(help = "Give NODE this value: @file (.json, .parquet, .csv) or inline JSON; repeatable", long_help = None)]
+        given: Vec<String>,
+        /// Accepted for symmetry with the other commands: the output is always JSON
+        #[arg(long)]
+        json: bool,
+        /// Accepted for symmetry with the other commands: the output is always pretty-printed
+        /// JSON (there is no table form)
+        #[arg(long)]
+        pretty: bool,
+        /// Environment name (separates cache/state per environment)
+        #[arg(long)]
+        #[arg(help = "Read the other inputs from this environment's results", long_help = None)]
+        env: Option<String>,
     },
     /// Plan or run a local graph document (experimental)
     #[command(after_help = quick_help("graph", GRAPH_HELP), after_long_help = GRAPH_HELP, long_about = None)]

@@ -133,6 +133,11 @@ fn main() {
         CliError::from_prose(ErrorKind::Usage, msg).emit(json)
     }
 
+    // `barca evaluate --given NODE=@file`: located where it was typed, as the SQL file is.
+    if let Err(msg) = input::locate_given_files(&mut cli) {
+        CliError::from_prose(ErrorKind::Usage, msg).emit(json)
+    }
+
     // Hints in errors name files as the user typed them, so take them before rebasing.
     let ctx = input::context(&cli);
 

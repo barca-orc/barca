@@ -135,6 +135,7 @@ fn sample(route: &Route) -> Vec<String> {
         ("cancel", _) => "r1",
         ("sql", _) => "select",
         ("graph", _) => "g.json node",
+        ("evaluate", _) => "node --given other=1",
         ("tokens", _) => "bootstrap",
         ("state", _) => "backups",
         _ => "",
