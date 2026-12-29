@@ -971,19 +971,38 @@ def calls_of(s: dict, node: str) -> set[str]:
     return {name for name in s if name.startswith(f"{node}[")}
 
 
-def not_held(s: dict, call: str, slow_end: float) -> bool:
+def not_held(s: dict, call: str, slow_end: float, cut_from: tuple[str, ...] = ()) -> bool:
     """`call` of a reader of `base` and `other` ended before the slow key of `base` did.
 
-    Unless a worker took one of the call's own inputs together with the slow key (it takes
-    several short steps at a time, and runs them in order): then the call could not have,
-    and this returns False.
+    Unless a worker took together with the slow key (it takes several short steps at a time,
+    and runs them in order) one of the call's own inputs, or a key of `base` before the
+    call's last in `cut_from`, the keys its calls are cut from by count (a call is known
+    when the keys up to its last are done): then the call could not have, and this returns
+    False. A 4-CPU runner gave one worker `k5` (slow), `k0` and `k1`, in that order.
     """
     keys = call[call.index("[") + 1 : -1].split(",")
     ready = max(max(s[f"base[{k}]"][1], s[f"other[{k}]"][1]) for k in keys)
+    last = max((cut_from.index(k) for k in keys if k in cut_from), default=-1)
+    ready = max([ready, *(s[f"base[{k}]"][1] for k in cut_from[: last + 1])])
     if ready > slow_end - 0.5:
         return False
     assert s[call][1] < slow_end, f"{call} waited for the slow key: {s}"
     return True
+
+
+ALL = ("k0", "k1", "k2", "k3", "k4", "k5")
+LOW, HIGH = ALL[:3], ALL[3:]
+
+
+def early(s: dict, calls: tuple[str, ...], slow_end: float) -> list[str]:
+    """The calls of `pairs` and `capped` that `not_held` says ran beside the slow key."""
+
+    def cut_from(call: str) -> tuple[str, ...]:
+        if call.startswith("pairs["):
+            return ALL
+        return LOW if call[call.index("[") + 1 :].startswith(LOW) else HIGH
+
+    return [call for call in calls if not_held(s, call, slow_end, cut_from(call))]
 
 
 def batches_recorded(root: Path, node: str) -> list[str]:
@@ -1008,21 +1027,16 @@ def test_a_call_cut_by_count_starts_when_the_keys_up_to_its_last_are_done(tmp_pa
     s = spans(root)
     slow_end = s["base[k5]"][1]
     assert calls_of(s, "pairs") == {"pairs[k0,k1]", "pairs[k2,k3]", "pairs[k4,k5]"}
-    early = [call for call in ("pairs[k0,k1]", "pairs[k2,k3]") if not_held(s, call, slow_end)]
-    assert early, s
+    # None, when a worker took `k0` or `k1` together with the slow key.
+    ran_beside = early(s, ("pairs[k0,k1]", "pairs[k2,k3]"), slow_end)
     assert s["pairs[k4,k5]"][0] >= slow_end
     # What reads such a call key for key goes on from it.
-    for call in early:
+    for call in ran_beside:
         for k in call[call.index("[") + 1 : -1].split(","):
             assert s[f"below[{k}]"][1] < slow_end, f"below[{k}] waited for base[k5]: {s}"
     # Two at a time within each label: `low` is k0 to k2, `high` k3 to k5.
     assert calls_of(s, "capped") == {"capped[k0,k1]", "capped[k2]", "capped[k3,k4]", "capped[k5]"}
-    early = [
-        call
-        for call in ("capped[k0,k1]", "capped[k2]", "capped[k3,k4]")
-        if not_held(s, call, slow_end)
-    ]
-    assert early, s
+    early(s, ("capped[k0,k1]", "capped[k2]", "capped[k3,k4]"), slow_end)
     assert s["capped[k5]"][0] >= slow_end
     for name in calls_of(s, "pairs") | calls_of(s, "capped"):
         for k in name[name.index("[") + 1 : -1].split(","):
@@ -1042,7 +1056,7 @@ def test_a_slow_first_key_holds_every_call_cut_by_count(tmp_path, runtime):
     assert calls_of(s, "pairs") == {"pairs[k0,k1]", "pairs[k2,k3]", "pairs[k4,k5]"}
     assert all(s[call][0] >= slow_end for call in calls_of(s, "pairs")), s
     # A label's calls wait for that label's keys only.
-    assert [c for c in ("capped[k3,k4]", "capped[k5]") if not_held(s, c, slow_end)], s
+    early(s, ("capped[k3,k4]", "capped[k5]"), slow_end)
     assert s["capped[k0,k1]"][0] >= slow_end and s["capped[k2]"][0] >= slow_end, s
 
 
@@ -1072,9 +1086,9 @@ def test_calls_cut_by_count_are_what_they_would_be_after_a_failed_key(tmp_path, 
         assert calls_of(s, node) == {f"{node}[{call}]" for call in calls}
         assert calls_of(spans(after), node) == calls_of(s, node)
     # Beside the slow key, the calls it is not in were not held for it.
-    assert [c for c in ("pairs[k0,k2]", "pairs[k3,k4]") if not_held(s, c, slow_end)], s
+    early(s, ("pairs[k0,k2]", "pairs[k3,k4]"), slow_end)
     assert s["pairs[k5]"][0] >= slow_end
-    assert [c for c in ("capped[k0,k2]", "capped[k3,k4]") if not_held(s, c, slow_end)], s
+    early(s, ("capped[k0,k2]", "capped[k3,k4]"), slow_end)
     skipped = {
         step["id"].split(":", 1)[1]: (step.get("reason"), step.get("detail"))
         for step in doc["steps"]
