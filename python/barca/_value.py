@@ -13,6 +13,8 @@ on stdout with {"value": ...} or {"error": "..."} per artifact, in order.
 {"url", "expires_at"} (and a "note" when the link ends sooner than asked) or {"error", "kind"}
 per object, in order. `barca pin --from-file` sends {"op": "check", "artifacts": [{"path",
 "format"}, ...]}, answered with {"ok": true, "type"} or {"error"} per artifact: whether it loads.
+`barca evaluate` sends {"op": "rows", "artifacts": [{"rows", "path", "format"}, ...]} for a
+table given as JSON rows, answered with {"ok": true} or {"error"} per table written.
 A signed URL is written to
 stdout only, for the coordinator; errors never contain one.
 """
@@ -105,6 +107,21 @@ def check(path: str, fmt: str) -> dict:
         return {"error": f"{type(e).__name__}: {first}".rstrip(": ")}
 
 
+def write_rows(rows: Any, path: str, fmt: str) -> dict:
+    """Write `rows`, a list of row objects, as a parquet or csv table at `path`: {"ok": true} or
+    {"error": ...}. `barca evaluate` gives a table this way. Never raises."""
+    try:
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            return {"error": "a table is a list of row objects"}
+        import pyarrow as pa
+
+        _artifacts.serialize(pa.Table.from_pylist(rows), path, fmt)
+        return {"ok": True}
+    except Exception as e:  # noqa: BLE001 — reported to the coordinator, never fails the command
+        first = str(e).splitlines()[0] if str(e) else ""
+        return {"error": f"{type(e).__name__}: {first}".rstrip(": ")}
+
+
 SIGN_VERSION = 1
 
 
@@ -138,6 +155,8 @@ def answers(request: dict) -> list[dict]:
                 f"{SIGN_VERSION}; reinstall matching barca packages"
             )
         return [sign(o) for o in request.get("objects", [])]
+    if request.get("op") == "rows":
+        return [write_rows(a["rows"], a["path"], a["format"]) for a in request.get("artifacts", [])]
     if request.get("op") == "check":
         return [check(a["path"], a["format"]) for a in request.get("artifacts", [])]
     return [
